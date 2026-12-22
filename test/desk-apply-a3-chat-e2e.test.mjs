@@ -141,10 +141,12 @@ for (const theme of ["dark", "light"]) {
       await page.screenshot({ path: join(shots, `chat-1920x1080-${theme}.png`), animations: "disabled" });
 
       // 3. A vs:decision "Apply prop-x" option shows the real card under the options.
-      const dc = page.locator('[data-testid="decision-card-inline"]').filter({ hasText: `${DEC} is waiting on you` });
+      // Sticky decisions (5066a6fd): the unanswered decision docks as the pin above the chat; only its Apply card stays in the transcript, in a decision-apply-slot.
+      const dc = page.locator('[data-testid="decision-card-pin"]').filter({ hasText: `${DEC} is waiting on you` });
+      const slot = page.locator(`[data-testid="decision-apply-slot"][data-proposal-id="${DEC}"]`);
       await dc.waitFor();
-      await dc.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC}"]`).waitFor();
-      assert.equal(await dc.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC}"]`).count(), 1, "card sits inside the decision card");
+      await slot.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC}"]`).waitFor();
+      assert.equal(await slot.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC}"]`).count(), 1, "card sits in the decision's Apply slot");
       assert.equal(await page.getByTestId(`tl-proposal-chip-${DEC}`).count(), 0, "no duplicate chip beside the decision card");
 
       // 3b. Tapping the Apply option keeps the decision and its card mounted (no reply, no dismissal), and the card still works.
@@ -154,12 +156,12 @@ for (const theme of ["dark", "light"]) {
       await dc.getByRole("button", { name: `Apply ${DEC}` }).click();
       await page.waitForTimeout(400);
       assert.equal(await dc.count(), 1, "decision stays after tapping Apply");
-      assert.equal(await dc.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC}"]`).count(), 1, "card stays mounted");
+      assert.equal(await slot.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC}"]`).count(), 1, "card stays mounted");
       assert.equal(sent.length, 0, `tapping Apply sends nothing: ${sent}`);
-      await dc.locator(`[data-proposal-id="${DEC}"]`).getByTestId("proposal-apply-btn").waitFor();
+      await slot.getByTestId("proposal-apply-btn").waitFor();
       // UX R6 M1: the tap focuses the real Apply, nothing overlaps it, and it keeps the accent fill.
       assert.equal(await card(DEC).evaluate(el => getComputedStyle(el).marginTop), "8px");
-      const realApply = dc.locator(`[data-proposal-id="${DEC}"]`).getByTestId("proposal-apply-btn");
+      const realApply = slot.getByTestId("proposal-apply-btn");
       assert.equal(await realApply.evaluate(el => document.activeElement === el), true, "Apply option focuses the real Apply button");
       assert.equal(await realApply.evaluate(el => { const r = el.getBoundingClientRect(); const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return el === hit || el.contains(hit); }), true, "nothing overlaps the real Apply");
       const accentFill = await realApply.evaluate(el => {
@@ -190,11 +192,12 @@ for (const theme of ["dark", "light"]) {
         await styles.detach();
       }
       // 3c. Rework 4 m2: "Not now" hides the card; the Apply option brings it back and focuses Apply only once the reloaded card has buttons.
-      await dc.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC}"]`).getByTestId("proposal-apply-notnow").click();
-      await dc.getByTestId("decision-apply-slot").waitFor({ state: "detached" });
+      await slot.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC}"]`).getByTestId("proposal-apply-notnow").click();
+      await slot.waitFor({ state: "detached" });
       slow.add(DEC);
+      await dc.getByTestId("decision-more").click(); // the pin closes its options after an Apply tap
       await dc.getByRole("button", { name: `Apply ${DEC}` }).click();
-      await dc.locator(`[data-testid="decision-apply-slot"][data-proposal-id="${DEC}"] [data-testid="proposal-apply-card"][aria-busy="true"]`).waitFor();
+      await slot.locator(`[data-testid="proposal-apply-card"][aria-busy="true"]`).waitFor();
       assert.equal(await focusedApply(), null, "nothing to focus while the card is loading");
       await realApply.waitFor();
       await page.waitForFunction(id => document.activeElement?.getAttribute("data-testid") === "proposal-apply-btn" && !!document.activeElement.closest(`[data-testid="decision-apply-slot"][data-proposal-id="${id}"]`), DEC);
@@ -253,8 +256,9 @@ for (const theme of ["dark", "light"]) {
       await page.setViewportSize({ width: 1920, height: 1080 });
       const boundary = page.getByTestId("tl-error-boundary");
       assert.equal(await boundary.count(), 0, "no error boundary before step 7");
-      const dc2 = page.locator('[data-testid="decision-card-inline"]').filter({ hasText: "Second fixture choice" });
-      await dc2.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC2}"]`).getByTestId("proposal-apply-btn").waitFor();
+      const dc2 = page.locator('[data-testid="decision-card-pin"]').filter({ hasText: "Second fixture choice" });
+      const slot2 = page.locator(`[data-testid="decision-apply-slot"][data-proposal-id="${DEC2}"]`);
+      await slot2.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC2}"]`).getByTestId("proposal-apply-btn").waitFor();
       // 7a. M1: a curly "Don\u2019t apply" option gets no card and no chip.
       assert.equal(await card(CURLY).count(), 0, "no Apply card for a curly-negated option");
       assert.equal(await page.getByTestId(`tl-proposal-chip-${CURLY}`).count(), 0, "no chip for a curly-negated option");
@@ -270,12 +274,14 @@ for (const theme of ["dark", "light"]) {
       assert.equal(sent.length, 0, `chip-only Apply option sends nothing: ${sent}`);
       assert.equal(authorizations.filter(a => [DEC2, OTHER, DEC].includes(a.proposalId)).length, 0, "nothing authorized by option taps");
       // The matching option focuses this card's own Apply, not the first slot on the page (DEC sits above it).
+      await dc2.getByTestId("decision-more").click(); // the pin closes its options after an Apply tap
       await dc2.getByRole("button", { name: `Apply ${DEC2}`, exact: true }).click();
       await page.waitForTimeout(300);
       assert.equal(await focusedApply(), DEC2, "matching option focuses its own proposal's Apply");
       assert.equal(await dc2.getByTestId("decision-apply-missing").count(), 0, "the no-card note clears on a tap that finds its card");
       assert.equal(await boundary.count(), 0, "no error boundary after Apply option taps");
       // 7c. C1: an alternative (non-Apply) option answers the decision: the card goes, the timeline stays.
+      await dc2.getByTestId("decision-more").click();
       await dc2.getByRole("button", { name: /apply prop-a3000009 yet/ }).click();
       await dc2.waitFor({ state: "detached" });
       assert.equal(await boundary.count(), 0, "no error boundary after an alternative option");
@@ -287,7 +293,8 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await card(DEC).count(), 0, "the answered decision's Apply card is gone with it");
       // 7e. C1: an answer-kind card collapses to its question text when dismissed.
       const question = "Which fixture colour do you want?";
-      const qc = page.locator('[data-testid^="decision-card-"]').filter({ hasText: question });
+      // Sticky mode (5066a6fd): the dismissed question stays in the transcript as decision-card-history, so only the docked pin is expected to go.
+      const qc = page.locator('[data-testid="decision-card-pin"]').filter({ hasText: question });
       await qc.first().waitFor();
       await qc.first().getByRole("button", { name: "Dismiss" }).click();
       await qc.first().waitFor({ state: "detached" });
@@ -297,7 +304,7 @@ for (const theme of ["dark", "light"]) {
 
       // 8. Rework 4 M1: a vs:decision Apply option and a vs:promise fence for the SAME proposal in one message.
       // The fence holds the only card, so the decision has no slot; the option must still reach the fence's card.
-      const both = page.locator('[data-testid="decision-card-inline"]').filter({ hasText: "Fence and decision fixture" });
+      const both = page.locator('[data-testid="decision-card-pin"]').filter({ hasText: "Fence and decision fixture" });
       await both.waitFor();
       await card(BOTH).getByTestId("proposal-apply-btn").waitFor();
       assert.equal(await card(BOTH).count(), 1, "one live card for the proposal: the fence's");
@@ -321,12 +328,14 @@ for (const theme of ["dark", "light"]) {
       await card(BOTH).getByTestId("proposal-apply-btn").waitFor();
       await card(BOTH).getByTestId("proposal-apply-notnow").click();
       await card(BOTH).waitFor({ state: "detached" });
+      await both.getByTestId("decision-more").click(); // the pin closes its options after an Apply tap
       await both.getByRole("button", { name: `Apply ${BOTH}`, exact: true }).click();
       await fenceApply.waitFor();
       await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "proposal-apply-btn");
       assert.equal(await focusedApply(), BOTH, "the dismissed fence remounts and takes focus");
       assert.equal(await page.getByTestId(`tl-proposal-chip-${BOTH}`).count(), 0);
       // 8b. An un-negated "Skip review and apply prop-x" is an Apply option (m3): it sends nothing, and with no card on the page it says so.
+      await both.getByTestId("decision-more").click(); // the pin closes its options after an Apply tap
       await both.getByRole("button", { name: `Skip review and apply ${NOCARD}` }).click();
       await page.waitForTimeout(300);
       assert.match(await both.getByTestId("decision-apply-missing").innerText(), new RegExp(`No Apply card for ${NOCARD}`), "no card on the page: visible note, not a dead tap");

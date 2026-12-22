@@ -63,6 +63,15 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   };
   useEffect(() => { if (focusTick && applyId) revealApply(applyId); }, [focusTick]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => pendingFocus.current?.(), []);
+  // Sticky mode keeps only the Apply slot in the transcript. After "Not now" the docked pin's Apply option reopens it through the same vs:reopen-apply event the promise fence uses (focusApplyControl).
+  const reopenHost = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const node = reopenHost.current;
+    if (!notNow || !node) return;
+    const reopen = () => { setNotNow(false); setFocusTick(t => t + 1); };
+    node.addEventListener("vs:reopen-apply", reopen);
+    return () => node.removeEventListener("vs:reopen-apply", reopen);
+  }, [notNow]);
   // Every hook is above this line: an early return below a hook is React #300 (test/desk-apply-a3-chat.test.mjs).
   const applyTeam = applyId ? findPinForAgent(agentId)?.squad.id : undefined;
   const canAnswer = role === "owner" && !readOnly;
@@ -76,7 +85,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
         <span className="muted">Answered</span>
       </div>;
     }
-    return applySlot || null;
+    return applyId ? <div ref={reopenHost} style={{ display: "contents" }} data-proposal-id={applyId} data-reopen-apply={notNow || undefined}>{applySlot}</div> : null;
   }
   if (variant === "inline" && isAnswer && (answered || hidden || pinnedAnswerId === offer.id)) {
     return <div className="dc-question-source">

@@ -7,7 +7,7 @@ const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 test("userName.ts: setLocalAccess checks !isRemote(), dismissStaleBuild persists, useStaleBuildDismissed exported", () => {
   const userName = read("src/userName.ts");
   assert.match(userName, /const next = !isRemote\(\) && access === "read-only";/);
-  assert.match(userName, /=> \(isRemote\(\) \? false : localReadOnly\),/);
+  assert.match(userName, /=> \(isRemote\(\) \? false : localReadOnly\);/);
   assert.match(userName, /DISMISSED_STALE_BUILD_KEY = "vs\.dismissedStaleBuild";/);
   assert.match(userName, /localStorage\.setItem\(DISMISSED_STALE_BUILD_KEY, dismissedStaleBuildKey\)/);
   assert.match(userName, /export const getStaleBuild = \(\) => staleBuild;/);

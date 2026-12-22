@@ -9,6 +9,11 @@ const skip = browserSkipReason({ pw, exe });
 const teams = ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })];
 const live = 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
 
+async function queueSummaryCount(panel) {
+  const summary = panel.getByText(/^\d+ items? in Direction queue$/);
+  return await summary.count() ? Number((await summary.first().textContent()).match(/^\d+/)[0]) : 0;
+}
+
 test("an existing project opens without a Setup Checklist in a fresh browser", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let statusRequests = 0;
@@ -148,7 +153,8 @@ test("phone Decide matches desktop and Try retries into an empty state", { timeo
     ]) {
       await panel.locator(`[data-row-type="${kind}"]`).getByText(ask, { exact: true }).waitFor();
     }
-    assert.equal(await panel.locator("[data-row-type]").count(), Number(count));
+    // Badge = rows + the Direction-queue summary count (one count source, ecdcbbb5).
+    assert.equal(await panel.locator("[data-row-type]").count() + await queueSummaryCount(panel), Number(count));
     await phone.getByRole("tab", { name: "Try", exact: true }).click();
     await phone.getByText("Playable results are unavailable.", { exact: false }).waitFor();
     digestFails = false;
@@ -161,8 +167,10 @@ test("phone Decide matches desktop and Try retries into an empty state", { timeo
     await page.goto(baseUrl + "/?demo=1&riff=1&focus=1&squad=vibesquad");
     await loaded;
     await decide.click();
-    await panel.getByText("No open decisions.", { exact: true }).waitFor();
-    assert.equal(await decide.locator(".shell-v2-decide-count").count(), 0);
+    // Demo agents still need attention, so the empty decision list gives way to the Direction-queue summary (BoringDecisionDesk queueSummary, ecdcbbb5/435646b4).
+    await panel.getByText(/^\d+ items? in Direction queue$/).waitFor();
+    assert.equal(await panel.locator("[data-row-type]").count(), 0);
+    assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), String(await queueSummaryCount(panel)));
   });
 });
 
@@ -202,6 +210,6 @@ test("phone Decide badge counts action decisions, other decisions, and pending p
     await proposals.getByText(pending.proposal.title, { exact: true }).waitFor();
     const rendered = await panel.locator("[data-row-type]").or(proposals).count();
     assert.equal(rendered, 3);
-    assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), String(rendered));
+    assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), String(rendered + await queueSummaryCount(panel)));
   });
 });
