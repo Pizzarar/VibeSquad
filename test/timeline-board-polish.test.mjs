@@ -72,9 +72,11 @@ test("2560x1440: the board lanes reach the bottom of the board area", { skip }, 
     const { page, context } = await board(openPage, baseUrl, 2560, 1440);
     const r = await page.evaluate(() => {
       const main = document.querySelector(".tb-main").getBoundingClientRect(), lanes = document.querySelector(".tb-lanes").getBoundingClientRect();
-      return { gap: main.bottom - lanes.bottom, bottom: lanes.bottom, vh: innerHeight };
+      return { gap: main.bottom - lanes.bottom, bottom: lanes.bottom, vh: innerHeight, radius: [...document.querySelectorAll(".tb-lane")].map(l => getComputedStyle(l).borderTopLeftRadius), pills: [...document.querySelectorAll('.tb-it[data-kind="run"]')].map(l => getComputedStyle(l).borderTopLeftRadius) };
     });
     assert.ok(r.gap <= 4, `lanes stop ${r.gap}px above the board bottom`);
+    assert.ok(r.radius.length > 0 && r.radius.every(v => v === "4px"), `lane cards keep their 4px rounded corners at 2560: ${r.radius}`);
+    assert.ok(r.pills.length > 0 && r.pills.every(v => v === "14px"), `running chips keep their 14px pill radius: ${r.pills}`);
     assert.ok(r.bottom > r.vh * 0.9, `lanes end at ${r.bottom} of ${r.vh}`);
     await context.close();
   });

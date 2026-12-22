@@ -158,3 +158,10 @@ button.tb-it[aria-pressed="true"] { outline: 2px solid var(--focus); outline-off
 /* Default Board: a Coming card title wraps to two lines so a trailing condition ("with quota left") is not cut. */
 .tb:not([data-filter="coming"]) .tb-coming .tb-it b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
 .tb-coming .tb-it { height: auto; }
+
+/* boring's flat reset (html[data-vibe="boring"] *) outranks a single-class radius, so the board restates its rounded shapes under the same prefix. */
+html[data-vibe="boring"] .tb-lane { border-radius: 4px; }
+html[data-vibe="boring"] .tb-it { border-radius: 4px; }
+html[data-vibe="boring"] .tb-it[data-kind="run"], html[data-vibe="boring"] .tb-it[data-kind="rev"],
+html[data-vibe="boring"] .tb-it[data-kind="noagent"], html[data-vibe="boring"] .tb-it[data-kind="stale"] { border-radius: 14px; }
+html[data-vibe="boring"] .tb-it[data-bucket="blocked"], html[data-vibe="boring"] .tb-it[data-kind="com"] { border-radius: 10px; }
