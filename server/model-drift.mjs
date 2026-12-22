@@ -191,14 +191,15 @@ export function needsYouFor(c) {
 const entryOf = (v) => (v && typeof v === "object" ? v : { at: String(v ?? ""), provider: null });
 const changeKey = (c) => `${c.kind === "workaround-ttl" ? c.id : c.id.toLowerCase()}|${c.kind}`;
 
-/** @param {{ probe?: () => Promise<any>, log?: (e: any) => void, queueResearch?: (ideas: string[]) => Promise<void>, now?: number, file?: string, rows?: any[], weekly?: boolean, researchDir?: string }} [o] */
-export async function runDriftCheck({ probe, log, queueResearch, now = Date.now(), file = driftStatePath(), rows, weekly = false, researchDir = RESEARCH_DIR } = {}) {
+/** @param {{ probe?: () => Promise<any>, log?: (e: any) => string | void, close?: (itemId: string, why: string) => void, queueResearch?: (ideas: string[]) => Promise<void>, now?: number, file?: string, rows?: any[], weekly?: boolean, researchDir?: string }} [o] */
+export async function runDriftCheck({ probe, log, close, queueResearch, now = Date.now(), file = driftStatePath(), rows, weekly = false, researchDir = RESEARCH_DIR } = {}) {
   let lists = {};
   try { lists = (await probe()) ?? {}; } catch { lists = {}; }
   const st = readDriftState(file);
   const allRows = rows ?? modelRows();
   const changes = diffRegistry({ rows, lists, now });
   const live = new Map(changes.map((c) => [changeKey(c), c]));
+  const cleared = new Set(); // idea-3426: needs-you item ids whose condition cleared this run
   for (const k of Object.keys(st.raised)) {
     const [id, kind] = [k.slice(0, k.lastIndexOf("|")), k.slice(k.lastIndexOf("|") + 1)];
     if (kind === "workaround-ttl") {
@@ -211,7 +212,17 @@ export async function runDriftCheck({ probe, log, queueResearch, now = Date.now(
     if (live.has(k) || !(kind === "retiring" || kind === "gone" || kind === "new" || kind === "new-on-sub")) continue;
     const prov = entryOf(st.raised[k]).provider ?? allRows.find((r) => r.id.toLowerCase() === id)?.provider;
     if (!prov) continue;
-    if (kind === "gone" ? goneVisible(lists[prov]) : lists[prov]?.loaded) delete st.raised[k];
+    if (kind === "gone" ? goneVisible(lists[prov]) : lists[prov]?.loaded) {
+      const itemId = entryOf(st.raised[k]).itemId; // legacy entries carry none: nothing to close
+      if (typeof itemId === "string" && itemId) cleared.add(itemId);
+      delete st.raised[k];
+    }
+  }
+  // a batched `new` card closes only once every id it listed has cleared
+  const stillRaised = new Set(Object.values(st.raised).map((v) => entryOf(v).itemId));
+  for (const itemId of cleared) {
+    if (stillRaised.has(itemId)) continue;
+    try { close?.(itemId, "the drift condition cleared"); } catch { /* closing is best effort */ }
   }
   for (const k of Object.keys(st.off)) {
     const still = changes.some((c) => c.kind === "gone" && c.id.toLowerCase() === k);
@@ -221,14 +232,14 @@ export async function runDriftCheck({ probe, log, queueResearch, now = Date.now(
   const raised = [];
   const research = [];
   const stamp = new Date(now).toISOString();
-  const mark = (c) => {
+  const mark = (c, itemId) => {
     const key = changeKey(c);
     if (c.kind === "workaround-ttl") {
       const { since, for: task } = c.row.workaround;
       st.raised[key] = { at: stamp, provider: c.provider, since, for: task };
     } else {
       if (!st.raised[key]) research.push(`${c.kind}: ${c.id} (${stamp.slice(0, 10)})`);
-      st.raised[key] = { at: stamp, provider: c.provider };
+      st.raised[key] = { at: stamp, provider: c.provider, ...(typeof itemId === "string" && itemId ? { itemId } : {}) };
     }
   };
   let replacements;
@@ -244,14 +255,13 @@ export async function runDriftCheck({ probe, log, queueResearch, now = Date.now(
       replacement = replacements.get(c.id.toLowerCase()) ?? replacements.get(c.row.workaround.for.toLowerCase());
     }
     const entry = needsYouFor({ ...c, replacement });
-    log(entry);
-    mark(c);
+    mark(c, log(entry));
     raised.push(entry);
   }
   for (const [provider, cs] of newBy) {
     const entry = needsYouFor({ kind: "new", provider, id: cs[0].id, ids: cs.map((x) => x.id) });
-    log(entry);
-    for (const c of cs) mark(c); // every id counts as sent (the card says "+N more" past the field limit)
+    const itemId = log(entry);
+    for (const c of cs) mark(c, itemId); // every id counts as sent (the card says "+N more" past the field limit)
     raised.push(entry);
   }
   // a run with a failed (or no) list does not count as done: retry in DRIFT_RETRY_MS, not next week

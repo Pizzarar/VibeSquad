@@ -176,6 +176,7 @@ import { isManagedScratchCheckout, gitCheckoutKind, gitDirsFs, readHeadFs, resol
 import type { GitDirs } from "../git-refs-fs.mjs";
 import { gitExecOffLoop } from "../git-spawn.mjs";
 import { driftDue, liveLists, runDriftCheck } from "../model-drift.mjs";
+import { logItemId } from "../decisions.mjs";
 import { checkPoolBudget } from "../provider-budget.mjs";
 import { probeModelLists } from "../providers-catalog.mjs";
 import { codexListedModels } from "../codex-models.mjs";
@@ -1363,6 +1364,7 @@ export interface LogEntry {
   refs: string[];
   reviewOverride?: Record<string, string>;
   verdict?: { reviewer: string; profile: string | null; line: string };
+  closes?: string[];
 }
 
 function logPath(team: string): string {
@@ -7584,7 +7586,13 @@ ${detail}` : text, refs: [d.setId] };
           file: driftCfg.file,
           weekly: !boot,
           probe: driftCfg.probe ?? (() => liveLists({ probeModelLists, codexListedModels })),
-          log: (entry: any) => appendLog(team, { agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", ...entry }),
+          log: (entry: any) => {
+            const full = { ts: new Date().toISOString(), agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", ...entry };
+            appendLog(team, full);
+            return logItemId(team, full);
+          },
+          // idea-3426: its asker closes its own card (decision entry with closes) once the drift condition clears
+          close: (itemId: string, why: string) => appendLog(team, { agent: "model-drift", lane: "model-agnostic-ops", type: "decision", text: `Model drift cleared: ${why}.`, closes: [itemId] }),
           queueResearch: async (ideas: string[]) => {
             try {
               const add = deps.queueInboxCard ?? ((body: any, scope: any) => addInboxCardsAsync(body, undefined, scope));
