@@ -6009,12 +6009,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (teamAsleep(where.team, where.lane, "lead")) return;
       const lead = await findLead(paseo, where.team, where.lane);
       if (!lead || lead.id === agent.id) return;
+      const text = `FAIL worker turn failed: ${agent.title || agent.id}${message ? ` (${message.slice(0, 200)})` : ""}`;
+      // Durable delivery first: the team log survives a lost in-memory wake (`vs log --since-me` recovers it). No append = no stamp.
+      try {
+        appendLog(where.team, { agent: String(agent.id), lane: where.lane, type: "done", text, refs: [String(agent.id)] });
+      } catch (e) {
+        log(`worker-failure log append failed for ${agent.id}: ${e}`);
+        return;
+      }
       queueWake(where.team, {
         ts: new Date().toISOString(),
         agent: String(agent.id),
         lane: where.lane,
         type: "done",
-        text: `FAIL worker turn failed: ${agent.title || agent.id}${message ? ` (${message.slice(0, 200)})` : ""}`,
+        text,
         refs: [String(agent.id)],
       });
       await deps.setLabels(agent.id, { [ERR_RELAYED_LABEL]: new Date().toISOString() }).catch((e: unknown) => log(`err-relayed marker failed for ${agent.id}: ${e}`));

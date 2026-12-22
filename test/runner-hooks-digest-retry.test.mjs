@@ -3,7 +3,7 @@
 import "./helpers/clean-env.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, appendFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, appendFileSync, rmSync, renameSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -619,4 +619,51 @@ test('idea-3140 Q1: a failed worker turn (no retry) wakes the live lane lead and
   const b = await run(false);
   assert.equal(b.sends.some((x) => /worker turn failed/.test(x.text)), false);
   assert.equal(b.stamped.some(([, l]) => l['vs.err-relayed']), false, 'no stamp without a lead');
+});
+
+// idea-3140 Q1 (Desk203 H1/L3/L2): the team log is the durable delivery; the stamp follows a successful append.
+const failRun = async (id, { message, labels = {}, role, breakLog = false, withLead = true } = {}) => {
+  const lead = { id: `rn-lead-${id}`, title: 'Lead', cwd: CWD, provider: 'claude', status: 'idle', archivedAt: null, labels: { team: 'vibesquad', lane: 'bug-chaser', role: 'lead' } };
+  const f = fakeRunner([], id, { workerFinal: null, extraAgents: withLead ? [lead] : [], workerLabels: labels, ...(role ? { workerRole: role } : {}) });
+  const stamped = [];
+  f.backend.updateAgent = async (aid, patch) => { stamped.push([aid, patch?.labels ?? {}]); };
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host);
+  const aside = `${LOG}.aside`;
+  if (breakLog) { if (existsSync(LOG)) renameSync(LOG, aside); mkdirSync(LOG, { recursive: true }); }
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(id), turnId: 't1', outcome: { kind: 'failed', error: { message } } });
+    await sleep(500);
+    return { sends: f.sends, stamped, lead };
+  } finally {
+    host.dispose();
+    if (breakLog) { rmSync(LOG, { recursive: true, force: true }); if (existsSync(aside)) renameSync(aside, LOG); }
+  }
+};
+const failEntries = (id) => teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(id) && /worker turn failed/.test(e.text));
+
+test('idea-3140 Q1: relay writes a team-log entry (recoverable via vs log --since-me) before the stamp', async () => {
+  const r = await failRun('rn-w-log-ok', { message: 'tool exploded: kaboom' });
+  const e = failEntries('rn-w-log-ok');
+  assert.equal(e.length, 1);
+  assert.match(e[0].text, /kaboom/);
+  assert.ok(r.stamped.some(([id, l]) => id === 'rn-w-log-ok' && l['vs.err-relayed']));
+});
+
+test('idea-3140 Q1: log append failure = no stamp (owner row stays)', async () => {
+  const r = await failRun('rn-w-log-bad', { message: 'tool exploded: nope', breakLog: true });
+  assert.equal(r.stamped.some(([, l]) => l['vs.err-relayed']), false);
+  assert.equal(r.sends.some((x) => /worker turn failed/.test(x.text)), false, 'no wake without a durable entry');
+});
+
+test('idea-3140 Q1: A4 transient retry does not relay or stamp', async () => {
+  const r = await failRun('rn-w-retry', { message: 'read tcp: ECONNRESET' });
+  assert.equal(failEntries('rn-w-retry').length, 0);
+  assert.equal(r.stamped.some(([, l]) => l['vs.err-relayed']), false);
+});
+
+test('idea-3140 Q1: a failed lead turn takes no worker relay path', async () => {
+  const r = await failRun('rn-lead-fail', { message: 'tool exploded: lead', labels: { role: 'lead' } });
+  assert.equal(failEntries('rn-lead-fail').length, 0);
+  assert.equal(r.stamped.some(([, l]) => l['vs.err-relayed']), false);
 });
