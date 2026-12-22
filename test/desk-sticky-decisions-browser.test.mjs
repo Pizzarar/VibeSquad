@@ -192,7 +192,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       }
       await active.getByTestId("decision-card-queue").first().waitFor();
       if (width <= 390) {
-        assert.equal(await active.getByTestId("boring-decision-bar").evaluate(el => getComputedStyle(el).position), "static");
+        assert.equal(await active.getByTestId("boring-decision-bar").count(), 0, "C1 r3: the rail is the only batch surface; embedded Direction has no batch bar");
         assert.equal(await active.getByRole("heading", { name: "Decisions", exact: true }).evaluate(el => getComputedStyle(el).whiteSpace), "nowrap");
       }
       const safeArea = await page.addStyleTag({ content: ".shell-v2-direction-body { padding-inline: 16px; padding-bottom: 20px; }" });

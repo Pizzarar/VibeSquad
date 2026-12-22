@@ -271,10 +271,10 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   @container (max-width: 300px) {
     .shell-v2-cockpit-grid .shell-v2-right-panels > section > header .shell-v2-right-scope { display: none; }
     .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 { flex: 0 0 auto; }
-    .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > a:not(.shell-v2-right-disclosure) { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > a:not(.shell-v2-right-disclosure) { flex: none; min-width: max-content; white-space: nowrap; }
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > header .shell-v2-right-scope { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > a:not(.shell-v2-right-disclosure) { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > a:not(.shell-v2-right-disclosure) { flex: none; min-width: max-content; white-space: nowrap; } /* "All projects" always has room for its full label; the scope gives way first */
   .shell-v2-cockpit-grid .shell-v2-right-chat-panel > header > h2 { flex: none; white-space: nowrap; }
   .shell-v2-cockpit-grid .shell-v2-right-chat-panel > header > .shell-v2-right-chat-lanes { flex: 1 1 0; }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"],
@@ -328,6 +328,10 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   /* A long answer takes at most three lines (its full text stays in the tooltip), so on a narrow rail the last answer and None of these stay in reach. */
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice {
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden;
+  }
+  /* Keyboard focus (or hover) shows the whole option, so its full text is readable before it is submitted. */
+  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice:is(:focus, :focus-visible, :hover) {
+    display: block; -webkit-line-clamp: unset; line-clamp: unset; overflow: visible; white-space: normal; height: auto;
   }
   /* Long options or a long queue scroll inside Needs you; the open decision's reply box sticks to the bottom of that list so it stays reachable without scrolling the rail. */
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-reply {

@@ -189,7 +189,7 @@ export function InboxChatDecisions({ member, onChange }: {
   return null;
 }
 
-export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount, logDecisions, chat }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[]; chat?: { offers: readonly ChatDecisionState[]; render: (offer: ChatDecisionState, agentId: string) => React.ReactNode } }) {
+export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, hideEmpty = false, decisionCount, logDecisions, chat }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; hideEmpty?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[]; chat?: { offers: readonly ChatDecisionState[]; render: (offer: ChatDecisionState, agentId: string) => React.ReactNode } }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
@@ -270,7 +270,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
         <kbd className="boring-kbd" title="Open the top NEEDS YOU agent">Ctrl+J</kbd>
       </div>
       {err && <div className="boring-needs-err" role="alert">{err}</div>}
-      {count === 0 ? (
+      {count === 0 ? (hideEmpty ? null :
         <>{showVignette && <span className="shell-v2-slot-vignette" data-weird-slot="vignette" aria-hidden="true" />}<p className="boring-muted" data-testid="boring-needs-you-empty">All clear. Nobody needs you.</p></>
       ) : rows.length > 0 && (
         <ul className="boring-needs-rows">

@@ -2709,7 +2709,7 @@ export function BoringDecisionDesk({
       </section>}
 
       {/* 4. Sticky batch Send bar with 5s Undo */}
-      <footer className="boring-decision-bar" data-testid="boring-decision-bar">
+      {!answerInRail && <footer className="boring-decision-bar" data-testid="boring-decision-bar">
         <div className="boring-decision-bar-status" role="status" aria-live="polite">
           {pending ? (
             <span className="boring-decision-undo-msg" data-testid="boring-decision-undo-msg">
@@ -2823,7 +2823,7 @@ export function BoringDecisionDesk({
             </>
           )}
         </div>
-      </footer>
+      </footer>}
     </div>
   );
 }
