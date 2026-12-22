@@ -200,8 +200,6 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const [summaryPath, setSummaryPath] = useState<string>("");
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summarySaving, setSummarySaving] = useState(false);
-  const [inboxPopoverOpen, setInboxPopoverOpen] = useState(false);
-  const [inboxDumpText, setInboxDumpText] = useState("");
   const [inboxParking, setInboxParking] = useState(false);
   const [inboxToast, setInboxToast] = useState("");
   const feedbackKey = `vs.restart-feedback.${agent.id}`;
@@ -684,10 +682,6 @@ ${draft}`);
         });
         setInboxToast(res.summary);
         if (fromComposer) clearDraft();
-        else {
-          setInboxDumpText("");
-          setInboxPopoverOpen(false);
-        }
         setTimeout(() => setInboxToast(""), 4500);
       } catch (err) {
         alert(`Park in Inbox failed: ${err}`);
@@ -780,13 +774,7 @@ ${draft}`);
           onSuccessor={onSuccessor}
           toggleSummary={toggleSummary}
           summaryOpen={summaryOpen}
-          setInboxPopoverOpen={setInboxPopoverOpen}
-          inboxPopoverOpen={inboxPopoverOpen}
-          inboxDumpText={inboxDumpText}
-          setInboxDumpText={setInboxDumpText}
-          inboxParking={inboxParking}
           inboxToast={inboxToast}
-          parkToInbox={parkToInbox}
           summaryText={summaryText}
           setSummaryText={setSummaryText}
           summaryPath={summaryPath}
@@ -848,13 +836,7 @@ ${draft}`);
         summaryLoading={summaryLoading}
         summarySaving={summarySaving}
         saveSummary={saveSummary}
-        inboxPopoverOpen={inboxPopoverOpen}
-        setInboxPopoverOpen={setInboxPopoverOpen}
-        inboxDumpText={inboxDumpText}
-        setInboxDumpText={setInboxDumpText}
-        inboxParking={inboxParking}
         inboxToast={inboxToast}
-        parkToInbox={parkToInbox}
         restartedFrom={restartedFrom}
         feedbackDismissed={feedbackDismissed}
         onFeedback={onFeedback}
@@ -931,7 +913,6 @@ ${draft}`);
         onSend={send}
         onInterrupt={sendInterrupt}
         onParkToInbox={parkToInbox}
-        onToggleInboxPopover={() => setInboxPopoverOpen((v) => !v)}
         queuedItems={queuedItems}
         onSendQueuedNow={() => void sendQueuedNow()}
         onCancelQueued={cancelQueued}

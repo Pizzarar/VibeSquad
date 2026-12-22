@@ -395,7 +395,7 @@ export const skyExit = (_open: SkyOpen): SkyOpen => null;
 /** The Overlord going away (closed, killed) while its chat is open drops back to rest; an open RiffBot with no chat agent too. */
 export const skyEffectiveOpen = (open: SkyOpen, can: SkyCan): SkyOpen => (open && can[open] ? open : null);
 /** Open popovers/dialogs that own Esc before the sky does. */
-export const SKY_ESC_POPOVER_SELECTOR = ".modal-back, [role='dialog'], [role='menu'], [role='listbox'], .composer-menu, .attn-pop, .pin-menu-list, .drawer-config-menu[open], .drawer-features-menu, .drawer-sandbox-panel, .brainstorm-inbox-popover";
+export const SKY_ESC_POPOVER_SELECTOR = ".modal-back, [role='dialog'], [role='menu'], [role='listbox'], .composer-menu, .attn-pop, .pin-menu-list, .drawer-config-menu[open], .drawer-features-menu, .drawer-sandbox-panel";
 /** Portalled sky-owned surfaces (portal targets with data-sky-owner, compact header, and config popover) that must not trigger outside-close on pointerdown. */
 export const SKY_OWNER_SELECTOR = "[data-sky-owner], .drawer-head-compact, .drawer-config-popover";
 /** Anything that owns Esc / outside clicks before the sky does: modals, menus, the composer's slash/mention menus, the needs-you popover, header popovers, and [data-sky-owner] portal targets. */
