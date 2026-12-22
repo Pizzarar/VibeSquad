@@ -439,6 +439,8 @@ html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-st
   > button:hover { background: var(--surface-3); color: var(--text); }
 }
 
+.shell-v2-right-chat .composer-menu[data-testid="composer-slash-menu"] { align-items: stretch; text-align: left; }
+.shell-v2-right-chat .composer-menu-item { text-align: left; justify-content: flex-start; }
 .one-chat-verb-hint { color: var(--muted); }
 .one-chat-verb-hint > span { margin-inline-start: 6px; }
 
