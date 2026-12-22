@@ -612,7 +612,7 @@ test("laneBlocked and laneBlockedTotal: listed once, unlisted part as blockedMor
 });
 
 // ---- T2b board, in a real browser ----
-const boardInit = (extra = "") => `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");${extra}`;
+const boardInit = (extra = "") => `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v2", "board");${extra}`;
 const boardStatus = {
   projects: { vibesquad: { waveNumber: 3, kickoffCount: 3 } },
   work: [
@@ -1190,7 +1190,7 @@ test("R4: axis heading names live and finished work; Promise tiles show in full 
         assert.equal(await board.locator(".tb-axis span").first().evaluate(el => el.getClientRects()[0].height < 2 * parseFloat(getComputedStyle(el).lineHeight || "16")), true, "axis heading does not wrap");
         const clippedTitles = await board.evaluate(root => [...root.querySelectorAll(".tb-coming .tb-it b")].filter(el => /quota left/.test(el.textContent) && (el.scrollHeight > el.clientHeight + 1 || getComputedStyle(el).textOverflow === "ellipsis" && el.scrollWidth > el.clientWidth + 1)).map(el => el.textContent));
         assert.deepEqual(clippedTitles, [], "the Honor-manual-picks Coming title shows its condition (wraps to two lines)");
-        assert.ok(await board.locator(".tb-coming .tb-it b", { hasText: "quota left" }).count() > 0, "that Coming card is on the default Board");
+        assert.ok(await board.locator(".tb-coming .tb-it b", { hasText: "quota left" }).count() > 0, "that Coming card is on the Board (picked; Features is the default since idea-3140)");
       }
       const tiles = page.locator(".shell-v2-tile");
       if (await tiles.count()) {

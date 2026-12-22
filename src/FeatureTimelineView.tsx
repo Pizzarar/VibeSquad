@@ -18,10 +18,11 @@ const STATE_LABEL: Record<WorkState, string> = { running: "Now", "needs-owner": 
 const STATE_KIND: Record<WorkState, string> = { running: "run", "needs-owner": "needs", errored: "err", idle: "idle", done: "done", unknown: "unknown" };
 const SOURCE_LABEL: Record<ComingRow["source"], string> = { promise: "Promise", work: "Work", proposal: "Proposal", laneNext: "Next up" };
 
-/** Answerable copies other surfaces render on the same page, by needs-you id. Order: right stack first, then the Decision desk. */
+/** Answerable copies other surfaces render on the same page, by ask id (needs-you id or agent id). Right stack first, then the Decision desk. */
 export function answerTargetSelectors(id: string): string[] {
   const esc = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, "\\$&");
-  return [`[data-need-id="${esc}"]`, `#boring-decision-card-${esc}`];
+  // An agent's ask: the right stack keys it "attention:<agentId>"; a Decision desk item uses its own id.
+  return [`[data-need-id="${esc}"]`, `[data-need-id="attention:${esc}"]`, `#boring-decision-card-${esc}`];
 }
 function findAnswerTarget(id: string, own: Element | null): HTMLElement | null {
   for (const sel of answerTargetSelectors(id)) {
@@ -231,10 +232,10 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
               const n = quietByState(s as WorkState);
               return n ? <span key={s}>{g} {label} {n}</span> : null;
             })}{!known && <span>last known</span>}</div>
-            <ul className="fx-qlist" id="fx-quiet-list">{quiet.map(row => <li key={row.key}>
+            <ul className="fx-qlist" id="fx-quiet-list">{quiet.map(row => <li key={row.key} data-coded={row.reasonCode ? true : undefined}>
               <button type="button" className="fx-qi" aria-pressed={selectedKey === row.key} title={[row.name, STATE_LABEL[row.state], row.reasonCode ? `${row.reasonCode} · ${explainCode(row.reasonCode)}` : row.reason].filter(Boolean).join(" · ")}
                 onClick={() => onSelect(selectedKey === row.key ? null : row.key)}><i aria-hidden="true">{QUIET_GLYPH[row.state]}</i>{row.name}
-                {row.reasonCode && <code className="fx-qcode">{row.reasonCode}</code>}</button>
+                {row.reasonCode && <><code className="fx-qcode">{row.reasonCode}</code><span className="fx-qwhy">{explainCode(row.reasonCode)}</span></>}</button>
             </li>)}</ul>
           </>}
         </div>

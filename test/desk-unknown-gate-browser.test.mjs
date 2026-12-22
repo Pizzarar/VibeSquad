@@ -52,7 +52,7 @@ async function visit(t, { sched, link, width, height, asks = 0, url = "/?team=vi
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");${extraInit}
+      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.timeline.view.v2","board");${extraInit}
         window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen(); ${JSON.stringify(events)}.forEach(e => this.onmessage({data:JSON.stringify(e)})); this.onmessage({data:JSON.stringify({kind:"roster",agents:[${JSON.stringify(agent)}]})});},0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", r => r.fulfill({ json: { teams, folders: [] } })],
@@ -181,7 +181,7 @@ for (const s of SURFACES) {
 // desk105: Waves view, blocked tile colour, build-flow node labels and the selected-card label under unknown.
 const hueOf = css => { const m = css.match(/[\d.]+/g).map(Number); const [r, g, b] = m; const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn; if (!d) return [0, 0];
   const h = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; return [((h * 60) + 360) % 360, d / mx]; };
-const WAVES = 'localStorage.setItem("vs.timeline.view.v1","waves");';
+const WAVES = 'localStorage.setItem("vs.timeline.view.v2","waves");';
 for (const cond of CONDITIONS) {
   test(`unknown gate: ${cond.name}: Waves view pulse and selected card say unknown, never Nothing building or plain Blocked`, { skip, timeout: 90_000 }, async t => {
     await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
