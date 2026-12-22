@@ -73,7 +73,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     });
 
     const chat = page.getByRole("region", { name: "Overlord chat" });
-    const needs = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" });
+    const needs = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Decisions" });
     const stack = chat.getByTestId("decision-sticky-stack");
     const count = stack.getByTestId("decision-sticky-count");
     const toggle = stack.getByTestId("decision-sticky-toggle");
@@ -139,7 +139,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     assert.equal(await toggle.getAttribute("aria-expanded"), "false");
     assert.ok(await count.isVisible());
     assert.equal(await cards.first().isVisible(), false);
-    await chat.getByRole("button", { name: "Hide chat" }).click();
+    await chat.getByRole("button", { name: "Minimize chat" }).click();
     await mirrors.getByText("Older choice").click();
     assert.equal(await toggle.getAttribute("aria-expanded"), "true");
     assert.ok(await cards.last().evaluate(el => el.parentElement === document.activeElement));

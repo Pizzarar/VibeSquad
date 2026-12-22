@@ -2263,6 +2263,7 @@ export function BoringDecisionDesk({
       {attention}
       <header className="boring-decision-head">
         <span className="boring-decision-sub" title="Open decisions = shown in the feed here + off-screen items below">
+          <span className="boring-decision-sub-label">Decisions · </span>
           <span data-testid="boring-decision-summary">
             {summaryText}
           </span>

@@ -54,6 +54,43 @@ export function skyZonesFor(view: TeamView | null | undefined): SkyZones {
   return { hub, riffbot: zoneOf("riffbot", riffbot, dormant), overlord: overlordZone };
 }
 
+/** The chat for "All projects": the hub project's Overlord only. Never another project's Overlord, so a message never reaches an agent the panel does not name. */
+export function hubOverlordView(views: readonly TeamView[]): TeamView | undefined {
+  return views.find(view => view.team.id.toLowerCase() === "vibesquad" && skyZonesFor(view).overlord.member?.agent);
+}
+
+/** Who the right-stack chat talks to. `label` is the exact recipient line shown to the owner; `agent.id` is the only POST target. */
+export type RightChatTarget =
+  | { kind: "project-overlord" | "hub-overlord" | "lane-lead" | "any-lead"; agent: Member["agent"]; view: TeamView; label: string; note: string | null }
+  | { kind: "none"; agent: null; view: undefined; label: string; note: string };
+
+const liveLead = (member: Member | null | undefined) => (member && member.agent.status !== "closed" && !member.agent.archivedAt ? member : null);
+
+/** Best live chat for the right stack: the project's Overlord, else the hub Overlord, else (hub down) the project's lane lead, else any live lead. The recipient is always named, never silently rerouted. */
+export function resolveRightChatTarget(views: readonly TeamView[], projectId: string | null): RightChatTarget {
+  const projectView = projectId === null ? undefined : views.find(v => v.team.id.toLowerCase() === projectId.toLowerCase());
+  const projectOverlord = projectView && skyZonesFor(projectView).overlord.member?.agent;
+  const hubView = hubOverlordView(views);
+  const hubAgent = hubView && skyZonesFor(hubView).overlord.member?.agent;
+  if (projectView && projectOverlord) return { kind: "project-overlord", agent: projectOverlord, view: projectView, label: "Overlord", note: null };
+  if (hubView && hubAgent) {
+    return { kind: "hub-overlord", agent: hubAgent, view: hubView, label: "hub Overlord", note: projectView ? "this project has none" : null };
+  }
+  const gone = "hub Overlord isn't running";
+  const leadsIn = (view: TeamView) => view.lanes.flatMap(l => {
+    const lead = liveLead(l.lead);
+    return lead ? [{ lead, lane: l.lane.name || l.lane.id, view }] : [];
+  });
+  const pick = projectView && leadsIn(projectView)[0] || views.flatMap(leadsIn)[0];
+  if (pick) {
+    return {
+      kind: projectView && pick.view === projectView ? "lane-lead" : "any-lead",
+      agent: pick.lead.agent, view: pick.view, label: `${pick.lane} Lead · ${pick.view.team.name || pick.view.team.id}`, note: gone,
+    };
+  }
+  return { kind: "none", agent: null, view: undefined, label: "nobody", note: gone };
+}
+
 /** The slice of a profile the Overlord spawn needs (src/profiles.ts Profile satisfies it). */
 export type OverlordProfile = {
   name: string;

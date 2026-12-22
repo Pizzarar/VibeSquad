@@ -45,7 +45,8 @@ import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
-import { cockpitTrack, slotStateLabel, trackMode, exploringLanes, parseExploringLaneKey, resolveSelectedWork, spendSummary } from "./shellV2Logic";
+import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
+import { cockpitTrack, slotStateLabel, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, spendSummary } from "./shellV2Logic";
 import { explorationStages, liveLaneState } from "./ShellV2PromiseTrack";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
@@ -539,6 +540,8 @@ type Props = {
   /** Resolves to the new Overlord id (or undefined on a failed spawn) so the split's right card can open it in the right pane. */
   onSpinUpOverlord: (view: TeamView) => void | Promise<string | undefined>;
   overlordBusy?: boolean;
+  /** Message of the last failed Overlord start, shown with Retry in the shell v2 fallback chat. */
+  overlordError?: { squadId: string; message: string } | null;
   onAddBuddy: () => void;
   onNewSquad: () => void;
   onSettings: () => void;
@@ -553,7 +556,7 @@ type Props = {
 };
 
 
-export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanFlip = false, ownerCanLeave = false, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
+export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanFlip = false, ownerCanLeave = false, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, overlordError = null, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
   // U1: a reload / shared link restores the screen its URL names: an empty Desk slot card (?slot=) or an Overview sub-tab (?tab=).
   const [url0] = useState(() => (typeof location === "undefined" ? null : parseUrlState(location.search)));
   // U1 r2 (Review-Gemini Major 1/2): the URL's ?slot= / ?tab= name a screen of the URL's team only. Mounting on another view (a cold
@@ -1323,7 +1326,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   };
   const portfolioAttention = withoutDecisionAskers(decisionScope.portfolioItems);
   const pendingAttention = portfolioAttention.filter(({ item }) => isCountedAttention(item));
-  const decideCount = pendingAttention.length + decisionScope.portfolioItems.length;
+  const publishedAttention = usePublishedAttention();
+  const localDecideCount = pendingAttention.length + decisionScope.portfolioItems.length;
+  const decideCount = shellV2 ? decideBadgeCount(publishedAttention, shellProject?.id ?? null, localDecideCount) : localDecideCount;
   // B13b: the living sky reacts to Squad state; an asleep project is always idle.
   // Shell v2 (U3): a frame over the same state. Flipping it only changes what is drawn around the workspace.
   const shellLaneId = mode === "chat" && sel.laneId && !sel.laneId.startsWith("_") ? sel.laneId : null;
@@ -1461,9 +1466,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           if (currentConv && view) openLane(view, currentConv);
           else if (selectedLaneId === "_bugs") pickBugs();
         }}
-        spend={shellV2 ? (owner ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : null) : undefined}
+        spend={shellV2 ? (owner ? (hasRecordedSpend(schedulerFeed.status, shellProject?.id ?? null) ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : undefined) : null) : undefined}
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />}
-      {shellV2 && <BoringShellV2 openAttention={openNeedsYou} project={shellProject} projectViews={allViews} projectFolders={folders} projectLogs={projectLogs} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
+      {shellV2 && <BoringShellV2 openAttention={openNeedsYou} onStartOverlord={ownerCanEdit ? onSpinUpOverlord : undefined} overlordBusy={overlordBusy} overlordError={overlordError} onDecide={() => { setDecisionProject(null); setMode("decisions"); }} project={shellProject} projectViews={allViews} projectFolders={folders} projectLogs={projectLogs} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
         onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings} onSuccessor={onSuccessor}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam

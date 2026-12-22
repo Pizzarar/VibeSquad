@@ -27,7 +27,7 @@ test("Build uses the new grid while station takeovers preserve the track and cha
     });
     const grid = page.getByTestId("shell-v2-cockpit-grid");
     const header = page.locator(".shell-v2-header");
-    await header.getByTestId("shell-v2-ship-wave").waitFor();
+    assert.equal(await header.getByTestId("shell-v2-ship-wave").count(), 0);
     assert.equal(await header.getByText(/^(Stations|Navigate|Back to Classic|Revert One Chat.*)$/).count(), 0);
     await header.getByText("Wave 3", { exact: true }).waitFor();
     await header.getByRole("switch", { checked: true }).waitFor();

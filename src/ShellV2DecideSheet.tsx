@@ -34,7 +34,7 @@ export function ShellV2DecideSheet({ count, children, queueOnly, projectId, onOp
   const close = () => setOpen(false);
   return <>
     <button type="button" className="shell-v2-link" ref={trigger} aria-haspopup="dialog" aria-expanded={open}
-      data-testid="shell-v2-decide-open" onClick={() => setOpen(true)}>
+      data-testid="shell-v2-decide-open" title={`${count} open across all projects`} onClick={() => setOpen(true)}>
       Decide{count > 0 && <span className="shell-v2-decide-count">{count}</span>}
     </button>
     {open && createPortal(

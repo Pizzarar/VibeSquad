@@ -86,7 +86,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.equal(await grid.getByTestId("shell-v2-track").count(), 0);
     assert.equal(await grid.getByTestId("shell-v2-inspector").count(), 0);
     assert.equal(await grid.getByTestId("shell-v2-try-monitor").count(), 0);
-    assert.equal(await chat.getByRole("region", { name: "Needs you" }).count(), 0);
+    assert.equal(await chat.getByRole("region", { name: "Decisions" }).count(), 0);
     assert.equal(await chat.locator('section[aria-label="Bugs hits"]').isVisible(), false);
     assert.doesNotMatch(await overview.innerText(), /Backlog|Usage|Settings|raw log/i);
 

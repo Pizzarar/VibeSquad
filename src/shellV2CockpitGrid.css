@@ -451,9 +451,12 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
   .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-cockpit-center { grid-area: 2 / 2; overflow: visible; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack { grid-area: 3 / 2; overflow: auto; }
   .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle { display: block; font-size: 0; }
-  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle::after { content: "Overlord chat"; font-size: 13px; }
+  .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle::after { content: attr(data-chat-label); font-size: 13px; }
   html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) > .shell-v2-right-stack { grid-column: 2 / -1; }
   .shell-v2-cockpit-center > .shell-v2-station-panel { min-height: 55dvh; }
+  /* Desk shellv2 r4 m1: the stacked page scrolls, but the chat slot stays pinned at the bottom so a composer is in view on arrival. */
+  html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack,
+  html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) > .shell-v2-right-stack { position: sticky; bottom: 0; z-index: 3; align-self: end; height: fit-content; max-height: 45dvh; background: var(--surface-0); }
 }
 
 @media (max-width: 767px) {
