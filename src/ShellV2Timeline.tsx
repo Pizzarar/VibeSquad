@@ -7,7 +7,7 @@ import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
 import { dedupedLoader, listenTabReturn } from "./tabReturn";
 import { FIRST_LOAD_MS, asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
-import { getDraft, setDraft } from "./drafts";
+import { prefillOverlordChat } from "./prefillOverlordChat";
 import { openAgent } from "./panes";
 import { ApprovalDialog, usePendingPromises } from "./ShellV2PromiseTrack";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
@@ -647,22 +647,10 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const selectSpace = (id: string) => setSelection(current => current.kind === "space" && same(current.id, id) ? { kind: "project" } : { kind: "space", id });
   const contextName = selectedCard?.title ?? selectedSpace?.name ?? view?.team.name ?? project;
   const contextPrompt = (question: string) => `${question}\n\nTimeline context: ${contextName} (${view?.team.name ?? project}).`;
-  /** Prefill the right-side One Chat with context and put the cursor there. Never sends. */
   const askAbout = (context: string) => {
     if (!overlord) return;
-    const key = `${overlord.id}:draft`;
-    const draft = getDraft(key);
-    setDraft(key, draft.trim() ? `${draft}\n${context}` : context);
+    prefillOverlordChat(overlord.id, context);
     setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
-    const started = Date.now();
-    const tick = () => {
-      // The docked right-hand chat (where the Overlord draft lives), or the agent's own pane when it is open.
-      const box = document.querySelector<HTMLTextAreaElement>(`.pane-slot[data-agent="${CSS.escape(overlord.id)}"] .composer textarea`)
-        ?? document.querySelector<HTMLTextAreaElement>(".shell-v2-right-chat-panel .composer textarea");
-      if (box && box.offsetParent !== null) { box.focus({ preventScroll: true }); return; }
-      if (Date.now() - started < 1500) window.setTimeout(tick, 50);
-    };
-    tick();
   };
   const askAboutBoard = (pick: NonNullable<BoardSelection>) => askAbout(itemContext(pick.item, pick.laneName, view?.team.name ?? project, Date.now()));
   const askAboutSelection = () => askAbout(`${contextPrompt("")}\n`);

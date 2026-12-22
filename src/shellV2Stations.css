@@ -63,24 +63,21 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
 }
 .shell-v2-station-header,
 .shell-v2-station-actions,
-.shell-v2-station-menu,
-.shell-v2-station-hit {
+.shell-v2-station-menu {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
 }
 .shell-v2-station-header,
-.shell-v2-station-menu,
-.shell-v2-station-hit {
+.shell-v2-station-menu {
   padding: 6px 8px;
 }
 .shell-v2-station-header,
 .shell-v2-station-menu,
 .shell-v2-station-for { border-bottom: 1px solid var(--border); }
 .shell-v2-station-actions { margin-inline-start: auto; }
-.shell-v2-station-panel :is(.shell-v2-station-actions, .shell-v2-station-menu, .shell-v2-station-hit) button,
-.shell-v2-station-hit input {
+.shell-v2-station-panel :is(.shell-v2-station-actions, .shell-v2-station-menu) button {
   min-height: 32px;
   border: 1px solid var(--border-strong);
   border-radius: 4px;
@@ -89,8 +86,8 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
   color: var(--text-1);
   font: inherit;
 }
-.shell-v2-station-panel :is(.shell-v2-station-actions, .shell-v2-station-menu, .shell-v2-station-hit) button:not(:disabled) { cursor: pointer; }
-.shell-v2-station-panel :is(.shell-v2-station-actions, .shell-v2-station-menu, .shell-v2-station-hit) button:disabled { opacity: .55; }
+.shell-v2-station-panel :is(.shell-v2-station-actions, .shell-v2-station-menu) button:not(:disabled) { cursor: pointer; }
+.shell-v2-station-panel :is(.shell-v2-station-actions, .shell-v2-station-menu) button:disabled { opacity: .55; }
 .shell-v2-station-badge,
 .shell-v2-station-agent,
 .shell-v2-station-for { color: var(--text-2); font-size: var(--t-small); }
@@ -229,16 +226,6 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
   margin: 6px 0 0;
   padding-left: 18px;
 }
-
-.shell-v2-station-hit { border-top: 1px solid var(--border); }
-.shell-v2-station-hit > span {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--st-err);
-}
-.shell-v2-station-hit input { flex: 1 1 160px; min-width: 0; }
 
 @media (max-height: 780px) {
   html[data-vibe="boring"] .boring-app[data-shell="v2"] > .boring-main:has(> .shell-v2-workspace) > .boring-topbar {

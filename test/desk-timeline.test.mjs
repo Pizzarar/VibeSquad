@@ -28,6 +28,7 @@ async function loadTimelineModule() {
     "./boringBusts": moduleUrl('export const bustUrl = role => `/ui/busts/${role}.png`;'),
     "./demoFlag": moduleUrl("export const DEMO = false;"),
     "./drafts": moduleUrl("export const clearDraft = () => {}, getDraft = () => '', setDraft = () => {};"),
+    "./prefillOverlordChat": moduleUrl("export const prefillOverlordChat = () => {};"),
     "./panes": moduleUrl("export const openAgent = () => {};"),
     "./paseo": moduleUrl("export const sendMessage = async () => {};"),
     "./ShellV2PromiseTrack": moduleUrl("export const ApprovalDialog = () => null, usePendingPromises = () => ({ rows: [] });"),

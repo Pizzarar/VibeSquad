@@ -72,10 +72,9 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     }
     await panel.getByRole("button", { name: "Pin a hit" }).click();
     await panel.getByRole("heading", { name: "Concept: coming later" }).click();
-    await panel.getByText("Looking at Concept: coming later").waitFor();
-    await panel.getByRole("button", { name: "Looks wrong" }).click();
-    assert.equal(await panel.getByRole("textbox").inputValue(), "Looks wrong");
-    assert.equal(await panel.getByRole("button", { name: "Send hit" }).isDisabled(), true);
+    // The station hit bar is gone: the only chat is the right-side One Chat.
+    assert.equal(await panel.getByRole("textbox").count(), 0);
+    assert.equal(await panel.getByRole("button", { name: /Send hit|Looks wrong|Tell Bugs/ }).count(), 0);
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "detached" });
     const tryTab = strip.getByRole("button", { name: "Try", exact: true });
@@ -91,7 +90,7 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.goto(baseUrl + "/?demo=1&riff=1&focus=1&agent=wireframe%3Amock%3Aartifact-1");
     try {
-      await panel.getByText("Looking at Mock artifact-1").waitFor();
+      await panel.waitFor();
       assert.equal(new URL(page.url()).searchParams.get("agent"), "wireframe:mock:artifact-1");
     } catch (error) {
       t.diagnostic(JSON.stringify({ url: page.url(), selected: await strip.locator("[aria-pressed=true]").allTextContents(),
