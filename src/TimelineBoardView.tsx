@@ -38,6 +38,7 @@ function ItemBar({ item, lane, now, selected, onSelect }: { item: BoardItem; lan
   return <button type="button" className="tb-it" data-kind={kind} data-bucket={item.bucket} data-needs={needsOwner(item) || undefined} data-item={item.key} aria-pressed={selected}
     title={clip(`${full} (${lane.name})`)} onClick={onSelect}>
     <span className="tb-hd">
+      {kind === "run" || kind === "rev" ? <WorkingSignal running={1} marker="dot" className="tb-dot" testId="board-row-working-signal" /> : null}
       {item.bucket === "blocked" && <span className="tb-glyph" aria-hidden="true">⛔</span>}
       {tag && <em>{tag}</em>}
       <b>{item.title}</b>
@@ -73,7 +74,7 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle }: {
     <FoldControl hidden={hidden} noAgent={noAgent} expanded={open.has(side)} noun={noun} onToggle={() => onToggle(side)} />;
   return <div className="tb-lane" data-lane={lane.laneId} data-urgent={needs || undefined} data-has-blocked={lane.blocked.length > 0 || lane.blockedMore > 0 || undefined}>
     <div className="tb-name" title={`${lane.name}${lane.laneId === NO_LANE_ID ? "" : ` · @${lane.laneId}`}${lane.hidden ? " · hidden lane" : ""}`}>
-      <WorkingSignal running={new Set(lane.active.flatMap(i => i.agentId ? [i.agentId] : [])).size} testId="board-row-working-signal" /><b>{lane.name}</b>{lane.laneId !== NO_LANE_ID && <code>@{lane.laneId}</code>}
+      <b>{lane.name}</b>{lane.laneId !== NO_LANE_ID && <code>@{lane.laneId}</code>}
       {lane.hidden ? <small>hidden lane</small> : !lane.inRoster && lane.laneId !== NO_LANE_ID && <small>not in roster</small>}
     </div>
     <div className="tb-left">
