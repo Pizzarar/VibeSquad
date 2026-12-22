@@ -14,6 +14,12 @@ import { openAgent } from "./panes";
 export type FeatureList = "now" | "needs" | "coming" | "done";
 export const FEATURE_LISTS: readonly FeatureList[] = ["now", "needs", "coming", "done"];
 const LIST_LABEL: Record<FeatureList, string> = { now: "Now", needs: "Needs you", coming: "Coming", done: "Done" };
+/** Tile labels. The Needs-you tile counts features waiting on an answer; the top bar and the right stack count every open ask
+ *  (decisions, permissions, ideas not tied to a feature), so the tile names what it counts to keep the two numbers from reading as a bug. */
+const TILE_LABEL: Record<FeatureList, string> = { ...LIST_LABEL, needs: "Features need you" };
+const TILE_TITLE: Partial<Record<FeatureList, string>> = {
+  needs: "Features waiting on your answer. The Needs you count in the top bar counts every open ask, including ones not tied to a feature.",
+};
 const STATE_LABEL: Record<WorkState, string> = { running: "Now", "needs-owner": "Needs you", errored: "Errored", idle: "Idle", done: "Done", unknown: "Status unknown" };
 const STATE_KIND: Record<WorkState, string> = { running: "run", "needs-owner": "needs", errored: "err", idle: "idle", done: "done", unknown: "unknown" };
 const SOURCE_LABEL: Record<ComingRow["source"], string> = { promise: "Promise", work: "Work", proposal: "Proposal", laneNext: "Next up" };
@@ -98,17 +104,23 @@ function ReasonLine({ row, live }: { row: FeatureRow; live: boolean }) {
 function FeatureRowView({ row, live, clockNow, selected, onSelect, canJump, onJump }: {
   row: FeatureRow; live: boolean; clockNow: number; selected: boolean; onSelect: () => void; canJump: boolean; onJump: () => void;
 }) {
-  const kind = STATE_KIND[row.state];
-  const pill = !live ? row.state === "running" || row.state === "unknown" ? "Status unknown" : `last known: ${STATE_LABEL[row.state]}` : STATE_LABEL[row.state];
+  const kind = row.stopped ? "stop" : STATE_KIND[row.state];
+  const label = row.stopped ? "Stopped" : STATE_LABEL[row.state];
+  const pill = !live ? row.state === "running" || row.state === "unknown" ? "Status unknown" : `last known: ${label}` : label;
   const clock = row.tool && live ? toolClock(row.tool.since, clockNow) : null;
   const n = row.agentIds.length;
   const agents = n ? `${n} ${n === 1 ? "agent" : "agents"}` : row.state === "running" ? "no agent confirmed" : "no agent running";
-  return <div className="fx-row" data-st={kind} data-unknown={!live || undefined} data-selected={selected || undefined} data-feature={row.key} data-testid="fx-row">
+  // The dismiss record holds the agent's lastError; the logic falls back to the bare word "error" when none was recorded.
+  const errRaw = row.state === "errored" && !row.reason && !row.reasonCode ? row.dismissAgent?.reason?.trim() ?? "" : "";
+  const errText = !errRaw ? "" : errRaw.toLowerCase() === "error" ? "The agent stopped with an error; no error text was recorded" : errRaw;
+  return <div className="fx-row" data-st={kind} data-unknown={!live || undefined} data-selected={selected || undefined} data-feature={row.key}
+    data-name-source={row.nameSource} data-testid="fx-row">
     <span className="fx-state"><i aria-hidden="true" />{pill}</span>
     <div className="fx-main">
       <button type="button" className="fx-name" aria-pressed={selected} onClick={onSelect} title="Show details">{row.name}</button>
       {row.next && <div className="fx-next"><b>Next:</b> {row.next}</div>}
       {row.state !== "needs-owner" && <ReasonLine row={row} live={live} />}
+      {errText && <div className="fx-next fx-reason" data-testid="fx-reason">{live ? "" : "last known: "}{errText}{row.dismissAgent && !row.stopped ? " · Dismiss to hide" : ""}</div>}
       {row.ask && <div className="fx-ask" data-testid="fx-ask">
         <b>{row.ask.text}</b>
         {canJump && row.ask.id && <button type="button" className="fx-btn pri" data-testid="fx-jump" onClick={onJump}
@@ -119,7 +131,7 @@ function FeatureRowView({ row, live, clockNow, selected, onSelect, canJump, onJu
     <div className="fx-meta">
       {clock && <span className="fx-clock" data-testid="fx-clock">{row.tool!.name} · {clock}</span>}
       {!live && row.tool && <span className="fx-lastknown">last known: {row.tool.name}</span>}
-      {row.state === "errored" && row.dismissAgent
+      {row.state === "errored" && row.dismissAgent && !row.stopped
         ? <button type="button" className="fx-btn" data-testid="fx-dismiss" onClick={() => dismissLocal(row.dismissAgent!.id, row.dismissAgent!.reason)}
             title="Hide this error until it changes">Dismiss</button>
         : <span className="fx-agents"><Avatars n={n} /> {live ? agents : `last known: ${agents}`}</span>}
@@ -149,6 +161,9 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   const rootRef = useRef<HTMLElement>(null);
   const [list, setList] = useState<FeatureList>("now");
   const [quietOpen, setQuietOpen] = useState(false);
+  const quietRef = useRef<HTMLDivElement>(null);
+  // Opening Quiet brings its list on screen: it sits at the end of the list, often below the fold.
+  useEffect(() => { if (quietOpen) quietRef.current?.scrollIntoView?.({ block: "nearest" }); }, [quietOpen]);
   useDismissRev();
   const known = live && timeline.known;
   const shown = timeline.shown.filter(row => !dismissedRow(row));
@@ -190,20 +205,37 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     canJump: !!row.ask?.id && targets.has(row.ask.id), onJump: () => { if (row.ask?.id) jumpToAnswer(row.ask.id, rootRef.current); },
   });
 
-  const quietByState = (s: WorkState) => quiet.filter(row => row.state === s).length;
+  const quietByState = (s: WorkState) => quiet.filter(row => row.state === s && !row.stopped).length;
+  const stoppedN = quiet.filter(row => row.stopped).length;
+  const quietWhy = !known ? "last known · status unknown" : [
+    stoppedN ? `${stoppedN} stopped` : "",
+    "idle, done or errored with nothing to tap",
+    !stoppedN && quiet.every(row => row.state !== "needs-owner") ? "nothing needs you" : "",
+  ].filter(Boolean).join(" · ");
   const listBody = (() => {
     if (loading && !timeline.known) return <p className="fx-empty" role="status">Loading the timeline…</p>;
     if (list === "coming") {
       if (!known || counts.coming === null) return <p className="fx-empty"><UnknownNote text="Status unknown: cannot tell what is coming." testId="fx-coming-unknown" /></p>;
-      if (!timeline.coming.length) return <p className="fx-empty" role="status" data-testid="fx-coming-empty">Nothing is recorded as next yet: no promise, proposal or next-up unit is listed.</p>;
-      return <ol className="fx-coming" data-testid="fx-coming-list" aria-label="Coming, in order">
+      const approved = timeline.approved ?? [];
+      const approvedGroup = approved.length > 0 && <section className="fx-approved" data-testid="fx-approved" aria-label={`Approved, progress not recorded (${approved.length})`}>
+        <div className="fx-sec">Approved, progress not recorded ({approved.length})</div>
+        <ul className="fx-coming fx-approved-list">{approved.map(c => <li key={c.key} data-testid="fx-approved-row">
+          <span className="fx-cname">{c.name}</span>
+          <em className="fx-src">{SOURCE_LABEL[c.source]}</em>
+        </li>)}</ul>
+      </section>;
+      if (!timeline.coming.length) return <>
+        <p className="fx-empty" role="status" data-testid="fx-coming-empty">Nothing is recorded as next yet: no promise, proposal or next-up unit is listed.</p>
+        {approvedGroup}
+      </>;
+      return <><ol className="fx-coming" data-testid="fx-coming-list" aria-label="Coming, in order">
         {timeline.coming.map((c, i) => <li key={c.key} data-await={c.awaitingOwnerOk || undefined} data-testid="fx-coming-row">
           <span className="fx-num" aria-hidden="true">{i + 1}</span>
           <span className="fx-cname">{c.name}</span>
           <em className="fx-src">{SOURCE_LABEL[c.source]}</em>
           {c.awaitingOwnerOk ? <span className="fx-await" data-testid="fx-await">waiting for your OK</span> : c.state ? <small>{c.state}</small> : null}
         </li>)}
-      </ol>;
+      </ol>{approvedGroup}</>;
     }
     if (list === "needs" || list === "done") {
       const rows = all.filter(row => row.state === (list === "needs" ? "needs-owner" : "done"));
@@ -221,21 +253,23 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
       {shown.map(row => <FeatureRowView key={row.key} {...rowProps(row)} />)}
       {quiet.length > 0 && <>
         <div className="fx-sec">Everything else</div>
-        <div className="fx-quiet" data-testid="fx-quiet" data-open={quietOpen || undefined}>
+        <div className="fx-quiet" data-testid="fx-quiet" data-open={quietOpen || undefined} ref={quietRef}>
           <button type="button" aria-expanded={quietOpen} aria-controls="fx-quiet-list" onClick={() => setQuietOpen(v => !v)}>
             <span className="moon" aria-hidden="true">☾</span>
-            <span><b>Quiet ({quiet.length})</b> <span className="why">{known ? "idle, done or errored with nothing to tap · nothing needs you" : "last known · status unknown"}</span></span>
+            <span><b>Quiet ({quiet.length})</b> <span className="why" data-testid="fx-quiet-why">{quietWhy}</span></span>
             <span className="chev" aria-hidden="true">{quietOpen ? "▾ Hide" : "▸ Show"}</span>
           </button>
           {quietOpen && <>
-            <div className="fx-note fx-qsum">{[["idle", "·", "idle"], ["done", "✓", "done"], ["errored", "⚠", "errored, no action"]].map(([s, g, label]) => {
-              const n = quietByState(s as WorkState);
+            <div className="fx-note fx-qsum">{[["stopped", "■", "stopped"], ["idle", "·", "idle"], ["done", "✓", "done"], ["errored", "⚠", "errored, no action"]].map(([s, g, label]) => {
+              const n = s === "stopped" ? stoppedN : quietByState(s as WorkState);
               return n ? <span key={s}>{g} {label} {n}</span> : null;
             })}{!known && <span>last known</span>}</div>
-            <ul className="fx-qlist" id="fx-quiet-list">{quiet.map(row => <li key={row.key} data-coded={row.reasonCode ? true : undefined}>
-              <button type="button" className="fx-qi" aria-pressed={selectedKey === row.key} title={[row.name, STATE_LABEL[row.state], row.reasonCode ? `${row.reasonCode} · ${explainCode(row.reasonCode)}` : row.reason].filter(Boolean).join(" · ")}
-                onClick={() => onSelect(selectedKey === row.key ? null : row.key)}><i aria-hidden="true">{QUIET_GLYPH[row.state]}</i>{row.name}
-                {row.reasonCode && <><code className="fx-qcode">{row.reasonCode}</code><span className="fx-qwhy">{explainCode(row.reasonCode)}</span></>}</button>
+            <ul className="fx-qlist" id="fx-quiet-list">{quiet.map(row => <li key={row.key} data-coded={row.reasonCode || row.stopped ? true : undefined} data-stopped={row.stopped || undefined}>
+              <button type="button" className="fx-qi" aria-pressed={selectedKey === row.key} title={[row.name, row.stopped ? "Stopped" : STATE_LABEL[row.state], row.reasonCode ? `${row.reasonCode} · ${explainCode(row.reasonCode)}` : row.reason].filter(Boolean).join(" · ")}
+                onClick={() => onSelect(selectedKey === row.key ? null : row.key)}><i aria-hidden="true">{row.stopped ? "■" : QUIET_GLYPH[row.state]}</i>{row.name}
+                {row.stopped && <span className="fx-qstop" data-testid="fx-stopped">Stopped</span>}
+                {row.reasonCode && <><code className="fx-qcode">{row.reasonCode}</code><span className="fx-qwhy">{explainCode(row.reasonCode)}</span></>}
+                {!row.reasonCode && row.stopped && row.reason && <span className="fx-qwhy">{row.reason}</span>}</button>
             </li>)}</ul>
           </>}
         </div>
@@ -252,8 +286,8 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
       <div className="tl-lenses fx-tiles" role="group" aria-label="Timeline lists">
         {FEATURE_LISTS.map(which => <button type="button" key={which} className="tl-lens fx-tile" data-list={which} data-lens={which === "now" ? "all" : which === "coming" ? "planned" : which === "done" ? "shipped" : "needs"}
           data-unknown={!known || undefined} aria-pressed={list === which} aria-controls="fx-list" data-testid={`fx-tile-${which}`}
-          title={which === "now" ? "Show what is running and what needs you" : list === which ? "Back to Now" : which === "done" && timeline.doneWindow ? `Show Done · counts ${timeline.doneWindow}` : `Show ${LIST_LABEL[which]}`}
-          onKeyDown={e => tileKeys(e, which)} onClick={() => choose(which)}><span>{LIST_LABEL[which]}</span><b>{tileCount(which)}</b></button>)}
+          title={[which === "now" ? "Show what is running and what needs you" : list === which ? "Back to Now" : which === "done" && timeline.doneWindow ? `Show Done · counts ${timeline.doneWindow}` : `Show ${LIST_LABEL[which]}`, TILE_TITLE[which]].filter(Boolean).join(". ")}
+          onKeyDown={e => tileKeys(e, which)} onClick={() => choose(which)}><span>{TILE_LABEL[which]}</span><b>{tileCount(which)}</b></button>)}
       </div>
       {asOf && <small className="fx-asof">{asOf}</small>}
       {viewToggle}
@@ -266,7 +300,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
       </div>
       {selected && <aside className="tb-detail fx-detail" aria-label="Selected feature" data-testid="fx-detail">
         <div><strong title={selected.name}>{selected.name}</strong>
-          <span>{known ? "" : "last known, "}{STATE_LABEL[selected.state]}{selected.laneIds.length ? ` · ${selected.laneIds.map(laneName).join(", ")}` : ""}</span>
+          <span>{known ? "" : "last known, "}{selected.stopped ? "Stopped" : STATE_LABEL[selected.state]}{selected.laneIds.length ? ` · ${selected.laneIds.map(laneName).join(", ")}` : ""}</span>
           {selected.next && <p><b>Next:</b> {selected.next}</p>}
           {(selected.reason || selected.reasonCode) && <p>{known ? "" : "last known, "}{selected.reasonCode ? <><code>{selected.reasonCode}</code> {explainCode(selected.reasonCode)}</> : selected.reason}</p>}
           {selected.ask && <p>Asks you: {selected.ask.text}</p>}
@@ -285,16 +319,19 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   </section>;
 }
 
-/** "✦ Ideas (N)": N = ideas accepted from triage and not started (status "accepted"); parked ones are counted apart. Opens the Inbox station. */
+/** "✦ Ideas (N)": N = ideas the owner still has to triage: status "parked" with no parkedAt (a parkedAt marks a deferred idea, which the
+ *  Idea inbox folds under Deferred). Accepted ones were already triaged and are counted apart, as are deferred ones. Opens the Inbox station. */
 export function IdeasFooter({ onOpen }: { onOpen?: () => void }) {
   const cards = useInboxCards();
   useEffect(() => { void refreshInboxCards(); }, []);
   const loaded = isInboxLoadedOnce() || cards.length > 0;
-  const open = cards.filter(c => c.status === "accepted").length;
-  const parked = cards.filter(c => c.status === "parked").length;
+  const open = cards.filter(c => c.status === "parked" && !c.parkedAt).length;
+  const accepted = cards.filter(c => c.status === "accepted").length;
+  const deferred = cards.filter(c => c.status === "parked" && !!c.parkedAt).length;
+  const extra = [accepted ? `${accepted.toLocaleString("en-US")} accepted, not started` : "", deferred ? `${deferred.toLocaleString("en-US")} deferred` : ""].filter(Boolean).join(" · ");
   const go = onOpen ?? (() => openAgent("station:inbox"));
   return <div className="fx-ideas"><button type="button" data-testid="fx-ideas" onClick={go} title="Open the Idea inbox">
     <span className="fx-spark" aria-hidden="true">✦</span>Ideas ({loaded ? open : "—"})
-    <span>{loaded ? `· not started, open to triage in the Idea inbox${parked ? ` (${parked.toLocaleString("en-US")} more parked)` : ""}` : "· Idea inbox not loaded yet"}</span>
+    <span>{loaded ? `· to triage in the Idea inbox${extra ? ` (${extra})` : ""}` : "· Idea inbox not loaded yet"}</span>
   </button></div>;
 }

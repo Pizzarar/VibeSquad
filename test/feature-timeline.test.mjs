@@ -332,11 +332,16 @@ test("approved: awaiting-start promises leave coming, keep order; landed is done
     laneNext: { [`${P}/a`]: [{ id: "n1", goal: "Next one", status: "open" }] },
   });
   const t = run(s, [v], pend);
-  assert.deepEqual(t.approved.map(c => [c.name, c.source]), [["First", "promise"], ["Second", "promise"]]);
+  // p3 is in-progress with no feature row carrying it: it must not vanish, so it is listed with the approved group.
+  assert.deepEqual(t.approved.map(c => [c.name, c.source]), [["First", "promise"], ["Running", "promise"], ["Second", "promise"]]);
   assert.deepEqual(t.coming.map(c => c.name), ["No state", "Queued thing", "Prop one", "Next one"]);
   assert.equal(t.counts.coming, t.coming.length);
   assert.equal(t.counts.done, 1, "the landed promise counts as done");
   assert.equal(run(null, [v]).approved.length, 0);
+  // Once a running row carries the promise (its promise:<id> work row), it is that row and not an approved entry.
+  const carried = run(status({ ...s, work: [...s.work, w("promise:p3", "a", "active", { nextAction: "Running" })] }), [v], pend);
+  assert.ok([...carried.shown, ...carried.quiet].some(r => r.key === "work:promise:p3"), "the promise work row is a feature row");
+  assert.deepEqual(carried.approved.map(c => c.name), ["First", "Second"]);
 });
 
 test("running laneNext units: not coming, no invented row, name a running row by labels.unit", () => {

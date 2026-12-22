@@ -496,13 +496,14 @@ html[data-theme="light"] .shell-v2-timeline {
 .fx-note { padding: 0 4px; color: var(--text-3); font-size: 11.5px; }
 .fx-row {
   --rc: var(--border-strong);
-  display: grid; flex: none; grid-template-columns: 112px minmax(0, 1fr) auto; gap: 4px 12px; align-items: start;
+  display: grid; flex: none; grid-template-columns: 100px minmax(0, 1fr) auto; gap: 4px 12px; align-items: start;
   padding: 5px 10px; border: 1px solid var(--border); border-left: 4px solid var(--rc); border-radius: 5px;
   background: color-mix(in srgb, var(--p1) 96%, transparent); box-shadow: inset 1px 1px 0 var(--hi), inset -1px -1px 0 var(--lo);
 }
 .fx-row[data-st="run"] { --rc: var(--tl-mint); }
 .fx-row[data-st="needs"] { --rc: var(--tl-amber); background: color-mix(in srgb, var(--tl-amber-bg) 55%, var(--p1)); }
 .fx-row[data-st="err"] { --rc: var(--tl-coral); }
+.fx-row[data-st="stop"] { --rc: var(--text-2); }
 .fx-row[data-st="unknown"], .fx-row[data-unknown] { --rc: var(--text-3); }
 .fx-row[data-selected] { outline: 2px solid var(--accent); outline-offset: -1px; }
 .fx-state { display: inline-flex; align-items: center; gap: 5px; width: max-content; max-width: 100%; padding: 2px 7px; border: 1px solid var(--rc); border-radius: 999px; color: var(--rc); font-size: 11.5px; font-weight: 800; white-space: nowrap; }
@@ -543,6 +544,15 @@ html[data-theme="light"] .shell-v2-timeline {
 .fx-src { color: var(--text-3); font-size: 11.5px; font-style: normal; text-transform: uppercase; letter-spacing: .04em; }
 .fx-await { padding: 0 7px; border: 1px solid var(--tl-amber); border-radius: 999px; color: var(--tl-amber); font-size: 11.5px; font-weight: 800; }
 .fx-coming small { color: var(--text-3); }
+/* Approved, progress not recorded: below the numbered list, quieter and unnumbered (idea-3140). */
+.fx-approved { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.fx-approved-list li { border-left-color: var(--border-strong); background: transparent; color: var(--text-2); }
+.fx-approved-list .fx-cname { font-weight: 600; }
+.fx .fx-qstop { flex: none; padding: 0 6px; border: 1px solid var(--text-2); border-radius: 999px; color: var(--text-2); font-size: 10.5px; font-weight: 800; }
+.fx-qlist li[data-stopped] .fx-qi { color: var(--text-2); }
+/* Boring mode squares every corner (boring.css); the mock's state pills and their dots stay round, like other boring pills. */
+html[data-vibe="boring"] .fx-state, html[data-vibe="boring"] .fx-await, html[data-vibe="boring"] .fx .fx-qstop { border-radius: 999px; }
+html[data-vibe="boring"] .fx-state i, html[data-vibe="boring"] .fx .tl-build-pulse > i { border-radius: 50%; }
 .fx-ideas { flex: none; padding-top: 6px; border-top: 1px solid var(--border-strong); }
 .fx .fx-ideas button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 10px; border: 1px dashed var(--tl-lilac); border-radius: 5px; background: var(--tl-lilac-bg); color: var(--tl-lilac); font-size: 12.5px; font-weight: 700; text-align: left; }
 .fx .fx-ideas button > span:not(.fx-spark) { overflow: hidden; color: var(--text-2); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
@@ -551,7 +561,8 @@ html[data-theme="light"] .shell-v2-timeline {
   .fx-row { grid-template-columns: minmax(0, 1fr) auto; }
   .fx-state { grid-column: 1 / -1; }
   .fx-body { flex-direction: column; }
-  .fx-body > .fx-detail { flex: none; max-height: 45%; }
+  .fx-body > .fx-detail { position: relative; flex: none; max-height: 45%; }
+  .fx-tile span { white-space: normal; line-height: 1.15; }
   .fx-qlist, .fx-qsum { padding-left: 10px; }
 }
 .fx .fx-qcode { flex: none; color: var(--text-2); padding: 0 3px; border: 1px solid var(--border); border-radius: 3px; font-size: 10px; }

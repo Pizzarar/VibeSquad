@@ -35,6 +35,8 @@ async function loadTimelineModule() {
     "./shellV2BugsHits": moduleUrl("export const fetchBugsHits = async () => ({ hits: [], more: 0 }), subscribeBugsHits = () => () => {};"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
     "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
+    "./FeatureTimelineView": moduleUrl("export const FeatureTimelineView = () => null;"),
+    "./featureTimelineLogic": new URL("../src/featureTimelineLogic.ts", import.meta.url).href,
     "./timelineBoardLayout": new URL("../src/timelineBoardLayout.ts", import.meta.url).href,
     "./workingSignalLogic": new URL("../src/workingSignalLogic.ts", import.meta.url).href,
     "./tabReturn": new URL("../src/tabReturn.ts", import.meta.url).href,
@@ -612,7 +614,7 @@ test("laneBlocked and laneBlockedTotal: listed once, unlisted part as blockedMor
 });
 
 // ---- T2b board, in a real browser ----
-const boardInit = (extra = "") => `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v2", "board");${extra}`;
+const boardInit = (extra = "") => `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); if (!localStorage.getItem("vs.timeline.view.v2")) localStorage.setItem("vs.timeline.view.v2", "board");${extra}`;
 const boardStatus = {
   projects: { vibesquad: { waveNumber: 3, kickoffCount: 3 } },
   work: [

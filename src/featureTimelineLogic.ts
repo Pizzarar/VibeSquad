@@ -382,8 +382,12 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     // Work already under way is not coming: a laneNext unit with status "running" only names a running row (via labels.unit).
     if (i.source === "laneNext" && low(clean(i.state)) === "running") continue;
     const entry = i.source === "promise" ? promiseOf(i.workId) : undefined;
-    // Promise record state: "landed" is done, "in-progress" belongs with running work; only "awaiting-start" is approved. Nothing else is inferred.
-    if (entry && (entry.state === "landed" || entry.state === "in-progress")) continue;
+    // Promise record state: "landed" is done; "awaiting-start" is approved. "in-progress" belongs with running work, so it is dropped
+    // only when a feature row already carries that promise (its promise:<id> work row or one of its workIds); otherwise it would vanish
+    // from the page, so it is listed with the approved group. Nothing else is inferred.
+    if (entry && entry.state === "landed") continue;
+    const inProgress = entry?.state === "in-progress";
+    if (inProgress && [`promise:${entry!.proposalId}`, ...(entry!.workIds ?? [])].some(id => featureIds.has(low(clean(id))))) continue;
     const w = i.workId ? workById.get(i.workId) : undefined;
     const laneId = i.lane === "_nolane" ? "" : i.lane;
     let text = "";
@@ -395,7 +399,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const dupKey = `${low(laneId)}|${norm(text)}`;
     if (seen.has(dupKey) || rowNames.has(dupKey)) continue;
     seen.add(dupKey);
-    (entry?.state === "awaiting-start" ? approvedOut : comingOut)
+    (entry?.state === "awaiting-start" || inProgress ? approvedOut : comingOut)
       .push({ key: i.key, name: text, source: i.source as ComingRow["source"], state: i.state ?? "", awaitingOwnerOk: i.awaitingOwnerOk === true, laneId });
   }
 
