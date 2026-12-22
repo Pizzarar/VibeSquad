@@ -40,14 +40,16 @@ function oracle(laneKind, row, agentKind, agentLane) {
   const hiddenLane = laneKind !== "visible";
   const role = agentKind === "lead" ? "lead" : agentKind === "builder" ? "building" : null;
   const exp = { L: { active: [], blocked: [], coming: [], finished: [] }, other: { active: [], blocked: [], coming: [], finished: [] } };
+  // M4: an attempt confirms its row only while the agent runs in that row's lane.
+  const confirms = row === "active" && !!role && agentLane === "same";
   const rowShown = row === "active" || row === "queued" || row === "held";
   if (rowShown) {
     const bucket = row === "active" ? "active" : row === "queued" ? "coming" : "blocked";
-    exp.L[bucket].push({ id: "r1", role: bucket === "active" ? role ?? "building" : undefined, noAgent: bucket === "active" && !role });
+    exp.L[bucket].push({ id: "r1", role: bucket === "active" ? (confirms ? role : "building") : undefined, noAgent: bucket === "active" && !confirms });
   }
   if (row === "finished" && !hiddenLane) exp.L.finished.push("r1");
   // A running agent with no active row of its own: listed in its own lane when that lane is visible, only counted when hidden.
-  const ownItem = role && row !== "active";
+  const ownItem = role && !confirms;
   const agentHome = agentLane === "same" ? "L" : "other";
   const agentHomeHidden = agentHome === "L" && hiddenLane;
   if (ownItem && !agentHomeHidden) exp[agentHome].active.push({ id: "ag", role, noAgent: false });
@@ -56,7 +58,7 @@ function oracle(laneKind, row, agentKind, agentLane) {
   return {
     exp, hiddenLane,
     agents: { total, building: role === "building" ? 1 : 0, review: 0, working: role === "lead" ? 1 : 0, visibleLanes: total - inHidden, hiddenLanes: inHidden },
-    noAgentRows: row === "active" && !role ? 1 : 0,
+    noAgentRows: row === "active" && !confirms ? 1 : 0,
   };
 }
 
@@ -112,14 +114,15 @@ test("R2/R3: a lead on five open rows is one agent, one role (lead) on every row
   assert.deepEqual(b.agentRoles, { ld: "lead" });
 });
 
-test("R2: a row stays in its scheduler lane when its agent is filed under another lane", () => {
+test("R2/M4: a stale attempt keeps its scheduler row, but the agent pulses only in its current lane", () => {
   const w1 = { agent: { id: "w1", status: "running", title: "J", labels: {} }, kind: "worker", agentType: "implement", attention: null };
   const view = { team: { id: P, lanes: [{ id: "A", name: "A" }, { id: "B", name: "B" }] }, lanes: [{ lane: { id: "A", name: "A" }, members: [w1] }, { lane: { id: "B", name: "B" }, members: [] }] };
   const work = [{ workId: "k1", project: P, lane: "B", state: "active", dispatch: { attempts: [{ profile: "Implement", agentId: "w1" }] } }];
   const b = buildTimelineBoard({ status: { projects: {}, work }, projectId: P, pending: [], views: [view] });
-  assert.deepEqual(b.lanes.find(l => l.laneId === "B").active.map(i => i.workId), ["k1"]);
-  assert.equal(b.lanes.find(l => l.laneId === "A").active.length, 0, "the agent is not also listed under its roster lane");
-  assert.equal(b.totals.active, 1);
+  const rowB = b.lanes.find(l => l.laneId === "B").active;
+  assert.deepEqual(rowB.map(i => [i.workId, i.agentId, i.noConfirmedAgent]), [["k1", undefined, true]], "the old lane keeps its row, unconfirmed");
+  assert.deepEqual(b.lanes.find(l => l.laneId === "A").active.map(i => i.agentId), ["w1"], "the agent shows in its current lane");
+  assert.equal(b.totals.active, 2);
 });
 
 test("R1: a hidden lane keeps its owner ask, held row and pending approval, but never a finished row or a lane unit", () => {

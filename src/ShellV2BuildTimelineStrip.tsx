@@ -6,6 +6,8 @@ import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logi
 import { rightStackDecisions } from "./shellV2RightStackLogic";
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
+import { runningCopy, liveRunning } from "./workingSignal";
+import { useRunnerLink } from "./WorkingSignal";
 import { UtilityIcon } from "./utilityIcons";
 
 const readViews = () => derived().views;
@@ -31,7 +33,10 @@ export type BuildPageModel = {
   slices: BuildFlowNode[];
   shipped: BuildFlowNode[];
   needs: BuildNeed[];
+  /** Lanes with active work slices (a lane count, not an agent count). */
   building: number;
+  /** Runner-confirmed running agents (an agent count). */
+  running: number;
   loading: boolean;
 };
 
@@ -210,7 +215,8 @@ function modelFor(input: ModelInput, view: TeamView | undefined, decisions: read
       || (node.state === "queued" && ["Queued", "Ready"].includes(node.label))),
     shipped: shipped.reverse(),
     needs,
-    building: Math.max(activeWorkLanes.size, view?.running ?? 0),
+    building: activeWorkLanes.size,
+    running: view?.running ?? 0,
     loading: !status,
   };
 }
@@ -245,6 +251,8 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
 }) {
   const flowRef = useRef<HTMLOListElement>(null);
   const gatedCount = model.nodes.filter(node => node.state === "gated").length;
+  const runningNow = liveRunning(model.running, useRunnerLink());
+  const lanesBuilding = model.building;
   useEffect(() => {
     const flow = flowRef.current;
     if (!flow) return;
@@ -267,13 +275,11 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
     <header className="shell-v2-build-timeline-header">
       <h2>Build flow</h2>
       <div className="shell-v2-build-status-actions">
-        <div className="shell-v2-build-presence" data-quiet={!model.loading && model.building === 0 || undefined}
+        <div className="shell-v2-build-presence" data-quiet={!model.loading && lanesBuilding === 0 && runningNow === 0 || undefined}
           data-testid="shell-v2-build-presence" role="status" aria-live="polite">
           <span className="shell-v2-build-presence-dot" aria-hidden="true" />
-          <strong>{model.loading ? "Build status unavailable" : model.building === 0
-            ? "0 building · lanes idle"
-            : `${model.building} building`}</strong>
-          {!model.loading && model.building > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
+          <strong>{model.loading ? "Build status unavailable" : runningCopy(lanesBuilding, runningNow)}</strong>
+          {!model.loading && lanesBuilding + runningNow > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
         </div>
         {gatedCount > 0 && <button type="button" className="shell-v2-build-gated-chip" onClick={onOpenDecide}>
           <UtilityIcon kind="warn" /> {gatedCount} gated <span aria-hidden="true">→</span> Decide

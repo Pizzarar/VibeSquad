@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
-import { workingSignalState } from "./workingSignal";
+import { workingSignalState, type RunnerLink } from "./workingSignal";
+import { DEMO, usePaseo } from "./paseo";
 import "./workingSignal.css";
 
 const QUERY = "(prefers-reduced-motion: reduce)";
@@ -11,9 +12,15 @@ const subscribe = (cb: () => void) => {
 };
 const read = () => typeof window !== "undefined" && !!window.matchMedia && window.matchMedia(QUERY).matches;
 
+/** Runner link for the signal. Demo has no runner, so it counts as up. */
+export function useRunnerLink(): RunnerLink {
+  const { runnerConn } = usePaseo();
+  return DEMO ? "up" : runnerConn;
+}
+
 export function useWorkingSignal(running: number | null | undefined) {
   const reduced = useSyncExternalStore(subscribe, read, () => false);
-  return workingSignalState(running, reduced);
+  return workingSignalState(running, reduced, useRunnerLink());
 }
 
 /** Renders nothing when nothing runs. `labelled` forces the text; reduced motion always shows it. */
@@ -21,6 +28,8 @@ export function WorkingSignal({ running, labelled = false, className = "", testI
   running: number | null | undefined; labelled?: boolean; className?: string; testId?: string;
 }) {
   const s = useWorkingSignal(running);
+  if (s.offline && labelled) return <span className={`vs-working-signal vs-working-offline ${className}`.trim()} data-working="offline" data-motion="off"
+    data-testid={testId ?? "working-signal"} role="status"><i aria-hidden="true" /><span className="vs-working-text">{s.label}</span></span>;
   if (!s.on) return null;
   return <span className={`vs-working-signal ${className}`.trim()} data-working="on" data-motion={s.motion}
     data-testid={testId ?? "working-signal"} role="status" title={`${s.running} running`}>
