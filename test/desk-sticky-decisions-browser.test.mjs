@@ -278,7 +278,8 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
     assert.equal(await stack.count(), 0);
     await directionBadge.getByText("1", { exact: true }).waitFor();
-    await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").getByText("2", { exact: true }).waitFor();
+    // C1 fix r1: the header counts this project's rows (what the rail lists); the other project's row is linked, not counted.
+    await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").getByText("1", { exact: true }).waitFor();
     await direction.click();
     await panel.getByText(independent.ask, { exact: true }).waitFor();
     assert.equal(await panel.getByText(otherProject.ask, { exact: true }).count(), 0);

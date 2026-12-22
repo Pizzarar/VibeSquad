@@ -1196,7 +1196,8 @@ export function CommandPaletteHost(props: {
       return;
     }
     // The right-side One Chat is the only chat: an ask aimed at the agent it is talking to goes into its draft (never sent here).
-    if (route.kind === "send" && document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId === route.agentId) {
+    // Cockpit only: other pages (the non-cockpit Shell v2 stack, classic) keep sending on Enter, exactly as before.
+    if (route.kind === "send" && document.querySelector<HTMLElement>(".shell-v2-cockpit-grid #shell-v2-overlord-chat [data-target-id]")?.dataset.targetId === route.agentId) {
       prefillOverlordChat(route.agentId, route.text);
       setQ("");
       setFeedback({ text: `Added to the ${route.recipientName} chat draft. Nothing was sent.` });

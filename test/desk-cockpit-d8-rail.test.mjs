@@ -115,8 +115,9 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     const mainCount = Number(await mainBadge.innerText());
     const decide = utilities.getByRole("link", { name: `Decide (${mainCount + 2})`, exact: true });
     assert.equal(await decide.getAttribute("href"), "?view=decisions");
-    assert.equal(await decide.locator(".shell-v2-rail-badge").textContent(),
-      await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").textContent());
+    // The rail's Decide link is the portfolio total; the cockpit header's Decide is this project's rail count (C1 fix r1: count = destination rows).
+    assert.equal(await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").textContent(),
+      await page.locator('section[aria-label="Needs you"] .shell-v2-right-count').textContent());
     assert.equal(await decide.locator(".shell-v2-rail-badge").evaluate(el => getComputedStyle(el).insetInlineEnd), "-4px");
     const phone = utilities.locator("summary");
     await phone.press("Enter");
