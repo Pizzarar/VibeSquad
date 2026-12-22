@@ -446,13 +446,16 @@ export function planTeamsPatch(op, cur) {
   if (op.op === "setLaneController") {
     // null clears this lane’s override so it follows the project default.
     if (op.controller === undefined) return { status: 400, error: "controller is required" };
-    const hit = resolveLane(reg, op.teamId, op.laneId);
-    if (hit.kind !== "found") return { status: 404, error: "unknown team or lane" };
-    const { team, lane } = hit;
-    const { controller: _previous, ...inheritedLane } = lane;
-    const nextLane = op.controller === null ? inheritedLane : { ...lane, controller: op.controller };
-    const lanes = team.lanes.map(l => l === lane ? nextLane : l);
-    r = { teams: teams.map(t => t === team ? { ...t, lanes } : t), folders: foldersOf(cur) };
+    if (op.open !== undefined || op.close !== undefined) r = planLaneOpenClose(op, reg, cur);
+    else {
+      const hit = resolveLane(reg, op.teamId, op.laneId);
+      if (hit.kind !== "found") return { status: 404, error: "unknown team or lane" };
+      const { team, lane } = hit;
+      const { controller: _previous, ...inheritedLane } = lane;
+      const nextLane = op.controller === null ? inheritedLane : { ...lane, controller: op.controller };
+      const lanes = team.lanes.map(l => l === lane ? nextLane : l);
+      r = { teams: teams.map(t => t === team ? { ...t, lanes } : t), folders: foldersOf(cur) };
+    }
   } else if (op.op === "setProjectController") {
     if (typeof op.teamId !== "string" || !op.teamId) return { status: 400, error: "teamId is required" };
     if (!CONTROLLERS.includes(op.controller)) return { status: 400, error: "controller must be classic or one-chat" };
@@ -499,7 +502,7 @@ export function planTeamsPatch(op, cur) {
   } else {
     r = applyFolderOp(op, teams, foldersOf(cur));
   }
-  if (r.error) return r;
+  if (r.error || r.noop) return r;
   try {
     validateTeamsBody(r.teams);
     validateFoldersBody(r.folders);
@@ -507,6 +510,51 @@ export function planTeamsPatch(op, cur) {
     return { status: e?.code === "AMBIGUOUS_ID" ? 409 : 400, error: String(e?.message ?? e) };
   }
   return r;
+}
+
+/**
+ * idea-3408, pure: setLaneController with `open: true` (controller "one-chat") or `close: true` (controller = the
+ * override to restore, null = inherit). Lanes are back-end plumbing the server opens and closes (feature waves), so open
+ * adds the lane row when the Squad has none, or reopens a done/removed row (as `vs pin new` reopens); close marks a lane
+ * the open created/reopened `state: "removed"` (as `vs pin remove`) and restores the prior override. Never touches the
+ * team default. extra.lane = { created, reopened, prev } (what close needs to undo). A lane already effectively one-chat
+ * opens as a noop (no write, no run-id mint); a close on a missing lane is a noop too.
+ */
+function planLaneOpenClose(op, reg, cur) {
+  const open = op.open === true, close = op.close === true;
+  if (open === close) return { status: 400, error: "exactly one of open or close must be true" };
+  if (open && op.controller !== "one-chat") return { status: 400, error: "open needs controller one-chat" };
+  if (close && op.controller !== null && !CONTROLLERS.includes(op.controller)) return { status: 400, error: "close needs controller classic, one-chat or null" };
+  if (close && op.removed !== undefined && typeof op.removed !== "boolean") return { status: 400, error: "removed must be a boolean" };
+  if (typeof op.laneId !== "string" || !TEAM_ID.test(op.laneId)) return { status: 400, error: "bad lane id" };
+  const teamHit = resolveTeam(reg, op.teamId);
+  if (teamHit.kind !== "found") return { status: 404, error: "unknown team" };
+  const { team } = teamHit;
+  const hit = resolveLane(reg, team.id, op.laneId);
+  const lane = hit.kind === "found" ? hit.lane : null;
+  const lanes = Array.isArray(team.lanes) ? team.lanes : [];
+  const shut = l => l?.state === "done" || l?.state === "removed";
+  let nextLane, extra;
+  if (open) {
+    if (lane && !shut(lane) && effectiveLaneController(team, lane) === "one-chat") {
+      return { noop: { ok: true, teamId: team.id, laneId: lane.id, controller: "one-chat", lane: null } };
+    }
+    const prev = CONTROLLERS.includes(lane?.controller) ? lane.controller : null;
+    if (lane) {
+      const { doneAt: _d, removedAt: _r, state: _s, ...rest } = lane;
+      nextLane = shut(lane) ? { ...rest, controller: "one-chat" } : { ...lane, controller: "one-chat" };
+    } else nextLane = { id: op.laneId, controller: "one-chat" };
+    extra = { teamId: team.id, laneId: nextLane.id, controller: "one-chat",
+      lane: { created: !lane, reopened: Boolean(lane && shut(lane)), prev } };
+  } else {
+    if (!lane) return { noop: { ok: true, teamId: team.id, laneId: op.laneId, controller: op.controller, lane: null } };
+    const { controller: _c, ...inherited } = lane;
+    nextLane = op.controller === null ? inherited : { ...inherited, controller: op.controller };
+    if (op.removed === true && !shut(lane)) nextLane = { ...nextLane, state: "removed", removedAt: op.at ?? new Date().toISOString() };
+    extra = { teamId: team.id, laneId: lane.id, controller: op.controller, removed: op.removed === true };
+  }
+  const nextLanes = lane ? lanes.map(l => l === lane ? nextLane : l) : [...lanes, nextLane];
+  return { teams: reg.teams.map(t => t === team ? { ...t, lanes: nextLanes } : t), folders: foldersOf(cur), extra };
 }
 
 const isRevisionString = v => typeof v === "string" && (/^[0-9a-f]{40}$/.test(v) || v === "none");

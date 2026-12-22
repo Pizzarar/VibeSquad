@@ -12,10 +12,10 @@ import { FILE_LOCK_STALE_MS, isFileLockError, LOCK_TIMEOUT, updateJsonFile, with
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
 import { requiresSeparateAuthority } from "./studio-allocator.mjs";
 import {
-  assertRunId, createWork, dispatchUnit, getWork, listWork, projectPause, readSchedulerState, retireWork, setControllerRun,
-  storedRunId, teams,
+  assertRunId, createWork, dispatchUnit, getWork, listWork, privateTeamsFile, projectPause, readSchedulerState, retireWork,
+  setControllerRun, storedRunId, teams,
 } from "./studio-scheduler.mjs";
-import { laneControllerOf, vibesquadHome } from "./teams-file.mjs";
+import { laneControllerOf, patchTeamsRegistryAsync, vibesquadHome } from "./teams-file.mjs";
 import { laneWorkingDir } from "./brief-path.mjs";
 import { repoRoot } from "./push-guard.mjs";
 import { resolveTeam } from "./registry-resolve.mjs";
@@ -125,10 +125,65 @@ export async function createWave(input, opts = {}) {
   const wave = normalizeWave(input);
   const file = wavePath(wave.project, opts);
   wave.createdAt = now(opts);
-  return updateJsonFile(file, prior => {
+  const created = await updateJsonFile(file, prior => {
     if (prior && prior.wave) waveFail(`project ${wave.project} already has wave ${prior.wave}`, "WAVE_EXISTS", 409);
     return wave;
   }, { fallback: null });
+  // idea-3408: opened only after the wave file is ours, so a refused create (WAVE_EXISTS) never flips or mints.
+  const lane = await openWaveLane(wave.project, opts);
+  return lane ? updateJsonFile(file, w => recordLaneOpen(w, lane, opts)) : created;
+}
+
+// --- wave lane (idea-3408) ------------------------------------------------------------------------------------------
+// Lanes are back-end plumbing: the wave opens its own `feature-wave` lane as lane-scoped one-chat at create/start and
+// closes it when the wave is done, through the one teams.json writer (setLaneController open/close, teams-file.mjs). The
+// team default is never touched. The flip goes through the F2 controllerRun hook, so a lane that becomes one-chat mints
+// the project's run id and a close that leaves no one-chat lane clears it, exactly like an owner `set-lane`. tick never
+// opens the lane: a later re-flip or revert-all still stops it (CONTROLLER_CHANGED / CONTROLLER_STALE).
+async function patchWaveLane(project, op, opts) {
+  const r = await patchTeamsRegistryAsync({ op: "setLaneController", teamId: project, laneId: WAVE_LANE, ...op },
+    opts.rootDir, privateTeamsFile(opts),
+    { controllerRun: (action, teamId) => setControllerRun(teamId, action, { ...opts, reason: "wave-lane" }) });
+  if (r.status !== 200) waveFail(`wave lane ${op.open ? "open" : "close"} failed: ${r.body?.error ?? r.status}`, "WAVE_LANE_FAILED", r.status === 404 ? 404 : 409);
+  return r.body;
+}
+
+/** Opens the wave lane one-chat. Returns what a close must undo ({ created, reopened, prev }), or null when already open. */
+async function openWaveLane(project, opts) {
+  if (opts.teamsConfig) {
+    // An in-memory registry (tests, dry runs) has no file to write: it must already carry the one-chat wave lane.
+    if (laneControllerOf(project, WAVE_LANE, opts.teamsConfig) !== "one-chat") waveFail("wave lane is not one-chat", "WAVE_LANE_FAILED", 409);
+    return null;
+  }
+  return (await patchWaveLane(project, { open: true, controller: "one-chat" }, opts)).lane ?? null;
+}
+
+function recordLaneOpen(w, lane, opts) {
+  const old = w.laneOpen && !w.laneOpen.closedAt ? w.laneOpen : null;
+  w.laneOpen = { created: Boolean(old?.created || lane.created), reopened: Boolean(old?.reopened || lane.reopened),
+    prev: old ? old.prev : lane.prev ?? null, openedAt: old?.openedAt ?? now(opts), closedAt: null };
+  pushEvent(w, { ts: now(opts), event: "lane-opened", lane: WAVE_LANE, created: w.laneOpen.created });
+  return w;
+}
+
+/** Closes a lane this wave opened, once (laneOpen.closedAt). Restores the prior override; a row the wave added or reopened is marked removed. */
+async function closeWaveLane(project, reason, opts) {
+  const w = readWave(project, opts);
+  const rec = w?.laneOpen;
+  if (!rec || rec.closedAt) return false;
+  const removed = Boolean(rec.created || rec.reopened);
+  // After an external change the controller is someone else's call: never restore (an inherit could read one-chat
+  // under a one-chat team default). A row the wave added or reopened is retired, pinned classic.
+  const external = reason === "controller-changed";
+  if (!opts.teamsConfig && (!external || removed)) {
+    await patchWaveLane(project, { close: true, controller: removed ? "classic" : rec.prev ?? null, removed, at: now(opts) }, opts);
+  }
+  await updateJsonFile(wavePath(project, opts), x => {
+    if (x?.laneOpen) x.laneOpen.closedAt = now(opts);
+    pushEvent(x, { ts: now(opts), event: "lane-closed", lane: WAVE_LANE, reason });
+    return x;
+  });
+  return true;
 }
 
 // --- owner ok -------------------------------------------------------------------------------------------------------
@@ -233,8 +288,11 @@ export async function startWave(project, opts = {}) {
   const repo = projectRepo(project, opts);
   const git = gitIn(repo);
   if (!refSha(git, wave.integrationBranch)) git("branch", "--no-track", wave.integrationBranch, wave.base);
+  // idea-3408: (re)open the wave lane first; a flip it makes mints the run id bound below, so no second mint.
+  const lane = await openWaveLane(project, opts);
   const runId = storedRunId(readSchedulerState(opts), project) ?? await setControllerRun(project, "mint", { ...opts, reason: "wave-start" });
   return updateJsonFile(wavePath(project, opts), w => {
+    if (lane) recordLaneOpen(w, lane, opts);
     w.runId = runId;
     w.startedAt = now(opts);
     pushEvent(w, { ts: w.startedAt, event: "start", runId });
@@ -375,8 +433,14 @@ async function runTick(project, opts) {
     const wave = readWave(project, opts);
     if (!wave) return { ok: true, project, idle: "no-wave", events };
     assertIntegrationBranch(wave.integrationBranch);
+    if (wave.laneOpen?.closedAt && allMerged(wave)) return { ok: true, project, idle: "wave-done", events };
     const ctl = controllerFault(project, wave, opts);
-    if (ctl) return stop(ctl);
+    if (ctl) {
+      // idea-3408: an external set-lane/revert-all already reverted the controller, so the lane the wave opened is
+      // closed: mark it so (and drop a row the wave added). The tick still stops; only a new start reopens it.
+      if (ctl === "CONTROLLER_CHANGED" && await closeWaveLane(project, "controller-changed", opts)) await log({ event: "lane-closed", code: ctl }, false);
+      return stop(ctl);
+    }
     const repo = projectRepo(project, opts);
     const git = gitIn(repo);
     const intTip = refSha(git, wave.integrationBranch);
@@ -410,7 +474,14 @@ async function runTick(project, opts) {
       next = u;
       break;
     }
-    if (!next) return { ok: true, project, idle: "no-runnable-unit", events };
+    if (!next) {
+      // idea-3408: every unit merged and retired (the loop above) = the wave is done: close its lane once.
+      if (allMerged(wave) && await closeWaveLane(project, "wave-done", opts)) {
+        await log({ event: "lane-closed" }, false);
+        return { ok: true, project, idle: "wave-done", events };
+      }
+      return { ok: true, project, idle: "no-runnable-unit", events };
+    }
     if (next.waiting) await saveUnit(next.id, { waiting: null });
     ran++;
     const out = await runUnit(wave, next, intTip, { repo, git, wb, opts, log, saveUnit, retire });
@@ -424,6 +495,8 @@ async function runTick(project, opts) {
  * The wave's bound run id against a state snapshot. Refuses a null bound id too: checkRunId alone treats a null id as
  * valid while no id is stored, which must never let an unstarted (or cleared) wave dispatch or merge.
  */
+const allMerged = wave => Array.isArray(wave.units) && wave.units.length > 0 && wave.units.every(u => u.status === "merged");
+
 function requireRun(project, wave, state) {
   if (!wave.runId) waveFail("wave has no bound run id", "CONTROLLER_STALE", 409);
   assertRunId(project, wave.runId, { state });
