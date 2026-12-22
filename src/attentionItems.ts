@@ -3,6 +3,7 @@
 import type { PaseoAgent } from "./agentTypes";
 import { isLocallyHidden, isMarkedUnread } from "./attentionLocal.ts";
 import { BORING_STALL_SECONDS, boringNeedsYouStall, formatToolMinutes, shortToolName } from "./boringHeaderStrip.ts";
+import { routesToOwner } from "./quietFold.ts";
 import type { Member } from "./teams.ts";
 
 export const LATER_MS = 2 * 3_600_000;
@@ -119,7 +120,23 @@ const inExplicitlyHiddenLane = (m: Member): boolean => {
   return !(legacyHub || kindLaneId(lanes, "bug", BUG_FALLBACK_IDS) === lane.id || kindLaneId(lanes, "audit", AUDIT_FALLBACK_IDS) === lane.id);
 };
 
-export function attentionItems(members: Member[], now?: number): AttentionItem[] {
+/**
+ * idea-3140 Q1: a worker's own error goes to its lane lead, not the owner. It reaches Needs-you only through routesToOwner (quietFold.ts, the
+ * single rule): no live lead in the lane, or the lead escalated it. "Escalated" has no data path here (a lead's `vs log needs-you` lives in
+ * the decision log, not on the agent payload, and names no worker), so it is always false: GAP, an escalated worker error stays off the list
+ * until the lead's own needs-you row shows. Leads, Buddies and hub/Trinity agents are not workers; their errors stay as before.
+ * `peers` = the lane's members when `members` is a partial slice (a single worker, a pin's workers); defaults to `members`.
+ */
+export function hasLiveLead(m: Member, peers: readonly Member[]): boolean {
+  const lane = m.laneId?.toLowerCase();
+  return peers.some(
+    (p) =>
+      p.kind === "lead" && p.team?.id === m.team?.id && p.laneId?.toLowerCase() === lane &&
+      !p.agent.archivedAt && !p.agent.archived && p.agent.status !== "closed",
+  );
+}
+
+export function attentionItems(members: Member[], now?: number, peers: readonly Member[] = members): AttentionItem[] {
   const out: AttentionItem[] = [];
   for (const m of members) {
     // Retired leads and archived/closed agents never need you (same rule as the badge counts).
@@ -132,6 +149,7 @@ export function attentionItems(members: Member[], now?: number): AttentionItem[]
       if (stalled) (kind = "stalled"), (reason = stalled);
     }
     if (!kind) continue;
+    if (kind === "error" && m.kind === "worker" && !routesToOwner({ hasLiveLead: hasLiveLead(m, peers), escalated: false })) continue;
     const item: AttentionItem = { id: m.agent.id, agent: m.agent, who: whoOf(m.agent), reason, kind };
     if (kind === "permission") {
       const p = m.agent.pendingPermissions?.[0] as { id?: string; kind?: string } | undefined;
@@ -204,10 +222,10 @@ export function glyphStatusOf(a: PaseoAgent, now: number): string | undefined {
 }
 
 /** A worker the Needs-you list shows as stalled (10m rule or hung tool). */
-export const isNeedsYouStalled = (m: Member, now: number): boolean => stalledCount([m], now) > 0;
+export const isNeedsYouStalled = (m: Member, now: number): boolean => stalledCount([m], now) > 0; // stalled is never an error: no peers needed
 
 /** A worker that counts toward Needs-you (permission, pick, error, label, stalled; not `finished`): it gets its own tree row instead of folding. */
-export const isInNeedsYou = (m: Member, now: number): boolean => attentionItems([m], now).some(isCountedAttention);
+export const isInNeedsYou = (m: Member, now: number, peers?: readonly Member[]): boolean => attentionItems([m], now, peers ?? [m]).some(isCountedAttention);
 
 const signatureOf = (a: PaseoAgent, kind: ItemKind) =>
   kind === "error" && a.status === "error" ? (a.lastError ?? "error") : (a.attentionReason ?? "attention");

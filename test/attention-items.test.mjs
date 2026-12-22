@@ -240,3 +240,27 @@ test("vs pin hide: legacy hub / bug / audit lanes (role by fallback id, no flags
     assert.equal(needsYouCount([m], NOW), 1, lane);
   }
 });
+
+test("idea-3140 Q1: a worker error routes to a live lead, not Needs you; no live lead (or the lead's own error) still shows", () => {
+  resetAttentionLocal();
+  const team = { id: "p", name: "P", lanes: [{ id: "ln" }, { id: "other" }, { id: "hh", hidden: true }] };
+  const mk = (id, kind, laneId, extra = {}) => ({ ...member(agent(id, { status: "error", ...extra })), kind, team, laneId });
+  const okLead = (id, laneId, extra = {}) => ({ ...member(agent(id, { status: "idle", ...extra })), kind: "lead", team, laneId });
+  const w = mk("w", "worker", "ln");
+  // live lead: worker error stays off the list and the count (badges and rows agree)
+  assert.deepEqual(attentionItems([w, okLead("l", "ln")], NOW).map((i) => i.id), []);
+  assert.equal(needsYouCount([w, okLead("l", "ln")], NOW), 0);
+  // no live lead (none, other lane, archived): it shows
+  assert.deepEqual(attentionItems([w], NOW).map((i) => i.id), ["w"]);
+  assert.deepEqual(attentionItems([w, okLead("l", "other")], NOW).map((i) => i.id), ["w"]);
+  assert.deepEqual(attentionItems([w, okLead("l", "ln", { archivedAt: ago(5) })], NOW).map((i) => i.id), ["w"]);
+  // a partial slice with the lane's members as peers gives the same answer
+  assert.deepEqual(attentionItems([w], NOW, [w, okLead("l", "ln")]).map((i) => i.id), []);
+  // the lead's own error, a buddy's error and a non-error worker row still show
+  assert.deepEqual(attentionItems([mk("le", "lead", "ln"), w], NOW).map((i) => i.id), ["le"]);
+  assert.deepEqual(attentionItems([mk("b", "brainstorm", "ln"), okLead("l", "ln")], NOW).map((i) => i.id), ["b"]);
+  const perm = member(agent("pw", { status: "idle", requiresAttention: true, attentionReason: "permission", pendingPermissions: [{ id: "r", kind: "tool" }] }));
+  assert.deepEqual(attentionItems([{ ...perm, team, laneId: "ln" }, okLead("l", "ln")], NOW).map((i) => i.id), ["pw"]);
+  // hidden-lane rule still wins over "no lead"
+  assert.deepEqual(attentionItems([mk("hw", "worker", "hh")], NOW).map((i) => i.id), []);
+});
