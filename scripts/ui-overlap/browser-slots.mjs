@@ -9,7 +9,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { accountHome } from "../../cli/fifo-queue.mjs";
-import { pidAlive, readLock, releaseLock, tryCreateLock } from "../../runner/lock.mjs";
+import { pidAlive, readLock, tryCreateLock } from "../../runner/lock.mjs";
 
 export const DEFAULT_BROWSER_SLOTS = 3;
 export const BROWSER_SLOT_WAIT_MS = 240_000;
@@ -38,6 +38,12 @@ export function browserSlotsDir(env = process.env) {
   if (o) return o;
   // Not VIBESQUAD_TEST_LOCK_DIR: hermetic.mjs gives every test process its own, which would defeat a cross-process cap.
   return path.join(accountHome(), ".cache", "vibesquad-test-lock", "browser-slots");
+}
+
+/** Remove the slot file only if it is still ours: pid AND token match (a reaped holder must not free the reaper's slot). */
+function releaseSlot(file, pid, token) {
+  const info = readLock(file);
+  if (info?.pid === pid && info.token === token) fs.rmSync(file, { force: true });
 }
 
 function reapIfStale(file, staleMs, now) {
@@ -72,7 +78,7 @@ export async function acquireBrowserSlot({ env = process.env, waitMs = BROWSER_S
         const token = randomUUID(); // ownership = pid + token: a holder reaped after staleMs must not free the reaper's slot
         if (tryCreateLock(file, process.pid, { body: { token } })) {
           let done = false;
-          const exit = () => releaseLock(file, process.pid, token);
+          const exit = () => releaseSlot(file, process.pid, token);
           process.once("exit", exit);
           return {
             slot: i,
@@ -81,7 +87,7 @@ export async function acquireBrowserSlot({ env = process.env, waitMs = BROWSER_S
               if (done) return;
               done = true;
               process.off("exit", exit);
-              try { releaseLock(file, process.pid, token); } catch {}
+              try { releaseSlot(file, process.pid, token); } catch {}
             },
           };
         }

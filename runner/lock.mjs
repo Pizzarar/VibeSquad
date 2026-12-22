@@ -129,9 +129,8 @@ export function tryCreateLock(
   return true;
 }
 
-export function releaseLock(file, pid = process.pid, token) {
-  const info = readLock(file);
-  if (info?.pid === pid && (token === undefined || info.token === token)) rmSync(file, { force: true });
+export function releaseLock(file, pid = process.pid) {
+  if (readLock(file)?.pid === pid) rmSync(file, { force: true });
 }
 
 /**
