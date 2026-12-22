@@ -356,14 +356,15 @@ test("stale ready refused: revision mismatch or stamp mismatch keeps state build
   assert.equal(staleRev.commitment.state, "building");
   assert.equal(ledger.get(c.id).state, "building");
 
-  // K1 M1: markReady(buildRevision: 2) before restarting build (building -> building) is refused as stale_revision
-  const unstartedRev2 = await ledger.markReady(c.id, {
+  // Attempting markReady with buildRevision=2 before a rebuild starts -> refused as stale_build_revision
+  const preRebuild = await ledger.markReady(c.id, {
     buildRevision: 2,
     sha: "1111111aaaaaaa",
     currentStampCommit: "1111111aaaaaaa",
   });
-  assert.equal(unstartedRev2.ready, false);
-  assert.equal(unstartedRev2.reason, "stale_revision");
+  assert.equal(preRebuild.ready, false);
+  assert.equal(preRebuild.reason, "stale_build_revision");
+  assert.equal(preRebuild.commitment.state, "building");
 
   // Restart build for revision 2 via building -> building with fresh sha
   const rebuilt = await ledger.transition(c.id, "building", { sha: "2222222bbbbbbb" });

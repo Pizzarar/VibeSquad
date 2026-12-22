@@ -4,19 +4,33 @@
 // registry, and the same `vite build` as `npm run build` (dist only; the live-runtime step sync-runtime is never run).
 // State: <vibesquadHome>/branch-previews/<project>/<slug>.json { pid, port, url, sha, branch, versionId, scratch, startedAt }.
 import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve, sep } from "node:path";
 import { SCRATCH_KEEP_MARKER, assertManagedScratchPath, createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
+import { COMMITMENT_ERROR_CODES, CommitmentError, commitmentLedgerPath, demoteStalePreviewCommitments, getCommitment, rollbackPreviewRefreshCommitments, shasMatch } from "./commitments.mjs";
+import { pinFile, previewSlug, readJson, readPreview, stateDir, stateFile } from "./preview-read.mjs";
+import { withFileLock } from "./file-lock.mjs";
 import { PreviewError, checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
 import { resolvedSince } from "./preview-hits.mjs";
-import { registerVersion } from "./playable-versions.mjs";
+import {
+  getJudgingSession,
+  getVersion,
+  pinJudgingSessionGuarded,
+  pruneVersion,
+  registerVersion,
+  restoreJudgingPinIfMatch,
+  rollbackVersionRegistration,
+  updateVersionLaunch,
+} from "./playable-versions.mjs";
+import { storePath } from "./playable-store.mjs";
+import { upsertProposal } from "./proposals.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
 
 const SERVE = new URL("./branch-preview-serve.mjs", import.meta.url).pathname;
-export { PreviewError, checkRef };
+export { PreviewError, checkRef, previewSlug, readPreview };
 
 const projectBuildHooks = new Map();
 const hookKey = (project) => scratchNameOf(project, "project").toLowerCase();
@@ -80,14 +94,24 @@ async function runBuildHook(hook, cwd, ctx) {
   return hook.distDir ?? null;
 }
 
-/** Collision-free key: url-safe encoding of the ref + a short hash of the EXACT ref (feat/x and feat-x differ). */
-export const previewSlug = (ref) => scratchNameOf(`preview-${checkRef(ref).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 60)}-${createHash("sha256").update(ref).digest("hex").slice(0, 10)}`, "unit");
-const stateDir = (project, home) => join(home ?? vibesquadHome(), "branch-previews", scratchNameOf(project, "project"));
-const stateFile = (project, ref, home) => join(stateDir(project, home), previewSlug(ref) + ".json");
 const serveCfgFile = (project, ref, home) => stateFile(project, ref, home).replace(/\.json$/, ".serve.json");
 // The pin lives in its OWN file: stop removes the running record, never the pin; only --refresh rewrites it.
-const pinFile = (project, ref, home) => stateFile(project, ref, home).replace(/\.json$/, ".pin.json");
-const readJson = (f) => { try { return JSON.parse(readFileSync(f, "utf8")); } catch { return null; } };
+
+/** Backfill instance identity on running previews persisted before previewId was introduced. */
+function previewIdIfRunning(rec, home) {
+  if (!rec) return rec;
+  const file = stateFile(rec.project, rec.ref, home);
+  const stored = readJson(file);
+  if (!stored) return rec;
+  if (typeof stored.previewId === "string" && stored.previewId.trim()) {
+    return rec.previewId === stored.previewId ? rec : { ...rec, previewId: stored.previewId };
+  }
+  const previewId = typeof rec.previewId === "string" && rec.previewId.trim()
+    ? rec.previewId
+    : randomBytes(8).toString("hex");
+  writeFileSync(file, JSON.stringify({ ...stored, previewId }, null, 2));
+  return { ...rec, previewId };
+}
 
 export function freePort() {
   return new Promise((ok, no) => {
@@ -110,15 +134,6 @@ export function isOurPreview(rec) {
   try { cmd = readFileSync(`/proc/${rec.pid}/cmdline`, "utf8").split("\0").join(" "); } catch { /* not Linux */ }
   if (cmd === null) { try { cmd = execFileSync("ps", ["-p", String(rec.pid), "-o", "command="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return false; } }
   return cmd.includes("branch-preview-serve.mjs") && cmd.includes(` ${rec.port} `) && Boolean(rec.cfg) && cmd.includes(rec.cfg);
-}
-
-/** Running record merged with the persistent pin; a stopped preview still reports its pin (pid null). */
-export function readPreview(project, ref, { home } = {}) {
-  const rec = readJson(stateFile(project, ref, home)), pin = readJson(pinFile(project, ref, home));
-  if (!rec && !pin) return null;
-  const base = rec ?? { project, ref, branch: ref, pid: null, repoRoot: pin.repoRoot };
-  const merged = pin ? { ...base, pinnedSha: pin.pinnedSha, pinnedAt: pin.pinnedAt, versionId: base.versionId ?? pin.versionId } : base;
-  return { ...merged, pinnedSha: merged.pinnedSha ?? merged.sha };
 }
 
 export function listPreviews(project, { home } = {}) {
@@ -163,22 +178,84 @@ export function previewStatus({ project, ref, repoRoot, home }) {
  * Opts: build (explicit build hook or test seam), buildHooks (per-project map/object of hooks), registerOpts (playable store opts), root (scratch root), home.
  * Per-project hooks can also be registered via registerPreviewBuildHook(project, hook); this repo's vite build stays default.
  */
-export async function startPreview({ project, ref, repoRoot, refresh = false, root = resolveManagedScratchRoot(), home, build, buildHooks, registerOpts, createdBy = null, watchParent = underTestRunner() } = {}) {
+const previewOpQueues = new Map();
+const PREVIEW_LOCK_HELD = Symbol("previewLockHeld");
+
+export async function withPreviewLock(project, ref, home, fn) {
+  const lockTarget = stateFile(project, ref, home);
+  const prev = previewOpQueues.get(lockTarget) ?? Promise.resolve();
+  let releaseQueue;
+  const current = new Promise((resolve) => { releaseQueue = resolve; });
+  const chained = prev.then(() => current, () => current);
+  previewOpQueues.set(lockTarget, chained);
+  await prev.catch(() => {});
+  try {
+    return await withFileLock(
+      lockTarget,
+      () => fn(),
+      { timeoutMs: 11 * 60_000, staleMs: 11 * 60_000 },
+    );
+  } finally {
+    releaseQueue();
+    if (previewOpQueues.get(lockTarget) === chained) previewOpQueues.delete(lockTarget);
+  }
+}
+
+/** Serialize Try pin changes with Flip back teardown for one preview, across server and CLI processes. */
+function withPreviewTryLock(project, ref, home, fn) {
+  return withFileLock(
+    `${stateFile(project, ref, home)}.try`,
+    fn,
+    { timeoutMs: 11 * 60_000, staleMs: 11 * 60_000 },
+  );
+}
+
+export async function startPreview(opts = {}) {
+  checkRef(opts?.ref);
+  if (opts?.[PREVIEW_LOCK_HELD]) return _startPreview(opts);
+  return withPreviewLock(opts.project, opts.ref, opts.home, () => _startPreview(opts));
+}
+
+async function _startPreview({ project, ref, repoRoot, refresh = false, expectedSha, root = resolveManagedScratchRoot(), home, build, buildHooks, registerOpts, createdBy = null, watchParent = underTestRunner() } = {}) {
   checkRef(ref);
   const buildHook = resolveBuildHook({ project, build, buildHooks });
   const tip = tipOf(repoRoot, ref);
   const prior = readPreview(project, ref, { home });
+  if (expectedSha !== undefined && expectedSha !== null) {
+    if (!shasMatch(tip, expectedSha)) {
+      throw new PreviewError("SHA_MISMATCH", `Branch ${ref} tip ${tip} does not match expected sha ${expectedSha}`);
+    }
+    if (prior && !refresh && !shasMatch(prior.pinnedSha, expectedSha)) {
+      throw new PreviewError("SHA_MISMATCH", `Existing preview for ${ref} is pinned to ${prior.pinnedSha}, expected ${expectedSha}`);
+    }
+  }
   const sha = prior && !refresh ? prior.pinnedSha : tip;
   const running = isOurPreview(prior);
   if (running) {
-    if (prior.pinnedSha === sha) return { ...prior, reused: true, ...previewBadge({ project, ref, repoRoot, pinnedSha: sha, home }) };
+    if (prior.pinnedSha === sha) {
+      const reusedPreview = previewIdIfRunning(prior, home);
+      await demoteStalePreviewCommitments(
+        { teamId: project, previewRef: ref, previewSha: sha },
+        { rootDir: home ?? vibesquadHome() },
+      );
+      return { ...reusedPreview, reused: true, ...previewBadge({ project, ref, repoRoot, pinnedSha: sha, home }) };
+    }
   }
-  if (prior?.scratch || running) await stopPreview({ project, ref, repoRoot, home, root });
+  if (prior?.scratch || running) await _stopPreview({ project, ref, repoRoot, home, root, pruneOutgoing: true });
+  if (prior?.versionId && !shasMatch(prior.pinnedSha, sha)) {
+    await pruneVersion(project, prior.versionId, registerOpts ?? (home ? { homeDir: home } : {}));
+  }
   const unit = previewSlug(ref);
   const sc = createLocalScratch({ root, project, unit, branch: ref, repoRoot });
   assertManagedScratchPath(sc.path, root);
   const cfg = serveCfgFile(project, ref, home);
+  const pinPath = pinFile(project, ref, home);
+  const priorPinRaw = existsSync(pinPath) ? readFileSync(pinPath, "utf8") : null;
+  let pinWritten = false;
   let child = null;
+  let versionId = null;
+  let registeredNewVersion = false;
+  const forwardDemotions = [];
   const detached = !watchParent;
   try {
     if (existsSync(join(sc.path, ".git"))) git(sc.path, "checkout", "--detach", "--force", sha);
@@ -221,18 +298,82 @@ export async function startPreview({ project, ref, repoRoot, refresh = false, ro
     const url = `http://127.0.0.1:${port}/`;
     const pinned = readJson(pinFile(project, ref, home));
     const reuseVersion = pinned && pinned.pinnedSha === sha ? pinned.versionId : null;
-    const versionId = reuseVersion ?? (await registerVersion({ project, commit: sha, kind: "worktree", branch: ref, label: `preview ${ref}@${sha.slice(0, 8)}`,
-      runnablePath: sc.path, launchScript: url, createdBy, meta: { preview: true, pinned: true, port, url } }, registerOpts)).versionId;
     const pinnedAt = pinned && pinned.pinnedSha === sha ? pinned.pinnedAt : new Date().toISOString();
-    writeFileSync(pinFile(project, ref, home), JSON.stringify({ project, ref, repoRoot, pinnedSha: sha, pinnedAt, versionId }, null, 2));
-    const rec = { project, ref, branch: ref, sha, pinnedSha: sha, pinnedAt, port, url, pid: child.pid, cfg, versionId, scratch: sc.path, repoRoot, startedAt: new Date().toISOString() };
+    // Badge generation reads the hit store and can fail. Validate it before publishing the stamp or
+    // registering a playable version, so a malformed store cannot strand a ready build in the queue.
+    const badge = previewBadge({ project, ref, repoRoot, pinnedSha: sha, home });
+    // Publish the new stamp before the first ledger sweep so an old-SHA hit cannot promote in an
+    // already-swept lane. The catch restores the old pin if any sweep fails.
+    writeFileSync(pinPath, JSON.stringify({
+      project,
+      ref,
+      repoRoot,
+      pinnedSha: sha,
+      pinnedAt,
+      versionId: reuseVersion,
+      // Reconciliation keeps old-SHA readiness valid until this provisional refresh commits.
+      ...(prior?.pinnedSha && !shasMatch(prior.pinnedSha, sha) ? { provisionalFromSha: prior.pinnedSha } : {}),
+    }, null, 2));
+    pinWritten = true;
+    await demoteStalePreviewCommitments(
+      { teamId: project, previewRef: ref, previewSha: sha },
+      {
+        rootDir: home ?? vibesquadHome(),
+        onLaneDemoted: (entries) => forwardDemotions.push(...entries),
+      },
+    );
+    // Register only after every failure-prone ledger sweep has committed; a failed refresh must not
+    // leave a ready queued version whose runnable worktree is about to be deleted.
+    if (reuseVersion) {
+      const updatedVer = await updateVersionLaunch(
+        project,
+        reuseVersion,
+        { runnablePath: sc.path, launchScript: url, meta: { preview: true, pinned: true, port, url } },
+        registerOpts,
+      );
+      if (updatedVer) versionId = updatedVer.versionId;
+    }
+    if (!versionId) {
+      versionId = (await registerVersion({ project, commit: sha, kind: "worktree", branch: ref, label: `preview ${ref}@${sha.slice(0, 8)}`,
+        runnablePath: sc.path, launchScript: url, createdBy, meta: { preview: true, pinned: true, port, url } }, registerOpts)).versionId;
+      registeredNewVersion = true;
+    }
+    const previewId = randomBytes(8).toString("hex");
+    const rec = { previewId, project, ref, branch: ref, sha, pinnedSha: sha, pinnedAt, port, url, pid: child.pid, cfg, versionId, scratch: sc.path, repoRoot, startedAt: new Date().toISOString() };
+    writeFileSync(pinPath, JSON.stringify({ project, ref, repoRoot, pinnedSha: sha, pinnedAt, versionId }, null, 2));
     writeFileSync(stateFile(project, ref, home), JSON.stringify(rec, null, 2));
-    return { ...rec, ...previewBadge({ project, ref, repoRoot, pinnedSha: sha, home }) };
+    return { ...rec, ...badge };
   } catch (e) {
     if (child?.pid) {
       if (detached) { try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} } }
       else { try { child.kill("SIGKILL"); } catch {} }
     }
+    if (pinWritten) {
+      if (priorPinRaw !== null) writeFileSync(pinPath, priorPinRaw);
+      else rmSync(pinPath, { force: true });
+      // markReady reads the preview stamp while holding each lane's ledger lock. Restoring the old
+      // stamp first prevents further new-SHA promotions. Roll back those promotions even on a failed
+      // first start, and restore any original-SHA readiness demoted by a failed refresh.
+      try {
+        await rollbackPreviewRefreshCommitments(
+          {
+            teamId: project,
+            previewRef: ref,
+            failedSha: sha,
+            restoredSha: prior?.pinnedSha ?? null,
+            demoted: forwardDemotions,
+          },
+          { rootDir: home ?? vibesquadHome() },
+        );
+      } catch { /* every lane is still attempted; preserve the refresh failure */ }
+    }
+    if (versionId && registeredNewVersion) {
+      try {
+        await rollbackVersionRegistration(project, versionId, registerOpts);
+      } catch { /* preserve the refresh failure; the version is never left ready by a successful rollback */ }
+    }
+    // A reused version predates this start call and can still back the persistent pin/judging session.
+    // Never prune it when a restart fails; only newly registered versions are rolled back above.
     rmSync(stateFile(project, ref, home), { force: true });
     rmSync(cfg, { force: true });
     cleanupScratch(repoRoot, sc.path);
@@ -275,21 +416,424 @@ function cleanupScratch(repoRoot, scratchPath) {
   try { git(repoRoot, "worktree", "prune"); } catch {}
 }
 
+function samePreviewIdentity(current, expected) {
+  if (!current || !expected) return false;
+  if (expected.previewId && current.previewId) {
+    return current.previewId === expected.previewId;
+  }
+  if (expected.startedAt && current.startedAt && current.startedAt !== expected.startedAt) return false;
+  if (expected.port !== undefined && current.port !== undefined && current.port !== expected.port) return false;
+  if (expected.pid !== undefined && current.pid !== undefined && current.pid !== expected.pid) return false;
+  if (expected.versionId && current.versionId && current.versionId !== expected.versionId) return false;
+  if (expected.pinnedSha && current.pinnedSha && !shasMatch(current.pinnedSha, expected.pinnedSha)) return false;
+  return Boolean(expected.previewId || expected.startedAt || expected.port !== undefined || expected.pid !== undefined || expected.versionId);
+}
+
 /**
  * Kill the server, remove the scratch worktree and the running record. The pin file and the playable-version record stay
  * (a later start serves the same pinned sha). The scratch path is validated first; the signal is sent only when the pid is
  * verifiably our preview server (isOurPreview).
  */
-export async function stopPreview({ project, ref, repoRoot, home, root = resolveManagedScratchRoot() } = {}) {
+export async function stopPreview(opts = {}) {
+  checkRef(opts?.ref);
+  return withPreviewLock(opts.project, opts.ref, opts.home, () => {
+    const preserveVersionId = opts.preservePinnedVersionId ?? null;
+    if (!preserveVersionId) return _stopPreview(opts);
+    const playOpts = opts.home ? { homeDir: opts.home } : {};
+    // Flip-back teardown and marking the stopped version non-ready are atomic with ordinary judging
+    // pin writes. Re-check the pin under this lock and keep a server the owner re-selected.
+    return withFileLock(storePath(opts.project, "versions", playOpts), (lock) => {
+      if (getJudgingSession(opts.project, playOpts).pinnedVersionId === preserveVersionId) {
+        return { stopped: false, reason: "preview_still_pinned" };
+      }
+      return _stopPreview({ ...opts, versionStoreLock: lock });
+    });
+  });
+}
+
+async function _stopPreview({ project, ref, repoRoot, home, root = resolveManagedScratchRoot(), expectedPreview = null, versionStoreLock = null, pruneOutgoing = false } = {}) {
   const rec = readJson(stateFile(project, ref, home));
   if (!rec) return { stopped: false };
+  if (expectedPreview && !samePreviewIdentity(rec, expectedPreview)) {
+    return { stopped: false, reason: "preview_changed" };
+  }
   let scratchOk = false;
   if (rec.scratch) {
     try { assertManagedScratchPath(rec.scratch, root); scratchOk = true; } catch (e) { if (e?.code !== "ENOENT") throw e; }
+  }
+  if (rec.versionId && (versionStoreLock || pruneOutgoing)) {
+    await pruneVersion(project, rec.versionId, home ? { homeDir: home } : {}, versionStoreLock);
   }
   if (isOurPreview(rec)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
   if (scratchOk) cleanupScratch(repoRoot ?? rec.repoRoot, rec.scratch);
   rmSync(stateFile(project, ref, home), { force: true });
   rmSync(serveCfgFile(project, ref, home), { force: true });
   return { stopped: true, port: rec.port, scratch: rec.scratch };
+}
+
+function requireReadyCommitment({ teamId, laneId, commitmentId, home }) {
+  const commitment = getCommitment({ teamId, laneId }, commitmentId, home ? { rootDir: home } : {});
+  if (!commitment) {
+    throw new CommitmentError(`Commitment ${commitmentId} not found`, COMMITMENT_ERROR_CODES.NOT_FOUND, 404);
+  }
+  if (commitment.state !== "ready_to_try") {
+    throw new CommitmentError(
+      `Commitment ${commitment.id} is ${commitment.state}, expected ready_to_try`,
+      COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+      409,
+      { id: commitment.id, state: commitment.state },
+    );
+  }
+  if (commitment.buildRevision !== commitment.revision) {
+    throw new CommitmentError(
+      `Commitment ${commitment.id} buildRevision ${commitment.buildRevision} is stale (revision ${commitment.revision})`,
+      COMMITMENT_ERROR_CODES.REVISION_MISMATCH,
+      409,
+      { id: commitment.id, buildRevision: commitment.buildRevision, revision: commitment.revision },
+    );
+  }
+  if (!commitment.sha || !commitment.previewRef) {
+    throw new CommitmentError(
+      `Commitment ${commitment.id} is missing sha or previewRef`,
+      COMMITMENT_ERROR_CODES.INVALID,
+      400,
+    );
+  }
+  return commitment;
+}
+
+/**
+ * K5 Try action: "Use for me" — pin the commitment's branch preview version for the owner without touching master.
+ */
+export async function useCommitmentForMe(opts = {}) {
+  const project = opts.project ?? opts.teamId;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const commitment = requireReadyCommitment({
+      teamId: opts.teamId,
+      laneId: opts.laneId,
+      commitmentId: opts.commitmentId,
+      home: opts.home,
+    });
+    const lockedRef = commitment.previewRef;
+    const outcome = await withPreviewTryLock(
+      project,
+      lockedRef,
+      opts.home,
+      // Refresh owns this lock through teardown, build and publication. Hold it across preview selection
+      // and the judging pin as well, so Try cannot select the outgoing version mid-refresh.
+      () => withPreviewLock(project, lockedRef, opts.home, async () => {
+        const current = requireReadyCommitment({
+          teamId: opts.teamId,
+          laneId: opts.laneId,
+          commitmentId: opts.commitmentId,
+          home: opts.home,
+        });
+        if (current.previewRef !== lockedRef) {
+          return { retry: true };
+        }
+        return { retry: false, result: await _useCommitmentForMe(opts, current) };
+      }),
+    );
+    if (!outcome.retry) return outcome.result;
+  }
+  throw new CommitmentError(
+    `Commitment ${opts.commitmentId} previewRef changed repeatedly while acquiring preview lock`,
+    COMMITMENT_ERROR_CODES.REVISION_MISMATCH,
+    409,
+    { id: opts.commitmentId },
+  );
+}
+
+async function _useCommitmentForMe({
+  teamId,
+  laneId,
+  commitmentId,
+  project,
+  repoRoot,
+  root = resolveManagedScratchRoot(),
+  home,
+  build,
+  buildHooks,
+  startPreviewFn,
+  versionId,
+} = {}, checkedCommitment = null) {
+  const commitment = checkedCommitment ?? requireReadyCommitment({ teamId, laneId, commitmentId, home });
+  const proj = project ?? teamId;
+  const playOpts = home ? { homeDir: home } : {};
+
+  let preview = null;
+  let targetVersionId = null;
+  if (versionId !== undefined && versionId !== null) {
+    if (typeof versionId !== "string" || !versionId.trim()) {
+      throw new PreviewError("INVALID_VERSION_ID", "versionId must be a non-empty string");
+    }
+    targetVersionId = versionId.trim();
+  }
+  if (typeof startPreviewFn === "function") {
+    preview = await startPreviewFn({
+      [PREVIEW_LOCK_HELD]: true,
+      project: proj,
+      ref: commitment.previewRef,
+      repoRoot,
+      expectedSha: commitment.sha,
+      root,
+      home,
+      build,
+      buildHooks,
+      registerOpts: playOpts,
+    });
+    const previewSha = preview?.pinnedSha ?? preview?.sha;
+    if (previewSha && !shasMatch(previewSha, commitment.sha)) {
+      throw new PreviewError(
+        "SHA_MISMATCH",
+        `Preview sha ${previewSha} does not match commitment sha ${commitment.sha}`,
+      );
+    }
+    targetVersionId = targetVersionId ?? preview?.versionId ?? null;
+  } else if (!targetVersionId) {
+    const existing = readPreview(proj, commitment.previewRef, { home });
+    if (existing && !shasMatch(existing.pinnedSha, commitment.sha)) {
+      throw new PreviewError(
+        "SHA_MISMATCH",
+        `Existing preview for ${commitment.previewRef} is pinned to ${existing.pinnedSha}, expected ${commitment.sha}`,
+      );
+    }
+    if (existing && isOurPreview(existing)) {
+      preview = previewIdIfRunning(existing, home);
+      targetVersionId = existing.versionId ?? null;
+    } else if (repoRoot) {
+      preview = await startPreview({
+        [PREVIEW_LOCK_HELD]: true,
+        project: proj,
+        ref: commitment.previewRef,
+        repoRoot,
+        expectedSha: commitment.sha,
+        root,
+        home,
+        build,
+        buildHooks,
+        registerOpts: playOpts,
+      });
+      targetVersionId = preview.versionId;
+    } else if (existing?.versionId) {
+      preview = existing;
+      targetVersionId = existing.versionId;
+    }
+  }
+  if (!preview && targetVersionId) {
+    const active = readPreview(proj, commitment.previewRef, { home });
+    if (active?.versionId === targetVersionId && isOurPreview(active) && shasMatch(active.pinnedSha, commitment.sha)) {
+      preview = previewIdIfRunning(active, home);
+    }
+  }
+  if (!targetVersionId) {
+    throw new PreviewError("NO_PREVIEW", `No preview or version available for ${commitment.previewRef}`);
+  }
+  const existingVer = getVersion(proj, targetVersionId, playOpts);
+  if (!existingVer) {
+    throw new PreviewError("NO_PREVIEW", `Version ${targetVersionId} not found for ${commitment.previewRef}`);
+  }
+  // H2 + M2: serialize commitment readiness/revision check and undo-target capture with the pin write under
+  // consistent lock order (judging-store lock -> commitment ledger lock).
+  const ledgerFile = commitmentLedgerPath({ teamId, laneId }, home ? { rootDir: home } : {});
+  let latestCommitment = null;
+  const { session, previousPinnedVersionId, tryOpId } = await pinJudgingSessionGuarded(proj, targetVersionId, {
+    ...playOpts,
+    tryKey: `${String(teamId).toLowerCase()}/${String(laneId).toLowerCase()}/${commitmentId}@r${commitment.revision}`,
+    wrap: (run) => withFileLock(ledgerFile, run),
+    guard: (version) => {
+      latestCommitment = requireReadyCommitment({ teamId, laneId, commitmentId, home });
+      if (
+        latestCommitment.revision !== commitment.revision
+        || latestCommitment.buildRevision !== commitment.buildRevision
+        || !shasMatch(latestCommitment.sha, commitment.sha)
+        || latestCommitment.previewRef !== commitment.previewRef
+      ) {
+        throw new CommitmentError(
+          `Commitment ${latestCommitment.id} changed during preview build (revision ${commitment.revision} -> ${latestCommitment.revision})`,
+          COMMITMENT_ERROR_CODES.REVISION_MISMATCH,
+          409,
+          {
+            id: latestCommitment.id,
+            expectedRevision: commitment.revision,
+            revision: latestCommitment.revision,
+            buildRevision: latestCommitment.buildRevision,
+          },
+        );
+      }
+      if (!version.commit || !shasMatch(version.commit, latestCommitment.sha)) {
+        throw new PreviewError(
+          "SHA_MISMATCH",
+          `Version ${targetVersionId} commit ${version.commit ?? "(none)"} does not match commitment sha ${latestCommitment.sha}`,
+        );
+      }
+    },
+  });
+  return {
+    ok: true,
+    action: "use_for_me",
+    commitment: latestCommitment,
+    preview,
+    previewId: preview?.previewId ?? null,
+    versionId: targetVersionId,
+    tryOpId,
+    previousPinnedVersionId,
+    session,
+  };
+}
+
+/**
+ * K5 Try action: "Flip back" — restore the owner's prior judging session pin (or unpin) and stop the branch preview.
+ */
+export async function flipBackCommitment(opts = {}) {
+  const commitment = getCommitment(
+    { teamId: opts.teamId, laneId: opts.laneId },
+    opts.commitmentId,
+    opts.home ? { rootDir: opts.home } : {},
+  );
+  if (!commitment) {
+    throw new CommitmentError(`Commitment ${opts.commitmentId} not found`, COMMITMENT_ERROR_CODES.NOT_FOUND, 404);
+  }
+  if (!commitment.previewRef) return _flipBackCommitment(opts);
+  return withPreviewTryLock(
+    opts.project ?? opts.teamId,
+    commitment.previewRef,
+    opts.home,
+    () => _flipBackCommitment(opts),
+  );
+}
+
+async function _flipBackCommitment({
+  teamId,
+  laneId,
+  commitmentId,
+  project,
+  previousVersionId = null,
+  expectedVersionId = null,
+  expectedTryOpId = null,
+  expectedPreviewId = null,
+  stopPreview: shouldStop = true,
+  repoRoot,
+  root = resolveManagedScratchRoot(),
+  home,
+} = {}) {
+  const commitment = getCommitment({ teamId, laneId }, commitmentId, home ? { rootDir: home } : {});
+  if (!commitment) {
+    throw new CommitmentError(`Commitment ${commitmentId} not found`, COMMITMENT_ERROR_CODES.NOT_FOUND, 404);
+  }
+  const proj = project ?? teamId;
+  const playOpts = home ? { homeDir: home } : {};
+  const preview = commitment.previewRef ? readPreview(proj, commitment.previewRef, { home }) : null;
+  const activePreview = preview && isOurPreview(preview) ? preview : null;
+  const expectedVer = typeof expectedVersionId === "string" && expectedVersionId.trim()
+    ? expectedVersionId.trim()
+    : (preview?.versionId ?? null);
+  const cleanTryOpId = typeof expectedTryOpId === "string" && expectedTryOpId.trim() ? expectedTryOpId.trim() : null;
+  const cleanPreviewId = typeof expectedPreviewId === "string" && expectedPreviewId.trim() ? expectedPreviewId.trim() : null;
+  if (!cleanTryOpId) {
+    throw new PreviewError("MISSING_TRY_OP_ID", "flipBackCommitment requires expectedTryOpId (tryOpId)");
+  }
+  const matchingActivePreview = Boolean(
+    activePreview
+    && (!expectedVer || !activePreview.versionId || activePreview.versionId === expectedVer),
+  );
+  if (shouldStop && matchingActivePreview && !cleanPreviewId) {
+    throw new PreviewError("MISSING_PREVIEW_ID", "flipBackCommitment requires expectedPreviewId (previewId) when a matching preview is active");
+  }
+
+  // M1 + M3: tryOpId governs pin restoration regardless of whether the preview was already stopped;
+  // previewId governs only which live server may be stopped.
+  const { session, pinRestored, restoredVersionId } = await restoreJudgingPinIfMatch(
+    proj,
+    {
+      previousVersionId,
+      expectedVersionId: expectedVer,
+      expectedTryOpId: cleanTryOpId,
+      matchVersion: (currentVer) => Boolean(
+        (!commitment.previewRef || currentVer.branch === commitment.previewRef)
+        && (!commitment.sha || (currentVer.commit && shasMatch(currentVer.commit, commitment.sha))),
+      ),
+    },
+    playOpts,
+  );
+
+  let stopped = { stopped: false };
+  if (shouldStop && activePreview) {
+    if (!pinRestored) {
+      const latestPreview = commitment.previewRef ? readPreview(proj, commitment.previewRef, { home }) : null;
+      const previewChanged = Boolean(cleanPreviewId && (!latestPreview || latestPreview.previewId !== cleanPreviewId));
+      stopped = { stopped: false, reason: previewChanged ? "preview_changed" : "try_op_changed" };
+    } else if (cleanPreviewId && activePreview.previewId !== cleanPreviewId) {
+      stopped = { stopped: false, reason: "preview_changed" };
+    } else if (restoredVersionId && activePreview.versionId === restoredVersionId) {
+      // A Try on an already-selected ordinary preview flips back to that same version. Its server
+      // still backs the restored judging pin and must remain available.
+      stopped = { stopped: false, reason: "preview_still_pinned" };
+    } else if (!expectedVer || !activePreview.versionId || activePreview.versionId === expectedVer) {
+      const expectedPreview = cleanPreviewId ? { ...activePreview, previewId: cleanPreviewId } : activePreview;
+      stopped = await stopPreview({
+        project: proj,
+        ref: commitment.previewRef,
+        repoRoot,
+        home,
+        root,
+        expectedPreview,
+        preservePinnedVersionId: activePreview.versionId,
+      });
+    }
+  }
+  return {
+    ok: true,
+    action: "flip_back",
+    commitment,
+    restoredVersionId,
+    pinRestored,
+    session,
+    stopped,
+  };
+}
+
+/**
+ * K5 Try action: "Propose for master" — file an open proposal for master review without bypassing master/proposal gates.
+ */
+export function proposeCommitmentForMaster({
+  teamId,
+  laneId,
+  commitmentId,
+  actor = { kind: "owner", id: "owner" },
+  rootDir,
+  baseDir,
+  home,
+  proposalId,
+  summary,
+} = {}) {
+  const commitment = requireReadyCommitment({ teamId, laneId, commitmentId, home });
+  const { proposal } = upsertProposal(
+    teamId,
+    laneId,
+    {
+      ...(proposalId ? { id: proposalId } : {}),
+      title: commitment.title,
+      summary: typeof summary === "string" && summary.trim()
+        ? summary.trim()
+        : `Propose commitment ${commitment.id} (${commitment.previewRef}@${commitment.sha.slice(0, 8)}) for master`,
+      status: "open",
+      refs: [
+        `commitment:${commitment.id}`,
+        `branch:${commitment.previewRef}`,
+        `sha:${commitment.sha}`,
+      ],
+    },
+    actor,
+    rootDir,
+    baseDir,
+  );
+  return {
+    ok: true,
+    action: "propose_for_master",
+    gated: true,
+    merged: false,
+    commitment,
+    proposal,
+  };
 }

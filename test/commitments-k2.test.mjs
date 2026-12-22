@@ -245,6 +245,17 @@ test("HTTP GET/POST /api/commitments supports full lifecycle, filters, and Tier 
   assert.equal(revised.commitment.title, "Only fix Reorder");
   assert.equal(revised.commitment.sha, undefined);
 
+  // H1: before a rebuild bumps buildRevision to 2, markReady with buildRevision=2 is refused as stale_build_revision
+  setStampCommit("deadbeef1234567");
+  const preRebuild = await (await post({
+    action: "markReady",
+    id: added1.commitment.id,
+    buildRevision: 2,
+  }, agentHeaders("rn-lead-mod"))).json();
+  assert.equal(preRebuild.ready, false);
+  assert.equal(preRebuild.reason, "stale_build_revision");
+  assert.equal(preRebuild.commitment.state, "building");
+
   // Restart build for revision 2 via building -> building transition with fresh sha
   const rebuilt = await (await post({
     action: "transition",
@@ -255,7 +266,20 @@ test("HTTP GET/POST /api/commitments supports full lifecycle, filters, and Tier 
   assert.equal(rebuilt.commitment.buildRevision, 2);
   assert.equal(rebuilt.commitment.sha, "deadbeef1234567");
 
+  // Rebuild starts for revision 2 (hold -> release to building) -> buildRevision becomes 2
+  await (await post({
+    action: "hold",
+    id: added1.commitment.id,
+  }, agentHeaders("rn-lead-mod"))).json();
+  const rebuild = await (await post({
+    action: "release",
+    id: added1.commitment.id,
+    state: "building",
+  }, agentHeaders("rn-lead-mod"))).json();
+  assert.equal(rebuild.commitment.buildRevision, 2);
+
   // H1: spoofed currentStampCommit in POST body must be ignored when server has no build-stamp.json
+  setStampCommit(null);
   const spoofNoStamp = await (await post({
     action: "markReady",
     id: added1.commitment.id,

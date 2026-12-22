@@ -104,7 +104,7 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     assert.equal(submissions.length, 2);
     await monitor.getByRole("button", { name: "Close Try" }).click();
     await page.setViewportSize({ width: 700, height: 844 });
-    const toggle = page.getByRole("button", { name: "Decisions, Bugs and Overlord" });
+    const toggle = page.getByRole("button", { name: "Needs you, Bugs and Overlord" });
     await toggle.click();
     await hit.getByText(/Pinned at \d+% across/).waitFor();
 

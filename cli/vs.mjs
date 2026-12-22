@@ -389,6 +389,7 @@ export function parseArgs(argv) {
     "stepTimeout",
     "hit",
     "reproJson",
+    "buildRevision",
   ]);
   const schedulerFields = new Set(["targetBranch", "retries", "attempt", "workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
     "deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd",
@@ -4123,6 +4124,7 @@ async function commandVersion(flags) {
       const bp = await import("../server/branch-preview.mjs");
       const ph = await import("../server/preview-hits.mjs");
       const repoRoot = resolveMainCheckout(ctx.cwd);
+      const previewLane = (flags.lane ?? ctx.env?.VS_LANE ?? (ctx.identity?.lane && ctx.identity.lane !== UNASSIGNED_LANE ? ctx.identity.lane : undefined)) || undefined;
       let line;
       if (flags.stop) { result = await bp.stopPreview({ project, ref: id, repoRoot }); line = result.stopped ? `stopped (port ${result.port} freed)` : "no preview running for that branch"; }
       else if (flags.status) { result = bp.previewStatus({ project, ref: id }); line = result ? `pinned ${result.pinnedSha.slice(0, 8)}  tip ${(result.tipSha ?? "?").slice(0, 8)}  ${result.behind ?? "?"} commits behind, ${result.resolved} hits resolved${result.running ? "" : "  (not running)"}` : "no preview for that branch"; }
@@ -4131,9 +4133,19 @@ async function commandVersion(flags) {
         if (flags.reproJson !== undefined) { try { repro = JSON.parse(flags.reproJson); } catch { throw new Error("--repro-json must be a JSON array of strings"); } }
         const pv = bp.readPreview(project, id);
         if (!pv) throw new Error("no preview for that branch: start it first (vs version preview <branch>)");
-        result = await ph.addHit({ project, ref: id, sha: pv.pinnedSha, text: flags.hit, repro });
+        result = await ph.addHit({ project, ref: id, sha: pv.pinnedSha, text: flags.hit, repro, ...(previewLane ? { lane: previewLane } : {}) });
         line = `hit ${result.id} at ${result.sha.slice(0, 8)} (${result.status})`;
-      } else if (flags.verify) { result = await ph.verifyOpenHits({ project, ref: id, repoRoot }); line = result.map((r) => `${r.id} ${r.status}${r.lastVerify?.timedOut ? " (timeout)" : ""}`).join("\n") || "no open hits"; }
+      } else if (flags.verify) {
+        const buildRevision = flags.buildRevision !== undefined ? parseNonNegInt(flags.buildRevision, "--build-revision") : undefined;
+        result = await ph.verifyOpenHits({
+          project,
+          ref: id,
+          repoRoot,
+          ...(previewLane ? { lane: previewLane } : {}),
+          ...(buildRevision !== undefined ? { buildRevision } : {}),
+        });
+        line = result.map((r) => `${r.id} ${r.status}${r.lastVerify?.timedOut ? " (timeout)" : ""}`).join("\n") || "no open hits";
+      }
       else { result = await bp.startPreview({ project, ref: id, repoRoot, refresh: !!flags.refresh, createdBy: ctx.identity?.agentId ?? null }); line = `${result.url}  pinned ${result.sha.slice(0, 8)}  ${result.versionId}${result.reused ? "  (already running)" : ""}`; }
       process.stdout.write((flags.json ? JSON.stringify(result) : line) + "\n");
       return 0;
