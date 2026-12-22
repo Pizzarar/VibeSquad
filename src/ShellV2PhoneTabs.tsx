@@ -3,17 +3,18 @@ import { fetchReturnDigest, type ReturnProject } from "./returnDigest";
 import type { TeamView } from "./teams";
 import "./shellV2Cockpit.css";
 
-const PHONE_TABS = ["Chat", "Try", "Direction", "Decide", "Projects"] as const;
+const PHONE_TABS = ["Chat", "Try", "Needs", "Projects"] as const;
 export type ShellV2PhoneTab = typeof PHONE_TABS[number];
+// Owner 12-22 rule: asks have one entry point, "Needs you". No Decide or Direction tab on the phone.
+const TAB_LABEL: Record<ShellV2PhoneTab | "Direction", string> = { Chat: "Chat", Try: "Try", Needs: "Needs you", Projects: "Projects", Direction: "Needs you" };
 
-export function ShellV2PhoneTabs({ active, onPick, decideCount, directionCount }: {
+export function ShellV2PhoneTabs({ active, onPick, needsCount }: {
   active: ShellV2PhoneTab;
   onPick: (tab: ShellV2PhoneTab) => void;
-  decideCount: number;
-  directionCount: number;
+  needsCount: number;
 }) {
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
-    const index = PHONE_TABS.indexOf(active);
+    const index = Math.max(0, PHONE_TABS.indexOf(active));
     const last = PHONE_TABS.length - 1;
     const next = { ArrowLeft: index === 0 ? last : index - 1, ArrowRight: index === last ? 0 : index + 1, Home: 0, End: last };
     const target = next[event.key as keyof typeof next];
@@ -27,7 +28,7 @@ export function ShellV2PhoneTabs({ active, onPick, decideCount, directionCount }
     {PHONE_TABS.map(tab => <button key={tab} type="button" role="tab" id={`shell-v2-phone-tab-${tab.toLowerCase()}`}
       aria-controls="shell-v2-phone-panel" aria-selected={tab === active} tabIndex={tab === active ? 0 : -1}
       onClick={() => onPick(tab)}>
-      {tab}{tab === "Direction" && directionCount > 0 && <span className="shell-v2-decide-count">{directionCount}</span>}{tab === "Decide" && decideCount > 0 && <span className="shell-v2-decide-count">{decideCount}</span>}
+      {TAB_LABEL[tab]}{tab === "Needs" && needsCount > 0 && <span className="shell-v2-decide-count">{needsCount}</span>}
     </button>)}
   </nav>;
 }

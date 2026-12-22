@@ -59,12 +59,12 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
     });
     const cockpit = page.getByTestId("phone-cockpit");
     const tabs = page.getByRole("tablist", { name: "Cockpit", exact: true });
-    const pick = name => tabs.getByRole("tab", { name, exact: name !== "Decide" }).tap();
+    const pick = name => tabs.getByRole("tab", { name, exact: name !== "Needs you" }).tap();
     await tabs.waitFor();
     assert.equal(await cockpit.getAttribute("data-android"), "true");
     assert.ok(await cockpit.locator(".phone-bar").evaluate(el => parseFloat(getComputedStyle(el).paddingTop) >= 36));
     const tabLabels = (await tabs.getByRole("tab").allTextContents()).map(label => label.replace(/\s*\d+$/, ""));
-    assert.deepEqual(tabLabels, ["Chat", "Try", "Direction", "Decide", "Projects"]);
+    assert.deepEqual(tabLabels, ["Chat", "Try", "Needs you", "Projects"]);
     assert.equal(await tabs.evaluate(el => el.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth), true);
     await pick("Try");
     await page.getByRole("link", { name: "Test preview" }).waitFor();
@@ -72,7 +72,7 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
     await page.getByText("Open now", { exact: true }).waitFor();
     await pick("Chat");
     await page.getByRole("tablist", { name: "Chats" }).waitFor();
-    await pick("Decide");
+    await pick("Needs you");
     const retry = page.getByRole("button", { name: "Retry", exact: true });
     await retry.waitFor();
     assert.deepEqual(await retry.evaluate(el => {
@@ -108,7 +108,7 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
     await page.clock.fastForward(8_100);
     assert.deepEqual(writes, []);
 
-    await pick("Decide");
+    await pick("Needs you");
     await slide(page, track, 1);
     await undo.waitFor();
     proposal.revision = 3;

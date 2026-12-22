@@ -12,23 +12,23 @@ const moduleCode = code.replace('import "./shellV2Cockpit.css";', "").replace(/f
 });
 const { ShellV2PhoneTabs } = await import(`data:text/javascript,${encodeURIComponent(moduleCode)}`);
 
-test("phone tabs keep the existing order with Direction after Try and show nonzero counts", () => {
-  const props = { active: "Decide", onPick: () => {}, decideCount: 3, directionCount: 2 };
+test("phone tabs: Chat, Try, one Needs you entry with its count, Projects; no Decide or Direction", () => {
+  const props = { active: "Needs", onPick: () => {}, needsCount: 3 };
   const html = renderToStaticMarkup(ShellV2PhoneTabs(props));
   const tabs = [...html.matchAll(/id="shell-v2-phone-tab-(\w+)"[^>]+aria-selected="(true|false)"/g)];
-  assert.deepEqual(tabs.map(([, id, selected]) => [id, selected]), [["chat", "false"], ["try", "false"], ["direction", "false"], ["decide", "true"], ["projects", "false"]]);
-  assert.match(html, /Decide<span class="shell-v2-decide-count">3<\/span>/);
-  assert.match(html, /Direction<span class="shell-v2-decide-count">2<\/span>/);
-  assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, decideCount: 0, directionCount: 0 })), /shell-v2-decide-count/);
+  assert.deepEqual(tabs.map(([, id, selected]) => [id, selected]), [["chat", "false"], ["try", "false"], ["needs", "true"], ["projects", "false"]]);
+  assert.match(html, /Needs you<span class="shell-v2-decide-count">3<\/span>/);
+  assert.doesNotMatch(html, /Decide|Direction/);
+  assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0 })), /shell-v2-decide-count|Decide|Direction/);
 });
 
 test("phone tab navigation wraps and focuses the same tab it activates", () => {
   const actions = [];
-  const { props } = ShellV2PhoneTabs({ active: "Chat", onPick: tab => actions.push(tab), decideCount: 0, directionCount: 0 });
-  const currentTarget = { querySelectorAll: () => Array.from({ length: 5 }, (_, index) => ({ focus: () => actions.push(index) })) };
+  const { props } = ShellV2PhoneTabs({ active: "Chat", onPick: tab => actions.push(tab), needsCount: 0 });
+  const currentTarget = { querySelectorAll: () => Array.from({ length: 4 }, (_, index) => ({ focus: () => actions.push(index) })) };
   const preventDefault = () => actions.push("handled");
   props.onKeyDown({ key: "Tab", currentTarget, preventDefault });
   assert.deepEqual(actions, []);
   props.onKeyDown({ key: "ArrowLeft", currentTarget, preventDefault });
-  assert.deepEqual(actions, ["handled", "Projects", 4]);
+  assert.deepEqual(actions, ["handled", "Projects", 3]);
 });

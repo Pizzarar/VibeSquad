@@ -100,9 +100,9 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       await page.setViewportSize({ width, height: width === 320 ? 700 : 844 });
       const tabs = page.getByRole("tablist", { name: "Cockpit" }).getByRole("tab");
       await tabs.nth(2).locator(".shell-v2-decide-count").waitFor();
-      await tabs.nth(2).locator(".shell-v2-decide-count").getByText("3", { exact: true }).waitFor();
-      assert.equal(await tabs.nth(3).locator(".shell-v2-decide-count").innerText(), "3");
-      await tabs.nth(4).click();
+      assert.equal(await tabs.nth(2).locator(".shell-v2-decide-count").innerText(), "3");
+      assert.equal(await tabs.count(), 4);
+      await tabs.nth(3).click();
       await page.getByRole("region", { name: "Projects" }).getByText(/3 need you/).waitFor();
       badgeLayout.push(await tabs.evaluateAll(buttons => {
         const labels = buttons.map(button => {
@@ -178,9 +178,10 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       await page.setViewportSize({ width, height: 1080 });
       let active;
       if (width <= 390) {
-        // The phone cockpit keeps its Direction tab; reach it from the project, not the all-projects desk.
+        // The phone has no Direction tab: reach the queue from the Needs you entry, in the project, not the all-projects desk.
         if (await panel.count()) await page.goBack();
-        await page.getByRole("tab", { name: /Direction/ }).click();
+        await page.getByRole("tab", { name: /Needs you/ }).click();
+        await phone.getByRole("button", { name: "Open Direction queue" }).click();
         active = phone.getByRole("region", { name: "Direction queue" });
       } else {
         if (!await panel.count()) await page.goForward();
@@ -292,7 +293,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     await needs.getByRole("button", { name: "Chat-only choice" }).waitFor();
 
     await page.setViewportSize({ width: 320, height: 700 });
-    const phoneDecide = page.getByRole("tab", { name: /Decide/ });
+    const phoneDecide = page.getByRole("tab", { name: /Needs you/ });
     await phoneDecide.click();
     await page.evaluate(agents => window.emitRunner({ kind: "roster", agents }), [agent, worker]);
     await phoneDecide.locator(".shell-v2-decide-count").getByText("2", { exact: true }).waitFor();
@@ -313,13 +314,12 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
 
     await page.setViewportSize({ width: 320, height: 844 });
     await page.getByTestId("phone-cockpit").waitFor();
-    await page.getByRole("tab", { name: /Direction/ }).click();
-    await phone.getByRole("region", { name: "Direction queue" }).getByText(/available to the owner/).waitFor();
-    assert.equal(await phone.getByRole("region", { name: "Direction queue" }).getByRole("button").count(), 0);
+    assert.equal(await page.getByRole("tab", { name: /Direction|Decide/ }).count(), 0, "no Direction or Decide tab on the phone");
+    await page.getByRole("tab", { name: /Needs you/ }).click();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
 
     await phoneDecide.click();
-    await phone.getByText("Decide is available to the owner with editing enabled.").waitFor();
+    await phone.getByText("Needs you is available to the owner with editing enabled.").waitFor();
     assert.equal(await phone.getByRole("tabpanel").getByRole("button").count(), 0);
     assert.equal(await phoneDecide.locator(".shell-v2-decide-count").count(), 0);
 
