@@ -450,6 +450,12 @@ html[data-theme="light"] .shell-v2-timeline {
 .tl-toast > i { display: block; width: 100%; height: 3px; background: var(--tl-mint); animation: tl-toast-drain var(--tl-undo-duration) linear forwards; }
 @keyframes tl-toast-drain { to { width: 0; } }
 
+/* The lens chips need ~700px; below that the row drops under the toolbar so labels and the Links label never clip or overlap. */
+@container (max-width: 1180px) {
+  .tl-top { flex-wrap: wrap; }
+  .tl-lenses { order: 2; flex-basis: 100%; }
+  .tl-links-label { margin-inline-start: auto; }
+}
 @container (max-width: 980px) {
   .tl-top { flex-wrap: wrap; }
   .tl-lenses { order: 2; flex-basis: 100%; overflow-x: auto; }

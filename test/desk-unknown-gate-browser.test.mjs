@@ -211,6 +211,23 @@ for (const cond of CONDITIONS) {
       for (const small of await page.locator(".tl-related small").allInnerTexts()) assert.doesNotMatch(small, /^(Building|Held|Queued for build)$/i, "waves related-card label");
     });
   });
+  test(`unknown gate: ${cond.name}: a selected Waves card shows the UnknownNote, never 'can be built on its own' or 'Nothing is waiting'`, { skip, timeout: 90_000 }, async t => {
+    await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
+      const cards = page.locator("[data-timeline-card]");
+      const count = await cards.count();
+      if (!count) { assert.equal(cond.sched, "down", "cards exist whenever the scheduler is up"); return; } // scheduler down: no cards to select
+      let notes = 0;
+      for (let i = 0; i < count; i += 1) {
+        await cards.nth(i).click();
+        const inspector = page.locator(".tl-inspector-body");
+        const text = await inspector.innerText();
+        assert.doesNotMatch(text, /Nothing\. It can be built on its own\./, `card ${i} waits-on empty claim`);
+        assert.doesNotMatch(text, /Nothing is waiting on this\./, `card ${i} unblocks empty claim`);
+        notes += await inspector.locator(".tl-related [data-unknown='true']").count();
+      }
+      assert.ok(notes > 0, "at least one selected card has an empty Waits on / Unblocks section that renders the UnknownNote");
+    });
+  });
   test(`unknown gate: ${cond.name}: Nothing is blocked is not claimed`, { skip, timeout: 90_000 }, async t => {
     await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
       assert.doesNotMatch(await page.locator(".tl-inspector-body").innerText(), /Nothing is blocked/);

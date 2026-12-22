@@ -278,8 +278,9 @@ async function loadPromiseTrack() {
     "./teams": moduleUrl("export const countsAsNeedsYou = member => Boolean(member.attention && member.attention.tone !== \"finished\" && member.kind !== \"old-lead\"), isHiddenLane = (_team, lane) => lane.hidden === true, isHubLane = (team, lane) => lane.hub === true || (lane.id != null && !team.lanes.some(l => l.hub === true) && lane.id === team.id), UNASSIGNED = { id: \"_unassigned\" };"),
     "./ui": moduleUrl("export const derived = () => ({ views: [] }), subscribeTree = () => {};"),
     "./utilityIcons": moduleUrl("export const UtilityIcon = () => null;"),
-    // The track reads the shared liveness gate; these renders model a live runner link with a fresh snapshot.
-    "./WorkingSignal": moduleUrl("export const UnknownNote = ({ text }) => text, useRunnerLink = () => 'up', useLiveness = () => ({ known: true, note: '' });"),
+    // The track reads the shared liveness gate; renders default to a live runner link with a fresh snapshot.
+    // A test may set globalThis.__vsLink / __vsLive (and must delete them) to model unknown link or scheduler states.
+    "./WorkingSignal": moduleUrl("export const UnknownNote = ({ text }) => text, useRunnerLink = () => globalThis.__vsLink ?? 'up', useLiveness = () => globalThis.__vsLive ?? ({ known: true, note: '' });"),
   };
   const { ShellV2PromiseTrack } = await import(moduleUrl(code.replace(/from "([^"]+)"/g,
     (_match, id) => `from ${JSON.stringify(imports[id] ?? import.meta.resolve(id))}`)));
@@ -693,4 +694,49 @@ test("L1: known footer numbers (a zero, a cap) show even when the track has no r
   assert.ok(markup.includes("shell-v2-track-spend"), "footer present with no rows");
   assert.match(footer, /data-metric="Landed"[^>]*><span>Landed<\/span><b>0<\/b>/);
   assert.match(footer, /\$25/);
+});
+
+test("L2: scheduler down with the link up, a 0-worker live lane says 'workers: status unknown', never '0 workers in flight'", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const lanes = [{ lane: { id: "idle-lane" }, members: [] }];
+  const props = {
+    exploringExpanded: true, owner: true, project: null, projectLabel: id => id, pending: { rows: [] },
+    feed: { status: { projects: {}, work: [] } }, laneLabel: (_p, l) => l, setSelected: () => {},
+    awakeViews: [{ team: { id: "studio", lanes: lanes.map(({ lane }) => lane) }, lanes }], projectLogs: {},
+  };
+  const selected = exploringLaneKey("studio", "idle-lane");
+  const known = renderToStaticMarkup(ShellV2PromiseTrack({ ...props, selected }));
+  assert.match(known, /0 workers in flight/, "healthy control: the claim still shows when the gate is known");
+  globalThis.__vsLink = "up";
+  globalThis.__vsLive = { known: false, note: "Scheduler status unknown" };
+  try {
+    const markup = renderToStaticMarkup(ShellV2PromiseTrack({ ...props, selected }));
+    assert.match(markup, /data-testid="shell-v2-live-lane-inspector"/);
+    assert.match(markup, /workers: status unknown/);
+    assert.doesNotMatch(markup, /0 workers in flight/);
+  } finally { delete globalThis.__vsLink; delete globalThis.__vsLive; }
+});
+
+test("an Exploring card's aria-label and inspector say 'last known' under an unknown gate, the raw state when known", async () => {
+  const ShellV2PromiseTrack = await loadPromiseTrack();
+  const { exploringLaneKey } = await import("../src/shellV2Logic.ts");
+  const lead = { kind: "lead", agent: { title: "Lead 9", status: "running" } };
+  const lanes = [{ lane: { id: "art" }, lead, members: [lead] }];
+  globalThis.__trackViews = [{ team: { id: "studio", lanes: lanes.map(({ lane }) => lane) }, lanes }];
+  const props = {
+    exploringExpanded: true, owner: true, project: null, projectLabel: id => id, pending: { rows: [] }, laneLabel: () => "Art",
+    feed: { status: { projects: {}, work: [{ workId: "job", project: "studio", lane: "build", state: "queued" }] } },
+    stages: { studio: { art: { stage: "exploring" } } }, selected: exploringLaneKey("studio", "art"), setSelected: () => {}, awakeViews: [], projectLogs: {},
+  };
+  const render = () => renderToStaticMarkup(ShellV2PromiseTrack(props));
+  const labelOf = markup => markup.match(/class="shell-v2-exploring-glyph"[^>]*>/)?.[0] ?? "";
+  try {
+    assert.match(labelOf(render()), /aria-label="Running"/);
+    globalThis.__vsLive = { known: false, note: "Scheduler status unknown" };
+    const unknown = render();
+    assert.match(labelOf(unknown), /aria-label="last known: Running"/);
+    assert.doesNotMatch(labelOf(unknown), /aria-label="Running"/);
+    assert.match(unknown, /<p>last known: Running/);
+  } finally { delete globalThis.__trackViews; delete globalThis.__vsLive; }
 });

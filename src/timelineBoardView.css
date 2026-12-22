@@ -90,6 +90,10 @@ button.tb-it[aria-pressed="true"] { outline: 2px solid var(--focus); outline-off
 .tb-it[data-bucket="blocked"] em { background: color-mix(in srgb, var(--tl-lilac) 30%, transparent); color: var(--text-1); }
 .tb-it[data-kind="com"] { border-radius: 10px; border: 1.5px dashed var(--text-3); background: transparent; color: var(--text-2); font-weight: 600; }
 .tb-glyph { flex: none; font-size: 12px; }
+/* Unknown: the row is amber, so the red emoji is tinted amber with it (emoji ignore color). */
+.tb-it[data-unknown] .tb-glyph { filter: sepia(1) saturate(3.5) hue-rotate(-12deg); }
+/* A finished mark is a last-known fact: under unknown it must not read as a healthy teal result. */
+.tb-it[data-kind="fin"][data-unknown] { border-color: var(--tl-amber); background: var(--tl-amber-bg); color: var(--tl-amber); }
 .tb-fold { align-self: flex-start; min-height: 24px !important; padding: 0 8px; border: 1px dashed var(--border-strong); border-radius: 4px; background: transparent; color: var(--text-1); font-size: 12.5px; font-weight: 700; cursor: pointer; }
 .tb-left .tb-fold { align-self: flex-end; }
 .tb-fold:hover { background: var(--surface-3); }

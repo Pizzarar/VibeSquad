@@ -265,6 +265,12 @@ html[data-vibe="boring"] .shell-v2-slot-number {
   font-variant-numeric: tabular-nums;
 }
 html[data-vibe="boring"] .shell-v2-slot-title { flex: 1; min-width: 9ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
+/* A "last known: ..." chip is the point of an unknown row: the title wraps to two lines so the chip keeps its whole text. */
+html[data-vibe="boring"] .shell-v2-track button.shell-v2-slot-toggle:has(.shell-v2-slot-chip [data-unknown]) { padding-block: 3px; }
+html[data-vibe="boring"] .shell-v2-slot-toggle:has(.shell-v2-slot-chip [data-unknown]) .shell-v2-slot-title {
+  display: -webkit-box; white-space: normal; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+}
+html[data-vibe="boring"] .shell-v2-slot-chip:has([data-unknown]) { flex: 0 0 auto; max-width: 55%; white-space: normal; line-height: 1.2; }
 html[data-vibe="boring"] .shell-v2-track-row:is([data-state="landed"], [data-state="queued"], [data-state="later"], [data-state="proposed"]) .shell-v2-slot-title {
   color: var(--text-2);
   font-weight: 500;

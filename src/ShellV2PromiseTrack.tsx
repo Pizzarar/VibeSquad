@@ -410,7 +410,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
           const title = `${name} · ${location}${stage === "unknown" ? "" : ` · ${explorationStages[stage]}`} · ${gate.known ? state : `last known: ${state}`}`;
           const card = <>
             <span className="shell-v2-exploring-glyph" aria-hidden={state === "Exploring"}
-              aria-label={state === "Exploring" ? undefined : state} role="img" />
+              aria-label={state === "Exploring" ? undefined : gate.known ? state : `last known: ${state}`} role="img" />
             <span className="shell-v2-exploring-label"><b>{name}</b><small>{location}</small></span>
             {stage !== "unknown" && <span className="shell-v2-exploring-stage">{explorationStages[stage]}</span>}
           </>;
@@ -421,7 +421,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
               {card}
             </button>
             {selected === key && <div className="shell-v2-live-lane-inspector" data-testid="shell-v2-exploring-inspector">
-              <p>{state}{stage !== "unknown" ? ` · ${explorationStages[stage]}` : ""}</p>
+              <p>{gate.known ? state : `last known: ${state}`}{stage !== "unknown" ? ` · ${explorationStages[stage]}` : ""}</p>
               {onOpenLane && canOpenLane && !canOpenLane(projectId, laneId) && <button type="button" className="shell-v2-open-lane" data-testid="shell-v2-exploring-open-disabled" disabled title={noLaneTarget}>Open lane</button>}
               {onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) && <a className="shell-v2-open-lane" data-testid="shell-v2-exploring-open"
                 href={`?team=${encodeURIComponent(projectId)}&lane=${encodeURIComponent(laneId)}`}
