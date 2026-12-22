@@ -1850,3 +1850,13 @@ test("idea-3116/3117: opencode-go Review routes kimi-k3.1-pro and minimax-m3 wit
   assert.equal(attestedModelMatches("gpt-6.3-astra", "gpt-6.3-astra", "codex", { attestedEffort: "high", actualEffort: null, session: true, tierA: true }), false);
   assert.equal(attestedModelMatches("claude-opus-5-5", "claude-opus-5-5", "claude", { attestedEffort: "high", actualEffort: "medium", session: true, tierA: true }), false);
 });
+
+test("idea-3172: an owner grant:<id> ref never authorizes a Review provider/model pin and is not consumed by it", async t => {
+  const { mintGrant, liveGrant } = await import("../server/review-override-grants.mjs");
+  const { spawn, posts, setPaseo } = rig(t);
+  setPaseo(roster(hubAgent, implementer));
+  const { grant } = mintGrant({ team, lane, caller: worker.id, cardId: "ny-00000000000000000009" });
+  await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: `grant:${grant.id}` }), refused);
+  assert.equal(posts.length, 0);
+  assert.ok(liveGrant(`grant:${grant.id}`), "not consumed");
+});

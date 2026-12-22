@@ -92,7 +92,8 @@ export function topicOf(item) {
 
 /** Whether two items may share a card: same Squad (any lanes), or across Squads when both name the same shared topic. */
 export function mayGroup(a, b) {
-  if (!a || !b || a.action || b.action) return false;
+  // idea-3172: a tagged Review override ask is never grouped; its card alone carries the "Grant review override" button.
+  if (!a || !b || a.action || b.action || a.reviewOverrideAsk || b.reviewOverrideAsk) return false;
   if (sameSquad(a, b)) return true;
   const t = topicOf(a);
   return Boolean(t) && t === topicOf(b);

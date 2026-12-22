@@ -1,6 +1,7 @@
 import { formatSkillIndex, listSkills } from "../vs-skills.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
+import { consumeGrant, isGrantRef } from "../review-override-grants.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
 import { LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, coordinatorProfileAlias, currentShippedLeadModel, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
 import { leadContextNote } from "../lead-thresholds.mjs";
@@ -4416,25 +4417,61 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             risk?.branch || reqLabels["vs.review-branch"] || reqLabels.branch || reqLabels.unit || reviewWriter?.branch || reviewWriter?.tipBranch,
           );
           if (roundBranch) {
-            const roundScope = reviewOverrideScope ?? teamOf({ ...reqLabels, team: reqLabels.team || env?.VS_TEAM || "", lane: reqLabels.lane || env?.VS_LANE || "" }, cwd);
+            // idea-3172 Sol r2 M3: for a verified agent caller the cap counts FAILs in the caller's own Squad (as the runner
+            // assigns its child), the same Squad a grant is redeemed in; never the request's labels/env, which could name a
+            // Squad with no FAILs and skip the cap (and the redemption + scope stamp) for an unpinned Review.
+            // Sol r3 M2: no reviewCaller hook = the owner/admin path (as leadPinTrustedNow). A lookup that throws or returns no
+            // matching record is an agent spawn whose caller cannot be verified: fail closed, never fall back to the request's
+            // Squad labels/env (which could name a Squad with no FAILs).
+            const caller: any = reviewCaller ? await reviewCaller().catch(() => null) : { kind: "owner" };
+            if (!caller) {
+              throw Object.assign(
+                new Error(`Review round cap for branch ${roundBranch} cannot be checked: the spawning agent could not be verified, so no Squad is counted and no grant is redeemed. Retry once the runner answers.`),
+                { code: "REVIEW_ROUND_CAP", status: 409, spawnRefused: true },
+              );
+            }
+            const callerId = caller?.kind === "agent" ? caller.id : "";
+            const callerTeam = caller?.kind === "agent" ? (caller.team ? teamIdOf(caller.team, currentTeams()) : UNASSIGNED_TEAM_ID) : "";
+            const roundScope = callerTeam
+              ? { team: callerTeam }
+              : reviewOverrideScope ?? teamOf({ ...reqLabels, team: reqLabels.team || env?.VS_TEAM || "", lane: reqLabels.lane || env?.VS_LANE || "" }, cwd);
             const roundTeam = roundScope?.team || UNASSIGNED_TEAM_ID;
             let roundAgents: any[] = [];
             try { roundAgents = await loadAgents(); } catch { /* fail open: still check team log */ }
             const failCount = await countBranchReviewFails(paseoApi, roundTeam, roundBranch, roundAgents, isWorkerBusy, lastReviewTurn, currentTeams());
             if (failCount >= REVIEW_ROUND_CAP) {
               const ref = String(reqLabels[OVERRIDE_AUTH_REF] || reqLabels.overrideRef || reqLabels.overrideDecision || env?.VS_OVERRIDE_AUTH_REF || env?.VS_OVERRIDE_REF || "").trim();
-              const caller = ref ? await reviewCaller?.().catch(() => null) : null;
-              const callerId = caller?.kind === "agent" ? caller.id : "";
               const roundLane = caller?.kind === "agent"
                 ? (caller.overlord ? (String(reqLabels.lane || env?.VS_LANE || "").trim() || caller.lane || "") : (caller.lane || ""))
-                : String(reqLabels.lane || env?.VS_LANE || roundScope?.lane || "").trim();
+                : String(reqLabels.lane || env?.VS_LANE || (roundScope as any)?.lane || "").trim();
               const roundModel = String(admission.model || next.model || "").trim();
-              const auth = ref ? await independentDecision(paseoApi, roundTeam, roundLane, ref, callerId, roundModel) : null;
-              if (!auth) {
-                throw Object.assign(
-                  new Error(`Review round cap (${failCount} FAIL rounds) reached for branch ${roundBranch}. Split into smaller reviewed slices or log \`vs log needs-you\` (or pass an Overlord/owner override ref).`),
-                  { code: "REVIEW_ROUND_CAP", status: 409, spawnRefused: true },
-                );
+              // idea-3172: `grant:<id>` is an owner-minted single-use grant (the Desk's "Grant review override" button). It is
+              // bound to caller + lane, expires in 15 min and is consumed atomically here; it never passes a provider/model pin.
+              if (isGrantRef(ref)) {
+                // Sol r1 M2: the Squad is the verified caller's own (as the runner assigns it), never the request's labels/env,
+                // and the checked team/lane ride the dispatch (vs.override-team/-lane) so runner/runner.mjs spawnMetaForAgent
+                // refuses the spawn if the caller was reassigned before dispatch.
+                const grantTeam = callerTeam && callerTeam !== UNASSIGNED_TEAM_ID ? callerTeam : "";
+                const used = !callerId
+                  ? { ok: false as const, reason: "a grant needs a verified agent caller" }
+                  : !grantTeam
+                    ? { ok: false as const, reason: "the caller has no Squad to redeem a grant in" }
+                    : consumeGrant({ team: grantTeam, ref, caller: callerId, lane: roundLane });
+                if (used.ok) reviewOverrideScope = { team: grantTeam, lane: roundLane };
+                if (!used.ok) {
+                  throw Object.assign(
+                    new Error(`Review round cap (${failCount} FAIL rounds) reached for branch ${roundBranch}: override ${ref} refused (${used.reason}). Ask the owner again: \`vs log needs-you "<ask>" --review-override-ask\`.`),
+                    { code: "REVIEW_ROUND_CAP", status: 409, spawnRefused: true },
+                  );
+                }
+              } else {
+                const auth = ref ? await independentDecision(paseoApi, roundTeam, roundLane, ref, callerId, roundModel) : null;
+                if (!auth) {
+                  throw Object.assign(
+                    new Error(`Review round cap (${failCount} FAIL rounds) reached for branch ${roundBranch}. Split into smaller reviewed slices, or log \`vs log needs-you "<ask>" --review-override-ask\` (the owner's "Grant review override" button gives you a single-use grant:<id> ref), or pass an Overlord/owner override ref.`),
+                    { code: "REVIEW_ROUND_CAP", status: 409, spawnRefused: true },
+                  );
+                }
               }
             }
           }

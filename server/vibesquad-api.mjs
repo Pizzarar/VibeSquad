@@ -104,8 +104,9 @@ import {
 import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
-import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
+import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsGrantOverride, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
+import { revokeCardGrants } from "./review-override-grants.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
 import { readRawBody, refuseBody } from "./request-body.mjs";
@@ -1798,7 +1799,13 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       // X1c: a verified agent is attributed by the server (never the body), with the worker/digest/lead rules.
       const caller = agentCaller(req);
       const teamId = (caller ? bindAgentTeam(caller, body.teamId || body.team, "vs-log") : body.teamId || body.team) || "vibesquad"; // idea-176
-      const laneId = body.laneId || body.lane || teamId;
+      let laneId = body.laneId || body.lane || teamId;
+      // idea-3172: a tagged Review override ask is bound to its verified agent caller's own lane (the lane its Review
+      // spawn is checked against), never the request's lane; the owner's shell cannot tag one.
+      if (body.reviewOverrideAsk === true) {
+        if (!caller || !caller.lane) return sendJson(res, 400, { ok: false, error: "reviewOverrideAsk: only a lane agent can tag a Review override ask" });
+        laneId = String(caller.lane);
+      }
       if (!TEAM_ID.test(String(teamId)) || !TEAM_ID.test(String(laneId))) return sendJson(res, 400, { ok: false, error: "bad team/lane" });
       const type = body.type || "metric";
       const text = String(body.text ?? (type === "needs-you" ? body.summary : "") ?? "").trim();
@@ -1811,25 +1818,37 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
         : null;
       await drainedFeedbackGate(caller, who.type, text, opts.backend); // idea-476: a drain is only logged once the lane holds nothing
       const rec = await digestLogRecord(caller, who.type, text, opts.backend); // idea-883: text + server-attested reviewer verdict
-      const resEntry = appendVsLogEntry({
-        teamId,
-        laneId,
-        agent: who.agent,
-        type: who.type,
-        text: rec.text,
-        verdict: rec.verdict,
-        refs: who.refs,
-        plan: body.plan, // idea-454: validated + auto-filled in appendVsLogEntry (handoff/done only)
-        pass: body.pass === true,
-        summary: body.summary,
-        decides: body.decides,
-        do: body.do,
-        alt: body.alt,
-        kind: body.kind,
-        action: body.action,
-        closes: close?.closed ? [close.id] : undefined,
-        reviewOverrideAuthority,
-      });
+      // idea-3172 Sol r2 M1: a close takes the card's Desk claim (the owner's Answer / Grant review override hold it while they
+      // run), so a close cannot land mid-issuance, and it revokes any live grant of the card: no live grant outlives its card.
+      // Taken after the last await before the append, so append + revoke run with no interleaving.
+      const releaseClose = close?.closed ? claimDecision(close.id) : () => {};
+      if (!releaseClose) return sendJson(res, 409, { ok: false, error: `the owner is answering ${close.id} on the Decision Desk right now; nothing was logged, retry in a moment` });
+      let resEntry;
+      try {
+        resEntry = appendVsLogEntry({
+          teamId,
+          laneId,
+          agent: who.agent,
+          type: who.type,
+          text: rec.text,
+          verdict: rec.verdict,
+          refs: who.refs,
+          plan: body.plan, // idea-454: validated + auto-filled in appendVsLogEntry (handoff/done only)
+          pass: body.pass === true,
+          summary: body.summary,
+          decides: body.decides,
+          do: body.do,
+          alt: body.alt,
+          kind: body.kind,
+          action: body.action,
+          reviewOverrideAsk: body.reviewOverrideAsk,
+          closes: close?.closed ? [close.id] : undefined,
+          reviewOverrideAuthority,
+        });
+        if (close?.closed) revokeCardGrants(close.id);
+      } finally {
+        releaseClose();
+      }
       // G2: a needs-you answer names its Decision Desk id (so the asker can close it); a close says what it did.
       const decisionId = resEntry.entry?.type === "needs-you" ? logItemId(teamId, resEntry.entry) : undefined;
       return sendJson(res, 200, { ok: true, entry: resEntry.entry, ...(decisionId ? { decisionId } : {}), ...(close ? { close } : {}) }); // idea-242 L1: no host log path in the answer
@@ -4437,8 +4456,10 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
           error => sendCaughtError(req, res, error, "return digest", { rootDir }));
       }
       case "/__vibesquad/decisions":
-      case "/__vibesquad/decisions/answer": {
+      case "/__vibesquad/decisions/answer":
+      case "/__vibesquad/decisions/grant-override": { // idea-3172: owner-only single-use Review round-cap override grant
         const dctx = { owner, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 128 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, appendLog: appendVsLogEntry, pickLiveAgent };
+        if (path === "/__vibesquad/decisions/grant-override") return handleDecisionsGrantOverride(req, res, dctx);
         return path === "/__vibesquad/decisions" ? handleDecisionsList(req, res, dctx) : handleDecisionsAnswer(req, res, dctx);
       }
       // Conference Ask2 B1 (tierA-security): the owner asks one guest model from the RiffBot. Owner-only like the Desk: gated reads +
