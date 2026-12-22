@@ -2338,7 +2338,7 @@ test("idea-3109 r18 H2: legacy unmarked coordinator profiles re-resolve the defa
   const all = { profiles: COORDINATOR_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: false })) };
   const dialog = (labels) => successorCoordinatorChoice(all, "model-agnostic-ops", successorPreferredProfile("model-agnostic-ops", labels) || undefined).picked;
   const legacy = dialog({ profile: "Lead - Gemini", role: "lead" });
-  assert.deepEqual([legacy?.name, legacy?.provider, legacy?.model], ["Lead - Claude", "claude", "claude-opus-5-6"]);
+  assert.deepEqual([legacy?.name, legacy?.provider, legacy?.model], ["Lead - Claude", "claude", "claude-opus-5-5"]);
   assert.equal(dialog({ profile: "Lead - Gemini", role: "lead", "vs.profile-owner": "1" })?.name, "Lead - Gemini");
   // Server successor (lead-handoff resolveLeadProfile) reads the same rule and marks what it launches.
   const { profilesPath, cleanup } = makeTempEnv();

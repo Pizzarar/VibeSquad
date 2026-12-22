@@ -67,7 +67,8 @@ test("score edits promote GPT through ranked roles and Pre-check spill, includin
   assert.equal(roleSpawnProfile("Pre-check", { now, caps }).profile.model, sol);
   assert.equal(roleLandingPick("pre-check", ROLE_TABLE["pre-check"], DEFAULT_TIER_LADDER, "normal", null, { capped: caps }).model, sol);
   for (const alias of ["Lead", "Brainstorm", "Buddy"]) {
-    const expected = alias === "Lead" ? "claude-opus-5-6" : sol;
+    // 12-22 owner Lead 5.6 default: the Lead alias replays its pack row (Opus 5.5); the hook upgrades a Lead request.
+    const expected = alias === "Lead" ? "claude-opus-5-5" : sol;
     assert.equal(resolveRoute({ role: alias }).model, expected, alias);
     assert.equal(resolveProfileWithFailover(alias, DEFAULT_PACK_PROFILES, []).profile.model, expected, alias);
   }

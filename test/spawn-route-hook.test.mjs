@@ -2384,8 +2384,13 @@ test("idea-3109 r5 H1: resolveLeadProfile re-resolves an effort-edited legacy Le
   const { currentShippedLeadModel } = await import("../server/coordinator-profiles.mjs");
   assert.equal(currentShippedLeadModel({ name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "high" }), "gpt-6.2-sol");
   assert.equal(currentShippedLeadModel({ name: "Lead - Gemini", role: "lead", provider: A, model: "gemini-4-hydrogen-medium", thinkingOptionId: "high" }), "gemini-4-neon");
-  // 12-22 owner Lead 5.6 default: Lead - Claude on the old shipped Opus 5.5 runs Opus 5.6 (caller keeps the saved effort).
-  assert.equal(currentShippedLeadModel({ name: "Lead - Claude", role: "lead", provider: C, model: "claude-opus-5-5", thinkingOptionId: "high" }), "claude-opus-5-6");
+  // 12-22 owner Lead 5.6 default: currentShippedLeadModel leaves Lead - Claude alone; the Lead-request resolver
+  // (lead-handoff currentLeadModel) runs Opus 5.6 for the stock Opus 5.5 row, any effort, and never for Lead - Sonnet.
+  const { currentLeadModel } = await import("../server/lead-handoff.mjs");
+  assert.equal(currentShippedLeadModel({ name: "Lead - Claude", role: "lead", provider: C, model: "claude-opus-5-5", thinkingOptionId: "high" }), "");
+  assert.equal(currentLeadModel({ name: "Lead - Claude", role: "lead", provider: C, model: "claude-opus-5-5", thinkingOptionId: "high" }), "claude-opus-5-6");
+  assert.equal(currentLeadModel({ name: "Lead - Sonnet", role: "lead", provider: C, model: "claude-sonnet-5-5" }), "");
+  assert.equal(currentLeadModel({ name: "Lead - Claude", role: "worker", provider: C, model: "claude-opus-5-5" }), "");
   for (const p of [
     { name: "Lead - Sonnet", role: "lead", provider: C, model: "claude-sonnet-5-5", thinkingOptionId: "high" },
     { name: "My Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra" },

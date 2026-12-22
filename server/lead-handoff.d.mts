@@ -11,7 +11,7 @@ export const WRITE_HANDOFF_PROMPT: string;
 export const TAKEOVER_CONFIRM_INSTRUCTION: string;
 /** idea-1077: the profile a failed-over agent was meant to run (lead successor or quota respawn). */
 export const FAILOVER_FROM_LABEL: string;
-/** 12-22 owner Lead 5.6 default: currentShippedLeadModel, but a Claude Lead keeps its saved model while the shipped one cannot run. */
+/** 12-22 owner Lead 5.6 default: currentShippedLeadModel, plus Opus 5.6 for the stock Lead - Claude row while 5.6 is active and advertised. */
 export function currentLeadModel(
   profile: { name?: string; role?: string; provider?: string; model?: string; modeId?: string; thinkingOptionId?: string } | undefined,
   opts?: { profilesPath?: string },

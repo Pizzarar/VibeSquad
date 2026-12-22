@@ -148,8 +148,7 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
 
       const paseoExpected = {
         provider: paseoProf.provider,
-        // 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): the shipped Lead - Claude moved to Opus 5.6.
-        model: targetName === "Lead - Claude" && paseoProf.model === "claude-opus-5-5" ? "claude-opus-5-6" : paseoProf.model,
+        model: paseoProf.model,
         modeId: paseoProf.modeId,
         thinkingOptionId: paseoProf.thinkingOptionId,
         featureValues: paseoProf.featureValues ?? undefined,
@@ -191,7 +190,6 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
       // idea-3109: Lead - Gemini returned to gemini-4-neon; Pre-check - Flash stays gemini-4-hydrogen-low (low).
       const wantModel = paseoProf.name === "Pre-check - Flash"
         ? "gemini-4-hydrogen-low"
-        : paseoProf.name === "Lead - Claude" && paseoProf.model === "claude-opus-5-5" ? "claude-opus-5-6" // 12-22 owner Lead default
         : paseoProf.model;
       const wantThinking = paseoProf.name === "Pre-check - Flash" ? "low" : paseoProf.thinkingOptionId;
       assert.equal(vsSpawn.model, wantModel);

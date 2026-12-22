@@ -1394,7 +1394,7 @@ test('usage review context: prompt includes @usa notes, friction, mcp-alias coun
     assert.match(prompt, /mcp-alias tool hits: create_agent@art-direction x1/, 'mcp-alias counts in the prompt');
     assert.match(prompt, /Recent agent errors:/, 'recent errors section present');
     assert.match(prompt, /Implement - Sonnet \(rn-e\): boom/, 'error message in the prompt');
-    assert.match(prompt, /Active profiles: .*Lead - Claude \(lead\/claude\/claude-opus-5-6\)/, 'profile catalog in the prompt');
+    assert.match(prompt, /Active profiles: .*Lead - Claude \(lead\/claude\/claude-opus-5-5\)/, 'profile catalog in the prompt');
     assert.match(prompt, /Runner turn caps: .*claude=7/, 'turn caps (env-overridden) in the prompt');
   } finally {
     if (prev === undefined) delete process.env.VS_RUNNER_TURN_CAP_CLAUDE;

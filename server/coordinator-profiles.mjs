@@ -1,6 +1,6 @@
 // Browser-safe defaults shared by the offline picker, profiles API and failover bootstrap.
 import { roleRungs } from "./headroom-spill.mjs";
-import { DEFAULT_TIER_LADDER, PROVIDERS, MODEL_FAMILIES, ROUTE_POOLS, ROLE_PROVIDER_CHAINS, poolOfKey } from "./provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, PROVIDERS, MODEL_FAMILIES, ROUTE_POOLS, ROLE_PROVIDER_CHAINS, leadRequestOnlyModel, poolOfKey } from "./provider-registry.mjs";
 import { andList, planningDocsReviewText } from "./review-rule.mjs";
 
 /** idea-3109 r15 H4: a Lead whose profile was picked automatically (default chain, providers off), not by the owner.
@@ -44,8 +44,7 @@ export function automaticPickLabels(picked, preferred) {
 
 /** idea-3109 r5 H1: models the shipped Lead profiles used to launch (by profile name). A saved copy still on one of them is a
  * legacy shipped record; migration only rewrites an unedited one, so an effort-only edit survives it. */
-// 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): Lead - Claude shipped Opus 5.5 before Opus 5.6.
-const LEGACY_LEAD_MODELS = Object.freeze({ "lead - codex": ["gpt-6.3-astra"], "lead - gemini": ["gemini-4-hydrogen-medium"], "lead - claude": ["claude-opus-5-5"] });
+const LEGACY_LEAD_MODELS = Object.freeze({ "lead - codex": ["gpt-6.3-astra"], "lead - gemini": ["gemini-4-hydrogen-medium"] });
 
 /** idea-3109 r5 H1: the shipped model an AUTOMATIC pick runs for a legacy shipped Lead profile (any effort), else "".
  * The caller keeps the saved effort and every other field; owner picks / custom profiles never call this.
@@ -137,8 +136,10 @@ export function coordinatorProfiles(registry = PROVIDERS) {
       const { coordinator = {}, roleMode, roleEffort, modes, featureValues } = registry[provider];
       // Generated aliases and handoffs must use the same top model as a
       // role spawn when several models in one pool can coordinate.
+      // 12-22 owner Lead 5.6 default: the pack row (and the profiles.json row seeded from it) keeps the pre-5.6 model; only a
+      // Lead request takes Opus 5.6, at spawn time (lead-handoff currentLeadModel), so a worker or Buddy naming it is unchanged.
       const top = registry === PROVIDERS && !coordinator.negotiateModel
-        ? roleRungs(provider, "top", role, DEFAULT_TIER_LADDER[provider]?.top)[0] : null;
+        ? roleRungs(provider, "top", role, DEFAULT_TIER_LADDER[provider]?.top, { selectModel: (m) => (leadRequestOnlyModel(m) ? null : m) })[0] : null;
       const effort = coordinator.effort ?? roleEffort;
       return {
         id: coordinator.ids?.[role] ?? `agent_profile_${role}_${provider}`,

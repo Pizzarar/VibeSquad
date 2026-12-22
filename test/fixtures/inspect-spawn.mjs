@@ -11,7 +11,8 @@ export async function inspectSpawn(before, request) {
 
 // Routing fixtures exercise the downstream cap, family and tier checks. A bare
 // provider is the UI placeholder. Explicit pins simulate an owner exception.
-export function routingFixture(before) {
+// `caller` is the reviewCaller identity the hook sees (default: the owner).
+export function routingFixture(before, caller = { kind: "owner" }) {
   return ctx => {
     const request = { ...ctx.request };
     const labels = request.labels;
@@ -21,6 +22,6 @@ export function routingFixture(before) {
     } else {
       request.env = { VS_PROFILE_DERIVED: "provider", ...request.env, VS_OVERRIDE_REASON: "Exercise routing constraints" };
     }
-    return before({ ...ctx, request, reviewCaller: async () => ({ kind: "owner" }) });
+    return before({ ...ctx, request, reviewCaller: async () => caller });
   };
 }

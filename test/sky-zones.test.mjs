@@ -351,9 +351,10 @@ test("idea-3109 r14 H2: Resume Overlord with no profile label takes the default 
     assert.equal(overlordProfile(view([member("buddy", "brainstorm"), prev(provider)]), all)?.name, "Lead - Claude", `${provider} all enabled`);
   }
   assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), prev("claude")])), "Lead - Claude");
-  // Regression (idea-3109 H1): fresh non-vibesquad hub Overlord picks Lead - Claude (claude-opus-5-6 since 12-22), never Sonnet.
+  // Regression (idea-3109 H1): fresh non-vibesquad hub Overlord picks Lead - Claude (pack row claude-opus-5-5; the spawn hook
+  // launches Opus 5.6 for the Lead request, test/opus-56-routing.test.mjs), never Sonnet.
   const fresh = overlordProfile(view([member("buddy", "brainstorm")]), profileState);
-  assert.deepEqual([fresh?.name, fresh?.provider, fresh?.model], ["Lead - Claude", "claude", "claude-opus-5-6"]);
+  assert.deepEqual([fresh?.name, fresh?.provider, fresh?.model], ["Lead - Claude", "claude", "claude-opus-5-5"]);
 });
 
 // idea-3109 r17 H3 (Review r3 rn-193aed36c613): the Lead successor dialog and Resume Overlord share one pick. A Gemini Lead
@@ -494,7 +495,7 @@ test("idea-3109 r18 H2: Resume Overlord on a legacy unmarked Lead - Gemini recor
   const all = { profiles: COORDINATOR_PROFILES, providers: COORDINATOR_PROVIDERS.map((p) => ({ ...p, status: "active", disabled: false })) };
   const prev = (labels) => ({ ...member("old", "lead"), agent: { ...member("old", "lead").agent, status: "closed", provider: "antigravity-cli", model: "gemini-4-neon", labels: { lane: "sq1", role: "lead", ...labels } } });
   const legacy = overlordProfile(view([member("buddy", "brainstorm"), prev({ profile: "Lead - Gemini" })]), all);
-  assert.deepEqual([legacy?.name, legacy?.provider, legacy?.model], ["Lead - Claude", "claude", "claude-opus-5-6"]);
+  assert.deepEqual([legacy?.name, legacy?.provider, legacy?.model], ["Lead - Claude", "claude", "claude-opus-5-5"]);
   const ownedPrev = overlordProfile(view([member("buddy", "brainstorm"), prev({ profile: "Lead - Gemini", "vs.profile-owner": "1" })]), all);
   assert.equal(ownedPrev?.name, "Lead - Gemini");
   // The owner's explicit pick (override) and its sticky successor both carry the owner marker; an automatic pick does not.

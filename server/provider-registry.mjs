@@ -1335,6 +1335,10 @@ export function isWeakestReviewLine(pool, model) {
 }
 
 const OPUS_56_RE = /(?:^|\/)claude-opus-5-6(?=$|-|\[)/i;
+/** 12-22 owner Lead 5.6 default: a model that only a Lead request runs automatically (never a pack row, worker or Buddy). */
+export function leadRequestOnlyModel(model) {
+  return OPUS_56_RE.test(String(model ?? "").trim());
+}
 const ASTRA_REVIEW_MODEL = /(?:^|\/)(?:gpt-[\d.]+-)?astra(?=$|-|\[)/i;
 
 // Stored orders may include retired pools. Keep custom providers and unknown user models,

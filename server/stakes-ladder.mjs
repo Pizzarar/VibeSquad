@@ -92,11 +92,10 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   let ineligible = false;
   if (scopedRole && stakesTier(s) === "top") {
     const eligible = (candidate) => candidate?.model && automaticRung(family, "top", scopedRole, candidate.model);
-    // 12-22 owner Lead 5.6 default: the shipped (uncustomized: every field but alternatives equal) Tier A rung yields to the
-    // Lead role rung head (Opus 5.6 while it is active and advertised, else 5.5). A saved custom rung and a worker request stay.
-    const shipped = DEFAULT_STAKES_LADDER[family]?.[s];
-    const isShipped = rung?.model && shipped && Object.keys({ ...rung, ...shipped }).every((k) => k === "alternatives" || rung[k] === shipped[k]);
-    if (scopedRole === "lead" && opts.requestRole !== "worker" && isShipped) {
+    // 12-22 owner Lead 5.6 default: for a Lead request with no owner marker / trusted pin (opts.leadDefault, set by the spawn
+    // hook), the BUILT-IN Tier A rung (never one from stakes-ladder.json, whatever it pins) yields to the Lead role rung head
+    // (Opus 5.6 while it is active and advertised, else Opus 5.5). Every other request keeps the base rung.
+    if (scopedRole === "lead" && opts.leadDefault === true && rung?.model && rung === DEFAULT_STAKES_LADDER[family]?.[s]) {
       const head = roleRungs(family, "top", "lead", DEFAULT_TIER_LADDER[family]?.top, {
         stakes: s, ...(opts.routingModes ? { routingModes: opts.routingModes } : {}),
         selectModel: (m, e) => (availableSpawnModel(family, m, e) === null ? null : m),

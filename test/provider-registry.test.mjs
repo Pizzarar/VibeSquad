@@ -178,11 +178,12 @@ test("Claude coordinator profiles and allowlist are shared across the default pa
       const expectOpus = role === "lead" || opus;
       const profile = COORDINATOR_PROFILES.find(p => p.name === defaultClaudeCoordinatorProfile(role, lane));
       assert.deepEqual([profile.provider, profile.model, profile.modeId, profile.thinkingOptionId],
-        ["claude", role === "lead" ? "claude-opus-5-6" : expectOpus ? "claude-opus-5-5" : "claude-sonnet-5-5", "auto", "medium"]); // 12-22 owner: Lead - Claude ships Opus 5.6
+        ["claude", expectOpus ? "claude-opus-5-5" : "claude-sonnet-5-5", "auto", "medium"]);
       assert.equal(DEFAULT_PACK_PROFILES.find(p => p.id === profile.id)?.name, profile.name);
       assert.equal(resolveRoute({ role, lane }).provider, role === "lead" ? "claude" : "antigravity-cli");
       const route = resolveRoute({ role, lane, explicit: { provider: "claude" } });
-      assert.deepEqual([route.provider, route.model, route.tier], [profile.provider, profile.model, expectOpus ? "top" : "mid"]);
+      // 12-22 owner Lead 5.6 default: the lead ROLE route runs Opus 5.6; the pack row itself stays Opus 5.5.
+      assert.deepEqual([route.provider, route.model, route.tier], [profile.provider, role === "lead" ? "claude-opus-5-6" : profile.model, expectOpus ? "top" : "mid"]);
     }
   }
 });

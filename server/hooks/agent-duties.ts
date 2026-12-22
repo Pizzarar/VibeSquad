@@ -3,7 +3,7 @@ import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNI
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { consumeGrant, isGrantRef } from "../review-override-grants.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
-import { LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, coordinatorProfileAlias, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
+import { LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, coordinatorProfileAlias, currentShippedLeadModel, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
 import { leadContextNote } from "../lead-thresholds.mjs";
 // VibeSquad agent duties: the hook closure the VS server hosts for runner agents (server/backend/runner-hooks.mjs).
 //
@@ -3233,8 +3233,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let matchedProfile = profileMatch?.profile ?? null;
         /** The saved profile model before failover / stakes rewrites (idea-3109 r14: never an owner pin by itself). */
         const savedProfileModel = migrateProviderModelId(matchedProfile?.provider, savedProfileModelOf(matchedProfile));
-        /** 12-22 owner Lead 5.6 default: the matched profile is the shipped pack row (no saved profiles.json row). */
-        const packProfile = Boolean(matchedProfile) && !SAVED_PROFILE_MODEL.has(matchedProfile as object);
 
         st.mark("match-profile");
         slots.refresh();
@@ -3274,6 +3272,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const c: any = reviewCaller ? await reviewCaller().catch(() => null) : { kind: "owner" };
           return Boolean(c) && (c.kind !== "agent" || c.overlord === true);
         })());
+        // 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): a Lead REQUEST (role=lead, or a ★ title with no role)
+        // on the stock Lead - Claude row (pack or saved, Opus 5.5) runs Opus 5.6 while 5.6 is active and advertised, decided here
+        // at profile selection so failover / stakes judge the model that launches. Any caller (owner, Overlord, Buddy, Lead
+        // handoff) gets the default; only an owner marker (vs.profile-owner) or a TRUSTED pin (route override / caller model,
+        // owner or Overlord caller) keeps the saved model. A worker / Buddy request naming the row resolves exactly as before.
+        const leadRequest = (explicitRole || titleRole) === "lead";
+        const leadDefaultOn = leadRequest && reqLabels[LEAD_PROFILE_OWNER_LABEL] !== "1" &&
+          !((routeOverride?.model || ownerCallerModel) && await leadPinTrustedNow());
+        if (leadDefaultOn && matchedProfile) {
+          const cur = currentLeadModel(matchedProfile);
+          if (cur && normalizeProviderFamily(matchedProfile.provider) === "claude") {
+            const m = String(matchedProfile.model ?? "");
+            matchedProfile = { ...matchedProfile, model: m.includes("/") ? `${m.split("/").slice(0, -1).join("/")}/${cur}` : cur };
+          }
+        }
         const spawnRoles = requestedProfileName && !profileMatch?.explicit ? liveRoles(loadStoredProfiles()) : undefined;
         // idea-3109 r13 H2: Lead / One Chat routes like normal stakes on stakes=mechanical. The cheap tier walk
         // (role-route, stakes ladder, failover cheapOnly) would land on gemini-helium / gemini-4-hydrogen-low or Haiku.
@@ -3792,7 +3805,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 (nextReqLabels ?? reqLabels)[LEAD_PROFILE_OWNER_LABEL] !== "1" && await leadPinTrustedNow()) {
               const bareSaved = String(matchedProfile.model ?? "").split("/").pop();
               const pinned = [routeOverride?.model, ownerCallerModel].some((q) => String(q ?? "").split("/").pop() === bareSaved);
-              const curShipped = pinned ? "" : currentLeadModel(matchedProfile);
+              const curShipped = pinned ? "" : currentShippedLeadModel(matchedProfile);
               if (curShipped) matchedProfile = { ...matchedProfile, model: String(matchedProfile.model).includes("/") ? `${String(matchedProfile.model).split("/").slice(0, -1).join("/")}/${curShipped}` : curShipped };
             }
             const fo = resolveProfileWithFailover(matchedProfile, loadStoredProfiles(), usageList, {
@@ -3825,6 +3838,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               if ("softFailover" in fo && fo.softFailover && fo.reason) softFailoverReason = fo.reason;
               if (!failoverOriginName) failoverOriginName = String(matchedProfile?.name ?? "");
               matchedProfile = fo.profile;
+              // 12-22 owner Lead 5.6 default: a Lead request failing over onto the stock Lead - Claude row runs the Lead default
+              // too (same claude pool admission already judged; 5.6 only while active and advertised).
+              const foCur = leadDefaultOn && normalizeProviderFamily(fo.profile.provider) === "claude" ? currentLeadModel(fo.profile) : "";
+              if (foCur && !String(fo.profile.model ?? "").includes("/")) matchedProfile = { ...fo.profile, model: foCur };
               legacyFailedOver = true;
               profileMatch = { profile: fo.profile, explicit: wasExplicit };
               // Relabel for the new provider: every carrier of the stale profile name (request labels, config labels, env)
@@ -4178,25 +4195,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (leadGuardOn && leadPinTrusted && next.model) {
             const l = nextReqLabels ?? reqLabels;
             const bare = String(next.model).split("/").pop();
-            // 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): an unmarked Lead request (not a worker naming a Lead
-            // profile) on the stock Lead - Claude Opus 5.5 also runs the shipped Opus 5.6, unless a stakes-ladder rung set the model.
-            // A worker request and a stakes-ladder rung (shipped or custom) never take the Claude upgrade.
-            const onClaude = normalizeProviderFamily(String(next.provider ?? provider)) === "claude";
-            const claudeLead = onClaude && explicitRole !== "worker" && !stakesRungModel;
-            if ((onClaude ? claudeLead : l[LEAD_PROFILE_AUTO_LABEL] === "1" || failoverOriginName) && l[LEAD_PROFILE_OWNER_LABEL] !== "1" && !leadOwnerPins.some((p) => String(p ?? "").split("/").pop() === bare)) {
-              const cur = currentLeadModel({ ...(matchedProfile ?? {}), name: String(matchedProfile?.name ?? l.profile ?? ""), model: bare });
+            if ((l[LEAD_PROFILE_AUTO_LABEL] === "1" || failoverOriginName) && l[LEAD_PROFILE_OWNER_LABEL] !== "1" && !leadOwnerPins.some((p) => String(p ?? "").split("/").pop() === bare)) {
+              const cur = currentShippedLeadModel({ ...(matchedProfile ?? {}), name: String(matchedProfile?.name ?? l.profile ?? ""), model: bare });
               if (cur) { next.model = String(next.model).includes("/") ? `${String(next.model).split("/").slice(0, -1).join("/")}/${cur}` : cur; changed = true; }
             }
-          }
-          // r3 H3: a worker request landing on a Lead profile at Opus 5.6 (the shipped Lead - Claude pack row, also as a failover
-          // target) with no model of its own keeps the pre-5.6 model (Opus 5.5): 5.6 is automatic for role=lead only. A saved
-          // profiles.json row on 5.6 is the owner's pick and stays.
-          const savedOpus56 = !packProfile && /(?:^|\/)claude-opus-5-6$/.test(savedProfileModel);
-          if (explicitRole === "worker" && !savedOpus56 && !ownerCallerModel && !routeOverride?.model && !stakesRungModel &&
-              matchedProfile?.role === "lead" && normalizeProviderFamily(String(next.provider ?? provider)) === "claude" &&
-              /(?:^|\/)claude-opus-5-6$/.test(String(next.model ?? ""))) {
-            next.model = String(next.model).replace(/claude-opus-5-6$/, "claude-opus-5-5");
-            changed = true;
           }
           const fix = leadHydrogenGuard({
             lead: leadGuardOn, model: next.model, effort: next.thinkingOptionId, ownerPins: leadOwnerPins, pinEffort: leadPinEffort,
@@ -4210,8 +4212,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         /** P5c: the tier the route resolved to, stamped as the `tier` label below. */
         let stampTier = "";
-        /** The stakes ladder set the model (Tier A rung): the Lead 5.6 upgrade/downgrade above leaves it alone. */
-        let stakesRungModel = false;
         // Routing by stakes (PLAN_ROUTING_BY_STAKES R1/R2): applied for the provider the spawn ended up on after
         // failover. An explicit caller model/thinking wins; missing/unknown stakes = normal = profile unchanged.
         {
@@ -4284,7 +4284,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 model: undefined as string | undefined,
                 effort: undefined as string | undefined,
               }
-            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel, effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, requestRole: explicitRole, routingModes: readRoutingModes() });
+            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel, effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: leadDefaultOn, routingModes: readRoutingModes() });
           if (keepModel || keepEffort) {
             // An explicit model/thinking beats the ladder AND an explicit profile's defaults; enforceProfileAfterSpawn must not revert it.
             if (keepModel) next.model = callerModel;
@@ -4298,7 +4298,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const model = legacyReviewMid && !keepModel ? legacyReviewMid.model : route.model;
             const effort = legacyReviewMid && !keepEffort ? legacyReviewMid.effort : route.effort;
             if (model && model !== next.model) next.model = model;
-            if (model) stakesRungModel = true;
             if (effort && effort !== next.thinkingOptionId) next.thinkingOptionId = effort;
             changed = true;
             const at = Date.now();
@@ -4340,8 +4339,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 shadow = legacyShadowMismatch(
                   meta,
                   { provider: String(next.provider ?? provider), model: next.model, effort: next.thinkingOptionId },
-                  // r3 H3: the replay models a Lead (Opus 5.6); a worker naming a Lead profile keeps the pre-5.6 model.
-                  { skipModel: keepModel || (explicitRole === "worker" && /claude-opus-5-6$/.test(String(meta.route.model ?? ""))), skipEffort: keepEffort },
+                  // 12-22 owner Lead 5.6 default: the legacy replay predates it, so a Lead request on Opus 5.6 is no model mismatch.
+                  { skipModel: keepModel || (leadDefaultOn && /(?:^|\/)claude-opus-5-6$/.test(String(next.model ?? ""))), skipEffort: keepEffort },
                 );
               }
             }

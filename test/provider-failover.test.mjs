@@ -192,7 +192,7 @@ test("4. toPaseoSpawnConfig with usageProviders fails over automatically and pre
   const okUsage = [{ id: "claude", status: "ok", usedPct: 50, remainingPct: 50 }];
   const normalCfg = toPaseoSpawnConfig("Lead - Claude", { usageProviders: okUsage }, DEFAULT_PACK_PROFILES);
   assert.equal(normalCfg.provider, "claude");
-  assert.equal(normalCfg.model, "claude-opus-5-6", "12-22 owner: the shipped Lead - Claude runs Opus 5.6");
+  assert.equal(normalCfg.model, "claude-opus-5-5");
   assert.equal(normalCfg.failover, undefined);
 });
 

@@ -16,10 +16,14 @@ import {
   routeProviderFamily,
   stakesTier,
 } from "../server/stakes-ladder.mjs";
-import { A, C, CAP_SETS, GOLDEN, LEAD_OPUS, O, TODAY_FIXTURE, USER_PROFILES, goldenRow, pick, row, today } from "./helpers/route-golden.mjs";
+import { A, C, CAP_SETS, GOLDEN, O, TODAY_FIXTURE, USER_PROFILES, pick, row, today } from "./helpers/route-golden.mjs";
+
+// 12-22 owner Lead 5.6 default: the Lead ROLE route ("lead") runs Opus 5.6; legacy profile names replay their pack row (5.5),
+// the spawn hook applies the default per Lead request (test/opus-56-routing.test.mjs).
+const LEAD_OPUS = "claude-opus-5-6";
+const goldenRow = (g) => row(g.provider, g.model, g.effort, g.modeId);
 
 const OPUS_MED = row(C, "claude-opus-5-5", "medium", "auto");
-const LEAD_OPUS_MED = row(C, LEAD_OPUS, "medium", "auto");
 const SOL_MED = row("codex", "gpt-6.2-sol", "medium", "default");
 const SONNET_MED = row(C, "claude-sonnet-5-5", "medium", "auto");
 const NEON_AE = row(A, "gemini-4-neon", "medium", "accept-edits");
@@ -32,7 +36,7 @@ const AGY = "agy-claude"; // R10: Claude on agy, walked just before direct claud
 const FAILOVER_GOLDEN = [
   ["Lead - Claude", [C], SOL_MED],
   ["Lead - Claude", [C, A], SOL_MED],
-  ["Lead - Gemini", [A], LEAD_OPUS_MED],
+  ["Lead - Gemini", [A], OPUS_MED],
   ["Lead - Gemini", [A, C], SOL_MED],
   ["Brainstorm - Claude", [C], NEON_AE],
   ["Brainstorm - Claude", [C, A], DSP],
@@ -84,7 +88,7 @@ test("bare coordinator aliases follow role chain (Lead -> Claude, Brainstorm/Bud
     ["vibesquad", "Claude", "claude-opus-5-5"],
   ]) {
     const lead = resolveRoute({ role: "Lead", lane, stakes: "normal" });
-    assert.deepEqual(pick(lead), LEAD_OPUS_MED, `Lead/${lane}`);
+    assert.deepEqual(pick(lead), OPUS_MED, `Lead/${lane}`);
     assert.deepEqual([lead.reason, lead.legacy, lead.alias], ["legacy-name", "Lead - Claude", "Lead"]);
     assert.deepEqual(pick(resolveRoute({ role: "Lead", lane, caps: [C] })), SOL_MED, `Lead/${lane} claude capped`);
     // Regression (idea-3109 H1): normal-stakes lead role outside the 3 Opus lanes routes to Opus -> Sol -> Neon.
@@ -607,11 +611,11 @@ test("idea-3109 r4 M1: legacy Lead diagnostic replay honors owner chain when Cla
   }
 });
 
-test("idea-3109 r12 M1: legacy Lead - Sonnet with Sonnet off and Opus active replays claude/claude-opus-5-6 (12-22 Lead default) at normal and Tier A", () => {
+test("idea-3109 r12 M1: legacy Lead - Sonnet with Sonnet off and Opus active replays claude/claude-opus-5-5 at normal and Tier A (the hook runs the Lead default; legacy replay keeps the pack row)", () => {
   assert.deepEqual(LEGACY_ROUTES["Lead - Sonnet"].via, ["Lead - Sonnet", "Lead - Claude", "Lead - Codex", "Lead - Gemini"]);
   const routingModes = { modes: {}, modelModes: { "claude-sonnet-5-5": "off", "claude-opus-5-5": "active" } };
   for (const stakes of ["normal", "tierA-security"]) {
     const route = resolveRoute({ role: "Lead - Sonnet", stakes, routingModes });
-    assert.equal(`${route.provider}/${route.model}`, `claude/${LEAD_OPUS}`, stakes);
+    assert.equal(`${route.provider}/${route.model}`, "claude/claude-opus-5-5", stakes);
   }
 });

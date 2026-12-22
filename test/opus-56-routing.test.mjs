@@ -11,6 +11,7 @@ import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
+import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { clearModelProbeCache } from "../server/providers-catalog.mjs";
 import { modelProbeCache } from "../server/model-advertisements.mjs";
 import { overlordProfile, spinUpOverlord } from "../src/skyZonesLogic.ts";
@@ -129,6 +130,11 @@ const HOOK_CWD = "/projects/VibeSquad/.worktrees/opus56-test";
 const O55 = "claude-opus-5-5";
 /** Saved = profiles.json carries the stock Lead - Claude row on Opus 5.5 (an old install); none = shipped pack rows only. */
 const PROFILE_SETS = { saved: USER_PROFILES, none: [] };
+/** seeded = profiles.json holds the shipped pack Lead - Claude row verbatim (first-run import). */
+const SEEDED = DEFAULT_PACK_PROFILES.filter((p) => p.name === "Lead - Claude");
+const SOL = "codex/gpt-6.2-sol";
+/** The reviewCaller identity the hook sees: owner (UI), Buddy, Lead and worker agents. */
+const CALLERS = { owner: { kind: "owner" }, buddy: { kind: "agent", role: "brainstorm" }, lead: { kind: "agent", role: "lead" }, worker: { kind: "agent", role: "worker" } };
 
 async function withHook(profiles, fn, { modelModes, stakesLadder, advertised } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "vs-opus56-"));
@@ -149,11 +155,11 @@ async function withHook(profiles, fn, { modelModes, stakesLadder, advertised } =
     dispatchSlots: createDispatchSlots({ clock: () => now, ttlMs: 1 }), startWatcher: false, cappedProviders: {},
     setLabels: async () => {}, archiveAgent: async () => {}, applyAgentSettings: async () => {}, refuseAgent: async () => {},
   })({ before: (name, f) => { if (name === "agent.create") before = f; return () => {}; }, on: () => () => {} });
-  const spawn = async (config, labels, env) => {
+  const spawn = async (config, labels, env, caller) => {
     now++;
     const req = { config: { cwd: HOOK_CWD, ...config }, labels: { team: "vibesquad", lane: "vibesquad", ...labels }, ...(env ? { env } : {}) };
     if (/review/i.test(labels.profile)) req.env = { VS_WRITER_FAMILY: "glm", ...req.env };
-    return (await routingFixture(before)({ request: req })) ?? req;
+    return (await routingFixture(before, caller)({ request: req })) ?? req;
   };
   try {
     await fn({ spawn, profilesPath });
@@ -229,11 +235,18 @@ test("hook: a lead successor (resolveLeadProfile) launches Opus 5.6", async () =
   }
 });
 
-test("hook r3 H3: a worker naming Lead - Claude keeps the base model (Opus 5.5), saved row or not", async () => {
-  for (const [set, profiles] of Object.entries(PROFILE_SETS)) {
+test("hook r3 H3: a worker or Buddy naming Lead - Claude keeps the base model (Opus 5.5), any caller, saved/seeded row or not", async () => {
+  for (const [set, profiles] of Object.entries({ ...PROFILE_SETS, seeded: SEEDED })) {
     await withHook(profiles, async ({ spawn }) => {
-      for (const config of [{}, { provider: "claude" }]) {
-        assert.equal(await tryLand(spawn(config, { profile: "Lead - Claude", role: "worker" })), `claude/${O55}`, `${set} ${JSON.stringify(config)}`);
+      for (const role of ["worker", "brainstorm"]) {
+        for (const [cn, caller] of Object.entries(CALLERS)) {
+          for (const stakes of ["normal", "tierA-security"]) {
+            for (const config of [{}, { provider: "claude" }]) {
+              const at = `${set} ${role} ${cn} ${stakes} ${JSON.stringify(config)}`;
+              assert.equal(await tryLand(spawn(config, { profile: "Lead - Claude", role, stakes }, undefined, caller)), `claude/${O55}`, at);
+            }
+          }
+        }
       }
     });
   }
@@ -246,16 +259,33 @@ test("hook: Lead - Sonnet stays on Sonnet; an owner-marked saved 5.5 Lead row st
   });
 });
 
-test("hook: no non-Lead role gets Opus 5.6 automatically (normal and Tier A, claude preferred)", async () => {
-  await withHook([], async ({ spawn }) => {
-    for (const profile of ["Implement", "Review", "Brainstorm", "Planner", "Pre-check", "Work Order", "Brainstorm - Claude"]) {
-      for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+// Exact base (14b00a93d) landings, from the mod69 base probe (probe2 base2.clean.json): any change or refusal fails.
+const NEON = "antigravity-cli/gemini-4-neon";
+const NON_LEAD_BASE = {
+  Implement: { normal: "antigravity-cli/gemini-4-hydrogen-medium", tierA: NEON },
+  Review: { normal: NEON, tierA: NEON },
+  "Pre-check": { normal: "antigravity-cli/gemini-4-hydrogen-low", tierA: NEON },
+  Planner: { normal: NEON, tierA: NEON },
+  "Work Order": { normal: NEON, tierA: NEON },
+  Brainstorm: { normal: NEON, tierA: NEON },
+  "Brainstorm - Claude": { normal: `claude/${O55}`, tierA: `claude/${O55}` },
+};
+test("hook: no non-Lead role gets Opus 5.6 automatically; every caller lands the exact base route (normal and Tier A, Opus 5.6 on or off)", async () => {
+  for (const [tag, opts] of [["both on", {}], ["5.6 off", { modelModes: { [O56]: "off" } }]]) {
+    await withHook(USER_PROFILES, async ({ spawn }) => {
+      for (const [profile, want] of Object.entries(NON_LEAD_BASE)) {
         const role = profile.startsWith("Brainstorm") ? "brainstorm" : "worker";
-        const got = await tryLand(spawn({ provider: "claude" }, { profile, role, stakes }));
-        assert.doesNotMatch(got, /claude-opus-5-6/, `${profile} ${stakes}: ${got}`);
+        for (const [cn, caller] of Object.entries(CALLERS)) {
+          for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+            for (const config of [{}, { provider: "claude" }]) {
+              const got = await tryLand(spawn(config, { profile, role, stakes }, undefined, caller));
+              assert.equal(got, stakes === "normal" ? want.normal : want.tierA, `${tag} ${profile} ${cn} ${stakes} ${JSON.stringify(config)}`);
+            }
+          }
+        }
       }
-    }
-  });
+    }, opts);
+  }
 });
 
 test("hook: a customised claude Tier A rung is left alone for a Lead", async () => {
@@ -292,4 +322,115 @@ test("hook: Opus 5.6 off / manual-only / unadvertised: a Lead never errors (Opus
       }, opts);
     }
   }
+});
+
+// ---- r1 regression rows (Sol review of Mod68): one test per repro. Base = 14b00a93d result. ----
+const lead = (extra = {}) => ({ profile: "Lead - Claude", role: "lead", ...extra });
+
+test("r1 H1a: a worker naming the seeded saved Lead - Claude row (normal) stays Opus 5.5", async () => {
+  await withHook(SEEDED, async ({ spawn }) => {
+    for (const [cn, caller] of Object.entries(CALLERS)) {
+      assert.equal(await tryLand(spawn({}, { profile: "Lead - Claude", role: "worker", stakes: "normal" }, undefined, caller)), `claude/${O55}`, cn);
+    }
+  });
+});
+
+test("r1 H1b: a worker on pack rows only lands Sol with 5.5 off and Opus 5.5 with 5.6 off", async () => {
+  for (const [mode, want] of [[O55, SOL], [O56, `claude/${O55}`]]) {
+    await withHook([], async ({ spawn }) => {
+      for (const [cn, caller] of Object.entries(CALLERS)) {
+        assert.equal(await tryLand(spawn({}, { profile: "Lead - Claude", role: "worker", stakes: "normal" }, undefined, caller)), want, `${mode} off ${cn}`);
+      }
+    }, { modelModes: { [mode]: "off" } });
+  }
+});
+
+test("r1 H1c: a Buddy request naming the pack Lead - Claude row stays Opus 5.5", async () => {
+  await withHook([], async ({ spawn }) => {
+    for (const [cn, caller] of Object.entries(CALLERS)) {
+      assert.equal(await tryLand(spawn({}, { profile: "Lead - Claude", role: "brainstorm", stakes: "normal" }, undefined, caller)), `claude/${O55}`, cn);
+    }
+  });
+});
+
+test("r1 H2: Tier A Lead keeps Opus 5.5 when owner-marked (saved row) or under a trusted owner override", async () => {
+  await withHook(USER_PROFILES, async ({ spawn }) => {
+    for (const [cn, caller] of Object.entries(CALLERS)) {
+      assert.equal(await tryLand(spawn({}, lead({ stakes: "tierA-security", "vs.profile-owner": "1" }), undefined, caller)), `claude/${O55}`, `owner-marked ${cn}`);
+    }
+    const override = lead({ stakes: "tierA-security", "vs.route-override": `provider=claude model=${O55}` });
+    assert.equal(await tryLand(spawn({}, override, undefined, CALLERS.owner)), `claude/${O55}`, "trusted owner override");
+    // Changed on purpose: an untrusted (non-owner) override does not block the Lead default.
+    for (const cn of ["buddy", "lead", "worker"]) assert.equal(await tryLand(spawn({}, override, undefined, CALLERS[cn])), `claude/${O56}`, `untrusted ${cn}`);
+  });
+});
+
+test("r1 H3: 5.6 unadvertised + Sol/Neon off: resolveLeadProfile auto and a hook Lead request land Opus 5.5", async () => {
+  const opts = { modelModes: { "gpt-6.2-sol": "off", "gemini-4-neon": "off" }, advertised: [O55, "claude-sonnet-5-5"] };
+  for (const [set, profiles] of Object.entries({ ...PROFILE_SETS, seeded: SEEDED })) {
+    await withHook(profiles, async ({ spawn, profilesPath }) => {
+      const noDisk = { cappedProviders: [], cappedProvidersPath: join(profilesPath, "..", "no-caps.json") };
+      const { spawnCfg } = resolveLeadProfile({ provider: "claude", labels: { role: "lead", "vs.profile-auto": "1", profile: "Lead - Claude" } }, profilesPath, noDisk);
+      assert.equal(`${spawnCfg.provider}/${spawnCfg.model}`, `claude/${O55}`, `${set} resolveLeadProfile`);
+      for (const [cn, caller] of Object.entries(CALLERS)) {
+        for (const stakes of ["normal", "tierA-security"]) {
+          assert.equal(await tryLand(spawn({}, lead({ stakes }), undefined, caller)), `claude/${O55}`, `${set} hook ${cn} ${stakes}`);
+        }
+      }
+    }, opts);
+  }
+});
+
+test("r1 H3: 5.6 off: a normal and Tier A Lead - Claude Lead request lands Opus 5.5 for every caller", async () => {
+  for (const [set, profiles] of Object.entries({ ...PROFILE_SETS, seeded: SEEDED })) {
+    await withHook(profiles, async ({ spawn }) => {
+      for (const [cn, caller] of Object.entries(CALLERS)) {
+        for (const stakes of ["normal", "tierA-security"]) {
+          assert.equal(await tryLand(spawn({}, lead({ stakes }), undefined, caller)), `claude/${O55}`, `${set} ${cn} ${stakes}`);
+        }
+      }
+    }, { modelModes: { [O56]: "off" } });
+  }
+});
+
+test("r1 H4: a Buddy or Lead caller spawning a Lead by the saved name (normal) lands Opus 5.6", async () => {
+  await withHook(USER_PROFILES, async ({ spawn }) => {
+    for (const cn of ["buddy", "lead"]) {
+      assert.equal(await tryLand(spawn({}, lead({ stakes: "normal" }), undefined, CALLERS[cn])), `claude/${O56}`, cn);
+    }
+  });
+});
+
+test("r1 M1: a saved tierA-security rung (Opus 5.5 high) wins for a Tier A named Lead", async () => {
+  const stakesLadder = { claude: { "tierA-security": { model: O55, effort: "high" } } };
+  for (const [set, profiles] of Object.entries(PROFILE_SETS)) {
+    await withHook(profiles, async ({ spawn }) => {
+      for (const [cn, caller] of Object.entries(CALLERS)) {
+        assert.equal(await tryLand(spawn({}, lead({ stakes: "tierA-security" }), undefined, caller)), `claude/${O55}`, `${set} ${cn}`);
+      }
+    }, { stakesLadder });
+  }
+});
+
+test("r1 M2 (intended): Lead - Sonnet lands Opus 5.6 at Tier A and stays Sonnet at normal", async () => {
+  const sonnet = { name: "Lead - Sonnet", role: "lead", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" };
+  await withHook([...USER_PROFILES, sonnet], async ({ spawn }) => {
+    for (const [cn, caller] of Object.entries(CALLERS)) {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        assert.equal(await tryLand(spawn({}, { profile: "Lead - Sonnet", role: "lead", stakes }, undefined, caller)), `claude/${O56}`, `${cn} ${stakes}`);
+      }
+      assert.equal(await tryLand(spawn({}, { profile: "Lead - Sonnet", role: "lead", stakes: "normal" }, undefined, caller)), "claude/claude-sonnet-5-5", `${cn} normal`);
+    }
+  });
+});
+
+test("r1 changed on purpose: 5.5 off -> a normal Lead lands Opus 5.6 (Tier A Sol); a trusted 5.5 override stays MODEL_DISABLED", async () => {
+  await withHook(USER_PROFILES, async ({ spawn }) => {
+    for (const [cn, caller] of Object.entries(CALLERS)) {
+      assert.equal(await tryLand(spawn({}, lead({ stakes: "normal" }), undefined, caller)), `claude/${O56}`, `${cn} normal`);
+      assert.equal(await tryLand(spawn({}, lead({ stakes: "tierA-security" }), undefined, caller)), SOL, `${cn} tierA`);
+    }
+    const override = lead({ stakes: "normal", "vs.route-override": `provider=claude model=${O55}` });
+    assert.equal(await tryLand(spawn({}, override, undefined, CALLERS.owner)), "refused:MODEL_DISABLED");
+  }, { modelModes: { [O55]: "off" } });
 });
