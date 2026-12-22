@@ -4,8 +4,11 @@
 // core.hooksPath is per clone), so the site is a server tick: it watches each repo's default-branch refs and, when a tip
 // moves, reads the first-parent merge commits in prev..tip. A worktree is a candidate when its HEAD is a merged parent or
 // its branch is named in the merge subject ("Merge branch 'x'", "Merge pull request #n from owner/x"); the full sweep
-// checks (sweepMergedWorktrees) still decide. The first tick only records tips: merges made while the server was down are
-// left to `vs worktree sweep`. Squash merges have no parent link, so they are also left to the manual sweep.
+// checks (sweepMergedWorktrees) still decide. The first tick only records tips. idea-3470: a backlog pass (daily, and on the
+// disk-low kick) walks every managed worktree through the same sweepMergedWorktrees rules, so merges made while the server
+// was down, squash merges and trees kept earlier (live-cwd, fresh, ...) are retried; each pass logs one metric line.
+// idea-2797 / idea-2253: on apply the roster is re-read right before each removal, and worktreeInUse keeps a tree a live
+// process sits in, or with a git op under way / recent git activity, even when no roster cwd points there.
 // Dry run by default (logs would-remove): removal needs `apply: true` (server: VS_WORKTREE_AUTOSWEEP=apply). An apply holds
 // the sanctuary sweep lock (shared with `vs worktree sweep --apply`). In the server the synchronous git work (discovery and
 // the sweep itself) runs in a worker thread, so the event loop is never blocked.
@@ -20,6 +23,7 @@
 import { execFile } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { sweepOwnerProject } from "./owner-action-sweep.mjs";
+import { listRunnerAgentsSync } from "./backend/runner-backend.mjs";
 import { gitDirsFs, resolveRefsFs } from "./git-refs-fs.mjs";
 import { defaultRunRemotePs, judgeRemoteScratch, scratchCandidateFilter, sweepRemoteScratchPhase, sweepScratch } from "./managed-scratch.mjs";
 import {
@@ -129,11 +133,12 @@ export const AUTOSWEEP_HEAVY = {
     try {
       const results = [];
       // idea-2797: on apply, re-read the roster right before EACH worktree removal (intervalMs 0: no cached snapshot), the
-      // same refreshLiveCwds/refreshHoldCwds hooks `vs worktree sweep --apply` passes. No reader (or an unreadable or empty
-      // roster) keeps the worktree (live-cwd-unknown / hold-cwd-unknown).
-      const reader = apply && refreshRoster && typeof readRoster === "function" ? readRoster : null;
-      const refreshLiveCwds = apply ? (reader ? throttledLiveCwds(reader, { intervalMs: 0 }) : () => null) : null;
-      const refreshHoldCwds = apply ? (reader ? throttledHoldCwds(reader, { intervalMs: 0 }) : () => null) : null;
+      // same refreshLiveCwds/refreshHoldCwds hooks `vs worktree sweep --apply` passes. The reader is the injected roster
+      // (worker: listRunnerAgentsSync) or the sync runner roster, read complete (worktree log dirs too, as lockUnusedWorktree
+      // does). An unreadable (throw) or empty roster keeps the worktree (live-cwd-unknown / hold-cwd-unknown).
+      const reader = typeof readRoster === "function" ? () => readRoster({ requireComplete: true }) : () => listRunnerAgentsSync({ requireComplete: true });
+      const refreshLiveCwds = apply ? throttledLiveCwds(reader, { intervalMs: 0 }) : null;
+      const refreshHoldCwds = apply ? throttledHoldCwds(reader, { intervalMs: 0 }) : null;
       const scratchFilters = [];
       const generatedRepos = [];
       for (const { repo, def, moves, all = false } of groups) {

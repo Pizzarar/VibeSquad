@@ -580,8 +580,8 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     const agents = [{ id: "w", cwd: tmp, status: "idle" }];
     const dryLogs = [];
     const logs = [];
-    const dry = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, listAgents: async () => agents, log: (t) => dryLogs.push(t), now });
-    const sweep = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, apply: true, listAgents: async () => agents, readRoster: () => agents, log: (t) => logs.push(t), now });
+    const dry = createWorktreeAutoSweep({ root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, scratchRoot: root, runPs, listAgents: async () => agents, log: (t) => dryLogs.push(t), now });
+    const sweep = createWorktreeAutoSweep({ root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, scratchRoot: root, runPs, apply: true, listAgents: async () => agents, readRoster: () => agents, log: (t) => logs.push(t), now });
     await dry.tick();
     await sweep.tick(); // baselines
     git(["merge", "-q", "--no-ff", "-m", "Merge branch 'u-auto'", "u-auto"], repo);
@@ -622,7 +622,7 @@ test("auto-sweep forceScratch (disk alarm): a steady branch skips scratch normal
     const pinDir = mk("pinned");
     writeFileSync(join(pinDir, SCRATCH_KEEP_MARKER), "");
     const agents = [{ id: "w", cwd: tmp, status: "idle" }];
-    const sweep = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, listAgents: async () => agents, readRoster: () => agents, log: () => {}, now: () => Date.now() + 49 * HOUR_MS });
+    const sweep = createWorktreeAutoSweep({ root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, scratchRoot: root, listAgents: async () => agents, readRoster: () => agents, log: () => {}, now: () => Date.now() + 49 * HOUR_MS });
     await sweep.tick(); // baseline: no tip moves afterwards
     const steady = await sweep.tick();
     assert.equal(steady.scratch, undefined, "no tip moved, nothing queued: scratch is not inspected");
@@ -686,7 +686,7 @@ test("auto-sweep retries merged scratch without a ref move and drops removed, go
     };
     const idle = { id: "w", cwd: tmp, status: "idle" };
     let agents = [idle];
-    const opts = { root: sanct, scratchRoot: root, runPs, listAgents: async () => agents, readRoster: () => agents, log: () => {}, now: () => NOW };
+    const opts = { root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, scratchRoot: root, runPs, listAgents: async () => agents, readRoster: () => agents, log: () => {}, now: () => NOW };
     const sweep = createWorktreeAutoSweep({ ...opts, apply: true });
     const dry = createWorktreeAutoSweep(opts);
     await sweep.tick();
@@ -737,8 +737,9 @@ test("auto-sweep leaves dirty merged scratch for manual cleanup without retrying
 
     let rosterReads = 0;
     const sweep = createWorktreeAutoSweep({
-      root: sanct, scratchRoot: root, apply: true, log: () => {}, now: () => NOW,
+      root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, scratchRoot: root, apply: true, log: () => {}, now: () => NOW,
       listAgents: async () => { rosterReads++; return [{ id: "w", cwd: tmp, status: "idle" }]; },
+      readRoster: () => [{ id: "w", cwd: tmp, status: "idle" }], // idea-2797: the worktree removal re-reads the roster
     });
     await sweep.tick();
     git(["merge", "-q", "--no-ff", "-m", "Merge branch 'dirty'", "dirty"], repo);
@@ -797,7 +798,7 @@ test("merge tick prunes generated renders without a scratch registry and preserv
     const untouched = [open, pinned, live, malformed].map(({ dir }) => [dir, snapshot(dir)]);
     const before = snapshot(closed.dir);
     const agents = [{ id: "w", cwd: live.dir, status: "running" }];
-    const opts = { root: sanct, scratchRoot, listAgents: async () => agents, readRoster: () => agents, log: () => {}, now: () => NOW };
+    const opts = { root: sanct, gitActivityMs: 0, backlogEveryMs: Infinity, scratchRoot, listAgents: async () => agents, readRoster: () => agents, log: () => {}, now: () => NOW };
     const dry = createWorktreeAutoSweep(opts);
     const sweep = createWorktreeAutoSweep({ ...opts, apply: true });
     await dry.tick();
