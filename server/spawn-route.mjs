@@ -439,7 +439,8 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
     const lineData = crossLines ?? (claudeCross ? { [LEGACY_CROSS_FAMILY]: claudeCross } : null);
     // The pure ladder probe can describe line eligibility. Scheduler dispatch,
     // like the final runner hook, always requires independence at Tier A.
-    if (reviewWaits && lineData && !(studio && stakesTier(stakes) === "top")) {
+    // idea-3379 (owner rule ny-4313066e): only tierA-security keeps that wait; tierA-invariant takes the same-family line.
+    if (reviewWaits && lineData && !(studio && normalizeStakes(stakes) === "tierA-security")) {
       let refused = "";
       let refusedFamily = "";
       // U4: the writer families the rule lets review themselves (review lines + an own provider), writer order.
@@ -762,7 +763,8 @@ export function roleSpawnConfig(name, { action, targetBranch, callerTeam, caller
   if (!found) return null;
   const quotaOpts = { ignoreDiskCaps: true, profilesPath }; // B2: profilesPath finds providers.disabled
   const snapshot = quotaSnapshot(usageList, [], { ...quotaOpts, stakes, kind, role: found.key, now, softThreshold, softThresholds, env });
-  const independent = stakesTier(stakes) === "top";
+  // idea-3379 (owner rule ny-4313066e): only tierA-security drops the cross-line / same-family data (the Review waits).
+  const independent = normalizeStakes(stakes) === "tierA-security";
   const hit = roleSpawnProfile(name, {
     action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef,
     homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, ...snapshot, usageList, now, slots, modality,

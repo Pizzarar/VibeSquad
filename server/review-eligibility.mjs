@@ -77,8 +77,8 @@ export function eligibleReviewersForWriter(writerFamily, opts = {}) {
 }
 
 /**
- * idea-2951 writer admission. Tier A keeps the independent-reviewer refusal (R0 hard gate: Tier A security
- * review independence). Below Tier A a
+ * idea-2951 writer admission. tierA-security keeps the independent-reviewer refusal (R0 hard gate: Tier A security
+ * review independence; idea-3379 owner rule ny-4313066e: tierA-invariant no longer). Otherwise a
  * family that can review its own work (selfReviewCapable) starts anyway: its Review takes the
  * existing cross-line / binding self-review path (crossLineVerdict, mode=cross|self), which
  * queues the cross-family spot-check after merge. Unknown families and families with no
@@ -87,7 +87,7 @@ export function eligibleReviewersForWriter(writerFamily, opts = {}) {
  */
 export function writerReviewAdmission(writerFamily, opts = {}) {
   const coverage = eligibleReviewersForWriter(writerFamily, opts);
-  if (coverage.reason !== "no-independent-reviewer" || stakesTier(normalizeStakes(opts.stakes)) === "top" ||
+  if (coverage.reason !== "no-independent-reviewer" || normalizeStakes(opts.stakes) === "tierA-security" ||
       !selfReviewCapable(canonicalFamily(writerFamily))) return coverage;
   return { eligible: [], reason: "", selfReview: true, independentReason: coverage.reason };
 }
