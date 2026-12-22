@@ -1408,12 +1408,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     openShellLane(projectId, laneId);
   };
   const workspace = shellV2 && workspaceFits && !opening && mode !== "usage" && !returnView;
-  // The Needs-you column earns its width only with asks: none (counting ones the project filter hides) collapses it to a chip.
-  const openAll = DecisionDesk.useOpenDecisions();
-  const asks = {
-    count: attentionRows.filter(({ item }) => isCountedAttention(item)).length + decisionScope.visibleItems.length + decisionScope.waitingProposals,
-    hidden: Math.max(0, openAll.length - decisionScope.visibleItems.length) + Math.max(0, decisionScope.totalProposals - decisionScope.waitingProposals),
-  };
   const inboxRows = shownDecisionProject ? withoutDecisionAskers(decisionScope.visibleItems) : portfolioAttention;
   const decisionDesk = (
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
@@ -1429,21 +1423,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     </div>
   );
   const wrapWorkspace = (content: ReactNode) => (
-    <DecisionDesk.DecisionDeskWorkspace active={workspace} asks={asks} onShowHidden={() => decisionScope.updateOverrides(applyAllPreset(decisionScope.pills.all))}
-      attention={!opening && (mode === "decisions" || (workspace && mode === "chat")) ? decisionDesk
-        : workspace && <BoringInbox views={awakeViews} rows={attentionRows} onOpen={openNeedsYou} now={now} showEveryRow showVignette />}
-      centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}
-      selected={<ContextPanels.BoringSelectedContextPanel work={selectedWork}
-        stateLabel={selectedWork ? slotStateLabel(schedulerFeed.status, shellProject?.id ?? null, selectedWork.workId) : undefined}
-        canOpen={selectedWork ? canOpenShellLane(selectedWork.project, selectedWork.lane)
-          : exploration ? canOpenShellLane(exploration.projectId, exploration.laneId) : true}
-        laneCard={validExploration && selectedLane ? selectedLane : null}
-        project={selectedWork ? shellProjectLabel(selectedWork.project) : validExploration && exploration ? shellProjectLabel(exploration.projectId) : ""}
-        lane={selectedWork ? shellLaneName(selectedWork.project, selectedWork.lane) : validExploration && exploration ? shellLaneName(exploration.projectId, exploration.laneId) : ""}
-        onOpenLane={() => {
-          if (selectedWork) openShellLane(selectedWork.project, selectedWork.lane);
-          else if (validExploration && exploration) openSelectedLane(exploration.projectId, exploration.laneId);
-        }} />}>
+    <DecisionDesk.DecisionDeskWorkspace active={workspace} deskPage={mode === "decisions"}
+      attention={!opening && (mode === "decisions" || (workspace && mode === "chat")) && (mode === "decisions" || !workspace) ? decisionDesk : null}
+      centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}>
       {content}
     </DecisionDesk.DecisionDeskWorkspace>
   );

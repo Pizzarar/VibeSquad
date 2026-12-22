@@ -404,6 +404,12 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
               onClick={() => { setProposalKey(null); setSelected(selected === key ? null : key); }}>
               {card}
             </button>
+            {selected === key && <div className="shell-v2-live-lane-inspector" data-testid="shell-v2-exploring-inspector">
+              <p>{state}{stage !== "unknown" ? ` · ${explorationStages[stage]}` : ""}</p>
+              {onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) && <a className="shell-v2-open-lane" data-testid="shell-v2-exploring-open"
+                href={`?team=${encodeURIComponent(projectId)}&lane=${encodeURIComponent(laneId)}`}
+                onClick={event => { event.preventDefault(); onOpenLane(projectId, laneId); }}>Open lane</a>}
+            </div>}
           </li>;
         })}
         {exploring.length > EXPLORING_VISIBLE && <li className="shell-v2-exploring-more">

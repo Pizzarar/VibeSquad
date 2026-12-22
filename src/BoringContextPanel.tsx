@@ -1,8 +1,5 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { SelectedLaneCard, SelectedPromiseCard, WorkspaceEmpty } from "./shellV2Workspace";
-import { WorkspaceTitle } from "./BoringDecisionDesk";
 export { WorkspaceEmpty } from "./shellV2Workspace";
-import type { SchedulerWork } from "./shellV2Logic";
 import type { PaseoAgent } from "./agentTypes";
 import { ChangesPanel } from "./ChangesPanel";
 import { FilesPanel } from "./FilesPanel";
@@ -170,31 +167,6 @@ export function FeedTab({ teamId, laneId, scrollLabel, excludeMetrics = false }:
         </div>
       ))}
     </div>
-  );
-}
-
-/** `agent` is absent on a lane with no live Lead/Brainstorm (idea-468): Workers, Plan and Feed still work; agent-bound tabs say so. */
-export function BoringSelectedContextPanel({ work, stateLabel, laneCard, canOpen = true, project, lane, onOpenLane }: {
-  work: SchedulerWork | null;
-  /** The track row's own state string for this card (same function as the row). */
-  stateLabel?: string;
-  /** False when Open lane has no conversation to land on. */
-  canOpen?: boolean;
-  /** A selected lane row (no scheduler work item behind it). */
-  laneCard?: { state: string; stage: string | null } | null;
-  project: string;
-  lane: string;
-  onOpenLane: () => void;
-}) {
-  return (
-    <aside className="shell-v2-column" data-testid="shell-v2-selected-column" aria-labelledby="shell-v2-selected-title">
-      <WorkspaceTitle id="shell-v2-selected-title">Selected card</WorkspaceTitle>
-      <div className="shell-v2-selected-body" aria-live="polite">
-        {work ? <SelectedPromiseCard work={work} stateLabel={stateLabel} canOpen={canOpen} project={project} lane={lane} onOpenLane={onOpenLane} />
-          : laneCard ? <SelectedLaneCard canOpen={canOpen} state={laneCard.state} stage={laneCard.stage} project={project} lane={lane} onOpenLane={onOpenLane} />
-          : <WorkspaceEmpty>Select a card, proposal or lane on the Promise track.</WorkspaceEmpty>}
-      </div>
-    </aside>
   );
 }
 

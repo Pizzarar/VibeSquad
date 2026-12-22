@@ -40,3 +40,7 @@ html[data-vibe="boring"] .shell-v2-workspace[data-no-needs] > .shell-v2-station-
   .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) { min-height: 244px; }
   .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] .shell-v2-right-prompts { display: none; }
 }
+/* One Needs-you surface: outside the Decision Desk page the workspace is the center column alone (no Needs you or Selected card column). */
+html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace[data-no-needs] {
+  grid-template-columns: minmax(0, 1fr);
+}
