@@ -1505,7 +1505,14 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
   // family. Keep untrusted Git identity text out of errors and metrics.
   if (range?.unknownCoauthor) invalid.push("Co-Authored-By");
   const families = [...new Set([...fromBranch, ...credits, ...fromLabel])];
+  // idea-3427: a Co-Authored-By credit that only repeats a family the runs/labels already name adds no unknown writer. The
+  // strict `unresolved` stays true (Tier A and the final invariant read it); `crossUnresolved` is what the non-Tier-A
+  // cross-line / self-review grant reads, so a credit-corroborated Claude scope no longer waits silently (UX Review refusal).
+  const runUnresolved = unresolved;
+  const known = fromBranch; // recorded runs only: a label or trailer alone never corroborates (2802 trailers-only-exclude test)
+  const creditsCorroborated = credits.length > 0 && !range?.unknownCoauthor && families.length > 0 && credits.every((c) => known.includes(c));
   if (credits.length || range?.unknownCoauthor || !families.length) unresolved = true;
+  const crossUnresolved = unresolved && !(creditsCorroborated && !runUnresolved);
   const source = [fromLabel.length && "label", fromBranch.length && "branch", credits.length && "git"].filter(Boolean).join("+") || "unknown";
   // Labels only ADD model lines; known = the branch record itself has Claude writer runs, every one with a known model.
   const writerModels = [...branchModels];
@@ -1531,7 +1538,7 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
     lines[fam] = { writerModels: fModels, records: fRecords, writerModelsKnown: everyHas && everyBranchExplained && unknownLines === 0 };
   }
   // tipBranch (above) = the branch the Review actually reads: the spot-check card's target (never a verdict input).
-  const out = { families, source, branch, tipBranch, writerModels, records, writerModelsKnown, tips, ...(perFamily ? { lines, unresolved, invalid } : {}) };
+  const out = { families, source, branch, tipBranch, writerModels, records, writerModelsKnown, tips, ...(perFamily ? { lines, unresolved, crossUnresolved, invalid } : {}) };
   return scopes.length ? { ...out, scope: scopes.join("+") } : out;
 }
 

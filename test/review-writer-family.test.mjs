@@ -3114,3 +3114,25 @@ test("idea-3379: tierA-invariant Claude self-review admitted by the hook passes 
     await assert.rejects(verifyReview(repo, tip, sec, async () => agents), /reviewer-ineligible=claude/);
   } finally { h.stop?.(); }
 }));
+
+// idea-3427 (UX Review same-family refusal): a recorded Claude run whose commit also carries a Claude Co-Authored-By credit
+// is a known writer. The credit repeats it, so it must not mark the scope unresolved for the (non-Tier-A) same-family grant.
+test("3427: a Claude run corroborated by its own credit is cross-resolved; credit-only or extra-family credits stay unresolved", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  evGit(repo, ["commit", "--amend", "-m", "Change", "-m", "Co-Authored-By: Claude Sonnet 5.5 <bot@x>"], EV_T0 + 30 * EV_MIN);
+  const labels = { reviewRange: "master..HEAD" };
+  const run = (ags) => resolveWriterFamilies({
+    labels, cwd: repo, agents: ags, perFamily: true,
+    rangeWriters: () => loadRangeWriterFamilies(repo, labels),
+  });
+  const claudeRun = agents.filter((a) => a.id === "rn-ev-claude");
+  const withRun = await run(claudeRun);
+  assert.ok(withRun.families.includes("claude"));
+  assert.equal(withRun.unresolved, true, "strict flag unchanged (Tier A and the final invariant read it)");
+  assert.equal(withRun.crossUnresolved, false, "credit repeats the recorded Claude run");
+  const creditOnly = await run([]);
+  assert.equal(creditOnly.unresolved, true);
+  assert.equal(creditOnly.crossUnresolved, true, "no run: a trailer alone never grants");
+  evGit(repo, ["commit", "--amend", "-m", "Change", "-m", "Co-Authored-By: Claude Sonnet 5.5 <bot@x>\nCo-Authored-By: Gemini <bot@x>"], EV_T0 + 30 * EV_MIN);
+  assert.equal((await run(claudeRun)).crossUnresolved, true, "a credit naming another family is not corroborated");
+}));
