@@ -49,7 +49,7 @@ Common to every fold: new test `test/desk-onechat-fold-<id>.test.mjs` (the old i
 | F11 | `IdeaInbox.tsx:731` "Type an idea or paste a dump" (Idea Inbox) | **V** `/idea <text>` (multi-line paste = one card per non-empty line (parity with the old box), as the box does now); inbox keeps list + triage | `IdeaInbox.tsx` |
 | F12 | `PinIdeas.tsx:450` "I just thought of…" (Idea Inbox / new team) | **V** `/idea` (same verb); "new team" branch = `/idea --new-team <name>`, else **P** draft | `PinIdeas.tsx` |
 | F13 | `CommandPalette.tsx:1284` palette send route (sendMessage) | **P** palette "Send…" row prefills One Chat instead of sending; palette search at `:735` stays | `CommandPalette.tsx` |
-| F14 | `BriefEditor.tsx:102` auto "Brief updated" ping | Editor stays. Ping becomes a one-line system note in the One Chat timeline + **P** draft chip "Tell agent brief changed" (not auto-sent); lean below | `BriefEditor.tsx` |
+| F14 | `BriefEditor.tsx:102` auto "Brief updated" ping | Editor stays. Auto-ping to the agent is kept; it also shows as a one-line system note in the One Chat timeline (note-only; draft chip dropped, lead decision 12-22); lean below | `BriefEditor.tsx` |
 | F15 | `ShellV2StationFrame.tsx:62` "Send to lane" menu | **R** menu item retargets One Chat + **P** the station context; menu no longer calls `sendMessage` | `ShellV2StationFrame.tsx` |
 | F16 | `StorybookMarks.tsx:165` "What should change?" (Studio agent; census says unverified) | **C** chip "Redo mark: <mark>"; "Note"/"New text" edit modes at `:165` stay (they are not chat). Verify what `redo` sends first | `StorybookMarks.tsx`, `storybookMarksLogic.ts` |
 
@@ -121,6 +121,6 @@ Not a new block: F1-F4 remove the inline answer boxes so decision/permission/con
 
 ## Owner questions (each with lean)
 1. **D1 delete** the DrawerHeader idea-park box? Lean: yes, after `/idea` has landed (W4).
-2. **F14 BriefEditor ping**: keep auto-ping to the agent, or turn it into a draft the owner sends? Lean: keep the auto-ping (it is not an owner-typed chat input) but show it as a timeline note; draft chip only if the ping fails.
+2. **F14 BriefEditor ping**: keep auto-ping to the agent, or turn it into a draft the owner sends? Lean: keep the auto-ping (it is not an owner-typed chat input) and show it as a timeline note. Decided 12-22: note-only, auto-ping kept, draft chip dropped.
 3. **F2/F3 permission answer through the One Chat chip** (the agent is blocked on it): fold, or keep the inline deny note as "justifies itself"? Lean: fold with the chip; plain Allow/Deny stay one click, so nothing gets slower.
 4. **F11 IdeaInbox textarea**: it is the intake itself. Fold to `/idea` and keep list/triage only, or keep the box? Lean: fold, flag ON, and keep the old box behind the flag for a wave.

@@ -1742,7 +1742,7 @@ function TransferredChatText({ text }: { text: string }) {
 
 /** One Chat: what a verb, a reply chip or a one-send recipient did. Plain text, never markdown. */
 const ReceiptLine = ({ receipt }: { receipt: OneChatReceipt }) => (
-  <div className="tl one-chat-receipt" data-tone={receipt.tone} data-testid="one-chat-receipt"><time dateTime={receipt.ts}>{new Date(receipt.ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time> {receipt.text}</div>
+  <div className="tl one-chat-receipt" data-tone={receipt.tone} data-testid="one-chat-receipt"><time dateTime={receipt.ts}>{etClock(receipt.ts)}</time> {receipt.text}</div>
 );
 
 export function Timeline({
