@@ -393,6 +393,7 @@ html[data-vibe="boring"] :not(.shell-v2-right-chat) > .drawer:has(> .decision-st
       align-items: center;
       gap: 0 8px;
       > .dc-summary { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      &.dc-full > .dc-summary { flex-basis: 100%; white-space: normal; } /* tapped: the whole question, buttons below */
       > .dc-decides { display: none; }
       > .dc-actions { flex: 0 1 auto; flex-flow: row nowrap; max-width: 60%; }
       /* 44px to tap, 36px to look at, so stacked lines stay apart. */

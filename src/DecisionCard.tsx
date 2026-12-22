@@ -36,11 +36,13 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   const dv = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const [hidden, setHidden] = useState(() => isDecisionDismissed(offer.id));
   const [open, setOpen] = useState(false);
+  const [full, setFull] = useState(false); // touch has no title tooltip: tapping a pin's one-line question shows all of it
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   useEffect(() => {
     setHidden(isDecisionDismissed(offer.id));
     setOpen(false);
+    setFull(false);
     setErr("");
     setMissing("");
   }, [offer.id, dv]);
@@ -169,9 +171,10 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   };
 
   return (
-    <section ref={decisionRef} className={`decision-card ${variant}${isAnswer ? " dc-answer" : ""}${compactPin ? " dc-compact-pin" : ""}`} data-testid={`decision-card-${variant}`} aria-label="Overlord decision">
+    <section ref={decisionRef} className={`decision-card ${variant}${isAnswer ? " dc-answer" : ""}${compactPin ? " dc-compact-pin" : ""}${full ? " dc-full" : ""}`} data-testid={`decision-card-${variant}`} aria-label="Overlord decision">
       {agent && !hasHeader && <AgentContextChip agent={agent} />}
-      <p className="dc-summary" data-testid="decision-summary" title={compactPin ? offer.summary : undefined}>{offer.summary}</p>
+      <p className="dc-summary" data-testid="decision-summary" title={compactPin ? offer.summary : undefined}
+        onClick={variant === "pin" ? () => setFull(v => !v) : undefined}>{offer.summary}</p>
       {!compactPin && offer.decides && <p className="dc-decides" data-testid="decision-decides">{offer.decides}</p>}
       {canAnswer && answerInRail && <div className="dc-actions">
         <a href="#shell-v2-overlord-chat" className="btn dc-primary" data-testid="decision-answer-in-rail"
@@ -181,7 +184,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
         {isAnswer ? (
           <>
             <button type="button" className="btn dc-primary" title={offer.summary} onClick={answerInContext}>Answer<span className="dc-long"> in context</span></button>
-            <button type="button" className="btn ghost small dc-dismiss" onClick={dismiss}><span className="dc-long">Dismiss</span></button>
+            <button type="button" className="btn ghost small dc-dismiss" aria-label="Dismiss" onClick={dismiss}><span className="dc-long">Dismiss</span></button>
           </>
         ) : <>
           <button type="button" className="btn dc-primary" data-testid="decision-do" title={`Do obvious fix: ${offer.action}`} disabled={busy} onClick={() => onOption(offer.action, () => void act(approvalText(offer)))}>

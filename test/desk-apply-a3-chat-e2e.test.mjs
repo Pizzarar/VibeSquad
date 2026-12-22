@@ -296,6 +296,19 @@ for (const theme of ["dark", "light"]) {
       // Sticky mode (5066a6fd): the dismissed question stays in the transcript as decision-card-history, so only the docked pin is expected to go.
       const qc = page.locator('[data-testid="decision-card-pin"]').filter({ hasText: question });
       await qc.first().waitFor();
+      // Phones cut the question to one line; a tap shows all of it, another folds it. The ✕ is still called Dismiss.
+      await page.setViewportSize({ width: 320, height: 844 });
+      const summary = qc.first().getByTestId("decision-summary");
+      const cut = () => summary.evaluate(el => el.scrollWidth > el.clientWidth);
+      await summary.scrollIntoViewIfNeeded();
+      assert.equal(await cut(), true, "the question is truncated at rest");
+      await summary.click();
+      assert.equal(await cut(), false, "a tap shows the whole question");
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the full question does not widen the page");
+      await summary.click();
+      assert.equal(await cut(), true, "a second tap folds it");
+      assert.equal(await qc.first().getByRole("button", { name: "Dismiss", exact: true }).count(), 1);
+      await page.setViewportSize({ width: 1920, height: 1080 });
       await qc.first().getByRole("button", { name: "Dismiss" }).click();
       await qc.first().waitFor({ state: "detached" });
       assert.equal(await qc.count(), 0, "answer card is gone after Dismiss");
