@@ -81,7 +81,7 @@ test("rail + menu stays inside the viewport with 17 projects at 1280x720", { ski
 test("status unavailable: warning-styled chip and no green Building card", { skip, timeout: 90_000 }, async t => {
   await visit(t, { items: [] }, async page => {
     const chip = page.getByTestId("shell-v2-build-presence");
-    await chip.getByText("Build status unavailable").waitFor();
+    await chip.getByText("Status unknown").waitFor();
     assert.equal(await chip.getAttribute("data-warn"), "true");
     const [color, mint] = await chip.evaluate(el => [getComputedStyle(el).color, getComputedStyle(document.querySelector(".shell-v2-build-timeline")).getPropertyValue("--build-active").trim()]);
     assert.notEqual(color, "rgb(62, 230, 196)", `chip must not be the green ${mint}`);

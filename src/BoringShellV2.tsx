@@ -1,4 +1,4 @@
-import { WorkingSignal, LiveProjectState } from "./WorkingSignal";
+import { WorkingSignal, LiveProjectState, StatusUnknownState } from "./WorkingSignal";
 import { filterAwakeViews } from "./boringFolders";
 import type { FeedEntry } from "./demo";
 import { ShellV2NeedsMore, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
@@ -361,6 +361,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   const homeRail = !cockpit && workspace;
   const railProjects = cockpit || homeRail ? projectRailItems(projectViews, projectFolders, attention.counts, feed.status) : [];
   const railProject = railProjects.find(item => item.id === project?.id);
+  // No scheduler snapshot, or the last read failed: the header makes no live "Building" claim (the strip uses the same rule).
+  const statusUnknown = owner && (!feed.status || feed.error);
   const wave = project ? feed.status?.projects[project.id.toLowerCase()]?.waveNumber : undefined;
   const waveNumber = typeof wave === "number" && Number.isSafeInteger(wave) && wave > 0 ? wave : undefined;
   const classic = <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>;
@@ -393,8 +395,10 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
       </span>
       {cockpit && <>
         <span className="shell-v2-sub">Wave {waveNumber ?? "—"}</span>
-        {railProject && <LiveProjectState className="shell-v2-project-state" state={railProject.state} />}
-        {railProject && railProject.state !== "asleep" && <WorkingSignal running={railProject.running} labelled testId="header-working-signal" />}
+        {railProject && (statusUnknown
+          ? <StatusUnknownState className="shell-v2-project-state" running={railProject.running} />
+          : <LiveProjectState className="shell-v2-project-state" state={railProject.state} />)}
+        {railProject && !statusUnknown && railProject.state !== "asleep" && <WorkingSignal running={railProject.running} labelled testId="header-working-signal" />}
       </>}
     </div>
     {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
@@ -448,7 +452,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right} station={station} stationId={stationId}
         rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}
-        status={feed.status} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
+        status={feed.status} error={feed.error} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
         onRefresh={() => { pending.refresh(); feed.refresh(); }}
         more={<ShellV2NeedsMore queue={direction} onOpen={openAttention} />} />
     </main>

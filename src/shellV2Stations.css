@@ -492,7 +492,7 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-cockpit-stations > .shell-v2-
   }
   html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-tab > button {
     gap: 4px;
-    padding-inline: 3px;
+    padding-inline: 6px;
     font-size: 12px;
   }
   html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-scroll-button {
@@ -518,7 +518,7 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-cockpit-stations > .shell-v2-
   }
   html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-tab > button {
     gap: 2px;
-    padding-inline: 1px;
+    padding-inline: 6px;
     font-size: 12px;
   }
   html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-order-actions .shell-v2-station-reorder {
