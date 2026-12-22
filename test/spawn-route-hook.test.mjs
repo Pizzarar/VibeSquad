@@ -144,8 +144,9 @@ test(
             const topOnlyFallback = legacyProfileRole(name)?.role === "art-director" && caps.includes(A)
               && expected.provider === C && normalizeStakes(s) === "normal";
             if (topOnlyFallback || (caps.includes(expected.provider) && !a2Rerouted(name, caps))) {
-              if (/review/i.test(name) && !normalizeStakes(s).startsWith("tierA-")) {
-                // idea-2951: a capped old Review name at ordinary stakes takes the unpinned Review role route.
+              if (/review/i.test(name) && normalizeStakes(s) !== "tierA-security") {
+                // idea-2951: a capped old Review name takes the unpinned Review role route (idea-3379: tierA-invariant too;
+                // only tierA-security waits for an independent family).
                 const out = await pending.catch(e => assert.fail(`${at}: ${e.message}`));
                 const pool = String(out.labels[ROUTE_LABEL]).match(/\bfamily=(\S+)/)?.[1] ?? out.config.provider;
                 assert.ok(!caps.includes(pool), `${at}: ${pool} ${out.labels[ROUTE_LABEL]}`);
@@ -1092,13 +1093,13 @@ test("R1 spawn-route units: roleSpawnProfile/roleSpawnConfig prefer = the arm's 
   const capped = roleSpawnProfile("Implement", { prefer: A, caps: [A] });
   assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.reason], [O, "opencode-go/kimi-k3.1-pro", OPENCODE_GO_POOL, "failover"]);
   // idea-2951: no independent Review family left -> an ordinary writer is admitted for a marked self-review;
-  // Tier A still refuses (hard gate: Tier A review independence).
+  // tierA-security still refuses (hard gate: Tier A security review independence); idea-3379: tierA-invariant is admitted.
   const stranded = [A, AGY, "codex", OPENCODE_GO_POOL];
-  const capped2 = roleSpawnProfile("Implement", { prefer: A, caps: stranded });
-  assert.deepEqual([capped2.refusal, capped2.profile.provider, capped2.route.reviewAdmission], [undefined, C, "self-review"]);
-  for (const stakes of ["tierA-invariant", "tierA-security"]) {
-    assert.equal(roleSpawnProfile("Implement", { prefer: A, caps: stranded, stakes }).refusal.code, "NO_ELIGIBLE_REVIEWER", stakes);
+  for (const stakes of [undefined, "tierA-invariant"]) {
+    const capped2 = roleSpawnProfile("Implement", { prefer: A, caps: stranded, stakes });
+    assert.deepEqual([capped2.refusal, capped2.profile.provider, capped2.route.reviewAdmission], [undefined, C, "self-review"], String(stakes));
   }
+  assert.equal(roleSpawnProfile("Implement", { prefer: A, caps: stranded, stakes: "tierA-security" }).refusal.code, "NO_ELIGIBLE_REVIEWER");
   // Stakes still pick the tier on the preferred family; the shared ROLE_TABLE is never mutated.
   assert.equal(roleSpawnProfile("Implement", { prefer: A, stakes: "tierA-invariant" }).profile.thinkingOptionId, "medium");
   assert.deepEqual(ROLE_TABLE.implement.providers, [A, C, "opencode-go", "codex"]);
@@ -1312,10 +1313,10 @@ test("W1: move a writer off the last Review family; idea-2951 admits a pin and a
     selfReview(await h.spawn({ provider: C }, { labels: LABELS("Implement", OV("codex")) }), "pin");
     saveRoles({ review, implement: { ...ROLE_TABLE.implement, providers: ["codex"] } }, profilesPath);
     selfReview(await h.spawn({ provider: C }, { labels: LABELS("Implement") }), "stranded chain");
-    // Tier A keeps the refusal (hard gate: Tier A review independence).
-    for (const stakes of ["tierA-invariant", "tierA-security"]) {
-      await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes }) }), { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "codex" }, stakes);
-    }
+    // tierA-security keeps the refusal (hard gate: Tier A security review independence); idea-3379: tierA-invariant is
+    // admitted for the binding same-family review like normal stakes.
+    selfReview(await h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) }), "tierA-invariant");
+    await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes: "tierA-security" }) }), { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "codex" });
 
     // A legacy profile with a caller override bypasses role routing; the final admission admits it too.
     selfReview(await h.spawn({
@@ -1327,10 +1328,9 @@ test("W1: move a writer off the last Review family; idea-2951 admits a pin and a
     assert.deepEqual(lines.filter(t => t.startsWith("reviewer-ineligible=")), [
       "reviewer-ineligible=codex action=rerouted",
       "reviewer-ineligible=codex action=refused",
-      "reviewer-ineligible=codex action=refused",
     ]);
     const admitted = lines.filter(t => t.startsWith("review-admission: admitted writer=codex"));
-    assert.equal(admitted.length, 3, lines.join("\n"));
+    assert.equal(admitted.length, 4, lines.join("\n"));
     for (const t of admitted) assert.match(t, /reason=no-independent-reviewer mode=self-review spot-check=after-merge$/);
   } finally {
     h.stop?.();
@@ -1431,10 +1431,13 @@ test("W1 admits a Codex writer while an independent Review pool has temporary he
     now = Date.parse("2026-12-17T07:00:00.000Z");
     assert.equal((await spawn()).config.provider, "codex");
     now = Date.parse("2026-12-19T22:32:05.000Z");
-    // idea-2951: headroom gone -> admitted for a marked self-review, not refused; Tier A still refuses.
+    // idea-2951: headroom gone -> admitted for a marked self-review, not refused; tierA-security still refuses
+    // (idea-3379: tierA-invariant is admitted like normal stakes).
     const out = await spawn();
     assert.deepEqual([out.config.provider, out.labels["vs.review-admission"]], ["codex", "self-review"]);
-    await assert.rejects(h.spawn({ provider: "codex" }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) }),
+    const inv = await h.spawn({ provider: "codex" }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) });
+    assert.deepEqual([inv.config.provider, inv.labels["vs.review-admission"]], ["codex", "self-review"]);
+    await assert.rejects(h.spawn({ provider: "codex" }, { labels: LABELS("Implement", { stakes: "tierA-security" }) }),
       { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "codex" });
   } finally {
     h.stop();

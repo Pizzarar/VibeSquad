@@ -179,7 +179,7 @@ test("seam: landingPick lands on the same provider (and model) as the hook's rol
   let n = 0;
   for (const [key, def] of Object.entries(ROLE_TABLE)) {
     const roleRow = { name: def.name ?? key, tier: def.tier, providers: [...(def.providers ?? [])] };
-    for (const stakes of ["normal", "tierA-invariant", "mechanical"]) {
+    for (const stakes of ["normal", "tierA-invariant", "tierA-security", "mechanical"]) {
       for (const capped of capSets) {
         for (const override of [null, ...roleRow.providers.map((provider) => ({ provider }))]) {
           const srv = roleSpawnProfile(roleRow.name, { stakes, caps: capped, ladder: DEFAULT_TIER_LADDER, ...(override ? { override } : {}) });

@@ -5,7 +5,7 @@ import { directionOf, laneControllerOf } from "./teams-file.mjs";
 import { findBugLane, findLaneInRegistry, isHubLane } from "./identity.mjs";
 import { isWriterRole, lookupRole } from "./role-route.mjs";
 import { assertAuthorizedPromise } from "./proposals.mjs";
-import { checkpoint, emit, fail, findWork, mutate, projectInfo, projectPause, readSchedulerState, same, teams } from "./studio-scheduler.mjs";
+import { checkpoint, emit, fail, findWork, mutate, projectInfo, projectPause, readSchedulerState, same, storedRunId, teams } from "./studio-scheduler.mjs";
 import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
 
 export const AUTONOMY_LIVE = true;
@@ -572,6 +572,12 @@ export function checkStudioSpawnGate(opts = {}) {
           lookupRole(opts.profile)?.key !== lookupRole(step.profile)?.key ||
           laneControllerOf(team, lane, cfg) !== "one-chat") return refuse("DISPATCH_STALE");
       if (requiresSeparateAuthority({ action: "merge", targetBranch: d.targetBranch })) return refuse("AUTHORITY_REQUIRED");
+      // F2 r1 (H1): the grant ran under the state lock, the spawn runs later outside it. Refuse when the project's
+      // controller run moved since the grant (a re-flip minted a new id, or revert-all cleared it), or when the spawn's
+      // label disagrees with the run the attempt recorded. No stored id and none granted keeps the pre-F2 behavior.
+      const granted = step.runId ?? null;
+      if (granted !== storedRunId(state, team) ||
+          (opts.controllerRun !== undefined && (opts.controllerRun || null) !== granted)) return refuse("CONTROLLER_STALE");
     }
     const candidates = active.filter(matches);
     if (candidates.length > 1 && role !== "kick") return refuse("WORK_ID_REQUIRED");

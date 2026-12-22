@@ -323,6 +323,13 @@ async function spyWrites(files, fn) {
 const LIFECYCLE = ["hold", "unhold", "park", "resume", "posture", "work-hold", "work-unhold", "release"];
 const CONTROLLER = ["setLaneController", "setProjectController", "revertAllControllers"];
 const readText = f => { try { return realRead(f, "utf8"); } catch { return null; } };
+// F2 r1 (L3): scheduler state minus every project's controllerRun (the one field a controller op may write).
+const withoutRuns = text => {
+  if (text == null) return null;
+  const s = JSON.parse(text);
+  for (const p of Object.values(s.projects ?? {})) delete p?.controllerRun;
+  return JSON.stringify(s);
+};
 const core = text => {
   if (text == null) return null;
   const s = JSON.parse(text);
@@ -383,7 +390,9 @@ async function invoke(op, world) {
     default: {
       const body = { op: op.kind, teamId: op.teamId, ...(op.kind === "setLaneController" && { laneId: op.laneId }),
         ...(op.kind !== "revertAllControllers" && { controller: op.controller }) };
-      const r = await teamsFile.patchTeamsRegistryAsync(body, world.home, world.teamsPath);
+      // F2 r1 (L3): the production PATCH hook (vibesquad-api handleTeamsPatch) mints / clears the controller-run id.
+      const r = await teamsFile.patchTeamsRegistryAsync(body, world.home, world.teamsPath, {
+        controllerRun: (action, teamId) => scheduler.setControllerRun(teamId, action, opts) });
       if (r.status !== 200) throw Object.assign(new Error(r.body?.error ?? "refused"), { status: r.status, body: r.body });
       return r.body;
     }
@@ -528,7 +537,16 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
           }
           assert.ok(changing <= 1, `${where(t)}: ${changing} state.json writes changed scheduler state`);
         } else {
-          assert.ok(!stateChanged, `${where(t)}: controller op changed state.json`);
+          // F2 r1 (L3): a controller op touches state.json only to mint / clear its own project's controllerRun, in at
+          // most one write; every other scheduler field stays byte-for-byte as it was.
+          assert.equal(withoutRuns(t.after.state), withoutRuns(t.before.state), `${where(t)}: controller op changed scheduler state beyond controllerRun`);
+          const runWrites = t.writes.filter(w => w.file.endsWith("state.json"));
+          assert.ok(runWrites.length <= 1, `${where(t)}: controller op wrote state.json ${runWrites.length} times`);
+          if (stateChanged) {
+            const b = JSON.parse(t.before.state).projects, a = JSON.parse(t.after.state).projects;
+            const moved = Object.keys({ ...b, ...a }).filter(k => JSON.stringify(b[k]?.controllerRun) !== JSON.stringify(a[k]?.controllerRun));
+            assert.deepEqual(moved, [String(t.op.teamId).toLowerCase()], `${where(t)}: controller op moved another project's run`);
+          }
           assert.ok(t.writes.filter(w => w.file.endsWith("teams.json")).length <= 1, `${where(t)}: controller op wrote teams.json twice`);
           if (t.error) assert.ok(!teamsChanged, `${where(t)}: refused controller op changed teams.json`);
         }

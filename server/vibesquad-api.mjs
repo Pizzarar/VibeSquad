@@ -834,7 +834,7 @@ function handleTeams(req, res, rootDir, opts = {}) {
     console.warn(`[vibesquad] GET teams: ${file}: ${r.detail || r.error || "no registry data"}`);
     return sendJson(res, 500, { error: "teams.json is unreadable or invalid; see the server log" });
   }
-  if (req.method === "PATCH") return handleTeamsPatch(req, res, rootDir);
+  if (req.method === "PATCH") return handleTeamsPatch(req, res, rootDir, undefined, opts);
   if (req.method !== "POST" && req.method !== "PUT") {
     res.statusCode = 405;
     return res.end();
@@ -890,7 +890,7 @@ function handleTeams(req, res, rootDir, opts = {}) {
 // overrides win | revertAllControllers {teamId}: One Chat W2-1/W2-2, every lane effectively classic in one write),
 // applied to the current registry under the teams.json lock. A faulted registry (case-colliding ids) refuses every op
 // with 409 REGISTRY_AMBIGUOUS. Owner-only like PUT (not in AGENT_WRITE_ALLOWLIST; testers GET only).
-function handleTeamsPatch(req, res, rootDir, directionTeamId) {
+function handleTeamsPatch(req, res, rootDir, directionTeamId, opts = {}) {
   readBody(req).then(async (op) => {
     let result;
     try {
@@ -899,7 +899,10 @@ function handleTeamsPatch(req, res, rootDir, directionTeamId) {
       const edit = directionTeamId
         ? { op: "setDirection", teamId: directionTeamId, direction: op, revision: req.headers["if-match"] }
         : op;
-      result = await patchTeamsRegistryAsync(edit, rootDir);
+      // F2: controller flips mint / revert-all clears the project's controller-run id in scheduler state. r1 (M2): the
+      // same scheduler home the dispatch path reads (opts.homeDir, as handleScheduler), never VIBESQUAD_HOME alone.
+      result = await patchTeamsRegistryAsync(edit, rootDir, undefined, {
+        controllerRun: (action, teamId) => scheduler.setControllerRun(teamId, action, { rootDir, homeDir: opts.homeDir }) });
     } catch (e) {
       console.warn(`[vibesquad] teams.json patch failed: ${e?.message ?? e}`);
       return sendJson(res, 503, { error: "teams registry busy or unwritable; retry", retryable: true });
@@ -4359,7 +4362,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     const directionRoute = /^\/__vibesquad\/teams\/([A-Za-z0-9_-]+)\/direction$/.exec(path);
     if (directionRoute) {
       if (req.method !== "PUT") return sendJson(res, 405, { error: "use PUT" });
-      return handleTeamsPatch(req, res, rootDir, directionRoute[1]);
+      return handleTeamsPatch(req, res, rootDir, directionRoute[1], opts);
     }
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res, owner);

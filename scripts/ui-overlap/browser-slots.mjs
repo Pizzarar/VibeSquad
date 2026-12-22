@@ -1,0 +1,103 @@
+// idea-3277: cap how many Chromium sessions run at once across ALL test processes.
+// `node --test --test-concurrency=8` runs 8 files at once; each browser file launches Chromium (and many open several pages), so
+// 8-10 browsers on one box starve each other: `context.newPage timed out after 30000ms`, `Target crashed`, composers measured
+// before layout settles. Every file passes alone. A slot is an O_EXCL file under a machine-wide dir, held from launch until the
+// browser disconnects/closes (or the owner pid dies), so the cap holds across processes. Soft by design: a wait that outlasts
+// BROWSER_SLOT_WAIT_MS proceeds without a slot rather than deadlocking a test that nests two sessions.
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { testLockDir } from "../../cli/fifo-queue.mjs";
+import { pidAlive, readLock, tryCreateLock } from "../../runner/lock.mjs";
+
+export const DEFAULT_BROWSER_SLOTS = 3;
+export const BROWSER_SLOT_WAIT_MS = 240_000;
+export const BROWSER_SLOT_STALE_MS = 15 * 60_000;
+const POLL_MS = 150;
+
+const held = new AsyncLocalStorage();
+/** Run `fn` marking that this async context already owns a slot (the proxy launch inside must not take a second one). */
+export const runWithSlotHeld = (fn) => held.run(true, fn);
+export const slotAlreadyHeld = () => held.getStore() === true;
+
+/**
+ * Slots exist for the test suite only: dev scripts (ui-overlap, ui-clicks, perf/typing-trace) and agent screenshot recipes must
+ * neither queue behind suites nor hold slots tests wait on. `node --test` sets NODE_TEST_CONTEXT in every test process.
+ * Always read from the real process env (the `env` option of acquireBrowserSlot only locates/sizes the slot dir).
+ */
+export const inTestContext = () => !!process.env.NODE_TEST_CONTEXT;
+
+export function browserSlotCount(env = process.env) {
+  const n = Math.floor(Number(env.VS_BROWSER_SLOTS));
+  return n >= 1 ? n : DEFAULT_BROWSER_SLOTS;
+}
+
+/**
+ * VS_BROWSER_SLOTS_DIR is the only override. The default ignores VIBESQUAD_TEST_LOCK_DIR: the hermetic preload gives every
+ * test process its own, which would split the machine-wide cap into one dir per file.
+ */
+export function browserSlotsDir(env = process.env, opts) {
+  const o = String(env.VS_BROWSER_SLOTS_DIR ?? "").trim();
+  if (o) return o;
+  const { VIBESQUAD_TEST_LOCK_DIR: _ignored, ...rest } = env;
+  return path.join(testLockDir(rest, opts), "browser-slots");
+}
+
+/** Remove the slot file only if it is still ours: pid AND token match (a reaped holder must not free the reaper's slot). */
+function releaseSlot(file, pid, token) {
+  const info = readLock(file);
+  if (info?.pid === pid && info.token === token) fs.rmSync(file, { force: true });
+}
+
+function reapIfStale(file, staleMs, now) {
+  const info = readLock(file);
+  let mtime = 0;
+  try { mtime = fs.statSync(file).mtimeMs; } catch { return; }
+  const startedAt = Number.isFinite(info?.startedAt) ? info.startedAt : mtime;
+  const dead = info ? !pidAlive(info.pid) : now - mtime > 2_000; // an unreadable file may be mid-create: give it 2s
+  if (!dead && now - startedAt <= staleMs) return;
+  const again = readLock(file);
+  if (again?.pid === info?.pid && again?.startedAt === info?.startedAt) fs.rmSync(file, { force: true });
+}
+
+/**
+ * Wait for a free slot and return `{ release }` (idempotent). Resolves with a no-op release when the wait budget runs out
+ * or the slots dir is unusable (the cap is a load shaper, never a reason to fail a test).
+ */
+export async function acquireBrowserSlot({ env = process.env, waitMs = BROWSER_SLOT_WAIT_MS, staleMs = BROWSER_SLOT_STALE_MS, pollMs = POLL_MS, signal } = {}) {
+  const noop = { release() {}, waitedMs: 0, slot: -1 };
+  if (!inTestContext()) return noop;
+  const dir = browserSlotsDir(env);
+  const n = browserSlotCount(env);
+  try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { return noop; }
+  const start = Date.now();
+  for (;;) {
+    const now = Date.now();
+    for (let i = 0; i < n; i++) {
+      const file = path.join(dir, `slot-${i}.lock`);
+      try {
+        // Reap is read-then-rm, not atomic: two reapers can race and briefly over-admit. Accepted (soft cap, load shaper only).
+        reapIfStale(file, staleMs, now);
+        const token = randomUUID(); // ownership = pid + token: a holder reaped after staleMs must not free the reaper's slot
+        if (tryCreateLock(file, process.pid, { body: { token } })) {
+          let done = false;
+          const exit = () => releaseSlot(file, process.pid, token);
+          process.once("exit", exit);
+          return {
+            slot: i,
+            waitedMs: Date.now() - start,
+            release() {
+              if (done) return;
+              done = true;
+              process.off("exit", exit);
+              try { releaseSlot(file, process.pid, token); } catch {}
+            },
+          };
+        }
+      } catch { return noop; }
+    }
+    if (signal?.aborted || Date.now() - start >= waitMs) return noop;
+    await new Promise((r) => setTimeout(r, pollMs + Math.floor(Math.random() * pollMs)));
+  }
+}

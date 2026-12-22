@@ -66,7 +66,7 @@ import { availableCheapModel, availableSpawnModel, effectiveModelMode, effective
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
-import { loadTierLadder, normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA } from "../stakes-ladder.mjs";
+import { loadTierLadder, normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
 import { GEMINI_CHEAP_MODEL, migrateModelId, migrateProviderModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
@@ -3435,6 +3435,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const risk = reviewSpawn
           ? await inspectReview(cwd, { ...reqLabels, stakes: stakesRaw }, "", { elevateOnPaths: !uxReviewSpawn })
           : null;
+        // idea-3379 (owner rule ny-4313066e): only an effective tierA-security Review waits for an independent family.
+        const needsIndependent = Boolean(risk?.requiresIndependent);
         if (risk) {
           stakesRaw = risk.stakes;
           if (risk.metric) {
@@ -3537,9 +3539,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // every other review-chain family is capped; a writer run of unknown family (unresolved) refuses every grant.
         // Claude reads the top-level writer fields (resolveWriterFamilies: equal to lines.claude), as before.
         const reviewQuotaOpts = { role: "review" };
-        const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider], reviewQuotaOpts) : [];
-        const reviewAvailability = reviewWriter ? reviewRouteAvailability(stakesRaw) : undefined;
+        // idea-3379/3369: "every independent family is capped" is judged for the spawn's own review role (UX Review has no
+        // grok-sub or opencode-go rung) on the live ladder and routing modes, exactly like the role route.
+        const crossRoleHit = requestedProfileName ? roleNameHit(requestedProfileName, spawnRoles ?? undefined) : null;
+        const crossRole = crossRoleHit && isReviewRole(crossRoleHit.key) ? crossRoleHit.key : "review";
+        const crossChain = ((crossRoleHit && crossRoleHit.key === crossRole ? crossRoleHit.role.providers : null) ?? [])
+          .map((p: string) => routeProviderFamily(p)).filter(Boolean);
+        const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider], { role: crossRole }) : [];
+        const reviewAvailability = reviewWriter ? reviewRouteAvailability(stakesRaw, undefined, crossRole) : undefined;
         const crossDisabled = reviewAvailability?.unavailable ?? new Set<string>();
+        const crossScope = reviewWriter
+          ? { role: crossRole, ...(crossChain.length ? { chain: crossChain } : {}), ladder: loadTierLadder(), routingModes: reviewAvailability?.routingModes }
+          : {};
         // Only quota waits have binding windows. Never look up a reset for a dispatch reservation.
         const reviewCapInfo = (waitingOn: string[]) => {
           const capMap = readCappedProviderMap();
@@ -3568,6 +3579,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             writerModelsKnown: d.writerModelsKnown,
             caps: crossCaps,
             disabled: crossDisabled,
+            ...crossScope,
             stakes,
             reviewerModel: model,
           });
@@ -3575,7 +3587,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         /** roleSpawnProfile `crossLines`: { [family]: { models, records, modelsKnown } } for every writer family. */
         const crossLinesArg = () => {
           if (!reviewWriter) return null;
-          if (risk?.elevated) return waiver
+          if (needsIndependent) return waiver
             ? Object.fromEntries(reviewWriter.families.map(f => [f, { waived: true }])) : null;
           const out: Record<string, { models: string[]; records: string[][]; modelsKnown: boolean }> = {};
           for (const f of new Set([DEFAULT_REVIEW_FAMILY, ...Object.keys(reviewWriter.lines ?? {})])) {
@@ -3585,7 +3597,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           return out;
         };
-        const crossOk = (family: string, model: string) => (!risk?.elevated || Boolean(waiver)) && Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model).ok;
+        const crossOk = (family: string, model: string) => (!needsIndependent || Boolean(waiver)) && Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model).ok;
         /** idea-2217: why a `family` reviewer model is refused (names the free lines for a pinned writer line); "" otherwise. */
         const crossWhy = (family: string, model: string) =>
           Boolean(family) && reviewWriter?.families.includes(family) && reviewFamilyOf(crossLineProviderOf(family), model) === family
@@ -3625,11 +3637,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             roleRoute = pinDirectRoute(roleSpawnProfile(requestedProfileName, args), requestedProfileName, args);
             const waits = (roleRoute as any)?.reviewWaits;
             if (waits) {
-              if (risk?.elevated) for (const family of waits.writer) logReviewerIneligible(family, "refused");
+              if (needsIndependent) for (const family of waits.writer) logReviewerIneligible(family, "refused");
               if (waits.kind === "tierA-only") refuseTierAReviewModel(waits.pinned);
               const text = formatReviewWaits({
                 ...waits, ...reviewCapInfo(waits.waitingOn ?? []),
-                independent: risk?.elevated, family: waits.crossFamily || DEFAULT_REVIEW_FAMILY,
+                independent: needsIndependent, family: waits.crossFamily || DEFAULT_REVIEW_FAMILY,
               });
               logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName} writer=${waits.writer.join("+")} source=${reviewWriter?.source ?? "?"} ${waits.kind === "pinned" ? `pinned=${waits.pinned}` : reviewWaitMetric(waits)}`, []);
               throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
@@ -3898,7 +3910,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // title/cwd fuzzy matches (the caller's own provider pick stands, as
           // above) and Tier A stakes keep the wait below (hard gate: Tier A security review independence).
           if (!legacyCross && wasExplicit && (onWriter || legacyReviewHardCapped || legacyReviewReserved) && !legacyReviewPinned && !rawCallerModel &&
-              !risk?.elevated && normalizeStakes(stakesRaw) !== "tierA-security" && normalizeStakes(stakesRaw) !== "tierA-invariant") {
+              !needsIndependent && normalizeStakes(stakesRaw) !== "tierA-security") {
             const hit = roleReview();
             const lineFam = String(hit?.route?.crossLine?.family ?? "");
             const hitFam = reviewFamilyOf(hit?.route?.provider, hit?.route?.model);
@@ -3938,9 +3950,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               ...[...crossCaps, ...crossDisabled].filter((f) => !ROUTE_POOLS[f] && !writerRoute.has(f)),
             ] : [], blocked ? legacySpill?.exclusions : {}, reviewAvailability);
             const crossReason = !blocked && landed ? crossWhy(landed, String(matchedProfile.model ?? "")) : "";
-            if (risk?.elevated) for (const family of reviewWriter.families) logReviewerIneligible(family, "refused");
+            if (needsIndependent) for (const family of reviewWriter.families) logReviewerIneligible(family, "refused");
             const text = formatReviewWaits({
-              ...waits, ...reviewCapInfo(waits.waitingOn), independent: risk?.elevated, writer: reviewWriter.families,
+              ...waits, ...reviewCapInfo(waits.waitingOn), independent: needsIndependent, writer: reviewWriter.families,
               pinned: blocked ? "" : matchedProfile.name, crossReason, family: landed || DEFAULT_REVIEW_FAMILY,
             });
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName || matchedProfile.name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} legacy=${matchedProfile.name} ${blocked ? reviewWaitMetric(waits) : "pinned"}`, []);
@@ -4877,7 +4889,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const finalMaybeWriter = admission.possibleFamilies.filter((f: string) => reviewWriter!.families.includes(f));
           const pinned = [admission.provider, finalModel].filter(Boolean).join("/") || finalFam || "unknown";
           const onWriter = finalFam && reviewWriter.families.includes(finalFam);
-          if (risk?.elevated && (!finalFam || finalMaybeWriter.length || (onWriter && !waiver))) {
+          if (needsIndependent && (!finalFam || finalMaybeWriter.length || (onWriter && !waiver))) {
             logReviewerIneligible(finalFam, "refused");
             throw Object.assign(new Error(`Tier A requires an independent reviewer (writer=${reviewWriter.families.join("+")})`), { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true });
           }
@@ -4896,7 +4908,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               if (/^[0-9a-f]{40,64}$/.test(out)) tip = out;
             }
             waived = verdict.mode === "waived";
-            if (risk?.elevated && !(waived && waiver)) throw new Error("Tier A requires an independent reviewer");
+            if (needsIndependent && !(waived && waiver)) throw new Error("Tier A requires an independent reviewer");
             const scope = reviewWriter.scope?.includes("range") ? "range" : reviewWriter.scope || "branch";
             const info = {
               family: finalFam,
@@ -4955,6 +4967,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           team: studioTeam, lane: crunchLane || spawnLoc?.lane,
           role, kind: kindRaw, workId: inferredWork ? undefined : reqLabels["vs.work-id"] || env?.VS_WORK_ID,
           promiseRef: studioPromise, dispatchAttempt: reqLabels["vs.scheduler-attempt"],
+          // F2 r1 (H1): the controller run the scheduler granted this attempt under; the gate refuses CONTROLLER_STALE.
+          controllerRun: reqLabels["vs.scheduler-attempt"] ? reqLabels["vs.controller-run"] ?? null : undefined,
           // Scheduler state lives in home. Leave the artifact checkout to the lane registry.
           homeDir: baseDir(), rootDir: REPO_ROOT,
         });
@@ -5143,7 +5157,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise,
             });
           }
-          const duty = waived ? "Owner waived reviewer independence for this Tier A" : "Tier A requires independent";
+          // idea-3379: a tierA-invariant same-family review (mode=self/cross) is binding but not independent.
+          const sameFamily = !waived && Boolean(finalFam) && reviewWriter.families.includes(finalFam);
+          const duty = waived ? "Owner waived reviewer independence for this Tier A"
+            : sameFamily ? "Binding same-family (no independent family is up; a cross-family spot-check follows the merge) Tier A requires"
+            : "Tier A requires independent";
           next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           envChanged = changed = true;

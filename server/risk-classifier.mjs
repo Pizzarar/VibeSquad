@@ -46,5 +46,8 @@ export function reviewRisk(paths, labels = {}) {
     : caller.startsWith("tierA-") && STAKES_VALUES.includes(caller)
       ? `risk-discretionary-escalation stakes=${stakes} stakesReason=${JSON.stringify(labels.stakesReason ?? "")}`
       : "";
-  return { ...risk, stakes, elevated: stakes.startsWith("tierA-"), metric };
+  // idea-3379 (owner rule ny-4313066e): `elevated` (any Tier A) keeps the full-base, writer-evidence and weakest-line rules;
+  // only an effective tierA-security (caller, vs.min-stakes or a path floor: the strongest wins) makes the Review wait for
+  // an independent family. tierA-invariant takes the binding same-family review like normal stakes.
+  return { ...risk, stakes, elevated: stakes.startsWith("tierA-"), requiresIndependent: stakes === "tierA-security", metric };
 }

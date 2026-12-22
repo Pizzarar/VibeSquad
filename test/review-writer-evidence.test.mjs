@@ -12,6 +12,9 @@ import test from "node:test";
 import { inspectReview, promiseWriters, reviewStamp, verifyReview } from "../server/review-risk.mjs";
 import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
 import {
+  CLAUDE_CROSS_LABEL,
+  claudeCrossLabelText,
+  claudeModelKeyOf,
   COMMIT_SLACK_AFTER_MS,
   cumulativeWriters,
   resolveWriterFamilies,
@@ -2167,10 +2170,141 @@ test("idea-2990: inspectReview elevateOnPaths=false skips path elevation on FF-l
   const ux = await inspectReview(repo, labels, "", { elevateOnPaths: false });
   assert.equal(ux.elevated, false);
   assert.equal(ux.stakes, "normal");
-  assert.equal(ux.base, "");
+  assert.equal(ux.base, root); // idea-3148: a review-range base on origin is honoured when no fork can be proved
   assert.equal(ux.tip, tip);
   // Explicit Tier A stakes or vs.min-stakes still require a verifiable full branch base even when elevateOnPaths=false.
   await assert.rejects(inspectReview(repo, { ...labels, stakes: "tierA-security" }, "", { elevateOnPaths: false }), /verifiable full branch base/);
   await assert.rejects(inspectReview(repo, { ...labels, "vs.min-stakes": "tierA-invariant" }, "", { elevateOnPaths: false }), /verifiable full branch base/);
   await assert.rejects(inspectReview(repo, { ...labels, "vs.min-stakes": "bogus" }, "", { elevateOnPaths: false }), /Invalid vs\.min-stakes/);
+}));
+
+// idea-3148 (cause idea-3370): f8574e348 landed as the side parent of 548d661f1, which reached master only as the SECOND
+// parent of the lane catch-up merge 7e6cd3010, then fast-forwarded. `--ancestry-path --first-parent` found no landing.
+function secondParentLanding(repo, root, { tierAFirst = false } = {}) {
+  const m1 = commitFile(repo, "m1.txt", T0);
+  git(repo, ["checkout", "-q", "-b", "lane", m1]);
+  commitFile(repo, "l1.txt", T0 + 1 * MIN);
+  git(repo, ["checkout", "-q", "-b", "feat", m1]);
+  const f1 = commitFile(repo, tierAFirst ? "auth.ts" : "f1.txt", T0 + 2 * MIN);
+  const f2 = commitFile(repo, "f2.txt", T0 + 3 * MIN);
+  git(repo, ["checkout", "-q", "master"]);
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", "feat"], T0 + 4 * MIN); // the landing merge (548d661f1)
+  const landing = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["checkout", "-q", "lane"]);
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", "master"], T0 + 5 * MIN); // lane catch-up (7e6cd3010)
+  const catchUp = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["checkout", "-q", "master"]);
+  git(repo, ["merge", "-q", "--ff-only", "lane"]); // fast-forwarded: master's first parents now run through the lane
+  git(repo, ["update-ref", "refs/remotes/origin/master", catchUp]);
+  git(repo, ["checkout", "-q", "--detach", f2]);
+  return { root, m1, f1, f2, landing, catchUp };
+}
+
+test("idea-3148: a tip landed through a fast-forwarded catch-up merge's side parent gets its fork as base", withRepo(async ({ repo, root }) => {
+  const { m1, f1, f2, landing, catchUp } = secondParentLanding(repo, root);
+  assert.equal(git(repo, ["rev-parse", `${catchUp}^2`]), landing);
+  // The pre-fix walk: no first-parent ancestry path from the tip.
+  assert.equal(git(repo, ["rev-list", "--ancestry-path", "--first-parent", `${f2}..origin/master`]), "");
+  const normal = await inspectReview(repo, { stakes: "normal" });
+  assert.deepEqual([normal.base, normal.elevated, normal.range], [m1, false, [`${m1}..${f2}`]]);
+  // A post-merge delta review: a review-range base on origin newer than the fork is honoured at normal stakes.
+  const delta = await inspectReview(repo, { stakes: "normal", reviewRange: `${f1}..${f2}` });
+  assert.deepEqual([delta.base, delta.elevated, delta.range], [f1, false, [`${f1}..${f2}`]]);
+  // A base older than the fork never widens past the proved fork; one off the tip's history is unverifiable.
+  assert.equal((await inspectReview(repo, { stakes: "normal", reviewRange: `${root}..${f2}` })).base, m1);
+  const off = git(repo, ["rev-parse", "lane~1"]);
+  await assert.rejects(inspectReview(repo, { stakes: "tierA-invariant", reviewRange: `${off}..${f2}` }), /verifiable full branch base/);
+  // Explicit Tier A gets the full proved base.
+  const tierA = await inspectReview(repo, { stakes: "tierA-invariant" });
+  assert.deepEqual([tierA.base, tierA.elevated], [m1, true]);
+}));
+
+test("idea-3148: a review-range base never shrinks a Tier A range; unprovable Tier A forks still fail closed", withRepo(async ({ repo, root }) => {
+  const { m1, f1, f2 } = secondParentLanding(repo, root, { tierAFirst: true });
+  // auth.ts (f1) is in the proved fork..tip range: the whole range is Tier A and the reviewer gets the full base.
+  const full = await inspectReview(repo, { stakes: "normal" });
+  assert.deepEqual([full.base, full.elevated], [m1, true]);
+  // A label base after the Tier A commit would hide it: refused, never narrowed.
+  await assert.rejects(inspectReview(repo, { stakes: "normal", reviewRange: `${f1}..${f2}` }), /narrows the proved fork/);
+  await assert.rejects(inspectReview(repo, { stakes: "normal", "review-base": f1 }), /narrows the proved fork/);
+  // `vs verdict` (expectedTip) judges a stamped base the same way.
+  await assert.rejects(inspectReview(repo, { stakes: "normal", "vs.review-base": f1 }, f2), /narrows the proved fork/);
+}));
+
+test("idea-3148: no provable fork (linear landing): label range judged only at admission; Tier A and verdict fail closed", withRepo(async ({ repo, root }) => {
+  commitFile(repo, "auth.ts", T0);
+  const safe = commitFile(repo, "a.txt", T0 + 1 * MIN);
+  const tip = commitFile(repo, "b.txt", T0 + 2 * MIN);
+  git(repo, ["update-ref", "refs/remotes/origin/master", tip]);
+  // Whole-history scan finds auth.ts: refused, as before.
+  await assert.rejects(inspectReview(repo, { stakes: "normal" }), /verifiable full branch base/);
+  // The label range (both ends on origin) holds no Tier A path: admitted at normal stakes with that base.
+  const delta = await inspectReview(repo, { stakes: "normal", reviewRange: `${safe}..${tip}` });
+  assert.deepEqual([delta.base, delta.elevated, delta.range], [safe, false, [`${safe}..${tip}`]]);
+  // A label range that holds the Tier A commit, explicit Tier A stakes, or a verdict check: no verifiable base.
+  await assert.rejects(inspectReview(repo, { stakes: "normal", reviewRange: `${root}..${tip}` }), /verifiable full branch base/);
+  await assert.rejects(inspectReview(repo, { stakes: "tierA-security", reviewRange: `${safe}..${tip}` }), /verifiable full branch base/);
+  await assert.rejects(inspectReview(repo, { stakes: "normal", "vs.review-base": safe }, tip), /verifiable full branch base/);
+}));
+
+// idea-3379 (owner rule ny-4313066e, Hub54 12-22): `vs verdict` accepts a binding same-family Tier A review only when the
+// server re-derives requiresIndependent=false for the tip AND the hook-only claude-cross stamp records mode=self|cross for
+// this reviewer family/model/branch/tip. tierA-security (caller, vs.min-stakes or path floor) keeps the independence refusal.
+const claudeReviewer = async (repo, tip, agents, { model = "claude-opus-5-5", mode = "self", stamp = {}, labels: extra = {} } = {}) => {
+  const labels = { branch: UNIT, ...extra };
+  const review = await inspectReview(repo, labels);
+  const writers = await promiseWriters(repo, labels, review, agents);
+  const cross = claudeCrossLabelText({ family: "claude", reviewer: claudeModelKeyOf(model), mode, model, writers: ["opus"],
+    scope: "branch", branch: UNIT, tip, ...stamp });
+  return { review, reviewer: { ...run("rn-claude-rev", "claude", model), cwd: repo,
+    labels: { ...extra, ...reviewStamp(review, writers), [CLAUDE_CROSS_LABEL]: cross } } };
+};
+const INDEPENDENT = /reviewer-ineligible=claude Tier A requires an independent reviewer/;
+
+test("idea-3379: a tierA-invariant same-family review stamped mode=self|cross passes vs verdict; a forged/mismatched stamp fails", async () => {
+  await withRepo(async ({ repo, root }) => {
+    git(repo, ["update-ref", "refs/remotes/origin/master", root]);
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    const tip = commitFile(repo, "storage.ts", T0 + 5 * MIN);
+    const agents = [{ ...CLAUDE, cwd: repo, createdAt: new Date(T0).toISOString(), updatedAt: new Date(T0 + 9 * MIN).toISOString() }];
+    const self = await claudeReviewer(repo, tip, agents);
+    assert.deepEqual([self.review.stakes, self.review.requiresIndependent], ["tierA-invariant", false]);
+    await verifyReview(repo, tip, self.reviewer, async () => agents);
+    const cross = await claudeReviewer(repo, tip, agents, { model: "claude-sonnet-5-5", mode: "cross" });
+    await verifyReview(repo, tip, cross.reviewer, async () => agents);
+    // No stamp, or a stamp for another tip, branch, model, family or mode, fails closed.
+    const { [CLAUDE_CROSS_LABEL]: _drop, ...unstamped } = self.reviewer.labels;
+    await assert.rejects(verifyReview(repo, tip, { ...self.reviewer, labels: unstamped }, async () => agents), INDEPENDENT);
+    for (const stamp of [{ tip: "0".repeat(40) }, { tip: "" }, { branch: "other" }, { model: "claude-sonnet-5-5" }, { family: "codex" }]) {
+      const bad = await claudeReviewer(repo, tip, agents, { stamp });
+      await assert.rejects(verifyReview(repo, tip, bad.reviewer, async () => agents), INDEPENDENT, JSON.stringify(stamp));
+    }
+    const waivedNoAudit = await claudeReviewer(repo, tip, agents, { mode: "waived" });
+    await assert.rejects(verifyReview(repo, tip, waivedNoAudit.reviewer, async () => agents), /Unverified Tier A review waiver/);
+    // Mixed writers (a second family stamped at admission) still need an independent reviewer.
+    const mixed = { ...self.reviewer, labels: { ...self.reviewer.labels, "vs.review-writers": "claude+gemini" } };
+    await assert.rejects(verifyReview(repo, tip, mixed, async () => agents), INDEPENDENT);
+    // vs.min-stakes=tierA-security on the same tierA-invariant paths: independence again.
+    const floored = await claudeReviewer(repo, tip, agents, { labels: { stakes: "tierA-security", "vs.min-stakes": "tierA-security" } });
+    assert.equal(floored.review.requiresIndependent, true);
+    await assert.rejects(verifyReview(repo, tip, floored.reviewer, async () => agents), INDEPENDENT);
+  })();
+});
+
+test("idea-3379: a tierA-security same-family review fails vs verdict, also when the spawn said tierA-invariant over a security path floor", withRepo(async ({ repo, root }) => {
+  git(repo, ["update-ref", "refs/remotes/origin/master", root]);
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const tip = commitFile(repo, "auth.ts", T0 + 5 * MIN);
+  const agents = [{ ...CLAUDE, cwd: repo, labels: { ...CLAUDE.labels, stakes: "tierA-security" },
+    createdAt: new Date(T0).toISOString(), updatedAt: new Date(T0 + 9 * MIN).toISOString() }];
+  const sec = await claudeReviewer(repo, tip, agents);
+  assert.deepEqual([sec.review.stakes, sec.review.requiresIndependent], ["tierA-security", true]);
+  await assert.rejects(verifyReview(repo, tip, sec.reviewer, async () => agents), INDEPENDENT);
+  // The spawn said stakes=tierA-invariant; the path floor wins (stamped stakes must match the server's).
+  const inv = await claudeReviewer(repo, tip, agents, { labels: { stakes: "tierA-invariant" } });
+  assert.equal(inv.review.stakes, "tierA-security");
+  const invAgent = { ...inv.reviewer, labels: { ...inv.reviewer.labels, stakes: "tierA-invariant" } };
+  await assert.rejects(verifyReview(repo, tip, invAgent, async () => agents), /requires stakes=tierA-security/);
+  // And an independent (Gemini) reviewer still passes the same tip.
+  await verifyReview(repo, tip, { ...GEMINI, labels: { ...sec.reviewer.labels } }, async () => agents);
 }));

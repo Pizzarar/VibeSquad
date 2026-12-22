@@ -95,18 +95,28 @@ test("unresolved writers exclude their possible families while independent revie
   }
 });
 
-test("waiting reviews never build a spawn config, and Tier A stays independent when all other families cap", () => {
+// idea-3379 (owner ny-4313066e): only tierA-security keeps the independent-family wait; tierA-invariant is judged like
+// normal stakes and may take the binding same-family line once every other family caps.
+test("waiting reviews never build a spawn config, and tierA-security stays independent when all other families cap", () => {
   const opts = { ...request(home()), writerFamilies: ["claude"], override: { provider: "claude" } };
   const line = { models: ["sonnet", "haiku"], records: [["sonnet", "haiku"]], modelsKnown: true };
   const caps = ["antigravity-cli", OPENCODE_GO_POOL, "codex", GROK_SUB_POOL];
   assert.throws(() => roleSpawnConfig("Review", opts), refused("REVIEW_WAITS_WRITER_FAMILY"));
-  const blocked = { ...opts, stakes: "tierA-invariant", override: pin, claudeCross: line, caps };
+  const blocked = { ...opts, stakes: "tierA-security", override: pin, claudeCross: line, caps };
   const result = roleSpawnProfile("Review", blocked);
   assert.equal(result.reviewWaits.kind, "pinned");
   assert.equal(result.profile, null);
   assert.throws(() => roleSpawnConfig("Review", blocked), refused("REVIEW_WAITS_WRITER_FAMILY"));
-  assert.throws(() => roleSpawnConfig("Review", { writersUnresolved: true, override: pin, stakes: "tierA-invariant" }),
-    refused("REVIEW_WAITS_WRITER_FAMILY"));
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    // Unresolved writers never get a same-family review, at any stakes.
+    assert.throws(() => roleSpawnConfig("Review", { writersUnresolved: true, override: pin, stakes }),
+      refused("REVIEW_WAITS_WRITER_FAMILY"), stakes);
+  }
+  const invariant = roleSpawnProfile("Review", { ...blocked, stakes: "tierA-invariant" });
+  assert.equal(invariant.reviewWaits, undefined);
+  assert.equal(invariant.route.provider, "claude");
+  // Writers used sonnet + haiku, so the review takes the free opus line (mode=cross), never a writer's line.
+  assert.deepEqual([invariant.route.crossLine.mode, invariant.profile.model], ["cross", "claude-opus-5-5"]);
   const lower = { ...opts, claudeCross: line, caps };
   assert.equal(roleSpawnProfile("Review", lower).route.crossLine.mode, "self");
   assert.ok(roleSpawnProfile("Review", { ...lower, writersUnresolved: true }).reviewWaits);
