@@ -33,6 +33,7 @@ export const IDLE_KICK_TICK_MS = 60_000;
 export const IDLE_KICK_WORK_TTL_MS = 5 * 60_000;
 const LOG_TAIL_BYTES = 256 * 1024;
 const NEEDS_YOU_MAX_AGE_MS = 7 * 24 * 3_600_000;
+export const IDLE_KICK_BLOCKER_TTL_MS = 6 * 3_600_000; // idea-3400: how long a `blocker` entry holds the cards it names from kicks
 export const BUSY = new Set(["running", "queued", "initializing", "starting", "working"]);
 
 export const kickText = (item) => `You are idle with open work: ${item}. Pick the next and go (R13); if blocked, log needs-you.`;
@@ -128,6 +129,29 @@ export function heldFromLogText(text, nowMs = Date.now()) {
   return need;
 }
 
+/** idea-3400: cards held by a fresh `blocker` lane-log entry naming them: Map(lowercased idea-N -> newest blocker ts, ms). Unlike a needs-you
+ * hold this applies to accepted cards too. Released by a later decision/you/done/pass entry naming the card, or by TTL (blockerTtlMs). */
+export function blockerHeldFromLogText(text, nowMs = Date.now(), blockerTtlMs = IDLE_KICK_BLOCKER_TTL_MS) {
+  const block = new Map(), release = new Map();
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    if (!line) continue;
+    try {
+      const e = JSON.parse(line);
+      const isBlock = e.type === "blocker", isRelease = ["decision", "you", "done", "pass"].includes(e.type);
+      if (!isBlock && !isRelease) continue;
+      const ts = Date.parse(e.ts) || 0;
+      if (isBlock && nowMs - ts > blockerTtlMs) continue;
+      const hay = `${e.text ?? ""} ${[].concat(e.ref ?? [], e.refs ?? []).join(" ")}`;
+      for (const m of hay.matchAll(/\bidea-\d+\b/gi)) {
+        const id = m[0].toLowerCase(), into = isBlock ? block : release;
+        into.set(id, Math.max(into.get(id) ?? 0, ts));
+      }
+    } catch {}
+  }
+  for (const [id, b] of block) if ((release.get(id) ?? -1) > b) block.delete(id);
+  return block;
+}
+
 export async function needsYouCardIds({ teamId, laneId, baseHome, nowMs = Date.now(), text }) {
   const t = text ?? (await tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`)));
   return heldFromLogText(t, nowMs);
@@ -202,7 +226,7 @@ async function laneOpenWorkItems({ teamId, laneId, rootDir, baseHome, nowMs = Da
   // One lazy, shared read of the lane log tail (needs-you holds + planIsComplete); skipped when nothing needs it.
   let logP;
   const logText = () => (logP ??= tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`)));
-  let held = null;
+  let held = null, blocked = null;
   let spotCheckCapped;
   const sameId = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
   for (const c of cards) {
@@ -224,6 +248,10 @@ async function laneOpenWorkItems({ teamId, laneId, rootDir, baseHome, nowMs = Da
     held ??= await needsYouCardIds({ nowMs, text: await logText() });
     const needTs = held.get(String(c.id ?? "").toLowerCase());
     if (needTs !== undefined && c.status !== "accepted" && !(Date.parse(c.updatedAt) > needTs)) continue;
+    // idea-3400: a fresh blocker entry naming the card holds it (accepted included) until the card is updated after the blocker
+    blocked ??= blockerHeldFromLogText(await logText(), nowMs);
+    const blockTs = blocked.get(String(c.id ?? "").toLowerCase());
+    if (blockTs !== undefined && !(Date.parse(c.updatedAt) > blockTs)) continue;
     items.push({
       text: `${c.id} ${String(c.title ?? c.text ?? "").slice(0, 80)}`.trim(),
       inboxCardId: c.id,
