@@ -5,16 +5,17 @@
 // (`waiting-merge`); a unit that fails twice is parked, one that needs a decision goes to needs-owner, and the loop moves
 // on. Authority is the project's controller-run id (F2): a missing or replaced id stops the tick (CONTROLLER_STALE).
 import { execFileSync } from "node:child_process";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, renameSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { FILE_LOCK_STALE_MS, isFileLockError, LOCK_TIMEOUT, updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
 import { requiresSeparateAuthority } from "./studio-allocator.mjs";
 import {
-  assertRunId, createWork, dispatchUnit, getWork, listWork, privateTeamsFile, projectPause, readSchedulerState, retireWork,
-  setControllerRun, storedRunId, teams,
+  assertRunId, createWork, dispatchUnit, getWork, listWork, privateTeamsFile, projectPause, readSchedulerState, registryNames,
+  retireWork, setControllerRun, storedRunId, teams,
 } from "./studio-scheduler.mjs";
+import { draftWavePromise } from "./proposals.mjs";
 import { laneControllerOf, patchTeamsRegistryAsync, planTeamsPatch, vibesquadHome } from "./teams-file.mjs";
 import { laneWorkingDir } from "./brief-path.mjs";
 import { repoRoot } from "./push-guard.mjs";
@@ -152,15 +153,102 @@ async function createWaveLocked(wave, opts) {
   }, { fallback: null });
   // idea-3408: opened only after the wave file is ours, so a refused create (WAVE_EXISTS) never flips or mints. A
   // failure here leaves laneOpenPending set, so the retry above (or a startWave) finishes the open.
-  const lane = await openWaveLane(wave.project, opts);
+  const { lane: token } = await openWaveLane(wave.project, opts);
   await opts.waveHooks?.afterCreateLaneOpen?.(); // test seam: the window between the flip and the record
-  return updateJsonFile(file, w => {
-    // idea-3410 M1: never recreate a wave removed meanwhile (updateJsonFile's fallback would write a stub).
-    if (!w || w.wave !== wave.wave || w.createdAt !== wave.createdAt || !w.laneOpenPending)
-      waveFail("the wave changed or was removed while its lane opened", "WAVE_CHANGED", 409);
-    delete w.laneOpenPending;
-    return lane ? recordLaneOpen(w, lane, opts) : w;
+  let recorded;
+  try {
+    recorded = await updateJsonFile(file, w => {
+      // idea-3410 M1: never recreate a wave removed meanwhile (updateJsonFile's fallback would write a stub).
+      if (!w || w.wave !== wave.wave || w.createdAt !== wave.createdAt || !w.laneOpenPending)
+        waveFail("the wave changed or was removed while its lane opened", "WAVE_CHANGED", 409);
+      delete w.laneOpenPending;
+      return token ? recordLaneOpen(w, token, opts) : w;
+    }, { fallback: null });
+  } catch (e) {
+    // Stu16 L2: the flip landed but the wave is gone or another: undo our own flip (never an adopted lane) and refuse.
+    if (e?.code === "WAVE_CHANGED" && token && !token.adopted && !opts.teamsConfig) {
+      try { await closeLaneToken(wave.project, token, false, opts); }
+      catch (err) { console.warn("wave-loop: closing the lane after WAVE_CHANGED failed", err?.message); }
+    }
+    throw e;
+  }
+  // idea-3408 (promise): one wave-level deliver Promise, drafted here and authorized once by the owner. A failure here
+  // leaves promiseRef null; startWave attaches it.
+  try { return await ensureWavePromise(wave.project, opts); }
+  catch (e) { console.warn("wave-loop: wave promise attach failed", e?.message); return recorded; }
+}
+
+// --- wave promise (idea-3408) ---------------------------------------------------------------------------------------
+// One owner authorization per wave: create/start drafts one open deliver Promise in the wave lane's proposal store,
+// bound to the integration tip, and records it as wave.promiseRef. The loop never authorizes it; the owner does, once, on
+// the Desk. Every unit's work record then carries that Promise's authRevision; later units bind through the wave's own
+// recorded ff merges (waveChain below, and the scheduler's waveChainTo at dispatch).
+export const wavePromiseId = wave => {
+  const slug = wave.wave.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").slice(0, 40);
+  const h = createHash("sha256").update(`${wave.project.toLowerCase()}\0${wave.wave}\0${wave.createdAt ?? ""}`).digest("hex").slice(0, 8);
+  return `wave-${slug}-${h}`;
+};
+
+async function ensureWavePromise(project, opts, targetSha) {
+  const w = readWave(project, opts);
+  if (!w) waveFail("no wave for project", "NO_WAVE", 404);
+  if (w.promiseRef) return w;
+  let tip = targetSha;
+  if (!tip) {
+    const git = gitIn(projectRepo(project, opts));
+    tip = refSha(git, w.integrationBranch) ?? w.base;
+  }
+  const id = wavePromiseId(w);
+  const { team, lane } = registryNames(teams(opts), { project, lane: WAVE_LANE });
+  const ids = w.units.map(u => u.id).join(", ");
+  const { proposal } = draftWavePromise(team, lane, {
+    id, title: `Feature wave ${w.wave}`.slice(0, 200), targetSha: tip,
+    summary: `One authorization for every unit of wave ${w.wave} (${ids}) on ${w.integrationBranch}. Each unit still needs its own owner ok.`.slice(0, 4000),
+    refs: [`wave:${w.wave}`],
+    promise: {
+      direction: `Run wave ${w.wave} units ${ids} one at a time, ff-only into ${w.integrationBranch}; never master`.slice(0, 2000),
+      accountableLead: "feature-wave-loop",
+      acceptanceScene: `Every owner-ok'd unit merged into ${w.integrationBranch} after a reviewed PASS`.slice(0, 2000),
+      completionCondition: `All units of ${w.wave} merged or parked/needs-owner`.slice(0, 2000),
+      spendingLimit: w.spendingLimit ?? { maxUnits: w.units.length },
+    },
+  }, { kind: "agent", id: "wave-loop", role: "lead" }, opts.rootDir, opts.baseDir);
+  return updateJsonFile(wavePath(project, opts), x => {
+    if (!x || x.wave !== w.wave || x.createdAt !== w.createdAt) waveFail("the wave changed while its Promise was drafted", "WAVE_CHANGED", 409);
+    if (x.promiseRef) return x;
+    x.promiseRef = `proposal:${proposal.id}`;
+    pushEvent(x, { ts: now(opts), event: "promise-attached", promiseRef: x.promiseRef, targetSha: proposal.targetSha ?? tip });
+    return x;
   }, { fallback: null });
+}
+
+/**
+ * The wave side of the binding: the integration tip equals the authorized target, or descends from it only through this
+ * wave's recorded ff merges (merged units, base -> tip, each a reviewed PASS). Returns the merged tips walked, or null.
+ */
+export function waveChain(wave, targetSha, intTip, git) {
+  if (typeof targetSha !== "string" || !/^[0-9a-f]{7,40}$/i.test(targetSha) || !SHA_RE.test(intTip ?? "")) return null;
+  const merged = (wave.units ?? []).filter(u => u.status === "merged" && SHA_RE.test(u.base ?? "") && SHA_RE.test(u.tip ?? ""));
+  const chain = [];
+  let cur = targetSha.toLowerCase();
+  for (let i = 0; i <= merged.length; i++) {
+    if (intTip.startsWith(cur)) return chain;
+    const next = merged.find(u => (i === 0 ? u.base.startsWith(cur) : u.base === cur));
+    if (!next || (git && !isAncestor(git, next.base, next.tip))) return null;
+    chain.push(next.tip);
+    cur = next.tip;
+  }
+  return null;
+}
+
+/** Owner-facing next step for a unit that stopped on its Promise binding (stored as the unit reason). */
+function promiseHint(wave, u, code, work) {
+  const ref = work?.promiseRef ?? u.promiseRef ?? wave.promiseRef;
+  const reset = `vs scheduler wave reset ${wave.project} ${u.id} --branch <new-branch>, then vs scheduler wave tick ${wave.project}`;
+  if (!ref) return `${code}: the wave has no Promise; run vs scheduler wave start ${wave.project}, authorize it on the Desk, then ${reset}`;
+  if (code === "INTEGRATION_FOREIGN")
+    return `${code}: ${wave.integrationBranch} has commits the wave did not merge past Promise ${ref}'s target; inspect the branch (no reset fixes it)`;
+  return `${code}: authorize Promise ${ref} on the Desk (Proposals waiting), then ${reset}`;
 }
 
 // --- wave lane (idea-3408) ------------------------------------------------------------------------------------------
@@ -186,10 +274,22 @@ async function openWaveLane(project, opts) {
   if (opts.teamsConfig) {
     // An in-memory registry (tests, dry runs) has no file to write: it must already carry the one-chat wave lane.
     if (laneControllerOf(project, WAVE_LANE, opts.teamsConfig) !== "one-chat") waveFail("wave lane is not one-chat", "WAVE_LANE_FAILED", 409);
-    return null;
+    return { lane: null, retry: false };
   }
-  await persistOpenToken(project, opts);
-  return (await patchWaveLane(project, { open: true, controller: "one-chat" }, opts)).lane ?? null;
+  const earlier = await persistOpenToken(project, opts);
+  await opts.waveHooks?.beforeLaneFlip?.(); // test seam: the window between the pre token and the locked flip
+  const lane = (await patchWaveLane(project, { open: true, controller: "one-chat" }, opts)).lane ?? null;
+  return { lane: lane && closeTokenOf(lane, earlier) };
+}
+
+/**
+ * Stu16 M1: the close token comes from the locked open (patchTeamsRegistryAsync). An adopted (noop) open uses the
+ * unlocked pre token only when this call is the retry of this wave's own earlier flip (pre persisted by an earlier
+ * attempt); a fresh pre token next to an adopted open means someone else made the lane one-chat meanwhile.
+ */
+function closeTokenOf(lane, retryPre) {
+  if (lane?.adopted && retryPre && !retryPre.adopted) return retryPre;
+  return lane;
 }
 
 /**
@@ -204,19 +304,21 @@ async function persistOpenToken(project, opts) {
     const plan = planTeamsPatch({ op: "setLaneController", teamId: project, laneId: WAVE_LANE, controller: "one-chat", open: true }, teams(opts));
     pre = plan.noop?.lane ?? plan.extra?.lane ?? null;
   } catch { pre = null; }
-  if (!pre) return;
+  let earlier = null;
   await updateJsonFile(wavePath(project, opts), w => {
     if (!w?.wave) waveFail("no wave for project", "NO_WAVE", 404);
-    if (w.laneOpenPre || (w.laneOpen && !w.laneOpen.closedAt)) return w;
+    // Stu16 M1: a pre token left by an earlier attempt marks this open as its retry.
+    if (w.laneOpenPre) { earlier = w.laneOpenPre; return w; }
+    if (!pre || (w.laneOpen && !w.laneOpen.closedAt)) return w;
     w.laneOpenPre = { created: Boolean(pre.created), reopened: Boolean(pre.reopened), prev: pre.prev ?? null, adopted: Boolean(pre.adopted) };
     return w;
   }, { fallback: null });
+  return earlier;
 }
 
 function recordLaneOpen(w, lane, opts) {
   const old = w.laneOpen && !w.laneOpen.closedAt ? w.laneOpen : null;
-  // idea-3410 M2: an adopted (noop) open after our own earlier flip is that flip, not an adoption: use the pre token.
-  if (!old && w.laneOpenPre && lane.adopted && !w.laneOpenPre.adopted) lane = w.laneOpenPre;
+  // idea-3410 M2 / Stu16 M1: the caller already chose the token (closeTokenOf: the locked open, or the retry's own pre).
   delete w.laneOpenPre;
   w.laneOpen = { created: Boolean(old?.created || lane.created), reopened: Boolean(old?.reopened || lane.reopened),
     adopted: old ? Boolean(old.adopted) : Boolean(lane.adopted),
@@ -239,17 +341,14 @@ async function closeWaveLane(project, reason, opts) {
   const pending = !w?.laneOpen && w?.laneOpenPre && !w.laneOpenPre.adopted ? w.laneOpenPre : null;
   const rec = w?.laneOpen ?? pending;
   if (!rec || rec.closedAt) return false;
-  const removed = Boolean(rec.created || rec.reopened || rec.adopted);
-  // After an external change the controller is someone else's call: never restore (an inherit could read one-chat
-  // under a one-chat team default). A row the wave added or reopened is retired, pinned classic.
-  const external = reason === "controller-changed";
-  if (!opts.teamsConfig && (!external || removed)) {
-    await patchWaveLane(project, { close: true, controller: removed ? "classic" : rec.prev ?? null, removed, at: now(opts) }, opts);
-  }
+  if (!opts.teamsConfig) await closeLaneToken(project, rec, reason === "controller-changed", opts);
+  await opts.waveHooks?.afterLaneClose?.(); // test seam: the window between the registry close and the wave record
   let marked = false;
   await updateJsonFile(wavePath(project, opts), x => {
+    // Stu16 L1: never write a stub for a wave file that vanished, nor mark another wave's token.
+    if (!x || x.wave !== w.wave || x.createdAt !== w.createdAt) waveFail("the wave changed or was removed while its lane closed", "WAVE_CHANGED", 409);
     if (pending) {
-      if (!x || x.laneOpen || !x.laneOpenPre) return x;
+      if (x.laneOpen || !x.laneOpenPre) return x;
       x.laneOpen = { ...x.laneOpenPre, openedAt: null, closedAt: now(opts) };
       delete x.laneOpenPre;
       delete x.laneOpenPending;
@@ -258,13 +357,24 @@ async function closeWaveLane(project, reason, opts) {
       return x;
     }
     // r1 M3: mark closed only the token we closed; a token reopened meanwhile (new openedAt) stays open.
-    if (!x?.laneOpen || x.laneOpen.closedAt || x.laneOpen.openedAt !== rec.openedAt) return x;
+    if (!x.laneOpen || x.laneOpen.closedAt || x.laneOpen.openedAt !== rec.openedAt) return x;
     x.laneOpen.closedAt = now(opts);
     pushEvent(x, { ts: now(opts), event: "lane-closed", lane: WAVE_LANE, reason });
     marked = true;
     return x;
-  });
+  }, { fallback: null });
   return marked;
+}
+
+/**
+ * The registry half of a close: restores the prior override, or retires a row the wave added, reopened or adopted.
+ * After an external change the controller is someone else's call: never restore (an inherit could read one-chat under a
+ * one-chat team default); a row the wave added or reopened is still retired, pinned classic.
+ */
+async function closeLaneToken(project, rec, external, opts) {
+  const removed = Boolean(rec.created || rec.reopened || rec.adopted);
+  if (external && !removed) return;
+  await patchWaveLane(project, { close: true, controller: removed ? "classic" : rec.prev ?? null, removed, at: now(opts) }, opts);
 }
 
 /** Tick-lock wrapper for owner writes that open or close the wave lane (startWave, removeWave): refuses while a tick runs. */
@@ -403,10 +513,13 @@ async function startWaveLocked(project, opts) {
   const repo = projectRepo(project, opts);
   const git = gitIn(repo);
   if (!refSha(git, wave.integrationBranch)) git("branch", "--no-track", wave.integrationBranch, wave.base);
+  // idea-3408 (promise): a wave created without one (before this fix, or its attach failed) gets its Promise now.
+  if (!wave.promiseRef) await ensureWavePromise(project, opts, refSha(git, wave.integrationBranch));
   // idea-3408: (re)open the wave lane first; a flip it makes mints the run id bound below, so no second mint.
-  const lane = await openWaveLane(project, opts);
+  const { lane } = await openWaveLane(project, opts);
   const runId = storedRunId(readSchedulerState(opts), project) ?? await setControllerRun(project, "mint", { ...opts, reason: "wave-start" });
   return updateJsonFile(wavePath(project, opts), w => {
+    if (!w || w.wave !== wave.wave) waveFail("the wave changed or was removed while it started", "WAVE_CHANGED", 409);
     if (lane) recordLaneOpen(w, lane, opts);
     w.runId = runId;
     w.startedAt = now(opts);
@@ -629,10 +742,11 @@ function controllerFault(project, wave, opts) {
 
 async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit, retire }) {
   const { project, integrationBranch: target } = wave;
-  const toOwner = async (status, reason) => {
+  const toOwner = async (status, code, hint) => {
+    const reason = hint ?? code;
     await saveUnit(u.id, { status, reason });
     Object.assign(u, { status, reason });
-    await log({ event: status, unit: u.id, code: reason, workId: u.workId ?? null });
+    await log({ event: status, unit: u.id, code, workId: u.workId ?? null });
     if (u.workId && !(await retire(u))) return { stop: "RETIRE_FAILED", at: "retire" };
   };
 
@@ -672,8 +786,12 @@ async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit, re
     }
     Object.assign(u, { workId: work.workId, worktree: realpathSync.native(path), base: intTip, failures: 0 });
     await saveUnit(u.id, { status: "running", workId: u.workId, worktree: u.worktree, base: intTip, failures: 0, reason: null });
-    if (!work.authRevision || !work.targetSha || !intTip.startsWith(work.targetSha))
-      return toOwner("needs-owner", "PROMISE_UNAUTHORIZED");
+    // idea-3408: the authorized revision, and the integration tip at the authorized target or past it only through the
+    // wave's own reviewed ff merges (waveChain). Anything else refuses, with the owner's next step as the reason.
+    if (!work.authRevision || !work.targetSha)
+      return toOwner("needs-owner", "PROMISE_UNAUTHORIZED", promiseHint(wave, u, "PROMISE_UNAUTHORIZED", work));
+    if (!waveChain(wave, work.targetSha, intTip, git))
+      return toOwner("needs-owner", "INTEGRATION_FOREIGN", promiseHint(wave, u, "INTEGRATION_FOREIGN", work));
     await log({ event: "start-unit", unit: u.id, workId: u.workId });
   } else if (u.base !== intTip) {
     // The integration branch moved under a running unit: its base is stale. Never rebase it here.

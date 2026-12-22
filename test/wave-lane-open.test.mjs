@@ -348,3 +348,36 @@ test("idea-3410 L1: wave usage names remove", () => {
   const src = readFileSync(new URL("../cli/vs.mjs", import.meta.url), "utf8");
   assert.match(src, /usage: vs scheduler wave status\|create\|start\|tick\|remove <project>/);
 });
+
+test("Stu16 M1: a concurrent one-chat set-lane before the flip is adopted from the locked open, not the unlocked pre token", async t => {
+  const f = fixture(t, { units: 1, controller: "classic" });
+  f.opts.waveHooks = { beforeLaneFlip: async () => {
+    const r = await patchTeamsRegistryAsync({ op: "setLaneController", teamId: WAVE_PROJECT, laneId: WAVE_LANE, controller: "one-chat" },
+      f.opts.rootDir, teamsFile(f), { controllerRun: (action, id) => setControllerRun(id, action, { ...f.opts, reason: "owner" }) });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+  } };
+  await f.create();
+  const open = f.wave().laneOpen;
+  assert.equal(open.adopted, true, "the locked open adopted the owner's one-chat lane");
+  assert.equal(open.prev, "one-chat", "the close token is the locked result, not the pre token (prev classic)");
+  assert.equal(f.wave().laneOpenPre, undefined);
+});
+
+test("Stu16 L1: a wave file that vanishes during the close is never recreated as a stub", async t => {
+  const f = fixture(t, { units: 1, controller: "classic" });
+  await f.create();
+  const file = wavePath(WAVE_PROJECT, f.opts);
+  f.opts.waveHooks = { afterLaneClose: () => renameSync(file, file + ".aside") };
+  await assert.rejects(removeWave(WAVE_PROJECT, f.opts), { code: "WAVE_CHANGED" });
+  assert.equal(existsSync(file), false, "no stub written");
+  assert.deepEqual(waveLane(f), { id: WAVE_LANE, controller: "classic" }, "the registry close itself landed");
+});
+
+test("Stu16 L2: a WAVE_CHANGED record refusal after a successful flip closes the flip before refusing", async t => {
+  const f = fixture(t, { units: 1, controller: "classic" });
+  const file = wavePath(WAVE_PROJECT, f.opts);
+  f.opts.waveHooks = { afterCreateLaneOpen: () => renameSync(file, file + ".aside") };
+  await assert.rejects(f.create(), { code: "WAVE_CHANGED" });
+  assert.deepEqual(waveLane(f), { id: WAVE_LANE, controller: "classic" }, "our flip was undone");
+  assert.equal(existsSync(file), false);
+});

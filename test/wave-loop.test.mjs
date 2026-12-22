@@ -520,3 +520,200 @@ test("r1 L2: reset re-checks the new branch inside the wave-file lock", async t 
   await assert.rejects(pending, { code: "BRANCH_EXISTS" });
   assert.equal(f.unit("u1").status, "parked");
 });
+
+// --- idea-3408: one owner authorization per wave (wave-level Promise) ---------------------------------------------
+import { authorizeProposalBuild, readLaneProposals, revokeProposalBuild } from "../server/proposals.mjs";
+import { waveChain, wavePromiseId, WAVE_LANE, startWave } from "../server/wave-loop.mjs";
+import { waveChainTo } from "../server/studio-scheduler.mjs";
+
+const OWNER = { kind: "owner", id: "owner" };
+/** Real proposal store (no authorizePromiseFn); units carry no promiseRef of their own, so the wave's Promise binds. */
+const promiseFixture = async (t, init = { units: 2 }) => {
+  const f = await fixture(t, init);
+  delete f.opts.authorizePromiseFn;
+  await f.create(u => ({ ...u, promiseRef: null }));
+  await f.okAll();
+  await f.start();
+  return f;
+};
+const wavePromise = f => readLaneProposals(WAVE_PROJECT, WAVE_LANE, f.repo).proposals.find(p => `proposal:${p.id}` === f.wave().promiseRef);
+const authorizeWave = f => {
+  const p = wavePromise(f);
+  return authorizeProposalBuild(WAVE_PROJECT, WAVE_LANE, { proposalId: p.id, revision: p.revision, targetSha: p.targetSha }, OWNER, f.repo);
+};
+
+test("idea-3408: create attaches one open, unauthorized deliver Promise at the integration tip", async t => {
+  const f = await promiseFixture(t);
+  const w = f.wave();
+  assert.equal(w.promiseRef, `proposal:${wavePromiseId(w)}`);
+  const p = wavePromise(f);
+  assert.equal(p.status, "open");
+  assert.equal(p.promise.kind, "deliver");
+  assert.equal(p.targetSha, f.master);
+  assert.deepEqual(p.promise.spendingLimit, { maxUnits: 2 });
+  assert.equal(p.buildAuthorization, undefined, "the loop never authorizes");
+  assert.equal(w.events.filter(e => e.event === "promise-attached").length, 1);
+  await f.start();
+  assert.equal(readLaneProposals(WAVE_PROJECT, WAVE_LANE, f.repo).proposals.length, 1, "a second start attaches nothing");
+});
+
+test("idea-3408: an unauthorized wave Promise stops the unit with the owner's next step, not a bare code", async t => {
+  const f = await promiseFixture(t);
+  await f.tick();
+  const u1 = f.unit("u1");
+  assert.equal(u1.status, "needs-owner");
+  assert.match(u1.reason, new RegExp(`^PROMISE_UNAUTHORIZED: authorize Promise ${f.wave().promiseRef} on the Desk .*` +
+    `vs scheduler wave reset ${WAVE_PROJECT} u1 --branch <new-branch>, then vs scheduler wave tick ${WAVE_PROJECT}`));
+  assert.equal(f.calls.length, 0, "nothing dispatched");
+});
+
+test("idea-3408: with one authorization the second unit runs after the first merges", async t => {
+  const f = await promiseFixture(t);
+  authorizeWave(f);
+  const out = await f.tick();
+  assert.equal(out.ok, true, JSON.stringify(out));
+  const [u1, u2] = f.wave().units;
+  assert.equal(u1.status, "merged", u1.reason);
+  assert.equal(u2.status, "merged", u2.reason);
+  assert.equal(u2.base, u1.tip, "unit 2 started at the first merge, past the authorized target");
+  assert.equal(f.ref(f.integration), u2.tip);
+  const rows = Object.values(f.state().work);
+  assert.equal(new Set(rows.map(w => w.authRevision)).size, 1, "both units carry the one authorized revision");
+  assert.deepEqual(new Set(rows.map(w => w.promiseRef)), new Set([f.wave().promiseRef]));
+});
+
+test("idea-3408: a foreign commit on integration/<wave> refuses the next unit", async t => {
+  const f = await promiseFixture(t);
+  authorizeWave(f);
+  await f.tick({ maxUnits: 1 });
+  assert.equal(f.unit("u1").status, "merged");
+  const wt = f.opts.waveBackend.integrationWorktree({ branch: f.integration }).path;
+  f.git("-C", wt, "-c", "user.name=X", "-c", "user.email=x@example.org", "commit", "-q", "--allow-empty", "-m", "foreign");
+  const foreign = f.ref(f.integration);
+  await f.tick();
+  const u2 = f.unit("u2");
+  assert.equal(u2.status, "needs-owner");
+  assert.match(u2.reason, /^INTEGRATION_FOREIGN: /);
+  assert.equal(f.ref(f.integration), foreign, "integration not moved");
+  assert.deepEqual(f.calls.map(c => c.unit), ["u1"]);
+});
+
+test("idea-3408: a revoked wave Promise refuses the next unit", async t => {
+  const f = await promiseFixture(t);
+  authorizeWave(f);
+  await f.tick({ maxUnits: 1 });
+  revokeProposalBuild(WAVE_PROJECT, WAVE_LANE, { proposalId: wavePromise(f).id }, OWNER, f.repo);
+  await f.tick();
+  const u2 = f.unit("u2");
+  assert.equal(u2.status, "needs-owner");
+  assert.match(u2.reason, /^PROMISE_UNAUTHORIZED: authorize Promise proposal:/);
+  assert.deepEqual(f.calls.map(c => c.unit), ["u1"]);
+});
+
+test("idea-3408: an existing wave with promiseRef null gets one on start", async t => {
+  const f = await fixture(t, { units: 1 });
+  delete f.opts.authorizePromiseFn;
+  await f.create(u => ({ ...u, promiseRef: null }));
+  editWave(f, w => { w.promiseRef = null; w.events = w.events.filter(e => e.event !== "promise-attached"); });
+  assert.equal(f.wave().promiseRef, null);
+  await startWave(WAVE_PROJECT, f.opts);
+  const w = f.wave();
+  assert.equal(w.promiseRef, `proposal:${wavePromiseId(w)}`);
+  assert.equal(wavePromise(f).targetSha, f.ref(f.integration));
+  assert.equal(w.events.filter(e => e.event === "promise-attached").length, 1);
+});
+
+test("idea-3408: waveChain follows only the wave's merged units from the authorized target", () => {
+  const a = "a".repeat(40), b = "b".repeat(40), c = "c".repeat(40), x = "d".repeat(40);
+  const wave = { units: [{ status: "merged", base: a, tip: b }, { status: "merged", base: b, tip: c }, { status: "parked", base: c, tip: x }] };
+  assert.deepEqual(waveChain(wave, a, a), []);
+  assert.deepEqual(waveChain(wave, a.slice(0, 8), c), [b, c]);
+  assert.equal(waveChain(wave, a, x), null, "a parked unit's tip is not a wave merge");
+  assert.equal(waveChain(wave, b.replace(/b/g, "e"), c), null);
+});
+
+test("idea-3408: scheduler waveChainTo is opt-in to integration/<wave> and needs merged, reviewed rows of the same grant", () => {
+  const a = "a".repeat(40), b = "b".repeat(40), c = "c".repeat(40);
+  const merged = (id, base, tip, extra = {}) => ({ workId: id, project: "p", lane: "feature-wave", promiseRef: "proposal:wv",
+    authRevision: 1, directionRef: `wave:w1/${id}`, state: "done", retired: { outcome: "merged" },
+    checkpoints: [{ verificationSha: tip }],
+    dispatch: { targetBranch: "integration/w1", base, attempts: [{ profile: "Review", outcome: "passed", tip }] }, ...extra });
+  const w = { workId: "u3", project: "p", lane: "feature-wave", promiseRef: "proposal:wv", authRevision: 1, directionRef: "wave:w1/u3" };
+  const state = { work: { u1: merged("u1", a, b), u2: merged("u2", b, c) } };
+  assert.deepEqual(waveChainTo(state, w, a, "integration/w1", c), [b, c]);
+  assert.equal(waveChainTo(state, w, a, "integration/w2", c), null, "another wave's branch");
+  assert.equal(waveChainTo(state, w, a, "master", c), null);
+  assert.equal(waveChainTo(state, { ...w, authRevision: 2 }, a, "integration/w1", c), null, "a revision change");
+  assert.equal(waveChainTo({ work: { u1: merged("u1", a, b), u2: merged("u2", b, c, { promiseRef: "proposal:other" }) } }, w, a, "integration/w1", c), null);
+  assert.equal(waveChainTo({ work: { u1: merged("u1", a, b), u2: merged("u2", b, c, { retired: { outcome: "parked" }, state: "parked" }) } }, w, a, "integration/w1", c), null);
+  assert.equal(waveChainTo(state, w, a, "integration/w1", "e".repeat(40)), null, "a foreign base");
+});
+
+/** Real studio-scheduler dispatchUnit (Implement then Review through the grant, verifyUnitRefs and the receipt). */
+const realDispatch = f => {
+  const agents = new Map();
+  const spawnWorker = async ({ cwd, profile, labels }) => {
+    const id = `rn-${agents.size + 1}`;
+    const writer = profile === "Implement";
+    if (writer) {
+      writeFileSync(join(cwd, `${labels["vs.work-id"]}.txt`), `${id}\n`);
+      f.git("-C", cwd, "-c", "user.name=U", "-c", "user.email=u@example.org", "add", "-A");
+      f.git("-C", cwd, "-c", "user.name=U", "-c", "user.email=u@example.org", "commit", "-qm", id);
+    }
+    agents.set(id, { id, labels: { ...labels, profile, role: "worker" },
+      provider: writer ? "codex" : "claude", model: writer ? "gpt-5.4" : "claude-sonnet-5-5" });
+    return { id };
+  };
+  const backend = {
+    listAgents: async () => [...agents.values()].map(a => ({ status: "idle", ...a })),
+    waitForFinish: async id => ({ status: "idle", agent: agents.get(id) }),
+    fetchAgentTimeline: async id => {
+      const l = agents.get(id).labels;
+      return { entries: [{ item: { type: "assistant_message", text: `PASS 0/0/0 ${l["vs.review-base"]}..${l["vs.review-tip"]}` } }] };
+    },
+  };
+  f.opts.waveBackend.dispatch = async (workId, input, o) => {
+    const unit = f.wave().units.find(u => u.workId === workId);
+    f.calls.push({ unit: unit.id, workId });
+    return dispatchUnit(workId, input, o);
+  };
+  return { backend, spawnWorker, agents };
+};
+
+test("idea-3408: real dispatchUnit grants unit 2 on the wave's merge chain and refuses a foreign integration commit", async t => {
+  for (const mode of ["chain", "foreign", "foreign-bypass"]) {
+    const f = await promiseFixture(t);
+    authorizeWave(f);
+    const run = realDispatch(f);
+    const one = await f.tick({ maxUnits: 1, backend: run.backend, spawnWorker: run.spawnWorker });
+    assert.equal(one.ok, true, JSON.stringify(one));
+    const u1 = f.unit("u1");
+    assert.equal(u1.status, "merged", u1.reason);
+    assert.equal(run.agents.size, 2, "unit 1 ran Implement + Review through the real grant");
+    if (mode !== "chain") {
+      const wt = f.opts.waveBackend.integrationWorktree({ branch: f.integration }).path;
+      f.git("-C", wt, "-c", "user.name=X", "-c", "user.email=x@example.org", "commit", "-q", "--allow-empty", "-m", "foreign");
+    }
+    // Bypass the wave loop's own waveChain check (wave file claims unit 1 merged the foreign tip) so only the
+    // scheduler grant (waveChainTo over the reviewed work records) stands between unit 2 and a spawn.
+    if (mode === "foreign-bypass") editWave(f, w => { w.units[0].tip = f.ref(f.integration); });
+    const two = await f.tick({ backend: run.backend, spawnWorker: run.spawnWorker });
+    const u2 = f.unit("u2");
+    if (mode === "chain") {
+      assert.equal(two.ok, true, JSON.stringify(two));
+      assert.equal(u2.status, "merged", u2.reason);
+      assert.equal(u2.base, u1.tip);
+      const d = f.state().work[u2.workId].dispatch;
+      assert.deepEqual(d.waveChain, [u1.tip], "the grant bound unit 2's base through unit 1's merge");
+      assert.equal(d.targetSha, wavePromise(f).targetSha);
+      assert.equal(f.ref(f.integration), u2.tip);
+      assert.equal(run.agents.size, 4);
+    } else {
+      assert.notEqual(u2.status, "merged", mode);
+      if (mode === "foreign") assert.match(u2.reason, /^INTEGRATION_FOREIGN: /);
+      else assert.match(String(u2.reason), /STALE_BRANCH/, JSON.stringify({ u2, two }));
+      assert.equal(run.agents.size, 2, `${mode}: no spawn for unit 2`);
+      assert.equal(f.state().work[u2.workId]?.dispatch?.attempts?.length ?? 0, 0, `${mode}: no attempt granted`);
+    }
+  }
+});

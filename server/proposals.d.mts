@@ -205,3 +205,10 @@ export function revokeProposalBuild(
   teamId: string, laneId: string, input: { proposalId: string; note?: string },
   actor: ProposalOwner, rootDir?: string, baseDir?: string,
 ): ProposalAuthorizationMutation;
+export function draftWavePromise(
+  teamId: string, laneId: string,
+  input: { id: string; title: string; summary?: string; targetSha: string; refs?: string[];
+    promise: { direction: string; accountableLead: string; acceptanceScene: string; completionCondition: string;
+      spendingLimit: SpendingLimit; deadlineAt?: string } },
+  actor: ProposalActor, rootDir?: string, baseDir?: string,
+): { proposal: ProposalRecord; created: boolean };

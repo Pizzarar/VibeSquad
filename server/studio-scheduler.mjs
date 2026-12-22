@@ -915,6 +915,39 @@ export function setControllerRun(project, action, opts = {}) {
   });
 }
 
+/**
+ * idea-3408 (feature waves), opt-in and keyed to `integration/<wave>` targets only: one owner authorization per wave.
+ * The wave's integration tip may sit past the authorized target only through this wave's own ff merges, each a unit work
+ * record under the same Promise and authorized revision, dispatched to the same integration branch, with a passed
+ * reviewed attempt whose tip the wave loop then retired as merged (verificationSha). Walks authorized target -> base;
+ * returns the chain of tips, or null (a foreign commit, another promise or revision, or a mainline target).
+ */
+export function waveChainTo(state, w, targetSha, targetBranch, base) {
+  const m = /^integration\/([A-Za-z0-9][\w.-]{0,63})$/.exec(targetBranch ?? "");
+  if (!m || requiresSeparateAuthority({ action: "merge", targetBranch }) || !isTargetSha(targetSha) || !isTargetSha(base)) return null;
+  const prefix = `wave:${m[1]}/`;
+  if (typeof w.directionRef !== "string" || !w.directionRef.startsWith(prefix) || !w.promiseRef || !w.authRevision) return null;
+  const links = Object.values(state.work).filter(r => r !== w && r.workId !== w.workId && same(r.project, w.project) &&
+    same(r.lane, w.lane) && r.promiseRef === w.promiseRef && r.authRevision === w.authRevision &&
+    r.directionRef?.startsWith(prefix) && r.state === "done" && r.retired?.outcome === "merged" &&
+    r.dispatch?.targetBranch === targetBranch && r.dispatch.status !== "needs-owner").flatMap(r => {
+    const step = r.dispatch.attempts?.at(-1);
+    const tip = step?.outcome === "passed" && step.profile === "Review" ? step.tip : null;
+    const merged = r.checkpoints?.some(c => c.verificationSha === tip);
+    return tip && merged && isTargetSha(r.dispatch.base) ? [{ base: r.dispatch.base, tip }] : [];
+  });
+  const chain = [];
+  let cur = targetSha.toLowerCase();
+  for (let i = 0; i <= links.length; i++) {
+    if (base.startsWith(cur)) return chain;
+    const next = links.find(l => (i === 0 ? l.base.startsWith(cur) : l.base === cur));
+    if (!next) return null;
+    chain.push(next.tip);
+    cur = next.tip;
+  }
+  return null;
+}
+
 function dispatchGrant(w, cfg, opts, profile, stakes, targetBranch, state, runId) {
   checkRunId(state, w.project, runId);
   const gate = checkStudioSpawnGate({ ...opts, team: w.project, lane: w.lane, workId: w.workId,
@@ -976,7 +1009,10 @@ function unitRefs(cwd, targetBranch, projectRoot) {
 function verifyUnitRefs(d, tip, projectRoot) {
   const refs = unitRefs(d.cwd, d.targetBranch, projectRoot);
   if (refs.branch !== d.branch || refs.base !== d.base || (tip && refs.tip !== tip)) refuseDispatch("STALE_BRANCH");
-  if (resolveInRepo({ cwd: d.cwd })(d.targetSha) !== refs.base) refuseDispatch("STALE_BRANCH");
+  const resolve = resolveInRepo({ cwd: d.cwd });
+  // idea-3408: a wave-chained grant binds the authorized target as an ancestor of the base, and the chain's last tip.
+  if (d.waveChain?.length ? d.waveChain.at(-1) !== refs.base || !resolve(refs.base, d.targetSha)
+    : resolve(d.targetSha) !== refs.base) refuseDispatch("STALE_BRANCH");
   return refs.tip;
 }
 
@@ -1108,12 +1144,14 @@ export async function dispatchUnit(workId, input, opts) {
       if (priorRetries + reviewRetries(prev) > retryCap) refuseDispatch("RETRY_CAP");
       if (!refs || last?.id !== prior?.id) refuseDispatch("DISPATCH_STALE");
       const { branch, base, tip } = refs;
-      if (!base.startsWith(auth.targetSha) ||
+      // idea-3408: an integration/<wave> base past the authorized target only via the wave's own reviewed merges.
+      const chain = base.startsWith(auth.targetSha) ? null : waveChainTo(state, w, auth.targetSha, targetBranch, base);
+      if ((!base.startsWith(auth.targetSha) && !chain?.length) ||
           (prev ? prev.base !== base || prev.branch !== branch || last.tip !== tip : tip !== base))
         refuseDispatch("STALE_BRANCH");
       if (profile === "Review" && (!w.writerProvenance.length || w.writerProvenance.some(a => !a.family)))
         refuseDispatch("UNKNOWN_FAMILY");
-      const d = w.dispatch ??= { ...binding, branch, base, priorRetries, attempts: [] };
+      const d = w.dispatch ??= { ...binding, branch, base, priorRetries, attempts: [], ...(chain?.length && { waveChain: chain }) };
       // F2 r1 (H1): the run id this attempt was granted under rides on the step (state) and the spawn labels, so the
       // runner's pre-spawn recheck (checkStudioSpawnGate dispatchAttempt) and the receipt refuse a re-flipped run.
       const step = { id: randomUUID(), profile, tip, ts, runId: input.runId ?? null };
