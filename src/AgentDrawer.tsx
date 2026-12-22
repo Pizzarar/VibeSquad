@@ -9,7 +9,7 @@ import { ContextAnswerForm } from "./ContextAnswerForm";
 import { findPinForAgent } from "./PinIdeas";
 import { isHubPin } from "./pins";
 import { ChatDecisionContext, DecisionCard, DecisionStickyStack, useChatDecisions, usePinnedDecision, type ChatDecisionState } from "./DecisionCard";
-import { removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
+import { getPaseoState, removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
 import { runnerSpawn } from "./runnerBridge";
 import { vsListDirectory } from "./vsFiles";
 import { DEMO } from "./demoFlag";
@@ -45,9 +45,12 @@ import { contextMessages, useCouncilAsks } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
 import { composeMessage, setAgentCwd, stageFiles, useAttachments } from "./attachments";
 import { dismissOneChatSwap, oneChatSwapFor, retryOneChatSwap, swapBlockedReason, swapRetryAction, unfinishedSwapReason, useOneChatSwap } from "./oneChatSwap";
-import { BoringAgentHeader } from "./BoringAgentHeader";
+import { BoringAgentHeader, readableLeadTitle } from "./BoringAgentHeader";
 import { ChatPromiseStatus } from "./ChatPromiseStatus";
 import { laneDisplayName } from "./boringLocation";
+import { getOneChatArmed, setOneChatChip, setOneChatRecipient } from "./oneChatPrefill";
+import { addOneChatReceipt } from "./oneChatReceipts";
+import { parseOneChatVerb, runOneChatVerb } from "./oneChatVerbs";
 import { useAgentConfig } from "./useAgentConfig";
 import { useVibe } from "./AngelBezel";
 import { DrawerHeader, normalizeProviderId, providerSwitchConfig, type ProviderSwitchTarget } from "./DrawerHeader";
@@ -375,10 +378,91 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const [sendError, setSendError] = useState<string | null>(null);
   const lastBehavior = useRef<ActiveTurnBehavior | null>(null);
 
+  /** One Chat only (idea-3240): a verb, an armed chip or a one-send recipient takes this send. False = send to the chat's own agent. */
+  const sendElsewhere = async (behavior: ActiveTurnBehavior): Promise<boolean> => {
+    const verb = parseOneChatVerb(draft);
+    const { chip, recipient } = getOneChatArmed();
+    if (!verb && !chip && (!recipient || recipient === agent.id)) {
+      if (recipient) setOneChatRecipient(null);
+      return false;
+    }
+    const typed = draft;
+    const note = (text: string, tone?: "ok" | "err") => addOneChatReceipt(agent.id, text, tone);
+    const preview = () => { const t = typed.trim(); return t.length > 140 ? `${t.slice(0, 139)}…` : t || "(files)"; };
+    setSendError(null);
+    lastBehavior.current = behavior;
+    if ((verb || chip) && (!typed.trim() || imgs.images.length || atts.items.length || ctxSrc.items.length)) {
+      const what = verb ? `/${verb.verb}` : "This reply";
+      setSendError(typed.trim() ? `${what} takes text only. Remove the attachments first.` : `${what} needs text.`);
+      return true;
+    }
+    const sentFiles = atts.items;
+    const sentCtx = ctxSrc.items;
+    const sentImages = imgs.images;
+    await guardedSend({
+      lock: sendLock.current,
+      clear: () => {
+        setBusy(true);
+        clearDraft();
+        if (verb) return; // an armed chip waits for the reply it was set for
+        setOneChatChip(null);
+        setOneChatRecipient(null);
+      },
+      restore: () => {
+        setDraft(restoredDraft(typed, draftRef.current));
+        const now = getOneChatArmed();
+        if (verb || now.chip || now.recipient) return; // something newer was armed meanwhile
+        if (chip) setOneChatChip(chip);
+        else setOneChatRecipient(recipient);
+      },
+      onError: (e) => {
+        const why = e instanceof Error ? e.message : String(e);
+        setSendError(verb ? why : `Send failed: ${why}`);
+      },
+      run: async () => {
+        if (verb) {
+          const kept = await runOneChatVerb(verb, {
+            teamId, laneId, cwd: agent.cwd ?? "", note,
+            replaceLead: (prompt) => {
+              if (!onSuccessor || isBs || kindOf(agent) !== "lead") throw new Error("This chat has no lead to replace.");
+              if (swapBlocked) throw new Error(swapBlocked);
+              onSuccessor(undefined, stageHandoffDraft(prompt, typed, () => getDraft(`${agent.id}:draft`), clearDraft));
+            },
+          });
+          return kept === "keep" ? undefined : true;
+        }
+        if (chip) {
+          await chip.payload.send(typed);
+          note(`${chip.label} · sent: ${preview()}`);
+          return true;
+        }
+        const to = getPaseoState().agents.get(recipient!);
+        if (!to || to.archivedAt || to.status === "closed") throw new Error("That agent is no longer running. Press ✕ to message this chat instead.");
+        const composed = await composeMessage(formatBtwPrompt(typed.trim() ? typed : sentImages.length ? "(image)" : ""), sentFiles);
+        const expanded = await expandFolderMentions(composed, to.provider, async (dir) => {
+          const res = await vsListDirectory(agent.cwd ?? "", dir);
+          return res.entries.map((e) => ({ path: e.path, kind: e.kind }));
+        });
+        const text = appendContext(expanded, sentCtx);
+        await sendMessage(to.id, text, sentImages.length ? await blobsToPaseoImages(sentImages) : undefined, { activeTurnBehavior: behavior });
+        if (sentImages.length) rememberSent(to.id, text, sentImages);
+        imgs.clear();
+        atts.clear();
+        ctxSrc.clear();
+        note(`Sent to ${readableLeadTitle(to) ?? to.title ?? "agent"}: ${preview()}`);
+        return true;
+      },
+    });
+    setBusy(false);
+    return true;
+  };
+
   const sendWithBehavior = async (behavior: ActiveTurnBehavior, overrideText?: string, forceImmediate = false) => {
     if (!draft.trim() && !imgs.images.length && !atts.items.length && !ctxSrc.items.length && overrideText === undefined) return;
     if (sendLock.current.held) return;
     if (stagedSwapBlocked || (inPlaceSwap && oneChatSwapFor(agent)?.phase === "switching")) return;
+    // Before the queue branch: a verb typed while the agent runs is handled now, not queued.
+    if (compactOverlordChat && overrideText === undefined && await sendElsewhere(behavior)) return;
     const sentFiles = atts.items;
     const sentCtx = ctxSrc.items;
     const base = overrideText !== undefined ? overrideText : draft.trim() ? draft : imgs.images.length ? "(image)" : "";
