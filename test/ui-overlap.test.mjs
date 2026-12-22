@@ -495,16 +495,6 @@ test("click-audit A3 #16: drawer-model-select and custom input in takeover keep 
   await assertPageClickable(page);
 }));
 
-test("click-audit A3 #20: brainstorm-park-inbox-btn in takeover opens inbox popover and keeps takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #20", async () => {
-  const { page, baseUrl } = await getClickEnv();
-  await openHubSky(page, baseUrl, "riffbot");
-  await page.locator('.pin-rail-active-inspector [data-testid="brainstorm-park-inbox-btn"]').click();
-  assert.equal(await page.locator('[data-testid="sky-zones"]').getAttribute("data-open"), "riffbot");
-  assert.equal(await page.locator('[data-testid="brainstorm-inbox-popover"]').isVisible(), true);
-  await page.keyboard.press("Escape");
-  await assertPageClickable(page);
-}));
-
 test("click-audit A3 #22: btn-brainstorm-summary in takeover opens summary preview and keeps takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #22", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "riffbot");

@@ -1,8 +1,9 @@
-import { WorkingSignal, useRunnerLink } from "./WorkingSignal";
-import { agentsCopy, liveRunning, liveClaim, lastKnownText, type RunnerLink } from "./workingSignalLogic";
+import { UnknownNote, WorkingSignal, useRunnerLink } from "./WorkingSignal";
+import { agentsCopy, liveRunning, liveClaim, liveness, lastKnownText, type RunnerLink } from "./workingSignalLogic";
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type DragEvent, type RefObject,
+  type ReactNode,
 } from "react";
 import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
@@ -170,7 +171,7 @@ function cardStatus(slot: CockpitSlot): { status: TimelineStatus; label: string 
     : slot.state === "held" ? "held"
     : slot.state === "ready" ? "ready"
     : "unknown";
-  return { status, label: status === "shipped" ? "Shipped" : status === "building" ? "Building" : slot.label };
+  return { status, label: status === "shipped" ? "Shipped" : slot.label };
 }
 
 function cardProgress(slot: CockpitSlot): number | null {
@@ -406,7 +407,13 @@ function Segments({ segments, large = false }: { segments: readonly TimelineSegm
   </span>;
 }
 
-function dependencyReason(card: TimelineCard, cards: readonly TimelineCard[]) {
+/** Scheduler labels are cached states: without a confirmed link they read "last known" (never a bare "Building"). */
+function shownLabel(card: Pick<TimelineCard, "status" | "statusLabel">, known: boolean) {
+  if (known || card.status === "shipped" || card.status === "proposed") return card.statusLabel;
+  return card.status === "building" ? "Status unknown" : `last known: ${card.statusLabel.toLowerCase()}`;
+}
+
+function dependencyReason(card: TimelineCard, cards: readonly TimelineCard[], known = true) {
   if (card.slot.state !== "proposed" && card.status === "blocked") {
     const reason = text((card.slot.work as TimelineWork).blockReason);
     if (reason) return reason;
@@ -415,20 +422,21 @@ function dependencyReason(card: TimelineCard, cards: readonly TimelineCard[]) {
   if (waiting.length) return `Waits on ${waiting[0].title}${waiting.length > 1 ? ` +${waiting.length - 1}` : ""}`;
   if (card.needsYou.length) return card.needsYou[0];
   if (card.hits.length) return card.hits[0].title;
-  return card.statusLabel;
+  return shownLabel(card, known);
 }
 
-function TimelineCardButton({ card, cards, density, selected, match, onSelect, onDragStart }: {
+function TimelineCardButton({ card, cards, density, selected, match, known = true, onSelect, onDragStart }: {
   card: TimelineCard;
   cards: readonly TimelineCard[];
   density: "tick" | "chip" | "block";
   selected: boolean;
   match: boolean;
+  known?: boolean;
   onSelect: () => void;
   onDragStart: (event: DragEvent<HTMLButtonElement>) => void;
 }) {
-  const label = `${card.title}, ${card.blocked ? "Blocked" : card.statusLabel}${card.progress === null ? "" : `, ${card.progress}%`}`;
-  const reason = dependencyReason(card, cards);
+  const label = `${card.title}, ${card.blocked ? known ? "Blocked" : "Blocked · last known" : shownLabel(card, known)}${card.progress === null ? "" : `, ${card.progress}%`}`;
+  const reason = dependencyReason(card, cards, known);
   const draggable = card.wave !== "shipped" && !["building", "review"].includes(card.status);
   return <button type="button" className="tl-card" data-timeline-card={card.id} data-density={density}
     data-status={card.status} data-blocked={card.blocked || undefined} data-selected={selected || undefined}
@@ -540,15 +548,16 @@ function FactTiles({ facts }: { facts: readonly [string, string | number][] }) {
   return <div className="tl-facts">{facts.slice(0, 4).map(([label, value]) => <div className="tl-fact" key={label}><span>{label}</span><b>{value}</b></div>)}</div>;
 }
 
-function RelatedCards({ title, cards, onSelect, empty }: {
+function RelatedCards({ title, cards, onSelect, empty, known = true }: {
+  known?: boolean;
   title: string;
   cards: readonly TimelineCard[];
   onSelect: (id: string) => void;
-  empty: string;
+  empty: ReactNode;
 }) {
   return <section className="tl-related"><h3>{title} · {cards.length}</h3>
     {cards.length ? cards.map(card => <button type="button" key={card.id} onClick={() => onSelect(card.id)}>
-      <i data-status={card.status} /><span>{card.title}</span><small>{card.statusLabel}</small>
+      <i data-status={card.status} /><span>{card.title}</span><small>{shownLabel(card, known)}</small>
     </button>) : <p>{empty}</p>}
   </section>;
 }
@@ -627,6 +636,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const open = model.spaces.filter(space => !complete.includes(space));
   const done = model.cards.filter(card => card.wave === "shipped").length;
   const runnerLink = useRunnerLink();
+  const gate = liveness(runnerLink, !!scheduler.status && !scheduler.error);
   const building = liveRunning(timelineLiveAgents(model), runnerLink);
   const working = liveRunning(model.pulse.working, runnerLink);
   const blocked = model.cards.filter(card => card.blocked).length;
@@ -671,7 +681,11 @@ export function ShellV2Timeline({ project }: { project: string }) {
   </div>;
 
   const renderRow = (space: TimelineSpace, compact = false) => {
-    const activity = timelineSpaceActivity(space, runnerLink);
+    const base = timelineSpaceActivity(space, runnerLink);
+    // Scheduler-derived words (Idle, Blocked, N building) are last known or unknown without a confirmed link.
+    const activity = gate.known || base.state === "needs" ? base
+      : base.state === "blocked" ? { ...base, label: "Blocked · last known" }
+      : { ...base, label: gate.note };
     return <div className="tl-row" data-selected={effectiveSelection.kind === "space" && same(effectiveSelection.id, space.id) || undefined}
       data-complete={compact || undefined} data-space-row={space.id} key={space.id}>
     <button type="button" className="tl-space" aria-pressed={effectiveSelection.kind === "space" && same(effectiveSelection.id, space.id)}
@@ -686,7 +700,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
       </span>
     </button>
     {compact ? <div className="tl-cell tl-complete-cards">{space.cards.map(card => <TimelineCardButton key={card.id} card={card} cards={model.cards}
-      density="chip" selected={effectiveSelection.kind === "card" && effectiveSelection.id === card.id} match={timelineLensMatch(lens, card)}
+      density="chip" known={gate.known} selected={effectiveSelection.kind === "card" && effectiveSelection.id === card.id} match={timelineLensMatch(lens, card)}
       onSelect={() => setSelection({ kind: "card", id: card.id })} onDragStart={() => {}} />)}</div>
       : TIMELINE_COLUMNS.map(column => <div className="tl-cell" data-column={column} data-space={space.id} key={column}
         onDragOver={event => { if (column !== "shipped" && dragId) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }}
@@ -698,12 +712,12 @@ export function ShellV2Timeline({ project }: { project: string }) {
         }}>
         {space.cards.filter(card => card.wave === column).map(card => {
           const density = column === "shipped" ? focus === "shipped" ? "chip" : "tick" : focus === column ? "block" : "chip";
-          return <TimelineCardButton key={card.id} card={card} cards={model.cards} density={density}
+          return <TimelineCardButton key={card.id} card={card} cards={model.cards} density={density} known={gate.known}
             selected={effectiveSelection.kind === "card" && effectiveSelection.id === card.id} match={timelineLensMatch(lens, card)}
             onSelect={() => setSelection({ kind: "card", id: card.id })}
             onDragStart={event => { event.dataTransfer.setData("text/plain", card.id); event.dataTransfer.effectAllowed = "move"; setDragId(card.id); }} />;
         })}
-        {column === "shipped" && !space.cards.some(card => card.wave === "shipped") && <span className="tl-none">nothing yet</span>}
+        {column === "shipped" && !space.cards.some(card => card.wave === "shipped") && <span className="tl-none">{gate.known ? "nothing yet" : "Status unknown"}</span>}
       </div>)}
   </div>;
   };
@@ -723,18 +737,19 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const liveNow = runnerLink === "up" && building + working > 0;
   const boardSummary = `${lastKnownText(runnerLink, `${board.totals.active} active`)} · ${board.totals.blocked} blocked · ${board.totals.coming} coming`;
   // With no Promise cards the card pulse is all zeros. When the Board has live work, say that instead of "0 building".
-  const projectPulse = !model.cards.length && boardLive > 0 ? boardSummary
-    : runnerLink !== "up" ? `${liveClaim(runnerLink, 0).note} · ${attentionSpaces} blocked/needs-you`
+  const projectPulse = !gate.known ? `${gate.note}`
+    : !model.cards.length && boardLive > 0 ? boardSummary
     : `${agentsCopy(building, working)} · ${idleSpaces} idle ${idleSpaces === 1 ? "space" : "spaces"} · ${attentionSpaces} blocked/needs-you`;
   const projectDetails = model.cards.length
-    ? `${view?.team.name ?? project}: ${done} of ${model.cards.length} shipped, ${issueCount} open ${issueCount === 1 ? "hit" : "hits"}, ${blocked} blocked.${blockers[0] ? ` Biggest knot: ${blockers[0].title}.` : ""}`
+    ? `${view?.team.name ?? project}: ${gate.known ? "" : "last known, "}${done} of ${model.cards.length} shipped, ${issueCount} open ${issueCount === 1 ? "hit" : "hits"}, ${blocked} blocked.${blockers[0] ? ` Biggest knot: ${blockers[0].title}.` : ""}`
+    : !gate.known ? "Status unknown: cannot tell what is active, blocked or coming. Promise cards appear here once work is scheduled or proposed."
     : boardLive > 0
       ? `No Promise cards yet, so the waves below are empty. The project has Board items (${boardSummary})${liveNow ? ", with agents running" : ""}; switch to Board to see it.`
       : "Nothing is active, blocked or coming in this project right now. Promise cards appear here once work is scheduled or proposed.";
   const summary = selectedCard
-    ? `${selectedCard.title} is ${selectedCard.blocked ? "blocked" : selectedCard.statusLabel.toLowerCase()} in ${selectedCard.wave === "shipped" ? "Shipped" : selectedCard.wave === "now" ? "Now" : selectedCard.wave === "next" ? "Next" : "Later"}${selectedCard.progress === null ? "" : ` at ${selectedCard.progress}%`}. ${cardWaits.some(card => card.wave !== "shipped") ? `Waits on ${cardWaits.filter(card => card.wave !== "shipped").map(card => card.title).join(", ")}.` : cardWaits.length ? "All card prerequisites have shipped." : "No card prerequisites."}`
+    ? `${selectedCard.title} is ${gate.known ? "" : "last known: "}${selectedCard.blocked ? "blocked" : shownLabel(selectedCard, true).toLowerCase()} in ${selectedCard.wave === "shipped" ? "Shipped" : selectedCard.wave === "now" ? "Now" : selectedCard.wave === "next" ? "Next" : "Later"}${selectedCard.progress === null ? "" : ` at ${selectedCard.progress}%`}. ${cardWaits.some(card => card.wave !== "shipped") ? `Waits on ${cardWaits.filter(card => card.wave !== "shipped").map(card => card.title).join(", ")}.` : cardWaits.length ? "All card prerequisites have shipped." : "No card prerequisites."}`
     : selectedSpace
-      ? `${selectedSpace.name}: ${spaceCards.filter(card => card.wave === "shipped").length} of ${spaceCards.length} shipped, ${spaceCards.filter(card => ["building", "review"].includes(card.status)).length} in flight, ${spaceCards.filter(card => card.blocked).length} blocked.${selectedSpace.needsYou.length ? ` Needs you: ${selectedSpace.needsYou.join("; ")}.` : ""}`
+      ? `${selectedSpace.name}: ${gate.known ? "" : "last known, "}${spaceCards.filter(card => card.wave === "shipped").length} of ${spaceCards.length} shipped, ${spaceCards.filter(card => ["building", "review"].includes(card.status)).length} in flight, ${spaceCards.filter(card => card.blocked).length} blocked.${selectedSpace.needsYou.length ? ` Needs you: ${selectedSpace.needsYou.join("; ")}.` : ""}`
       : "";
 
   return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station"
@@ -751,17 +766,17 @@ export function ShellV2Timeline({ project }: { project: string }) {
     {viewMode === "waves" && <>
     <header className="tl-top">
       <strong>Timeline</strong>
-      <span className="tl-build-pulse" data-active={building > 0 || working > 0} data-link={runnerLink !== "up" || undefined} role="status" aria-live="polite"
-        aria-label={runnerLink !== "up" ? liveClaim(runnerLink, 0).note : building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} building or reviewing`
+      <span className="tl-build-pulse" data-active={building > 0 || working > 0} data-link={!gate.known || undefined} role="status" aria-live="polite"
+        aria-label={!gate.known ? gate.note : building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} building or reviewing`
           : working > 0 ? `${working} ${working === 1 ? "lead or Buddy" : "leads and Buddies"} working, nothing building` : "Nothing building · lanes idle"}
-        title={runnerLink !== "up" ? liveClaim(runnerLink, 0).note : building > 0 ? "Agents building or reviewing" : working > 0 ? "Leads and Buddies are working; nothing is building" : "Nothing building · lanes idle"}>
-        <i aria-hidden="true" /><strong>{runnerLink !== "up" ? liveClaim(runnerLink, 0).note : agentsCopy(building, working)}</strong>
+        title={!gate.known ? gate.note : building > 0 ? "Agents building or reviewing" : working > 0 ? "Leads and Buddies are working; nothing is building" : "Nothing building · lanes idle"}>
+        <i aria-hidden="true" /><strong>{!gate.known ? gate.note : agentsCopy(building, working)}</strong>
       </span>
       <div className="tl-lenses" role="group" aria-label="Timeline filters">
         {TIMELINE_LENSES.map(item => {
           const label = item === "needs" ? "Cards needing you" : item === "building" ? "Building cards" : item[0].toUpperCase() + item.slice(1);
           const count = item === "all" ? model.cards.length : item === "issues" ? issueCount : model.cards.filter(card => timelineLensMatch(item, card)).length;
-          return <button type="button" key={item} className="tl-lens" data-lens={item} aria-pressed={lens === item}
+          return <button type="button" key={item} className="tl-lens" data-lens={item} data-unknown={!gate.known || undefined} aria-pressed={lens === item}
             title={item === "needs" ? "Cards that need you. The rail's Needs you counts open decisions, so the two can differ." : undefined}
             onClick={() => setLens(current => current === item ? "all" : item)}><span>{label}</span><b>{count}</b></button>;
         })}
@@ -793,7 +808,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
             </button>)}
           </div>
           <div className="tl-rows">
-            {!model.cards.length && <p className="tl-empty">{boardLive > 0 ? "No Promise cards yet. Active, blocked and coming work is on the Board view." : "No Promise cards in this project, and nothing is active, blocked or coming."}</p>}
+            {!model.cards.length && <p className="tl-empty">{!gate.known ? <UnknownNote text="Status unknown: cannot tell what is active, blocked or coming." /> : boardLive > 0 ? "No Promise cards yet. Active, blocked and coming work is on the Board view." : "No Promise cards in this project, and nothing is active, blocked or coming."}</p>}
             {open.map(space => renderRow(space))}
             {complete.length > 0 && <div className="tl-complete-band"><button type="button" aria-expanded={showComplete}
               onClick={() => setShowComplete(value => !value)}>{showComplete ? "▾" : "▸"} Complete · {complete.length} {complete.length === 1 ? "space" : "spaces"}</button><span /></div>}
@@ -806,7 +821,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
 
       <aside className="tl-inspector" aria-label="Timeline inspector">
         <header className="tl-inspector-head"><strong>{selectedCard ? selectedCard.title : selectedSpace ? selectedSpace.name : "Whole project"}</strong>
-          <span>{selectedCard ? selectedCard.blocked ? "Blocked" : selectedCard.statusLabel : selectedSpace ? `${spaceCards.filter(card => card.wave === "shipped").length}/${spaceCards.length} shipped` : "Project"}</span>
+          <span>{selectedCard ? selectedCard.blocked ? gate.known ? "Blocked" : "Blocked · last known" : shownLabel(selectedCard, gate.known) : selectedSpace ? `${spaceCards.filter(card => card.wave === "shipped").length}/${spaceCards.length} shipped` : "Project"}</span>
           {effectiveSelection.kind !== "project" && <button type="button" aria-label="Clear Timeline selection" onClick={() => setSelection({ kind: "project" })}>×</button>}
         </header>
         <div className="tl-inspector-body">
@@ -819,16 +834,16 @@ export function ShellV2Timeline({ project }: { project: string }) {
             <FactTiles facts={[["Wave", selectedCard.wave], ["Progress", selectedCard.progress === null ? "—" : `${selectedCard.progress}%`],
               ["Spend", selectedCard.cost === null ? "—" : formatUsd(selectedCard.cost)], ["Tokens", selectedCard.tokens === null ? "—" : formatTokens(selectedCard.tokens)]]} />
             {selectedCard.hits.length > 0 && <section className="tl-related"><h3>Issues · {selectedCard.hits.length}</h3>{selectedCard.hits.map(hit => <p className="tl-issue" key={hit.id}>{hit.title}</p>)}</section>}
-            <RelatedCards title="Waits on" cards={cardWaits} onSelect={id => setSelection({ kind: "card", id })} empty="Nothing. It can be built on its own." />
-            <RelatedCards title="Unblocks" cards={cardOuts} onSelect={id => setSelection({ kind: "card", id })} empty="Nothing is waiting on this." />
+            <RelatedCards title="Waits on" cards={cardWaits} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty="Nothing. It can be built on its own." />
+            <RelatedCards title="Unblocks" cards={cardOuts} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty="Nothing is waiting on this." />
           </> : selectedSpace ? <>
             <FactTiles facts={[["Cards", spaceCards.length], ["Shipped", spaceCards.filter(card => card.wave === "shipped").length],
               ["In flight", spaceCards.filter(card => ["building", "review"].includes(card.status)).length], ["Needs you", selectedSpace.needsCount]]} />
-            <RelatedCards title="Waits on other spaces" cards={spaceWaits} onSelect={id => setSelection({ kind: "card", id })} empty="No cross-space prerequisites." />
-            <RelatedCards title="Unblocks other spaces" cards={spaceOuts} onSelect={id => setSelection({ kind: "card", id })} empty="No other space is waiting on this one." />
+            <RelatedCards title="Waits on other spaces" cards={spaceWaits} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty="No cross-space prerequisites." />
+            <RelatedCards title="Unblocks other spaces" cards={spaceOuts} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty="No other space is waiting on this one." />
           </> : <>
             <FactTiles facts={projectFacts} />
-            <RelatedCards title="Holding up the most" cards={blockers.slice(0, 5)} onSelect={id => setSelection({ kind: "card", id })} empty="Nothing is blocked." />
+            <RelatedCards title="Holding up the most" cards={blockers.slice(0, 5)} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "Nothing is blocked." : <UnknownNote text="Status unknown: cannot tell what is blocked" />} />
             {model.unassignedHits.length > 0 && <section className="tl-related"><h3>Project issues · {model.unassignedHits.length}</h3>{model.unassignedHits.map(hit => <p className="tl-issue" key={hit.id}>{hit.title}</p>)}</section>}
           </>}
         </div>

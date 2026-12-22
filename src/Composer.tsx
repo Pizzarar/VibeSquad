@@ -30,6 +30,8 @@ import {
 import { readableLeadTitle } from "./BoringAgentHeader";
 import { composerSendTitle, describeQueueWait } from "./oneChatQueueReason";
 import { oneChatFoldOn, setOneChatChip, setOneChatRecipient, useOneChatArmed } from "./oneChatPrefill";
+import { useFoldReady } from "./oneChatFoldReady";
+import { draftIdeaInOneChat } from "./prefillOverlordChat";
 import { ONE_CHAT_VERB_COMMANDS, verbInfo } from "./oneChatVerbs";
 import "./oneChat.css";
 
@@ -181,7 +183,6 @@ type ComposerProps = {
   onSend: () => void;
   onInterrupt: () => void;
   onParkToInbox: (text: string, fromComposer: boolean) => void;
-  onToggleInboxPopover: () => void;
   queuedItems?: QueuedTurnItem[];
   onSendQueuedNow?: () => void;
   onCancelQueued?: () => void;
@@ -215,7 +216,6 @@ export function Composer({
   onSend,
   onInterrupt,
   onParkToInbox,
-  onToggleInboxPopover,
   queuedItems,
   onSendQueuedNow,
   onCancelQueued,
@@ -229,6 +229,12 @@ export function Composer({
   prompts,
   onAskSecondModel,
 }: ComposerProps) {
+  // An empty Park hands the idea to One Chat (`/idea `); with no One Chat composer on screen there is nowhere to type it, so it is off.
+  const oneChatReady = useFoldReady("f11", isBs);
+  const parkEmpty = !draft.trim();
+  const parkOff = inboxParking || (parkEmpty && !oneChatReady);
+  const parkTitle = parkEmpty && !oneChatReady ? "Type an idea first" : "Park composer draft (1 or multiple newline-separated ideas) straight into Idea Inbox (0 tokens)";
+  const parkDraft = () => (draft.trim() ? onParkToInbox(draft, true) : void draftIdeaInOneChat());
   const [dragOver, setDragOver] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -825,7 +831,8 @@ export function Composer({
             providerSwitchBtn={boringConfig.providerSwitchBtn}
             stagedHint={boringConfig.staged ? `Switching to ${boringConfig.effectiveProv.name} on your next message` : null}
             isBs={isBs}
-            inboxParking={inboxParking}
+            inboxParking={parkOff}
+            parkTitle={parkTitle}
             running={agent.status === "running"}
             sendDisabled={busy || [draft.trim(), imgs.images.length, atts.items.length, ctx.items.length].every((v) => !v)}
             interruptDisabled={busy || [draft.trim(), imgs.images.length, atts.items.length, ctx.items.length].every((v) => !v)}
@@ -833,7 +840,7 @@ export function Composer({
             sendTitle={sendTitle}
             onAttach={() => fileInput.current?.click()}
             onSecret={() => setSecretOpen((v) => !v)}
-            onPark={() => (draft.trim() ? onParkToInbox(draft, true) : onToggleInboxPopover())}
+            onPark={parkDraft}
             onAskSecondModel={onAskSecondModel}
             onStop={() => stopAgent(agent.id).catch((e) => atts.setNotice(`Couldn't stop: ${e instanceof Error ? e.message : String(e)}`))}
             onInterrupt={onInterrupt}
@@ -887,10 +894,10 @@ export function Composer({
                   {
                     key: "park",
                     label: "📥 Park in Inbox",
-                    title: "Park composer draft (1 or multiple newline-separated ideas) straight into Idea Inbox (0 tokens)",
+                    title: parkTitle,
                     testid: "composer-park-inbox-btn",
-                    disabled: inboxParking,
-                    onSelect: () => (draft.trim() ? onParkToInbox(draft, true) : onToggleInboxPopover()),
+                    disabled: parkOff,
+                    onSelect: parkDraft,
                   },
                 ]
               : []),

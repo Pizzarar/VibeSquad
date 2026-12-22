@@ -11,12 +11,13 @@ html[data-theme="light"] .tb, .light .tb { --tb-teal: #0a6458; --tb-teal-bg: #d9
   display: inline-grid; flex: none; grid-template-columns: auto auto auto; grid-auto-rows: auto; align-items: center; column-gap: 6px; row-gap: 0; text-align: left; max-width: 100%;
   padding: 3px 12px 3px 10px; border: 1px solid color-mix(in srgb, var(--c) 55%, transparent); border-radius: 16px; background: var(--bg); color: var(--c); white-space: nowrap;
 }
-.tb-tile[data-bucket="blocked"] { --c: var(--tl-coral); --bg: var(--tl-coral-bg); }
+.tb-tile[data-bucket="blocked"]:not([data-zero]):not([data-unknown]) { --c: var(--tl-coral); --bg: var(--tl-coral-bg); }
 .tb-tile[data-bucket="coming"] { --c: var(--text-2); --bg: var(--surface-2); border-color: var(--border-strong); }
 .tb-tile b { color: var(--c); grid-row: 1 / span 2; font-size: 24px; line-height: 1.1; font-weight: 800; min-width: 1.1ch; text-align: center; }
 .tb-tile > span { font-size: 14px; font-weight: 600; line-height: 1.2; color: var(--text-1); text-transform: lowercase; }
 .tb-tile i { font-style: normal; font-size: 12.5px; line-height: 1.2; color: var(--text-2); white-space: nowrap; }
 .tb-tile[data-unknown] { --c: var(--tl-amber); --bg: var(--tl-amber-bg); border-color: var(--tl-amber); }
+.tb-tile[data-unknown] > span, .tb-tile[data-unknown] i { color: var(--tl-amber); }
 .tb-tile[aria-pressed="true"] { outline: 2px solid var(--c); outline-offset: 1px; }
 .tb-subrow { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 2px 16px; padding: 0 4px; }
 .tb-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; flex: 1 1 auto; margin: 0; padding: 0 2px; list-style: none; color: var(--text-2); font-size: 12.5px; line-height: 1.2; }
@@ -39,6 +40,7 @@ html[data-theme="light"] .tb, .light .tb { --tb-teal: #0a6458; --tb-teal-bg: #d9
 .tb-now span { position: absolute; top: -2px; left: 50%; transform: translate(-50%, -100%); padding: 1px 8px; border-radius: 10px; background: var(--accent); color: var(--tl-on-accent); font-size: 12px; font-weight: 800; }
 .tb-lane { display: grid; flex: 1 1 auto; grid-template-columns: var(--tb-name) 1fr 1fr; min-width: 0; border: 1px solid var(--border); border-radius: 4px; background: color-mix(in srgb, var(--surface-1) 92%, transparent); }
 .tb-lane[data-urgent] { border-color: var(--tl-coral); }
+.tb-lane[data-urgent][data-unknown] { border-color: var(--tl-amber); }
 .tb-name { display: flex; flex-direction: column; justify-content: center; min-width: 0; padding: 4px 8px; border-inline-end: 1px solid var(--border); }
 .tb-name b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; font-size: 14px; line-height: 1.2; }
 .tb-name code, .tb-name small { overflow: hidden; color: var(--text-3); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
@@ -78,6 +80,8 @@ button.tb-it[aria-pressed="true"] { outline: 2px solid var(--focus); outline-off
 .tb-it[data-kind="noagent"] small { flex: 0 0 auto; max-width: none; color: var(--tl-amber); font-weight: 700; }
 .tb-it[data-bucket="blocked"] { max-width: 100%; flex-wrap: wrap; align-content: center; row-gap: 0; align-items: center; border-radius: 10px; font-size: 14px; border-color: var(--tl-coral); background: var(--tl-coral-bg); color: var(--text-1); }
 .tb-it[data-bucket="blocked"] b { color: var(--tl-coral); }
+.tb-it[data-bucket="blocked"][data-unknown] { border-color: var(--tl-amber); background: var(--tl-amber-bg); }
+.tb-it[data-bucket="blocked"][data-unknown] b { color: var(--tl-amber); }
 .tb-it[data-bucket="blocked"] b, .tb-it[data-needs] b { flex: 0 1 auto; overflow: visible; white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
 .tb-it[data-bucket="blocked"] .tb-hd, .tb-it[data-needs] .tb-hd { flex-wrap: wrap; align-items: baseline; }
 /* The reason is the point of a blocked row: it gets its own line (two at most) under the title. Full text is in the detail strip. */

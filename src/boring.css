@@ -928,6 +928,7 @@ html[data-vibe="boring"] .boring-toolrow .bt-target { flex: 1 1 0; min-width: 0;
 html[data-vibe="boring"] .boring-toolrow .bt-diff { min-width: 64px; text-align: right; }
 html[data-vibe="boring"] .boring-toolrow .bt-dur { min-width: 44px; text-align: right; }
 html[data-vibe="boring"] .boring-toolrow .bt-diff, html[data-vibe="boring"] .boring-toolrow .bt-dur { flex: 0 0 auto; font-family: var(--mono); font-size: var(--t-caption, 11px); color: var(--text-3); }
+html[data-vibe="boring"] .tl-tool-clock { font-variant-numeric: tabular-nums; white-space: nowrap; }
 html[data-vibe="boring"] .boring-toolrow .bt-add { color: var(--st-ok); }
 html[data-vibe="boring"] .boring-toolrow .bt-del { color: var(--st-err); }
 html[data-vibe="boring"] .boring-toolrow .bt-status { flex: 0 0 auto; width: 16px; text-align: center; font-weight: 700; color: var(--st-ok); }
@@ -3382,7 +3383,7 @@ html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-frame .shell-v2-tra
   font-size: 13px;
   line-height: 18px;
 }
-html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-frame .shell-v2-hold-button:not(:disabled) {
+html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-frame .shell-v2-hold-button[data-held]:not(:disabled) {
   border-color: var(--st-attn);
   background: color-mix(in srgb, var(--cockpit-warning) 14%, var(--surface-1));
   color: var(--cockpit-warning);

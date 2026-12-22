@@ -51,7 +51,7 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
           assert.equal(await id("shell-v2-selected-card").count(), 0);
           assert.equal(await alpha.getAttribute("aria-expanded"), "true");
           const alphaRow = id("shell-v2-track-row-alpha").or(alpha.locator("xpath=ancestor::li[1]"));
-          assert.equal((await alphaRow.locator(".shell-v2-slot-chip").innerText()).trim().toLowerCase(), "building"); // the track row's label, not the raw "active"
+          assert.equal((await alphaRow.locator(".shell-v2-slot-chip").innerText()).trim().toLowerCase(), "queued for build"); // desk108 M4: a scheduler-only active row (no running agent) is not "building"
           assert.equal(await workspace.locator('[data-weird-slot="chrome"]').count(), 0);
           assert.equal(await alphaRow.locator('[data-weird-slot="stamp"]').count(), 0);
           const beta = id("shell-v2-promise-slot").filter({ hasText: "Review the first pass" });

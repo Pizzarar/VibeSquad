@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createAcpAdapter } from '../runner/adapters/acp.mjs';
+import { createAcpAdapter, MAX_REFUSAL_REPROMPTS, refusalReprompt, refusedCommandName, refusedToolName } from '../runner/adapters/acp.mjs';
 import { isReviewProfile, isReviewWorkerEnv, reviewFetchRefusal, reviewToolKind, reviewToolRefusal } from '../runner/source-guard.mjs';
 
 function makeTempDir(t, prefix = 'vs-acp-review-policy-') {
@@ -35,6 +35,8 @@ async function runAcpPermissions(t, {
   sessionId = 'sess-1',
   modes = undefined,
   requests = [],
+  stopReasons = ['end_turn'],
+  requestsEveryPrompt = true,
 } = {}) {
   const dir = makeTempDir(t);
   const home = path.join(dir, 'home');
@@ -44,6 +46,8 @@ async function runAcpPermissions(t, {
   const responses = [];
   const warnings = [];
   const permissions = [];
+  const prompts = [];
+  const turnDones = [];
 
   const spawnImpl = () => {
     const child = new EventEmitter();
@@ -69,7 +73,9 @@ async function runAcpPermissions(t, {
         } else if (msg.method === 'session/set_mode') {
           child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { currentModeId: msg.params.modeId } }) + '\n');
         } else if (msg.method === 'session/prompt') {
-          for (let i = 0; i < requests.length; i++) {
+          const promptNo = prompts.length;
+          prompts.push(msg.params.prompt?.[0]?.text);
+          for (let i = 0; i < requests.length && (requestsEveryPrompt || promptNo === 0); i++) {
             const req = requests[i];
             child.stdout.write(JSON.stringify({
               jsonrpc: '2.0',
@@ -87,7 +93,7 @@ async function runAcpPermissions(t, {
             }) + '\n');
           }
           setTimeout(() => {
-            child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\n');
+            child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: stopReasons[Math.min(promptNo, stopReasons.length - 1)] } }) + '\n');
           }, 20);
         } else if (!msg.method) {
           responses.push(msg);
@@ -116,14 +122,14 @@ async function runAcpPermissions(t, {
     emit: (type, data) => {
       if (type === 'warning') warnings.push(data.message);
       if (type === 'permission') permissions.push(data);
-      if (type === 'turn_done') done();
+      if (type === 'turn_done') { turnDones.push(data); done(); }
     },
     onExit: () => {},
   });
   t.after(() => handle.kill());
   handle.send('review');
   await finished;
-  return { byId: new Map(responses.map((r) => [r.id, r.result])), warnings, permissions };
+  return { byId: new Map(responses.map((r) => [r.id, r.result])), warnings, permissions, prompts, turnDones };
 }
 
 test('isReviewProfile and isReviewWorkerEnv identify Review / UX Review workers and read-only workers', () => {
@@ -479,4 +485,66 @@ test('non-readOnly ACP Review and UX Review sessions enforce own-session, onceOn
     assert.equal(byId.get(110)?.outcome?.optionId, 'ro', `${profile}: fetch with method: ''`);
     assert.match(byId.get(110)?._meta?.['vibesquad/denyReason'] ?? '', /^vs review read-only:/);
   }
+});
+
+// idea-3372: Grok ends the turn (stopReason cancelled) on its own right after our reject_once; the runner re-prompts.
+const NPX_REQ = { toolCall: { toolCallId: 'c1', kind: 'execute', title: 'Execute `npx vite build --outDir /x/dist`' } };
+const grokRun = (t, o) => runAcpPermissions(t, { provider: 'grok', requests: [NPX_REQ], requestsEveryPrompt: false, ...o });
+
+test('refusalReprompt names the command and the policy reason', () => {
+  const text = refusalReprompt('npx vite build', 'npx with these options is refused');
+  assert.equal(text, 'Command npx vite build was refused by the read-only policy: npx with these options is refused. Continue the review without it and end with your verdict line.');
+  assert.equal(refusedCommandName('Execute `npx vite build --outDir /x`'), 'npx vite build --outDir /x');
+  assert.equal(refusedCommandName(undefined), 'a command');
+});
+
+test('cancel right after our own reject re-prompts the same session and reaches end_turn', async (t) => {
+  const r = await grokRun(t, { stopReasons: ['cancelled', 'end_turn'] });
+  assert.equal(r.prompts.length, 2);
+  assert.match(r.prompts[1], /^Command npx vite build --outDir \/x\/dist was refused by the read-only policy: .*end with your verdict line\.$/);
+  assert.equal(r.turnDones.length, 1);
+  assert.equal(r.turnDones[0].stopReason, 'end_turn');
+  assert.equal(r.turnDones[0].cancelledByRefusedCommand, undefined);
+});
+
+test('re-prompts are capped at 5, then the cancelled turn reports the refused command', async (t) => {
+  const r = await grokRun(t, { stopReasons: ['cancelled'], requestsEveryPrompt: true });
+  assert.equal(r.prompts.length, 1 + MAX_REFUSAL_REPROMPTS);
+  assert.equal(r.turnDones.length, 1);
+  assert.equal(r.turnDones[0].stopReason, 'cancelled');
+  assert.match(r.turnDones[0].note, /^cancelled by refused command: npx vite build/);
+});
+
+test('a cancelled turn with no refusal is not re-prompted', async (t) => {
+  const r = await runAcpPermissions(t, { provider: 'grok', requests: [], stopReasons: ['cancelled'] });
+  assert.equal(r.prompts.length, 1);
+  assert.equal(r.turnDones[0].stopReason, 'cancelled');
+  assert.equal(r.turnDones[0].note, undefined);
+});
+
+// idea-3372 follow-up: Grok's own context compaction asks to Write under ~/.grok/agent-host/.../agent-transcripts/ (rn-da941d89070f seq 3196).
+const WRITE_REQ = { toolCall: { toolCallId: 'w1', kind: 'edit', title: 'Write `/h/.grok/agent-host/projects/p/agent-transcripts/s/compaction/segment_000.md`' } };
+const writeRun = (t, o) => runAcpPermissions(t, { provider: 'grok', requests: [WRITE_REQ], requestsEveryPrompt: false, ...o });
+
+test('refusalReprompt for a non-shell tool names the tool and path, forbids retry and sub-agents', () => {
+  const text = refusalReprompt(refusedToolName('Write `/x/segment_000.md`', 'edit'), 'refused a `edit` tool request', 'edit');
+  assert.match(text, /^The tool edit request Write `\/x\/segment_000\.md` was refused by the read-only policy: /);
+  assert.match(text, /do not retry it and do not start sub-agents/);
+  assert.match(text, /end with your verdict line\.$/);
+});
+
+test('cancel after a refused edit/Write re-prompts and reaches end_turn; the Write stays refused', async (t) => {
+  const r = await writeRun(t, { stopReasons: ['cancelled', 'end_turn'] });
+  assert.equal(r.prompts.length, 2);
+  assert.match(r.prompts[1], /^The tool edit request Write `.*segment_000\.md` was refused by the read-only policy: .*sub-agents.*verdict line\.$/);
+  assert.equal(r.turnDones.length, 1);
+  assert.equal(r.turnDones[0].stopReason, 'end_turn');
+  assert.equal(r.turnDones[0].cancelledByRefusedCommand, undefined);
+});
+
+test('a refused edit that keeps cancelling stops at the cap with a tool note', async (t) => {
+  const r = await writeRun(t, { stopReasons: ['cancelled'], requestsEveryPrompt: true });
+  assert.equal(r.prompts.length, 1 + MAX_REFUSAL_REPROMPTS);
+  assert.equal(r.turnDones[0].stopReason, 'cancelled');
+  assert.match(r.turnDones[0].note, /^cancelled by refused tool: edit request Write `/);
 });

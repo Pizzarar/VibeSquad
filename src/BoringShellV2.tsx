@@ -1,4 +1,4 @@
-import { WorkingSignal, LiveProjectState, StatusUnknownState } from "./WorkingSignal";
+import { WorkingSignal, LiveProjectState, StatusUnknownState, useLiveness } from "./WorkingSignal";
 import { filterAwakeViews } from "./boringFolders";
 import type { FeedEntry } from "./demo";
 import { ShellV2NeedsMore, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
@@ -362,7 +362,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   const railProjects = cockpit || homeRail ? projectRailItems(projectViews, projectFolders, attention.counts, feed.status) : [];
   const railProject = railProjects.find(item => item.id === project?.id);
   // No scheduler snapshot, or the last read failed: the header makes no live "Building" claim (the strip uses the same rule).
-  const statusUnknown = owner && (!feed.status || feed.error);
+  const liveGate = useLiveness(!!feed.status && !feed.error);
+  const statusUnknown = owner && !liveGate.known;
   const wave = project ? feed.status?.projects[project.id.toLowerCase()]?.waveNumber : undefined;
   const waveNumber = typeof wave === "number" && Number.isSafeInteger(wave) && wave > 0 ? wave : undefined;
   const classic = <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>;

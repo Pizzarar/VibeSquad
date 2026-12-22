@@ -1,5 +1,6 @@
 import { type OpenSuccessor } from "./handoffDraft";
 import { Children, Fragment, isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { reportStationSchedulerFresh } from "./WorkingSignal";
 import { BoringLeaveSheet } from "./BoringLeaveSheet";
 import { OPEN_USAGE_EVENT, takeColdUsageFocus } from "./usageHelpers";
 import { useNowTick } from "./useNowTick";
@@ -582,6 +583,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
 
   usePlainAttribute();
   const schedulerFeed = useSchedulerStatus(shellV2 && owner);
+  useEffect(() => { reportStationSchedulerFresh(!!schedulerFeed.status && !schedulerFeed.error); }, [schedulerFeed.status, schedulerFeed.error]);
   const laneStages = useLaneStages(shellV2);
   const ownerName = useUserName();
   const [decisionProject, setDecisionProject] = useState<string | null>(url0?.decisionProject ?? null);

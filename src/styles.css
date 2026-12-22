@@ -2011,25 +2011,6 @@ html[data-vibe="boring"] dialog.cfa-dialog .btn.ok:disabled { opacity: 1; backgr
   align-items: center;
   justify-content: space-between;
 }
-.brainstorm-inbox-popover {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-  background: var(--well);
-  border: 1px dashed var(--cyan);
-}
-.brainstorm-inbox-popover textarea {
-  width: 100%;
-  box-sizing: border-box;
-  background: var(--navy);
-  color: var(--text);
-  border: 1px solid var(--line);
-  padding: 6px 8px;
-  font-family: var(--mono);
-  font-size: 11px;
-  resize: vertical;
-}
 .inbox-body {
   padding: 10px 12px 12px;
   display: flex;
@@ -2953,7 +2934,6 @@ html {
 .brainstorm-warn-banner,
 .brainstorm-handoff-banner,
 .brainstorm-feedback-bar,
-.brainstorm-inbox-popover textarea,
 .inbox-input,
 .inbox-card-text,
 .lane-topic-item,
@@ -6530,6 +6510,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-squad-pill {
   min-width: 0;
   min-height: 40px;
+  flex: 0 1 auto;
   max-width: 55%;
   padding: 0 14px;
   border: 1px solid var(--line);
@@ -6547,7 +6528,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-health.ok { background: var(--emerald); }
 .phone-health.warn { background: var(--amber); }
 .phone-health.bad { background: var(--hot-pink); }
-.phone-health-word { font-size: 12px; font-weight: 700; white-space: nowrap; }
+.phone-health-word { font-size: 12px; font-weight: 700; white-space: nowrap; min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; } /* one line at 320px: a long health word truncates, the bar never wraps */
 .phone-health-word.warn { color: var(--amber); }
 .phone-health-word.bad { color: var(--hot-pink); }
 .phone-more {

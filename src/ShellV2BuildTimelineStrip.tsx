@@ -8,7 +8,7 @@ import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 import { railRowId, revealRailNeedsYou } from "./shellV2CockpitNeeds";
 import { runningCopy, liveRunning, liveClaim, lastKnownCopy, type RunnerLink } from "./workingSignalLogic";
-import { useRunnerLink } from "./WorkingSignal";
+import { UnknownNote, useRunnerLink } from "./WorkingSignal";
 
 const readViews = () => derived().views;
 /** Gated nodes the rail's Needs you already lists (decisions, blocked promises, proposals): their tiles open the rail row. */
@@ -130,6 +130,8 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
   // No scheduler snapshot (status unavailable) is as stale as a down link: neither may claim "Building".
   const isLive = link === "up" && !!status && !input.error;
   const nodes: BuildFlowNode[] = [];
+  // Original (pre-unknown) label per node: the Active/Ready list filters on it, then the unknown copy is applied.
+  const original = new Map<BuildFlowNode, string>();
   const shipped: BuildFlowNode[] = [];
   const needs: BuildNeed[] = [];
   const activeWorkLanes = new Set<string>();
@@ -137,12 +139,14 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
 
   for (const item of work) {
     const node = makeNode(item, laneName(item.lane));
+    original.set(node, node.label);
     if (!isLive && node.state === "active") node.label = "Status unknown";
+    else if (!isLive && item.state !== "done") node.label = `last known: ${node.label.toLowerCase()}`;
     if (item.state === "done") {
       shipped.push(node);
       continue;
     }
-    if (node.state === "active") activeWorkLanes.add(item.lane.toLowerCase());
+    if (node.state === "active" && !isLive) activeWorkLanes.add(item.lane.toLowerCase());
     if (node.state === "gated") {
       blockedWorkLanes.add(item.lane.toLowerCase());
       needs.push({
@@ -170,6 +174,14 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
       } else if (member.agent.status === "running") state.running += 1;
       live.set(key, state);
     }
+  }
+
+  // "Building" means a running agent in the lane; a scheduler-only active row reads "queued for build".
+  if (isLive) for (const node of nodes) {
+    if (node.state !== "active" || !node.id.startsWith("work:")) continue;
+    const key = node.laneId.toLowerCase();
+    if ((live.get(key)?.running ?? 0) > 0) activeWorkLanes.add(key);
+    else node.label = "Queued for build";
   }
 
   for (const [key, state] of live) {
@@ -222,9 +234,8 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
   const rank: Record<BuildFlowState, number> = { gated: 0, active: 1, queued: 2 };
   nodes.sort((a, b) => rank[a.state] - rank[b.state]);
   const slices = nodes.filter(node => node.state === "active"
-    || (node.state === "queued" && ["Queued", "Ready"].includes(node.label)));
-  // Stale status makes no scheduler claim: queued rows must not say "Ready"/"Queued" either.
-  if (!isLive) for (const node of slices) if (node.state === "queued") node.label = "Status unknown";
+    || (node.state === "queued" && ["Queued", "Ready"].includes(original.get(node) ?? node.label)));
+  // Stale status makes no live claim: queued rows keep their place but read "last known: ready/queued" (set in the loop above).
   return {
     nodes,
     slices,
@@ -317,6 +328,7 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
       <div className="shell-v2-build-status-actions">
         <div className="shell-v2-build-presence" data-quiet={!model.loading && !stale && lanesBuilding === 0 && runningNow === 0 || undefined}
           data-offline={stale || undefined} data-warn={model.loading || stale || undefined}
+          data-unknown={model.loading || stale || undefined}
           data-testid="shell-v2-build-presence" role="status" aria-live="polite">
           <span className="shell-v2-build-presence-dot" aria-hidden="true" />
           <strong>{model.loading ? statusUnknownCopy(model.building) : stale ? lastKnownCopy(link, lanesClaim.lastKnown) : runningCopy(lanesBuilding, runningNow)}</strong>
@@ -337,7 +349,7 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
         }
         const { node } = tile;
         const rail = railOwnsNode(node);
-                return <li key={node.id} data-state={node.state} data-stale={node.state === "active" && (stale || model.loading) || undefined} data-testid={`shell-v2-build-node-${node.state}`}>
+                return <li key={node.id} data-state={node.state} data-stale={node.state === "active" && (stale || model.loading) || undefined} data-unknown={node.state !== "gated" && model.unknown || undefined} data-testid={`shell-v2-build-node-${node.state}`}>
         <button type="button" title={rail ? `${node.laneName} · ${node.title} — open it in the right rail` : `${node.laneName} · ${node.title} · ${node.label}`}
           aria-label={rail ? `${node.laneName} · ${node.title} · Gated — open in the right rail`
             : node.state === "gated" ? `${node.laneName} · ${node.title} · Gated — open Needs you` : `${node.laneName} · ${node.title} · ${node.label}`}
@@ -352,7 +364,8 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
       </li>;
       })}
     </ol> : <div className="shell-v2-build-flow-empty">
-      <span>{model.loading ? "No scheduler snapshot yet." : "No active, queued, or gated slices."}</span>
+      {model.unknown ? <UnknownNote text="Status unknown: no active or queued slices known." testId="shell-v2-build-flow-unknown" />
+        : <span>No active, queued, or gated slices.</span>}
     </div>}
   </section>;
 }

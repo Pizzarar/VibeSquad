@@ -23,7 +23,7 @@ import {
 } from "./antigravity";
 import { useDraft } from "./drafts";
 import { AgentTitleEdit } from "./QuickWinsUi";
-import { isImeComposing, shouldComposerSubmit } from "./IdeaInbox";
+import { isImeComposing } from "./IdeaInbox";
 import { Avatar, TokenMeter, providerSpec } from "./pixel";
 import { AgentActions, StatusDot, ago, shortPath, useTick } from "./ui";
 import { needsYouBadge, useUserName } from "./userName";
@@ -572,13 +572,7 @@ export type DrawerHeaderProps = {
   summaryLoading: boolean;
   summarySaving: boolean;
   saveSummary: () => Promise<void>;
-  inboxPopoverOpen: boolean;
-  setInboxPopoverOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  inboxDumpText: string;
-  setInboxDumpText: (v: string) => void;
-  inboxParking: boolean;
   inboxToast: string;
-  parkToInbox: (text: string, fromComposer: boolean) => void;
   restartedFrom: string;
   feedbackDismissed: boolean;
   onFeedback: (verdict: "good" | "lost") => Promise<void>;
@@ -718,13 +712,7 @@ export function DrawerHeader({
   summaryLoading,
   summarySaving,
   saveSummary,
-  inboxPopoverOpen,
-  setInboxPopoverOpen,
-  inboxDumpText,
-  setInboxDumpText,
-  inboxParking,
   inboxToast,
-  parkToInbox,
   restartedFrom,
   feedbackDismissed,
   onFeedback,
@@ -806,9 +794,6 @@ export function DrawerHeader({
       if (el?.open) {
         e.preventDefault();
         el.open = false;
-      } else if (inboxPopoverOpen) {
-        e.preventDefault();
-        setInboxPopoverOpen(false);
       }
     };
     document.addEventListener("pointerdown", onDown, true);
@@ -819,7 +804,7 @@ export function DrawerHeader({
       document.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [compact, barSlot, cardSlot, agent.id, inboxPopoverOpen, setInboxPopoverOpen]);
+  }, [compact, barSlot, cardSlot, agent.id]);
 
   const featureChips = (
     <>
@@ -994,46 +979,8 @@ export function DrawerHeader({
               >
                 <span className="emoji-glyph">📄 </span>Summary
               </button>
-              <button
-                className={`btn ghost small btn-brainstorm-inbox ${inboxPopoverOpen ? "on" : ""}`}
-                style={{ padding: "2px 6px", fontSize: 10 }}
-                onClick={() => setInboxPopoverOpen((v) => !v)}
-                title="Dump 1 or multiple newline-separated ideas straight into the Idea Inbox (0 tokens)"
-                data-testid="brainstorm-park-inbox-btn"
-              >
-                <span className="emoji-glyph">📥 </span>Inbox
-              </button>
             </div>
           </div>
-
-          {inboxPopoverOpen && (
-            <div className="brainstorm-inbox-popover" data-testid="brainstorm-inbox-popover">
-              <div className="brainstorm-summary-head">
-                <span className="muted small">
-                  Dump 1 or multiple newline-separated ideas → Idea Inbox (0 tokens at rest)
-                </span>
-                <button
-                  className="btn small ok"
-                  disabled={inboxParking || !inboxDumpText.trim()}
-                  onClick={() => void parkToInbox(inboxDumpText, false)}
-                >
-                  {inboxParking ? "Parking…" : "📥 Park in Inbox"}
-                </button>
-              </div>
-              <textarea
-                rows={3}
-                value={inboxDumpText}
-                onChange={(e) => setInboxDumpText(e.target.value)}
-                placeholder="One idea per line (Enter to park · Shift+Enter for newline · Cheap Sorter tags team + scope and checks 'goes with card X')…"
-                onKeyDown={(e) => {
-                  if (shouldComposerSubmit(e) && inboxDumpText.trim()) {
-                    e.preventDefault();
-                    void parkToInbox(inboxDumpText, false);
-                  }
-                }}
-              />
-            </div>
-          )}
 
           {inboxToast && (
             <div className="brainstorm-inbox-toast" role="status" data-testid="brainstorm-inbox-toast">

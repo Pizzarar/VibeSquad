@@ -287,7 +287,7 @@ html[data-vibe="boring"] .shell-v2-project-avatar .team-emblem { display: inline
     linear-gradient(currentColor, currentColor) 65% 52% / 3px 1px no-repeat;
 }
 
-html[data-vibe="boring"] .shell-v2-header[data-cockpit] .shell-v2-hold-button:not(:disabled) {
+html[data-vibe="boring"] .shell-v2-header[data-cockpit] .shell-v2-hold-button[data-held]:not(:disabled) {
   border-color: var(--st-attn);
   background: var(--st-attn-bg);
   color: var(--st-attn);

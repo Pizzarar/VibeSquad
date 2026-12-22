@@ -48,7 +48,7 @@ export function hostHealthLine(runnerConn: "up" | "down" | string, hostLabel = "
   const restart = restartStateLabel(restartState);
   if (restart) return { text: `${label} · ${restart}`, tone: "warn" };
   if (runnerConn === "up") return { text: `${label} · Online`, tone: "ok" };
-  if (runnerConn === "down") return { text: `${label} · Offline`, tone: "bad" };
+  if (runnerConn === "down") return { text: `${label} · Offline`, tone: "warn" };
   return { text: `${label} · Reconnecting…`, tone: "warn" };
 }
 

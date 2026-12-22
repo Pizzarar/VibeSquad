@@ -93,3 +93,12 @@ test("4. DrawerHeader renders drawer-model-select, fetches listProviderModels, a
   assert.doesNotMatch(drawerSrc, /list="drawer-model-list"/, "Must not bind input to static global list=\"drawer-model-list\"");
   assert.match(drawerSrc, /drawer-model-list-\$\{agent\.id\}/, "Datalist ID should be scoped per agent.id");
 });
+
+test("idea-3240 D1: DrawerHeader no longer carries the duplicate idea-park box (/idea in One Chat replaces it)", () => {
+  const src = readFileSync(resolve(ROOT, "src", "DrawerHeader.tsx"), "utf8");
+  assert.ok(!src.includes("brainstorm-inbox-popover"));
+  assert.ok(!src.includes("brainstorm-park-inbox-btn"));
+  assert.ok(!src.includes("One idea per line"));
+  assert.ok(!src.includes("shouldComposerSubmit"));
+  assert.ok(src.includes("btn-brainstorm-summary"), "summary doc button stays");
+});

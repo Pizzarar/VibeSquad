@@ -1,6 +1,7 @@
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { fetchReturnDigest, type ReturnProject } from "./returnDigest";
 import type { TeamView } from "./teams";
+import { UnknownNote, useRunnerLink } from "./WorkingSignal";
 import "./shellV2Cockpit.css";
 
 const PHONE_TABS = ["Chat", "Try", "Needs", "Projects"] as const;
@@ -36,10 +37,11 @@ export function ShellV2PhoneTabs({ active, onPick, needsCount }: {
 export function ShellV2PhoneProjects({ views, current, counts, onOpen }: {
   views: TeamView[]; counts: ReadonlyMap<string, number>; current: string | undefined; onOpen: (id: string) => void;
 }) {
+  const link = useRunnerLink();
   return <section className="shell-v2-phone-cards" aria-label="Projects">
     {views.length === 0 && <p>No projects yet.</p>}
     {views.map(({ team, running, needsYou }) => <article className="shell-v2-phone-card" key={team.id}>
-      <div><h2>{team.name || team.id}</h2><p>{running} running · {counts.get(team.id.toLowerCase()) ?? needsYou} need you</p></div>
+      <div><h2>{team.name || team.id}</h2><p>{link === "up" ? `${running} running` : <UnknownNote text={`status unknown${running > 0 ? ` · last known ${running} running` : ""}`} />} · {counts.get(team.id.toLowerCase()) ?? needsYou} need you</p></div>
       {current === team.id ? <span>Open now</span> :
         <button type="button" className="btn" aria-label={`Open ${team.name || team.id}`} onClick={() => onOpen(team.id)}>Open</button>}
     </article>)}

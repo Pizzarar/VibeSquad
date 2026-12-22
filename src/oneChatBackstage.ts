@@ -177,8 +177,11 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
   opts: {
     hasVsFence: (text: string) => boolean;
     isFailedTool: (item: any) => boolean;
+    /** idea-3139: a tool call open right now. Its row stays out of the fold; the rest of its turn folds as usual. */
+    isOpenTool?: (entry: T) => boolean;
   },
 ): Map<T, BackstageRun> {
+  const isOpen = (entry: T) => opts.isOpenTool?.(entry) ?? false;
   const runs = new Map<T, BackstageRun>();
   let run: BackstageRun | undefined;
   const providerSwitch = entries.findIndex((entry) => entry.item?.type === "provider_switch");
@@ -226,6 +229,7 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
         let folded = false;
         for (let k = 0; k < turn.length; k++) {
           const entry = turn[k];
+          if (isOpen(entry)) continue;
           const isInternal =
             isInternalStepEntry(entry, compactOverlordChat, opts) &&
             !isOwnerCalloutEntry(entry, opts.hasVsFence);
@@ -249,7 +253,7 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
           }
         }
         run = undefined;
-      } else {
+      } else if (!turn.every(isOpen)) {
         const categories = classifyBackstageTurn(turn);
         if (!run) {
           run = {
@@ -260,7 +264,7 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
         }
         run.count++;
         run.categories = mergeCategories(run.categories, categories);
-        for (const entry of turn) runs.set(entry, run);
+        for (const entry of turn) if (!isOpen(entry)) runs.set(entry, run);
       }
     }
     start = end;

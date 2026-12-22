@@ -187,6 +187,7 @@ export const parseExploringLaneKey = () => null;
 export const resolveSelectedWork = () => null;
 export const spendSummary = () => null; export const hasRecordedSpend = () => false; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ShellV2PromiseTrack.mjs", `export const explorationStages = {}; export const liveLaneState = () => "Idle";`); // BoringAde reads the track's shared state rule
+stub("WorkingSignal.mjs", `export const reportStationSchedulerFresh = () => {};`); // BoringAde reports scheduler freshness to the shared liveness gate
 writeFileSync(join(dir, "shellV2AttentionCounts.mjs"), transformSync("shellV2AttentionCounts.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "shellV2AttentionCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("decisionFilter.mjs", "export const applyAllPreset = (filter) => filter;");
 stub("ContextChip.mjs", "export function ContextChip() { return null; }");
@@ -1178,7 +1179,7 @@ test("D3a: AgentDrawer mounts BoringAgentHeader in boring INSTEAD of DrawerHeade
   assert.match(drawer, /vibe === "boring" && !chatOnly \? \(\s*<BoringAgentHeader/);
   assert.match(drawer, /\) : \(\s*<DrawerHeader\s+promiseStatus=\{promiseStatus\}\s+agent=\{agent\}/);
   const hdr = d3src("BoringAgentHeader.tsx");
-  for (const id of ["boring-agent-header", "boring-status-strip", "mark-read", "mark-unread", "drawer-search-btn", "drawer-reload-agent-btn", "drawer-copy-id-btn", "drawer-copy-cwd-btn", "brainstorm-park-inbox-btn", "boring-interrupt-btn", "boring-agent-menu-btn"])
+  for (const id of ["boring-agent-header", "boring-status-strip", "mark-read", "mark-unread", "drawer-search-btn", "drawer-reload-agent-btn", "drawer-copy-id-btn", "drawer-copy-cwd-btn", "boring-interrupt-btn", "boring-agent-menu-btn"])
     assert.ok(hdr.includes(`data-testid="${id}"`), id);
   // Every action reuses an existing handler: no fetch/new endpoints in the header.
   assert.ok(!/fetch\(/.test(hdr));
@@ -1295,7 +1296,7 @@ const runningHeaderProps = {
   agent: { id: "rn-hdr1", status: "running", title: "W1", cwd: "C:/x", updatedAt: "2026-01-01T00:00:00Z", labels: { role: "worker", lane: "ade" }, pendingPermissions: [] },
   agentType: "worker", used: 0, budget: undefined, isBs: false, bsPct: 0, warnTokens: 1000, bsUsedTokens: 0,
   restarting: false, planHandedOff: false, doRestart: async () => {}, toggleSummary() {}, summaryOpen: false,
-  setInboxPopoverOpen() {}, inboxPopoverOpen: false, inboxDumpText: "", setInboxDumpText() {}, inboxParking: false,
+ 
   inboxToast: "", parkToInbox() {}, summaryText: "", setSummaryText() {}, summaryPath: "", summaryLoading: false,
   summarySaving: false, saveSummary: async () => {}, laneId: "ade", att: null, dockOpen: false, onToggleDock() {},
   onClose() {}, chatOnly: true, entries: [], active: true, restartedFrom: "", feedbackDismissed: true, onFeedback: async () => {},

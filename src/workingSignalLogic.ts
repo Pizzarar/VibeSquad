@@ -72,3 +72,22 @@ export function lastKnownCopy(link: RunnerLink, buildingLanes: number): string {
   const head = link === "down" ? "Runner offline" : "Runner status unknown";
   return buildingLanes > 0 ? `${head} · last known: ${buildingLanes} ${buildingLanes === 1 ? "lane" : "lanes"} building` : head;
 }
+
+/**
+ * THE liveness gate for claims about scheduler state (active / ready / building counts, "nothing active", "none queued", "0 blocked").
+ * `known` is true only when the scheduler snapshot is fresh (present, last read did not fail) AND the runner link is confirmed up.
+ * Every surface that says "empty", prints a count or names an activity reads `known` from here; when it is false the surface shows
+ * `UnknownNote` (WorkingSignal.tsx) or "— unknown", never a number, and retained values are labelled last known.
+ * test/liveness-gate-guard.test.mjs and test/desk-unknown-gate-browser.test.mjs fail if a surface claims without it.
+ */
+export type Liveness = { known: boolean; schedulerKnown: boolean; link: RunnerLink; note: string };
+export function liveness(link: RunnerLink, schedulerFresh: boolean): Liveness {
+  const note = link === "down" ? "Runner offline" : link === "unknown" ? "Runner status unknown" : "Status unknown";
+  return { known: link === "up" && schedulerFresh, schedulerKnown: schedulerFresh, link, note };
+}
+
+/** Unknown-state copy: always "Status unknown", with "last known N" only when a retained count exists. */
+export function unknownText(lastKnown?: number | null, unit = ""): string {
+  const n = typeof lastKnown === "number" && Number.isFinite(lastKnown) && lastKnown > 0 ? Math.floor(lastKnown) : 0;
+  return n > 0 ? `Status unknown · last known ${n}${unit ? ` ${unit}` : ""}` : "Status unknown";
+}

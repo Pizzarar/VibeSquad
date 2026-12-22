@@ -118,7 +118,7 @@ const { BoringAgentHeader, readableLeadTitle } = await import(pathToFileURL(join
 const baseHeaderProps = {
   agentType: "lead", used: 0, budget: undefined, isBs: false, bsPct: 0, warnTokens: 1000, bsUsedTokens: 0,
   restarting: false, planHandedOff: false, doRestart: async () => {}, toggleSummary() {}, summaryOpen: false,
-  setInboxPopoverOpen() {}, inboxPopoverOpen: false, inboxDumpText: "", setInboxDumpText() {}, inboxParking: false,
+ 
   inboxToast: "", parkToInbox() {}, summaryText: "", setSummaryText() {}, summaryPath: "", summaryLoading: false,
   summarySaving: false, saveSummary: async () => {}, laneId: "release-beta", att: null, dockOpen: false, onToggleDock() {},
   onClose() {}, chatOnly: true, entries: [], active: true, restartedFrom: "", feedbackDismissed: true, onFeedback: async () => {},

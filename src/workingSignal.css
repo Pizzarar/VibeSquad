@@ -16,3 +16,6 @@ html[data-theme="light"] .vs-working-offline, .light .vs-working-offline { --ws:
 .tb-name > .vs-working-signal { margin-right: 6px; }
 .tl-space-meta > .vs-working-signal { margin-left: 4px; }
 .vs-working-label-only { display: block; gap: 0; max-width: 100%; font-size: 10px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* The unknown state is always amber (never green/teal, never neutral grey). */
+.vs-unknown { color: var(--st-attn, var(--amber-t, #d9a21b)); font-weight: 700; }

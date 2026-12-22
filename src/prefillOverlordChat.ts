@@ -1,4 +1,5 @@
 import { getDraft, setDraft } from "./drafts";
+import { foldTarget } from "./oneChatFoldReady";
 
 /** Put the cursor in the docked One Chat once it is showing. With `targetId`, only while the chat is addressed to that agent. */
 export function focusOneChat(targetId?: string): void {
@@ -20,4 +21,15 @@ export function prefillOverlordChat(overlordId: string, context: string): void {
   const draft = getDraft(key);
   setDraft(key, draft.trim() ? `${draft}\n${context}` : context);
   focusOneChat(overlordId);
+}
+
+/** Empty "Park in Inbox": start an idea in the docked One Chat (`/idea ` in its draft, cursor there). False = no One Chat composer on screen. */
+export function draftIdeaInOneChat(): boolean {
+  const target = foldTarget("f11");
+  if (!target) return false;
+  const key = `${target}:draft`;
+  const draft = getDraft(key);
+  setDraft(key, draft.trim() ? draft : "/idea ");
+  focusOneChat(target);
+  return true;
 }

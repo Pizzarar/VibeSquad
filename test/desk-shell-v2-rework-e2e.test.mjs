@@ -66,11 +66,11 @@ test("a lift confirmation closes when the selected card changes", { timeout: 90_
     assert.match(await id("shell-v2-lift-confirm").innerText(), /Held A/);
     await page.getByRole("button", { name: /^Held B · .* · Held$/ }).click();
     await id("shell-v2-lift-confirm").waitFor({ state: "detached" });
-    // Reopen on B, then pick a card that is not held: closed again, nothing sent.
+    // Reopen on B, then pick a card that is not held (scheduler-only row: "Queued for build", not Building, desk99): closed again, nothing sent.
     if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
     await id("shell-v2-hold-card").click();
     assert.match(await id("shell-v2-lift-confirm").innerText(), /Held B/);
-    await page.getByRole("button", { name: /^Running · .* · Building$/ }).evaluate(node => node.click());
+    await page.getByRole("button", { name: /^Running · .* · Queued for build$/ }).evaluate(node => node.click());
     await id("shell-v2-lift-confirm").waitFor({ state: "detached" });
     assert.deepEqual(writes, []);
   });
