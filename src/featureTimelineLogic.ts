@@ -24,11 +24,15 @@ export type FeatureRow = {
   tool: { name: string; since: number } | null;
   agentIds: string[]; laneIds: string[];
   dismissAgent: { id: string; reason: string } | null;
+  /** The unit stopped or retired with outcome needs-owner but no open ask backs it (e.g. PROMISE_UNAUTHORIZED): state "errored", ask null, in `quiet`. */
+  stopped: boolean;
 };
 export type ComingRow = { key: string; name: string; source: "promise" | "work" | "proposal" | "laneNext"; state: string; awaitingOwnerOk: boolean; laneId: string };
 export type FeatureTimeline = {
   known: boolean;
   shown: FeatureRow[]; quiet: FeatureRow[]; coming: ComingRow[];
+  /** Authorized promises (state "awaiting-start") that have not started. Not in `coming`; counts.coming excludes them. A "landed" promise is in neither. */
+  approved: ComingRow[];
   counts: { now: number | null; needsYou: number | null; coming: number | null; done: number | null };
   /** Added after the contract (additive): what counts.done covers. */
   doneWindow: string;
@@ -269,7 +273,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       next: a.next, reason: state === "needs-owner" || state === "errored" || state === "idle" ? a.reason : null,
       reasonCode: state === "needs-owner" || state === "errored" ? a.reasonCode : null,
       ask: state === "needs-owner" ? a.ask : null, tool: state === "running" ? a.tool : null,
-      agentIds: a.agentIds, laneIds: a.laneIds, dismissAgent: dismiss, _lane: lane,
+      agentIds: a.agentIds, laneIds: a.laneIds, dismissAgent: dismiss, stopped: false, _lane: lane,
       hasOneTapAction: dismiss !== null, id: a.key,
     } as FeatureRow & { _lane: string });
   }
@@ -315,5 +319,5 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   const counts = known
     ? { now: shown.filter(r => r.state === "running").length, needsYou: shown.filter(r => r.state === "needs-owner").length, coming: comingOut.length, done }
     : { now: null, needsYou: null, coming: null, done: null };
-  return { known, shown, quiet, coming: known ? comingOut : [], counts, doneWindow: DONE_WINDOW };
+  return { known, shown, quiet, coming: known ? comingOut : [], approved: [], counts, doneWindow: DONE_WINDOW };
 }
