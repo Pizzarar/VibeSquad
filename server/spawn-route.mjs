@@ -95,7 +95,7 @@ export function disabledRoutes(profilesPath) {
 // Cross-line review may use the writer's family only when no independent
 // automatic review route remains. A single disabled model does not close a
 // pool that still has a suitable alternative.
-export function reviewRouteAvailability(stakes, profilesPath) {
+export function reviewRouteAvailability(stakes, profilesPath, role = "review") {
   const unavailable = disabledRoutes(profilesPath);
   const routingModes = readRoutingModes({ profilesPath });
   const withoutModelModes = { routingModes: { modes: routingModes.modes } };
@@ -103,7 +103,7 @@ export function reviewRouteAvailability(stakes, profilesPath) {
   const tier = stakesTier(stakes) ?? "mid";
   for (const [pool, levels] of Object.entries(DEFAULT_TIER_LADDER)) {
     if (unavailable.has(pool)) continue;
-    const candidates = roleRungs(pool, tier, "review", levels[tier]);
+    const candidates = roleRungs(pool, tier, role, levels[tier]);
     if (!candidates.length || candidates.some(c => !isModelAutoDisabled(pool, c.model, { routingModes }))) continue;
     unavailable.add(pool);
     // Suggest activating a model only when removing modelModes would open its rung.
@@ -278,7 +278,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   // Keep disabled routes out of the walk even when every enabled route is
   // capped. Preserve the original order for the review wait explanation.
   const disabled = disabledRoutes(profilesPath);
-  const availability = writers.length ? reviewRouteAvailability(stakes, profilesPath) : undefined;
+  const availability = writers.length ? reviewRouteAvailability(stakes, profilesPath, isReviewRole(found0.key) ? found0.key : "review") : undefined;
   const reviewDisabled = availability?.unavailable ?? disabled;
   const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter((k) => caps[k]);
   const softList = softCaps instanceof Set || Array.isArray(softCaps) ? [...softCaps] : Object.keys(softCaps ?? {}).filter((k) => softCaps[k]);
@@ -445,7 +445,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       // U4: the writer families the rule lets review themselves (review lines + an own provider), writer order.
       for (const { family } of rule.self) {
         if (!lineData[family]) continue;
-        const cross = crossLineRoute({ family, data: lineData[family], writers, writersUnresolved, caps: capList, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel });
+        const cross = crossLineRoute({ family, data: lineData[family], chain: order0.map(routeProviderFamily), writers, writersUnresolved, caps: capList, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel });
         if (cross?.refused) {
           if (!refused) [refused, refusedFamily] = [cross.refused, family];
         } else if (cross) {
@@ -560,7 +560,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
  * free, with `reason` for the hint); a pin to any other family never gets here as claude. A capped claude = null.
  * @returns {any} the route, or null; a refused pin returns { refused: <crossLineVerdict reason> }
  */
-function crossLineRoute({ family, data, writers, writersUnresolved = false, caps, stakes, roleTier, rungs, base, table, found, explicit, ovProvider, ovModel }) {
+function crossLineRoute({ family, data, chain, writers, writersUnresolved = false, caps, stakes, roleTier, rungs, base, table, found, explicit, ovProvider, ovModel }) {
   const pre = {
     family,
     writers,
@@ -572,6 +572,11 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
     caps: caps.filter(c => !isCheapModelCap(c)),
     disabled: base.reviewDisabled,
     stakes,
+    // idea-3379/3369: judge "every independent family is capped" for this role on the live ladder and routing modes.
+    role: found.key,
+    ...(chain?.length ? { chain } : {}),
+    ladder: rungs,
+    routingModes: base.routingModes,
   };
   if (crossLineBlocker(pre)) return null;
   if (explicit && reviewFamilyOf(ovProvider, ovModel) !== family) return null;

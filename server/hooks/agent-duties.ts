@@ -66,7 +66,7 @@ import { availableCheapModel, availableSpawnModel, effectiveModelMode, effective
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
-import { loadTierLadder, normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA } from "../stakes-ladder.mjs";
+import { loadTierLadder, normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
 import { GEMINI_CHEAP_MODEL, migrateModelId, migrateProviderModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
@@ -3537,9 +3537,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // every other review-chain family is capped; a writer run of unknown family (unresolved) refuses every grant.
         // Claude reads the top-level writer fields (resolveWriterFamilies: equal to lines.claude), as before.
         const reviewQuotaOpts = { role: "review" };
-        const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider], reviewQuotaOpts) : [];
-        const reviewAvailability = reviewWriter ? reviewRouteAvailability(stakesRaw) : undefined;
+        // idea-3379/3369: "every independent family is capped" is judged for the spawn's own review role (UX Review has no
+        // grok-sub or opencode-go rung) on the live ladder and routing modes, exactly like the role route.
+        const crossRoleHit = requestedProfileName ? roleNameHit(requestedProfileName, spawnRoles ?? undefined) : null;
+        const crossRole = crossRoleHit && isReviewRole(crossRoleHit.key) ? crossRoleHit.key : "review";
+        const crossChain = ((crossRoleHit && crossRoleHit.key === crossRole ? crossRoleHit.role.providers : null) ?? [])
+          .map((p: string) => routeProviderFamily(p)).filter(Boolean);
+        const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider], { role: crossRole }) : [];
+        const reviewAvailability = reviewWriter ? reviewRouteAvailability(stakesRaw, undefined, crossRole) : undefined;
         const crossDisabled = reviewAvailability?.unavailable ?? new Set<string>();
+        const crossScope = reviewWriter
+          ? { role: crossRole, ...(crossChain.length ? { chain: crossChain } : {}), ladder: loadTierLadder(), routingModes: reviewAvailability?.routingModes }
+          : {};
         // Only quota waits have binding windows. Never look up a reset for a dispatch reservation.
         const reviewCapInfo = (waitingOn: string[]) => {
           const capMap = readCappedProviderMap();
@@ -3568,6 +3577,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             writerModelsKnown: d.writerModelsKnown,
             caps: crossCaps,
             disabled: crossDisabled,
+            ...crossScope,
             stakes,
             reviewerModel: model,
           });
