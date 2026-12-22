@@ -71,17 +71,19 @@ test("L1 r4: rail reaches every decision, answers stay readable, closed list giv
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     await t.test("UX major: every answer of an open decision is fully visible at 1280x800 (Build and Timeline) and 1440x900", async () => {
       for (const url of ["/?team=vibesquad&focus=1", "/?team=vibesquad&focus=1&agent=station%3Atimeline"]) {
-        for (const viewport of [{ width: 1280, height: 800 }, { width: 1440, height: 900 }]) {
-          const page = await open(openPage, baseUrl, { items: [longItem], withChat: false, viewport, url, work: [] });
+        for (const [viewport, scheme] of [[{ width: 1280, height: 800 }, "dark"], [{ width: 1280, height: 800 }, "light"], [{ width: 1440, height: 900 }, "dark"]]) {
+          const page = await open(openPage, baseUrl, { items: [longItem], withChat: false, viewport, url, work: [], scheme });
           const buttons = page.locator('[data-need-id="ny-long"] .boring-decision-choice');
           await buttons.first().waitFor();
           await page.waitForTimeout(250);
-          if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/${url.includes("timeline") ? "timeline" : "build"}-${viewport.width}x${viewport.height}-dark-long-answers.png` });
+          if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/${url.includes("timeline") ? "timeline" : "build"}-${viewport.width}x${viewport.height}-${scheme}-long-answers.png` });
           if (process.env.PROBE) console.error(url, viewport.width, JSON.stringify(await page.evaluate(() => [...document.querySelectorAll(".shell-v2-right-stack, .shell-v2-right-panels, .shell-v2-right-panels > *, .shell-v2-right-panels > section > .shell-v2-right-disclosure-body, .shell-v2-right-decision")].map(e => [e.className.toString().slice(0, 28), Math.round(e.getBoundingClientRect().top), Math.round(e.getBoundingClientRect().height), e.scrollHeight]))));
           assert.ok(await buttons.count() >= 4);
           for (let i = 0; i < await buttons.count(); i++) assert.ok(await fullyVisible(page, buttons.nth(i)), `${url} ${viewport.width}: answer ${i} fully visible`);
           const texts = await buttons.evaluateAll(els => els.map(e => e.scrollHeight <= e.clientHeight + 1 && e.scrollWidth <= e.clientWidth + 1));
           assert.ok(texts.every(Boolean), "answers wrap, none clipped inside its own button");
+          const reason = await page.locator('[data-need-id="ny-long"] .shell-v2-right-reason').evaluate(e => e.scrollHeight <= e.clientHeight + 1);
+          assert.ok(reason, `${url} ${viewport.width}: the open decision's reason is readable in full`);
           const tl = await page.locator(".shell-v2-right-stack .timeline").boundingBox();
           assert.ok(tl.height >= 120 - 1, `transcript ${tl.height}`);
           const composer = await page.locator(".shell-v2-right-stack .composer-row textarea").boundingBox();
@@ -150,6 +152,58 @@ test("L1 r4: rail reaches every decision, answers stay readable, closed list giv
       await page.waitForFunction(() => document.querySelector('[aria-label="Bugs hits"] .shell-v2-right-disclosure')?.getAttribute("aria-expanded") === "true");
       assert.equal(await hits.getAttribute("aria-expanded"), "true");
       assert.ok((await page.locator(".shell-v2-right-stack .timeline").boundingBox()).height >= 180 - 1);
+    });
+
+    await t.test("R5 M1: a folded free-text decision shows no reply form or error; the draft survives fold and unfold", async () => {
+      const page = await open(openPage, baseUrl, { items: [free, ...mk(1)], viewport: { width: 1440, height: 900 } });
+      await page.route("**/__vibesquad/decisions/answer", route => route.fulfill({ json: { ok: false, error: "Hub is offline" }, status: 200 }));
+      const li = page.locator('[data-need-id="ny-free"]');
+      const fold = li.locator(".shell-v2-right-fold");
+      assert.equal(await fold.getAttribute("aria-expanded"), "false");
+      assert.equal(await li.locator("textarea").count(), 0, "folded: no textarea");
+      await fold.click();
+      const box = li.getByRole("textbox");
+      await box.fill("Aurora");
+      await li.getByRole("button", { name: "Send" }).click();
+      await li.getByRole("alert").waitFor();
+      await fold.click();
+      assert.equal(await li.locator("textarea").count(), 0, "folded: no textarea");
+      assert.equal(await li.getByRole("button", { name: "Send" }).count(), 0, "folded: no Send");
+      assert.equal(await li.getByRole("alert").count(), 0, "folded: no error");
+      await fold.click();
+      assert.equal(await li.getByRole("textbox").inputValue(), "Aurora", "draft kept");
+    });
+
+    await t.test("R5 L1: focus returns to the textarea after a failed reply and lands on the first new row after N more", async () => {
+      const page = await open(openPage, baseUrl, { items: [free, ...mk(6)], viewport: { width: 1440, height: 900 } });
+      await page.route("**/__vibesquad/decisions/answer", route => route.fulfill({ json: { ok: false, error: "Hub is offline" } }));
+      const li = page.locator('[data-need-id="ny-free"]');
+      await li.locator(".shell-v2-right-fold").click();
+      await li.getByRole("textbox").fill("Aurora");
+      await li.getByRole("button", { name: "Send" }).click();
+      await li.getByRole("alert").waitFor();
+      await page.waitForFunction(() => document.activeElement?.tagName === "TEXTAREA");
+      await page.reload();
+      await page.locator('[data-need-id="ny-fix-0"]').waitFor();
+      await page.getByRole("button", { name: /^\d+ more$/ }).click();
+      await page.waitForFunction(() => { const li = document.activeElement?.closest("[data-need-id]"); return !!li && [...li.parentElement.children].indexOf(li) === 5; });
+      assert.notEqual(await page.evaluate(() => document.activeElement?.tagName), "BODY");
+    });
+
+    await t.test("R5 minor: one '+N more' click shows every decision (no second pill); folded titles clamp to 2 lines with a tooltip", async () => {
+      const items = mk(12).map((it, i) => ({ ...it, ask: `Approve the redesigned cockpit layout slice number ${i} for the release lane tonight` }));
+      const page = await open(openPage, baseUrl, { items, viewport: { width: 1280, height: 800 } });
+      const pill = page.getByTestId("needs-you-more-below");
+      await pill.waitFor();
+      await pill.click();
+      await page.waitForTimeout(400);
+      assert.equal(await page.locator('[data-need-id^="ny-fix-"]').count(), 12, "all decisions rendered after one click");
+      await page.waitForFunction(() => (() => { const li = document.activeElement?.closest("[data-need-id]"); return !!li && [...li.parentElement.children].indexOf(li) === 5; }));
+      assert.equal(await page.getByRole("button", { name: /^\d+ more$/ }).count(), 0, "no second N more link");
+      const info = await page.locator(".shell-v2-right-fold").first().evaluate(e => { const t = e.querySelector(".shell-v2-right-fold-text"); const lh = parseFloat(getComputedStyle(t).lineHeight) || 18; return { title: e.title, h: t.clientHeight, lh }; });
+      assert.match(info.title, /number 0 for the release lane tonight/);
+      assert.ok(info.h <= info.lh * 2 + 2, `folded title at most 2 lines (${info.h}px)`);
+      if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/build-1280x800-dark-12-decisions.png` });
     });
 
     await t.test("UX minor: same-prefix gate tiles show a distinguishing part (3 lines) and keep the full title as a tooltip", async () => {

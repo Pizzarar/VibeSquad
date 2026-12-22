@@ -79,6 +79,8 @@ function DecisionRow({ item, defaultOpen, reveal }: { item: DecisionItem; defaul
   const [error, setError] = useState("");
   const [proposalId, setProposalId] = useState<string | null>(null);
   const [reply, setReply] = useState("");
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const restoreFocus = useRef<HTMLElement | null>(null);
   const hasChoices = hasDecisionOptions(item);
   // Hide blank options but keep each one's ORIGINAL index: the server resolves `alt:N` against the unfiltered array.
   const alts = hasChoices ? (item.alts ?? []).map((alt, index) => ({ alt, index })).filter(o => o.alt.trim()) : [];
@@ -98,6 +100,8 @@ function DecisionRow({ item, defaultOpen, reveal }: { item: DecisionItem; defaul
     }
     if (pendingAnswers.has(item.id)) return false;
     pendingAnswers.add(item.id);
+    const active = document.activeElement;
+    restoreFocus.current = active instanceof HTMLElement && row.current?.contains(active) ? active : null;
     setSending(true);
     setError("");
     try {
@@ -114,6 +118,14 @@ function DecisionRow({ item, defaultOpen, reveal }: { item: DecisionItem; defaul
       setSending(false);
     }
   }
+
+  // A failed send disables the focused control; once it is enabled again, focus returns to the textarea (free text) or the answer that was tried.
+  useEffect(() => {
+    if (sending || !error) return;
+    const target = textarea.current ?? restoreFocus.current;
+    restoreFocus.current = null;
+    if (target?.isConnected && !target.hasAttribute("disabled")) target.focus({ preventScroll: true });
+  }, [sending, error]);
 
   return (
     <li ref={row} className="shell-v2-right-decision" aria-busy={sending} data-folded={folded || undefined} data-need-id={item.id}>
@@ -133,18 +145,18 @@ function DecisionRow({ item, defaultOpen, reveal }: { item: DecisionItem; defaul
         )}
         {!lean && alts.length === 0 && !freeText && <a href="?view=decisions">Open Decision Desk</a>}
       </div>
-      {freeText && <form className="shell-v2-right-reply" onSubmit={event => {
+      {freeText && !folded && <form className="shell-v2-right-reply" onSubmit={event => {
         event.preventDefault();
         const text = reply.trim();
         if (text && !sending) void choose({ choice: "reply", text }, "").then(ok => { if (ok) setReply(""); });
       }}>
-        <textarea aria-label={`Answer: ${item.ask}`} rows={2} value={reply} disabled={sending} placeholder="Type your answer"
+        <textarea ref={textarea} aria-label={`Answer: ${item.ask}`} rows={2} value={reply} disabled={sending} placeholder="Type your answer"
           onChange={event => setReply(event.target.value)} />
         <button type="submit" disabled={sending || !reply.trim()}>Send</button>
       </form>}
-      {proposalId && <ChatProposalApplyCard key={proposalId} teamId={item.squad} proposalId={proposalId}
+      {!folded && proposalId && <ChatProposalApplyCard key={proposalId} teamId={item.squad} proposalId={proposalId}
         onDismiss={() => setProposalId(null)} />}
-      {error && <p role="alert" className="shell-v2-right-error">{error}</p>}
+      {!folded && error && <p role="alert" className="shell-v2-right-error">{error}</p>}
     </li>
   );
 }
@@ -291,6 +303,12 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
   const decisionCount = openChatOffers.length + decisions.length + extraNeeds.length;
   const showNeeds = needsOpen ?? decisionCount > 0;
   const [showAll, setShowAll] = useState(false);
+  const focusNew = useRef<string | null>(null);
+  // One click reveals every decision past the limit and moves focus to the first newly shown row.
+  const revealAll = useCallback((firstNewId: string | undefined) => {
+    focusNew.current = firstNewId ?? null;
+    setShowAll(true);
+  }, []);
   const shownDecisions = showAll ? decisions : decisions.slice(0, RIGHT_STACK_DECISION_LIMIT);
   const moreDecisions = decisions.length - shownDecisions.length;
   const [openRows, setOpenRows] = useState<ReadonlySet<string>>(new Set());
@@ -336,6 +354,15 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
     window.addEventListener(RAIL_REVEAL_EVENT, onReveal);
     return () => window.removeEventListener(RAIL_REVEAL_EVENT, onReveal);
   }, []);
+
+  useEffect(() => {
+    const id = focusNew.current;
+    if (!id || !showAll) return;
+    focusNew.current = null;
+    const row = [...(stack.current?.querySelectorAll<HTMLElement>("[data-need-id]") ?? [])].find(el => el.dataset.needId === id);
+    scrollRowIntoList(row ?? null);
+    row?.querySelector<HTMLElement>(".shell-v2-right-fold, .shell-v2-right-need-open")?.focus({ preventScroll: true });
+  }, [showAll]);
 
   // "+N more": the rows the list's scroll area cuts off at its lower edge.
   useEffect(() => {
@@ -399,11 +426,14 @@ export function ShellV2RightStack({ projectId, onOpenLane, onSuccessor }: {
                 {shownDecisions.map(item => <DecisionRow key={item.id} item={item} defaultOpen={decisionCount === 1} reveal={reveal} />)}
                 {extraNeeds.map(need => <ExtraNeedRow key={need.id} need={need} reveal={reveal} onOpen={openExtraNeed} />)}
               </ul>
-              {moreDecisions > 0 && <p><button type="button" className="shell-v2-right-show-more" onClick={() => setShowAll(true)}>{moreDecisions} more</button></p>}
+              {moreDecisions > 0 && <p><button type="button" className="shell-v2-right-show-more" onClick={() => revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id)}>{moreDecisions} more</button></p>}
             </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
           </div>
           {showNeeds && below > 0 && <button type="button" className="shell-v2-right-more-below" data-testid="needs-you-more-below"
-            onClick={() => listBody.current?.scrollBy({ top: Math.max(40, listBody.current.clientHeight - 24), behavior: "smooth" })}>
+            onClick={() => {
+              if (moreDecisions > 0) return revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id);
+              listBody.current?.scrollBy({ top: Math.max(40, listBody.current.clientHeight - 24), behavior: "smooth" });
+            }}>
             +{below} more <span aria-hidden="true">↓</span></button>}
         </section>}
         <BugsHitsPanel key={projectId} projectId={projectId} decisionOpen={decisionOpen} openBugs={bugs && view && (

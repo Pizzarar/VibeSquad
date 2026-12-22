@@ -288,7 +288,7 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
     overscroll-behavior: contain;
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) {
-    max-height: max(92px, calc(20dvh - 88px)); /* three folded rows at 1440x900, more as the window grows */
+    max-height: max(160px, calc(20dvh - 20px)); /* three folded rows (two lines each) at 1440x900, more as the window grows */
   }
   .shell-v2-cockpit-grid .shell-v2-right-decision[data-folded]:not(.shell-v2-right-chat-decision) { padding-block: 4px; }
   .shell-v2-cockpit-grid .shell-v2-right-chat-decision[data-folded] > h3 { padding-block: 4px; }
@@ -299,8 +299,8 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]):not(.shell-v2-right-chat-decision) { padding-block: 6px; }
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions { gap: 3px; margin-top: 4px; }
   .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-prompts { display: none; }
-  /* The reason keeps its first three lines (the full text is its tooltip) so the answers below it fit. */
-  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-reason { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; font-size: 0.85em; line-height: 1.3; margin-top: 2px; }
+  /* An open decision's reason is shown in full (it is what the answer changes); the transcript floor gives way before it clips. */
+  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-reason { font-size: 0.85em; line-height: 1.3; margin-top: 2px; }
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice { min-height: 24px; padding-block: 2px; }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"][data-expanded] > .shell-v2-right-disclosure-body:not([hidden]) {
     max-height: 52dvh;
@@ -358,13 +358,13 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 }
 .shell-v2-right-chat-decision > h3, .shell-v2-right-decision[data-folded] > h3 { margin: 0; }
 .shell-v2-right-chat-decision > h3 { padding: 8px; }
-.shell-v2-right-decision[data-folded] > :is(.shell-v2-right-reason, .shell-v2-right-actions, .decision-card) { display: none; }
+.shell-v2-right-decision[data-folded] > :is(.shell-v2-right-reason, .shell-v2-right-actions, .shell-v2-right-reply, .shell-v2-right-error, .decision-card) { display: none; }
 .shell-v2-right-chat-decision .dc-summary { display: none; }
 .shell-v2-right-fold:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
-/* A folded row is one line: long asks end in an ellipsis (the full ask is the button's title and shows once the row opens). */
+/* A folded row is at most two lines (so titles sharing a prefix still differ): long asks end in an ellipsis (the full ask is the button's title and shows once the row opens). */
 .shell-v2-right-fold-text { min-width: 0; }
-.shell-v2-right-decision[data-folded] .shell-v2-right-fold-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shell-v2-right-decision[data-folded] .shell-v2-right-fold-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 .shell-v2-right-chevron { flex: none; }
 /* At the narrower rail widths "directing N lanes" would be cut to a stub; it stays as the tooltip on the Overlord title. */
 @media (min-width: 1091px) and (max-width: 1599px) {
