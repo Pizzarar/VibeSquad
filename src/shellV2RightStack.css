@@ -184,9 +184,10 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
     grid-template-rows: auto auto auto minmax(0, 1fr) auto;
   }
 }
-@media (min-width: 1600px) {
+@media (min-width: 1091px) {
   html[data-vibe="boring"] .boring-app[data-shell="v2"] {
-    --shell-v2-right-width: 364px;
+    /* One Chat rail: about a fifth of the window (same default as the cockpit grid). */
+    --shell-v2-right-width: max(260px, 22%);
   }
   html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) {
     grid-template: auto auto minmax(0, 1fr) / 310px minmax(0, 1fr) var(--shell-v2-right-width);

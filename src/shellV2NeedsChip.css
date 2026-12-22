@@ -44,3 +44,6 @@ html[data-vibe="boring"] .shell-v2-workspace[data-no-needs] > .shell-v2-station-
 html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace[data-no-needs] {
   grid-template-columns: minmax(0, 1fr);
 }
+html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace:not([data-no-needs]) {
+  grid-template-columns: minmax(0, 1fr);
+}

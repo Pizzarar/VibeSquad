@@ -63,11 +63,6 @@
   }
 }
 
-@media (min-width: 1091px) and (max-width: 1599px) {
-  .boring-app > .shell-v2-right-stack .shell-v2-right-chat {
-    max-height: 300px;
-  }
-}
 
 html[data-vibe="boring"] .shell-v2-right-chat > .drawer {
   flex: 1;
@@ -85,14 +80,16 @@ html[data-vibe="boring"] .shell-v2-right-chat .timeline {
 }
 
 @media (min-width: 1091px) {
-  .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])),
-  .shell-v2-cockpit-grid .shell-v2-right-chat,
-  html[data-vibe="boring"] .shell-v2-cockpit-grid .shell-v2-right-chat > .drawer > .drawer-shell,
-  html[data-vibe="boring"] .shell-v2-cockpit-grid .shell-v2-right-chat .timeline {
+  /* One Chat fills the rail to the bottom on every Shell v2 page (cockpit grid and lane/worker pages). */
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > .shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])),
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-chat,
+  html[data-vibe="boring"] :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-chat > .drawer > .drawer-shell,
+  html[data-vibe="boring"] :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-chat .timeline {
     flex: 1 1 auto;
+    max-height: none;
   }
 
-  html[data-vibe="boring"] .shell-v2-cockpit-grid .shell-v2-right-chat .timeline {
+  html[data-vibe="boring"] :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-chat .timeline {
     justify-content: safe flex-end;
   }
 }
