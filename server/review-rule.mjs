@@ -31,15 +31,19 @@ export function familyOfRoute(route) {
 
 // A quota route can have more than one Review lineage. The scalar
 // familyOfRoute is only the compatibility view for single-family callers.
-export function reviewFamiliesOfRoute(pool, ladder = DEFAULT_TIER_LADDER, tier, role = "review") {
-  const rungs = ladder[pool] ?? {};
+export function reviewFamiliesOfRoute(pool, ladder = DEFAULT_TIER_LADDER, tier, role = "review", routingModes) {
+  const rungs = ladder?.[pool] ?? {};
   const tiers = tier ? [tier] : Object.keys(rungs);
-  return [...new Set(tiers.flatMap(t => roleRungs(pool, t, role, rungs[t])
+  return [...new Set(tiers.flatMap(t => roleRungs(pool, t, role, rungs[t], routingModes ? { routingModes } : undefined)
     .map(c => familyOfProviderModel(pool, c.model))).filter(Boolean))];
 }
 
-export function crossCapFamilies(family, tier) {
-  return REVIEW_CHAIN.filter(pool => reviewFamiliesOfRoute(pool, DEFAULT_TIER_LADDER, tier).some(f => f !== family));
+// idea-3379/3369 (@bug): judged for the spawn's own role, ladder and routing modes. A route with no active rung for that role
+// and tier (UX Review on grok-sub or opencode-go, a manual-only or removed rung) is not "an independent reviewer that is up",
+// so it never blocks the binding same-family review. Defaults (role review, registry chain and ladder) keep the old answer.
+export function crossCapFamilies(family, tier, { role = "review", chain, ladder = DEFAULT_TIER_LADDER, routingModes } = {}) {
+  const pools = Array.isArray(chain) && chain.length ? chain : (ROLE_PROVIDER_CHAINS[role] ?? REVIEW_CHAIN);
+  return [...new Set(pools)].filter(pool => reviewFamiliesOfRoute(pool, ladder, tier, role, routingModes).some(f => f !== family));
 }
 
 /** Only active Review fits count. A provider may have rungs for other roles only. */
