@@ -1,0 +1,87 @@
+/* U7 K3 (@art): shell-v2 weird layer. Decoration only: aria-hidden, no pointer events, never under text.
+   Plain mode (html[data-plain="1"]) hides all of it; slot boxes keep their size so nothing moves. */
+
+html[data-vibe="boring"] {
+  --w-panel:#211639;
+  --w-violet:#9b72e8;
+  --w-titlebar:image-set(url("/ui/shell-v2/chrome-titlebar-dark.png") 1x, url("/ui/shell-v2/chrome-titlebar-dark@2x.png") 2x);
+  --w-pole:image-set(url("/ui/shell-v2/chrome-pole-dark.png") 1x, url("/ui/shell-v2/chrome-pole-dark@2x.png") 2x);
+  --w-pole-ny:image-set(url("/ui/shell-v2/chrome-pole-needs-you-dark.png") 1x, url("/ui/shell-v2/chrome-pole-needs-you-dark@2x.png") 2x);
+  --w-stamp-promised:url("/ui/shell-v2/stamp-promised-dark.png");
+  --w-stamp-held:url("/ui/shell-v2/stamp-held-dark.png");
+  --w-stamp-cross-checked:url("/ui/shell-v2/stamp-cross-checked-dark.png");
+  --w-vignette-door:image-set(url("/ui/shell-v2/vignette-door-dark.png") 1x, url("/ui/shell-v2/vignette-door-dark@2x.png") 2x);
+  --w-vignette-mall:image-set(url("/ui/shell-v2/vignette-mall-dark.png") 1x, url("/ui/shell-v2/vignette-mall-dark@2x.png") 2x);
+  --w-statbar-track:image-set(url("/ui/shell-v2/statbar-track-dark.png") 1x, url("/ui/shell-v2/statbar-track-dark@2x.png") 2x);
+  --w-statbar-fill:image-set(url("/ui/shell-v2/statbar-fill-dark.png") 1x, url("/ui/shell-v2/statbar-fill-dark@2x.png") 2x);
+  --w-statbar-warm:image-set(url("/ui/shell-v2/statbar-fill-warm-dark.png") 1x, url("/ui/shell-v2/statbar-fill-warm-dark@2x.png") 2x);
+}
+
+html[data-vibe="boring"][data-theme="light"] {
+  --w-panel:#f5e6ef;
+  --w-violet:#9a7fe0;
+  --w-titlebar:image-set(url("/ui/shell-v2/chrome-titlebar-light.png") 1x, url("/ui/shell-v2/chrome-titlebar-light@2x.png") 2x);
+  --w-pole:image-set(url("/ui/shell-v2/chrome-pole-light.png") 1x, url("/ui/shell-v2/chrome-pole-light@2x.png") 2x);
+  --w-pole-ny:image-set(url("/ui/shell-v2/chrome-pole-needs-you-light.png") 1x, url("/ui/shell-v2/chrome-pole-needs-you-light@2x.png") 2x);
+  --w-stamp-promised:url("/ui/shell-v2/stamp-promised-light.png");
+  --w-stamp-held:url("/ui/shell-v2/stamp-held-light.png");
+  --w-stamp-cross-checked:url("/ui/shell-v2/stamp-cross-checked-light.png");
+  --w-vignette-door:image-set(url("/ui/shell-v2/vignette-door-light.png") 1x, url("/ui/shell-v2/vignette-door-light@2x.png") 2x);
+  --w-vignette-mall:image-set(url("/ui/shell-v2/vignette-mall-light.png") 1x, url("/ui/shell-v2/vignette-mall-light@2x.png") 2x);
+  --w-statbar-track:image-set(url("/ui/shell-v2/statbar-track-light.png") 1x, url("/ui/shell-v2/statbar-track-light@2x.png") 2x);
+  --w-statbar-fill:image-set(url("/ui/shell-v2/statbar-fill-light.png") 1x, url("/ui/shell-v2/statbar-fill-light@2x.png") 2x);
+  --w-statbar-warm:image-set(url("/ui/shell-v2/statbar-fill-warm-light.png") 1x, url("/ui/shell-v2/statbar-fill-warm-light@2x.png") 2x);
+}
+
+html[data-vibe="boring"] [data-weird-slot] { image-rendering: pixelated; background-repeat: no-repeat; }
+
+/* Chrome strip: dither titlebar tile on a transparent base. Neutral = PANEL, needs-you = VIOLET. */
+html[data-vibe="boring"] [data-weird-slot="chrome"] {
+  background-color: var(--w-panel);
+  background-image: var(--w-titlebar);
+  background-repeat: repeat-x;
+  background-size: 4px 3px;
+  background-position: 0 3px;
+}
+html[data-vibe="boring"] [data-weird-slot="chrome"][data-state="needs-you"] { background-color: var(--w-violet); }
+/* Barber pole on active slots: repeat the STATIC 8x3 tile and shift it 4px (one loop) in 4 steps. Not the 32px strip. */
+html[data-vibe="boring"] [data-weird-slot="chrome"][data-active] {
+  background-image: var(--w-pole);
+  background-size: 8px 3px;
+  animation: shell-v2-pole 1.33s steps(4) infinite;
+}
+html[data-vibe="boring"] [data-weird-slot="chrome"][data-active][data-state="needs-you"] { background-image: var(--w-pole-ny); }
+@keyframes shell-v2-pole { to { background-position: 4px 3px; } }
+
+/* Stamps 72x20, 1x only. */
+html[data-vibe="boring"] [data-weird-slot="stamp"] { background-position: center; }
+html[data-vibe="boring"] [data-weird-slot="stamp"][data-stamp="promised"] { background-image: var(--w-stamp-promised); }
+html[data-vibe="boring"] [data-weird-slot="stamp"][data-stamp="held"] { background-image: var(--w-stamp-held); }
+html[data-vibe="boring"] [data-weird-slot="stamp"][data-stamp="cross-checked"] { background-image: var(--w-stamp-cross-checked); }
+
+/* Vignettes: 80x60 art shown at 160x120 (2x via the @2x file). */
+html[data-vibe="boring"] [data-weird-slot="vignette"] { background-size: 160px 120px; background-position: center bottom; background-image: var(--w-vignette-door); }
+html[data-vibe="boring"] [data-weird-slot="vignette"][data-vignette="mall"] { background-image: var(--w-vignette-mall); }
+
+/* Stat bar (mounted by @mod U5 in the Cast drawer): track tile, fill tile on top. */
+html[data-vibe="boring"] .shell-v2-statbar { display: block; height: 8px; background: var(--w-statbar-track) repeat-x; background-size: 4px 4px; background-position: 0 2px; image-rendering: pixelated; pointer-events: none; }
+html[data-vibe="boring"] .shell-v2-statbar > i { display: block; height: 100%; background: var(--w-statbar-fill) repeat-x; background-size: 4px 4px; background-position: 0 2px; }
+html[data-vibe="boring"] .shell-v2-statbar[data-warm] > i { background-image: var(--w-statbar-warm); }
+
+/* Mascot: both modes rendered, the active theme shown. */
+html[data-vibe="boring"] .shell-v2-slot-mascot { position: relative; }
+html[data-vibe="boring"] .shell-v2-mascot-mode { position: absolute; inset: 0; display: none; }
+html[data-vibe="boring"]:not([data-theme="light"]) .shell-v2-mascot-mode[data-mode="dark"],
+html[data-vibe="boring"][data-theme="light"] .shell-v2-mascot-mode[data-mode="light"] { display: block; }
+html[data-vibe="boring"] .shell-v2-weird-img { position: absolute; inset: 0; width: 40px; height: 40px; max-width: none; image-rendering: pixelated; pointer-events: none; }
+html[data-vibe="boring"] .shell-v2-mascot-overlay { inset: auto; }
+html[data-vibe="boring"] .shell-v2-slot-mascot-more-text { color: var(--text-2, var(--text-1)); }
+
+/* Plain: no art at all (backgrounds and children). */
+html[data-plain="1"] [data-weird-slot] { background-image: none !important; animation: none !important; }
+html[data-plain="1"] .shell-v2-statbar, html[data-plain="1"] .shell-v2-statbar > i { background-image: none !important; }
+
+/* Reduced motion: static (pole frame 0). */
+@media (prefers-reduced-motion: reduce) {
+  html[data-vibe="boring"] [data-weird-slot] { animation: none !important; }
+}

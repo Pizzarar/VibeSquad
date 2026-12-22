@@ -23,6 +23,8 @@ import {
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
 import "./boringShellV2.css";
+import "./shellV2Weird.css";
+import { PlainToggle } from "./ShellV2Weird";
 import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
 import { projectRailItems } from "./shellV2ProjectRailLogic";
@@ -420,6 +422,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     {onCockpit && <button type="button" onClick={onCockpit}>Back to Cockpit</button>}
     {!(cockpit && project) && <button type="button" className="shell-v2-link" onClick={onSettings}>Settings</button>}
     {!cockpit && classic}
+    {!cockpit && <PlainToggle />}
   </header>;
   const navigate = cockpit && <details className="shell-v2-cockpit-menu" onKeyDown={event => {
     if (event.key !== "Escape" || event.defaultPrevented || !event.currentTarget.open) return;
@@ -429,6 +432,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   }}>
     <summary>Navigate</summary>
     <div>
+      <PlainToggle />
       {cockpit.navigation}
       {controllerFlip}
       {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="menu" />}
