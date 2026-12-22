@@ -144,10 +144,11 @@ function applySnapSafeTmpdir(exe = findBrowser()) {
  */
 export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTmpdir = applySnapSafeTmpdir } = {}) {
   if (!exe || !mod?.chromium || typeof mod.chromium.launch !== "function") return mod;
-  // idea-3277: plain chromium.launch() callers take a browser slot too; it frees when the browser disconnects.
+  // idea-3277: plain chromium.launch() callers occupy a browser slot when one is free (frees when the browser disconnects) so
+  // withBrowserSession queuers see them, but never wait: their launch sits inside the caller's own step/hook deadline.
   const withSlot = async (launch) => {
     if (slotAlreadyHeld()) return launch();
-    const slot = await acquireBrowserSlot();
+    const slot = await acquireBrowserSlot({ waitMs: 0 });
     try {
       const b = await launch();
       if (typeof b?.on === "function") b.on("disconnected", () => slot.release());

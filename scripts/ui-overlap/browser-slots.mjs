@@ -76,7 +76,7 @@ export async function acquireBrowserSlot({ env = process.env, waitMs = BROWSER_S
         }
       } catch { return noop; }
     }
-    if (signal?.aborted || Date.now() - start > waitMs) return noop;
+    if (signal?.aborted || Date.now() - start >= waitMs) return noop;
     await new Promise((r) => setTimeout(r, pollMs + Math.floor(Math.random() * pollMs)));
   }
 }
