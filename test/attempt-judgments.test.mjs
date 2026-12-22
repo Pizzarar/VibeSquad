@@ -70,3 +70,11 @@ test("owner correction reuses proposals.recordCorrection and mirrors it", async 
   assert.equal(record.workId, "prop-1");
   assert.equal(JSON.parse(readFileSync(judgmentsFile("p", h), "utf8")).judgments.length, 1);
 });
+
+test("a judgment store failure leaves the proposal without the correction", async () => {
+  const h = home();
+  writeFileSync(join(h, "judgments"), "not a dir");
+  const proposal = { id: "prop-2", revision: 1, targetSha: "deadbeef2" };
+  await assert.rejects(recordProposalCorrectionJudgment("p", proposal, "nope", { home: h }));
+  assert.equal(proposal.corrections, undefined);
+});

@@ -48,6 +48,8 @@ export function listJudgments(project, { workId, home } = {}) {
 
 /** Owner correction on a proposal: the proposals.recordCorrection path, mirrored here as an owner-correction judgment. */
 export async function recordProposalCorrectionJudgment(project, proposal, text, { workId, buildSha, by = "owner", home, ts = new Date().toISOString() } = {}) {
+  // Store write first: if it throws, the in-memory proposal stays untouched.
+  const result = await recordJudgment(project, { kind: "owner-correction", workId: workId ?? proposal.id, buildSha: buildSha ?? proposal.targetSha, reason: text, by, at: ts }, { home });
   recordCorrection(proposal, text, ts);
-  return recordJudgment(project, { kind: "owner-correction", workId: workId ?? proposal.id, buildSha: buildSha ?? proposal.targetSha, reason: text, by, at: ts }, { home });
+  return result;
 }
