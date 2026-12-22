@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as grants from "../server/review-override-grants.mjs";
 import { grantRefusal, grantReplyText } from "../server/decisions.mjs";
@@ -135,4 +135,32 @@ test("a card mints at most one grant ever: after consume, expiry or revoke it is
   assert.equal(revokeCardGrants(card3, { team }), 1);
   assert.match(consumeGrant({ team, ref: `grant:${g3.id}`, caller: "rn-a", lane, now }).reason, /revoked/);
   assert.throws(() => mintGrant({ team, lane, caller: "rn-a", cardId: card3, now }), /already issued its one grant/);
+});
+
+test("Sol r3 L1: a symlinked Squad dir, grants root or marker refuses the marker write and mints nothing", () => {
+  const now = Date.now();
+  const outside = join(home, "l1-outside");
+  mkdirSync(outside, { recursive: true });
+  // A symlinked Squad dir under the grants root.
+  const t2 = "l1-squad";
+  mkdirSync(join(home, "override-grants"), { recursive: true });
+  rmSync(join(home, "override-grants", t2), { recursive: true, force: true });
+  symlinkSync(outside, join(home, "override-grants", t2));
+  assert.throws(() => mintGrant({ team: t2, lane, caller: "rn-a", cardId: nextCard(), now }), { code: "GRANT_DIR_UNSAFE" });
+  assert.deepEqual(readdirSync(outside), []);
+  // A symlinked marker file (planted in a real Squad dir) is not followed.
+  const cardId = nextCard();
+  mkdirSync(dir, { recursive: true });
+  symlinkSync(join(outside, "planted.json"), join(dir, `card-${cardId}.json`));
+  assert.throws(() => mintGrant({ team, lane, caller: "rn-a", cardId, now }));
+  assert.deepEqual(readdirSync(outside), []);
+  // A symlinked grants root.
+  const home2 = join(home, "l1-home");
+  mkdirSync(home2, { recursive: true });
+  rmSync(join(home2, "override-grants"), { recursive: true, force: true });
+  symlinkSync(outside, join(home2, "override-grants"));
+  assert.throws(() => mintGrant({ team, lane, caller: "rn-a", cardId: nextCard(), now, homeDir: home2 }), { code: "GRANT_DIR_UNSAFE" });
+  assert.deepEqual(readdirSync(outside), []);
+  assert.equal(grants._liveGrantsForTest().filter((g) => g.team === t2).length, 0);
+  rmSync(join(dir, `card-${cardId}.json`), { force: true });
 });

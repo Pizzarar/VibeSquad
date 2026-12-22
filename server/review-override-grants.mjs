@@ -10,7 +10,7 @@
 // can create, extend or rebind one. Redeem checks only the Map. A server restart drops every live grant: fail closed (the
 // lane asks again, the owner clicks again on the new card).
 //  - The per-card ledger <VIBESQUAD_HOME>/override-grants/<team>/card-<cardId>.json is only a "this card already minted"
-//    marker (created with flag "wx", never pruned) that blocks a second grant for the same card, even across a restart.
+//    marker (created O_CREAT|O_EXCL|O_NOFOLLOW under symlink-free dirs, never pruned) that blocks a second grant for the same card, even across a restart.
 //    It carries no authority: deleting it can only allow a re-mint, which still needs an owner click on an open, verified
 //    card; writing it can only refuse a mint. Its content is never read for redeem.
 //  - Single use: consume deletes the id from the Map synchronously, so of two overlapping spawns exactly one wins.
@@ -18,7 +18,7 @@
 //    delivery), so no live grant outlives its open card.
 //  - The id is 128 random bits (randomBytes), never a timestamp.
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsc, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -36,8 +36,18 @@ const live = new Map();
 const used = new Map();
 
 const vsHome = (homeDir) => homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+const grantsRoot = (homeDir) => join(vsHome(homeDir), "override-grants");
 /** The card-marker root for one Squad: <VIBESQUAD_HOME>/override-grants/<team>. */
-export const grantDir = (team, homeDir) => join(vsHome(homeDir), "override-grants", String(team || "vibesquad").replace(SAFE_SEGMENT, "_"));
+export const grantDir = (team, homeDir) => join(grantsRoot(homeDir), String(team || "vibesquad").replace(SAFE_SEGMENT, "_"));
+
+/** Sol r3 L1: a real directory (not a symlink) at `p`, created 0700 if missing; throws GRANT_DIR_UNSAFE otherwise. */
+function realDir(p, { recursive = false } = {}) {
+  try { mkdirSync(p, { recursive, mode: 0o700 }); } catch (e) { if (e?.code !== "EEXIST") throw e; }
+  const st = lstatSync(p);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw Object.assign(new Error(`override-grants path ${p} is a symlink or not a directory; refusing to write a card marker`), { code: "GRANT_DIR_UNSAFE" });
+  }
+}
 const ledgerFile = (dir, cardId) => join(dir, `card-${cardId}.json`);
 
 /** `grant:<id>` -> id, or "" when the ref is not a well-formed grant ref. */
@@ -86,7 +96,10 @@ export function mintGrant({ team, lane, caller, cardId, issuer = "owner", now = 
   }
   const spent = () => Object.assign(new Error("this card already issued its one grant (used, expired or revoked); have the lane ask again"), { code: "GRANT_CARD_SPENT" });
   const dir = grantDir(team, homeDir);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // Sol r3 L1: every component under the grants root (the root itself, the Squad dir) must be a real directory, and the
+  // marker opens O_NOFOLLOW|O_CREAT|O_EXCL, so no symlink redirects the write outside the root.
+  realDir(grantsRoot(homeDir), { recursive: true });
+  realDir(dir);
   const id = randomBytes(16).toString("hex");
   const grant = Object.freeze({
     id, team: String(team), lane: String(lane), caller: String(caller), cardId: String(cardId), issuer: String(issuer),
@@ -94,7 +107,8 @@ export function mintGrant({ team, lane, caller, cardId, issuer = "owner", now = 
   });
   try {
     // The marker claims the card before the grant goes live. Informational content only; never read back for authority.
-    writeFileSync(ledgerFile(dir, cardId), JSON.stringify({ cardId: grant.cardId, mintedAt: grant.issuedAt }), { mode: 0o600, flag: "wx" });
+    const fd = openSync(ledgerFile(dir, cardId), fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | fsc.O_NOFOLLOW, 0o600);
+    try { writeSync(fd, JSON.stringify({ cardId: grant.cardId, mintedAt: grant.issuedAt })); } finally { closeSync(fd); }
   } catch (e) {
     if (e?.code === "EEXIST") throw spent();
     throw e;
