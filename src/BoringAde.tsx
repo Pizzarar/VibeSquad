@@ -1459,8 +1459,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const exposure = bannerItems.find(banner => isValidElement<{ className?: string }>(banner)
     && banner.props.className === "exposed-network-banner");
   const squadState: "idle" | "busy" = view && !activeAsleep && (view.running ?? 0) > 0 ? "busy" : "idle";
+  // data-rail-wide: below 1600px a non-cockpit page still stacks the rail under the page (B22a's beside-the-page CSS, unit-bor-b22a-one-rail, is not on this branch),
+  // so a wide hook there opened every panel in the 42dvh bottom row and pushed the composer off-screen at 1280x720. Only the cockpit asks for the 1091px rail.
   return (
-    <div className="boring-app" data-testid="boring-app" data-squad-state={squadState} data-shell={shellV2 ? "v2" : undefined} data-rail-wide={shellV2 ? "1091" : undefined} data-cockpit={cockpit || undefined}>
+    <div className="boring-app" data-testid="boring-app" data-squad-state={squadState} data-shell={shellV2 ? "v2" : undefined} data-rail-wide={shellV2 && cockpit ? "1091" : undefined} data-cockpit={cockpit || undefined}>
       {removingPin && <RemoveTeamDialog pin={removingPin.pin} displayName={removingPin.name} noun="lane" returnTo={removingPin.returnTo} onClose={() => setRemovingPin(null)} />}
       {!cockpit && <BoringStationBar selection={sel} crumbs={crumbs}
         projectCrumb={!opening && !!selView && (mode === "project" || mode === "chat" || mode === "usage")}
