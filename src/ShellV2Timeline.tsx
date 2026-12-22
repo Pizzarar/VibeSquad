@@ -747,7 +747,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
       ? `No Promise cards yet, so the waves below are empty. The project has Board items (${boardSummary})${liveNow ? ", with agents running" : ""}; switch to Board to see it.`
       : "Nothing is active, blocked or coming in this project right now. Promise cards appear here once work is scheduled or proposed.";
   const summary = selectedCard
-    ? `${selectedCard.title} is ${gate.known ? "" : "last known: "}${selectedCard.blocked ? "blocked" : shownLabel(selectedCard, true).toLowerCase()} in ${selectedCard.wave === "shipped" ? "Shipped" : selectedCard.wave === "now" ? "Now" : selectedCard.wave === "next" ? "Next" : "Later"}${selectedCard.progress === null ? "" : ` at ${selectedCard.progress}%`}. ${cardWaits.some(card => card.wave !== "shipped") ? `Waits on ${cardWaits.filter(card => card.wave !== "shipped").map(card => card.title).join(", ")}.` : cardWaits.length ? "All card prerequisites have shipped." : "No card prerequisites."}`
+    ? `${selectedCard.title} is ${gate.known ? "" : "last known: "}${selectedCard.blocked ? "blocked" : shownLabel(selectedCard, gate.known).toLowerCase()} in ${selectedCard.wave === "shipped" ? "Shipped" : selectedCard.wave === "now" ? "Now" : selectedCard.wave === "next" ? "Next" : "Later"}${selectedCard.progress === null ? "" : ` at ${selectedCard.progress}%`}. ${cardWaits.some(card => card.wave !== "shipped") ? `Waits on ${cardWaits.filter(card => card.wave !== "shipped").map(card => card.title).join(", ")}.` : !gate.known ? "Status unknown: prerequisites not confirmed." : cardWaits.length ? "All card prerequisites have shipped." : "No card prerequisites."}`
     : selectedSpace
       ? `${selectedSpace.name}: ${gate.known ? "" : "last known, "}${spaceCards.filter(card => card.wave === "shipped").length} of ${spaceCards.length} shipped, ${spaceCards.filter(card => ["building", "review"].includes(card.status)).length} in flight, ${spaceCards.filter(card => card.blocked).length} blocked.${selectedSpace.needsYou.length ? ` Needs you: ${selectedSpace.needsYou.join("; ")}.` : ""}`
       : "";
@@ -805,7 +805,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
             {TIMELINE_COLUMNS.map(column => <button type="button" key={column} className="tl-column-head" aria-pressed={focus === column}
               title="Stretch this column" onClick={() => setFocus(current => current === column ? "now" : column)}>
               <b>{column === "shipped" ? "Shipped" : column === "now" ? `Now${model.waveNumber ? ` · Wave ${model.waveNumber}` : ""}` : column === "next" ? "Next" : "Later"}</b>
-              <small>{model.cards.filter(card => card.wave === column).length}</small><span>{focus === column ? "◂▸" : "▸◂"}</span>
+              <small>{gate.known ? model.cards.filter(card => card.wave === column).length : "—"}</small><span>{focus === column ? "◂▸" : "▸◂"}</span>
             </button>)}
           </div>
           <div className="tl-rows">
@@ -835,13 +835,13 @@ export function ShellV2Timeline({ project }: { project: string }) {
             <FactTiles facts={[["Wave", selectedCard.wave], ["Progress", selectedCard.progress === null ? "—" : `${selectedCard.progress}%`],
               ["Spend", selectedCard.cost === null ? "—" : formatUsd(selectedCard.cost)], ["Tokens", selectedCard.tokens === null ? "—" : formatTokens(selectedCard.tokens)]]} />
             {selectedCard.hits.length > 0 && <section className="tl-related"><h3>Issues · {selectedCard.hits.length}</h3>{selectedCard.hits.map(hit => <p className="tl-issue" key={hit.id}>{hit.title}</p>)}</section>}
-            <RelatedCards title="Waits on" cards={cardWaits} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty="Nothing. It can be built on its own." />
-            <RelatedCards title="Unblocks" cards={cardOuts} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty="Nothing is waiting on this." />
+            <RelatedCards title="Waits on" cards={cardWaits} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "Nothing. It can be built on its own." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
+            <RelatedCards title="Unblocks" cards={cardOuts} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "Nothing is waiting on this." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
           </> : selectedSpace ? <>
             <FactTiles facts={[["Cards", spaceCards.length], ["Shipped", gate.known ? spaceCards.filter(card => card.wave === "shipped").length : "—"],
               ["In flight", gate.known ? spaceCards.filter(card => ["building", "review"].includes(card.status)).length : "—"], ["Needs you", selectedSpace.needsCount]]} />
-            <RelatedCards title="Waits on other spaces" cards={spaceWaits} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty="No cross-space prerequisites." />
-            <RelatedCards title="Unblocks other spaces" cards={spaceOuts} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty="No other space is waiting on this one." />
+            <RelatedCards title="Waits on other spaces" cards={spaceWaits} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "No cross-space prerequisites." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
+            <RelatedCards title="Unblocks other spaces" cards={spaceOuts} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "No other space is waiting on this one." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
           </> : <>
             <FactTiles facts={projectFacts} />
             <RelatedCards title="Holding up the most" cards={blockers.slice(0, 5)} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "Nothing is blocked." : <UnknownNote text="Status unknown: cannot tell what is blocked" />} />

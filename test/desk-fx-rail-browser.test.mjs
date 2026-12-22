@@ -103,10 +103,12 @@ test("proposals error copy never says HTTP 200", { skip, timeout: 120_000 }, asy
   });
 });
 
-async function paletteNeverSends(t, { hideStack }) {
+async function paletteNeverSends(t, { hideStack, noChat = false }) {
   const sends = [];
-  const agent = { id: "rn-overlord", title: "Overlord", status: "idle", provider: "codex", cwd: "/workspace/project", labels: { team: "vibesquad", lane: "hub", role: "lead" } };
-  const beta = { id: "rn-beta", title: "Beta Overlord", status: "idle", provider: "codex", cwd: "/workspace/other", labels: { team: "other", lane: "hub", role: "lead" } };
+  // noChat: both agents are plain workers, so no project or hub Overlord and no live lead exists anywhere: resolveRightChatTarget finds no agent.
+  const role = noChat ? "worker" : "lead";
+  const agent = { id: "rn-overlord", title: "Overlord", status: "idle", provider: "codex", cwd: "/workspace/project", labels: { team: "vibesquad", lane: "hub", role } };
+  const beta = { id: "rn-beta", title: "Beta Overlord", status: "idle", provider: "codex", cwd: "/workspace/other", labels: { team: "other", lane: "hub", role } };
   const teams = [{ id: "vibesquad", name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }] }, { id: "other", name: "Other", lanes: [{ id: "hub", name: "Hub", hub: true }] }];
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
@@ -145,10 +147,18 @@ async function paletteNeverSends(t, { hideStack }) {
     if (hideStack) await page.evaluate(() => document.querySelectorAll(".shell-v2-right-stack").forEach(el => el.classList.replace("shell-v2-right-stack", "gone-stack")));
     await input.press("Enter");
     // F13: One Chat is on screen (or the guard stages a draft), so the palette hands the ask to its draft and closes; Send stays explicit.
-    if (hideStack) await palette.getByText(/Nothing was sent/).waitFor();
+    if (hideStack || noChat) await palette.getByText(/Nothing was sent/).waitFor();
     else await palette.waitFor({ state: "hidden" });
     await page.waitForTimeout(900);
     assert.deepEqual(sends, [], "nothing posted");
+    if (noChat) {
+      // No chat to show a draft: the ask stays in the box, nothing is staged, and the note says nothing was sent.
+      assert.equal(await palette.getByText(/No .* chat to draft in here\. Nothing was sent\./).count(), 1);
+      assert.equal(await input.inputValue(), "status please", "the ask stays in the box");
+      const staged = await page.evaluate(() => Object.entries(localStorage).filter(([k, v]) => k.startsWith("vs.draft:") && v.includes("status please")));
+      assert.deepEqual(staged, [], "no draft was staged under any key");
+      return;
+    }
     const drafts = await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith("vs.draft:")));
     const landed = drafts.filter(([, v]) => v.includes("status please"));
     assert.equal(landed.length, 1, `draft text landed once: ${JSON.stringify(drafts)}`);
@@ -160,3 +170,4 @@ async function paletteNeverSends(t, { hideStack }) {
 
 test("palette drafts at 1024 with the rail collapsed and never sends", { skip, timeout: 120_000 }, t => paletteNeverSends(t, { hideStack: false }));
 test("palette fold-on guard (CommandPalette staged-draft branch): cockpit grid present, One Chat stripped from the screen, drafts under the recipient and never sends", { skip, timeout: 120_000 }, t => paletteNeverSends(t, { hideStack: true }));
+test("palette no-chat branch: no chat to draft in, the ask stays in the box with the 'Nothing was sent' note", { skip, timeout: 120_000 }, t => paletteNeverSends(t, { hideStack: false, noChat: true }));

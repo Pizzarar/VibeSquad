@@ -299,6 +299,18 @@ test("unknown gate: more than 3 active rows fold, and the fold never says 'no ag
     assert.doesNotMatch(text, /no agent running/i);
   });
 });
+test("unknown gate: Ask about this prefills last-known wording, never 'no agent confirmed running'", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { sched: "up", link: "none", width: 1440, height: 900, url: BOARD, wait: "timeline-board", work: MANY }, async page => {
+    await page.getByTestId("timeline-board").locator("button.tb-it[data-bucket='active']").first().click();
+    await page.getByRole("button", { name: "Ask about this" }).click();
+    await page.waitForTimeout(600);
+    const drafts = await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith("vs.draft:")).map(([, v]) => v));
+    const text = drafts.join("\n");
+    assert.match(text, /About this Timeline item/, `a draft was staged: ${JSON.stringify(drafts)}`);
+    assert.match(text, /last known/);
+    assert.doesNotMatch(text, /no agent confirmed running/i);
+  });
+});
 test("unknown gate: healthy fold keeps the 'no agent running' count for rows without an agent", { skip, timeout: 90_000 }, async t => {
   await visit(t, { ...HEALTHY, width: 1440, height: 900, url: BOARD, wait: "timeline-board", work: MANY }, async page => {
     assert.match(await page.getByTestId("timeline-board").locator(".tb-fold").first().innerText(), /\+2 more.*no agent running/i);
@@ -318,6 +330,16 @@ test("unknown gate: Waves empty Shipped column says 'Status unknown' under unkno
 test("unknown gate: Waves lens counts and fact tiles show a dash, not zero, under unknown", { skip, timeout: 90_000 }, async t => {
   await visit(t, { sched: "up", link: "none", width: 1440, height: 900, url: BOARD, wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
     const lens = page.locator(".tl-lens:not([data-lens='all']) b");
+    assert.ok(await lens.count() > 0, "lens counts render");
     for (const text of await lens.allInnerTexts()) assert.equal(text.trim(), "—");
+    const heads = page.locator(".tl-column-head small");
+    assert.ok(await heads.count() > 0, "Waves column heads render");
+    for (const text of await heads.allInnerTexts()) assert.equal(text.trim(), "—", "column head counts are dashes, never 0");
+    const facts = page.locator(".tl-fact");
+    assert.ok(await facts.count() > 0, "project fact tiles render");
+    for (const fact of await facts.all()) {
+      const label = (await fact.locator("span").innerText()).trim();
+      if (["Shipped", "Built", "Agents building"].includes(label)) assert.equal((await fact.locator("b").innerText()).trim(), "—", `${label} tile is a dash`);
+    }
   });
 });

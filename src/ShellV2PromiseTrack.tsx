@@ -346,7 +346,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
               {event && <p title={event.text}>{event.text}</p>}
               {pressed && <div className="shell-v2-live-lane-inspector" data-testid="shell-v2-live-lane-inspector">
                 {workerTitles ? <><p>{`Status: ${gate.known ? state : `last known: ${state}`}`}</p><p>{workerTitles}</p></>
-                  : <p>{`Status: ${gate.known ? state : `last known: ${state}`}`}{!leadLabel ? (gate.known ? " · No active lead" : " · no lead known") : ""} · {link === "up" ? "0 workers in flight" : <UnknownNote text="workers: status unknown" />}</p>}
+                  : <p>{`Status: ${gate.known ? state : `last known: ${state}`}`}{!leadLabel ? (gate.known ? " · No active lead" : " · no lead known") : ""} · {gate.known ? "0 workers in flight" : <UnknownNote text="workers: status unknown" />}</p>}
                 {onOpenLane && canOpenLane && !canOpenLane(projectId, laneId) && <button type="button" className="shell-v2-open-lane" data-testid="shell-v2-live-lane-open-disabled" disabled title={noLaneTarget}>Open lane</button>}
                 {onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) && <a className="shell-v2-open-lane" data-testid="shell-v2-live-lane-open"
                   href={slot
