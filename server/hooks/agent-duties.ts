@@ -4900,9 +4900,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           throw spillRefusal(requestedProfileName || "spawn", { [launch.provider]: "model-unavailable" }, "model-unavailable");
         }
+        // idea-3384 (owner rule ny-4313066e): a scheduler Review needs another family only at tierA-security. Below that it
+        // takes the same-family line through the claude-cross check below. An unknown writer or reviewer family always waits.
         if (reqLabels["vs.scheduler-attempt"] && admission.review &&
             (!reviewWriter?.families.length || reviewWriter.unresolved || !finalFam ||
-              reviewWriter.families.includes(finalFam) || admission.possibleFamilies.some((f: string) => reviewWriter!.families.includes(f)))) {
+              (needsIndependent && (reviewWriter.families.includes(finalFam) ||
+                admission.possibleFamilies.some((f: string) => reviewWriter!.families.includes(f)))))) {
           throw Object.assign(new Error("Scheduler requires an independent reviewer"), {
             code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true,
           });

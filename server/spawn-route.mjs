@@ -437,9 +437,9 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
     // B3: the same for ANY writer family with line data (`crossLines`): its own model lines, once every other review-chain
     // family is capped (crossLineBlocker). Writer families are tried in their order; the first refusal names the hint.
     const lineData = crossLines ?? (claudeCross ? { [LEGACY_CROSS_FAMILY]: claudeCross } : null);
-    // The pure ladder probe can describe line eligibility. Scheduler dispatch,
-    // like the final runner hook, always requires independence at Tier A.
-    // idea-3379 (owner rule ny-4313066e): only tierA-security keeps that wait; tierA-invariant takes the same-family line.
+    // The pure ladder probe can describe line eligibility. Studio (scheduler) dispatch, like the final runner hook, waits for
+    // an independent family only at tierA-security (idea-3379/idea-3384, owner rule ny-4313066e); tierA-invariant and lower
+    // take the same-family line.
     if (reviewWaits && lineData && !(studio && normalizeStakes(stakes) === "tierA-security")) {
       let refused = "";
       let refusedFamily = "";
