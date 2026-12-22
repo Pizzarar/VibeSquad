@@ -647,3 +647,33 @@ test("idea-3379 hook: tierA-invariant Claude self-review queues the spot-check; 
     assert.match(floor.refused.message, /independent/i);
   }, allCapped);
 });
+
+// idea-3384 (Grok Bug108 rn-f3a38a6d6702 M1, owner rule ny-4313066e): a studio-scheduler Review (`vs.scheduler-attempt`) follows
+// the same independence rule as any other Review: tierA-invariant takes the same-family line, tierA-security fails closed.
+test("idea-3384 hook: scheduler-attempt Review at tierA-invariant takes the same-family line; tierA-security still refused", async () => {
+  const OPUS = { provider: "claude", model: "claude-opus-5-5" };
+  const allCapped = ["antigravity-cli", "agy-claude", "codex", GROK_SUB_POOL, OPENCODE_GO_POOL];
+  await withHook(OPUS, async ({ create }) => {
+    // The fixture has no studio state, so an admitted attempt stops at the later studio gate (which runs after the
+    // independence + claude-cross checks): reaching it proves the same-family line was granted.
+    for (const stakes of ["tierA-invariant", "normal"]) {
+      const out = await create({}, { profile: "Review", stakes, stakesReason: "lock state machine", "vs.scheduler-attempt": "pending" });
+      assert.ok(out.refused, stakes);
+      assert.notEqual(out.refused.code, "REVIEW_WAITS_WRITER_FAMILY", `${stakes}: ${out.refused.message}`);
+      assert.match(String(out.refused.message), /studio spawn refused/, stakes);
+    }
+    const sec = await create({}, { profile: "Review", stakes: "tierA-security", "vs.scheduler-attempt": "pending" }, { authorized: false });
+    assert.ok(sec.refused, JSON.stringify(sec.config ?? {}));
+    assert.equal(sec.refused.code, "REVIEW_WAITS_WRITER_FAMILY", sec.refused.message);
+    assert.match(sec.refused.message, /independent/i);
+  }, allCapped);
+});
+
+test("idea-3384 hook: scheduler-attempt Review with an unknown writer still waits at normal stakes", async () => {
+  await withHook([], async ({ create }) => {
+    const out = await create({}, { profile: "Review", stakes: "normal", "vs.scheduler-attempt": "pending" }, { authorized: false });
+    assert.ok(out.refused, JSON.stringify(out.config ?? {}));
+    assert.equal(out.refused.code, "REVIEW_WAITS_WRITER_FAMILY", out.refused.message);
+    assert.match(out.refused.message, /writer family unknown|Scheduler requires an independent reviewer/);
+  }, ["antigravity-cli", "agy-claude", "codex", GROK_SUB_POOL, OPENCODE_GO_POOL]);
+});
