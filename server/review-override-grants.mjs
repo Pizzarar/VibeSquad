@@ -14,6 +14,8 @@
 //    It carries no authority: deleting it can only allow a re-mint, which still needs an owner click on an open, verified
 //    card; writing it can only refuse a mint. Its content is never read for redeem.
 //  - Single use: consume deletes the id from the Map synchronously, so of two overlapping spawns exactly one wins.
+//  - Sol r3 M1 (allowlist): a grant redeems only after markGrantDelivered, i.e. its own delivery closed its card; any other
+//    close leaves it pending and unredeemable, whatever the route.
 //  - revokeCardGrants drops a card's live grant (Sol r2 M1: a `/vs-log --closes` close; Sol r2 M2: the asker retired before
 //    delivery), so no live grant outlives its open card.
 //  - The id is 128 random bits (randomBytes), never a timestamp.
@@ -34,6 +36,11 @@ const SAFE_SEGMENT = /[^A-Za-z0-9_-]+/g;
 const live = new Map();
 /** id -> usedAt ms (for the "already used" message only). */
 const used = new Map();
+/** Sol r3 M1 / Bug57 (a): id -> { deliveredAt, closeRef }. Allowlist: a live grant redeems only once its own successful
+ * delivery closed its card (markGrantDelivered, called only by the grant button handler). A grant whose delivery failed stays
+ * pending: if its card then closes any other way (Desk answer, dismiss, `--closes`, an owner chat `you` entry, a future
+ * route), the resend is refused on the closed card, the grant is never marked, and it can never redeem. */
+const delivered = new Map();
 
 const vsHome = (homeDir) => homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
 const grantsRoot = (homeDir) => join(vsHome(homeDir), "override-grants");
@@ -63,7 +70,7 @@ export const isGrantRef = (ref) => String(ref ?? "").trim().startsWith(GRANT_REF
 /** Drops expired live grants and old used ids. Never throws.
  * @param {{ now?: number }} [opts] */
 export function pruneGrants({ now = Date.now() } = {}) {
-  for (const [id, g] of live) if (!(Date.parse(g.expiresAt) > now)) live.delete(id);
+  for (const [id, g] of live) if (!(Date.parse(g.expiresAt) > now)) { live.delete(id); delivered.delete(id); }
   for (const [id, at] of used) if (now - at >= USED_RETENTION_MS) used.delete(id);
 }
 
@@ -123,9 +130,20 @@ export function mintGrant({ team, lane, caller, cardId, issuer = "owner", now = 
 export function revokeCardGrants(cardId, { team } = {}) {
   let n = 0;
   for (const [id, g] of live) {
-    if (g.cardId === String(cardId ?? "") && (team == null || g.team === String(team))) { live.delete(id); n += 1; }
+    if (g.cardId === String(cardId ?? "") && (team == null || g.team === String(team))) { live.delete(id); delivered.delete(id); n += 1; }
   }
   return n;
+}
+
+/**
+ * Marks a live grant delivered: its own answer reached the grantee and closed its card (closeRef = the closing `you` entry,
+ * informational). Only the grant button handler calls this, after a successful delivery. Returns false for no live grant.
+ * @param {string} id
+ * @param {{ closeRef?: string, now?: number }} [opts] */
+export function markGrantDelivered(id, { closeRef = "", now = Date.now() } = {}) {
+  if (!live.has(String(id))) return false;
+  delivered.set(String(id), Object.freeze({ deliveredAt: new Date(now).toISOString(), closeRef: String(closeRef ?? "") }));
+  return true;
 }
 
 /** The live grant for a ref (tests and diagnostics), or null. */
@@ -150,7 +168,9 @@ export function consumeGrant({ team, ref, caller, lane, now = Date.now() } = {})
   if (!(Date.parse(g.expiresAt) > now)) return { ok: false, reason: "grant expired" };
   if (!caller || g.caller !== caller) return { ok: false, reason: `grant is bound to ${g.caller}, not ${caller || "this caller"}` };
   if (!lane || g.lane !== lane) return { ok: false, reason: `grant is bound to lane ${g.lane}, not ${lane || "this lane"}` };
-  live.delete(id); // the single-use gate (sync: no other redeem can interleave)
+  if (!delivered.has(id)) return { ok: false, reason: "grant was never delivered as its card's answer (the card closed another way or the delivery failed); have the lane ask again" };
+  live.delete(id);
+  delivered.delete(id); // the single-use gate (sync: no other redeem can interleave)
   used.set(id, now);
   return { ok: true, grant: g };
 }
@@ -159,6 +179,7 @@ export function consumeGrant({ team, ref, caller, lane, now = Date.now() } = {})
 export function _resetGrantsForTest() {
   live.clear();
   used.clear();
+  delivered.clear();
 }
 
 /** Test hook: the live grants (copies). */

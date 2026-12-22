@@ -12,7 +12,9 @@ const home = process.env.VIBESQUAD_HOME;
 const team = "vibesquad";
 const lane = "bug-chaser";
 const dir = join(home, "override-grants", team);
-const { GRANT_TTL_MS, USED_RETENTION_MS, cardMinted, consumeGrant, grantDir, mintGrant, parseGrantRef, pruneGrants, revokeCardGrants } = grants;
+const { GRANT_TTL_MS, USED_RETENTION_MS, cardMinted, consumeGrant, grantDir, parseGrantRef, pruneGrants, revokeCardGrants } = grants;
+// These unit tests stand in for the button handler: a minted grant is marked delivered (its own answer closed the card).
+const mintGrant = (o) => { const r = grants.mintGrant(o); grants.markGrantDelivered(r.grant.id); return r; };
 const liveIds = () => grants._liveGrantsForTest().map((g) => g.id);
 let card = 0;
 const nextCard = () => `ny-${String(++card).padStart(20, "0")}`;
@@ -163,4 +165,16 @@ test("Sol r3 L1: a symlinked Squad dir, grants root or marker refuses the marker
   assert.deepEqual(readdirSync(outside), []);
   assert.equal(grants._liveGrantsForTest().filter((g) => g.team === t2).length, 0);
   rmSync(join(dir, `card-${cardId}.json`), { force: true });
+});
+
+test("Sol r3 M1 (a): an undelivered grant never redeems and is not burned; delivery makes it redeemable once", () => {
+  const now = Date.now();
+  const { grant } = grants.mintGrant({ team, lane, caller: "rn-a", cardId: nextCard(), now });
+  const ref = `grant:${grant.id}`;
+  assert.match(consumeGrant({ team, ref, caller: "rn-a", lane, now }).reason, /never delivered/);
+  assert.equal(liveIds().includes(grant.id), true, "a refused redeem does not consume");
+  assert.equal(grants.markGrantDelivered("f".repeat(32)), false);
+  assert.equal(grants.markGrantDelivered(grant.id, { closeRef: "x", now }), true);
+  assert.equal(consumeGrant({ team, ref, caller: "rn-a", lane, now }).ok, true);
+  assert.match(consumeGrant({ team, ref, caller: "rn-a", lane, now }).reason, /already used/);
 });

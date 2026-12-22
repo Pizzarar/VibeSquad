@@ -514,7 +514,9 @@ test("r3 M4: roster lookup error fails open with 0 team-log FAILs, but still enf
 const { appendVsLogEntry } = await import("../server/brainstorm.mjs");
 const { answerDecisions, handleDecisionsGrantOverride, logItemId, resetDecisionStateForTest } = await import("../server/decisions.mjs");
 const grantsMod = await import("../server/review-override-grants.mjs");
-const { GRANT_TTL_MS, mintGrant } = grantsMod;
+const { GRANT_TTL_MS } = grantsMod;
+// Direct mints stand in for a delivered grant (the button handler marks it after its own delivery closes the card).
+const mintGrant = (o) => { const r = grantsMod.mintGrant(o); grantsMod.markGrantDelivered(r.grant.id); return r; };
 const { readdirSync } = await import("node:fs");
 const deskTeams = [{ id: team, lanes: [{ id: team }, { id: lane }] }];
 const leadAgent = { id: lead.id, status: "idle", labels: { role: "lead", team, lane } };
@@ -807,6 +809,24 @@ for (const [label, ans] of [["dismiss", { choice: "dismiss" }], ["an ordinary an
     assert.equal(posts.length, 0);
   });
 }
+
+test("Sol r3 M1 (a): an owner chat `you` entry closes the card after a failed delivery; the old grant is refused", async t => {
+  const { posts, spawnReview } = capRig(t, "unit-grant-fail-chat");
+  const id = askOverride();
+  const first = await pressGrant(id, { send: async () => { throw new Error("runner down"); } });
+  assert.equal(first.body.ok, false, JSON.stringify(first.body));
+  const ref = first.body.grant.ref;
+  // The owner answers in chat: a plain `you` entry in the lane (not a Desk answer) closes the card by the log rule.
+  appendVsLogEntry({ teamId: team, laneId: lane, agent: "you", type: "you", text: "no, split it instead" });
+  const again = await pressGrant(id);
+  assert.equal(again.status, 409, JSON.stringify(again.body));
+  await assert.rejects(() => spawnReview({ overrideAuthRef: ref }), err => {
+    assert.equal(err.code, "REVIEW_ROUND_CAP");
+    assert.match(err.message, /never delivered/);
+    return true;
+  });
+  assert.equal(posts.length, 0);
+});
 
 test("Sol r3 M2: an agent caller whose lookup fails gets no Squad fallback from request labels/env; the Review is refused", async t => {
   const decoy = (req) => ({ ...req, labels: { ...req.labels, team: "squad-b", lane }, env: { ...req.env, VS_TEAM: "squad-b", VS_LANE: lane } });

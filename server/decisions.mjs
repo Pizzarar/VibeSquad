@@ -41,7 +41,7 @@ import { createDecisionAssistant, mayGroup } from "./decision-assistant.mjs";
 import { isTokenFlagItem } from "./token-flag.mjs";
 import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
-import { GRANT_REF_PREFIX, mintGrant, revokeCardGrants } from "./review-override-grants.mjs";
+import { GRANT_REF_PREFIX, markGrantDelivered, mintGrant, revokeCardGrants } from "./review-override-grants.mjs";
 
 export const DECISION_ID_RE = /^n[yl]-[0-9a-f]{20}$/;
 export const DECISION_REF_PREFIX = "decision:";
@@ -1098,9 +1098,11 @@ async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appe
   const summary = choiceLabel(item, ans);
   const text = deliveryLogSummary(item, ans, { deliveredTo, via });
   let logged = true;
+  let closeRef = "";
   try {
     // G1: superseded older asks of the same asker close with this entry (first ref stays the answered item).
-    appendLog({ teamId: item.squad, laneId: item.lane, agent: ownerName, type: "you", text, refs: [item.id, ...alsoCloses].map((id) => `${DECISION_REF_PREFIX}${id}`) });
+    const appended = appendLog({ teamId: item.squad, laneId: item.lane, agent: ownerName, type: "you", text, refs: [item.id, ...alsoCloses].map((id) => `${DECISION_REF_PREFIX}${id}`) });
+    closeRef = String(appended?.entry?.id ?? appended?.entry?.ts ?? "");
   } catch (e) {
     logged = false;
     console.warn(`[vibesquad] decisions: could not log the answer to ${item.id}: ${e?.message ?? e}`);
@@ -1128,6 +1130,7 @@ async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appe
     status: outcome.status,
     ...(deliveredTo ? { target: deliveredTo, via } : {}),
     logged,
+    ...(grantDelivered && closeRef ? { closeRef } : {}),
     summary,
     summaryFull: choiceLabel(item, ans, { optMax: Infinity, replyMax: Infinity }),
   };
@@ -1486,8 +1489,11 @@ export async function handleDecisionsGrantOverride(req, res, ctx) {
       outcome = { status: "failed", error: "delivery failed; the grant stays live until it expires, click again to resend it" };
     }
     const result = { id, choice: "reply", ...(await finalizeSourceOutcome(item, ans, outcome, { agents, backend, appendLog, ownerName }, [], { grantDelivered: outcome.status === "delivered" })) };
-    const results = [result];
     const delivered = result.status === "delivered";
+    // Sol r3 M1 / Bug57 (a): only this, the grant's own delivery closing its card, makes the grant redeemable.
+    if (delivered) markGrantDelivered(grant.id, { closeRef: result.closeRef, now });
+    delete result.closeRef;
+    const results = [result];
     return sendJson(res, 200, {
       ok: delivered,
       grant: { ref: `${GRANT_REF_PREFIX}${grant.id}`, caller: grant.caller, lane: grant.lane, expiresAt: grant.expiresAt, reused: minted.reused },
