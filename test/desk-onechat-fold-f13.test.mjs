@@ -19,13 +19,13 @@ const roster = [
 const project = (id, name, lane, laneName) => ({ id, name, color: "#2d7562", paths: [name], lanes: [{ id, name: `${name} desk`, hub: true }, { id: lane, name: laneName }] });
 const teams = { teams: [project("garden", "Garden", "catalog", "Seed Catalog"), project("orchard", "Orchard", "pears", "Pear Trees")] };
 
-async function open({ openPage, baseUrl }, { fold, shell = "v2", theme = "dark", agentId, draft } = {}) {
+async function open({ openPage, baseUrl }, { fold, shell = "v2", theme = "dark", agentId, draft, noOverlord, width = 1440 } = {}) {
   const sends = [];
   const replies = [];
   const { page, context } = await openPage({
     url: `${baseUrl}/?team=garden${agentId ? `&agent=${agentId}` : ""}`,
     defaultTimeout: 10_000,
-    contextOptions: { viewport: { width: 1440, height: 900 } },
+    contextOptions: { viewport: { width, height: 900 } },
     initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)});
       localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": ${JSON.stringify(theme)} }));
       ${fold === undefined ? "" : `localStorage.setItem("vs.onechat.fold.f13", ${JSON.stringify(fold)});`}
@@ -37,7 +37,7 @@ async function open({ openPage, baseUrl }, { fold, shell = "v2", theme = "dark",
         if (path.endsWith("/health")) return route.fulfill({ json: { ok: true, localAccess: "owner" } });
         if (path.endsWith("/first-run/status")) return route.fulfill({ status: 404 });
         if (path.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true, lanes: [] } });
-        if (path.endsWith("/runner/events")) return route.fulfill({ contentType: "text/event-stream", body: `retry: 60000\ndata: ${JSON.stringify({ kind: "roster", agents: roster })}\n\n` });
+        if (path.endsWith("/runner/events")) return route.fulfill({ contentType: "text/event-stream", body: `retry: 60000\ndata: ${JSON.stringify({ kind: "roster", agents: noOverlord ? roster.filter((a) => a.id !== "rn-garden-ovl") : roster })}\n\n` });
         const input = path.match(/\/runner\/agents\/([^/]+)\/input$/);
         if (input) {
           sends.push({ to: input[1], text: route.request().postDataJSON().text });
@@ -88,13 +88,14 @@ run("fold ON (default): lane and card asks are drafted with unchanged text, noth
     const ui = await open(session, { theme });
     await ui.box.waitFor();
     await ui.bind("Seed Catalog", "Seed Catalog");
-    await ui.palette.getByRole("status").getByText("→ Draft to Overlord", { exact: true }).waitFor();
+    await ui.palette.getByRole("status").getByText("→ Draft to Overlord (not sent)", { exact: true }).waitFor();
     await ui.input.press("Enter"); // an empty ask still jumps, it never drafts
     await ui.palette.waitFor({ state: "hidden" });
     await ui.page.goto(ui.page.url().replace(/\?.*/, "?team=garden"));
     await ui.box.waitFor();
     await ui.bind("Seed Catalog", "Seed Catalog");
     await ui.input.fill("  What needs review? ");
+    await ui.palette.getByRole("status").getByText("→ Draft to Overlord (not sent) · Enter to draft", { exact: true }).waitFor();
     await ui.page.screenshot({ path: join(shots, `palette-ask-1440-${theme}.png`), animations: "disabled" });
     await ui.input.press("Enter");
     await ui.drafted("rn-garden-ovl", "[lane: Seed Catalog] What needs review?");
@@ -167,4 +168,33 @@ run("fold OFF, or a layout without a One Chat, sends to the object's agent as be
     if (options.fold) assert.equal(await ui.box.inputValue(), "");
     await ui.context.close();
   }
+});
+
+run("fold ON with no project Overlord: the draft falls back to the live lead found, labelled, never sent", async (session) => {
+  const ui = await open(session, { noOverlord: true });
+  await ui.page.locator(".shell-v2-right-stack").waitFor();
+  await ui.bind("Seed Catalog", "Seed Catalog");
+  await ui.palette.getByRole("status").getByText("→ Draft to Orchard desk Lead · Orchard (not sent)", { exact: true }).waitFor();
+  await ui.input.fill("What needs review?");
+  await ui.input.press("Enter");
+  await ui.drafted("rn-orchard-ovl", "[lane: Seed Catalog] What needs review?");
+  assert.deepEqual(ui.sends, [], "a fallback draft is never sent");
+  await ui.context.close();
+});
+
+run("phone 320: no One Chat on screen, so the ask sends directly and the footer says so", async (session) => {
+  const ui = await open(session, { width: 320 });
+  await ui.page.waitForSelector("body");
+  assert.equal(await ui.page.locator(".shell-v2-right-stack").count(), 0, "no One Chat at 320");
+  await ui.page.keyboard.press("Control+k");
+  await ui.input.fill("Seed Catalog");
+  await ui.palette.getByTestId("command-palette-item").filter({ hasText: "Seed Catalog" }).first().waitFor();
+  await ui.input.press("Tab");
+  await ui.palette.locator(".boring-palette-chip").waitFor();
+  await ui.palette.getByRole("status").getByText("→ Catalog Buddy", { exact: true }).waitFor();
+  await ui.input.fill("What needs review?");
+  await ui.input.press("Enter");
+  await ui.palette.getByRole("status").getByText("Sent to Catalog Buddy", { exact: true }).waitFor();
+  assert.deepEqual(ui.sends, [{ to: "rn-catalog-buddy", text: "What needs review?" }]);
+  await ui.context.close();
 });

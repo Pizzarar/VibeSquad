@@ -1188,10 +1188,13 @@ export function CommandPaletteHost(props: {
     const destination = resolvePaletteDestination(target, recipients);
     // F13: an ask is drafted in the One Chat of the object's project. Decision replies still go to the Decision Desk.
     const projectId = target.squadId ?? props.members.find((m) => m.agent.id === bound.agentId)?.team.id ?? null;
-    const chat = destination?.kind === "send" && paletteFoldOn() && oneChatOnScreen() ? resolveRightChatTarget(props.views, projectId) : null;
-    return { target, recipients, destination, draft: chat?.agent ? { agentId: chat.agent.id, label: chat.label, projectId: projectId ?? chat.view.team.id } : null };
+    const chat = destination?.kind === "send" ? resolveRightChatTarget(props.views, projectId) : null;
+    return { target, recipients, destination, chat: chat?.agent ? { agentId: chat.agent.id, label: chat.label, projectId: projectId ?? chat.view.team.id } : null };
   }, [bound, cards, decisions, props.views, props.members]);
-  const recipientPreview = boundRouting?.draft ? `Draft to ${boundRouting.draft.label}` : boundRouting?.destination?.recipientName;
+  // Read at render and again at Enter, so a shell switch or the fold flag changing while the palette is open is honoured.
+  const currentDraft = (): { agentId: string; label: string; projectId: string } | null => (boundRouting?.chat && paletteFoldOn() && oneChatOnScreen() ? boundRouting.chat : null);
+  const draftNow = currentDraft();
+  const recipientPreview = draftNow ? `Draft to ${draftNow.label} (not sent)${q.trim() ? " · Enter to draft" : ""}` : boundRouting?.destination?.recipientName;
 
   const submitAsk = async () => {
     if (!bound || pending.current || !q.trim()) return;
@@ -1200,7 +1203,7 @@ export function CommandPaletteHost(props: {
       setFeedback({ error: true, text: "No live recipient for this object." });
       return;
     }
-    const draft = boundRouting.draft;
+    const draft = currentDraft();
     if (route.kind === "send" && draft) {
       setMode(null);
       draftInOneChat(draft.agentId, draftContextPrefix(bound.kind, bound.label) + route.text, () => {
