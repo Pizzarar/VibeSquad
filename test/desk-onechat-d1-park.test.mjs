@@ -208,3 +208,17 @@ test("L6: overlapping flashes: the first timer cannot clear the second ring", as
   const src_ = src("prefillOverlordChat.ts");
   assert.match(src_, /window\.clearTimeout\(flashTimer\)/);
 });
+
+test("focused once, user returns to where they started, draft commits before next tick: no steal back", async () => {
+  const start = { name: "start" };
+  fakeDom({ withChat: true, value: "" });
+  globalThis.document.activeElement = start;
+  const box = globalThis.__box;
+  focusOneChat("ovl-1", { minLen: 6, atEnd: true }); // tick 1 takes focus (box still empty)
+  assert.equal(globalThis.document.activeElement, box);
+  globalThis.document.activeElement = start; // user goes back to the element they started on
+  box.value = "/idea "; // commit lands before the next tick
+  await sleep(100);
+  assert.equal(box.sel, null);
+  assert.equal(globalThis.document.activeElement, start);
+});

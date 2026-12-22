@@ -51,6 +51,8 @@ export function focusOneChat(targetId?: string, opts: FocusOneChatOpts = {}): vo
     const ready = !!box && !!to && (!targetId || to === targetId) && box.offsetParent !== null;
     const live = Date.now() - started < 1500;
     if (ready && box) {
+      // Once we focused this very box (a remounted box is a new node), a later tick never takes focus back, even if the user returned to where they started.
+      if (focusedBox === box && document.activeElement !== box) return;
       if (!atEnd) { box.focus({ preventScroll: true }); return; }
       if (box.value.length < minLen) {
         if (!live) return; // gave up: leave focus alone
