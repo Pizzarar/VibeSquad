@@ -145,6 +145,8 @@ test('rows that dimmed with opacity use the muted token; unselected Inbox and as
   assert.match(get(':root .sidebar .sidebar-inbox-badge:not(.on)').body, /background: var\(--panel-hi\);[^}]*color: var\(--text\) !important/);
   assert.match(get('.timeline .tl-assistant:hover').body, /background-color: transparent/);
   assert.match(get('.sidebar-signals-toggle').body, /background: var\(--panel-hi\);[^}]*color: var\(--text\)/);
+  const gen = css.indexOf(':root[data-theme="light"] :is(.sidebar-signals-dots, .legend-row) > [data-provider] {');
+  assert.ok(gen > 0 && gen < css.indexOf('> [data-provider="claude"] { color: var(--coral-t)'), 'generic light signal colour precedes the specific ones');
 });
 
 test('sky CRT chat drawer rides the U4b tool-surface scope; light provider pills drop neon for P0', () => {

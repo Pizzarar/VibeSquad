@@ -6258,6 +6258,7 @@ body, :root[data-theme="light"] body { background-color: var(--bg); background-i
 /* provider-signals footer: P0 tokens (it used --well with inline #38f6ff / #e2e8f0 glyph colours, <1.5:1 on light) */
 .sidebar-signals-toggle { background: var(--panel-hi); color: var(--text); border: 1px solid var(--u4-edge); box-shadow: var(--bevel); }
 .sidebar-signals-toggle:hover { background: color-mix(in srgb, var(--violet) 26%, var(--panel-hi)); border-color: var(--u4-edge); color: var(--text); }
+:root[data-theme="light"] :is(.sidebar-signals-dots, .legend-row) > [data-provider] { color: var(--text) !important; } /* generic hues (e.g. grok #facc15) are ~1.5:1 on light; the four rules below win by order */
 :root[data-theme="light"] :is(.sidebar-signals-dots, .legend-row) > [data-provider="claude"] { color: var(--coral-t) !important; }
 :root[data-theme="light"] :is(.sidebar-signals-dots, .legend-row) > [data-provider="codex"] { color: var(--text) !important; }
 :root[data-theme="light"] :is(.sidebar-signals-dots, .legend-row) > [data-provider="antigravity-cli"] { color: var(--cyan-t) !important; }
