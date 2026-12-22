@@ -46,7 +46,7 @@ import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
-import { cockpitTrack, slotStateLabel, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, spendSummary } from "./shellV2Logic";
+import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, spendSummary } from "./shellV2Logic";
 import { explorationStages, liveLaneState } from "./ShellV2PromiseTrack";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";

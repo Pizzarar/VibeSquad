@@ -33,12 +33,12 @@ html[data-vibe="boring"] .shell-v2-workspace[data-no-needs] > .shell-v2-station-
 /* M1/M2: with More open the Needs you panel takes the room (the transcript floor drops to the open-decision one) and More scrolls on its own,
    so the filter pills and Done recently are never pushed under the chat panel. */
 @media (min-width: 1091px) {
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] > section[aria-label="Needs you"] { flex: 1 1 auto; min-height: 0; overflow: hidden; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) { flex: none; max-height: 96px; min-height: 0; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] > section[aria-label="Needs you"] > .shell-v2-right-more-body { flex: 1 1 0; min-height: 150px; max-height: none; overflow: auto; overscroll-behavior: contain; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] .shell-v2-right-chat .timeline { min-height: 120px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) { min-height: 244px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] .shell-v2-right-prompts { display: none; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-more-open] > section[aria-label="Needs you"] { flex: 1 1 auto; min-height: 0; overflow: hidden; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-more-open] > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) { flex: none; max-height: 96px; min-height: 0; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-more-open] > section[aria-label="Needs you"] > .shell-v2-right-more-body { flex: 1 1 0; min-height: 150px; max-height: none; overflow: auto; overscroll-behavior: contain; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-more-open] .shell-v2-right-chat .timeline { min-height: 120px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-more-open] > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) { min-height: 244px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-more-open] .shell-v2-right-prompts { display: none; }
 }
 /* One Needs-you surface: outside the Decision Desk page the workspace is the center column alone (no Needs you or Selected card column). */
 html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace[data-no-needs] {

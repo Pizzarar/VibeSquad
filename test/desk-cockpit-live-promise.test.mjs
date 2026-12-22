@@ -292,7 +292,7 @@ test("clicking an exploring card toggles aria-pressed with a controlled selectio
       selected, setSelected: id => { selected = id; },
     });
     const region = Children.toArray(track.props.children).find(child => child.type === "section");
-    return region.props.children[1].props.children[0][0].props.children;
+    return Children.toArray(region.props.children[1].props.children[0][0].props.children)[0]; // the card button; an inline inspector may follow it
   };
 
   const card = renderCard();
@@ -587,8 +587,9 @@ test("Selected card and track row print the same state label for wave-2 work in 
   assert.equal(slotStateLabel(status, null, "w2"), rowLabel);
   assert.equal(rowLabel, "Queued");
   assert.equal(slotStateLabel(status, "studio", "w2"), "Wave 2", "the project scope still shows the later wave");
+  // The Selected-card column is gone (one-needs-you); the row itself expands inline, so there is no second label to drift from the row's.
   const ade = readFileSync(join(import.meta.dirname, "../src/BoringAde.tsx"), "utf8");
-  assert.match(ade, /slotStateLabel\(schedulerFeed\.status, shellProject\?\.id \?\? null, selectedWork\.workId\)/, "the card takes the track's scope, not the work's own project");
+  assert.doesNotMatch(ade, /BoringSelectedContextPanel/, "no separate Selected card that could print another label");
 });
 
 test("a selected existing lane keeps its Exploring row (idle) when stages are unavailable; a gone lane gets no row", async () => {
@@ -609,7 +610,7 @@ test("a selected existing lane keeps its Exploring row (idle) when stages are un
   assert.doesNotMatch(present, /shell-v2-exploring-card/, "a lane the tree does not know gets no row");
 });
 
-test("original fix 2 in the browser: a selected Exploring lane whose stage goes missing keeps its row and its Selected card", { skip, timeout: 90_000 }, async t => {
+test("original fix 2 in the browser: a selected Exploring lane whose stage goes missing keeps its row and its inline inspector", { skip, timeout: 90_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const lane = { id: "explore-0", name: "Explore lane 0" };
     const registry = { ...TEAMS_REGISTRY, teams: TEAMS_REGISTRY.teams.map(team => team.id === "vibesquad"
@@ -637,10 +638,9 @@ test("original fix 2 in the browser: a selected Exploring lane whose stage goes 
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await page.getByTestId("shell-v2-track").locator(".shell-v2-exploring-card[data-state='Idle']", { hasText: "Explore lane 0" }).waitFor();
     assert.equal(await card.getAttribute("aria-pressed"), "true", "the row stays selected");
-    const selected = page.getByTestId("shell-v2-selected-lane-card");
+    const selected = page.getByTestId("shell-v2-exploring-inspector");
     await selected.waitFor();
-    assert.equal(await selected.getAttribute("data-lane"), "Explore lane 0", "the Selected card stays on the lane");
-    assert.equal((await selected.locator(".shell-v2-card-state").innerText()).trim(), "Idle");
+    assert.match((await selected.innerText()).trim(), /^Idle/, "the inline inspector stays open on the lane and prints its state");
   });
 });
 

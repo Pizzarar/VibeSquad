@@ -252,121 +252,121 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 /* L1: the transcript always gets the room. Needs you is a compact, scrolling list above it (Expand grows it on request);
    Bugs hits is one line until it has hits or is opened. */
 @media (min-width: 1091px) {
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section { flex: none; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header { flex-wrap: nowrap; padding-block: 3px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > :is(a, button):not(.shell-v2-right-disclosure) {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section { flex: none; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header { flex-wrap: nowrap; padding-block: 3px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header > :is(a, button):not(.shell-v2-right-disclosure) {
     flex: none;
     min-height: 24px;
     padding: 0 3px; /* tight enough that Needs you's title, Expand, More and All projects share one row at the 22% rail (~316px) */
     font-size: 0.9em;
   }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header { gap: 4px 4px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 { flex: 1 1 auto; min-width: 0; overflow: hidden; } /* a 260px rail clips the h2 instead of letting the count run under Expand */
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header { gap: 4px 4px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header > h2 { flex: 1 1 auto; min-width: 0; overflow: hidden; } /* a 260px rail clips the h2 instead of letting the count run under Expand */
   /* The scope ("this project") gives way before the link and Expand do, so the header never overflows the rail. */
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure { max-width: 100%; min-width: 0; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure { max-width: 100%; min-width: 0; }
   /* At 260px the scope shrinks (ellipsis) before the count does, so the count never clips behind Expand. */
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure > .shell-v2-right-count { flex: none; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure > .shell-v2-right-count { flex: none; }
   /* A narrow rail (260px) hides the scope word so the count keeps its place before Expand; the count's tooltip says which scope it is. */
   /* At 1091-1100px the rail is ~260px: title, Expand, More and "All projects" do not fit one row, so the link wraps under them rather than clipping. */
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header { container-type: inline-size; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > header { flex-wrap: wrap; row-gap: 2px; } /* only Needs you wraps; the chat and Bugs headers stay one row so the transcript keeps its height */
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header { container-type: inline-size; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"] > header { flex-wrap: wrap; row-gap: 2px; } /* only Needs you wraps; the chat and Bugs headers stay one row so the transcript keeps its height */
   /* At ~260px Needs you's title, Expand, More and All projects still share one row, so an open decision keeps the height of the second row for its answers. */
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > header { flex-wrap: nowrap; gap: 1px; padding-inline: 3px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > header > h2 > .shell-v2-right-disclosure { gap: 0; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > header .shell-v2-right-chevron::before { margin-inline-end: 3px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > header .shell-v2-right-count { padding-inline: 3px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > header > :is(a, button):not(.shell-v2-right-disclosure) { padding: 0 2px; font-size: 0.82em; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"] > header { flex-wrap: nowrap; gap: 1px; padding-inline: 3px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"] > header > h2 > .shell-v2-right-disclosure { gap: 0; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"] > header .shell-v2-right-chevron::before { margin-inline-end: 3px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"] > header .shell-v2-right-count { padding-inline: 3px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"] > header > :is(a, button):not(.shell-v2-right-disclosure) { padding: 0 2px; font-size: 0.82em; }
   @container (max-width: 340px) {
-    .shell-v2-cockpit-grid .shell-v2-right-panels > section > header .shell-v2-right-scope { display: none; }
-    .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 { flex: 0 0 auto; }
-    .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > :is(a, button):not(.shell-v2-right-disclosure) { flex: none; min-width: max-content; white-space: nowrap; }
+    :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header .shell-v2-right-scope { display: none; }
+    :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header > h2 { flex: 0 0 auto; }
+    :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header > :is(a, button):not(.shell-v2-right-disclosure) { flex: none; min-width: max-content; white-space: nowrap; }
   }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header .shell-v2-right-scope { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > :is(a, button):not(.shell-v2-right-disclosure) { flex: none; min-width: max-content; white-space: nowrap; } /* "All projects" always has room for its full label; the scope gives way first */
-  .shell-v2-cockpit-grid .shell-v2-right-chat-panel > header > h2 { flex: none; white-space: nowrap; }
-  .shell-v2-cockpit-grid .shell-v2-right-chat-panel > header > .shell-v2-right-chat-lanes { flex: 1 1 0; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"],
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Bugs hits"] {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header .shell-v2-right-scope { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > header > :is(a, button):not(.shell-v2-right-disclosure) { flex: none; min-width: max-content; white-space: nowrap; } /* "All projects" always has room for its full label; the scope gives way first */
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-chat-panel > header > h2 { flex: none; white-space: nowrap; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-chat-panel > header > .shell-v2-right-chat-lanes { flex: 1 1 0; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"],
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Bugs hits"] {
     display: flex;
     flex-direction: column;
     flex: none;
   }
   /* The list gives up height before the transcript drops under its floor (below), so the chat never has to shrink past 120px. */
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] { flex: 0 1 auto; min-height: 0; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) { flex: 0 1 auto; }
-  .shell-v2-cockpit-grid .shell-v2-right-chat .timeline { min-height: 180px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .timeline { min-height: 120px; } /* only an open decision may take it down */
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"] { flex: 0 1 auto; min-height: 0; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) { flex: 0 1 auto; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-chat .timeline { min-height: 180px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .timeline { min-height: 120px; } /* only an open decision may take it down */
   /* Repeated class names outrank the Build/chat-panel flex rules: the chat takes what is left, never less than its floor. */
-  .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
     flex: 1 1 0;
     min-height: 370px; /* header, prompts and composer (~190px) plus the 180px transcript; folded rows give way first */
   }
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-decision-open] > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
     min-height: 244px; /* an open decision keeps its answers on screen: the transcript may drop to 120px, the prompt chips step aside and the header and composer tighten */
   }
-  html[data-vibe="boring"] .shell-v2-cockpit-grid .shell-v2-right-chat > .drawer > .composer { padding-block: 5px 6px; } /* the transcript gets the saved pixels (half the rail at 1440x900) */
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat-panel > header { padding-block: 2px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer { padding-block: 4px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer-row > textarea { min-height: 32px; height: 32px; padding-block: 5px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer-row > :is(.composer-more-tab, .shell-v2-chat-config-toggle, .btn.shell-v2-chat-send) { min-height: 32px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) { min-height: 58px; }
+  html[data-vibe="boring"] :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-chat > .drawer > .composer { padding-block: 5px 6px; } /* the transcript gets the saved pixels (half the rail at 1440x900) */
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat-panel > header { padding-block: 2px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer { padding-block: 4px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer-row > textarea { min-height: 32px; height: 32px; padding-block: 5px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer-row > :is(.composer-more-tab, .shell-v2-chat-config-toggle, .btn.shell-v2-chat-send) { min-height: 32px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) { min-height: 58px; }
   /* The list keeps room for at least three folded rows and uses more of tall windows, then scrolls ("+N more" says how many are below);
      an open row switches it to the taller height so its answer buttons are reachable. The chat takes what is left. */
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > .shell-v2-right-disclosure-body:not([hidden]) {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section > .shell-v2-right-disclosure-body:not([hidden]) {
     flex: none;
     min-height: 0;
     overflow: auto;
     overscroll-behavior: contain;
   }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) {
     max-height: max(160px, calc(20dvh - 20px)); /* three folded rows (two lines each) at 1440x900, more as the window grows */
   }
-  .shell-v2-cockpit-grid .shell-v2-right-decision[data-folded]:not(.shell-v2-right-chat-decision) { padding-block: 4px; }
-  .shell-v2-cockpit-grid .shell-v2-right-chat-decision[data-folded] > h3 { padding-block: 4px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"]:not([data-expanded]):has(.shell-v2-right-decision:not([data-folded], .shell-v2-right-need)) > .shell-v2-right-disclosure-body:not([hidden]) {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision[data-folded]:not(.shell-v2-right-chat-decision) { padding-block: 4px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-chat-decision[data-folded] > h3 { padding-block: 4px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"]:not([data-expanded]):has(.shell-v2-right-decision:not([data-folded], .shell-v2-right-need)) > .shell-v2-right-disclosure-body:not([hidden]) {
     max-height: none; /* an open decision takes all the room the chat's floor leaves: title, context and every answer; only a longer one scrolls inside */
   }
   /* An open row is tight: every answer plus the transcript's floor fits in the shortest rail we support. */
-  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]):not(.shell-v2-right-chat-decision) { padding-block: 6px; }
-  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions { gap: 3px; margin-top: 4px; }
-  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-need-kind { line-height: 1; margin-bottom: 1px; } /* B4 kind line costs one tight line, not a full one */
-  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-prompts { display: none; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision:not([data-folded]):not(.shell-v2-right-chat-decision) { padding-block: 6px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions { gap: 3px; margin-top: 4px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-need-kind { line-height: 1; margin-bottom: 1px; } /* B4 kind line costs one tight line, not a full one */
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-decision-open] .shell-v2-right-prompts { display: none; }
   /* An open decision's reason is shown in full (it is what the answer changes); the transcript floor gives way before it clips. */
-  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-reason { font-size: 0.85em; line-height: 1.3; margin-top: 2px; }
-  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice { min-height: 24px; padding-block: 2px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-reason { font-size: 0.85em; line-height: 1.3; margin-top: 2px; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice { min-height: 24px; padding-block: 2px; }
   /* A long answer takes at most three lines (its full text stays in the tooltip), so on a narrow rail the last answer and None of these stay in reach. */
-  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice {
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden;
   }
   /* Keyboard focus (or hover) shows the whole option, so its full text is readable before it is submitted. */
-  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice:is(:focus, :focus-visible, :hover) {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice:is(:focus, :focus-visible, :hover) {
     display: block; -webkit-line-clamp: unset; line-clamp: unset; overflow: visible; white-space: normal; height: auto;
   }
   /* Long options or a long queue scroll inside Needs you; the open decision's reply box (or its Answer in One Chat button) sticks to the bottom of that list so it stays reachable without scrolling the rail. */
-  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) > :is(.shell-v2-right-reply, .shell-v2-right-reply-chat) {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision:not([data-folded]) > :is(.shell-v2-right-reply, .shell-v2-right-reply-chat) {
     position: sticky; bottom: 0; z-index: 1; padding-block: 4px; background: var(--panel, var(--bg, Canvas));
   }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"][data-expanded] > .shell-v2-right-disclosure-body:not([hidden]) {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Needs you"][data-expanded] > .shell-v2-right-disclosure-body:not([hidden]) {
     max-height: 52dvh;
   }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Bugs hits"] > .shell-v2-right-disclosure-body:not([hidden]) {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > section[aria-label="Bugs hits"] > .shell-v2-right-disclosure-body:not([hidden]) {
     max-height: 42px; /* one hit row; the rest scroll, so Bugs hits never takes the transcript below half the rail */
   }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > .shell-v2-right-chat-panel {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > .shell-v2-right-chat-panel {
     display: flex;
     flex-direction: column;
     flex: 1 1 0;
     min-height: 0;
     overflow: hidden;
   }
-  .shell-v2-cockpit-grid .shell-v2-right-chat-panel > .shell-v2-right-chat:not([hidden]) {
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-chat-panel > .shell-v2-right-chat:not([hidden]) {
     flex: 1 1 auto;
     min-height: 0;
     display: flex;
     flex-direction: column;
   }
-  .shell-v2-cockpit-grid .shell-v2-right-chat > .drawer { flex: 1 1 auto; min-height: 0; }
+  :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-chat > .drawer { flex: 1 1 auto; min-height: 0; }
 }
 .shell-v2-right-chat-decision { padding: 0; }
 .shell-v2-right-chat-decision > .decision-card { margin: 0; border-radius: 0; }
@@ -428,6 +428,8 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   > span { font-size: 12px; color: var(--text); }
 }
 .shell-v2-right-show-more { padding: 0; border: 0; background: none; color: var(--link, inherit); font: inherit; text-decoration: underline; cursor: pointer; }
+.shell-v2-right-elsewhere { margin: 6px 0 0; font-size: 0.85em; }
+.shell-v2-right-elsewhere a { color: var(--link, inherit); }
 
 /* In a short window (Timeline's rail is as tall as the window) an open decision needs the Bugs hits header's line too; it returns when the decision folds. */
 @media (min-width: 1091px) and (max-height: 860px) {
