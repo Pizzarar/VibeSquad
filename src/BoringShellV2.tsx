@@ -432,12 +432,12 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   }}>
     <summary>Navigate</summary>
     <div>
-      <PlainToggle />
       {cockpit.navigation}
       {controllerFlip}
       {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="menu" />}
       {revert}
       {classic}
+      <PlainToggle />
     </div>
   </details>;
 

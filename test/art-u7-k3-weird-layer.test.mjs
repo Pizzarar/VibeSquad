@@ -32,7 +32,10 @@ test("CSS references only shipped files and uses the static pole tile, not the 3
   for (const [, f] of css.matchAll(/url\("\/ui\/shell-v2\/([^"]+)"\)/g)) assert.ok(existsSync(new URL(`../${dir}${f}`, import.meta.url)), f);
   assert.doesNotMatch(css, /pole-anim|pole-needs-you-anim/);
   assert.match(css, /steps\(4\)/);
-  assert.match(css, /background-position: 4px 3px/);
+  assert.match(css, /to \{ background-position: 16px 3px; \}/);
+  assert.match(css, /\[data-weird-slot\] \{[^}]*pointer-events: none/);
+  assert.match(css, /shell-v2-plain-toggle\[aria-pressed="true"\]/);
+  assert.match(css, /shell-v2-slot-mascot-more-text[^}]*width: 24px; height: 24px/);
   assert.match(css, /--w-pole:image-set\(url\("\/ui\/shell-v2\/chrome-pole-dark\.png"\)/);
 });
 
@@ -70,6 +73,7 @@ test("plain toggle moves no control (weird ON vs plain)", { skip, timeout: 90_00
     await page.getByText("Navigate", { exact: true }).click();
     const toggle = page.getByTestId("shell-v2-plain-toggle");
     await toggle.waitFor();
+    await toggle.scrollIntoViewIfNeeded(); // last in the scrollable menu: scroll first so the click itself moves nothing
     assert.equal(await toggle.getAttribute("aria-pressed"), "false");
     const before = await boxes(page);
     assert.ok(before.length >= 10, `${before.length} controls`);
@@ -81,6 +85,24 @@ test("plain toggle moves no control (weird ON vs plain)", { skip, timeout: 90_00
     assert.deepEqual(after.filter((b, i) => JSON.stringify(b) !== JSON.stringify(before[i])), [], JSON.stringify(before.filter((b, i) => JSON.stringify(b) !== JSON.stringify(after[i]))));
     await toggle.click();
     assert.equal(await page.evaluate(() => document.documentElement.dataset.plain ?? null), null);
+  });
+});
+
+test("header Plain button (non-cockpit) moves no header control", { skip, timeout: 90_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: `${baseUrl}/?demo=1&riff=1&team=vibesquad`,
+      contextOptions: { viewport: { width: 1920, height: 1080 } }, initScript, routeHandlers: routes,
+    });
+    await page.getByTestId("shell-v2-frame").waitFor();
+    const toggle = page.getByTestId("shell-v2-plain-toggle");
+    if (!await toggle.isVisible()) return; // cockpit-only layout: covered by the Navigate test
+    const before = await boxes(page);
+    await toggle.click();
+    assert.equal(await toggle.getAttribute("aria-pressed"), "true");
+    const after = await boxes(page);
+    assert.deepEqual(after.filter((b, i) => JSON.stringify(b) !== JSON.stringify(before[i])), []);
+    await toggle.click();
   });
 });
 
@@ -124,5 +146,6 @@ test("reduced motion: weird slots do not animate", { skip, timeout: 90_000 }, as
       const n = getComputedStyle(el).animationName; el.remove(); return n;
     });
     assert.equal(name, "none");
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.vibe), "boring");
   });
 });
