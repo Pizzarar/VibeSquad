@@ -255,12 +255,13 @@ export function Composer({
   // One Chat grows with its draft up to ~6 lines (F13), then scrolls; an empty draft goes back to one line.
   useLayoutEffect(() => {
     const ta = taRef.current;
-    if (!compactOverlordChat || !ta) return;
+    if (!ta) return;
+    if (!foldOn) { ta.style.height = ""; ta.style.overflowY = ""; return; } // flag off: no inline sizing
     ta.style.height = "auto";
     const cap = 134;
     ta.style.height = `${Math.min(Math.max(ta.scrollHeight + 2, 40), cap)}px`;
     ta.style.overflowY = ta.scrollHeight + 2 > cap ? "auto" : "hidden";
-  }, [draft, compactOverlordChat]);
+  }, [draft, compactOverlordChat, foldOn]);
   const disarm = () => { setOneChatChip(null); setOneChatRecipient(null); taRef.current?.focus(); };
   const slashMenuRef = useRef<HTMLDivElement>(null);
   useEffect(() => {

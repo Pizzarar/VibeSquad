@@ -409,6 +409,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
       clear: () => {
         setBusy(true);
         clearDraft();
+        // Accepted: a verb spends the one-send recipient even if its text is restored on failure.
         setOneChatRecipient(null); // a one-send recipient is spent by any send, a verb included
         if (verb) return; // an armed chip waits for the reply it was set for
         setOneChatChip(null);

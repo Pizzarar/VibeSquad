@@ -363,6 +363,8 @@ test("One Chat composer: verbs, chip and one-send recipient; other composers are
     await area.fill("");
     const parkedBefore = parked.length, sentBefore = (await sent()).length;
     await page.evaluate(id => globalThis.__setStatus(id, "idle"), chatId);
+    await area.fill("line one\nline two\nline three\nline four");
+    assert.equal(await area.evaluate(el => el.style.height), "", "flag off: no inline auto-grow height");
     await area.fill("/idea flag off");
     await area.press("Enter");
     await page.waitForFunction(n => (globalThis.__sent?.length ?? 0) > n, sentBefore);
