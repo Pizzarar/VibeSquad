@@ -833,8 +833,14 @@ test("idea-2731: Tier A role and legacy waits distinguish a manual-only rung fro
       await assert.rejects(h.spawn({ provider: "antigravity-cli" }, { labels }), e => {
         assert.equal(e.code, "REVIEW_WAITS_WRITER_FAMILY", e.message);
         assert.match(e.message, /antigravity-cli capped/);
-        assert.match(e.message, /codex: Tier A review rung gpt-6\.2-sol is manual-only/);
-        assert.match(e.message, /pin it with owner\/Overlord approval or set it active/);
+        // idea-3379: availability is judged per review role. Codex has no top UX Review rung at all, so activating
+        // Sol would not help a Tier A UX Review: it reads as rung-less, not manual-only.
+        if (profile === "UX Review") {
+          assert.match(e.message, /codex: no active rung for this review role and tier/);
+        } else {
+          assert.match(e.message, /codex: Tier A review rung gpt-6\.2-sol is manual-only/);
+          assert.match(e.message, /pin it with owner\/Overlord approval or set it active/);
+        }
         assert.doesNotMatch(e.message, /codex (disabled|capped)|re-enable codex/);
         return true;
       }, profile);
