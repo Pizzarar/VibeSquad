@@ -295,8 +295,9 @@ test("exploration combines real lane stages with unscheduled activity and scopes
   ];
   assert.deepEqual(exploringLanes(status, "studio", stages, live)
     .map(({ laneId, stage, state }) => [laneId, stage, state]), [
-    ["ART", "exploring", "Running"],
+    // R6: Needs you first, then Running, then passive rows.
     ["notes", "unknown", "Needs you"],
+    ["ART", "exploring", "Running"],
   ]);
   assert.deepEqual(exploringLanes(null, null, null, []), []);
   const key = exploringLaneKey("Studio", "ART");
@@ -318,8 +319,9 @@ test("exploration omits synthetic lanes from stage summaries and live activity i
     { projectId: "other", laneId: "art", state: "Running" },
   ];
   assert.deepEqual(exploringLanes(null, null, stages, live), [
-    { projectId: "Studio", laneId: "art", stage: "exploring", state: "Exploring" },
+    // R6: a running lane sorts before a passive Exploring one.
     { projectId: "other", laneId: "art", stage: "unknown", state: "Running" },
+    { projectId: "Studio", laneId: "art", stage: "exploring", state: "Exploring" },
   ]);
   assert.deepEqual(exploringLanes(null, "Studio", null, live), []);
 });
@@ -334,7 +336,7 @@ test("exploration selection keys round-trip punctuation and empty IDs", () => {
   assert.equal(parseExploringLaneKey(null), null);
 });
 
-test("M1: an explicit selection never resolves to a different card; the first active card is only the nothing-selected fallback", async () => {
+test("an explicit selection never resolves to a different card; the first active card is only the nothing-selected fallback", async () => {
   const { resolveSelectedWork } = await import("../src/shellV2Logic.ts");
   const status = {
     projects: {},
@@ -342,10 +344,22 @@ test("M1: an explicit selection never resolves to a different card; the first ac
       { workId: "live", project: "Studio", lane: "code", state: "active", nextAction: "Other lane's work" },
       { workId: "elsewhere", project: "Other", lane: "x", state: "active" },
     ],
+    promises: [{ project: "Studio", lane: "art", proposalId: "p1", title: "Ship the logo", workIds: [] }],
   };
-  for (const id of ["missing", "elsewhere"]) assert.equal(resolveSelectedWork(status, "studio", id, true), null, id);
-  assert.equal(resolveSelectedWork(status, "studio", "live", true)?.workId, "live");
+  // Authorized Promise: resolves to its own slot in its own lane, not the first active card.
+  const promise = resolveSelectedWork(status, "studio", "promise:p1", true);
+  assert.deepEqual([promise?.workId, promise?.lane, promise?.promiseRef], ["promise:p1", "art", "proposal:p1"]);
+  // Unknown, stale or other-project selections do not become another card, even in the cockpit.
+  for (const id of ["promise:gone", "missing", "elsewhere"]) assert.equal(resolveSelectedWork(status, "studio", id, true), null, id);
+  // A promise that now has a live row resolves to that row's id only if selected by that id.
+  const started = { ...status, work: [...status.work, { workId: "w9", project: "Studio", lane: "art", state: "queued", promiseRef: "proposal:p1" }],
+    promises: [{ ...status.promises[0], workIds: ["w9"] }] };
+  assert.equal(resolveSelectedWork(started, "studio", "promise:p1", true), null);
+  assert.equal(resolveSelectedWork(started, "studio", "w9", true)?.lane, "art");
+  // Fallback only when nothing is selected (undefined) and the cockpit asks for it. null means the user deselected.
   assert.equal(resolveSelectedWork(status, "studio", undefined, true)?.workId, "live");
   assert.equal(resolveSelectedWork(status, "studio", undefined, false), null);
   assert.equal(resolveSelectedWork(status, "studio", null, true), null);
+  // Hold never targets the Promise.
+  assert.equal(holdTargets(status, { projectId: "studio", laneId: "art", workId: "promise:p1" }).card.place.length, 0);
 });

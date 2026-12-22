@@ -171,6 +171,11 @@ html[data-vibe="boring"] .shell-v2-tiles {
   gap: 4px;
   padding: 8px 8px 6px;
 }
+@container (max-width: 420px) {
+  html[data-vibe="boring"] .shell-v2-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* Cockpit override in boring.css sets 4 columns; this wins on specificity (doubled class) so the tiles go 2x2 when narrow. */
+  html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary.shell-v2-track-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 html[data-vibe="boring"] .shell-v2-tile {
   display: grid;
   min-width: 0;
@@ -440,6 +445,11 @@ html[data-vibe="boring"] :is(.shell-v2-exploring-label small, .shell-v2-explorin
   font-size: var(--t-caption);
 }
 html[data-vibe="boring"] .shell-v2-exploring-more { padding-inline: 7px; }
+html[data-vibe="boring"] .shell-v2-exploring-more button {
+  min-height: 28px; padding: 2px 8px; border: 1px solid var(--border-strong); border-radius: 4px;
+  background: transparent; color: var(--text-1); font: inherit; cursor: pointer;
+}
+html[data-vibe="boring"] .shell-v2-exploring-more button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 html[data-vibe="boring"] .shell-v2-track[data-empty] { align-self: start; }
 html[data-vibe="boring"] .shell-v2-approval {
   width: min(34rem, calc(100% - 24px));

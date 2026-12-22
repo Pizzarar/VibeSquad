@@ -82,3 +82,10 @@ Use the composed Try on VibeSquad itself for a working day next to the old Try; 
 2. Composition entry: unverified takes allowed (labelled) after deterministic checks, review async. Lean: yes; Done/Adopt/Release clearance never relaxed.
 3. Partial Adopt with inseparable takes: explicit smallest viable set, never silent expansion. Lean: yes (A2/A3 as written).
 4. Breaker: no-progress rounds vs two substantive FAILs. Lean: no-progress, as written in C2.
+
+## Amendment 12-21 (Hub51): A3, B2, C2, P1 re-sliced
+All four failed three review rounds and are parked. They are replaced by the slices in `docs/PLAN_TRY_RESLICE_1221.md` (A3, B2) and `docs/PLAN_TRY_RESLICE_C2P1_1221.md` (C2, P1). Where those differ from the rows above, they win. All design-call leans in both are accepted.
+- **C2 scope:** new `server/review-breaker.mjs` + test, and in `server/hooks/agent-duties.ts` three sites only: one import, the review round-cap block, one turn-end call. This replaces the line ranges in the C2 row.
+- **C2 unreadable rule:** an unreadable newest review parks at once with a card carrying the raw text; the lead decides. The bounded retry and the cross-family re-run are cut, with their tests above.
+- **B2:** the web-only preview fallback is cut; without a launcher B2 reports `not covered`.
+- **Two-strike rule:** a slice that fails review twice on the same class is cut, not patched a third time.

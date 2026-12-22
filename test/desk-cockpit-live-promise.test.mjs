@@ -270,6 +270,7 @@ async function loadPromiseTrack() {
     };`),
     "./ProposalApplyCard": moduleUrl("export const ProposalApplyCard = () => null;"),
     "./proposalApplyLogic": moduleUrl("export const capsText = () => '';"),
+    "./tabReturn": new URL("../src/tabReturn.ts", import.meta.url).href,
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
     "./stations/StationConceptCard": moduleUrl("export const StationConceptCard = () => null;"),
     "./teams": moduleUrl("export const countsAsNeedsYou = member => Boolean(member.attention && member.attention.tone !== \"finished\" && member.kind !== \"old-lead\"), isHiddenLane = (_team, lane) => lane.hidden === true, isHubLane = (team, lane) => lane.hub === true || (lane.id != null && !team.lanes.some(l => l.hub === true) && lane.id === team.id), UNASSIGNED = { id: \"_unassigned\" };"),

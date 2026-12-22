@@ -4,7 +4,7 @@ import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
 import { bustUrl } from "./boringBusts";
 import {
-  buildAnswerBatch, classifyDecisionRow, dispatchAnswerBatch, hasDecisionOptions, isUnresolvedBareLean,
+  buildAnswerBatch, classifyDecisionRow, dispatchAnswerBatch, GrantOverrideButton, hasDecisionOptions, isUnresolvedBareLean,
   leanStage, notChoiceLabel, refreshDecisions, resolveLeanAlt, useDecisionRefreshError, useOpenDecisions,
   type DecisionItem, type StagedChoice,
 } from "./BoringDecisionDesk";
@@ -145,6 +145,7 @@ function DecisionRow({ item, defaultOpen, reveal, onDecide }: { item: DecisionIt
       <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} title={item.ask} onClick={() => setFolded(value => !value)}>
         <span className="shell-v2-right-chevron" aria-hidden="true" /><span className="shell-v2-right-fold-text">{item.ask}</span></button></h3>
       <p className="shell-v2-right-reason" title={item.decides || undefined}>{item.decides || item.lane || item.squadName || item.squad}</p>
+      <GrantOverrideButton item={item} className="boring-decision-choice is-grant" />
       <div className="shell-v2-right-actions" role="group" aria-label={item.ask}>
         {lean && <button type="button" className="boring-decision-choice is-lean suggested" disabled={sending} title={lean}
           onClick={() => void choose(leanStage(item), lean)}>{lean}</button>}
