@@ -378,7 +378,7 @@ export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverr
     // Idempotent controller ops: no write, no revision bump, no listener (a revert-all still clears a stored run id).
     if (r.noop) {
       const out = { status: 200, file: readPath, prevTeams: cur.teams, body: { ...r.noop, revision: currentRevision } };
-      return controllerRun && op.op === "revertAllControllers" ? clearRun(controllerRun, r.noop.teamId).then(() => out) : out;
+      return controllerRun && op.op === "revertAllControllers" ? clearRun(controllerRun, r.noop.teamId).then(w => withWarning(out, w)) : out;
     }
     // Feature waves F2: a flip that makes a lane effectively one-chat mints the project's run id BEFORE the write (a
     // failed write only stales the old run); revert-all, or the last one-chat lane leaving, clears it after the write.
@@ -393,16 +393,22 @@ export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverr
       const result = commitRegistry(lock, { rootDir, file, parsed: {}, cur, teams: r.teams, folders: r.folders, raw });
       if (r.extra) result.body = { ...result.body, ...r.extra };
       if (runId) result.body = { ...result.body, runId };
-      if (run?.action === "clear" && result.status === 200) return clearRun(controllerRun, run.teamId).then(() => result);
+      if (run?.action === "clear" && result.status === 200) return clearRun(controllerRun, run.teamId).then(w => withWarning(result, w));
       return result;
     }
   });
 }
 
-// A failed clear leaves the lanes classic (CONTROLLER_CHANGED still refuses) and the next flip mints a fresh id.
+// A failed clear leaves the lanes classic (CONTROLLER_CHANGED still refuses) and the next flip mints a fresh id. r1 (L2):
+// the write already landed, so the PATCH stays 200 but says so: logged, and body.controllerRunWarning for the caller.
 async function clearRun(controllerRun, teamId) {
-  try { await controllerRun("clear", teamId); } catch (e) { console.warn(`[vibesquad] controller run clear failed for ${teamId}: ${e?.message ?? e}`); }
+  try { await controllerRun("clear", teamId); return null; } catch (e) {
+    const warning = `controller run clear failed for ${teamId}: ${e?.message ?? e}`;
+    console.warn(`[vibesquad] ${warning}`);
+    return warning;
+  }
 }
+const withWarning = (result, warning) => (warning ? { ...result, body: { ...result.body, controllerRunWarning: warning } } : result);
 
 const CONTROLLER_OPS = new Set(["setLaneController", "setProjectController", "revertAllControllers"]);
 /** F2, pure: `{ action: "mint" | "clear", teamId }` for a committed controller op, or null when the run id stays. */
@@ -602,6 +608,14 @@ function teamsRegistryWrite(parsed, rootDir) {
     if (!Array.isArray(parsed) && typeof parsed.revision === "string" && parsed.revision !== currentRevision) {
       return { status: 409, file: readPath, prevTeams: cur.teams, body: { error: "teams.json changed", ...cur, folders: foldersOf(cur), revision: currentRevision } };
     }
+    // F2 r1 (M1): controller changes go through PATCH (setLaneController / setProjectController / revertAllControllers),
+    // the only path that mints or clears the project's controller-run id. A full-registry write that edits a controller
+    // field would flip lanes without rotating the run, so it is refused against the same locked snapshot it replaces.
+    const controllerEdits = putControllerEdits(cur.teams, teams);
+    if (controllerEdits.length) {
+      return { status: 409, file: readPath, prevTeams: cur.teams, body: { error: "controller changes must use PATCH /api/teams (setLaneController, setProjectController or revertAllControllers)",
+        code: "CONTROLLER_VIA_PATCH", controllerEdits, ...cur, folders: foldersOf(cur), revision: currentRevision } };
+    }
     // Determine which teams are new from the same locked snapshot the write replaces.
     const existingIds = new Set((Array.isArray(cur.teams) ? cur.teams : []).map((team) => team?.id));
     const seedPitches = new Map();
@@ -619,6 +633,25 @@ function teamsRegistryWrite(parsed, rootDir) {
     const result = commitRegistry(lock, { rootDir, file, parsed: Array.isArray(parsed) ? {} : parsed, cur, teams: persistedTeams, folders });
     return { ...result, seedPitches };
   } };
+}
+
+// F2 r1 (M1), pure: "<team>" / "<team>/<lane>" entries whose explicit `controller` field a full write changes. Absent,
+// null and "classic"-on-a-new-row compare as unset; removed teams and lanes are not edits (nothing left to dispatch).
+export function putControllerEdits(prevTeams, nextTeams) {
+  const norm = v => (v === undefined || v === null ? null : v);
+  const prevById = new Map((Array.isArray(prevTeams) ? prevTeams : []).map(t => [t?.id, t]));
+  const edits = [];
+  for (const team of Array.isArray(nextTeams) ? nextTeams : []) {
+    const before = prevById.get(team?.id);
+    const fresh = v => (norm(v) === "classic" ? null : norm(v));
+    if (before ? norm(before.controller) !== norm(team.controller) : fresh(team?.controller) !== null) edits.push(String(team?.id));
+    const prevLanes = new Map((Array.isArray(before?.lanes) ? before.lanes : []).map(l => [l?.id, l]));
+    for (const lane of Array.isArray(team?.lanes) ? team.lanes : []) {
+      const was = prevLanes.get(lane?.id);
+      if (was ? norm(was.controller) !== norm(lane?.controller) : fresh(lane?.controller) !== null) edits.push(`${team.id}/${lane?.id}`);
+    }
+  }
+  return edits;
 }
 
 /** Writes `cur` + the new teams (+ folders when given; else the file's own are kept) atomically under the held lock. */

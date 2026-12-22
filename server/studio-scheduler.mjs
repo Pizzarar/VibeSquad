@@ -852,7 +852,7 @@ function refuseDispatch(code, reason = code) {
 // (a lane flipping to one-chat via PATCH /api/teams, or a wave start) and cleared by revert-all. A caller holding an
 // older id, or none while one is stored, is a stale controller: CONTROLLER_STALE. No stored id and none supplied keeps
 // the pre-F2 behavior. Pure on `state`, so dispatchGrant runs it under the same state lock as the grant.
-const storedRunId = (state, project) => {
+export const storedRunId = (state, project) => {
   const key = typeof project === "string" ? project.toLowerCase() : "";
   const p = key && Object.hasOwn(state?.projects ?? {}, key) ? state.projects[key] : null;
   return typeof p?.controllerRun?.runId === "string" ? p.controllerRun.runId : null;
@@ -862,7 +862,11 @@ function checkRunId(state, project, runId) {
   if ((runId ?? null) !== storedRunId(state, project)) refuseDispatch("CONTROLLER_STALE");
 }
 
-/** F2: throws CONTROLLER_STALE unless `runId` is the project's stored controller-run id. Pass `opts.state` to check a locked read. */
+/**
+ * F2: throws CONTROLLER_STALE unless `runId` is the project's stored controller-run id. Without `opts.state` this is an
+ * UNLOCKED read of state.json, only advisory: a mint can land right after it returns. Any caller that acts on the
+ * answer (the F1 merge step) must pass a `state` read under the scheduler state lock (mutate) and act in that same lock.
+ */
 export function assertRunId(project, runId, opts = {}) {
   checkRunId(opts.state ?? readSchedulerState(opts), project, runId);
   return true;
@@ -1073,6 +1077,8 @@ export async function dispatchUnit(workId, input, opts) {
       if (prev && Object.entries(binding).some(([k, v]) => prev[k] !== v)) refuseDispatch("DISPATCH_STALE");
       if (prev?.status === "needs-owner") refuseDispatch(prev.reason);
       if (pending && !last.agentId) refuseDispatch("SPAWN_UNCONFIRMED");
+      // F2 r1 (H1): resuming a pending or passed attempt needs the run it was granted under (pre-F2 steps: none).
+      if ((pending || replay) && (last.runId ?? null) !== (input.runId ?? null)) refuseDispatch("CONTROLLER_STALE");
       if (pending || replay) return { d: prev, step: last };
       const reset = w.dispatchReset;
       const sameGrant = reset?.revision === w.authRevision && reset.targetSha === auth.targetSha;
@@ -1088,9 +1094,12 @@ export async function dispatchUnit(workId, input, opts) {
       if (profile === "Review" && (!w.writerProvenance.length || w.writerProvenance.some(a => !a.family)))
         refuseDispatch("UNKNOWN_FAMILY");
       const d = w.dispatch ??= { ...binding, branch, base, priorRetries, attempts: [] };
-      const step = { id: randomUUID(), profile, tip, ts };
+      // F2 r1 (H1): the run id this attempt was granted under rides on the step (state) and the spawn labels, so the
+      // runner's pre-spawn recheck (checkStudioSpawnGate dispatchAttempt) and the receipt refuse a re-flipped run.
+      const step = { id: randomUUID(), profile, tip, ts, runId: input.runId ?? null };
       d.attempts.push(step);
-      const labels = { team: w.project, lane: w.lane, branch, "vs.work-id": workId, "vs.scheduler-attempt": step.id };
+      const labels = { team: w.project, lane: w.lane, branch, "vs.work-id": workId, "vs.scheduler-attempt": step.id,
+        ...(step.runId && { "vs.controller-run": step.runId }) };
       if (profile === "Review") {
         step.reviewBase = risk.elevated ? risk.base : base;
         Object.assign(labels, {
@@ -1167,6 +1176,8 @@ export async function dispatchUnit(workId, input, opts) {
     const receipt = await update((w, state, cfg, ts) => {
       const active = current(w);
       dispatchGrant(w, cfg, opts, null, stakes, targetBranch, state, input.runId);
+      // F2 r1 (H1): the receipt binds to the run the attempt was granted under, not just the caller's current id.
+      if ((active.runId ?? null) !== storedRunId(state, w.project)) refuseDispatch("CONTROLLER_STALE");
       if (w.authRevision !== d.revision || w.targetSha !== d.targetSha || w.nextAction !== d.nextAction) refuseDispatch("DISPATCH_STALE");
       if (!writer && (!w.writerProvenance.length || w.writerProvenance.some(a =>
         !a.family || a.family === family || a.agentId === agent.id))) refuseDispatch("REVIEW_NOT_INDEPENDENT");

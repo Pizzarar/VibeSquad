@@ -4955,6 +4955,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           team: studioTeam, lane: crunchLane || spawnLoc?.lane,
           role, kind: kindRaw, workId: inferredWork ? undefined : reqLabels["vs.work-id"] || env?.VS_WORK_ID,
           promiseRef: studioPromise, dispatchAttempt: reqLabels["vs.scheduler-attempt"],
+          // F2 r1 (H1): the controller run the scheduler granted this attempt under; the gate refuses CONTROLLER_STALE.
+          controllerRun: reqLabels["vs.scheduler-attempt"] ? reqLabels["vs.controller-run"] ?? null : undefined,
           // Scheduler state lives in home. Leave the artifact checkout to the lane registry.
           homeDir: baseDir(), rootDir: REPO_ROOT,
         });
