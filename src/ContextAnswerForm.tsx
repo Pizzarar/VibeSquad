@@ -14,19 +14,26 @@ import { createSendLock, tryAcquire } from "./sendGuard";
 const CHIP_LABEL = "Context question";
 const preview = (text: string) => text.length > 140 ? `${text.slice(0, 139)}…` : text;
 
-/** Who One Chat is addressed to, while its composer is showing and the fold is on. */
-function foldTarget(): string | null {
+/** Who One Chat is addressed to, while its composer is showing and the fold is on. `inView`: only if it is not scrolled away
+ *  (under 1600px a lane keeps One Chat in a bottom drawer that can open below the fold). */
+function foldTarget(inView = false): string | null {
   if (!oneChatFoldOn("f0") || !oneChatFoldOn("f4")) return null;
   const panel = document.querySelector<HTMLElement>("#shell-v2-overlord-chat");
-  if (!panel?.querySelector<HTMLElement>(".composer textarea")?.offsetParent) return null;
+  const box = panel?.querySelector<HTMLElement>(".composer textarea");
+  if (!panel || !box?.offsetParent) return null;
+  if (inView) {
+    const { top, bottom } = box.getBoundingClientRect();
+    if (top < 0 || bottom > window.innerHeight) return null;
+  }
   return panel.querySelector<HTMLElement>("[data-target-id]")?.dataset.targetId ?? null;
 }
 
-/** The rail can be folded, minimized or swapped while a question is open, so this keeps looking (only while a form is up). */
+/** The rail can be folded, minimized or swapped while a question is open, so this keeps looking (only while a form is up).
+ *  Moving to One Chat takes a composer in view; scrolling it away afterwards does not move the reply back. */
 function useFoldReady(): boolean {
-  const [ready, setReady] = useState(() => foldTarget() !== null);
+  const [ready, setReady] = useState(() => foldTarget(true) !== null);
   useLayoutEffect(() => {
-    const look = () => setReady(foldTarget() !== null);
+    const look = () => setReady(was => foldTarget(!was) !== null);
     look();
     const timer = setInterval(look, 400);
     return () => clearInterval(timer);
@@ -57,7 +64,7 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
   const lock = useRef(createSendLock());
 
   const fromChat = useRef<OneChatChip["payload"]["send"]>(() => {});
-  const chip = useRef<OneChatChip>({ label: CHIP_LABEL, payload: { send: reply => fromChat.current(reply) } });
+  const chip = useRef<OneChatChip>({ label: `${CHIP_LABEL}: ${answer.question}`, payload: { send: reply => fromChat.current(reply) } });
 
   /** An undone or failed One Chat reply goes back to where it was typed; to this box if that is gone. */
   const giveBack = useCallback((reply: string) => {
@@ -157,6 +164,7 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
     try {
       await answer.send(reply);
       closeContextAnswer(answer);
+      return `${CHIP_LABEL} · sent: ${preview(reply)}`;
     } catch (failure) {
       setText("");
       throw failure;
