@@ -22,6 +22,7 @@ import { openRightDockTab } from "./RightDock";
 import { undoHunk, undoHunks, type Hunk } from "./hunkUndo";
 import { getDraft } from "./drafts";
 import { getPending, subscribePending } from "./pendingSend";
+import { openOneChat } from "./openOneChat";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import { buildInlineEditPrompt, diffHunks, EDIT_SLOT, editHead, editTargets, hunkStats, pathForAgent, rangeLabel, sliceLines, snapshotHunkKey, type LineRange } from "./inlineEditLogic";
 
@@ -202,15 +203,6 @@ export async function startInlineEdit(opts: EditOpts): Promise<string | null> {
 
 /** Whether this shell has the docked One Chat at all (Classic and phone don't: they keep the prompt box). */
 export const oneChatHere = (): boolean => !!document.querySelector(".shell-v2-right-stack");
-
-/** Opens a folded or minimized One Chat and returns its recipient's id, or null when it has none. */
-async function openOneChat(): Promise<string | null> {
-  const panel = () => document.querySelector<HTMLElement>("#shell-v2-overlord-chat");
-  if (!panel()) document.querySelector<HTMLButtonElement>('.shell-v2-right-toggle[aria-expanded="false"]')?.click();
-  for (let i = 0; i < 20 && !panel(); i++) await new Promise((r) => setTimeout(r, 25));
-  panel()?.querySelector<HTMLButtonElement>(':scope > header button[aria-expanded="false"]')?.click();
-  return panel()?.querySelector<HTMLElement>("[data-target-id]")?.dataset.targetId ?? null;
-}
 
 /** Selects the last "[what should change]" once the draft is in the One Chat box, so typing replaces it. */
 function selectSlot() {
