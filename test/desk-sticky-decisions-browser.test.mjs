@@ -290,18 +290,17 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     await page.evaluate(agents => window.emitRunner({ kind: "roster", agents }), [agent, worker]);
     const decide = page.getByTestId("shell-v2-decide-open");
     await decide.locator(".shell-v2-decide-count").getByText("2", { exact: true }).waitFor();
+    // The header Decide is a count plus a link to the rail's Needs you (the rail is the one place to answer): no sheet opens.
     await decide.click();
-    const sheet = page.getByTestId("shell-v2-decide-sheet");
-    await sheet.getByText("2 items in Direction queue", { exact: true }).waitFor({ timeout: 3_000 });
-    assert.equal(await sheet.getByText(/No open decisions/).count(), 0);
-    await sheet.getByRole("button", { name: "Open Direction queue" }).click();
-    await sheet.waitFor({ state: "detached" });
+    assert.equal(await page.getByTestId("shell-v2-decide-sheet").count(), 0, "cockpit Decide opens no sheet");
+    await page.locator('section[aria-label="Needs you"] .shell-v2-right-disclosure').waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement?.closest('section[aria-label="Needs you"]') !== null), true, "focus lands in the rail's Needs you");
+    await direction.click();
     await panel.getByText("Chat-only choice", { exact: true }).waitFor();
     await panel.getByText("Confirm the follow-up", { exact: true }).waitFor();
     await page.locator("#station-tab-try").click();
     await panel.waitFor({ state: "detached" });
-    await decide.click();
-    await sheet.getByRole("button", { name: "Open Direction queue" }).click();
+    await direction.click();
     await panel.getByText("Chat-only choice", { exact: true }).waitFor();
 
     await page.setViewportSize({ width: 320, height: 700 });

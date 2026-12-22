@@ -245,7 +245,10 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   // A lane the registry marks removed or hidden never returns through stale stage data. Lanes the registry doesn't know stay.
   const laneGone = ({ projectId, laneId }: { projectId: string; laneId: string }) => {
     const team = views.find(view => view.team.id.toLowerCase() === projectId.toLowerCase())?.team;
-    const definition = team?.lanes.find(item => item.id.toLowerCase() === laneId.toLowerCase());
+    // A stage row under an old alias of a removed or hidden lane is gone too.
+    const needle = laneId.toLowerCase();
+    const definition = team?.lanes.find(item => item.id.toLowerCase() === needle)
+      ?? team?.lanes.find(item => item.aliases?.some(alias => alias.toLowerCase() === needle));
     return !!team && !!definition && (definition.state === "removed" || isHiddenLane(team, definition));
   };
   const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, activeExplorations,
@@ -385,12 +388,12 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
           const name = laneLabel(projectId, laneId);
           const code = `@${laneId}`;
           const location = project ? code : `${code} · ${projectLabel?.(projectId) ?? projectId}`;
-          const title = `${name} · ${location} · ${explorationStages[stage]} · ${state}`;
+          const title = `${name} · ${location}${stage === "unknown" ? "" : ` · ${explorationStages[stage]}`} · ${state}`;
           const card = <>
             <span className="shell-v2-exploring-glyph" aria-hidden={state === "Exploring"}
               aria-label={state === "Exploring" ? undefined : state} role="img" />
             <span className="shell-v2-exploring-label"><b>{name}</b><small>{location}</small></span>
-            <span className="shell-v2-exploring-stage">{explorationStages[stage]}</span>
+            {stage !== "unknown" && <span className="shell-v2-exploring-stage">{explorationStages[stage]}</span>}
           </>;
           return <li key={key}>
             <button type="button" className="shell-v2-exploring-card" data-state={state}

@@ -1,3 +1,4 @@
+import { revealRailNeedsYou } from "./shellV2CockpitNeeds";
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { DirectionQueueSummary } from "./ShellV2DirectionQueue";
@@ -9,8 +10,10 @@ import { UNASSIGNED } from "./teams";
 import { derived } from "./ui";
 import "./shellV2Cockpit.css";
 
-export function ShellV2DecideSheet({ count, children, queueOnly, projectId, onOpenQueue }: {
+export function ShellV2DecideSheet({ count, children, queueOnly, projectId, onOpenQueue, toRail }: {
   count: number;
+  /** Cockpit: the right rail is the one place to answer, so the header control is a count plus a link to it (the sheet is the fallback when no rail is mounted). */
+  toRail?: boolean;
   children: ReactNode;
   queueOnly: ReadonlyMap<string, number>;
   projectId?: string;
@@ -34,7 +37,8 @@ export function ShellV2DecideSheet({ count, children, queueOnly, projectId, onOp
   const close = () => setOpen(false);
   return <>
     <button type="button" className="shell-v2-link" ref={trigger} aria-haspopup="dialog" aria-expanded={open}
-      data-testid="shell-v2-decide-open" title={`${count} open across all projects`} onClick={() => setOpen(true)}>
+      data-testid="shell-v2-decide-open" title={toRail ? `${count} open across all projects: go to Needs you in the rail` : `${count} open across all projects`}
+      onClick={() => { if (!(toRail && revealRailNeedsYou())) setOpen(true); }}>
       Decide{count > 0 && <span className="shell-v2-decide-count">{count}</span>}
     </button>
     {open && createPortal(
@@ -58,7 +62,8 @@ export function ShellV2DecideSheet({ count, children, queueOnly, projectId, onOp
 }
 
 /** Use the Decision Desk’s existing approval cards, decision delivery and Undo controls in the cockpit. */
-export function ShellV2Decide({ items, count, queueOnly, projectId, onOpenQueue }: {
+export function ShellV2Decide({ items, count, queueOnly, projectId, onOpenQueue, toRail }: {
+  toRail?: boolean;
   items: DecisionItem[];
   count: number;
   queueOnly: ReadonlyMap<string, number>;
@@ -75,7 +80,7 @@ export function ShellV2Decide({ items, count, queueOnly, projectId, onOpenQueue 
   const waitingProposals = [...visibleIds].reduce((total, id) => total + (proposals[id] ?? 0), 0);
   const totalProposals = Object.values(proposals).reduce((total, count) => total + count, 0);
 
-  return <ShellV2DecideSheet count={count} queueOnly={queueOnly} projectId={projectId} onOpenQueue={onOpenQueue}>
+  return <ShellV2DecideSheet count={count} toRail={toRail} queueOnly={queueOnly} projectId={projectId} onOpenQueue={onOpenQueue}>
     <BoringDecisionDesk views={views} inWorkspace hasQueueAttention={queueOnly.size > 0} now={Date.now()} undoMs={APPLY_DELAY_MS}
       scope={{ overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems: items, waitingProposals, totalProposals }} />
   </ShellV2DecideSheet>;

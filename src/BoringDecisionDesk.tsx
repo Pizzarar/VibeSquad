@@ -1096,7 +1096,7 @@ function WaiverPreviewDetails({ preview, views }: { views: TeamView[]; preview: 
   );
 }
 
-function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, slideConfirm = false }: {
+export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, slideConfirm = false }: {
   slideConfirm?: boolean;
   views: TeamView[];
   item: DecisionItem;

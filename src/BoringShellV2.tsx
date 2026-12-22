@@ -398,7 +398,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
       </>}
     </div>
     {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
-    {attention.canDecide && <ShellV2Decide items={attention.items} count={attention.total}
+    {attention.canDecide && <ShellV2Decide items={attention.items} count={attention.total} toRail={!!cockpit}
       queueOnly={attention.queueOnly} projectId={project?.id} onOpenQueue={id => {
         if (id !== project?.id) onProject(id);
         setDirectionRequested(true);

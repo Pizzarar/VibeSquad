@@ -4,7 +4,7 @@ import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
 import { bustUrl } from "./boringBusts";
 import {
-  buildAnswerBatch, classifyDecisionRow, dispatchAnswerBatch, GrantOverrideButton, hasDecisionOptions, isUnresolvedBareLean,
+  buildAnswerBatch, classifyDecisionRow, OwnerActionCard, dispatchAnswerBatch, GrantOverrideButton, hasDecisionOptions, isUnresolvedBareLean,
   leanStage, notChoiceLabel, refreshDecisions, resolveLeanAlt, useDecisionRefreshError, useOpenDecisions,
   type DecisionItem, type StagedChoice,
 } from "./BoringDecisionDesk";
@@ -83,12 +83,14 @@ function useRailRow(id: string, defaultOpen: boolean, reveal: RailReveal | undef
   return { folded, setFolded, row };
 }
 
+const readViews = () => derived().views;
 function DecisionRow({ item, defaultOpen, reveal, onDecide }: { item: DecisionItem; defaultOpen: boolean; reveal?: RailReveal; onDecide?: () => void }) {
   const { folded, setFolded, row } = useRailRow(item.id, defaultOpen, reveal);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [proposalId, setProposalId] = useState<string | null>(null);
   const [reply, setReply] = useState("");
+  const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const restoreFocus = useRef<HTMLElement | null>(null);
   const hasChoices = hasDecisionOptions(item);
@@ -100,7 +102,10 @@ function DecisionRow({ item, defaultOpen, reveal, onDecide }: { item: DecisionIt
   const explicitLean = hasChoices && letteredLean < 0 && !isUnresolvedBareLean(item) ? trimmedLean : undefined;
   const lean = leanAlt < 0 ? explicitLean : undefined;
   // A free-text decision (no options) takes its answer here: the rail is the one place to answer.
-  const freeText = !lean && alts.length === 0 && classifyDecisionRow(item) !== "action" && !item.action && !item.cardType;
+  const rowType = classifyDecisionRow(item);
+  const ownerAction = rowType === "action" && !!item.action;
+  // A yes/no without a lean has no options to show and no free-text meaning: it is not a textarea case.
+  const freeText = !lean && alts.length === 0 && rowType !== "action" && rowType !== "yesno" && !item.action && !item.cardType;
 
   // A decision with suggested options also takes a custom answer (Direction's reply box moved here): kind "answer" only; yes/no keeps its buttons.
   const replyable = freeText || (hasChoices && classifyDecisionRow(item) === "answer" && !item.action && !item.cardType);
@@ -157,8 +162,10 @@ function DecisionRow({ item, defaultOpen, reveal, onDecide }: { item: DecisionIt
           <button type="button" className="boring-decision-choice is-not" disabled={sending}
             onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel({ lean, alts: alts.map(o => o.alt) })}</button>
         )}
-        {!lean && alts.length === 0 && !freeText && <a href="?view=decisions" onClick={decideClick(onDecide)}>Open Decision Desk</a>}
+        {!lean && alts.length === 0 && !freeText && !ownerAction && <a href="?view=decisions" onClick={decideClick(onDecide)}>Open Decision Desk</a>}
       </div>
+      {ownerAction && !folded && <OwnerActionCard views={views} item={item}
+        onSweep={() => void refreshDecisions()} onCatchUp={() => void refreshDecisions()} onWaiver={() => void refreshDecisions()} />}
       {replyable && !folded && <form className="shell-v2-right-reply" onSubmit={event => {
         event.preventDefault();
         const text = reply.trim();
@@ -300,7 +307,6 @@ export function StartOverlordRecovery({ error, busy, onStart }: { error?: string
   </>;
 }
 
-const readViews = () => derived().views;
 export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor, onDecide, onStartOverlord, overlordBusy, overlordError }: {
   projectId: string | null;
   /** Start the hub Overlord (for the selected project when there is one); the visible way out of the no-agent state. */

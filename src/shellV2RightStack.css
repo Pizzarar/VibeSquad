@@ -260,7 +260,7 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
     font-size: 0.9em;
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > header { gap: 4px 6px; }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 { flex: 1 1 auto; min-width: 0; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 { flex: 1 1 auto; min-width: 0; overflow: hidden; } /* a 260px rail clips the h2 instead of letting the count run under Expand */
   /* The scope ("this project") gives way before the link and Expand do, so the header never overflows the rail. */
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 > .shell-v2-right-disclosure { max-width: 100%; min-width: 0; }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section > header .shell-v2-right-scope { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -315,6 +315,10 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   /* An open decision's reason is shown in full (it is what the answer changes); the transcript floor gives way before it clips. */
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-reason { font-size: 0.85em; line-height: 1.3; margin-top: 2px; }
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice { min-height: 24px; padding-block: 2px; }
+  /* A long answer takes at most three lines (its full text stays in the tooltip), so on a narrow rail the last answer and None of these stay in reach. */
+  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice {
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden;
+  }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"][data-expanded] > .shell-v2-right-disclosure-body:not([hidden]) {
     max-height: 52dvh;
   }
