@@ -56,11 +56,39 @@ test("fold off (f14 or f0) or no One Chat on screen = no note", () => {
   assert.equal(M.noteBriefPing("Buddy", "x"), false, "no panel");
 });
 
-test("BriefEditor still sends the ping to the agent, and notes it only after the send succeeds", () => {
-  const src = readFileSync(join(ROOT, "src", "BriefEditor.tsx"), "utf8");
-  const send = src.indexOf("await sendMessage(live.agent.id, `Brief updated:");
-  const note = src.indexOf("noteBriefPing(");
-  assert.ok(send > 0, "auto ping kept");
-  assert.ok(note > send, "note after the send, so a failed send leaves no note");
-  assert.ok(src.indexOf("catch", send) > note, "note sits inside the try that guards the send");
+test("receipt time shows ET like the bubbles (R15)", () => {
+  const src = readFileSync(join(ROOT, "src", "Timeline.tsx"), "utf8");
+  assert.match(src, /<time dateTime=\{receipt\.ts\}>\{etClock\(receipt\.ts\)\}<\/time>/);
+});
+
+test("the receipt reads in plain words; the agent still gets the raw summary", async () => {
+  assert.equal(M.humanBriefSummary("header +3"), "3 lines added to header");
+  assert.equal(M.humanBriefSummary("Goal +1 −2"), "1 line added, 2 lines removed in Goal");
+  assert.equal(M.humanBriefSummary("Goal −2, new section Plan"), "2 lines removed in Goal; new section Plan");
+  assert.equal(M.humanBriefSummary("no content changes"), "no content changes");
+  reset();
+  const sent = [];
+  await M.sendBriefPing(async (id, t) => { sent.push([id, t]); }, { id: "buddy1", title: "Buddy" }, "docs/brainstorm/x.md", "header +3");
+  assert.deepEqual(sent, [["buddy1", "Brief updated: header +3. Re-read docs/brainstorm/x.md."]]);
+  assert.equal(M.getOneChatReceipts("ov1").at(-1).text, "Brief updated · told Buddy: 3 lines added to header");
+});
+
+test("two agents: the note lands in the on-screen One Chat and names the pinged agent", async () => {
+  reset("ov1");
+  await M.sendBriefPing(async () => {}, { id: "buddy2", title: "Buddy" }, "p.md", "Goal +1");
+  assert.equal(M.getOneChatReceipts("ov1").at(-1).text, "Brief updated · told Buddy: 1 line added to Goal");
+  assert.equal(M.getOneChatReceipts("buddy2").length, 0, "not keyed to the pinged agent");
+});
+
+test("a rejected send adds no receipt; the receipt itself is never sent", async () => {
+  reset();
+  const n = M.getOneChatReceipts("ov1").length;
+  const sent = [];
+  await assert.rejects(M.sendBriefPing(async (id, t) => { sent.push(t); throw new Error("down"); }, { id: "b", title: "Buddy" }, "p.md", "header +1"), /down/);
+  assert.equal(M.getOneChatReceipts("ov1").length, n);
+  assert.equal(sent.length, 1);
+  await M.sendBriefPing(async (id, t) => { sent.push(t); }, { id: "b", title: "Buddy" }, "p.md", "header +1");
+  assert.equal(sent.length, 2, "exactly one send per ping");
+  assert.ok(sent.every(t => !t.includes("told Buddy")), "no receipt text ever goes to sendMessage");
+  assert.equal(M.getOneChatReceipts("ov1").length, n + 1);
 });
