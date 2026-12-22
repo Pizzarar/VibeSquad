@@ -101,8 +101,8 @@ function ReasonLine({ row, live }: { row: FeatureRow; live: boolean }) {
   return <div className="fx-next fx-reason" data-testid="fx-reason">{pre}{row.reason}</div>;
 }
 
-function FeatureRowView({ row, live, clockNow, selected, onSelect, canJump, onJump }: {
-  row: FeatureRow; live: boolean; clockNow: number; selected: boolean; onSelect: () => void; canJump: boolean; onJump: () => void;
+function FeatureRowView({ row, live, clockNow, selected, onSelect, canJump, onJump, onDismissed }: {
+  row: FeatureRow; live: boolean; clockNow: number; selected: boolean; onSelect: () => void; canJump: boolean; onJump: () => void; onDismissed: (key: string) => void;
 }) {
   const kind = row.stopped ? "stop" : STATE_KIND[row.state];
   const label = row.stopped ? "Stopped" : STATE_LABEL[row.state];
@@ -132,7 +132,7 @@ function FeatureRowView({ row, live, clockNow, selected, onSelect, canJump, onJu
       {clock && <span className="fx-clock" data-testid="fx-clock">{row.tool!.name} · {clock}</span>}
       {!live && row.tool && <span className="fx-lastknown">last known: {row.tool.name}</span>}
       {row.state === "errored" && row.dismissAgent && !row.stopped
-        ? <button type="button" className="fx-btn" data-testid="fx-dismiss" onClick={() => dismissLocal(row.dismissAgent!.id, row.dismissAgent!.reason)}
+        ? <button type="button" className="fx-btn" data-testid="fx-dismiss" onClick={() => { onDismissed(row.key); dismissLocal(row.dismissAgent!.id, row.dismissAgent!.reason); }}
             title="Hide this error until it changes">Dismiss</button>
         : <span className="fx-agents"><Avatars n={n} /> {live ? agents : `last known: ${agents}`}</span>}
     </div>
@@ -200,7 +200,24 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     rootRef.current?.querySelector<HTMLElement>(`.fx-tile[data-list="${next}"]`)?.focus();
   };
   const choose = (which: FeatureList) => setList(current => current === which && which !== "now" ? "now" : which);
-  const rowProps = (row: FeatureRow) => ({
+  // Focus never drops to <body>: after a Dismiss it moves to the next row (or the one before, or the list); after the detail pane
+  // closes it goes back to the row that opened it. Esc is not used here: the station strip owns Esc (it closes the station).
+  const nameButton = (key: string) => Array.from(rootRef.current?.querySelectorAll<HTMLElement>(".fx-row") ?? []).find(el => el.dataset.feature === key)?.querySelector<HTMLElement>(".fx-name") ?? null;
+  const focusAfterDismiss = (key: string) => {
+    const rows = Array.from(rootRef.current?.querySelectorAll<HTMLElement>(".fx-row") ?? []);
+    const i = rows.findIndex(el => el.dataset.feature === key);
+    const next = rows[i + 1] ?? rows[i - 1];
+    window.requestAnimationFrame(() => {
+      const el = next?.isConnected ? next.querySelector<HTMLElement>(".fx-name") : null;
+      (el ?? rootRef.current?.querySelector<HTMLElement>("#fx-list"))?.focus();
+    });
+  };
+  const closeDetail = () => {
+    const key = selectedKey;
+    onSelect(null);
+    if (key) window.requestAnimationFrame(() => (nameButton(key) ?? rootRef.current?.querySelector<HTMLElement>("#fx-list"))?.focus());
+  };
+  const rowProps = (row: FeatureRow) => ({ onDismissed: focusAfterDismiss,
     row, live: known, clockNow, selected: selectedKey === row.key, onSelect: () => onSelect(selectedKey === row.key ? null : row.key),
     canJump: !!row.ask?.id && targets.has(row.ask.id), onJump: () => { if (row.ask?.id) jumpToAnswer(row.ask.id, rootRef.current); },
   });
@@ -294,7 +311,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     </header>
     {problems && problems.length > 0 && <div className="tl-notice" role="alert"><span>{problems.join(" ")}</span>{onRetry && <button type="button" onClick={onRetry}>Retry</button>}</div>}
     <div className="fx-body">
-      <div className="fx-list" id="fx-list" role="region" aria-label={`${LIST_LABEL[list]} list`} data-testid="fx-list">
+      <div className="fx-list" id="fx-list" role="region" tabIndex={-1} aria-label={`${LIST_LABEL[list]} list`} data-testid="fx-list">
         {list !== "now" && <div className="fx-sec">{LIST_LABEL[list]}{list === "coming" ? " · in order" : ""}</div>}
         {listBody}
       </div>
@@ -312,7 +329,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
           {onOpenAgent && selected.agentIds.slice(0, 3).map((id, i) => <button type="button" key={id} onClick={() => onOpenAgent(id)}>{selected.agentIds.length > 1 ? `Open agent ${i + 1}` : "Open agent"}</button>)}
           {onOpenTry && <button type="button" onClick={onOpenTry}>Open in Try</button>}
         </div>
-        <button type="button" className="tb-detail-x" onClick={() => onSelect(null)} aria-label="Close details" title="Close">×</button>
+        <button type="button" className="tb-detail-x" onClick={closeDetail} aria-label="Close details" title="Close">×</button>
       </aside>}
     </div>
     <IdeasFooter />

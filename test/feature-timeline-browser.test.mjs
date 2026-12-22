@@ -26,9 +26,9 @@ const WORK = [
 const LANE_NEXT = { "vibesquad/desk": [{ id: "unit-a", goal: "Coming tile list", state: "ready" }, { id: "unit-b", goal: "Ideas footer polish", state: "ready" }] };
 const PROPOSALS = [{ id: "prop-1", teamId: "vibesquad", title: "Lane-free detail pane", status: "pending", createdAt: new Date(NOW - 3600_000).toISOString() }];
 
-async function visit(t, { link = "connected", sched = "up", width = 1440, height = 900, theme = "light", init = "", shot = "", coming = true }, body) {
+async function visit(t, { link = "connected", sched = "up", width = 1440, height = 900, theme = "light", init = "", shot = "", coming = true, promises = [], work = [], find = [] }, body) {
   const events = link === "none" ? [] : [{ kind: link }];
-  const status = { projects: { vibesquad: { waveNumber: 1 } }, work: WORK, laneNext: coming ? LANE_NEXT : {} };
+  const status = { projects: { vibesquad: { waveNumber: 1 } }, work: [...WORK, ...work], laneNext: coming ? LANE_NEXT : {}, promises };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: theme },
@@ -44,10 +44,11 @@ async function visit(t, { link = "connected", sched = "up", width = 1440, height
         [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
         [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [
           { id: "i1", status: "accepted", text: "a", laneId: "desk", ts: NOW }, { id: "i2", status: "accepted", text: "b", laneId: "desk", ts: NOW },
-          { id: "i3", status: "parked", text: "c", laneId: "desk", ts: NOW }, { id: "i4", status: "rejected", text: "d", laneId: "desk", ts: NOW }] } })],
+          { id: "i3", status: "parked", text: "c", laneId: "desk", ts: NOW }, { id: "i4", status: "rejected", text: "d", laneId: "desk", ts: NOW },
+          { id: "i5", status: "parked", parkedAt: new Date(NOW).toISOString(), text: "e", laneId: "desk", ts: NOW }] } })],
         ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
         [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, r => r.fulfill({ json: { ok: true, items: PROPOSALS, proposals: PROPOSALS } })],
-        ["**/__vibesquad/proposals/find?*", r => r.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/find?*", r => r.fulfill({ json: { ok: true, items: find } })],
         [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
       ],
       url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Atimeline",
@@ -81,8 +82,8 @@ test("rows, tiles, Coming list (count = rows), Quiet expand, keyboard, Ideas foo
     assert.match(text, /Bash npm test · \d+m \d\ds/, "live tool clock");
     const list = fx.getByTestId("fx-list");
     for (const lane of ["Desk Redesign", "Bug Chaser", "@desk", "@bug"]) assert.ok(!(await list.innerText()).includes(lane), `no lane name "${lane}" in the list`);
-    // Ideas: accepted only (2), parked counted apart (1).
-    assert.match(await fx.getByTestId("fx-ideas").innerText(), /Ideas \(2\)[\s\S]*1 more parked/);
+    // Ideas: N = still to triage (parked, no parkedAt: 1); accepted (2) and deferred (parked with parkedAt: 1) are counted apart; rejected never.
+    assert.match(await fx.getByTestId("fx-ideas").innerText(), /Ideas \(1\)[\s\S]*2 accepted, not started · 1 deferred/);
     // Coming tile: keyboard open, count equals rows, numbered, proposal waits for the OK.
     const tile = fx.getByTestId("fx-tile-coming");
     await fx.getByTestId("fx-tile-now").focus();
@@ -171,5 +172,110 @@ test("Coming known and empty: says nothing is recorded as next, tile 0", { skip,
       // A pending proposal still lists as coming: count must equal rows.
       assert.equal((await fx.getByTestId("fx-tile-coming").locator("b").innerText()).trim(), String(await fx.getByTestId("fx-coming-row").count()));
     }
+  });
+});
+
+// A pending proposal (open, has a promise, not authorized) as /proposals/find returns it.
+const FIND = [{ laneId: "desk", proposal: { id: "prop-ok", title: "Phone layout for the Timeline", status: "open", promise: { goal: "Phone layout" } }, authorizationState: "pending" }];
+const PROMISES = [
+  { project: "vibesquad", lane: "desk", proposalId: "pa-1", title: "Approved but not started", state: "awaiting-start" },
+  { project: "vibesquad", lane: "desk", proposalId: "pa-2", title: "Marked in progress, nothing running", state: "in-progress" },
+  { project: "vibesquad", lane: "desk", proposalId: "pa-3", title: "Already landed", state: "landed" },
+];
+
+test("Coming: a proposal waits for your OK; approved promises sit below, unnumbered and not counted; an in-progress one with no row stays visible", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { find: FIND, promises: PROMISES, shot: SHOTS && `${SHOTS}/test-1440-light-coming-approved.png` }, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    await fx.getByTestId("fx-tile-coming").click();
+    const prop = fx.getByTestId("fx-coming-row").filter({ hasText: "Phone layout for the Timeline" });
+    assert.equal(await prop.count(), 1, "the pending proposal is a Coming row");
+    assert.equal((await prop.getByTestId("fx-await").innerText()).trim(), "waiting for your OK");
+    assert.equal(await prop.getAttribute("data-await"), "true");
+    const rows = await fx.getByTestId("fx-coming-row").count();
+    assert.equal((await fx.getByTestId("fx-tile-coming").locator("b").innerText()).trim(), String(rows), "the tile counts only the numbered rows");
+    const group = fx.getByTestId("fx-approved");
+    assert.match(await group.innerText(), /^Approved, progress not recorded \(2\)/i);
+    assert.doesNotMatch(await group.innerText(), /next/i, "the group is never called next");
+    assert.deepEqual(await group.getByTestId("fx-approved-row").locator(".fx-cname").allInnerTexts(), ["Approved but not started", "Marked in progress, nothing running"]);
+    assert.equal(await group.locator(".fx-num").count(), 0, "not numbered");
+    assert.equal(await group.locator("ol").count(), 0);
+    assert.ok(await group.evaluate((g, ol) => !!(ol && (ol.compareDocumentPosition(g) & Node.DOCUMENT_POSITION_FOLLOWING)), await fx.locator("ol.fx-coming").elementHandle()), "below the numbered list");
+    assert.doesNotMatch(await fx.getByTestId("fx-list").innerText(), /Already landed/, "a landed promise is done, not listed");
+  });
+});
+
+test("Coming empty but approved not: says nothing is recorded as next and still shows the approved group", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { coming: false, promises: PROMISES.slice(0, 1) }, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    await fx.getByTestId("fx-tile-coming").click();
+    // The view's own pending proposal stub (PROPOSALS) is not a /find item, so nothing is coming.
+    assert.equal((await fx.getByTestId("fx-tile-coming").locator("b").innerText()).trim(), "0");
+    assert.match(await fx.getByTestId("fx-coming-empty").innerText(), /Nothing is recorded as next/);
+    assert.match(await fx.getByTestId("fx-approved").innerText(), /Approved, progress not recorded \(1\)[\s\S]*Approved but not started/i);
+  });
+});
+
+test("stopped unit: in Quiet with a Stopped pill, reason code and explanation, no button; Quiet's closed line names it", { skip, timeout: 90_000 }, async t => {
+  // Shape of the live record (12-22): a parked wave unit whose checkpoint says needs-owner PROMISE_UNAUTHORIZED, no held ask behind it.
+  const stoppedWork = { workId: "w-stop", project: "vibesquad", lane: "art", state: "parked", parkedAt: new Date(NOW).toISOString(), nextAction: "Sprite sheet export",
+    retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED" },
+    checkpoints: [{ id: "cp1", ts: new Date(NOW).toISOString(), summary: "wave unit needs-owner PROMISE_UNAUTHORIZED", nextAction: "Sprite sheet export" }] };
+  await visit(t, { work: [stoppedWork] }, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    assert.equal(await fx.locator(".fx-row", { hasText: "Sprite sheet export" }).count(), 0, "not in Shown");
+    const why = fx.getByTestId("fx-quiet-why");
+    assert.match(await why.innerText(), /^1 stopped · /);
+    assert.doesNotMatch(await why.innerText(), /nothing needs you/, "no all-clear while a unit is stopped");
+    await fx.getByTestId("fx-quiet").locator("> button").click();
+    const item = fx.locator("#fx-quiet-list li[data-stopped]");
+    assert.equal(await item.count(), 1);
+    const text = await item.innerText();
+    assert.match(text, /Sprite sheet export[\s\S]*Stopped[\s\S]*PROMISE_UNAUTHORIZED[\s\S]*\S/);
+    assert.equal(await item.locator("button").count(), 1, "only the row itself (opens details); no Dismiss or Retry");
+    assert.equal(await item.getByRole("button", { name: /Dismiss|Retry/ }).count(), 0);
+    await item.locator("button").click();
+    assert.match(await fx.getByTestId("fx-detail").innerText(), /Stopped/);
+  });
+});
+
+test("keyboard and focus: tiles by arrows/Home/End, Quiet by Space, detail opens and closes on Enter, × returns focus to the row, Dismiss keeps focus in the list", { skip, timeout: 90_000 }, async t => {
+  await visit(t, {}, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    const active = () => page.evaluate(() => { const a = document.activeElement; return a ? `${a.getAttribute("data-list") ?? ""}|${a.className}|${a.closest(".fx-row")?.getAttribute("data-feature") ?? ""}` : ""; });
+    await fx.getByTestId("fx-tile-now").focus();
+    await page.keyboard.press("End");
+    assert.match(await active(), /^done\|/);
+    await page.keyboard.press("ArrowRight");
+    assert.match(await active(), /^now\|/, "wraps");
+    await page.keyboard.press("ArrowLeft");
+    assert.match(await active(), /^done\|/);
+    await page.keyboard.press("Home");
+    assert.match(await active(), /^now\|/);
+    // Quiet toggles with Space.
+    const quiet = fx.getByTestId("fx-quiet").locator("> button");
+    await quiet.focus(); await page.keyboard.press("Space");
+    assert.equal(await quiet.getAttribute("aria-expanded"), "true");
+    await page.keyboard.press("Space");
+    assert.equal(await quiet.getAttribute("aria-expanded"), "false");
+    // Detail: Enter on a row name opens it; Enter again or × closes it, and focus is back on that row's name.
+    // (Esc belongs to the station strip: it closes the whole station, so the pane does not claim it.)
+    const name = fx.locator(".fx-row .fx-name").first();
+    const key = await name.evaluate(el => el.closest(".fx-row").getAttribute("data-feature"));
+    await name.focus(); await page.keyboard.press("Enter");
+    await fx.getByTestId("fx-detail").waitFor();
+    assert.equal(await name.getAttribute("aria-pressed"), "true");
+    await page.keyboard.press("Enter");
+    assert.equal(await fx.getByTestId("fx-detail").count(), 0, "Enter on the same name closes it");
+    await page.keyboard.press("Enter");
+    await fx.getByTestId("fx-detail").getByRole("button", { name: "Close details" }).focus();
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(100);
+    assert.equal(await fx.getByTestId("fx-detail").count(), 0, "× closes it");
+    assert.equal((await active()).split("|")[2], key, "focus is back on the row that opened it");
+    // Dismiss with the keyboard: the row leaves and focus lands on a neighbouring row, never <body>.
+    const dismiss = fx.getByTestId("fx-dismiss").first();
+    await dismiss.focus(); await page.keyboard.press("Enter");
+    await page.waitForTimeout(200);
+    assert.ok(await page.evaluate(() => !!document.activeElement?.closest('[data-testid="feature-timeline"]')), "focus stays in the Timeline after Dismiss");
   });
 });
