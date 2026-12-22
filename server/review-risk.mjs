@@ -30,29 +30,43 @@ export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPa
   }
   if (!/^[0-9a-f]{40,64}$/.test(tip)) throw new Error("Cannot resolve Review tip");
   const historicalRef = expectedTip ? labels["vs.review-base"] : reviewRangeBaseOf(labels);
-  const { base, range } = await reviewScope(cwd, tip, historicalRef);
-  let names = "";
-  if (elevateOnPaths) {
-    if (!base) {
-      // No mainline to compare against. Include deletions too, never let an
-      // unavailable fork point turn an elevated change into ordinary work.
-      names = await git("log", "--format=", "--name-only", "-z", "--no-renames", tip, "--");
-    } else if (range.length > 1) {
-      // Inspect unit changes relative to clean merges. Combined diffs miss
-      // resolutions that discard an upstream change by taking one parent.
-      const paths = (...flags) => git("log", "--format=", "--name-only", "-z", "--no-renames", ...flags, ...range, "--");
-      const changes = await paths("--max-parents=2", "--remerge-diff");
-      // Git cannot remerge octopus merges. Include their full parent diffs.
-      const octopus = await paths("--min-parents=3", "--diff-merges=separate");
-      names = changes == null || octopus == null ? null : changes + octopus;
-    } else {
-      names = await git("diff", "--name-only", "-z", "--no-renames", ...range, "--");
-    }
-    if (names == null) throw new Error("Cannot inspect Review paths");
-  }
+  const scope = await reviewScope(cwd, tip, historicalRef);
+  const { base, range } = scope;
+  // idea-3148: a landed tip whose fork cannot be proved is judged on the label range only at Review admission. `vs verdict`
+  // (expectedTip) keeps the whole-history scan, so a stamped delta base never clears a landed Tier A tip.
+  const deltaBase = scope.deltaBase && (base || !expectedTip) ? scope.deltaBase : "";
+  const names = elevateOnPaths ? await reviewPaths(git, tip, base || deltaBase, base ? range : [`^${deltaBase}`, tip]) : "";
   const risk = reviewRisk(names ? names.split("\0").filter(Boolean) : [], labels);
   if (risk.elevated && !base) throw new Error("Tier A requires a verifiable full branch base");
+  if (deltaBase) {
+    // Risk above is judged on the proved fork..tip range (or, with no fork, the label range): a caller-named base newer
+    // than the fork narrows only a non-Tier-A review, never a Tier A one.
+    if (risk.elevated) throw new Error(`Tier A requires a verifiable full branch base: review range base narrows the proved fork ${base.slice(0, 12)}`);
+    return { ...risk, base: deltaBase, tip, branch, range: [`${deltaBase}..${tip}`] };
+  }
   return { ...risk, base, tip, branch, range };
+}
+
+async function reviewPaths(git, tip, base, range) {
+  let names;
+  if (!base) {
+    // No mainline to compare against. Include deletions too, never let an
+    // unavailable fork point turn an elevated change into ordinary work.
+    names = await git("log", "--format=", "--name-only", "-z", "--no-renames", tip, "--");
+  } else if (range.length > 1) {
+    // (A no-fork label range is passed as [^base, tip] so it takes this per-commit path too.)
+    // Inspect unit changes relative to clean merges. Combined diffs miss
+    // resolutions that discard an upstream change by taking one parent.
+    const paths = (...flags) => git("log", "--format=", "--name-only", "-z", "--no-renames", ...flags, ...range, "--");
+    const changes = await paths("--max-parents=2", "--remerge-diff");
+    // Git cannot remerge octopus merges. Include their full parent diffs.
+    const octopus = await paths("--min-parents=3", "--diff-merges=separate");
+    names = changes == null || octopus == null ? null : changes + octopus;
+  } else {
+    names = await git("diff", "--name-only", "-z", "--no-renames", ...range, "--");
+  }
+  if (names == null) throw new Error("Cannot inspect Review paths");
+  return names;
 }
 
 async function describeUnexplained(cwd, commits, runs, stakes) {
@@ -213,7 +227,17 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
         waiverAudit?.(stamp.scope.slice("waiver:".length), stamped, reviewer) === true) return;
     throw new Error("Unverified Tier A review waiver");
   }
-  if (!reviewer || writers.includes(reviewer) || String(labels["vs.review-writers"] ?? "").split("+").includes(reviewer)) {
-    throw new Error(`reviewer-ineligible=${reviewer || "unknown"} Tier A requires an independent reviewer`);
-  }
+  const stampedWriters = String(labels["vs.review-writers"] ?? "").split("+").filter(Boolean);
+  if (reviewer && !writers.includes(reviewer) && !stampedWriters.includes(reviewer)) return;
+  // idea-3379 (owner rule ny-4313066e): a same-family reviewer is binding only when BOTH hold: (1) the server's own
+  // inspection of this tip says no independent family is required (requiresIndependent: not tierA-security by caller
+  // stakes, vs.min-stakes or a path floor, re-derived here, never read from the stamp), and (2) the hook-only claude-cross
+  // stamp (dropped from requests, re-stamped at final admission) records a mode=self|cross admission for this reviewer
+  // family, model, branch and reviewed tip. Mixed writers (two families) and unknown writers still need an independent one.
+  const model = agent.model || labels["vs.model"];
+  const writerSet = new Set([...writers, ...stampedWriters]);
+  if (reviewer && !review.requiresIndependent && writerSet.size === 1 && writerSet.has(reviewer) &&
+      stamp && (stamp.mode === "self" || stamp.mode === "cross") && stamp.family === reviewer &&
+      stamp.branch === review.branch && stamp.tip === reviewed && Boolean(model) && stamp.model === model) return;
+  throw new Error(`reviewer-ineligible=${reviewer || "unknown"} Tier A requires an independent reviewer`);
 }

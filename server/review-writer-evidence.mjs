@@ -271,10 +271,17 @@ export async function sameRepoAsRuns(cwd, runs, git, { allowSwept = false } = {}
   return true;
 }
 
-/** Resolve the upstream once. A local integration can contain commits still pending upstream. */
+/**
+ * Resolve the upstream once. A local integration can contain commits still pending upstream.
+ * idea-3148: for a tip already on the upstream, `deltaBase` is a caller-named base (a review-range label) newer than the
+ * proved fork, or the label base when no fork can be proved. It never replaces `base`: inspectReview judges risk on the
+ * proved fork..tip range and narrows the reviewed range to deltaBase..tip only when that is not Tier A.
+ */
 export async function reviewScope(cwd, tip, baseRef = "", git = defaultGit) {
-  const { upstream, bases, mergedBase } = await upstreamReview(cwd, tip, baseRef, git);
-  if (mergedBase != null) return { base: mergedBase, range: mergedBase ? [`${mergedBase}..${tip}`] : [] };
+  const { upstream, bases, mergedBase, deltaBase } = await upstreamReview(cwd, tip, baseRef, git);
+  if (mergedBase != null) {
+    return { base: mergedBase, range: mergedBase ? [`${mergedBase}..${tip}`] : [], ...(deltaBase ? { deltaBase } : {}) };
+  }
   if (upstream) return nearestFork(cwd, tip, upstream, bases, git);
   return reviewForkScope(cwd, tip, git);
 }
@@ -291,24 +298,42 @@ async function upstreamReview(cwd, tip, baseRef, git) {
     const bases = await mergeBases(cwd, tip, upstream, git);
     if (!bases) return { mergedBase: "" };
     if (bases[0] !== tip) return { upstream, bases };
-    return { mergedBase: await historicalFork(cwd, tip, upstream, baseRef, git) };
+    const fork = await historicalFork(cwd, tip, upstream, git);
+    if (!baseRef) return { mergedBase: fork };
+    if (!REF_SAFE_RE.test(baseRef) || baseRef.includes("..")) return { mergedBase: "" };
+    const base = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]))?.trim();
+    // The tip is on the upstream, so a base that is its ancestor is on the upstream too (both range ends on origin).
+    if (!base || base === tip || await git(cwd, ["merge-base", "--is-ancestor", base, tip]) === null) return { mergedBase: "" };
+    if (!fork) return { mergedBase: "", deltaBase: base };
+    if (await git(cwd, ["merge-base", "--is-ancestor", base, fork]) !== null) return { mergedBase: fork };
+    if (await git(cwd, ["merge-base", "--is-ancestor", fork, base]) !== null) return { mergedBase: fork, deltaBase: base };
+    return { mergedBase: "" };
   }
   return {};
 }
 
-async function historicalFork(cwd, tip, upstream, baseRef, git) {
-  const history = await git(cwd, ["rev-list", "--ancestry-path", "--first-parent", "--reverse", `${tip}..${upstream}`]);
-  const integration = history?.split("\n", 1)[0];
+async function historicalFork(cwd, tip, upstream, git) {
+  // idea-3148: `--ancestry-path --first-parent` only follows first-parent edges, so a tip that reached the upstream as the
+  // side parent of a lane catch-up merge that was then fast-forwarded (548d661f1 via 7e6cd3010) had no path and gave "".
+  // Walk the upstream's own first-parent chain and take its oldest commit that contains the tip (full ancestry path). That
+  // integration commit is fixed by upstream history, never by a caller label.
+  const [chain, descendants] = await Promise.all([
+    git(cwd, ["rev-list", "--first-parent", `${tip}..${upstream}`]),
+    git(cwd, ["rev-list", "--ancestry-path", `${tip}..${upstream}`]),
+  ]);
+  if (chain == null || descendants == null) return "";
+  const contains = new Set(descendants.split("\n").filter(Boolean));
+  let integration = "";
+  // Containment is monotonic along the chain (newest first): stop at the first commit without the tip.
+  for (const sha of chain.split("\n")) {
+    if (!contains.has(sha)) break;
+    integration = sha;
+  }
   if (!integration) return "";
   // The first upstream commit containing tip must have acquired it from a side parent.
   // If its first parent already contains tip, upstream history has no separate landing boundary.
   const fork = (await git(cwd, ["merge-base", "--all", `${integration}^1`, tip]))?.trim();
   if (!/^[0-9a-f]{40,64}$/.test(fork ?? "") || fork === tip) return "";
-  if (baseRef) {
-    if (!REF_SAFE_RE.test(baseRef) || baseRef.includes("..")) return "";
-    const base = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]))?.trim();
-    if (!base || await git(cwd, ["merge-base", "--is-ancestor", base, fork]) === null) return "";
-  }
   return fork;
 }
 

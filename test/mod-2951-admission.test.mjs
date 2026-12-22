@@ -1,5 +1,6 @@
 // idea-2951 (@mod): ordinary writers without an independent reviewer are admitted for a marked self-review
-// (+ cross-family spot-check after merge); Tier A keeps the refusal (hard gate: Tier A review independence).
+// (+ cross-family spot-check after merge); tierA-security keeps the refusal (hard gate: Tier A security review independence).
+// idea-3379 (owner decision ny-4313066e, 12-19: "all of them except tierA-security"): tierA-invariant takes the same path.
 // A mechanical Review with no live cheap rung steps up to the mid tier, so grok-sub / codex count as reviewers.
 import "./setup/hermetic.mjs";
 import { routingFixture } from "./fixtures/inspect-spawn.mjs";
@@ -22,10 +23,10 @@ const A = "antigravity-cli";
 const C = "claude";
 const AGY = "agy-claude";
 const CWD = "/projects/VibeSquad/.worktrees/mod-2951-test";
-// The live 12-19 refusal a mechanical docs writer hit (before), and the Tier A text that must stay (after).
+// The live 12-19 refusal a mechanical docs writer hit (before), and the tierA-security text that must stay (after).
 const LIVE_REFUSAL = "NO_ELIGIBLE_REVIEWER: cannot start writer claude (no-independent-reviewer)";
-const ORDINARY = ["mechanical", "normal"];
-const TIER_A = ["tierA-invariant", "tierA-security"];
+const ORDINARY = ["mechanical", "normal", "tierA-invariant"];
+const TIER_A = ["tierA-security"];
 // Every independent Review route for a Claude writer capped (Gemini, codex, the Go pool, agy-claude); grok-sub unmetered.
 const NO_REVIEWER = [A, "codex", OPENCODE_GO_POOL, AGY];
 const capObj = (caps) => Object.fromEntries(caps.map((f) => [f, { capped: true }]));
@@ -73,7 +74,7 @@ const metricLines = (vsHome) => {
   return readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === "metric").map((e) => e.text);
 };
 
-test("writerReviewAdmission table: ordinary stakes admit a self-review-capable writer; Tier A, unknown and line-less families refuse", () => {
+test("writerReviewAdmission table: ordinary stakes and tierA-invariant admit a self-review-capable writer; tierA-security, unknown and line-less families refuse", () => {
   const caps = capObj(NO_REVIEWER);
   for (const stakes of [...ORDINARY, ...TIER_A]) {
     const independent = eligibleReviewersForWriter(C, { stakes, caps, usageList: [] });
@@ -97,7 +98,7 @@ test("writerReviewAdmission table: ordinary stakes admit a self-review-capable w
   assert.deepEqual(writerReviewAdmission("gemini", { stakes: "mechanical", caps: {}, usageList: [] }).selfReview, undefined);
 });
 
-test("roleSpawnProfile: a stranded ordinary Implement is admitted with reviewAdmission=self-review; Tier A refuses with the live string", () => {
+test("roleSpawnProfile: a stranded ordinary or tierA-invariant Implement is admitted with reviewAdmission=self-review; tierA-security refuses with the live string", () => {
   for (const stakes of ORDINARY) {
     const r = roleSpawnProfile("Implement", { prefer: A, caps: NO_REVIEWER, stakes });
     assert.equal(r.refusal, undefined, stakes);
@@ -111,7 +112,7 @@ test("roleSpawnProfile: a stranded ordinary Implement is admitted with reviewAdm
   }
 });
 
-test("hook: a mechanical docs writer with no independent reviewer starts labelled self-review + admission metric; Tier A refuses", withEnv(async ({ vsHome }) => {
+test("hook: a mechanical docs writer with no independent reviewer starts labelled self-review + admission metric (tierA-invariant too); tierA-security refuses", withEnv(async ({ vsHome }) => {
   const h = harness({ usage: [row(C, 10)], cappedProviders: capObj(NO_REVIEWER) });
   try {
     for (const stakes of ORDINARY) {
