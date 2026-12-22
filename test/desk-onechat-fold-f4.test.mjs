@@ -90,6 +90,7 @@ test("context answer: chip in One Chat, countdown in the form, old box without t
     await ask(page, 30_000);
     await armed.waitFor();
     assert.match(await armed.innerText(), /^Context question: Which header should ship first/);
+    assert.equal(await armed.getAttribute("data-tone"), "blocking");
     assert.ok((await form.innerText()).includes(QUESTION));
     assert.equal(await form.locator("textarea").count(), 0, "no second input");
     await focused();

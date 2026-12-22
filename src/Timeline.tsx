@@ -28,7 +28,8 @@ import { perfEndPainted, perfSendEvent } from "./perf";
 import { TIMELINE_FILTERS, adjacentPrompt, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, type SearchLocation, type TimelineFilter, type TimelinePrompt } from "./timelineFilter";
 import { BARE_NAME_RE, bareNameOf, BARE_PATH_RE, bareNamesVersion, isAbsInlinePath, isLocalHref, localLinkTarget, literalClickTarget, lookupBareName, parseFileToken, parseInlineCodePath, subscribeBareNames } from "./fileLinks";
 import { toolStartsExpanded, usePref } from "./prefs";
-import { TOOL_OUTPUT_FOLD_LINES, diffStats, foldLines, formatDuration, summarizeTools, toolDurationMs, toolKind, toolTarget } from "./toolRows";
+import { TOOL_OUTPUT_FOLD_LINES, diffStats, foldLines, formatDuration, formatElapsed, openToolEntries, summarizeTools, toolDurationMs, toolKind, toolStartMs, toolTarget } from "./toolRows";
+import { useSecondTick } from "./useSecondTick";
 import { groupToolRuns, isFailedTool, isRunExpanded, isSubAgentTool, toggleRunExpanded, toolRunToggleKey, type ToolRunGroup } from "./toolRuns";
 import { getPanes, openAgent } from "./panes";
 import { recoveredBlips } from "./transientBlip";
@@ -89,7 +90,7 @@ export class TimelineErrorBoundary extends Component<
   }
 }
 
-export type Entry = { item: any; sourceAgentId?: string; timestamp?: string; seqStart?: number; turnOwner?: string; turnEnd?: boolean; oneChatAck?: unknown; commitments?: unknown };
+export type Entry = { item: any; sourceAgentId?: string; timestamp?: string; seqStart?: number; turnOwner?: string; turnEnd?: boolean; ownerBoundary?: boolean; oneChatAck?: unknown; commitments?: unknown };
 
 export function OneChatAckCard({ ack, onOpenTry }: { ack: OneChatAck; onOpenTry?: () => void }) {
   const liveCommitments = useContext(LiveCommitmentsContext);
@@ -847,6 +848,12 @@ function useBoringTimeline(): boolean {
 
 const KIND_GLYPH: Record<string, string> = { shell: "$", edit: "±", read: "≡", search: "⌕", web: "↗", agent: "◈", other: "•" };
 
+/** Elapsed time of an open tool call. Its own component, so the 1s tick re-renders the clock and not the row. */
+function ToolClock({ start, lead = "" }: { start: number; lead?: string }) {
+  const now = useSecondTick();
+  return <span className="tl-tool-clock" data-testid="tl-tool-clock" role="timer">{lead}{formatElapsed(now - start)}</span>;
+}
+
 /** Tool output that folds at 12 lines behind a "Show N more lines" toggle (Normal mode only). */
 function FoldedPre({ text }: { text: string }) {
   const boring = useBoringTimeline();
@@ -1064,6 +1071,7 @@ export function TimelineItem({
   latestReasoning = false,
   compactOverlordChat = false,
   blip = null,
+  toolOpen = false,
 }: {
   e: Entry;
   applyTarget?: { teamId: string; laneId: string };
@@ -1079,6 +1087,8 @@ export function TimelineItem({
   compactOverlordChat?: boolean;
   /** Set when this is a transient error the agent recovered from: renders the "signal interrupted" blip. */
   blip?: { raw: string; line: string } | null;
+  /** This tool call is running right now (openToolEntries): its row shows the elapsed clock. */
+  toolOpen?: boolean;
 }) {
   const it = e.item;
   const msgId = String(e.seqStart ?? e.timestamp ?? it?.callId ?? "");
@@ -1193,6 +1203,7 @@ export function TimelineItem({
       const failed = isFailedTool(it, d);
       const isSubAgent = isSubAgentTool(it, d);
       const errText = formatToolError(it.error);
+      const openSince = toolOpen ? toolStartMs(e) : null;
 
       if (compactOverlordChat) {
         const subagentKey = d.subAgentId ?? d.agentId ?? it.callId ?? "";
@@ -1200,7 +1211,7 @@ export function TimelineItem({
         const summary = `${it.name || "Tool"}${status ? ` · ${status}` : ""}`;
         return (
           <details className="tl shell-v2-chat-tool" data-vs-msg={msgId} onToggle={ev => setExpanded(ev.currentTarget.open)}>
-            <summary title={summary}><span>{summary}</span></summary>
+            <summary title={summary}><span>{summary}</span>{openSince != null && <ToolClock start={openSince} lead=" · " />}</summary>
             {expanded && (isSubAgent
               ? <SubAgentBody agentId={agentId} subagentKey={subagentKey} d={d} />
               : <ToolDetail it={it} d={d} />)}
@@ -1221,7 +1232,7 @@ export function TimelineItem({
             <div className="tl-sub-summary">
               <span className="tl-cursor">{expanded ? "▾" : "▸"}</span>{" "}
               <b>{boring ? <UtilityIcon kind="subagent" /> : "◈"} sub-agent</b> {d.subAgentType ? `[${d.subAgentType}] ` : ""}
-              {summary} <span className="muted">· {it.status}</span>
+              {summary} <span className="muted">· {it.status}{boring && openSince != null && <ToolClock start={openSince} lead=" · " />}</span>
             </div>
             {failed && errText && <div className="tl-sub-err">{errText}</div>}
             {expanded && (
@@ -1259,7 +1270,7 @@ export function TimelineItem({
                 ? <SummaryWithLinks text={formatToolError(toolTarget(it, d)).slice(0, 160)} cwd={getAgentCwd(agentId)} rawPath={d.filePath} />
                 : formatToolError(toolTarget(it, d)).slice(0, 160)}</span>
               <span className="bt-diff">{stats && (stats.add > 0 || stats.del > 0) && <><span className="bt-add">+{stats.add}</span> <span className="bt-del">−{stats.del}</span></>}</span>
-              <span className="bt-dur">{ms != null ? formatDuration(ms) : ""}</span>
+              <span className="bt-dur">{openSince != null ? <ToolClock start={openSince} /> : ms != null ? formatDuration(ms) : ""}</span>
               <span className="bt-status" aria-label={failed ? "failed" : running ? "running" : "ok"}>{failed ? "✕" : running ? <span className="bt-spin" /> : "✓"}</span>
             </div>
             {failed && errText && <div className="bt-error">{errText}</div>}
@@ -1705,10 +1716,11 @@ function hasOwnerCallout(entry: Entry): boolean {
   return isOwnerCalloutEntry(entry, hasVsCalloutFence);
 }
 
-function backstageRuns(entries: Entry[], compactOverlordChat: boolean): Map<Entry, BackstageRun> {
+function backstageRuns(entries: Entry[], compactOverlordChat: boolean, openTools: ReadonlySet<Entry>): Map<Entry, BackstageRun> {
   return computeBackstageRuns(entries, compactOverlordChat, {
     hasVsFence: hasVsCalloutFence,
     isFailedTool,
+    isOpenTool: (entry) => openTools.has(entry),
   });
 }
 
@@ -1742,7 +1754,7 @@ function TransferredChatText({ text }: { text: string }) {
 
 /** One Chat: what a verb, a reply chip or a one-send recipient did. Plain text, never markdown. */
 const ReceiptLine = ({ receipt }: { receipt: OneChatReceipt }) => (
-  <div className="tl one-chat-receipt" data-tone={receipt.tone} data-testid="one-chat-receipt"><time dateTime={receipt.ts}>{new Date(receipt.ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time> {receipt.text}</div>
+  <div className="tl one-chat-receipt" data-tone={receipt.tone} data-testid="one-chat-receipt"><time dateTime={receipt.ts}>{etClock(receipt.ts)}</time> {receipt.text}</div>
 );
 
 export function Timeline({
@@ -1795,16 +1807,17 @@ export function Timeline({
   const [collapseTools] = usePref("chat.collapseToolCalls");
   const base = cut ? truncateAfter(entries, cut) : entries;
   const filtered = useMemo(() => filterEntries(base, filter), [base, filter]);
+  const openTools = useMemo(() => openToolEntries(entries, agentStatus), [entries, agentStatus]);
   const backstage = useMemo(() => {
     if (!backstageEnabled) return null;
-    const runs = backstageRuns(base, compactOverlordChat);
+    const runs = backstageRuns(base, compactOverlordChat, openTools);
     if (compactOverlordChat) {
       for (const entry of runs.keys()) {
         if (agentTrafficSender(entry)) runs.delete(entry);
       }
     }
     return runs;
-  }, [backstageEnabled, base, compactOverlordChat]);
+  }, [backstageEnabled, base, compactOverlordChat, openTools]);
   const shown = useMemo(() => groupToolRuns(filtered, compactOverlordChat || collapseTools, undefined,
     backstage ? (a, b) => backstage.get(a) === backstage.get(b) : undefined,
     compactOverlordChat,
@@ -2103,6 +2116,7 @@ export function Timeline({
             latestReasoning={!compactOverlordChat && e.entry === entries[latestReasoningIndex(entries)]}
             compactOverlordChat={compactOverlordChat}
             blip={blips.get(e.entry) ?? null}
+            toolOpen={openTools.has(e.entry)}
             selected={selectedEntryKey === String(e.entry.seqStart ?? e.index)}
             onSelect={() => setSelectedEntryKey((k) => (k === String(e.entry.seqStart ?? e.index) ? null : String(e.entry.seqStart ?? e.index)))}
           />

@@ -66,7 +66,7 @@ test("only the four verbs parse, and only at the start of the message", () => {
 test("/idea parks in the lane's inbox with the old dump payload", async () => {
   const h = harness({ inbox: { added: [{}], cards: [], summary: "parked 1 idea → Inbox" } });
   await h.run("/idea dark mode");
-  assert.deepEqual(h.posts, [["inbox", { text: "dark mode", splitDump: true, defaultLaneId: "desk", teamId: "sq", source: "brainstorm-dump", laneId: "desk" }]]);
+  assert.deepEqual(h.posts, [["inbox", { text: "dark mode", splitDump: true, defaultLaneId: "desk", teamId: "sq", source: "ui", laneId: "desk" }]]);
   assert.deepEqual(h.notes, [["ok", "parked 1 idea → Inbox"]]);
   const bad = harness();
   await assert.rejects(bad.run("/idea x"), /no route inbox/);
@@ -328,6 +328,7 @@ test("One Chat composer: verbs, chip and one-send recipient; other composers are
     // Reply chip: Esc and ✕ clear it, a verb leaves it, a send goes to its owner and nowhere else.
     const arm = () => page.evaluate(() => globalThis.__arm.setOneChatChip({ label: "Answering: which header?", payload: { send: async text => { globalThis.__reply = text; } } }));
     await arm();
+    assert.equal(await armed.getAttribute("data-tone"), "neutral", "no tone given: neutral");
     await area.press("Escape");
     assert.equal(await armed.count(), 0);
     await arm();

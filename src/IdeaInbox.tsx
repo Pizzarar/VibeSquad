@@ -5,6 +5,7 @@ import type { PaseoAgent } from "./agentTypes";
 import { DEMO } from "./demoFlag";
 import { LaneStageBadges, useLaneStages } from "./LaneStageBadges";
 import { useDraft } from "./drafts";
+import { useFoldReady } from "./oneChatFoldReady";
 import { openAgentInTab } from "./panes";
 import { getTeams, useTeams } from "./teams";
 import { auditCardPin, laneDisplayName, type Pin } from "./pins";
@@ -350,6 +351,10 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
   const [stageRefreshTick, setStageRefreshTick] = useState(0);
   const laneStages = useLaneStages(open, stageRefreshTick);
   const [draft, setDraft, clearDraft] = useDraft("inbox:draft");
+  // One Chat fold F11 (idea-3240, flag vs.onechat.fold.f11, default ON): with One Chat on screen ideas are parked by typing `/idea <text>`
+  // there, so the box is replaced by a hint. Live: the box comes back when One Chat's composer leaves the screen (minimizing the chat keeps
+  // its composer, so the hint stays). A saved draft stays (flag-off undo) but the hidden box cannot send it.
+  const parkInOneChat = useFoldReady("f11", open);
   const [laneFilter, setLaneFilter] = useState<string>("all");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -727,6 +732,11 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
 
       {open && (
         <div className="inbox-body">
+          {parkInOneChat ? (
+            <div className="muted small" data-testid="inbox-park-in-onechat">
+              Park an idea: type <code>/idea &lt;text&gt;</code> in the chat box on the right. A pasted dump is split into cards just like the old box did.
+            </div>
+          ) : (
           <div className="inbox-composer">
             <textarea
               className="inbox-input"
@@ -745,6 +755,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
               {busy ? "Parking…" : "+ Park Idea"}
             </button>
           </div>
+          )}
 
           {error && <div className="stat-alert small">{error}</div>}
 
@@ -785,7 +796,9 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
 
           {filteredCards.length === 0 ? (
             <div className="muted small inbox-empty">
-              No parked ideas in this filter. Type above or use [📥 Park in Inbox] in any brainstorm chat.
+              {parkInOneChat
+                ? "No parked ideas in this filter. Type /idea <text> in the chat box on the right, or use [📥 Park in Inbox] in any brainstorm chat."
+                : "No parked ideas in this filter. Type above or use [📥 Park in Inbox] in any brainstorm chat."}
             </div>
           ) : (
             <div className="inbox-card-list">

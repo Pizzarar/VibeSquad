@@ -7036,6 +7036,8 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .perm-diff-line { display: block; }
 .perm-error { color: var(--pink-t); padding: 4px 0; font-size: 12px; }
 .perm-error-dismiss { margin-left: 8px; }
+.perm-armed-hint { align-self: center; font-size: 12px; color: var(--text); }
+.perm-actions .btn[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: 1px; }
 .perm-plan-actions-row { display: flex; gap: 6px; flex-basis: 100%; flex-wrap: wrap; }
 
 /* ── idea-255 3.1: FilePreview inline style={{}} → token classes (src/FilePreview.tsx) ── */

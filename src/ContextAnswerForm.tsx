@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { closeContextAnswer, useContextAnswer } from "./chatContext";
 import { isImeComposing, shouldComposerSubmit } from "./IdeaInbox";
-import { getOneChatArmed, oneChatFoldOn, setOneChatChip, type OneChatChip } from "./oneChatPrefill";
+import { foldTarget, useFoldReady } from "./oneChatFoldReady";
+import { getOneChatArmed, setOneChatChip, type OneChatChip } from "./oneChatPrefill";
 import { addOneChatReceipt } from "./oneChatReceipts";
 import { showPinToast } from "./PinIdeas";
 import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
@@ -13,33 +14,6 @@ import { createSendLock, tryAcquire } from "./sendGuard";
 // countdown and its buttons. `vs.onechat.fold.f4` = "0", or no One Chat on screen, keeps the box here.
 const CHIP_LABEL = "Context question";
 const preview = (text: string) => text.length > 140 ? `${text.slice(0, 139)}…` : text;
-
-/** Who One Chat is addressed to, while its composer is showing and the fold is on. `inView`: only if it is not scrolled away
- *  (under 1600px a lane keeps One Chat in a bottom drawer that can open below the fold). */
-function foldTarget(inView = false): string | null {
-  if (!oneChatFoldOn("f0") || !oneChatFoldOn("f4")) return null;
-  const panel = document.querySelector<HTMLElement>("#shell-v2-overlord-chat");
-  const box = panel?.querySelector<HTMLElement>(".composer textarea");
-  if (!panel || !box?.offsetParent) return null;
-  if (inView) {
-    const { top, bottom } = box.getBoundingClientRect();
-    if (top < 0 || bottom > window.innerHeight) return null;
-  }
-  return panel.querySelector<HTMLElement>("[data-target-id]")?.dataset.targetId ?? null;
-}
-
-/** The rail can be folded, minimized or swapped while a question is open, so this keeps looking (only while a form is up).
- *  Moving to One Chat takes a composer in view; scrolling it away afterwards does not move the reply back. */
-function useFoldReady(): boolean {
-  const [ready, setReady] = useState(() => foldTarget(true) !== null);
-  useLayoutEffect(() => {
-    const look = () => setReady(was => foldTarget(!was) !== null);
-    look();
-    const timer = setInterval(look, 400);
-    return () => clearInterval(timer);
-  }, []);
-  return ready;
-}
 
 export function ContextAnswerForm({ agentId }: { agentId: string }) {
   const answer = useContextAnswer(agentId);
@@ -56,7 +30,7 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
   const [sendKey] = usePref("chat.sendKey");
   // Typed in this box: it stays here, even if One Chat shows up later.
   const [own, setOwn] = useState(false);
-  const folded = useFoldReady() && !own;
+  const folded = useFoldReady("f4") && !own;
   // `via` = the One Chat (agent id) the reply came from; undefined = typed here.
   const pending = useRef<{ reply: string; via?: string; timer: ReturnType<typeof setTimeout>; countdown: ReturnType<typeof setInterval> } | null>(null);
   const mounted = useRef(false);
@@ -64,11 +38,11 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
   const lock = useRef(createSendLock());
 
   const fromChat = useRef<OneChatChip["payload"]["send"]>(() => {});
-  const chip = useRef<OneChatChip>({ label: `${CHIP_LABEL}: ${answer.question}`, payload: { send: reply => fromChat.current(reply) } });
+  const chip = useRef<OneChatChip>({ label: `${CHIP_LABEL}: ${answer.question}`, tone: "blocking", payload: { send: reply => fromChat.current(reply) } });
 
   /** An undone or failed One Chat reply goes back to where it was typed; to this box if that is gone. */
   const giveBack = useCallback((reply: string) => {
-    const chat = foldTarget();
+    const chat = foldTarget("f4");
     if (!chat) { setOwn(true); return; }
     setText("");
     setOneChatChip(chip.current);
@@ -157,7 +131,7 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
     setText(reply);
     if (answer.undoMs && mounted.current) {
       lock.current.held = false;
-      startCountdown(reply, answer.undoMs, foldTarget() ?? "");
+      startCountdown(reply, answer.undoMs, foldTarget("f4") ?? "");
       return `${CHIP_LABEL} · sending in ${Math.ceil(answer.undoMs / 1000)}s: ${preview(reply)}`;
     }
     setBusy(true);

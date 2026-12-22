@@ -20,11 +20,12 @@ const blocked = { workId: "gate-1", project: "vibesquad", lane: "release", state
 
 const hitCards = [0, 1].map(i => ({ id: "hit" + i, teamId: "vibesquad", intent: "apply", status: "open", source: "owner-playtest",
   createdAt: new Date(Date.now() - i * 3600e3).toISOString(), text: "owner\n" + ["Save button overlaps the footer", "Chat scroll jumps after sending"][i], telemetry: { buildId: "b-4c2e" + i } }));
-async function open(openPage, baseUrl, { items = [], withChat = false, work = [], viewport, url = "/?team=vibesquad&focus=1", scheme = "dark", bugs = "hits" }) {
+async function open(openPage, baseUrl, { items = [], withChat = false, work = [], viewport, url = "/?team=vibesquad&focus=1", scheme = "dark", bugs = "hits", ownBox = false }) {
   const { page } = await openPage({
     contextOptions: { viewport, colorScheme: scheme },
     initScript: `
       localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
+      ${ownBox ? 'localStorage.setItem("vs.onechat.fold.f1", "0");' : ""} // the row's own reply box; the One Chat path: desk-onechat-fold-f1
       window.EventSource = class { constructor() { window.emitRunner = e => this.onmessage({ data: JSON.stringify(e) });
         setTimeout(() => { this.onopen(); window.emitRunner({ kind: "roster", agents: [${JSON.stringify(agent)}] }); }, 0); } close() {} };
     `,
@@ -118,7 +119,7 @@ test("L1 r4: rail reaches every decision, answers stay readable, closed list giv
 
     await t.test("M1: the rail reaches the sixth decision (+N more expands, link opens that row) and free text is answered in the rail", async () => {
       const items = [...mk(7), free];
-      const page = await open(openPage, baseUrl, { items, viewport: { width: 1440, height: 900 } });
+      const page = await open(openPage, baseUrl, { items, viewport: { width: 1440, height: 900 }, ownBox: true });
       const bodies = [];
       await page.route("**/__vibesquad/decisions/answer", async route => { bodies.push(route.request().postDataJSON()); await route.fulfill({ json: { ok: true, results: [{ id: "ny-free", choice: "reply", status: "delivered" }] } }); });
       await page.locator('[data-need-id="ny-fix-0"]').waitFor();
@@ -155,7 +156,7 @@ test("L1 r4: rail reaches every decision, answers stay readable, closed list giv
     });
 
     await t.test("R5 M1: a folded free-text decision shows no reply form or error; the draft survives fold and unfold", async () => {
-      const page = await open(openPage, baseUrl, { items: [free, ...mk(1)], viewport: { width: 1440, height: 900 } });
+      const page = await open(openPage, baseUrl, { items: [free, ...mk(1)], viewport: { width: 1440, height: 900 }, ownBox: true });
       await page.route("**/__vibesquad/decisions/answer", route => route.fulfill({ json: { ok: false, error: "Hub is offline" }, status: 200 }));
       const li = page.locator('[data-need-id="ny-free"]');
       const fold = li.locator(".shell-v2-right-fold");
@@ -175,7 +176,7 @@ test("L1 r4: rail reaches every decision, answers stay readable, closed list giv
     });
 
     await t.test("R5 L1: focus returns to the textarea after a failed reply and lands on the first new row after N more", async () => {
-      const page = await open(openPage, baseUrl, { items: [free, ...mk(6)], viewport: { width: 1440, height: 900 } });
+      const page = await open(openPage, baseUrl, { items: [free, ...mk(6)], viewport: { width: 1440, height: 900 }, ownBox: true });
       await page.route("**/__vibesquad/decisions/answer", route => route.fulfill({ json: { ok: false, error: "Hub is offline" } }));
       const li = page.locator('[data-need-id="ny-free"]');
       await li.locator(".shell-v2-right-fold").click();

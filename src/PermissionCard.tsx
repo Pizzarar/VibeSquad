@@ -1,9 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { DEMO } from "./demoFlag";
 import { isImeComposing } from "./IdeaInbox";
 import { MarkdownRenderer } from "./Timeline";
 import { AllowRulesModal } from "./AllowRulesModal";
 import { useVibe } from "./AngelBezel";
+import { foldTarget, useFoldReady } from "./oneChatFoldReady";
+import { getOneChatArmed, setOneChatChip, useOneChatArmed, type OneChatChip } from "./oneChatPrefill";
+import { focusOneChat } from "./prefillOverlordChat";
 import { buildKeepPlanning, buildPlanApprove, orderPlanActions, planWasEdited, suggestionLabel, suggestionScope, type PlanAction } from "./paseoPermissionsLogic";
 
 type PermissionCardProps = {
@@ -149,6 +152,21 @@ export function PermissionCard({ p, agentId, agentName, permInputs, setPermInput
   const [planEditing, setPlanEditing] = useState(false);
   const [planDraft, setPlanDraft] = useState<string | null>(null);
 
+  // One Chat folds F2 (answer) and F3 (deny note), idea-3240: with One Chat on screen its text is typed there, behind a chip this
+  // card arms on a click. `vs.onechat.fold.f2` / `.f3` = "0", or no One Chat, keeps the box here.
+  const foldId = p.kind === "question" ? "f2" : "f3";
+  const foldable = p.kind === "question" ? !p.input?.questions?.length : p.kind !== "plan";
+  // Typed in this card's box: it stays here, so a note is never hidden and then sent by a plain Deny.
+  const [own, setOwn] = useState(false);
+  const folded = useFoldReady(foldId, foldable) && !own;
+  const chip = useRef<OneChatChip | null>(null);
+  const armedChip = useOneChatArmed().chip;
+  const armed = folded && armedChip !== null && armedChip === chip.current;
+  const busy = useRef(false);
+  const clearChip = () => {
+    if (chip.current && getOneChatArmed().chip === chip.current) setOneChatChip(null); // only our own, never a newer one
+  };
+
   // A card can stay mounted while the next request arrives: never carry a draft or feedback across requests.
   useEffect(() => {
     setPlanEditing(false);
@@ -158,7 +176,11 @@ export function PermissionCard({ p, agentId, agentName, permInputs, setPermInput
     setSelectedByQ({});
     setOtherByQ({});
     setMoreMenuOpen(false);
+    setOwn(false);
   }, [p.id]);
+
+  // The chip lives as long as this request is on this card and One Chat is showing.
+  useEffect(() => (folded ? clearChip : undefined), [folded, p.id]);
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -169,16 +191,36 @@ export function PermissionCard({ p, agentId, agentName, permInputs, setPermInput
     return () => document.removeEventListener("mousedown", close);
   }, [moreMenuOpen]);
 
-  const doRespond = async (requestId: string, response: Record<string, unknown>) => {
+  const respond = async (requestId: string, response: Record<string, unknown>) => {
+    if (busy.current) throw new Error("An answer is already on its way.");
+    busy.current = true;
     setSubmitting(true);
     setError(null);
     try {
       await respondToPermission(agentId, requestId, response);
-    } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : String(e));
     } finally {
+      busy.current = false;
       setSubmitting(false);
     }
+  };
+
+  const doRespond = async (requestId: string, response: Record<string, unknown>) => {
+    if (busy.current) return;
+    clearChip(); // answered with a button instead
+    try {
+      await respond(requestId, response);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  /** Next One Chat send = this reply, to this request. A failure is One Chat's to show: it puts the text and the chip back. */
+  const armChip = (label: string, build: (text: string) => Record<string, unknown>) => {
+    if (!foldTarget(foldId)) { setOwn(true); return; } // One Chat went away since the last look: the box is back
+    const requestId = p.id;
+    chip.current = { label, tone: "blocking", payload: { send: text => respond(requestId, build(text)) } };
+    setOneChatChip(chip.current);
+    focusOneChat();
   };
 
   const inputObj = (p.input ?? {}) as Record<string, unknown>;
@@ -206,10 +248,19 @@ export function PermissionCard({ p, agentId, agentName, permInputs, setPermInput
 
   const allAnswered = areAllQuestionsAnswered(questions, selectedByQ, otherByQ);
 
-  const handleDeny = () => {
-    const msg = denyMsg.trim();
-    void doRespond(p.id, msg ? { behavior: "deny", message: msg } : { behavior: "deny" });
+  const buildDeny = (note: string) => {
+    const msg = note.trim();
+    return msg ? { behavior: "deny", message: msg } : { behavior: "deny" };
   };
+  const handleDeny = () => void doRespond(p.id, buildDeny(denyMsg));
+
+  const ask = String(p.title ?? p.name ?? "permission");
+  const askText = String(p.description || p.title || p.name || "Question");
+  const armDeny = () => armChip(`Denying: ${ask}`, buildDeny);
+  const armAnswer = () => armChip(`Answering: ${askText}`, text => buildQuestionSubmission(inputObj, questions, { 0: text }, {}));
+  const armedHint = armed && (
+    <span className="perm-armed-hint" role="status" data-testid="perm-armed-hint">Type it in One Chat, then send. Esc in that box cancels.</span>
+  );
 
   const planActions = orderPlanActions(Array.isArray(p.actions) ? (p.actions as PlanAction[]) : []);
   const planApprovals = planActions.filter((a) => a.behavior === "allow");
@@ -303,13 +354,16 @@ export function PermissionCard({ p, agentId, agentName, permInputs, setPermInput
           )
         )}
 
-        {isQuestion && questions.length === 0 && (
+        {isQuestion && questions.length === 0 && folded && <p className="perm-q-text" data-testid="perm-q-ask">{askText}</p>}
+
+        {isQuestion && questions.length === 0 && !folded && (
           <input
+            autoFocus={own}
             className="perm-text-input"
             type="text"
             placeholder="Your answer…"
             value={(selectedByQ[0] as string) ?? ""}
-            onChange={(e) => setSelectedByQ((prev) => ({ ...prev, [0]: e.target.value }))}
+            onChange={(e) => { setOwn(true); setSelectedByQ((prev) => ({ ...prev, [0]: e.target.value })); }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !isImeComposing(e) && allAnswered) {
                 e.preventDefault();
@@ -465,15 +519,22 @@ export function PermissionCard({ p, agentId, agentName, permInputs, setPermInput
 
       {isQuestion ? (
         <div className="perm-actions perm-question">
-          <button
-            type="button"
-            data-testid="perm-question-submit-btn"
-            className="btn ok"
-            disabled={submitting || !allAnswered}
-            onClick={() => void doRespond(p.id, buildQuestionSubmission(inputObj, questions, selectedByQ, otherByQ))}
-          >
-            Submit
-          </button>
+          {folded ? (
+            <button type="button" className="btn ok" data-testid="perm-answer-chat" aria-pressed={armed} disabled={submitting} onClick={armAnswer}>
+              Answer in One Chat
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="perm-question-submit-btn"
+              className="btn ok"
+              disabled={submitting || !allAnswered}
+              onClick={() => void doRespond(p.id, buildQuestionSubmission(inputObj, questions, selectedByQ, otherByQ))}
+            >
+              Submit
+            </button>
+          )}
+          {armedHint}
         </div>
       ) : isPlan ? (
         <div className="perm-actions perm-plan">
@@ -570,23 +631,29 @@ export function PermissionCard({ p, agentId, agentName, permInputs, setPermInput
               Allow for session
             </button>
           )}
-          <button className="btn bad perm-deny" data-testid="perm-deny-btn" disabled={submitting} onClick={handleDeny}>
+          <button className={`btn bad ${folded ? "" : "perm-deny"}`} data-testid="perm-deny-btn" disabled={submitting} onClick={handleDeny}>
             Deny
           </button>
-          <input
+          {folded ? <>
+            <button type="button" className="btn bad" data-testid="perm-deny-note-chat" aria-pressed={armed} disabled={submitting} onClick={armDeny}>
+              Deny with note…
+            </button>
+            {armedHint}
+          </> : <input
+            autoFocus={own}
             className="perm-deny-msg"
             data-testid="perm-deny-msg-input"
             type="text"
             placeholder="Tell the agent what to do instead (optional)…"
             value={denyMsg}
-            onChange={(e) => setDenyMsg(e.target.value)}
+            onChange={(e) => { setOwn(true); setDenyMsg(e.target.value); }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !isImeComposing(e)) {
                 e.preventDefault();
                 handleDeny();
               }
             }}
-          />
+          />}
         </div>
       )}
     </div>

@@ -18,11 +18,12 @@ const sweepItem = item("ny-sweep", "Delete the stale scratch directories", { kin
 const preview = { cardId: "ny-sweep", verb: "sweep-apply", project: "vibesquad", previewHash: "h1", liveRoster: { status: "checked", excluded: 0 },
   targets: [{ path: "/s/kept-one", kind: "scratch", bytes: 10, capped: false, owner: null }, { path: "/s/failed-one", kind: "scratch", bytes: 10, capped: false, owner: null }] };
 
-async function open(openPage, baseUrl, { state, viewport, url = "/?team=vibesquad&focus=1", routes = [] }) {
+async function open(openPage, baseUrl, { state, viewport, url = "/?team=vibesquad&focus=1", routes = [], ownBox = false }) {
   const { page } = await openPage({
     contextOptions: { viewport },
     initScript: `
       localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
+      ${ownBox ? 'localStorage.setItem("vs.onechat.fold.f1", "0");' : ""} // the row's own reply box instead of "Answer in One Chat"
       window.EventSource = class { constructor() { window.emitRunner = e => this.onmessage({ data: JSON.stringify(e) });
         setTimeout(() => { this.onopen(); window.emitRunner({ kind: "roster", agents: [${JSON.stringify(agent)}] }); }, 0); } close() {} };
     `,
@@ -152,26 +153,39 @@ test("C1 fix r1", { skip, timeout: 280_000 }, async t => {
       assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
     });
 
-    await t.test("L1: at 1280x800 an open decision with long options and 12 queued keeps its reply box in view without scrolling the rail", async () => {
+    for (const ownBox of [true, false]) await t.test(`L1: at 1280x800 an open decision with long options and 12 queued keeps its ${ownBox ? "reply box" : "Answer in One Chat button"} in view without scrolling the rail`, async () => {
       const long = ["Approve the whole stack and let the release lane merge every slice tonight without waiting for review",
         "Re-slice s0 into smaller reviewable pieces and hold the rest until the owner has looked at each one in turn",
         "Hold everything until the Monday sync and ask the Hub to collect the open questions from every lane first"];
       const open1 = item("ny-reply", "Which name should the release carry across every lane?", { kind: "answer", lean: long[0], alts: long });
       const queued = Array.from({ length: 11 }, (_, i) => item(`ny-q${i}`, `Queued decision ${i}: which way?`));
-      const page = await open(openPage, baseUrl, { state: { items: [open1, ...queued] }, viewport: { width: 1280, height: 800 } });
-      await page.locator('[data-need-id="ny-reply"]').waitFor();
+      const page = await open(openPage, baseUrl, { state: { items: [open1, ...queued] }, viewport: { width: 1280, height: 800 }, ownBox });
+      const row = page.locator('[data-need-id="ny-reply"]');
+      await row.waitFor();
       await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:rail-reveal-need", { detail: { id: "ny-reply", n: 77 } })));
-      const box = page.getByRole("textbox", { name: /Which name should the release carry/ });
-      await box.waitFor();
+      const inView = async selectors => {
+        const m = await page.evaluate(names => ({
+          stack: document.querySelector(".shell-v2-right-stack").scrollTop, vh: innerHeight,
+          list: document.querySelector('section[aria-label="Needs you"] > .shell-v2-right-disclosure-body').getBoundingClientRect(),
+          controls: names.map(name => document.querySelector(`[data-need-id="ny-reply"] ${name}`).getBoundingClientRect()),
+        }), selectors);
+        assert.equal(m.stack, 0, "the rail itself is not scrolled");
+        for (const r of m.controls) assert.ok(r.top >= m.list.top - 1 && r.bottom <= m.list.bottom + 1 && r.bottom <= m.vh, `reply control in view: ${JSON.stringify(m)}`);
+      };
+      if (ownBox) {
+        await page.getByRole("textbox", { name: /Which name should the release carry/ }).waitFor();
+        await page.waitForTimeout(400);
+        await inView(["textarea", ".shell-v2-right-reply button"]);
+        return;
+      }
+      const answer = row.getByTestId("decision-answer-in-one-chat");
+      await answer.waitFor();
       await page.waitForTimeout(400);
-      const m = await page.evaluate(() => {
-        const list = document.querySelector('section[aria-label="Needs you"] > .shell-v2-right-disclosure-body').getBoundingClientRect();
-        const b = document.querySelector('[data-need-id="ny-reply"] textarea').getBoundingClientRect();
-        const send = document.querySelector('[data-need-id="ny-reply"] .shell-v2-right-reply button').getBoundingClientRect();
-        return { stack: document.querySelector(".shell-v2-right-stack").scrollTop, list, b, send, vh: innerHeight };
-      });
-      assert.equal(m.stack, 0, "the rail itself is not scrolled");
-      for (const r of [m.b, m.send]) assert.ok(r.top >= m.list.top - 1 && r.bottom <= m.list.bottom + 1 && r.bottom <= m.vh, `reply control in view: ${JSON.stringify(m)}`);
+      await inView([".shell-v2-right-reply-chat button"]);
+      await answer.click();
+      await row.getByTestId("decision-armed-hint").waitFor();
+      assert.equal(await answer.getAttribute("aria-pressed"), "true");
+      await inView([".shell-v2-right-reply-chat button", ".shell-v2-right-reply-chat span"]);
     });
 
     await t.test("M4: in the cockpit an ask to the chat's agent becomes a draft; the same palette outside the cockpit grid sends", async () => {

@@ -27,11 +27,20 @@ import { resolveRightChatTarget } from "./skyZonesLogic";
 import type { TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
+import { getOneChatArmed, oneChatFoldOn, setOneChatChip, useOneChatArmed, type OneChatChip } from "./oneChatPrefill";
 import { useOneChatReceipts } from "./oneChatReceipts";
+import { focusOneChat } from "./prefillOverlordChat";
 import "./shellV2RightStack.css";
 import "./shellV2Chat.css";
 
 const pendingAnswers = new Set<string>();
+/** One Chat's own composer. A minimized chat still shows it (only the transcript folds), so it can still take a reply. */
+const ONE_CHAT_COMPOSER = "#shell-v2-overlord-chat .composer textarea";
+const composerOnScreen = (selector: string) => !!document.querySelector<HTMLElement>(selector)?.offsetParent;
+/** Takes the place of an "Answering: …" chip whose row left (answered elsewhere, drawer closed) while a reply was being typed. */
+const closedChip = (ask: string): OneChatChip => ({ label: `No longer open here: ${ask}`, tone: "err", payload: { send: () => {
+  throw new Error("that decision is no longer open here. Clear the line above the box (✕ or Esc) to message this chat instead.");
+} } });
 const overlordPrompts = [
   ["Status", "Give me a status update."],
   ["Cut scope", "What scope could we cut?"],
@@ -90,12 +99,20 @@ function useRailRow(id: string, defaultOpen: boolean, reveal: RailReveal | undef
 
 const readViews = () => derived().views;
 type OwnerResults = { onSweep: (result: SweepResult) => void; onCatchUp: (result: CatchUpResult) => void };
-function DecisionRow({ item, defaultOpen, reveal, onDecide, results }: { item: DecisionItem; defaultOpen: boolean; reveal?: RailReveal; onDecide?: () => void; results: OwnerResults }) {
+function DecisionRow({ item, defaultOpen, reveal, chatReady, onDecide, results }: { item: DecisionItem; defaultOpen: boolean; reveal?: RailReveal; chatReady: boolean; onDecide?: () => void; results: OwnerResults }) {
   const { folded, setFolded, row } = useRailRow(item.id, defaultOpen, reveal);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [proposalId, setProposalId] = useState<string | null>(null);
   const [reply, setReply] = useState("");
+  // Typed in this row's box: it stays here, so a draft is never hidden when One Chat shows up later.
+  const [own, setOwn] = useState(false);
+  // One Chat fold F1 (idea-3240): the reply is typed in One Chat, behind the "Answering: …" chip. `vs.onechat.fold.f1` = "0", or no
+  // One Chat composer on screen, keeps the box here.
+  const inChat = chatReady && !own && oneChatFoldOn("f0") && oneChatFoldOn("f1");
+  const chip = useRef<OneChatChip | null>(null);
+  const answering = useOneChatArmed().chip === chip.current && chip.current !== null;
+  const sendReply = useRef<OneChatChip["payload"]["send"]>(() => {});
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const restoreFocus = useRef<HTMLElement | null>(null);
@@ -123,25 +140,60 @@ function DecisionRow({ item, defaultOpen, reveal, onDecide, results }: { item: D
       return false;
     }
     if (pendingAnswers.has(item.id)) return false;
-    pendingAnswers.add(item.id);
     const active = document.activeElement;
     restoreFocus.current = active instanceof HTMLElement && row.current?.contains(active) ? active : null;
-    setSending(true);
-    setError("");
     try {
-      const answer = buildAnswerBatch([item], { [item.id]: choice });
-      const response = await dispatchAnswerBatch(answer);
-      const failure = rightStackAnswerError(item.id, response);
+      const { failure } = await post(choice);
       setError(failure ?? "");
       return !failure;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not send the decision.");
       return false;
+    }
+  }
+
+  /** The one route for every answer to this decision: an option, this row's box and the One Chat chip. */
+  async function post(choice: StagedChoice) {
+    pendingAnswers.add(item.id);
+    setSending(true);
+    setError("");
+    try {
+      const response = await dispatchAnswerBatch(buildAnswerBatch([item], { [item.id]: choice }));
+      return { failure: rightStackAnswerError(item.id, response), result: response.results.find(entry => entry.id === item.id) };
     } finally {
       pendingAnswers.delete(item.id);
       setSending(false);
     }
   }
+
+  // One Chat's send. A throw is One Chat's to show: it puts the text and the chip back.
+  sendReply.current = async typed => {
+    if (pendingAnswers.has(item.id)) throw new Error("An answer is already on its way.");
+    const { failure, result } = await post({ choice: "reply", text: typed.trim() });
+    if (failure) throw new Error(failure);
+    // Someone answered first: the row closes like after an own answer, but One Chat must not claim this text was sent.
+    if (result?.already) return `Answering: ${item.ask} · not sent, ${result.error || "already answered"}: ${typed.trim()}`;
+  };
+
+  function answerInOneChat() {
+    if (!composerOnScreen(ONE_CHAT_COMPOSER)) { setOwn(true); return; }
+    chip.current ??= { label: `Answering: ${item.ask}`, tone: "blocking", payload: { send: typed => sendReply.current(typed) } };
+    setOneChatChip(chip.current);
+    // In the narrow drawer the composer can sit below the edge.
+    document.querySelector(ONE_CHAT_COMPOSER)?.scrollIntoView({ block: "nearest" });
+    focusOneChat();
+  }
+
+  // The chip lives as long as this row can answer in One Chat; a newer chip belongs to someone else.
+  // A half-typed reply must not turn into a message to the chat's own agent: it stays behind a notice until the owner clears that.
+  useEffect(() => {
+    if (!inChat) return;
+    return () => {
+      if (!chip.current || getOneChatArmed().chip !== chip.current) return;
+      const typed = document.querySelector<HTMLTextAreaElement>(ONE_CHAT_COMPOSER)?.value.trim();
+      setOneChatChip(typed ? closedChip(item.ask) : null);
+    };
+  }, [inChat]);
 
   // A failed send disables the focused control; once it is enabled again, focus returns to the textarea (free text) or the answer that was tried.
   useEffect(() => {
@@ -174,13 +226,17 @@ function DecisionRow({ item, defaultOpen, reveal, onDecide, results }: { item: D
       {ownerAction && !folded && <OwnerActionCard views={views} item={item}
         onSweep={result => { results.onSweep(result); void refreshDecisions(); }} onCatchUp={result => { results.onCatchUp(result); void refreshDecisions(); }}
         onWaiver={() => void refreshDecisions()} />}
-      {replyable && !folded && <form className="shell-v2-right-reply" onSubmit={event => {
+      {replyable && !folded && inChat && <div className="shell-v2-right-reply-chat">
+        <button type="button" className="btn ok" data-testid="decision-answer-in-one-chat" aria-pressed={answering} disabled={sending} onClick={answerInOneChat}>{answering ? "Answering in One Chat" : "Answer in One Chat"}</button>
+        {answering && <span role="status" data-testid="decision-armed-hint">Type it in One Chat, then send. Esc in that box cancels.</span>}
+      </div>}
+      {replyable && !folded && !inChat && <form className="shell-v2-right-reply" onSubmit={event => {
         event.preventDefault();
         const text = reply.trim();
         if (text && !sending) void choose({ choice: "reply", text }, "").then(ok => { if (ok) setReply(""); });
       }}>
         <textarea ref={textarea} aria-label={`Answer: ${item.ask}`} rows={2} value={reply} disabled={sending} placeholder="Type your answer"
-          onChange={event => setReply(event.target.value)} />
+          onChange={event => { setOwn(true); setReply(event.target.value); }} />
         <button type="submit" disabled={sending || !reply.trim()}>Send</button>
       </form>}
       {!folded && proposalId && <ChatProposalApplyCard key={proposalId} teamId={item.squad} proposalId={proposalId}
@@ -304,17 +360,17 @@ function BugsHitsPanel({ projectId, openBugs, decisionOpen }: { projectId: strin
   );
 }
 
-/** True while a lane's own chat composer is on screen in the centre, so the drawer does not need to offer a second one. */
-function useCentreComposer() {
+/** True while a composer matching `selector` is in the page; follows it as it comes and goes. */
+function useComposer(selector: string) {
   const [present, setPresent] = useState(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     let frame = 0;
-    const check = () => { frame = 0; setPresent(!!document.querySelector(".shell-v2-center footer.composer textarea")); };
+    const check = () => { frame = 0; setPresent(!!document.querySelector(selector)); };
     const observer = new MutationObserver(() => { if (!frame) frame = requestAnimationFrame(check); });
     observer.observe(document.body, { childList: true, subtree: true });
     check();
     return () => { observer.disconnect(); if (frame) cancelAnimationFrame(frame); };
-  }, []);
+  }, [selector]);
   return present;
 }
 
@@ -376,7 +432,9 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const [wide, setWide] = useState(false);
   const showPanels = wide || expanded;
   // Collapsed drawer outside a lane: the composer alone stays visible (a lane has its own composer).
-  const centreComposer = useCentreComposer();
+  // True while a lane's own chat composer is on screen in the centre, so the drawer does not need to offer a second one.
+  const centreComposer = useComposer(".shell-v2-center footer.composer textarea");
+  const chatReady = useComposer(ONE_CHAT_COMPOSER);
   const compact = !showPanels && !centreComposer;
   // Narrow screens stack the page above a lane's chat: bring its composer into view when the chat arrives (the owner can scroll away afterwards).
   useEffect(() => {
@@ -585,7 +643,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
                     <DecisionCard agentId={overlord.id} offer={offer} variant="pin" />
                   </ChatDecisionContext.Provider>
                 </RailChatDecision>)}
-                {shownDecisions.map(item => <DecisionRow key={item.id} item={item} defaultOpen={decisionCount === 1} reveal={reveal} onDecide={onDecide} results={ownerResults} />)}
+                {shownDecisions.map(item => <DecisionRow key={item.id} item={item} defaultOpen={decisionCount === 1} reveal={reveal} chatReady={chatReady} onDecide={onDecide} results={ownerResults} />)}
                 {otherCards.map(card => <NeedCard key={card.id} card={card} reveal={reveal}
                   onOpen={openExtraNeed} onAttention={openAttention} onLane={openNeedLane && projectId ? laneId => openNeedLane(projectId, laneId) : undefined}
                   onApprove={proposal && card.kind === "proposal" ? () => setApproving(true) : undefined} />)}

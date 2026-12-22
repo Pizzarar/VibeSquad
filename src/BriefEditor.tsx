@@ -2,6 +2,7 @@
 // Opens docs/brainstorm/<lane>.md and saves it through the existing summary endpoint.
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { isImeComposing } from "./IdeaInbox";
+import { noteBriefPing } from "./oneChatBriefNote";
 import { MermaidView } from "./MermaidView";
 import { sendMessage, usePaseo } from "./paseo";
 import { briefDiffSummary, briefPathFor, briefShrinkWarning } from "./pins";
@@ -100,6 +101,7 @@ export function BriefEditor({ laneId, laneName, squadId, initialView, onClose }:
         const summary = briefDiffSummary(original, text);
         try {
           await sendMessage(live.agent.id, `Brief updated: ${summary}. Re-read ${path}.`);
+          noteBriefPing(live.agent.title ?? "the brainstorm", summary);
         } catch (e) {
           setError(`Brief saved. Brainstorm notification failed: ${(e as Error).message}`);
           return;

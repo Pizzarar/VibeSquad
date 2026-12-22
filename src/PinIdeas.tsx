@@ -14,6 +14,12 @@ import { useLooksDoneId, type PinHandler } from "./PinGrid";
 import { LooksDoneCard } from "./PinDone";
 import { derived } from "./ui";
 import { useProfiles } from "./profiles";
+import { useFoldReady } from "./oneChatFoldReady";
+import { getDraft, setDraft } from "./drafts";
+import { newTeamVerbDraft } from "./oneChatVerbs";
+import { openOneChat } from "./openOneChat";
+import { focusOneChat } from "./prefillOverlordChat";
+import { getPaseoState } from "./paseo";
 
 // ── Toast ──────────────────────────────────────────────────────────────────
 let toast = "";
@@ -358,7 +364,22 @@ export function IdeaBox({
   }, [mode]);
   const targetPin = pinned.find((p) => p.lane.id === existingTargetId) ?? null;
 
+  // One Chat fold F12 (idea-3240, flag vs.onechat.fold.f12, default ON; also needs f0): with One Chat on screen the "new team" idea is typed there
+  // as `/idea --new-team <name> <text>` (or `/idea <text>` for the Inbox), so the box is a hint plus a button that drafts it. "Add to existing team"
+  // is not a verb and keeps its box.
+  const inChat = useFoldReady("f12") && mode === "new";
+  const draftInChat = async () => {
+    const targetId = await openOneChat();
+    if (!targetId || getPaseoState().agents.get(targetId)?.labels?.team !== view.team.id) { setErr("One Chat is not on screen for this project. Turn the fold off or type the idea here."); return; }
+    const verb = newTeamVerbDraft(name, selectedProfile || undefined);
+    const key = `${targetId}:draft`;
+    const cur = getDraft(key);
+    setDraft(key, cur.trim() ? `${cur}\n${verb}` : verb);
+    onClose();
+    focusOneChat(targetId);
+  };
   const submit = async () => {
+    if (inChat) return;
     const rawIdea = text.trim() || (mode === "new" ? name.trim() : "");
     if (!rawIdea || busy || (mode === "new" && !selectedProfile)) return;
     setBusy(true);
@@ -447,6 +468,14 @@ export function IdeaBox({
               />
             </div>
           )}
+          {inChat ? (
+            <div className="muted small" data-testid="pin-idea-in-onechat">
+              Type the idea in the chat box on the right: <code>/idea &lt;text&gt;</code> parks it in the Inbox, <code>/idea --new-team &lt;name&gt; &lt;text&gt;</code> pins a new team (use "quotes" for a name with spaces).{" "}
+              <button type="button" className="btn small" data-testid="pin-idea-draft-in-chat" onClick={() => void draftInChat()}>
+                Start it in chat
+              </button>
+            </div>
+          ) : (
           <textarea
             ref={ref}
             value={text}
@@ -461,6 +490,7 @@ export function IdeaBox({
               }
             }}
           />
+          )}
           {overlapHint && (
             <div className="pin-idea-hint small" data-testid="pin-idea-overlap">
               Sounds like {overlapHint.name}.{" "}
@@ -529,7 +559,7 @@ export function IdeaBox({
           <button
             type="button"
             className="btn ok"
-            disabled={busy || (mode === "existing" ? !text.trim() : !effectiveTeamName || !selectedProfile)}
+            disabled={inChat || busy || (mode === "existing" ? !text.trim() : !effectiveTeamName || !selectedProfile)}
             data-testid="pin-idea-submit"
             onClick={() => void submit()}
           >
