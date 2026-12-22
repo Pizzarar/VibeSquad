@@ -287,9 +287,9 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
       <span className="shell-v2-track-grip" aria-hidden="true" />
       <h2 id={titleId}><UtilityIcon kind="promise-track" /> Promise track</h2>
       {live || concept ? <span className="shell-v2-station-badge">{live ? (gate.known ? "Live" : "Last known") : "Concept"}</span>
-        : <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : gate.known ? `Wave ${track.wave}` : `Wave ${track.wave} · last known`}</span>}
+        : <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : `Wave ${track.wave}`}</span>}
     </div>
-    {unknownTrack && showSlots && <UnknownNote text="Status unknown: Built, Cards and Scope are last known and hidden" />}
+    {unknownTrack && showSlots && <UnknownNote text="Status unknown: Built, Cards and Scope are hidden until the link is confirmed." />}
     {owner && feed.status && showSlots && gate.known && <div className="shell-v2-tiles shell-v2-track-summary" role="group" aria-label="Wave summary">
       <Tile label="Built" title="Share of scheduled cards landed" value={track.accepted ? `${Math.round(track.done / track.accepted * 100)}%` : null} />
       <Tile label="Cards" value={`${track.done}/${track.accepted}`} />

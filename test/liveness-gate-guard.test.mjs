@@ -8,7 +8,8 @@ import test from "node:test";
 // Line-based on purpose: each rule names the exact shape it forbids, and the self-check below proves the rules can fail.
 const FILES = ["ShellV2ProjectRail.tsx", "BoringShellV2.tsx", "ShellV2Timeline.tsx", "TimelineBoardView.tsx", "ShellV2BuildTimelineStrip.tsx"];
 const GATE = /\b(liveClaim|liveRunning|liveProjectState|lastKnownText|lastKnownCopy|useRunnerLink)\b|<WorkingSignal\b|<LiveProjectState\b|<StatusUnknownState\b/;
-const LINK_NEAR = /\b(runnerLink|link|live|isLive|stale|gate)\b/;
+// Specific tokens only: a bare `gate` / `link` / `live` word is not a runner-link check.
+const LINK_NEAR = /\b(runnerLink|useRunnerLink|isLive|stale|liveClaim|liveRunning|lastKnownText|lastKnownCopy)\b|\bgate\.(known|note)\b|\blink\s*[!=]==|!live\b|\blive\s*[?&]/;
 
 export function violations(name, src) {
   const lines = src.split("\n");
@@ -69,5 +70,8 @@ test("liveness gate self-check: the rules fail on the original bugs", () => {
   assert.ok(found.some(v => /raw project state/.test(v)));
   assert.ok(found.some(v => /raw roster running count/.test(v)));
   assert.ok(found.some(v => /idle\/none-running copy/.test(v)));
+  const bareGate = violations("gate.tsx", 'const gate = x;\n// gate\n<span title="Nothing building · lanes idle">x</span>\n// the gate here');
+  assert.ok(bareGate.some(v => /idle\/none-running copy/.test(v)), "a nearby bare `gate` must not satisfy the link check: " + bareGate.join());
+  assert.deepEqual(violations("ok.tsx", 'useRunnerLink();\n<span title={gate.known ? "Nothing building · lanes idle" : x}>x</span>'), []);
   assert.ok(found.some(v => /never reads the runner-link gate/.test(violations("none.tsx", "const a = 1;").join())));
 });

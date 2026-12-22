@@ -68,7 +68,7 @@ async function loadStrip() {
     "./teams": url("export const countsAsNeedsYou = m => !!m.attention, isHiddenLane = () => false;"),
     "./ui": url("export const derived = () => ({ views: [] }), subscribeTree = () => () => {};"),
     "./workingSignalLogic": new URL("../src/workingSignalLogic.ts", import.meta.url).href,
-    "./WorkingSignal": url("export const useRunnerLink = () => 'up'; export const UnknownNote = ({ text }) => text;"),
+    "./WorkingSignal": url("export const useRunnerLink = () => 'up'; export const UnknownNote = ({ text }) => text, reportStationSchedulerFresh = () => {}, useStationSchedulerFresh = () => true;"),
     "./utilityIcons": url("export const UtilityIcon = () => null;"),
   };
   const rewritten = code.replace(/from "([^"]+)"/g, (_m, id) => `from ${JSON.stringify(imports[id] ?? import.meta.resolve(id))}`);

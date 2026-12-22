@@ -354,7 +354,7 @@ function scheduledSlot(work: SchedulerWork, wave: number | null): ScheduledSlot 
   const delivery = work.state === "queued" || work.state === "parked";
   const later = delivery && target !== null && wave !== null && target > wave;
   const states: Record<string, [SlotState, string]> = {
-    done: ["landed", "Landed"], active: ["active", review ? "In review" : "Building"],
+    done: ["landed", "Landed"], active: ["active", review ? "In review" : current?.agentId && !current.outcome ? "Building" : "Queued for build"],
     queued: ["queued", "Queued"], blocked: ["blocked", "Blocked"], held: ["held", "Held"],
     parked: ["parked", "Parked"], "evidence-ready": ["ready", "Evidence ready"],
   };

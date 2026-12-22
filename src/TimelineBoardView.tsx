@@ -35,7 +35,7 @@ function ItemBar({ item, lane, now, selected, onSelect }: { item: BoardItem; lan
     tag = item.source === "promise" ? "PROMISE" : item.source === "proposal" ? "PROPOSAL" : null;
   }
   const full = [item.title, tag, note, item.rawReason && item.rawReason !== note ? item.rawReason : null, item.waitsOn === "owner" ? "needs you" : null].filter(Boolean).join(" · ");
-  return <button type="button" className="tb-it" data-kind={kind} data-bucket={item.bucket} data-needs={needsOwner(item) || undefined} data-item={item.key} aria-pressed={selected}
+  return <button type="button" className="tb-it" data-unknown={!live || undefined} data-kind={kind} data-bucket={item.bucket} data-needs={needsOwner(item) || undefined} data-item={item.key} aria-pressed={selected}
     title={clip(`${full} (${lane.name})`)} onClick={onSelect}>
     <span className="tb-hd">
       {kind === "run" || kind === "rev" ? <WorkingSignal running={1} marker="dot" className="tb-dot" testId="board-row-working-signal" /> : null}
@@ -72,7 +72,8 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle }: {
   const com = foldSide(lane.coming, open.has("coming"));
   const control = (side: string, hidden: number, noAgent: number, noun: string, total: number) => (hidden > 0 || (open.has(side) && total > 3)) &&
     <FoldControl hidden={hidden} noAgent={noAgent} expanded={open.has(side)} noun={noun} onToggle={() => onToggle(side)} />;
-  return <div className="tb-lane" data-lane={lane.laneId} data-urgent={needs || undefined} data-has-blocked={lane.blocked.length > 0 || lane.blockedMore > 0 || undefined}>
+  const laneUnknown = useRunnerLink() !== "up";
+  return <div className="tb-lane" data-unknown={laneUnknown || undefined} data-lane={lane.laneId} data-urgent={needs || undefined} data-has-blocked={lane.blocked.length > 0 || lane.blockedMore > 0 || undefined}>
     <div className="tb-name" title={`${lane.name}${lane.laneId === NO_LANE_ID ? "" : ` · @${lane.laneId}`}${lane.hidden ? " · hidden lane" : ""}`}>
       <b>{lane.name}</b>{lane.laneId !== NO_LANE_ID && <code>@{lane.laneId}</code>}
       {lane.hidden ? <small>hidden lane</small> : !lane.inRoster && lane.laneId !== NO_LANE_ID && <small>not in roster</small>}
@@ -217,8 +218,8 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     </div>
     {shownSelection && <aside className="tb-detail" aria-label="Selected item">
       <div><strong title={shownSelection.item.title}>{shownSelection.item.title}</strong>
-        <span>{shownSelection.laneName} · {BUCKET_LABEL[shownSelection.item.bucket]}{shownSelection.item.noConfirmedAgent && live ? " · no agent running" : ""}</span>
-        {shownSelection.item.bucket === "blocked" && <p>{shownSelection.item.reason}{shownSelection.item.waitsOn === "owner" ? " · waits on you" : ""}</p>}
+        <span>{live ? "" : "last known, "}{shownSelection.laneName} · {BUCKET_LABEL[shownSelection.item.bucket]}{shownSelection.item.noConfirmedAgent && live ? " · no agent running" : ""}</span>
+        {shownSelection.item.bucket === "blocked" && <p>{live ? "" : "last known, "}{shownSelection.item.reason}{shownSelection.item.waitsOn === "owner" ? " · waits on you" : ""}</p>}
         {shownSelection.item.rawReason && <details><summary>Original error text</summary><p className="tb-raw">{clip(shownSelection.item.rawReason, 1200)}</p></details>}
         {agoText(shownSelection.item.dispatchedAt, now) && <p>Dispatched {agoText(shownSelection.item.dispatchedAt, now)}</p>}
         <small>{projectName}</small></div>

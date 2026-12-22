@@ -165,7 +165,8 @@ html[data-vibe="boring"] .shell-v2-build-status-actions {
 .shell-v2-build-flow:dir(rtl) { --flow-direction: to left; }
 .shell-v2-build-flow > li {
   position: relative;
-  flex: 0 0 clamp(190px, 18vw, 290px);
+  flex: 1 0 clamp(170px, 18vw, 290px);
+  max-width: 290px;
   min-width: 0;
 }
 .shell-v2-build-flow > li:not(:last-child)::after {

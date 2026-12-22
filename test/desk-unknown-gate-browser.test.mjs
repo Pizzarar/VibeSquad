@@ -195,6 +195,24 @@ for (const cond of CONDITIONS) {
       for (const label of await page.locator(".tl-space-activity").allInnerTexts()) assert.doesNotMatch(label, /^(Idle|\d+ building|Working)$/, "row activity is a scheduler claim");
     });
   });
+  test(`unknown gate: ${cond.name}: non-blocked active card and waves card label never say Building`, { skip, timeout: 90_000 }, async t => {
+    await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
+      const card = page.locator("[data-timeline-card]:not([data-blocked])", { hasText: "Build page layout" }).first();
+      if (!await card.count()) return; // scheduler down: no cards
+      assert.doesNotMatch(await card.getAttribute("aria-label"), /building/i, "card aria-label");
+      assert.match(await card.getAttribute("aria-label"), /last known|status unknown/i);
+      await card.click();
+      assert.doesNotMatch(await page.locator(".tl-summary").first().innerText(), /\bis building\b/i, "selected summary");
+      assert.match(await page.locator(".tl-summary").first().innerText(), /last known/i);
+      assert.doesNotMatch(await page.locator(".tl-inspector-head span").first().innerText(), /^Building$/, "inspector header");
+      for (const small of await page.locator(".tl-related small").allInnerTexts()) assert.doesNotMatch(small, /^(Building|Held|Queued for build)$/i, "waves related-card label");
+    });
+  });
+  test(`unknown gate: ${cond.name}: Nothing is blocked is not claimed`, { skip, timeout: 90_000 }, async t => {
+    await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
+      assert.doesNotMatch(await page.locator(".tl-inspector-body").innerText(), /Nothing is blocked/);
+    });
+  });
   test(`unknown gate: ${cond.name}: blocked tile is amber, not coral`, { skip, timeout: 90_000 }, async t => {
     await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "timeline-board" }, async page => {
       const tile = page.locator('.tb-tile[data-bucket="blocked"]');
@@ -208,10 +226,17 @@ for (const cond of CONDITIONS) {
     await visit(t, { ...cond, width: 1440, height: 900 }, async page => {
       const nodes = page.locator(".shell-v2-build-flow li");
       const n = await nodes.count();
+      if (n === 0) { // scheduler down: no slices, the flow itself says unknown
+        assert.match(await page.locator(".shell-v2-build-flow-empty").innerText(), /status unknown/i);
+        return;
+      }
+      let withState = 0;
       for (let i = 0; i < n; i++) {
         const text = await nodes.nth(i).innerText();
+        if (/status unknown|last known/i.test(text)) withState += 1;
         if (/\b(building|queued|ready|gated|held|parked)\b/i.test(text)) assert.match(text, /status unknown|last known/i, `node ${i} shows a raw state: ${text}`);
       }
+      assert.ok(withState > 0, "at least one node carries a status-unknown / last-known word");
     });
   });
 }

@@ -19,6 +19,18 @@ export function useRunnerLink(): RunnerLink {
   return DEMO ? "up" : link;
 }
 
+// A station whose body owns a scheduler snapshot reports it here, so the frame's "Live" badge follows the same gate (default: fresh).
+let stationSchedulerFresh = true;
+const stationFreshListeners = new Set<() => void>();
+export function reportStationSchedulerFresh(fresh: boolean) {
+  if (stationSchedulerFresh === fresh) return;
+  stationSchedulerFresh = fresh;
+  stationFreshListeners.forEach(listener => listener());
+}
+export function useStationSchedulerFresh(): boolean {
+  return useSyncExternalStore(cb => { stationFreshListeners.add(cb); return () => { stationFreshListeners.delete(cb); }; }, () => stationSchedulerFresh, () => true);
+}
+
 /** The one liveness read for components: scheduler snapshot fresh (present, no error) plus runner link up. */
 export function useLiveness(schedulerFresh: boolean): Liveness {
   return liveness(useRunnerLink(), schedulerFresh);

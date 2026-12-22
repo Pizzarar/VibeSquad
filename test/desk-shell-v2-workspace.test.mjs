@@ -50,7 +50,7 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
           const selected = id("shell-v2-selected-card");
           await selected.waitFor();
           assert.equal(await selected.getAttribute("data-work-id"), "alpha");
-          assert.equal((await selected.locator(".shell-v2-card-state").innerText()).trim().toLowerCase(), "building"); // the track row's label, not the raw "active"
+          assert.equal((await selected.locator(".shell-v2-card-state").innerText()).trim().toLowerCase(), "queued for build"); // desk108 M4: a scheduler-only active row (no running agent) is not "building"
           assert.equal(await workspace.locator('[data-weird-slot="chrome"]').count(), 0);
           assert.equal(await selected.locator('[data-weird-slot="stamp"]').count(), 0);
           assert.equal(await selected.getByRole("button", { name: "Keep", exact: true }).isDisabled(), true);

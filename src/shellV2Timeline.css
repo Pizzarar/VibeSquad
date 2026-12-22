@@ -120,6 +120,7 @@ html[data-theme="light"] .shell-v2-timeline {
 .tl-lens[data-lens="issues"] { --tl-lens-accent: var(--tl-coral); }
 .tl-lens:is([data-lens="blocked"], [data-lens="needs"]) { --tl-lens-accent: var(--tl-amber); }
 .tl-lens[data-lens="planned"] { --tl-lens-accent: var(--tl-lilac); }
+.tl-lens[data-lens][data-unknown] { --tl-lens-accent: var(--tl-amber); }
 .tl-links-label { flex: none; color: var(--text-3); font-size: var(--t-small); }
 .tl-link-toggle {
   display: inline-flex;

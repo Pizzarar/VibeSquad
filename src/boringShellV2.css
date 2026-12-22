@@ -264,7 +264,7 @@ html[data-vibe="boring"] .shell-v2-slot-number {
   font-size: var(--t-caption);
   font-variant-numeric: tabular-nums;
 }
-html[data-vibe="boring"] .shell-v2-slot-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
+html[data-vibe="boring"] .shell-v2-slot-title { flex: 1; min-width: 9ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
 html[data-vibe="boring"] .shell-v2-track-row:is([data-state="landed"], [data-state="queued"], [data-state="later"], [data-state="proposed"]) .shell-v2-slot-title {
   color: var(--text-2);
   font-weight: 500;
@@ -273,7 +273,9 @@ html[data-vibe="boring"] .shell-v2-track-row[data-open] .shell-v2-slot-title { c
 html[data-vibe="boring"] .shell-v2-track-row[data-open] .shell-v2-slot-toggle { min-height: 24px; }
 html[data-vibe="boring"] .shell-v2-slot-meta { color: var(--text-3); white-space: nowrap; }
 html[data-vibe="boring"] .shell-v2-slot-chip {
-  max-width: 55%;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
   padding: 2px 7px;
   border-radius: 3px;
   background: color-mix(in srgb, var(--slot-accent) 16%, var(--surface-sunken));

@@ -143,7 +143,7 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
       shipped.push(node);
       continue;
     }
-    if (node.state === "active") activeWorkLanes.add(item.lane.toLowerCase());
+    if (node.state === "active" && !isLive) activeWorkLanes.add(item.lane.toLowerCase());
     if (node.state === "gated") {
       blockedWorkLanes.add(item.lane.toLowerCase());
       needs.push({
@@ -171,6 +171,14 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
       } else if (member.agent.status === "running") state.running += 1;
       live.set(key, state);
     }
+  }
+
+  // "Building" means a running agent in the lane; a scheduler-only active row reads "queued for build".
+  if (isLive) for (const node of nodes) {
+    if (node.state !== "active" || !node.id.startsWith("work:")) continue;
+    const key = node.laneId.toLowerCase();
+    if ((live.get(key)?.running ?? 0) > 0) activeWorkLanes.add(key);
+    else node.label = "Queued for build";
   }
 
   for (const [key, state] of live) {

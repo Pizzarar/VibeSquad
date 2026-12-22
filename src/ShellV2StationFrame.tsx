@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useRunnerLink } from "./WorkingSignal";
+import { useRunnerLink, useStationSchedulerFresh } from "./WorkingSignal";
 import { bustUrl } from "./boringBusts";
 import { DEMO } from "./demoFlag";
 import { isLive, pinsForSquad } from "./pins";
@@ -33,6 +33,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   const [result, setResult] = useState<{ text: string; error?: boolean }>();
   const readOnly = useLocalReadOnly();
   const link = useRunnerLink();
+  const schedulerFresh = useStationSchedulerFresh();
   const zones = skyZonesFor(view);
   const overlord = zones.overlord.member;
   const pins = view ? pinsForSquad(view).pinned : [];
@@ -80,7 +81,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
         <img src={bustUrl(tab.role)} alt="" width={24} height={24} title={agentName || undefined} />
         {!hideTitle && <strong>{label}</strong>}
         {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
-        {(!Body || link === "up") && <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>}
+        {(!Body || (link === "up" && schedulerFresh)) && <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>}
         <span className="shell-v2-station-badge">{projectName}</span>
         {!displayOnly && <div className="shell-v2-station-actions">
           <button type="button" aria-pressed={pin} onClick={() => { setPin(!pin); setMenu(false); }}>
