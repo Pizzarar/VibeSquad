@@ -39,8 +39,8 @@ export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPa
   let names = "";
   if (elevateOnPaths) {
     names = narrowed ? await git("diff", "--name-only", "-z", "--no-renames", ...range, "--") : await changedPaths(scope.base, scope.range);
-    // A narrower delta never lowers the risk of the branch it sits on.
-    if (narrowed && names != null && scope.base && delta.tip === tip) {
+    // A narrower delta never lowers the risk of the branch it sits on (rn-3e2c7f16c1ab H2: landed endpoints too).
+    if (narrowed && names != null && scope.base) {
       const branchNames = await changedPaths(scope.base, scope.range);
       names = branchNames == null ? null : names + branchNames;
     }
@@ -68,7 +68,7 @@ export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPa
 /**
  * idea-3162/3148: the labelled reviewRange base..tip, or null (keep the full-branch scope). Allowlist: one range value
  * (aliases must agree), both ends resolve to commits, base is a strict ancestor of the end, and the end is the reviewed
- * branch tip or already on origin/master (post-merge delta). Writer evidence then covers every commit in the range,
+ * branch tip or already on origin/master and contains the branch tip (post-merge delta). Writer evidence then covers every commit in the range,
  * merges included, through promiseWriterEvidence: no commit class is exempt from provenance.
  */
 export async function deltaReviewRange(cwd, labels, branchTip, git = (...args) => defaultGit(cwd, args)) {
@@ -84,6 +84,9 @@ export async function deltaReviewRange(cwd, labels, branchTip, git = (...args) =
   if (tip !== branchTip) {
     const origin = await resolve("refs/remotes/origin/master");
     if (!origin || await git("merge-base", "--is-ancestor", tip, origin) !== "") return null;
+    // rn-3e2c7f16c1ab H2: a landed endpoint stands in for the live branch only when it already contains it, so no
+    // later branch commit escapes provenance or path risk.
+    if (await git("merge-base", "--is-ancestor", branchTip, tip) !== "") return null;
   }
   return { base, tip };
 }

@@ -2314,3 +2314,26 @@ test("idea-3148: a post-merge merge committer needs provenance; a reviewer-famil
     const gemini = windowRun(GEMINI, repo, T0 + 39 * MIN, T0 + 41 * MIN);
     assert.deepEqual(await promiseWriters(repo, labels, review, [claude, gemini]), ["claude", "gemini"]);
   }));
+
+test("rn-3e2c7f16c1ab H2: a landed endpoint never stands in for a live branch with later unlanded commits", withRepo(async ({ repo, root }) => {
+  const { merge, base } = postMergeRepo(repo, root);
+  git(repo, ["checkout", "-q", UNIT]);
+  const later = commitFile(repo, "auth.ts", T0 + 60 * MIN);
+  const claude = windowRun(CLAUDE, repo, T0 + 25 * MIN, T0 + 45 * MIN); // no run explains `later`
+  const labels = { branch: UNIT, reviewRange: `${base}..${merge}` };
+  const review = await inspectReview(repo, labels);
+  assert.equal(review.narrowed, undefined);
+  assert.equal(review.tip, later);
+  assert.notEqual(review.base, base);
+  assert.equal(review.elevated, true);
+  await assert.rejects(promiseWriters(repo, labels, review, [claude]), error =>
+    /Unexplained Tier A/.test(error.message) && error.message.includes(later.slice(0, 8)));
+  // Once the endpoint contains the live tip again (the later commit lands), the delta narrows.
+  git(repo, ["checkout", "-q", "master"]);
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", UNIT], T0 + 70 * MIN);
+  const merge2 = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/master", merge2]);
+  git(repo, ["checkout", "-q", UNIT]);
+  const landed = await inspectReview(repo, { branch: UNIT, reviewRange: `${base}..${merge2}` });
+  assert.deepEqual([landed.narrowed, landed.tip], [true, merge2]);
+}));
