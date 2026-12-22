@@ -4,54 +4,38 @@
   ],
   "App.tsx": [
     "archived-lane",
-    "config-warning-banner",
-    "exposed-network-banner",
-    "lan-status-dot",
     "lane-select",
-    "lead-secondary-line",
-    "sidebar-collapse-all-btn",
     "squad-unsorted-group",
     "team-body",
     "teams",
     "ui-scale-sidebar-btn",
-    "unassigned-row",
     "unassigned-tray",
-    "unsorted-agent-row",
-    "update-available-banner",
-    "workspaces"
+    "unsorted-agent-row"
+  ],
+  "BoringDecisionDesk.tsx": [
+    "boring-decision-rail-link",
+    "boring-decision-sub-label"
+  ],
+  "BoringInbox.tsx": [
+    "attn-label"
+  ],
+  "BoringStationBar.tsx": [
+    "station-more-icon"
   ],
   "Composer.tsx": [
     "composer-files",
     "composer-history-search",
-    "composer-interrupt-btn",
-    "composer-menu",
     "composer-menu-item",
     "steered-chip"
   ],
-  "DiagnosticsModal.tsx": [
-    "daemon-disconnect-actions",
-    "daemon-disconnect-card",
-    "daemon-disconnect-title",
-    "diag-actions",
-    "diag-log",
-    "help-section"
+  "ComposerMore.tsx": [
+    "shell-v2-chat-config-provider"
   ],
   "DrawerHeader.tsx": [
-    "btn-brainstorm-handoff",
     "btn-brainstorm-inbox",
     "btn-brainstorm-summary",
-    "btn-topic-park",
-    "dock-toggle-btn${…}",
     "drawer-copy-btn",
-    "drawer-meta-line",
-    "drawer-mode-select",
-    "drawer-model-input",
-    "drawer-more-toggle",
-    "drawer-reload-error",
-    "drawer-thinking-select"
-  ],
-  "FirstRunModal.tsx": [
-    "spinner"
+    "drawer-reload-error"
   ],
   "FocusRail.tsx": [
     "rnode",
@@ -59,11 +43,8 @@
     "rsec-block"
   ],
   "IdeaInbox.tsx": [
-    "btn-park-oldest-topic",
-    "inbox-archive-btn",
     "inbox-empty",
     "inbox-oneclick-merge",
-    "inbox-park-btn",
     "inbox-zero-cost"
   ],
   "MobileBar.tsx": [
@@ -71,31 +52,20 @@
     "mobile-bar-tabs",
     "mobile-bar-teams"
   ],
-  "NewSquadModal.tsx": [],
   "PairDeviceModal.tsx": [
     "na-col",
     "pair-modal"
   ],
   "PermissionCard.tsx": [
-    "perm-deny-msg",
-    "perm-error",
     "perm-plan",
-    "perm-plan-body",
-    "perm-preview-cmd",
-    "perm-preview-diff",
-    "perm-preview-input",
     "perm-q-header-chip",
     "perm-q-text",
     "perm-question",
     "perm-question-descriptions",
-    "perm-question-item",
-    "perm-question-options",
-    "perm-rec-badge",
     "perm-text-input"
   ],
   "PinGrid.tsx": [
     "pin-topic-chip",
-    "pin-topic-row",
     "pin-topics-bar"
   ],
   "PinIdeas.tsx": [
@@ -103,28 +73,29 @@
     "pin-idea-actions",
     "pin-new-team"
   ],
+  "ShellV2ChatSplitter.tsx": [
+    "shell-v2-chat-splitter",
+    "shell-v2-track-splitter"
+  ],
+  "ShellV2RightStack.tsx": [
+    "is-grant",
+    "shell-v2-right-chat-decision-body",
+    "shell-v2-right-chat-error",
+    "shell-v2-right-expand"
+  ],
+  "ShellV2TryMonitor.tsx": [
+    "shell-v2-try-armed"
+  ],
   "TeamActions.tsx": [
     "add-project-drawer",
     "na-col"
   ],
   "Timeline.tsx": [
-    "tl-code-block",
     "tl-code-lang",
-    "tl-compaction",
     "tl-diff",
-    "tl-exit-badge",
-    "tl-file-link",
-    "tl-filters",
-    "tl-icode",
     "tl-md",
     "tl-ol",
     "tl-p",
-    "tl-reasoning",
-    "tl-reasoning-body",
-    "tl-rewind-popover",
-    "tl-table",
-    "tl-tool-detail",
-    "tl-tool-error",
     "tl-tool-output",
     "tl-ul"
   ],
@@ -132,12 +103,10 @@
     "big"
   ],
   "pixel.tsx": [
-    "meter-ladder",
     "type-${…}"
   ],
   "ui.tsx": [
     "depth-${…}",
-    "prov-inline",
     "tree-node"
   ]
 }
