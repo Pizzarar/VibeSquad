@@ -518,7 +518,8 @@ export function planTeamsPatch(op, cur) {
  * adds the lane row when the Squad has none, or reopens a done/removed row (as `vs pin new` reopens); close marks a lane
  * the open created/reopened `state: "removed"` (as `vs pin remove`) and restores the prior override. Never touches the
  * team default. extra.lane = { created, reopened, prev } (what close needs to undo). A lane already effectively one-chat
- * opens as a noop (no write, no run-id mint); a close on a missing lane is a noop too.
+ * opens as a noop (no write, no run-id mint) whose noop.lane carries `adopted: true`; a close on a missing lane is a noop.
+ * Server-only: PATCH /api/teams refuses open/close (r1 L1).
  */
 function planLaneOpenClose(op, reg, cur) {
   const open = op.open === true, close = op.close === true;
@@ -536,10 +537,12 @@ function planLaneOpenClose(op, reg, cur) {
   const shut = l => l?.state === "done" || l?.state === "removed";
   let nextLane, extra;
   if (open) {
-    if (lane && !shut(lane) && effectiveLaneController(team, lane) === "one-chat") {
-      return { noop: { ok: true, teamId: team.id, laneId: lane.id, controller: "one-chat", lane: null } };
-    }
     const prev = CONTROLLERS.includes(lane?.controller) ? lane.controller : null;
+    if (lane && !shut(lane) && effectiveLaneController(team, lane) === "one-chat") {
+      // r1 M2: no write, but the caller still gets a close token (adopted): the wave retires the lane at its end.
+      return { noop: { ok: true, teamId: team.id, laneId: lane.id, controller: "one-chat",
+        lane: { created: false, reopened: false, prev, adopted: true } } };
+    }
     if (lane) {
       const { doneAt: _d, removedAt: _r, state: _s, ...rest } = lane;
       nextLane = shut(lane) ? { ...rest, controller: "one-chat" } : { ...lane, controller: "one-chat" };

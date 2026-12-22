@@ -5,7 +5,9 @@ import test from "node:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { waveFixture, WAVE_PROJECT } from "../scripts/wave-loop-scenario.mjs";
-import { createWave, WAVE_LANE } from "../server/wave-loop.mjs";
+import { createWave, removeWave, wavePath, WAVE_LANE } from "../server/wave-loop.mjs";
+import { existsSync, readdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { setControllerRun, storedRunId } from "../server/studio-scheduler.mjs";
 import { patchTeamsRegistryAsync, planTeamsPatch, teamsRevision } from "../server/teams-file.mjs";
 
@@ -145,7 +147,8 @@ test("planTeamsPatch setLaneController open/close: validation and noops", () => 
   assert.equal(plan({ laneId: "w", controller: "classic", open: true }).status, 400);
   assert.equal(plan({ laneId: "bad id", controller: "one-chat", open: true }).status, 400);
   assert.equal(planTeamsPatch({ op: "setLaneController", teamId: "nope", laneId: "w", controller: "one-chat", open: true }, cur).status, 404);
-  assert.deepEqual(plan({ laneId: "w", controller: "one-chat", open: true }).noop.lane, null, "already open");
+  assert.deepEqual(plan({ laneId: "w", controller: "one-chat", open: true }).noop.lane,
+    { created: false, reopened: false, prev: "one-chat", adopted: true }, "already open: no write, adopted close token");
   assert.ok(plan({ laneId: "missing", controller: null, close: true }).noop, "close of a missing lane is a noop");
   const reopen = plan({ laneId: "gone", controller: "one-chat", open: true });
   assert.deepEqual(reopen.extra.lane, { created: false, reopened: true, prev: null });
@@ -155,4 +158,84 @@ test("planTeamsPatch setLaneController open/close: validation and noops", () => 
   assert.equal(closed.teams[0].controller, undefined);
   // Plain setLaneController keeps its old contract: an unknown lane is still a 404.
   assert.equal(plan({ laneId: "missing", controller: "one-chat" }).status, 404);
+});
+
+// --- r1 (rn-f9ce20a358ed) ------------------------------------------------------------------------------------------
+
+test("r1 M2: a lane already one-chat at create is adopted and retired once at wave end", async t => {
+  const f = fixture(t, { units: 1 }); // fixture lane is already { controller: "one-chat" }
+  const rev = teamsRevision(teamsFile(f));
+  await f.create();
+  assert.equal(teamsRevision(teamsFile(f)), rev, "noop open writes nothing");
+  assert.deepEqual({ adopted: f.wave().laneOpen.adopted, prev: f.wave().laneOpen.prev }, { adopted: true, prev: "one-chat" });
+  await okAndStart(f);
+  const out = await f.tick();
+  assert.equal(out.idle, "wave-done", JSON.stringify(out));
+  assert.equal(waveLane(f).controller, "classic");
+  assert.equal(waveLane(f).state, "removed");
+  assert.ok(f.wave().laneOpen.closedAt);
+  assert.equal(runId(f), null);
+  const rev2 = teamsRevision(teamsFile(f));
+  assert.equal((await f.tick()).idle, "wave-done");
+  assert.equal(teamsRevision(teamsFile(f)), rev2, "closed once");
+});
+
+test("r1 M1: a failed lane open after the wave-file write is finished by a retry (no WAVE_EXISTS)", async t => {
+  const f = fixture(t, { units: 1 });
+  noWaveLane(f);
+  // Unreadable registry (bad JSON): the open fails after the wave file is written.
+  const good = readFileSync(teamsFile(f), "utf8");
+  writeFileSync(teamsFile(f), "{ not json");
+  await assert.rejects(createWave({ wave: "w1", project: WAVE_PROJECT, lane: WAVE_LANE, base: f.master,
+    integrationBranch: f.integration, units: f.unitDefs.slice(0, 1) }, f.opts));
+  assert.equal(f.wave().laneOpenPending, true, "half-created wave is marked");
+  writeFileSync(teamsFile(f), good);
+  await f.create();
+  assert.equal(f.wave().laneOpenPending, undefined);
+  assert.equal(waveLane(f).controller, "one-chat");
+  assert.equal(f.wave().laneOpen.created, true);
+  // A started wave is never replaced.
+  await okAndStart(f);
+  await assert.rejects(f.create(), { code: "WAVE_EXISTS" });
+});
+
+test("r1 M3: start refuses while a tick holds the tick lock; the close then lands once", async t => {
+  const f = fixture(t, { units: 1 });
+  noWaveLane(f);
+  await f.create();
+  await okAndStart(f);
+  let startErr = null;
+  f.hooks.afterDispatch = async () => { try { await f.start(); } catch (e) { startErr = e; } };
+  const out = await f.tick();
+  assert.equal(startErr?.code, "TICK_BUSY", "start overlapping a tick is refused, not interleaved");
+  assert.equal(out.idle, "wave-done", JSON.stringify(out));
+  assert.equal(waveLane(f).state, "removed");
+  assert.ok(f.wave().laneOpen.closedAt);
+  // After the close a start reopens with a fresh token, and the next done closes it again.
+  await f.start();
+  assert.equal(waveLane(f).controller, "one-chat");
+  assert.equal(f.wave().laneOpen.closedAt, null);
+  assert.equal(f.wave().laneOpen.reopened, true);
+});
+
+test("r1 L2: owner removing an unfinished wave closes the auto-opened lane and keeps the file aside", async t => {
+  const f = fixture(t, { units: 2 });
+  noWaveLane(f);
+  await f.create();
+  await okAndStart(f);
+  f.behavior.set("u1", "fail");
+  await f.tick({ maxUnits: 1 });
+  assert.equal(waveLane(f).controller, "one-chat");
+  const out = await removeWave(WAVE_PROJECT, f.opts);
+  assert.equal(out.laneClosed, true);
+  assert.equal(waveLane(f).state, "removed");
+  assert.equal(waveLane(f).controller, "classic");
+  assert.equal(f.wave(), null);
+  assert.ok(existsSync(out.kept));
+  assert.ok(readdirSync(dirname(wavePath(WAVE_PROJECT, f.opts))).some(n => n.startsWith(WAVE_PROJECT + ".removed-")));
+  await assert.rejects(removeWave(WAVE_PROJECT, f.opts), { code: "NO_WAVE" });
+  await assert.rejects(removeWave(WAVE_PROJECT, { ...f.opts, env: { VS_AGENT_ID: "a1" } }), { code: "OWNER_ONLY" });
+  // A fresh wave can be created after removal.
+  await f.create();
+  assert.equal(waveLane(f).controller, "one-chat");
 });

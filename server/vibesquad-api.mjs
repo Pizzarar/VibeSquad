@@ -892,6 +892,9 @@ function handleTeams(req, res, rootDir, opts = {}) {
 // with 409 REGISTRY_AMBIGUOUS. Owner-only like PUT (not in AGENT_WRITE_ALLOWLIST; testers GET only).
 function handleTeamsPatch(req, res, rootDir, directionTeamId, opts = {}) {
   readBody(req).then(async (op) => {
+    // r1 L1 (idea-3408): setLaneController open/close create, reopen and retire lane rows; only the wave loop sends them.
+    if (!directionTeamId && op && typeof op === "object" && (op.open !== undefined || op.close !== undefined))
+      return sendJson(res, 400, { error: "open/close are server-only (feature waves); use controller alone" });
     let result;
     try {
       // Owner PUT replaces the full direction. Validate the unfiltered body under the

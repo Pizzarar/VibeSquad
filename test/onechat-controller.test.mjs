@@ -335,6 +335,16 @@ test("owner API switches one lane immediately and keeps the sibling writable", a
   assert.equal((await create("web")).status, 200);
   assert.equal((await set("classic")).status, 200);
   assert.equal((await create("art")).status, 200);
+  // idea-3408 r1 L1: open/close (create/reopen/retire lane rows) are server-only; the owner PATCH refuses them.
+  for (const flag of [{ open: true, controller: "one-chat", laneId: "newlane" }, { close: true, controller: null, removed: true, laneId: "art" }]) {
+    const r = await fetch(base + "/api/teams", { method: "PATCH", headers,
+      body: JSON.stringify({ op: "setLaneController", teamId: "site", ...flag }) });
+    assert.equal(r.status, 400, JSON.stringify(flag));
+    assert.match((await r.json()).error, /server-only/);
+  }
+  const lanes = JSON.parse(readFileSync(join(opts.homeDir, "teams.json"), "utf8")).teams.find(x => x.id === "site").lanes;
+  assert.equal(lanes.some(l => l.id === "newlane"), false, "no lane row added");
+  assert.equal(lanes.find(l => l.id === "art").state, undefined, "no lane retired");
 });
 
 test("B7 M2: Reject re-prime stays capped with many workers", async t => {

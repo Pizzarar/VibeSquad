@@ -6,7 +6,7 @@
 // on. Authority is the project's controller-run id (F2): a missing or replaced id stops the tick (CONTROLLER_STALE).
 import { execFileSync } from "node:child_process";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, renameSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { FILE_LOCK_STALE_MS, isFileLockError, LOCK_TIMEOUT, updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
@@ -120,18 +120,28 @@ export function readWave(project, opts = {}) {
 }
 const readFileSyncUtf8 = file => readFileSync(file, "utf8").replace(/^﻿/, "");
 
-/** Writes a new wave file. Refuses an existing one (the owner removes a finished wave) and any ownerOk in the input. */
+/**
+ * Writes a new wave file. Refuses an existing one (the owner removes a wave with removeWave) and any ownerOk in the
+ * input. The one exception (r1 M1): a create of the same wave whose lane open failed (laneOpenPending, never started)
+ * is a half-created wave; a retry replaces it and finishes the open.
+ */
 export async function createWave(input, opts = {}) {
   const wave = normalizeWave(input);
   const file = wavePath(wave.project, opts);
   wave.createdAt = now(opts);
-  const created = await updateJsonFile(file, prior => {
-    if (prior && prior.wave) waveFail(`project ${wave.project} already has wave ${prior.wave}`, "WAVE_EXISTS", 409);
+  wave.laneOpenPending = true;
+  await updateJsonFile(file, prior => {
+    const halfCreated = prior?.laneOpenPending === true && !prior.startedAt && !prior.laneOpen && prior.wave === wave.wave;
+    if (prior && prior.wave && !halfCreated) waveFail(`project ${wave.project} already has wave ${prior.wave}`, "WAVE_EXISTS", 409);
     return wave;
   }, { fallback: null });
-  // idea-3408: opened only after the wave file is ours, so a refused create (WAVE_EXISTS) never flips or mints.
+  // idea-3408: opened only after the wave file is ours, so a refused create (WAVE_EXISTS) never flips or mints. A
+  // failure here leaves laneOpenPending set, so the retry above (or a startWave) finishes the open.
   const lane = await openWaveLane(wave.project, opts);
-  return lane ? updateJsonFile(file, w => recordLaneOpen(w, lane, opts)) : created;
+  return updateJsonFile(file, w => {
+    delete w.laneOpenPending;
+    return lane ? recordLaneOpen(w, lane, opts) : w;
+  });
 }
 
 // --- wave lane (idea-3408) ------------------------------------------------------------------------------------------
@@ -148,7 +158,11 @@ async function patchWaveLane(project, op, opts) {
   return r.body;
 }
 
-/** Opens the wave lane one-chat. Returns what a close must undo ({ created, reopened, prev }), or null when already open. */
+/**
+ * Opens the wave lane one-chat. Returns what a close must undo ({ created, reopened, prev, adopted }): adopted = the lane
+ * was already effectively one-chat (no write), and the wave still retires it at its end (r1 M2). null only for an
+ * in-memory registry.
+ */
 async function openWaveLane(project, opts) {
   if (opts.teamsConfig) {
     // An in-memory registry (tests, dry runs) has no file to write: it must already carry the one-chat wave lane.
@@ -161,29 +175,69 @@ async function openWaveLane(project, opts) {
 function recordLaneOpen(w, lane, opts) {
   const old = w.laneOpen && !w.laneOpen.closedAt ? w.laneOpen : null;
   w.laneOpen = { created: Boolean(old?.created || lane.created), reopened: Boolean(old?.reopened || lane.reopened),
+    adopted: old ? Boolean(old.adopted) : Boolean(lane.adopted),
     prev: old ? old.prev : lane.prev ?? null, openedAt: old?.openedAt ?? now(opts), closedAt: null };
+  delete w.laneOpenPending;
   pushEvent(w, { ts: now(opts), event: "lane-opened", lane: WAVE_LANE, created: w.laneOpen.created });
   return w;
 }
 
-/** Closes a lane this wave opened, once (laneOpen.closedAt). Restores the prior override; a row the wave added or reopened is marked removed. */
+/**
+ * Closes a lane this wave opened, once (laneOpen.closedAt). Restores the prior override; a row the wave added, reopened
+ * or adopted (already one-chat at open) is retired: pinned classic, marked removed. Callers hold the tick lock (tick,
+ * removeWave), and so does startWave (r1 M3), so no reopen lands between the read and the closedAt write; the write
+ * re-checks the token anyway.
+ */
 async function closeWaveLane(project, reason, opts) {
   const w = readWave(project, opts);
   const rec = w?.laneOpen;
   if (!rec || rec.closedAt) return false;
-  const removed = Boolean(rec.created || rec.reopened);
+  const removed = Boolean(rec.created || rec.reopened || rec.adopted);
   // After an external change the controller is someone else's call: never restore (an inherit could read one-chat
   // under a one-chat team default). A row the wave added or reopened is retired, pinned classic.
   const external = reason === "controller-changed";
   if (!opts.teamsConfig && (!external || removed)) {
     await patchWaveLane(project, { close: true, controller: removed ? "classic" : rec.prev ?? null, removed, at: now(opts) }, opts);
   }
+  let marked = false;
   await updateJsonFile(wavePath(project, opts), x => {
-    if (x?.laneOpen) x.laneOpen.closedAt = now(opts);
+    // r1 M3: mark closed only the token we closed; a token reopened meanwhile (new openedAt) stays open.
+    if (!x?.laneOpen || x.laneOpen.closedAt || x.laneOpen.openedAt !== rec.openedAt) return x;
+    x.laneOpen.closedAt = now(opts);
     pushEvent(x, { ts: now(opts), event: "lane-closed", lane: WAVE_LANE, reason });
+    marked = true;
     return x;
   });
-  return true;
+  return marked;
+}
+
+/** Tick-lock wrapper for owner writes that open or close the wave lane (startWave, removeWave): refuses while a tick runs. */
+async function withTickLock(project, opts, fn) {
+  try {
+    return await withFileLock(tickLockPath(project, opts), fn,
+      { timeoutMs: 0, staleMs: Number.POSITIVE_INFINITY, checkProcessStart: true });
+  } catch (e) {
+    if (e?.code === LOCK_TIMEOUT) waveFail("a wave tick is running; retry when it ends", "TICK_BUSY", 409);
+    throw e;
+  }
+}
+
+/**
+ * Owner-only: removes the project's wave (finished or not). Closes the lane the wave opened first (restore/retire, as
+ * at wave end), then moves the wave file aside to `<project>.removed-<ts>.json` (kept, never deleted). Work records and
+ * branches are left as they are.
+ */
+export async function removeWave(project, opts = {}) {
+  assertOwner("removing a wave", opts);
+  return withTickLock(project, opts, async () => {
+    const wave = readWave(project, opts);
+    if (!wave) waveFail("no wave for project", "NO_WAVE", 404);
+    const closed = await closeWaveLane(project, "wave-removed", opts);
+    const file = wavePath(project, opts);
+    const kept = file.replace(/\.json$/, `.removed-${now(opts).replace(/[:.]/g, "-")}.json`);
+    renameSync(file, kept);
+    return { ok: true, project, wave: wave.wave, laneClosed: closed, kept };
+  });
 }
 
 // --- owner ok -------------------------------------------------------------------------------------------------------
@@ -282,6 +336,11 @@ export async function resetWaveUnit(project, unitId, opts = {}) {
  */
 export async function startWave(project, opts = {}) {
   assertOwner("starting a wave", opts);
+  // r1 M3: under the tick lock, so a tick's closeWaveLane never interleaves with this reopen.
+  return withTickLock(project, opts, () => startWaveLocked(project, opts));
+}
+
+async function startWaveLocked(project, opts) {
   const wave = readWave(project, opts);
   if (!wave) waveFail("no wave for project", "NO_WAVE", 404);
   assertIntegrationBranch(wave.integrationBranch);
