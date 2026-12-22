@@ -7,7 +7,6 @@ import type { NeedsYouRow } from "./BoringInbox";
 // transport header and the Promise track beside the workspace.
 // Flipping it reads and writes one localStorage key.
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
-import { TeamEmblem } from "./pixel";
 import { ShellV2StationStrip } from "./ShellV2StationStrip";
 import type { StudioLaneStages } from "./laneStage";
 import { ShellV2CockpitGrid } from "./ShellV2CockpitGrid";
@@ -379,15 +378,6 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} laneChat={!!laneId} onOpenLane={onOpenLane} onSuccessor={onSuccessor} onDecide={onDecide} onStartOverlord={onStartOverlord} overlordBusy={overlordBusy} overlordError={overlordError} />;
   const header = <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
     <div className="shell-v2-title">
-      {cockpit && railProject && <span className="shell-v2-project-avatar" aria-hidden="true">
-        {railProject.id.toLowerCase() === "vibesquad"
-          ? <svg viewBox="0 0 8 8" width={20} height={20} shapeRendering="crispEdges">
-              <path fill={railProject.color} d="M0 0h8v8H0z" />
-              <path fill="#12101f" d="M2 2h1v2H2zM5 2h1v2H5z" />
-              <path fill="#f4f0ff" d="M1 5h1v1H1zM6 5h1v1H6zM2 6h4v1H2z" />
-            </svg>
-          : <TeamEmblem name={railProject.name} color={railProject.color} size={24} />}
-      </span>}
       <strong data-testid="shell-v2-project" title={scope}>{project?.name ?? "All projects"}</strong>
       <span className={cockpit ? "shell-v2-selection-hidden" : "shell-v2-sub"} data-testid="shell-v2-selection" title={work ? `${work.nextAction?.trim() || work.workId} · ${work.lane}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}` : undefined}>
         {work ? `Card: ${work.nextAction?.trim() || work.workId} · ${laneLabel(work.project, work.lane)}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}`
@@ -400,7 +390,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
       </>}
     </div>
     {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
-    {attention.canDecide && <ShellV2Decide items={attention.items} count={attention.total}
+    {attention.canDecide && !cockpit && <ShellV2Decide items={attention.items} count={attention.total}
       queueOnly={attention.queueOnly} projectId={project?.id} onOpenQueue={id => {
         if (id !== project?.id) onProject(id);
         setDirectionRequested(true);

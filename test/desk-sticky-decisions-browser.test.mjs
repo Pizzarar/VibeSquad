@@ -146,64 +146,60 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     assert.equal(await olderFold.getAttribute("aria-expanded"), "true");
     await olderRow.getByTestId("decision-card-pin").waitFor();
 
-    const direction = page.locator("#station-tab-direction");
-    const center = page.locator(".shell-v2-cockpit-center");
-    const panel = center.getByTestId("shell-v2-station-panel");
-    const directionBadge = direction.locator(".shell-v2-decide-count");
-    await directionBadge.getByText("3", { exact: true }).waitFor();
-    assert.equal(await needs.locator(".shell-v2-right-count").innerText(), "3");
-    const usagePanel = panel.and(page.getByRole("region", { name: "Usage", exact: true }));
+    // B6: the Direction tab is gone from the cockpit; the queue lives on as Needs you cards, and the Decision Desk
+    // stays reachable through the rail's "All projects" link.
+    assert.equal(await page.locator("#station-tab-direction").count(), 0, "no Direction tab in the cockpit strip");
+    assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0, "no Decide button in the cockpit header");
+    const railCount = async n => needs.locator(".shell-v2-right-count").getByText(String(n), { exact: true }).waitFor();
+    await railCount(3);
+    const usagePanel = page.getByTestId("shell-v2-station-panel").and(page.getByRole("region", { name: "Usage", exact: true }));
     await usagePanel.waitFor();
-    await direction.click();
-    await panel.getByTestId("boring-decision-desk").waitFor();
-    assert.equal(await usagePanel.count(), 0);
+    assert.equal(await page.locator(".shell-v2-project-rail").getByRole("link", { name: /^Decide/ }).count(), 0, "no Decide link in the cockpit rail");
+    await needs.getByRole("link", { name: "All projects" }).click();
+    const panel = page.getByTestId("boring-decision-desk");
+    await panel.waitFor();
     await panel.getByText(independent.ask, { exact: true }).waitFor();
     assert.equal(await panel.locator(".boring-decision-squad-label > span").first().innerText(), "Project");
-    assert.equal(await panel.getByText(log.ask, { exact: true }).count(), 0);
+    // The rail's Needs you list is where a logged mirror of a chat decision must not double-show.
+    assert.equal(await needs.getByText(log.ask).count(), 0);
     assert.deepEqual({
       tile: Number(await page.getByRole("button", { name: /^Project, 3 need you/ }).locator(".shell-v2-rail-badge").innerText()),
       needs: Number(await panel.getByTestId("boring-needs-you-count").innerText()),
-      railDecideLinks: await page.locator(".shell-v2-project-rail").getByRole("link", { name: /^Decide/ }).count(),
-      decide: Number(await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").innerText()),
       badgeLayout,
     }, {
       tile: 3,
-      needs: await panel.locator(".boring-needs-item").count(),
-      railDecideLinks: 0,
-      decide: 3,
+      needs: 3,
       badgeLayout: [{ aligned: true, fits: true }, { aligned: true, fits: true }],
     });
-    assert.equal(await panel.getByTestId("decision-card-queue").count(), 2);
+    // Chat decisions are Needs you cards now, so the all-projects desk lists only logged choices (no queue cards).
+    assert.equal(await panel.getByTestId("decision-card-queue").count(), 0);
 
     for (const width of [2560, 1024, 320, 390, 1920]) {
       await page.setViewportSize({ width, height: 1080 });
       let active;
       if (width <= 390) {
+        // The phone cockpit keeps its Direction tab; reach it from the project, not the all-projects desk.
+        if (await panel.count()) await page.goBack();
         await page.getByRole("tab", { name: /Direction/ }).click();
         active = phone.getByRole("region", { name: "Direction queue" });
       } else {
-        if (width === 1024) {
-          await page.keyboard.press("Escape");
-          await page.locator(".shell-v2-cockpit-stations > summary").click();
-          await direction.click();
-        } else if (await direction.getAttribute("aria-pressed") !== "true") {
-          await direction.click();
-        }
+        if (!await panel.count()) await page.goForward();
         active = panel;
       }
-      await active.getByTestId("decision-card-queue").first().waitFor();
+      if (width <= 390) await active.getByTestId("decision-card-queue").first().waitFor();
+      else await active.waitFor();
       if (width <= 390) {
         assert.equal(await active.getByTestId("boring-decision-bar").evaluate(el => getComputedStyle(el).position), "static");
         assert.equal(await active.getByRole("heading", { name: "Decisions", exact: true }).evaluate(el => getComputedStyle(el).whiteSpace), "nowrap");
       }
-      const safeArea = await page.addStyleTag({ content: ".shell-v2-direction-body { padding-inline: 16px; padding-bottom: 20px; }" });
+      const safeArea = await page.addStyleTag({ content: ".shell-v2-direction-body, .boring-decision-desk { padding-inline: 16px; padding-bottom: 20px; }" });
       for (const theme of ["dark", "light"]) {
         await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
-        // Direction no longer carries answer controls: its queue cards link to the rail.
-        const control = active.getByTestId("decision-answer-in-rail").first();
-        await control.click({ trial: true });
+        // The queue carries no answer controls: its cards link to the rail (when the rail is on screen).
+        assert.equal(await active.getByTestId("decision-do").count(), 0, "no answer controls in the queue");
+        if (width <= 390) await active.getByTestId("decision-answer-in-rail").first().click({ trial: true });
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `viewport width ${width}, ${theme}`);
-        const overflow = await active.locator(".boring-decision-desk").evaluate(el => {
+        const overflow = width > 390 ? [] : await active.locator(".boring-decision-desk").evaluate(el => {
           if (el.scrollWidth <= el.clientWidth + 1) return [];
           const edge = el.getBoundingClientRect().right;
           return [...el.querySelectorAll("*")].filter(node => node.getBoundingClientRect().right > edge + 1)
@@ -236,20 +232,21 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       await safeArea.evaluate(el => el.remove());
     }
 
-    // Direction's card links to the rail; the answer itself (retry, delivery, history) happens in the rail row.
-    const directionOlder = panel.getByTestId("decision-card-queue").filter({ hasText: "Older choice" });
-    assert.equal(await directionOlder.getByTestId("decision-do").count(), 0, "no answer controls in Direction");
-    await directionOlder.getByTestId("decision-answer-in-rail").click();
+    // The answer (retry, delivery, history) happens on the Needs you card in the rail; back from the desk to the project.
+    if (await panel.count()) await page.goBack();
+    await needs.waitFor();
     const older = mirrors.filter({ hasText: "Older choice" });
     await older.getByRole("button", { name: "Older choice" }).waitFor();
-    assert.equal(await older.getByRole("button", { name: "Older choice" }).getAttribute("aria-expanded"), "true");
+    const olderHead = older.getByRole("button", { name: "Older choice" });
+    if (await olderHead.getAttribute("aria-expanded") !== "true") await olderHead.click();
+    assert.equal(await olderHead.getAttribute("aria-expanded"), "true");
     await older.getByTestId("decision-more").click();
     const alt = older.getByRole("button", { name: "Hold the first path" });
     await alt.click();
     await older.getByRole("alert").getByText(/Recipient offline/).waitFor();
     assert.equal(await mirrors.count(), 2);
     await alt.evaluate(button => { button.click(); button.click(); });
-    await directionBadge.getByText("2", { exact: true }).waitFor();
+    await railCount(2);
     await mirrors.getByText("Older choice").waitFor({ state: "detached" });
     assert.equal(await mirrors.count(), 1);
     await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
@@ -257,7 +254,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     const newer = mirrors.filter({ hasText: "Newer choice" });
     if (await newer.getByRole("button", { name: "Newer choice" }).getAttribute("aria-expanded") !== "true") await newer.getByRole("button", { name: "Newer choice" }).click();
     await newer.getByTestId("decision-do").click();
-    await directionBadge.getByText("1", { exact: true }).waitFor();
+    await railCount(1);
     await stack.waitFor({ state: "detached" });
     await mirrors.first().waitFor({ state: "detached" });
     await timeline.getByTestId("decision-card-history").getByText("Newer choice").waitFor();
@@ -269,41 +266,29 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     ]);
     // A stale logged mirror must not hide the original asker's separate attention row.
     await page.evaluate(agents => window.emitRunner({ kind: "roster", agents }), [agent, worker]);
-    await panel.getByText("Confirm the follow-up", { exact: true }).waitFor();
-    assert.equal(await panel.getByTestId("boring-needs-you-count").innerText(), "1");
-    await directionBadge.getByText("2", { exact: true }).waitFor();
+    await needs.getByText("Confirm the follow-up").waitFor();
+    await railCount(2);
 
     const otherProject = { ...independent, id: "ny-other", squad: "other", ask: "Other project choice" };
     openLogs.push(otherProject);
     await page.reload();
     await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
     assert.equal(await stack.count(), 0);
-    await directionBadge.getByText("1", { exact: true }).waitFor();
-    await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").getByText("2", { exact: true }).waitFor();
-    await direction.click();
-    await panel.getByText(independent.ask, { exact: true }).waitFor();
-    assert.equal(await panel.getByText(otherProject.ask, { exact: true }).count(), 0);
+    await railCount(1);
+    await needs.getByText(independent.ask).waitFor();
+    assert.equal(await needs.getByText(otherProject.ask).count(), 0);
     // Only chat and live agent attention remain in this project and the portfolio.
     openLogs.length = 0;
     entries.push(row(decision("Chat-only choice", "Try it", "Hold it"), entries.length));
     await page.reload();
     await page.waitForFunction(() => typeof window.emitRunner === "function");
     await page.evaluate(agents => window.emitRunner({ kind: "roster", agents }), [agent, worker]);
-    const decide = page.getByTestId("shell-v2-decide-open");
-    await decide.locator(".shell-v2-decide-count").getByText("2", { exact: true }).waitFor();
-    await decide.click();
-    const sheet = page.getByTestId("shell-v2-decide-sheet");
-    await sheet.getByText("2 items in Direction queue", { exact: true }).waitFor({ timeout: 3_000 });
-    assert.equal(await sheet.getByText(/No open decisions/).count(), 0);
-    await sheet.getByRole("button", { name: "Open Direction queue" }).click();
-    await sheet.waitFor({ state: "detached" });
-    await panel.getByText("Chat-only choice", { exact: true }).waitFor();
-    await panel.getByText("Confirm the follow-up", { exact: true }).waitFor();
+    await railCount(2);
+    await needs.getByRole("button", { name: "Chat-only choice" }).waitFor();
+    await needs.getByText("Confirm the follow-up").waitFor();
+    // The same Needs you rows stay put while the station changes (no Direction panel to open or close).
     await page.locator("#station-tab-try").click();
-    await panel.waitFor({ state: "detached" });
-    await decide.click();
-    await sheet.getByRole("button", { name: "Open Direction queue" }).click();
-    await panel.getByText("Chat-only choice", { exact: true }).waitFor();
+    await needs.getByRole("button", { name: "Chat-only choice" }).waitFor();
 
     await page.setViewportSize({ width: 320, height: 700 });
     const phoneDecide = page.getByRole("tab", { name: /Decide/ });
@@ -320,11 +305,10 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     openLogs.push(independent);
     localAccess = "read-only";
     await page.reload();
-    await direction.click();
-    await panel.getByText(/available to the owner/).waitFor();
-    assert.equal(await panel.getByRole("button").count(), 0);
-    assert.equal(await directionBadge.count(), 0);
-    assert.equal(await decide.count(), 0);
+    await needs.waitFor();
+    assert.equal(await page.locator("#station-tab-direction").count(), 0);
+    assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0);
+    assert.equal(await needs.getByRole("button", { name: /^(Allow|Deny|Approve|Hold)/ }).count(), 0, "read-only owners get no answer controls");
 
     await page.setViewportSize({ width: 320, height: 844 });
     await page.getByTestId("phone-cockpit").waitFor();

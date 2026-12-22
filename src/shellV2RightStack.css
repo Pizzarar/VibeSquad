@@ -311,6 +311,7 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   /* An open row is tight: every answer plus the transcript's floor fits in the shortest rail we support. */
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]):not(.shell-v2-right-chat-decision) { padding-block: 6px; }
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions { gap: 3px; margin-top: 4px; }
+  .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-need-kind { line-height: 1; margin-bottom: 1px; } /* B4 kind line costs one tight line, not a full one */
   .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-prompts { display: none; }
   /* An open decision's reason is shown in full (it is what the answer changes); the transcript floor gives way before it clips. */
   .shell-v2-cockpit-grid .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-reason { font-size: 0.85em; line-height: 1.3; margin-top: 2px; }

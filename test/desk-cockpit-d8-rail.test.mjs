@@ -116,12 +116,14 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     const missingColor = rail.getByRole("button", { name: /^Project 1,/ }).getByText("P", { exact: true });
     assert.equal(await missingColor.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(185, 162, 255)");
 
-    // B1: no Decide link in the cockpit rail; the header Decide count is the sum the per-project badges cover.
+    // B1/B6: no Decide link in the cockpit rail and no Decide button in the cockpit header; the per-project badges carry the counts.
     assert.equal(await rail.getByRole("link", { name: /^Decide/ }).count(), 0, "no Decide link in the cockpit rail");
     assert.equal(await rail.getByRole("group", { name: "Cockpit utilities" }).count(), 0);
     const mainBadge = rail.locator('[data-rail-project="vibesquad"] .shell-v2-rail-badge');
     const mainCount = Number(await mainBadge.innerText());
-    assert.equal(await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").textContent(), String(mainCount + 2));
+    assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0, "cockpit header has no Decide button (B6)");
+    const badgeTotal = (await rail.locator(".shell-v2-rail-badge").allInnerTexts()).reduce((sum, text) => sum + Number(text), 0);
+    assert.equal(badgeTotal, mainCount + 2, "per-project rail badges sum to the whole Needs-you count");
     const gear = rail.getByRole("button", { name: "Settings", exact: true });
     assert.equal(await gear.count(), 1, "exactly one Settings control in the rail");
     assert.equal(await gear.getAttribute("title"), "Settings");

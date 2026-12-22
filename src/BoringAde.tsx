@@ -1488,12 +1488,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
               }
             }}>
               {owner && <button type="button" onClick={() => setMode("home")}>Home</button>}
-              <button type="button" onClick={() => { setDecisionProject(null); setMode("decisions"); }}>Decide ({decideCount})</button>
-              {onConference && <button type="button" onClick={onConference}>Conference</button>}
               <button type="button" onClick={() => openOverlay("palette")}>Search</button>
-              <button type="button" onClick={() => openOverlay("search")}>Search chats</button>
-              <button type="button" onClick={() => setMode("usage")}>Usage</button>
               <button type="button" className="shell-v2-cockpit-menu-settings" onClick={onSettings}>Settings</button>
+              <button type="button" onClick={() => openOverlay("search")}>Search chats</button>
               {ownerCanLeave && <button type="button" onClick={event => openShellDialog("leave", event.currentTarget.closest("details")?.querySelector("summary") ?? event.currentTarget)}>Before you leave</button>}
               {owner && <button type="button" onClick={event => openShellDialog("return", event.currentTarget.closest("details")?.querySelector("summary") ?? event.currentTarget)}>While you were away</button>}
               <button type="button" onClick={() => setProjectOverview(true)}>Project overview</button>
