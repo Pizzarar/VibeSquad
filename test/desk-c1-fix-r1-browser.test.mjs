@@ -116,6 +116,38 @@ test("C1 fix r1", { skip, timeout: 280_000 }, async t => {
       assert.equal(await page.getByTestId("sweep-result").count(), 0);
     });
 
+    await t.test("r2 M2: a local-only notice the portfolio counts but the rail filters out shows no 'other projects' link", async () => {
+      const notice = { id: "ny-notice", squad: "vibesquad", lane: "usage", ask: "72% left, resets 5pm", askerId: "plugin", ts: Date.now(), source: "log" };
+      const page = await open(openPage, baseUrl, { state: { items: [notice] }, viewport: { width: 1440, height: 900 } });
+      await page.locator('section[aria-label="Needs you"] p[role="status"]').waitFor({ state: "attached" });
+      await page.waitForTimeout(400);
+      assert.equal(await page.getByTestId("shell-v2-decide-others").count(), 0);
+    });
+
+    await t.test("r2 M1: the app host carries data-rail-wide=1091 so the rail uses the 1091px breakpoint", async () => {
+      const page = await open(openPage, baseUrl, { state: { items: [] }, viewport: { width: 1440, height: 900 } });
+      assert.equal(await page.getByTestId("boring-app").getAttribute("data-rail-wide"), "1091");
+    });
+
+    await t.test("r2 M5: closing Needs you while a sweep runs still shows the arriving result", async () => {
+      const state = { items: [sweepItem] };
+      const page = await open(openPage, baseUrl, { state, viewport: { width: 1440, height: 900 }, routes: [
+        [/\/__vibesquad\/owner-actions\/preview/, route => route.fulfill({ json: { preview } })],
+        ["**/__vibesquad/owner-actions/run", async route => { await new Promise(r => setTimeout(r, 1200)); state.items = []; await route.fulfill({ json: { result: { outcomes: [
+          { path: "/s/kept-one", action: "kept", reason: "pinned with .vs-keep" }, { path: "/s/gone", action: "removed", reason: null }] } } }); }],
+      ] });
+      const row = page.locator('[data-need-id="ny-sweep"]');
+      await row.waitFor();
+      await row.getByRole("button", { name: "Review sweep" }).click();
+      await row.getByRole("button", { name: "Approve" }).click();
+      await row.getByRole("button", { name: "Confirm deletion" }).click();
+      const disclosure = page.locator('section[aria-label="Needs you"] .shell-v2-right-disclosure');
+      await disclosure.click();
+      assert.equal(await disclosure.getAttribute("aria-expanded"), "false", "list closed mid-action");
+      await page.getByTestId("sweep-result").waitFor({ state: "visible" });
+      assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
+    });
+
     await t.test("L1: at 1280x800 an open decision with long options and 12 queued keeps its reply box in view without scrolling the rail", async () => {
       const long = ["Approve the whole stack and let the release lane merge every slice tonight without waiting for review",
         "Re-slice s0 into smaller reviewable pieces and hold the rest until the owner has looked at each one in turn",

@@ -26,6 +26,7 @@ import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
 import { projectRailItems } from "./shellV2ProjectRailLogic";
 import { ShellV2RightStack } from "./ShellV2RightStack";
+import { otherProjectDecisionCount } from "./shellV2RightStackLogic";
 
 const subscribeShell = (notify: () => void) => {
   window.addEventListener(SHELL_EVENT, notify);
@@ -405,7 +406,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     </div>
     {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
     {attention.canDecide && <ShellV2Decide items={attention.items} count={decideCount} toRail={!!cockpit}
-      otherCount={cockpit ? Math.max(0, attention.total - decideCount) : 0} onOpenAll={onDecide}
+      otherCount={cockpit ? otherProjectDecisionCount(attention.items, project?.id) : 0} onOpenAll={onDecide}
       queueOnly={attention.queueOnly} projectId={project?.id} onOpenQueue={id => {
         if (id !== project?.id) onProject(id);
         setDirectionRequested(true);

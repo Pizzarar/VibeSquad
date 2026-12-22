@@ -335,7 +335,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   // An owner action's outcome (a sweep's kept/failed paths, a catch-up's refs) outlives its row: the row leaves the list once the action is done.
   const [sweepResult, setSweepResult] = useState<SweepResult | null>(null);
   const [catchUpResult, setCatchUpResult] = useState<CatchUpResult | null>(null);
-  const ownerResults = useRef<OwnerResults>({ onSweep: result => { setSweepResult(result); setCatchUpResult(null); }, onCatchUp: result => { setCatchUpResult(result); setSweepResult(null); } }).current;
+  const ownerResults = useRef<OwnerResults>({ onSweep: result => { setSweepResult(result); setCatchUpResult(null); setNeedsOpen(true); }, onCatchUp: result => { setCatchUpResult(result); setSweepResult(null); setNeedsOpen(true); } }).current;
   const resultHeading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (sweepResult || catchUpResult) resultHeading.current?.focus({ preventScroll: true });
@@ -419,7 +419,8 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   rowIds.current = new Set([...openChatOffers.map(o => o.id), ...shownDecisions.map(d => d.id), ...extraNeeds.map(n => n.id)]);
 
   useLayoutEffect(() => {
-    const cockpit = stack.current?.parentElement?.classList.contains("shell-v2-cockpit-grid");
+    const host = stack.current?.parentElement;
+    const cockpit = host?.classList.contains("shell-v2-cockpit-grid") || host?.dataset.railWide === "1091";
     const media = window.matchMedia(cockpit ? "(min-width: 1091px)" : "(min-width: 1600px)");
     const update = () => setWide(media.matches);
     update();
