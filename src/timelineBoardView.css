@@ -3,7 +3,7 @@
 html[data-theme="light"] .tb, .light .tb { --tb-teal: #0a6458; --tb-teal-bg: #d9f3ee; --tb-teal-line: #0a7a6c; }
 .tb button { min-height: 32px; }
 .tb button.tb-it { min-height: 24px; }
-.tb-counts { display: flex; flex: none; flex-wrap: nowrap; align-items: center; gap: 4px 6px; padding: 2px 4px 0; }
+.tb-counts { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 2px 4px 0; }
 .tb-asof { flex: none; color: var(--text-2); font-size: 13px; }
 .tb-spring { flex: 1 1 0; }
 .tb-tile {

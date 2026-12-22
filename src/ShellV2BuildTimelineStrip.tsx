@@ -327,7 +327,6 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
               aria-label={`Open Needs you (${tile.count}) in the right rail`} onClick={() => revealRailNeedsYou()}>
               <BuildStationIcon kind="broken-link" />
               <span className="shell-v2-build-node-copy"><strong>Open Needs you ({tile.count})</strong></span>
-              <span className="shell-v2-build-node-state">Gated</span>
             </button>
           </li>;
         }
@@ -343,7 +342,7 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
             <span className="shell-v2-build-node-lane">{node.laneName}</span>
             <strong title={node.title}>{node.title}</strong>
           </span>
-          <span className="shell-v2-build-node-state">{node.label}</span>
+          {node.state !== "gated" && <span className="shell-v2-build-node-state">{node.label}</span>}
         </button>
       </li>;
       })}

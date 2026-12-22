@@ -38,7 +38,7 @@ function BuildOverview({ model, projectId, onOpenLane }: {
     <section className="shell-v2-build-slices" aria-labelledby="shell-v2-build-slices-title">
       <header>
         <h2 id="shell-v2-build-slices-title">{idleWithAgents ? "Idle work" : "Active / Ready"}</h2>
-        {!idleWithAgents && <span className="shell-v2-build-count">{model.slices.length}</span>}
+        {!idleWithAgents && <span className="shell-v2-build-count" data-testid="shell-v2-build-slices-count" title={model.loading ? "Status unknown" : undefined}>{model.loading ? "—" : model.slices.length}</span>}
       </header>
       {model.slices.length ? <ul>
         {model.slices.map(slice => <li key={slice.id} data-state={slice.state}>

@@ -100,7 +100,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       await page.setViewportSize({ width, height: width === 320 ? 700 : 844 });
       const tabs = page.getByRole("tablist", { name: "Cockpit" }).getByRole("tab");
       await tabs.nth(2).locator(".shell-v2-decide-count").waitFor();
-      assert.equal(await tabs.nth(2).locator(".shell-v2-decide-count").innerText(), "3");
+      await page.waitForFunction(() => document.querySelector('[role="tablist"][aria-label="Cockpit"]')?.querySelectorAll('[role="tab"]')[2]?.querySelector(".shell-v2-decide-count")?.textContent?.trim() === "3");
       assert.equal(await tabs.count(), 4);
       await tabs.nth(3).click();
       await page.getByRole("region", { name: "Projects" }).getByText(/3 need you/).waitFor();
