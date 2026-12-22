@@ -198,7 +198,8 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       const safeArea = await page.addStyleTag({ content: ".shell-v2-direction-body { padding-inline: 16px; padding-bottom: 20px; }" });
       for (const theme of ["dark", "light"]) {
         await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
-        const control = active.getByTestId("decision-do").first();
+        // Direction no longer carries answer controls: its queue cards link to the rail.
+        const control = active.getByTestId("decision-answer-in-rail").first();
         await control.click({ trial: true });
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `viewport width ${width}, ${theme}`);
         const overflow = await active.locator(".boring-decision-desk").evaluate(el => {
@@ -234,7 +235,13 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
       await safeArea.evaluate(el => el.remove());
     }
 
-    const older = panel.getByTestId("decision-card-queue").filter({ hasText: "Older choice" });
+    // Direction's card links to the rail; the answer itself (retry, delivery, history) happens in the rail row.
+    const directionOlder = panel.getByTestId("decision-card-queue").filter({ hasText: "Older choice" });
+    assert.equal(await directionOlder.getByTestId("decision-do").count(), 0, "no answer controls in Direction");
+    await directionOlder.getByTestId("decision-answer-in-rail").click();
+    const older = mirrors.filter({ hasText: "Older choice" });
+    await older.getByRole("button", { name: "Older choice" }).waitFor();
+    assert.equal(await older.getByRole("button", { name: "Older choice" }).getAttribute("aria-expanded"), "true");
     await older.getByTestId("decision-more").click();
     const alt = older.getByRole("button", { name: "Hold the first path" });
     await alt.click();
@@ -246,7 +253,9 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     assert.equal(await mirrors.count(), 1);
     await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
 
-    await panel.getByTestId("decision-do").click();
+    const newer = mirrors.filter({ hasText: "Newer choice" });
+    if (await newer.getByRole("button", { name: "Newer choice" }).getAttribute("aria-expanded") !== "true") await newer.getByRole("button", { name: "Newer choice" }).click();
+    await newer.getByTestId("decision-do").click();
     await directionBadge.getByText("1", { exact: true }).waitFor();
     await stack.waitFor({ state: "detached" });
     await mirrors.first().waitFor({ state: "detached" });

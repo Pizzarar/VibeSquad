@@ -207,6 +207,8 @@ html[data-vibe="boring"] .shell-v2-build-status-actions {
 }
 .shell-v2-build-node-copy { min-width: 0; }
 .shell-v2-build-node-copy > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Gate titles often share a prefix: let the title take three lines (full text in its tooltip) so the distinguishing part shows. */
+.shell-v2-build-node-copy > strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; white-space: normal; overflow-wrap: anywhere; line-height: 1.2; }
 .shell-v2-build-node-lane { color: var(--build-tone); font-size: 10px; font-weight: 700; }
 .shell-v2-build-node-copy strong { margin-block-start: 3px; font-size: 12px; }
 .shell-v2-build-node-state { color: var(--build-tone); font-size: 10px; font-weight: 700; }
@@ -418,6 +420,11 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
   background: transparent;
 }
 .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-right-stack > .shell-v2-right-toggle { display: none; }
+/* An open decision takes the rail's full height (beside the Build flow strip) so its reason and every answer are readable without scrolling. */
+@media (min-width: 1091px) {
+  html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"]:has(.shell-v2-right-panels[data-decision-open]) > .shell-v2-right-stack { grid-area: 1 / 4 / 3 / 5; }
+  html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"]:has(.shell-v2-right-panels[data-decision-open]) > .shell-v2-build-timeline { grid-area: 1 / 2 / 2 / 4; }
+}
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels { height: 100%; padding: 0; }
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > section[aria-label="Bugs hits"] { display: none; }
 .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > .shell-v2-right-chat-panel,

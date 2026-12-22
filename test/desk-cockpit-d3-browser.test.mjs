@@ -121,7 +121,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     await page.reload();
     await stack.waitFor();
     if (await toggle.isVisible()) await toggle.click();
-    await needs.getByRole("link", { name: "6 more" }).waitFor();
+    await needs.getByRole("button", { name: "6 more", exact: true }).waitFor();
     assert.equal(await needs.getByRole("listitem").count(), 5);
     assert.equal(await needs.getByRole("heading", { level: 2, name: "Needs you 11", exact: true }).count(), 1);
     for (const alert of alerts) assert.equal(await needs.getByText(alert.ask).count(), 0);

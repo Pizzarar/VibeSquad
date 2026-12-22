@@ -66,8 +66,8 @@ test("L1 rework: Needs you list size, open rows, reply, links, Direction", { ski
       const eight = await open(openPage, baseUrl, { items: mk(8), viewport: { width: 1440, height: 900 } });
       const more = eight.getByTestId("needs-you-more-below");
       await more.waitFor();
-      // 8 waiting: the rail lists 5 rows and links the other 3; the label counts everything below the list edge.
-      const cut = await listBox(eight).evaluate(body => [...body.querySelectorAll(":scope > ul > li")].filter(li => li.getBoundingClientRect().bottom > body.getBoundingClientRect().bottom + 1).length);
+      // 8 waiting: the rail lists 5 rows and links the other 3; the label counts the rows that start below the list edge.
+      const cut = await listBox(eight).evaluate(body => [...body.querySelectorAll(":scope > ul > li")].filter(li => li.getBoundingClientRect().top >= body.getBoundingClientRect().bottom + 1).length);
       assert.match(await more.innerText(), new RegExp(`\\+${cut + 3} more`));
     });
 
