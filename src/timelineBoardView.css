@@ -1,0 +1,152 @@
+/* Timeline board (idea-3147 T2b). Uses the --tl-* tokens of .shell-v2-timeline, dark and light. Body text is 13px or more. */
+.tb { --tb-name: 170px; display: flex; flex-direction: column; flex: 1 1 0; gap: 4px; min-width: 0; min-height: 0; overflow: auto; padding: 2px 2px; font-size: 13px; }
+.tb button { min-height: 32px; }
+.tb button.tb-it { min-height: 24px; }
+.tb-counts { display: flex; flex: none; flex-wrap: wrap; align-items: stretch; gap: 4px 6px; }
+.tb-tile {
+  --c: var(--tl-sky); --bg: var(--tl-sky-bg);
+  display: grid; grid-template-columns: auto 1fr; grid-template-rows: auto auto; column-gap: 8px; align-items: center; text-align: left;
+  flex: 1 1 190px; max-width: 300px; padding: 3px 12px; border: 1.5px solid var(--c); border-radius: 6px;
+  background: var(--bg); color: var(--c); box-shadow: inset 0 -3px 0 var(--c);
+}
+.tb-tile[data-bucket="active"] { flex-grow: 1.8; max-width: 360px; }
+.tb-tile[data-bucket="blocked"] { --c: var(--tl-coral); --bg: var(--tl-coral-bg); }
+.tb-tile[data-bucket="coming"] { --c: var(--text-2); --bg: var(--surface-2); }
+.tb-tile b { grid-row: 1; font-size: 30px; line-height: 1; font-weight: 800; min-width: 1.1ch; }
+.tb-tile span { align-self: center; font-size: 14px; font-weight: 800; line-height: 1.15; }
+.tb-tile i { grid-column: 1 / 3; align-self: start; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-style: normal; font-size: 12.5px; line-height: 1.2; color: var(--text-2); overflow-wrap: anywhere; }
+.tb-tile[aria-pressed="true"] { outline: 3px solid var(--c); outline-offset: 1px; }
+.tb-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; flex: 1 0 100%; margin: 0; padding: 0 2px; list-style: none; color: var(--text-2); font-size: 12.5px; line-height: 1.2; }
+.tb-legend li::before { content: ""; display: inline-block; width: 11px; height: 11px; margin-right: 5px; border-radius: 2px; border: 1.5px solid; vertical-align: -1px; }
+.tb-legend [data-k="fin"]::before { border-color: var(--tl-mint); background: var(--tl-mint-bg); }
+.tb-legend [data-k="run"]::before { border-color: var(--tl-sky); background: var(--tl-sky); }
+.tb-legend [data-k="rev"]::before { border-color: var(--tl-lilac); background: repeating-linear-gradient(135deg, var(--tl-lilac-bg) 0 3px, transparent 3px 6px); }
+.tb-legend [data-k="blk"]::before { border-color: var(--tl-coral); background: var(--tl-coral); }
+.tb-legend [data-k="com"]::before { border-style: dashed; border-color: var(--text-3); }
+.tb-notice, .tb-note { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; padding: 7px 10px; border-radius: 5px; font-size: 13px; }
+.tb-notice { border: 1px solid var(--tl-amber); background: var(--tl-amber-bg); color: var(--text-1); }
+.tb-notice button, .tb-note button { margin-inline-start: auto; padding: 0 10px; border: 1px solid var(--tl-amber); border-radius: 4px; background: transparent; }
+.tb-note { border: 1px dashed var(--border-strong); color: var(--text-2); }
+.tb-note button { margin-inline-start: 0; border-color: var(--border-strong); }
+.tb-axis { display: grid; flex: none; margin-top: 8px; grid-template-columns: 1fr 1fr; padding-inline-start: var(--tb-name, 170px); color: var(--text-3); font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.tb-axis span:first-child { text-align: right; padding-inline-end: 44px; }
+.tb-axis span:last-child { padding-inline-start: 44px; }
+.tb-lanes { position: relative; display: flex; flex: none; flex-direction: column; gap: 2px; margin-top: 12px; }
+.tb-now { position: absolute; z-index: 3; top: -4px; bottom: -2px; left: calc(var(--tb-name) + (100% - var(--tb-name)) / 2); width: 3px; margin-left: -1px; border-radius: 2px; background: var(--accent); pointer-events: none; }
+.tb-now span { position: absolute; top: -2px; left: 50%; transform: translate(-50%, -100%); padding: 1px 8px; border-radius: 10px; background: var(--accent); color: var(--tl-on-accent); font-size: 12px; font-weight: 800; }
+.tb-lane { display: grid; grid-template-columns: var(--tb-name) 1fr 1fr; min-width: 0; border: 1px solid var(--border); border-radius: 4px; background: color-mix(in srgb, var(--surface-1) 92%, transparent); }
+.tb-lane[data-urgent] { border-color: var(--tl-coral); }
+.tb-name { display: flex; flex-direction: column; justify-content: center; min-width: 0; padding: 4px 8px; border-inline-end: 1px solid var(--border); }
+.tb-name b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; font-size: 14px; line-height: 1.2; }
+.tb-name code, .tb-name small { overflow: hidden; color: var(--text-3); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.tb-left, .tb-right { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 2px 8px; }
+.tb-run { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px 4px; max-width: 100%; }
+.tb-coming { display: flex; flex-wrap: wrap; gap: 2px 6px; max-width: 100%; }
+.tb-left { align-items: flex-end; padding-inline-end: 10px; }
+.tb-right { align-items: flex-start; padding-inline-start: 10px; }
+.tb-it {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; min-height: 24px; padding: 1px 8px; border-radius: 4px;
+  border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text-1); font-size: 13px; line-height: 1.25; text-align: left;
+}
+.tb-tile i bdi { white-space: nowrap; }
+.tb-tile i span { display: inline; align-self: auto; font-size: inherit; font-weight: inherit; }
+/* "no agent running" is the point of that row, so it wraps under the title rather than being cut; a plain dispatched-ago note shrinks instead. */
+.tb-it[data-kind="noagent"] { flex-wrap: wrap; row-gap: 0; }
+.tb-hd { display: flex; flex: 0 1 auto; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.tb-it b { flex: 0 1 auto; min-width: 0; overflow: hidden; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.tb-it small { flex: 0 1 auto; max-width: 60%; min-width: 0; overflow: hidden; color: inherit; font-size: 12.5px; opacity: .95; text-overflow: ellipsis; white-space: nowrap; }
+.tb-it em { flex: none; padding: 0 4px; border-radius: 2px; background: color-mix(in srgb, currentColor 22%, transparent); font-size: 11px; font-style: normal; font-weight: 800; letter-spacing: .06em; }
+.tb-it u { flex: none; padding: 0 6px; border-radius: 9px; background: var(--tl-amber-bg); color: var(--tl-amber); font-size: 11.5px; font-weight: 800; text-decoration: none; }
+button.tb-it { cursor: pointer; }
+button.tb-it:hover { filter: brightness(1.08); }
+button.tb-it[aria-pressed="true"] { outline: 2px solid var(--focus); outline-offset: 1px; }
+.tb-it[data-kind="fin"] { border-color: var(--tl-mint); background: var(--tl-mint-bg); color: var(--tl-mint); }
+.tb-it[data-kind="fin"] b { color: var(--text-1); }
+.tb-it[data-kind="fin"] small { flex: none; max-width: none; color: var(--text-2); }
+.tb-it[data-kind="run"] em { background: transparent; box-shadow: inset 0 0 0 1px currentColor; }
+.tb-it[data-kind="run"] { border-radius: 4px 0 0 4px; border-color: var(--tl-sky); background: var(--tl-sky); color: var(--tl-on-accent); }
+.tb-it[data-kind="rev"] { border: 1.5px solid var(--tl-lilac); border-radius: 4px 0 0 4px; background: repeating-linear-gradient(135deg, var(--tl-lilac-bg) 0 5px, transparent 5px 10px), var(--tl-lilac-bg); color: var(--tl-lilac); }
+.tb-it[data-kind="rev"] em { background: var(--tl-lilac); color: var(--tl-on-accent); }
+.tb-it[data-kind="noagent"] { border: 1.5px dashed var(--tl-amber); background: transparent; color: var(--text-1); }
+.tb-it[data-kind="noagent"] small { flex: 0 0 auto; max-width: none; color: var(--tl-amber); font-weight: 700; }
+.tb-it[data-bucket="blocked"] { max-width: 100%; flex-wrap: wrap; align-content: center; row-gap: 0; align-items: center; border-radius: 0 4px 4px 0; border-color: var(--tl-coral); background: var(--tl-coral-bg); color: var(--text-1); }
+.tb-it[data-bucket="blocked"] b { color: var(--tl-coral); }
+.tb-it[data-bucket="blocked"] b, .tb-it[data-needs] b { flex: 0 1 auto; overflow: visible; white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
+.tb-it[data-bucket="blocked"] .tb-hd, .tb-it[data-needs] .tb-hd { flex-wrap: wrap; align-items: baseline; }
+/* The reason is the point of a blocked row: it gets its own line (two at most) under the title. Full text is in the detail strip. */
+.tb-it[data-bucket="blocked"] small { flex: 1 0 100%; max-width: none; display: block; white-space: normal; overflow: visible; overflow-wrap: anywhere; padding-bottom: 2px; line-height: 1.25; }
+.tb-it[data-bucket="blocked"] .tb-norec { font-style: italic; color: var(--text-2); }
+.tb-it[data-bucket="blocked"] em { background: color-mix(in srgb, var(--tl-lilac) 30%, transparent); color: var(--text-1); }
+.tb-it[data-kind="com"] { border: 1.5px dashed var(--text-3); background: transparent; color: var(--text-2); font-weight: 600; }
+.tb-glyph { flex: none; font-size: 12px; }
+.tb-fold { align-self: flex-start; min-height: 24px !important; padding: 0 8px; border: 1px dashed var(--border-strong); border-radius: 4px; background: transparent; color: var(--text-1); font-size: 12.5px; font-weight: 700; cursor: pointer; }
+.tb-left .tb-fold { align-self: flex-end; }
+.tb-fold:hover { background: var(--surface-3); }
+.tb-more { padding: 2px 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-sunken); color: var(--text-2); font-size: 12.5px; }
+.tb-plain { padding: 2px 2px; color: var(--text-2); font-size: 12.5px; }
+.tb-raw { margin: 4px 0 0; font: 12px/1.35 var(--font-mono, ui-monospace, monospace); white-space: pre-wrap; }
+.tb-empty { margin: 0; padding: 14px; color: var(--text-2); text-align: center; }
+.tb-quiet { flex: none; border: 1px dashed var(--border-strong); border-radius: 4px; background: var(--surface-2); }
+.tb-quiet > button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 0 10px; border: 0; background: transparent; text-align: left; }
+.tb-quiet > button span { color: var(--text-2); }
+.tb-quiet > button i { margin-inline-start: auto; font-style: normal; }
+.tb-quiet ul { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 2px 12px 8px; list-style: none; color: var(--text-2); font: 12.5px/1.3 var(--font-mono, ui-monospace, monospace); }
+.tb-detail { position: sticky; bottom: 0; z-index: 4; display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px; border: 1px solid var(--accent); border-radius: 6px; background: var(--surface-1); box-shadow: 0 -6px 18px #0004; }
+.tb-detail > div:first-child { display: flex; flex: 1 1 260px; flex-direction: column; gap: 2px; min-width: 0; }
+.tb-detail strong { overflow-wrap: anywhere; font-size: 14px; }
+.tb-detail span, .tb-detail p, .tb-detail small { margin: 0; overflow-wrap: anywhere; color: var(--text-2); font-size: 13px; }
+.tb-detail-actions { display: flex; gap: 6px; }
+.tb-detail-actions button { padding: 0 12px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--surface-2); }
+.tb-detail-actions .tb-ask { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, var(--surface-2)); font-weight: 700; }
+.tb-viewtoggle { display: inline-flex; flex: none; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface-sunken); }
+.tb-viewtoggle button { min-height: 32px; padding: 0 10px; border: 0; border-radius: 3px; background: transparent; color: var(--text-2); font-size: 13px; }
+.tb-viewtoggle button[aria-pressed="true"] { background: var(--surface-3); color: var(--text-1); font-weight: 700; box-shadow: inset 0 -2px 0 var(--accent); }
+.tb-head { display: flex; flex: none; align-items: center; gap: 10px; padding: 4px 8px; }
+.tb-head > strong { font-size: 16px; }
+.tb-head small { color: var(--text-2); font-size: 13px; }
+@container (max-width: 980px) {
+  .tb { --tb-name: 120px; }
+  .tb-tile b { font-size: 28px; }
+  /* Half a lane is ~270px here: drop the role tag on "no agent running" rows (it stays in the hover text) so title and note share one line. */
+  .tb-it[data-kind="noagent"] em { display: none; }
+}
+@container (max-width: 620px) {
+  .tb { --tb-name: 96px; }
+  .tb-it[data-bucket="blocked"] u, .tb-it[data-needs] u { flex: 1 0 100%; max-width: max-content; }
+  .tb-name code { display: none; }
+  .tb-name b { font-size: 13px; overflow-wrap: break-word; }
+  .tb-counts { gap: 6px; }
+  .tb-tile { flex: 1 1 30%; min-width: 0; max-width: none; padding: 5px 8px; column-gap: 6px; }
+  .tb-tile b { font-size: 24px; }
+  .tb-tile span { font-size: 14px; }
+  .tb-tile i { font-size: 12.5px; }
+  .tb-legend { margin: 0; }
+  .tb-axis span { font-size: 11px; }
+  .tb-axis span:first-child { padding-inline-end: 38px; }
+  .tb-axis span:last-child { padding-inline-start: 38px; }
+}
+/* Phone width: no room for two halves around a NOW line. Each lane stacks: name, running/finished, then blocked/coming. */
+@container (max-width: 420px) {
+  .tb-tile { flex-basis: 100%; }
+  .tb-axis, .tb-now { display: none; }
+  .tb-lane { grid-template-columns: 1fr; }
+  .tb-name { flex-direction: row; align-items: baseline; gap: 8px; border-inline-end: 0; border-bottom: 1px solid var(--border); }
+  .tb-name code { display: inline; }
+  .tb-left, .tb-right { align-items: flex-start; }
+  .tb-left:empty { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { .tb *, .tb *::before { transition: none !important; animation: none !important; } }
+/* Jobs started with no agent running: their own visible line in the Active tile, never folded into the big number. */
+.tb-tile .tb-warn { grid-column: 1 / 3; font-style: normal; font-size: 12.5px; font-weight: 800; line-height: 1.2; color: var(--text-1); }
+/* A Coming note ("marked running, no agent", "awaiting your OK") is a fact, not decoration: it keeps its full width and the title shrinks first. */
+.tb-it[data-kind="com"] small { flex: none; max-width: none; }
+
+/* Coming filter (the owner chose to focus on upcoming work): titles, notes and lane names wrap in full so similar rows can be told apart. */
+.tb[data-filter="coming"] .tb-it b, .tb[data-filter="coming"] .tb-it small { overflow: visible; white-space: normal; overflow-wrap: anywhere; text-overflow: clip; max-width: none; }
+.tb[data-filter="coming"] .tb-it, .tb[data-filter="coming"] .tb-hd { flex-wrap: wrap; align-items: baseline; }
+.tb[data-filter="coming"] .tb-name b { display: block; -webkit-line-clamp: unset; overflow: visible; }
+.tb[data-filter="coming"] .tb-name :is(code, small) { overflow: visible; white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
+
+/* Default Board: a Coming card title wraps to two lines so a trailing condition ("with quota left") is not cut. */
+.tb:not([data-filter="coming"]) .tb-coming .tb-it b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
+.tb-coming .tb-it { height: auto; }

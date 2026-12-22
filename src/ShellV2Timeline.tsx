@@ -1,12 +1,14 @@
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type CSSProperties, type DragEvent, type FormEvent, type RefObject,
+  type CSSProperties, type DragEvent, type RefObject,
 } from "react";
+import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
+import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
+import { dedupedLoader, listenTabReturn } from "./tabReturn";
+import { FIRST_LOAD_MS, asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
-import { DEMO } from "./demoFlag";
 import { getDraft, setDraft } from "./drafts";
 import { openAgent } from "./panes";
-import { sendMessage } from "./paseo";
 import { ApprovalDialog, usePendingPromises } from "./ShellV2PromiseTrack";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import {
@@ -62,7 +64,10 @@ export type TimelineSpace = {
   cards: TimelineCard[];
   needsYou: string[];
   needsCount: number;
-  running: number;
+  /** Distinct ids of agents doing building or review work here (from the board model). */
+  buildingAgents?: string[];
+  /** Distinct ids of running leads and Buddies here. They are working, not building. */
+  workingAgents?: string[];
   lead: string | null;
 };
 
@@ -71,28 +76,33 @@ export type TimelineModel = {
   cards: TimelineCard[];
   unassignedHits: TimelineHit[];
   waveNumber: number | null;
+  /** Project-wide distinct agents by id, so one agent is never counted twice. */
+  pulse: { building: number; working: number };
 };
 
 export type TimelineSpaceActivity = {
-  state: "building" | "idle" | "blocked" | "needs";
+  state: "building" | "working" | "idle" | "blocked" | "needs";
   label: string;
   building: number;
 };
 
-/** Live dispatch activity, not merely a running process or an active scheduler card. */
-export function timelineBuildingAgents(cards: readonly TimelineCard[]) {
-  return new Set(cards.filter(card => card.status === "building" || card.status === "review")
-    .flatMap(card => card.agents).filter(agent => !!agent.trim())).size;
-}
-
-export function timelineSpaceActivity(space: Pick<TimelineSpace, "cards" | "needsYou" | "needsCount">): TimelineSpaceActivity {
-  const building = timelineBuildingAgents(space.cards);
+/** Building counts come from one source only: the roster-confirmed agents the board model assigns to each lane. */
+export function timelineSpaceActivity(space: Pick<TimelineSpace, "cards" | "needsYou" | "needsCount"> & Partial<Pick<TimelineSpace, "buildingAgents" | "workingAgents">>): TimelineSpaceActivity {
+  const building = space.buildingAgents?.length ?? 0;
+  const working = space.workingAgents?.length ?? 0;
   if (space.needsCount > 0 || space.needsYou.length > 0 || space.cards.some(card => card.wave !== "shipped" && card.needsYou.length > 0)) {
     return { state: "needs", label: "Needs you", building };
   }
   if (space.cards.some(card => card.blocked)) return { state: "blocked", label: "Blocked", building };
   if (building > 0) return { state: "building", label: `${building} building`, building };
+  // Only a running lead or Buddy: busy, but nothing is being built.
+  if (working > 0) return { state: "working", label: "Working", building };
   return { state: "idle", label: "Idle", building };
+}
+
+/** Project-wide distinct agents actually building or reviewing. Leads and Buddies are not counted here. */
+export function timelineLiveAgents(model: Pick<TimelineModel, "pulse">) {
+  return model.pulse.building;
 }
 
 const same = (a: string | null | undefined, b: string | null | undefined) =>
@@ -203,7 +213,6 @@ export function buildTimelineModel({ status, projectId, pending, views, hits = [
       cards: [],
       needsYou: [...new Set(needs.flatMap(member => text(member.attention?.reason) || ["Needs you"]))],
       needsCount: needs.length,
-      running: live.filter(member => member.agent.status === "running").length,
       lead: lead && live.includes(lead) ? lead.agent.title ?? null : null,
     });
   }
@@ -213,7 +222,7 @@ export function buildTimelineModel({ status, projectId, pending, views, hits = [
     const work = proposed ? null : slot.work as TimelineWork;
     const spaceId = proposed ? slot.row.laneId : slot.work.lane;
     const key = spaceId.toLowerCase();
-    if (!spaces.has(key)) spaces.set(key, { id: spaceId, name: spaceId, cards: [], needsYou: [], needsCount: 0, running: 0, lead: null });
+    if (!spaces.has(key)) spaces.set(key, { id: spaceId, name: spaceId, cards: [], needsYou: [], needsCount: 0, lead: null });
     const space = spaces.get(key)!;
     const baseWave = proposed ? "next" : scheduledWave(slot, track.wave);
     const state = cardStatus(slot);
@@ -281,11 +290,26 @@ export function buildTimelineModel({ status, projectId, pending, views, hits = [
   for (const space of spaces.values()) {
     space.cards.sort((a, b) => statusOrder[a.status] - statusOrder[b.status] || waveRank[a.wave] - waveRank[b.wave] || a.title.localeCompare(b.title));
   }
+  // The pulse comes from the board model, which already assigns each agent one role: building/review vs lead/Buddy.
+  const board = buildTimelineBoard({ status, projectId, pending, views });
+  // Per-lane chips use the rows each lane shows; the totals come from the board's distinct roster ids, one role each.
+  for (const boardLane of board.lanes) {
+    const space = spaces.get(boardLane.laneId.toLowerCase());
+    if (!space) continue;
+    const mine = { building: new Set<string>(), working: new Set<string>() };
+    for (const item of boardLane.active) {
+      if (!item.agentId) continue;
+      if (item.role === "building" || item.role === "review") mine.building.add(item.agentId);
+      else if (item.role === "lead" || item.role === "buddy") mine.working.add(item.agentId);
+    }
+    space.buildingAgents = [...mine.building]; space.workingAgents = [...mine.working];
+  }
   return {
     spaces: [...spaces.values()],
     cards,
     unassignedHits: hits.filter(hit => !usedHits.has(hit.id)),
     waveNumber: track.wave,
+    pulse: { building: board.agents.building + board.agents.review, working: board.agents.working },
   };
 }
 
@@ -309,9 +333,12 @@ export function timelineLensMatch(lens: TimelineLens, card: TimelineCard): boole
 }
 
 function useTimelineScheduler(projectId: string) {
-  const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean }>({ status: null, error: false });
+  const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean; loadedAt: number | null; loading: boolean }>({ status: null, error: false, loadedAt: null, loading: true });
   const [attempt, setAttempt] = useState(0);
+  // When this load cycle began: a first load that never answers is judged from this age, so it reaches Retry instead of loading forever.
+  const [startedAt, setStartedAt] = useState(() => Date.now());
   useEffect(() => {
+    setStartedAt(Date.now());
     let current = true;
     let revision = 0;
     const load = async () => {
@@ -320,17 +347,18 @@ function useTimelineScheduler(projectId: string) {
         const response = await fetch(SCHEDULER_STATUS_PATH, { cache: "no-store" });
         const status = response.ok ? parseSchedulerStatus(await response.json()) : null;
         if (!status) throw new Error("Could not load scheduler status");
-        if (current && at === revision) setState({ status, error: false });
+        if (current && at === revision) setState({ status, error: false, loadedAt: Date.now(), loading: false });
       } catch {
-        if (current && at === revision) setState(previous => ({ status: previous.status, error: true }));
+        if (current && at === revision) setState(previous => ({ ...previous, error: true, loading: false }));
       }
     };
-    void load();
+    const onReturn = dedupedLoader(load);
+    onReturn();
     const timer = window.setInterval(load, 30_000);
-    window.addEventListener("focus", load);
-    return () => { current = false; window.clearInterval(timer); window.removeEventListener("focus", load); };
+    const stopListening = listenTabReturn(onReturn);
+    return () => { current = false; window.clearInterval(timer); stopListening(); };
   }, [projectId, attempt]);
-  return { ...state, refresh: () => setAttempt(value => value + 1) };
+  return { ...state, startedAt, refresh: () => setAttempt(value => value + 1) };
 }
 
 function useTimelineHits(projectId: string) {
@@ -543,14 +571,34 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const [dragId, setDragId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ text: string; previous: TimelineOverrides } | null>(null);
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
-  const [ask, setAsk] = useState("");
   const [askNote, setAskNote] = useState<{ text: string; error?: boolean } | null>(null);
-  const [asking, setAsking] = useState(false);
-  const askPending = useRef(false);
+  const [viewMode, setViewMode] = useState<TimelineViewMode>(() => readViewMode(localStorageOrNull()));
+  const [boardFilter, setBoardFilter] = useState<BoardFilter>(null);
+  // Only the selected card's key is kept; the board resolves it against what it shows now.
+  const [boardPick, setBoardPick] = useState<string | null>(null);
+  const [quietOpen, setQuietOpen] = useState(() => readQuietOpen(localStorageOrNull()));
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const tick = () => setNow(Date.now());
+    const timer = window.setInterval(tick, 30_000);
+    // Background tabs throttle the interval: the clock catches up the moment the tab is back.
+    const stopListening = listenTabReturn(tick);
+    return () => { window.clearInterval(timer); stopListening(); };
+  }, []);
+  // A first load still unanswered at FIRST_LOAD_MS must show its stall then, not at the next 30 s tick: one-shot timer at the cold deadline.
+  const coldStart = scheduler.status ? null : scheduler.startedAt;
+  const proposalsColdStart = pending.loadedAt ? null : pending.startedAt;
+  useEffect(() => {
+    const starts = [coldStart, proposalsColdStart].filter((value): value is number => typeof value === "number");
+    const timers = starts.map(start => window.setTimeout(() => setNow(Date.now()), Math.max(0, start + FIRST_LOAD_MS - Date.now()) + 50));
+    return () => timers.forEach(timer => window.clearTimeout(timer));
+  }, [coldStart, proposalsColdStart]);
   const bodyRef = useRef<HTMLDivElement>(null);
   const model = useMemo(() => buildTimelineModel({
     status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], hits: previewHits.hits, overrides,
   }), [scheduler.status, project, pending.rows, view, previewHits.hits, overrides]);
+  const board = useMemo(() => buildTimelineBoard({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [] }),
+    [scheduler.status, project, pending.rows, view]);
   const overlord = skyZonesFor(view).overlord.member?.agent;
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
@@ -574,7 +622,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const complete = model.spaces.filter(space => space.cards.length > 0 && space.cards.every(card => card.wave === "shipped"));
   const open = model.spaces.filter(space => !complete.includes(space));
   const done = model.cards.filter(card => card.wave === "shipped").length;
-  const building = timelineBuildingAgents(model.cards);
+  const building = timelineLiveAgents(model);
+  const working = model.pulse.working;
   const blocked = model.cards.filter(card => card.blocked).length;
   const issueCount = model.cards.reduce((sum, card) => sum + card.hits.length, 0) + model.unassignedHits.length + previewHits.more;
   const built = model.cards.length ? Math.round(model.cards.reduce((sum, card) => sum + (card.progress ?? (card.wave === "shipped" ? 100 : 0)), 0) / model.cards.length) : 0;
@@ -598,31 +647,35 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const selectSpace = (id: string) => setSelection(current => current.kind === "space" && same(current.id, id) ? { kind: "project" } : { kind: "space", id });
   const contextName = selectedCard?.title ?? selectedSpace?.name ?? view?.team.name ?? project;
   const contextPrompt = (question: string) => `${question}\n\nTimeline context: ${contextName} (${view?.team.name ?? project}).`;
-  const prefill = (question: string) => {
+  /** Prefill the right-side One Chat with context and put the cursor there. Never sends. */
+  const askAbout = (context: string) => {
     if (!overlord) return;
     const key = `${overlord.id}:draft`;
-    const prompt = contextPrompt(question);
     const draft = getDraft(key);
-    setDraft(key, draft.trim() ? `${draft}\n${prompt}` : prompt);
-    setAskNote({ text: "Prefilled Overlord chat with this Timeline selection." });
+    setDraft(key, draft.trim() ? `${draft}\n${context}` : context);
+    setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
+    const started = Date.now();
+    const tick = () => {
+      // The docked right-hand chat (where the Overlord draft lives), or the agent's own pane when it is open.
+      const box = document.querySelector<HTMLTextAreaElement>(`.pane-slot[data-agent="${CSS.escape(overlord.id)}"] .composer textarea`)
+        ?? document.querySelector<HTMLTextAreaElement>(".shell-v2-right-chat-panel .composer textarea");
+      if (box && box.offsetParent !== null) { box.focus({ preventScroll: true }); return; }
+      if (Date.now() - started < 1500) window.setTimeout(tick, 50);
+    };
+    tick();
   };
-  const sendAsk = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!ask.trim() || !overlord || !canEdit || DEMO || askPending.current) return;
-    askPending.current = true;
-    setAsking(true);
-    setAskNote(null);
-    try {
-      await sendMessage(overlord.id, contextPrompt(ask.trim()));
-      setAsk("");
-      setAskNote({ text: "Asked Overlord." });
-    } catch (error) {
-      setAskNote({ text: error instanceof Error ? error.message : "Could not ask Overlord.", error: true });
-    } finally {
-      askPending.current = false;
-      setAsking(false);
-    }
+  const askAboutBoard = (pick: NonNullable<BoardSelection>) => askAbout(itemContext(pick.item, pick.laneName, view?.team.name ?? project, Date.now()));
+  const askAboutSelection = () => askAbout(`${contextPrompt("")}\n`);
+  const chooseView = (mode: TimelineViewMode) => { setViewMode(mode); writeViewMode(localStorageOrNull(), mode); };
+  const boardFeed = {
+    scheduler: { loadedAt: scheduler.status ? scheduler.loadedAt : null, failed: scheduler.error, loading: scheduler.loading, startedAt: scheduler.startedAt },
+    proposals: { loadedAt: pending.loadedAt ?? null, failed: pending.error, startedAt: pending.startedAt },
   };
+  const retryAll = () => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); };
+  const viewToggle = <div className="tb-viewtoggle" role="group" aria-label="Timeline view">
+    <button type="button" aria-pressed={viewMode === "board"} onClick={() => chooseView("board")}>Board</button>
+    <button type="button" aria-pressed={viewMode === "waves"} onClick={() => chooseView("waves")}>Waves</button>
+  </div>;
 
   const renderRow = (space: TimelineSpace, compact = false) => {
     const activity = timelineSpaceActivity(space);
@@ -661,7 +714,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   </div>;
   };
 
-  const projectFacts: [string, string | number][] = [["Cards", model.cards.length], ["Shipped", done], ["Building", building], ["Built", `${built}%`]];
+  const projectFacts: [string, string | number][] = [["Cards", model.cards.length], ["Shipped", done], ["Agents building", building], ["Built", `${built}%`]];
   const spaceCards = selectedSpace?.cards ?? [];
   const cardWaits = selectedCard ? timelineDependencies(selectedCard, model.cards) : [];
   const cardOuts = selectedCard ? timelineUnblocks(selectedCard, model.cards) : [];
@@ -671,10 +724,16 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const projectActivities = model.spaces.map(space => timelineSpaceActivity(space));
   const idleSpaces = projectActivities.filter(activity => activity.state === "idle").length;
   const attentionSpaces = projectActivities.filter(activity => activity.state === "blocked" || activity.state === "needs").length;
-  const projectPulse = `${building} building · ${idleSpaces} idle ${idleSpaces === 1 ? "space" : "spaces"} · ${attentionSpaces} blocked/needs-you`;
+  const boardLive = board.totals.active + board.totals.blocked + board.totals.coming;
+  const boardSummary = `${board.totals.active} active · ${board.totals.blocked} blocked · ${board.totals.coming} coming`;
+  // With no Promise cards the card pulse is all zeros. When the Board has live work, say that instead of "0 building".
+  const projectPulse = !model.cards.length && boardLive > 0 ? boardSummary
+    : `${building} ${building === 1 ? "agent" : "agents"} building · ${idleSpaces} idle ${idleSpaces === 1 ? "space" : "spaces"} · ${attentionSpaces} blocked/needs-you`;
   const projectDetails = model.cards.length
     ? `${view?.team.name ?? project}: ${done} of ${model.cards.length} shipped, ${issueCount} open ${issueCount === 1 ? "hit" : "hits"}, ${blocked} blocked.${blockers[0] ? ` Biggest knot: ${blockers[0].title}.` : ""}`
-    : "No Promise cards yet. Scheduled work and pending proposals will appear here as they are added.";
+    : boardLive > 0
+      ? `No Promise cards yet, so the waves below are empty. The project does have live work (${boardSummary}); switch to Board to see it.`
+      : "Nothing is active, blocked or coming in this project right now. Promise cards appear here once work is scheduled or proposed.";
   const summary = selectedCard
     ? `${selectedCard.title} is ${selectedCard.blocked ? "blocked" : selectedCard.statusLabel.toLowerCase()} in ${selectedCard.wave === "shipped" ? "Shipped" : selectedCard.wave === "now" ? "Now" : selectedCard.wave === "next" ? "Next" : "Later"}${selectedCard.progress === null ? "" : ` at ${selectedCard.progress}%`}. ${cardWaits.some(card => card.wave !== "shipped") ? `Waits on ${cardWaits.filter(card => card.wave !== "shipped").map(card => card.title).join(", ")}.` : cardWaits.length ? "All card prerequisites have shipped." : "No card prerequisites."}`
     : selectedSpace
@@ -684,22 +743,33 @@ export function ShellV2Timeline({ project }: { project: string }) {
   return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station"
     onDragEnd={() => setDragId(null)}
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
+    {viewMode === "board" && <>
+      <header className="tb-head"><strong>Timeline</strong><small>{view?.team.name ?? project}{asOfLabel(scheduler.loadedAt)}</small><span style={{ flex: 1 }} />{viewToggle}</header>
+      <TimelineBoardView board={board} projectName={view?.team.name ?? project} now={now} filter={boardFilter} onFilter={setBoardFilter}
+        selectedKey={boardPick} onSelect={(item: BoardItem) => setBoardPick(current => current === item.key ? null : item.key)}
+        quietOpen={quietOpen} onQuietToggle={() => setQuietOpen(open => { writeQuietOpen(localStorageOrNull(), !open); return !open; })}
+        feed={boardFeed} onRetry={retryAll} onAsk={askAboutBoard} onOpenAgent={id => openAgent(id)} onClose={() => setBoardPick(null)} />
+      {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
+    </>}
+    {viewMode === "waves" && <>
     <header className="tl-top">
       <strong>Timeline</strong>
-      <span className="tl-build-pulse" data-active={building > 0} role="status" aria-live="polite"
-        aria-label={building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} actively building` : "Nothing building · lanes idle"}
-        title={building > 0 ? "Live dispatches actively building" : "Nothing building · lanes idle"}>
-        <i aria-hidden="true" /><strong>{building > 0 ? `${building} building` : "0 building · quiet"}</strong>
+      <span className="tl-build-pulse" data-active={building > 0 || working > 0} role="status" aria-live="polite"
+        aria-label={building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} building or reviewing`
+          : working > 0 ? `${working} ${working === 1 ? "lead or Buddy" : "leads and Buddies"} working, nothing building` : "Nothing building · lanes idle"}
+        title={building > 0 ? "Agents building or reviewing" : working > 0 ? "Leads and Buddies are working; nothing is building" : "Nothing building · lanes idle"}>
+        <i aria-hidden="true" /><strong>{building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} building` : working > 0 ? `${working} working` : "0 agents building · quiet"}</strong>
       </span>
       <div className="tl-lenses" role="group" aria-label="Timeline filters">
         {TIMELINE_LENSES.map(item => {
-          const label = item === "needs" ? "Needs you" : item[0].toUpperCase() + item.slice(1);
+          const label = item === "needs" ? "Needs you" : item === "building" ? "Building cards" : item[0].toUpperCase() + item.slice(1);
           const count = item === "all" ? model.cards.length : item === "issues" ? issueCount : model.cards.filter(card => timelineLensMatch(item, card)).length;
           return <button type="button" key={item} className="tl-lens" data-lens={item} aria-pressed={lens === item}
             onClick={() => setLens(current => current === item ? "all" : item)}><span>{label}</span><b>{count}</b></button>;
         })}
       </div>
       <span className="tl-links-label">Links</span>
+      {viewToggle}
       <div className="tl-link-toggle" role="group" aria-label="Dependency links">
         {(["selected", "all"] as const).map(mode => <button type="button" key={mode} aria-pressed={links === mode}
           onClick={() => setLinks(mode)}>{mode === "selected" ? "Selected" : "All"}</button>)}
@@ -725,7 +795,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
             </button>)}
           </div>
           <div className="tl-rows">
-            {!model.cards.length && <p className="tl-empty">No live Promise cards in this project.</p>}
+            {!model.cards.length && <p className="tl-empty">{boardLive > 0 ? "No Promise cards yet. Active, blocked and coming work is on the Board view." : "No Promise cards in this project, and nothing is active, blocked or coming."}</p>}
             {open.map(space => renderRow(space))}
             {complete.length > 0 && <div className="tl-complete-band"><button type="button" aria-expanded={showComplete}
               onClick={() => setShowComplete(value => !value)}>{showComplete ? "▾" : "▸"} Complete · {complete.length} {complete.length === 1 ? "space" : "spaces"}</button><span /></div>}
@@ -775,15 +845,14 @@ export function ShellV2Timeline({ project }: { project: string }) {
         </div>}
         <section className="tl-ask" aria-label="Ask Overlord about Timeline">
           <div className="tl-quick"><img src={bustUrl("overlord")} alt="" width={20} height={20} />
-            {["Where are we?", "What's blocking it?", "What's next?"].map(question => <button type="button" key={question} disabled={!overlord}
-              onClick={() => prefill(question)}>{question}</button>)}</div>
-          <form onSubmit={sendAsk}><input value={ask} onChange={event => setAsk(event.target.value)} aria-label={`Ask Overlord about ${contextName}`}
-            placeholder={`Ask about ${contextName}`} /><button type="submit" className="tl-primary" disabled={!ask.trim() || !overlord || !canEdit || DEMO || asking}>{asking ? "Asking…" : "Ask"}</button></form>
+            <button type="button" className="tl-primary" disabled={!overlord} title={overlord ? "Add this item to the Overlord chat draft" : "Overlord chat is not available"}
+              onClick={askAboutSelection}>Ask about this</button></div>
           {askNote && <p role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
         </section>
       </aside>
     </div>
 
+    </>}
     {toast && <div className="tl-toast" role="status" aria-live="polite"><div><span>{toast.text}</span><button type="button" onClick={() => {
       applyOverrides(toast.previous);
       setToast(null);

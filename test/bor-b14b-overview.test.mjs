@@ -110,6 +110,7 @@ writeFileSync(join(dir, "shellV2AttentionCounts.mjs"), transformSync("shellV2Att
 stub("shellV2Logic.mjs", `
 export const cockpitTrack = () => ({ slots: [] });
 export const slotStateLabel = () => undefined;
+export const trackMode = () => ({ showSlots: false, hasScheduledWork: false });
 export const exploringLanes = () => [];
 export const parseExploringLaneKey = () => null;
 export const resolveSelectedWork = () => null;

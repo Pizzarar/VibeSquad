@@ -11,6 +11,7 @@ import { cockpitTrack, trackMode, parseExploringLaneKey, exploringLaneKey, explo
 import { StationConceptCard } from "./stations/StationConceptCard";
 import { countsAsNeedsYou, isHiddenLane, isHubLane, UNASSIGNED, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
+import { dedupedLoader, listenTabReturn } from "./tabReturn";
 import { UtilityIcon } from "./utilityIcons";
 
 const readViews = () => derived().views;
@@ -18,9 +19,12 @@ export const explorationStages = { captured: "Captured", exploring: "Exploring",
 
 export function usePendingPromises(projectIds: readonly string[]) {
   const scope = projectIds.join("|");
-  const [result, setResult] = useState({ scope, rows: [] as WaitingRow[], error: false });
+  const [result, setResult] = useState({ scope, rows: [] as WaitingRow[], error: false, loadedAt: null as number | null });
   const [tick, setTick] = useState(0);
+  // When the first attempt began for this scope and retry: with no success yet, the board judges a stall from this age.
+  const [started, setStarted] = useState(() => ({ scope, at: Date.now() }));
   useEffect(() => {
+    setStarted({ scope, at: Date.now() });
     const ids = scope ? scope.split("|") : [];
     let current = true;
     let revision = 0;
@@ -40,16 +44,22 @@ export function usePendingPromises(projectIds: readonly string[]) {
         rows: results.flatMap((entry, index) => entry.status === "fulfilled" ? entry.value
           : previous.scope === scope ? previous.rows.filter(row => row.teamId === ids[index]) : []),
         error: results.some(entry => entry.status === "rejected"),
+        // Time of the last load where every project answered: the board says how old its proposals are from this.
+        loadedAt: results.every(entry => entry.status === "fulfilled") ? Date.now() : previous.scope === scope ? previous.loadedAt : null,
       }));
     }
-    void load();
+    const onReturn = dedupedLoader(load);
+    onReturn();
     if (!ids.length) return;
     const timer = window.setInterval(load, 30_000);
-    return () => { current = false; window.clearInterval(timer); };
+    const stopListening = listenTabReturn(onReturn);
+    return () => { current = false; window.clearInterval(timer); stopListening(); };
   }, [scope, tick]);
   return {
     rows: result.scope === scope ? result.rows : [],
     error: result.scope === scope && result.error,
+    loadedAt: result.scope === scope ? result.loadedAt : null,
+    startedAt: started.scope === scope ? started.at : null,
     refresh: () => setTick(value => value + 1),
   };
 }
@@ -212,6 +222,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
 }) {
   const [proposalKey, setProposalKey] = useState<string | null>(null);
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
+  const [exploringOpen, setExploringOpen] = useState(false);
   const track = cockpitTrack(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const { hasScheduledWork, showSlots } = trackMode(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
@@ -240,9 +251,9 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
   const exploring = hasScheduledWork ? exploringLanes(feed.status, project?.id ?? null, stages, activeExplorations,
     selectedExists ? selectedLane : null, laneGone) : [];
   // The selected row always gets one of the visible slots, even when it sorts below the cut.
-  const visibleExploring = exploring.slice(0, EXPLORING_VISIBLE);
+  const visibleExploring = exploringOpen ? exploring : exploring.slice(0, EXPLORING_VISIBLE);
   const selectedRow = exploring.findIndex(lane => exploringLaneKey(lane.projectId, lane.laneId) === selected);
-  if (selectedRow >= EXPLORING_VISIBLE) visibleExploring[EXPLORING_VISIBLE - 1] = exploring[selectedRow];
+  if (!exploringOpen && selectedRow >= EXPLORING_VISIBLE) visibleExploring[EXPLORING_VISIBLE - 1] = exploring[selectedRow];
   const liveLanes = owner && !showSlots ? liveLaneRows(project
     ? views.filter(({ team }) => team.id.toLowerCase() === project.id.toLowerCase())
     : awakeViews, projectLogs) : [];
@@ -389,7 +400,9 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
             </button>
           </li>;
         })}
-        {exploring.length > EXPLORING_VISIBLE && <li className="shell-v2-exploring-more">+{exploring.length - EXPLORING_VISIBLE} more</li>}
+        {exploring.length > EXPLORING_VISIBLE && <li className="shell-v2-exploring-more">
+          <button type="button" aria-expanded={exploringOpen} onClick={() => setExploringOpen(open => !open)}>
+            {exploringOpen ? "Show fewer" : `+${exploring.length - EXPLORING_VISIBLE} more`}</button></li>}
       </ul>
     </section>}
     {showFooter && <footer className="shell-v2-track-spend">

@@ -46,7 +46,7 @@ import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
-import { slotStateLabel, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, spendSummary } from "./shellV2Logic";
+import { cockpitTrack, slotStateLabel, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, spendSummary } from "./shellV2Logic";
 import { explorationStages, liveLaneState } from "./ShellV2PromiseTrack";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
@@ -982,8 +982,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const selView = allViews.find((v) => v.team.id === sel.teamId) ?? view;
   const shellProject = mode === "home" || !selView ? null : { id: selView.team.id, name: selView.team.name || selView.team.id };
   const awakeViews = filterAwakeViews(allViews, folders);
-  const hasScheduledWork = schedulerFeed.status?.work.some(work =>
-    !shellProject || work.project.toLowerCase() === shellProject.id.toLowerCase());
+  // Same decision the Promise track makes (an authorized Promise slot counts as scheduled work), so row and Selected card agree.
+  const hasScheduledWork = trackMode(schedulerFeed.status, shellProject?.id ?? null, []).hasScheduledWork;
   const liveTrack = shellV2 && owner && !hasScheduledWork;
   const logScope = [...new Set([
     ...(view && (mode === "chat" || mode === "project") ? [view.team.id] : []),
