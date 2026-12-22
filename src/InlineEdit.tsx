@@ -365,6 +365,9 @@ export function InlineEditReview({ session: s }: { session: InlineSession }) {
   const stats = hunkStats(live); // what is still to review, not what was already kept
   const keep = (hs: Hunk[]) => patch(key, s.id, { kept: new Set([...s.kept, ...hs.map((h) => snapshotHunkKey(s.path, h))]) });
   const [showSent, setShowSent] = useState(false);
+  const headRef = useRef<HTMLDivElement>(null);
+  // A drafted edit leaves its Keep/Undo status in a panel that can be clipped below the editor; bring it into view.
+  useEffect(() => { if (s.drafted) headRef.current?.scrollIntoView?.({ block: "nearest" }); }, [s.drafted, s.id]);
   const status =
     s.drafted && s.phase === "pending" ? "In One Chat, not sent yet. Changes show here after you send it."
     : s.phase === "pending" ? `${s.agentTitle} is working…`
@@ -375,7 +378,7 @@ export function InlineEditReview({ session: s }: { session: InlineSession }) {
 
   return (
     <div className={`inline-edit-review phase-${s.phase}`} data-testid="inline-edit-review" data-phase={s.phase} data-drafted={s.drafted || undefined}>
-      <div className="inline-edit-review-head">
+      <div className="inline-edit-review-head" ref={headRef}>
         <span className="inline-edit-tag">✎ {rangeLabel(s.range)}</span>
         <span className="inline-edit-status" data-testid="inline-edit-status">{s.phase === "pending" && !s.drafted && <span className="inline-edit-spin" />}{status}</span>
         <span className="spacer" />

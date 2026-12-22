@@ -174,6 +174,25 @@ async function openDemoFile(page) {
   await row.click();
   await page.getByTestId("files-edit-btn").waitFor({ timeout: 15_000 });
 }
+// Visible = inside the viewport AND not clipped by any scrolling/overflow ancestor (the Files panel clips at ~520px at 1440).
+const visibleBox = () => {
+  const el = document.querySelector('[data-testid="inline-edit-status"]');
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  let top = Math.max(0, r.top), bottom = Math.min(innerHeight, r.bottom);
+  for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+    if (getComputedStyle(p).overflowY === "visible") continue;
+    const c = p.getBoundingClientRect();
+    top = Math.max(top, c.top); bottom = Math.min(bottom, c.bottom);
+  }
+  return { full: r.height > 0 && bottom - top >= r.height - 1, top, bottom, rect: { y: r.top, h: r.height } };
+};
+const statusInView = async (page) => {
+  await page.getByTestId("inline-edit-status").waitFor({ timeout: 10_000 });
+  await page.waitForFunction(`(${visibleBox})()?.full`, null, { timeout: 5_000 }).catch(() => {});
+  const v = await page.evaluate(visibleBox);
+  assert.ok(v && v.full, `Keep/Undo status is fully visible (viewport and panel clip): ${JSON.stringify(v)}`);
+};
 const shot = async (page, name) => { if (SHOTS) { mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: path.join(SHOTS, name) }); } };
 
 for (const theme of ["dark", "light"]) {
@@ -191,6 +210,7 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await page.getByTestId("inline-edit-box").count(), 0);
       assert.equal(await page.getByTestId("inline-edit-input").count(), 0);
       assert.match(await page.getByTestId("inline-edit-status").innerText(), /In One Chat, not sent yet/);
+      await statusInView(page);
       const r = await box.boundingBox();
       const vp = page.viewportSize();
       assert.ok(r && r.y >= 0 && r.y + r.height <= vp.height + 1 && r.x >= 0 && r.x + r.width <= vp.width + 1, `One Chat text box is inside the viewport: ${JSON.stringify(r)}`);
@@ -223,6 +243,7 @@ for (const [width, height] of [[1920, 1080]]) {
         const el = document.activeElement;
         return el instanceof HTMLTextAreaElement && !!el.closest("#shell-v2-overlord-chat") && el.value.slice(el.selectionStart, el.selectionEnd) === slot;
       }, L.EDIT_SLOT, { timeout: 10_000 });
+      await statusInView(page);
       const r = await box.boundingBox();
       assert.ok(r && r.y >= 0 && r.y + r.height <= height + 1, `box inside viewport vertically: ${JSON.stringify(r)}`);
       await shot(page, `${width}-dark-after.png`);
