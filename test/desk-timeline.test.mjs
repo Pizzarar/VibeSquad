@@ -890,9 +890,15 @@ const swapRoute = (routes, part, fn) => routes.map(r => r[0].includes(part) ? [r
 
 test("R4: returning to the tab refreshes BOTH feeds and the clock, one request each even when focus and visibilitychange fire together", { timeout: 120_000, skip: browserSkip }, async t => {
   const hits = { scheduler: 0, proposals: 0 };
-  const routes = swapRoute(boardRoutes(), "proposals/find", route => { hits.proposals++; return route.fulfill({ json: { ok: true, items: [] } }); });
+  // The page clock starts at a fixed instant and runs in real time from there, so "6m ago" does not depend on when this module loaded.
+  const FIXED = Date.parse("2026-12-20T12:00:00Z");
+  const fixedClock = `const __now = Date.now.bind(Date); const __t0 = __now(); window.__skew = 0; Date.now = () => ${FIXED} + (__now() - __t0) + window.__skew;`;
+  const fixedStatus = { ...boardStatus, work: boardStatus.work.map(w => w.workId === "ghost-run"
+    ? { ...w, dispatch: { attempts: [{ ...w.dispatch.attempts[0], ts: new Date(FIXED - 6 * 60_000).toISOString() }] } } : w) };
+  let routes = swapRoute(boardRoutes(), "proposals/find", route => { hits.proposals++; return route.fulfill({ json: { ok: true, items: [] } }); });
+  routes = swapRoute(routes, "scheduler/status", route => route.fulfill({ json: fixedStatus }));
   // The shell has its own scheduler-status consumer; count only the board's request (fetch with cache: "no-store").
-  const countInit = `${skewInit} const __f = window.fetch.bind(window); window.__boardSched = 0; window.fetch = (i, o) => { if (String(i).includes("scheduler/status") && o && o.cache === "no-store") window.__boardSched++; return __f(i, o); };`;
+  const countInit = `${fixedClock} const __f = window.fetch.bind(window); window.__boardSched = 0; window.fetch = (i, o) => { if (String(i).includes("scheduler/status") && o && o.cache === "no-store") window.__boardSched++; return __f(i, o); };`;
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, board } = await openBoard(openPage, baseUrl, { routes, init: countInit });
     await board.getByText("Open attempt only").waitFor();
@@ -959,6 +965,21 @@ test("B: the first load stalls at 20 s, and a late first response completes the 
     release();
     await board.getByText("Dock rework").waitFor();
     await board.locator(".tb-notice").waitFor({ state: "detached" });
+  });
+});
+
+test("M2: a held first load shows the stall and Retry by 21 s of page time with no focus event (one-shot cold timer, not the 30 s tick)", { timeout: 120_000, skip: browserSkip }, async t => {
+  const routes = swapRoute(boardRoutes(), "scheduler/status", () => new Promise(() => {}));
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({ url: null, contextOptions: { viewport: { width: 1920, height: 1080 } }, initScript: boardInit(), routeHandlers: routes, defaultTimeout: 10_000 });
+    await page.clock.install();
+    await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline", { waitUntil: "domcontentloaded" });
+    const board = page.getByTestId("timeline-board");
+    await board.getByText("Loading the board…").waitFor();
+    await page.clock.runFor(15_000);
+    assert.equal(await board.locator(".tb-notice").count(), 0, "15 s: still loading");
+    await page.clock.runFor(6_000); // 21 s in all; the 30 s interval has not fired and no focus event was sent
+    await board.locator(".tb-notice").getByRole("button", { name: "Retry" }).waitFor();
   });
 });
 

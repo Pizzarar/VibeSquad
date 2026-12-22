@@ -135,3 +135,23 @@ test("R1: a hidden lane keeps its owner ask, held row and pending approval, but 
   assert.deepEqual(h.coming.map(i => i.source), ["proposal"], "approval stays; the lane unit does not");
   assert.deepEqual(h.recentlyFinished, []);
 });
+
+// T2b r5 M1 (rn-f4928a2fd0f5): in a hidden lane, Coming holds only an authorized Promise waiting to start and genuinely queued rows.
+// evidence-ready is stopped work and never counts as coming.
+test("hidden lane Coming: every scheduler state, plus an authorized Promise", () => {
+  const L = { id: "L", name: "Lane L", hidden: true };
+  const view = { team: { id: P, lanes: [L] }, lanes: [{ lane: L, members: [] }] };
+  const states = ["done", "active", "queued", "blocked", "held", "parked", "evidence-ready", "weird-new-state"];
+  const work = states.map(state => ({ workId: `w-${state}`, project: P, lane: "L", state, updatedAt: "2026-12-21T00:00:00Z",
+    ...(state === "held" ? { heldAt: "t" } : {}), ...(state === "blocked" ? { blockReason: "needs a thing" } : {}) }));
+  const pending = [{ project: P, lane: "L", proposalId: "p1", title: "A promise", revision: 1, authorizedAt: "2026-12-17T11:49:51.915Z",
+    kind: "deliver", spendingLimit: { maxUnits: 2 }, deadlineAt: null, state: "awaiting-start", workIds: [] }];
+  const board = buildTimelineBoard({ status: { projects: {}, work, promises: pending }, projectId: P, pending, views: [view] });
+  const lane = board.lanes.find(l => l.laneId === "L");
+  assert.ok(lane, "the hidden lane stays on the board");
+  const ids = bucket => lane[bucket].map(i => i.workId ?? i.key).sort();
+  assert.deepEqual(lane.coming.map(i => i.workId ?? i.key).filter(Boolean).sort(), ["promise:p1", "w-queued"], "only the Promise and the queued row are coming");
+  assert.ok(!lane.coming.some(i => i.workId === "w-evidence-ready"), "evidence-ready is not coming");
+  assert.ok(ids("blocked").includes("w-blocked") && ids("blocked").includes("w-held") && ids("blocked").includes("w-parked"));
+  assert.equal(lane.recentlyFinished.length, 0, "finished rows never show in a hidden lane");
+});

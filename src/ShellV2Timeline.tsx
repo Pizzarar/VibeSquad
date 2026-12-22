@@ -5,7 +5,7 @@ import {
 import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
 import { dedupedLoader, listenTabReturn } from "./tabReturn";
-import { asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
+import { FIRST_LOAD_MS, asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
 import { getDraft, setDraft } from "./drafts";
 import { openAgent } from "./panes";
@@ -585,6 +585,14 @@ export function ShellV2Timeline({ project }: { project: string }) {
     const stopListening = listenTabReturn(tick);
     return () => { window.clearInterval(timer); stopListening(); };
   }, []);
+  // A first load still unanswered at FIRST_LOAD_MS must show its stall then, not at the next 30 s tick: one-shot timer at the cold deadline.
+  const coldStart = scheduler.status ? null : scheduler.startedAt;
+  const proposalsColdStart = pending.loadedAt ? null : pending.startedAt;
+  useEffect(() => {
+    const starts = [coldStart, proposalsColdStart].filter((value): value is number => typeof value === "number");
+    const timers = starts.map(start => window.setTimeout(() => setNow(Date.now()), Math.max(0, start + FIRST_LOAD_MS - Date.now()) + 50));
+    return () => timers.forEach(timer => window.clearTimeout(timer));
+  }, [coldStart, proposalsColdStart]);
   const bodyRef = useRef<HTMLDivElement>(null);
   const model = useMemo(() => buildTimelineModel({
     status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], hits: previewHits.hits, overrides,

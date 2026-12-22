@@ -256,7 +256,9 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
 
   // Items in a hidden or removed lane: blocked work, owner asks, and active or queued scheduler work stay (the lane is tagged hidden);
   // everything else (finished rows, roster-only running agents, lane units) is dropped. Items with no lane go to a "No lane" group.
-  const keepInHidden = (i: BoardItem) => i.bucket === "blocked" || needsOwnerItem(i) || ((i.bucket === "active" || i.bucket === "coming") && (i.source === "work" || i.source === "promise"));
+  const keepInHidden = (i: BoardItem) => i.bucket === "blocked" || needsOwnerItem(i) || (i.bucket === "active" && (i.source === "work" || i.source === "promise"))
+    // Coming in a hidden lane: only an authorized Promise waiting to start or a genuinely queued row. evidence-ready is stopped work.
+    || (i.bucket === "coming" && (i.source === "work" || i.source === "promise") && i.state === "queued");
   const seen = new Set<string>();
   for (const item of items) {
     if (seen.has(item.key)) continue;

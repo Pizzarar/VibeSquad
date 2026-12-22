@@ -173,6 +173,8 @@ html[data-vibe="boring"] .shell-v2-tiles {
 }
 @container (max-width: 420px) {
   html[data-vibe="boring"] .shell-v2-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* Cockpit override in boring.css sets 4 columns; this wins on specificity (doubled class) so the tiles go 2x2 when narrow. */
+  html[data-vibe="boring"] .boring-app[data-cockpit] .shell-v2-track-summary.shell-v2-track-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 html[data-vibe="boring"] .shell-v2-tile {
   display: grid;
