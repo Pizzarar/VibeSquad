@@ -656,6 +656,22 @@ test('idea-3140 Q1: log append failure = no stamp (owner row stays)', async () =
   assert.equal(r.sends.some((x) => /worker turn failed/.test(x.text)), false, 'no wake without a durable entry');
 });
 
+// rn-34151678335c H1: a stamp belongs to one failure. A later failure that is NOT relayed (append fails / no lead) clears the old stamp,
+// so the owner row comes back; a relayed one re-stamps after the clear.
+test('idea-3140 Q1: a later unrelayed failure clears a prior vs.err-relayed stamp (append fail, no lead)', async () => {
+  const stale = { 'vs.err-relayed': '2026-12-21T09:00:00.000Z' };
+  for (const [id, opts] of [['rn-w-restamp-bad', { breakLog: true }], ['rn-w-restamp-nolead', { withLead: false }]]) {
+    const r = await failRun(id, { message: 'tool exploded: again', labels: stale, ...opts });
+    const mine = r.stamped.filter(([aid, l]) => aid === id && 'vs.err-relayed' in l);
+    assert.deepEqual(mine.map(([, l]) => l['vs.err-relayed']), [''], `${id}: one clear, no new stamp`);
+  }
+  const ok = await failRun('rn-w-restamp-ok', { message: 'tool exploded: third', labels: stale });
+  const seq = ok.stamped.filter(([aid, l]) => aid === 'rn-w-restamp-ok' && 'vs.err-relayed' in l).map(([, l]) => l['vs.err-relayed']);
+  assert.equal(seq.length, 2, JSON.stringify(seq));
+  assert.equal(seq[0], '', 'cleared first');
+  assert.ok(seq[1] && seq[1] !== stale['vs.err-relayed'], 'then stamped for this failure');
+});
+
 test('idea-3140 Q1: A4 transient retry does not relay or stamp', async () => {
   const r = await failRun('rn-w-retry', { message: 'read tcp: ECONNRESET' });
   assert.equal(failEntries('rn-w-retry').length, 0);

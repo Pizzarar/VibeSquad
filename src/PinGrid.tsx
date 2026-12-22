@@ -13,7 +13,7 @@ import { openOneChat } from "./openOneChat";
 import { focusOneChat } from "./prefillOverlordChat";
 import { openContextMenu } from "./CommandPalette";
 import { demoTimeline } from "./demo";
-import { chipIconSrc, hasLooksDone, gridPinsForSquad, hubPinForSquad, isHubPin, liveBuddyDupes, liveBuddyId, looksDoneFor, LOOKS_DONE_MARKER, perfectionPin, pinsForSquad, quickBugsChipState, quickWorkflowsChipState, SEND_TO_MARKER, snapChipSize, topicOfBrainstorm, withoutSpinOffFence, type Pin } from "./pins";
+import { chipIconSrc, hasLooksDone, isActivePinWorker, pinMembers, gridPinsForSquad, hubPinForSquad, isHubPin, liveBuddyDupes, liveBuddyId, looksDoneFor, LOOKS_DONE_MARKER, perfectionPin, pinsForSquad, quickBugsChipState, quickWorkflowsChipState, SEND_TO_MARKER, snapChipSize, topicOfBrainstorm, withoutSpinOffFence, type Pin } from "./pins";
 import { createQuickBugsPin, createQuickWorkflowsPin, keepPinBuddy, openBriefEditor, openPin as openPinAction } from "./pinActions";
 import { openPinMember, usePinFocus } from "./pinFocus";
 import { useIsShown } from "./panes";
@@ -146,11 +146,7 @@ export function PinDot({ pin }: { pin: Pin }) {
 }
 
 export async function markPinRead(pin: Pin): Promise<void> {
-  const members =
-    (pin.lane as { members?: Member[] }).members ??
-    ([pin.brainstorm, pin.lead, ...(pin.workers ?? []), ...(pin.topicBrainstorms ?? []), ...(pin.duplicateBrainstorms ?? [])].filter(
-      Boolean,
-    ) as Member[]);
+  const members = pinMembers(pin);
   await Promise.all(members.filter((m) => countsAsNeedsYou(m, members)).map((m) => markAgentRead(m.agent)));
 }
 
@@ -228,20 +224,13 @@ function TeamRow({ pin, m, glyph, depth, testId, active }: { pin: Pin; m: Member
   );
 }
 
-// Visible without opening "Completed": working, starting, erroring, or anything still asking for the owner.
-const isActiveWorker = (w: Member) =>
-  w.agent.status === "running" ||
-  w.agent.status === "initializing" ||
-  w.agent.status === "error" ||
-  countsAsNeedsYou(w) ||
-  Boolean(w.attention && w.attention.tone !== "finished");
-
 /** Buddy, Lead and running workers; finished workers and topic Buddies sit behind a collapsed "Completed" toggle. */
 export function PinTeamRows({ pin, withBuddy, prefix }: { pin: Pin; withBuddy?: boolean; prefix: string }) {
   const bs = pin.brainstorm;
   const [showDone, setShowDone] = useState(false);
-  const running = pin.workers.filter(isActiveWorker);
-  const completed = pin.workers.filter((w) => !isActiveWorker(w));
+  const peers = pinMembers(pin);
+  const running = pin.workers.filter((w) => isActivePinWorker(w, peers));
+  const completed = pin.workers.filter((w) => !isActivePinWorker(w, peers));
   const wDepth = withBuddy ? 2 : 1;
   return (
     <>

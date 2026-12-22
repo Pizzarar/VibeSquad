@@ -6050,6 +6050,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
      * (noteEntry; a lead's `vs watch` on the worker folds it into the watch ping); queueWake only when no watcher reads the log.
      */
     async function relayWorkerFailure(paseo: Paseo, agent: any, labels: Labels, message: string) {
+      // rn-34151678335c H1: a stamp belongs to ONE failure. Clear a prior failure's stamp before any early return, so a later failure
+      // that is not relayed (no lead, asleep Squad, append fails) is not hidden from the owner by the old delivery.
+      if (labels?.[ERR_RELAYED_LABEL]) {
+        try {
+          await deps.setLabels(agent.id, { [ERR_RELAYED_LABEL]: "" });
+        } catch (e) {
+          log(`err-relayed clear failed for ${agent.id}: ${e}`);
+        }
+      }
       const where = teamOf(labels, agent.cwd);
       if (!where) return;
       if (teamAsleep(where.team, where.lane, "lead")) return;

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { loadProfiles, profileMcpExtras } from "../profiles.mjs";
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
-import { HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
+import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { MODEL_UNAVAILABLE_RE, REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
@@ -48,6 +48,7 @@ const STATUS = { starting: "initializing", queued: "initializing", running: "run
 function callerSpawnLabels(labels) {
   const copy = { ...labels };
   for (const key of HOOK_ONLY_SPAWN_LABELS) delete copy[key];
+  delete copy[ERR_RELAYED_LABEL]; // rn-34151678335c H2: server-only failure-relay stamp, never caller-supplied
   return copy;
 }
 
