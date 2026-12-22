@@ -28,7 +28,8 @@ export function reportStationSchedulerFresh(fresh: boolean) {
   stationFreshListeners.forEach(listener => listener());
 }
 export function useStationSchedulerFresh(): boolean {
-  return useSyncExternalStore(cb => { stationFreshListeners.add(cb); return () => { stationFreshListeners.delete(cb); }; }, () => stationSchedulerFresh, () => false);
+  const fresh = useSyncExternalStore(cb => { stationFreshListeners.add(cb); return () => { stationFreshListeners.delete(cb); }; }, () => stationSchedulerFresh, () => false);
+  return DEMO || fresh; // demo has no scheduler (same rule as the runner link above)
 }
 
 /** The one liveness read for components: scheduler snapshot fresh (present, no error) plus runner link up. */
