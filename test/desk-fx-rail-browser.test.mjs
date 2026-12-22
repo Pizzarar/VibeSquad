@@ -103,7 +103,7 @@ test("proposals error copy never says HTTP 200", { skip, timeout: 120_000 }, asy
   });
 });
 
-test("palette drafts at 1024 with the rail collapsed and never sends", { skip, timeout: 120_000 }, async t => {
+async function paletteNeverSends(t, { hideStack }) {
   const sends = [];
   const agent = { id: "rn-overlord", title: "Overlord", status: "idle", provider: "codex", cwd: "/workspace/project", labels: { team: "vibesquad", lane: "hub", role: "lead" } };
   const beta = { id: "rn-beta", title: "Beta Overlord", status: "idle", provider: "codex", cwd: "/workspace/other", labels: { team: "other", lane: "hub", role: "lead" } };
@@ -141,10 +141,18 @@ test("palette drafts at 1024 with the rail collapsed and never sends", { skip, t
     await palette.getByRole("button", { name: /^agent Beta Overlord/ }).waitFor();
     await input.press("Tab");
     await input.fill("status please");
+    // Fold-on guard: the cockpit grid stays but no One Chat is on screen (the stack is gone), so the palette cannot hand off to a visible chat.
+    if (hideStack) await page.evaluate(() => document.querySelectorAll(".shell-v2-right-stack").forEach(el => el.classList.replace("shell-v2-right-stack", "gone-stack")));
     await input.press("Enter");
-    // F13: One Chat is on screen, so the palette hands the ask to its draft and closes; Send stays explicit.
-    await palette.waitFor({ state: "hidden" });
-    await page.waitForTimeout(500);
+    // F13: One Chat is on screen (or the guard stages a draft), so the palette hands the ask to its draft and closes; Send stays explicit.
+    if (hideStack) await palette.getByText(/Nothing was sent/).waitFor();
+    else await palette.waitFor({ state: "hidden" });
+    await page.waitForTimeout(900);
     assert.deepEqual(sends, [], "nothing posted");
+    const drafts = await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith("vs.draft:")).map(([, v]) => v));
+    assert.ok(drafts.some(v => v.includes("status please")), `draft text landed: ${JSON.stringify(drafts)}`);
   });
-});
+}
+
+test("palette drafts at 1024 with the rail collapsed and never sends", { skip, timeout: 120_000 }, t => paletteNeverSends(t, { hideStack: false }));
+test("palette fold-on guard: cockpit grid present, no One Chat on screen, drafts and never sends", { skip, timeout: 120_000 }, t => paletteNeverSends(t, { hideStack: true }));

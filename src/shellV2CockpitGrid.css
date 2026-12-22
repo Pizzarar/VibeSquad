@@ -310,6 +310,7 @@ html[data-theme="light"] .shell-v2-build-station-icon .shell-v2-build-icon-light
   font-size: 11px;
   font-weight: 700;
 }
+.shell-v2-build-count[data-unknown] { background: none; color: var(--build-gated); font-weight: 700; cursor: default; }
 .shell-v2-build-overview ul { margin: 0; padding: 0; list-style: none; }
 .shell-v2-build-overview li + li { border-block-start: 1px solid var(--border); }
 .shell-v2-build-needs { border-color: color-mix(in srgb, var(--build-gated) 68%, var(--border)) !important; }
@@ -373,6 +374,8 @@ html[data-theme="light"] .shell-v2-build-station-icon .shell-v2-build-icon-light
 .shell-v2-build-need-action { flex: none; color: var(--build-gated); font-size: 11px; font-weight: 700; }
 .shell-v2-build-slices li { --build-tone: var(--build-queued); }
 .shell-v2-build-slices li[data-state="active"] { --build-tone: var(--build-active); }
+/* Unknown status (link not up): never the green/queued look, same warning tone as the timeline stale rows. */
+.shell-v2-build-slices li[data-unknown] { --build-tone: var(--build-gated); }
 .shell-v2-build-slices li > button,
 .shell-v2-build-shipped li > button {
   display: grid;

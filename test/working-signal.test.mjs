@@ -142,3 +142,9 @@ test("three placements animate with running agents, go still under reduced motio
     }
   });
 });
+
+test("unknown runner link never says Idle: label is Status unknown", () => {
+  assert.equal(workingSignalState(0, false, "unknown").label, "Status unknown");
+  assert.equal(workingSignalState(3, false, "unknown").label, "Status unknown");
+  assert.equal(workingSignalState(0, false, "up").label, "Idle");
+});

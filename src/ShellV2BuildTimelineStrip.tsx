@@ -9,7 +9,6 @@ import { derived, subscribeTree } from "./ui";
 import { railRowId, revealRailNeedsYou } from "./shellV2CockpitNeeds";
 import { runningCopy, liveRunning, liveClaim, lastKnownCopy, type RunnerLink } from "./workingSignalLogic";
 import { useRunnerLink } from "./WorkingSignal";
-import { UtilityIcon } from "./utilityIcons";
 
 const readViews = () => derived().views;
 /** Gated nodes the rail's Needs you already lists (decisions, blocked promises, proposals): their tiles open the rail row. */
@@ -41,6 +40,8 @@ export type BuildPageModel = {
   /** Runner-confirmed running agents (an agent count). */
   running: number;
   loading: boolean;
+  /** No live scheduler claim: snapshot missing/errored or the runner link is not up. */
+  unknown: boolean;
   /** Runner link the model was built under; anything but "up" means scheduler state is last known, not live. */
   link: RunnerLink;
 };
@@ -220,15 +221,19 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
 
   const rank: Record<BuildFlowState, number> = { gated: 0, active: 1, queued: 2 };
   nodes.sort((a, b) => rank[a.state] - rank[b.state]);
+  const slices = nodes.filter(node => node.state === "active"
+    || (node.state === "queued" && ["Queued", "Ready"].includes(node.label)));
+  // Stale status makes no scheduler claim: queued rows must not say "Ready"/"Queued" either.
+  if (!isLive) for (const node of slices) if (node.state === "queued") node.label = "Status unknown";
   return {
     nodes,
-    slices: nodes.filter(node => node.state === "active"
-      || (node.state === "queued" && ["Queued", "Ready"].includes(node.label))),
+    slices,
     shipped: shipped.reverse(),
     needs,
     building: activeWorkLanes.size,
     running: isLive ? view?.running ?? 0 : 0,
     loading: !status || !!input.error,
+    unknown: !isLive,
     link,
   };
 }

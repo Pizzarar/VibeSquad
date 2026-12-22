@@ -17,7 +17,7 @@ const row = (text, index, type = "assistant_message") => ({
   item: { type, text, ...(type === "user_message" && { owner: true }) }, timestamp: timestamp(index), seqStart: index + 1,
 });
 
-test("Overlord decisions stay docked, mirror into Direction queue and Needs you, and move into history after a successful reply", {
+test("Overlord decisions stay docked, mirror into Needs you, and move into history after a successful reply", {
   skip: browserSkipReason({ pw, exe }), timeout: 120_000,
 }, async t => {
   const entries = [

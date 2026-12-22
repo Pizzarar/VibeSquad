@@ -2671,7 +2671,7 @@ export function BoringDecisionDesk({
       >
         <div className="boring-decision-section-head">
           <h2 className="boring-decision-section-title">Live Status</h2>
-          <span className="boring-decision-section-meta">{statusGroups.reduce((n, g) => n + g.lanes.length, 0)} lanes</span>
+          {(() => { const total = statusGroups.reduce((n, g) => n + g.lanes.length, 0); return <span className="boring-decision-section-meta">{total} {total === 1 ? "lane" : "lanes"}</span>; })()}
         </div>
         <div className="boring-decision-strip-groups">
           {stripGroups.map((g) => (
@@ -2761,7 +2761,9 @@ export function BoringDecisionDesk({
                       ? `${batch.length} ready to send${unstagedLeanIds.length > 0 ? ` · ${unstagedLeanIds.length} ${unstagedLeanIds.length === 1 ? "lean" : "leans"} not included` : ""}`
                       : unstagedLeanIds.length > 0
                         ? `${unstagedLeanIds.length} ${unstagedLeanIds.length === 1 ? "lean" : "leans"} not included. Tap a lean, pick an option, or type an answer.`
-                        : "Pick an option or type an answer to queue a batch."}
+                        : hiddenStaged.total > 0
+                          ? `${hiddenStaged.total} queued ${hiddenStaged.total === 1 ? "answer" : "answers"} hidden by filter`
+                          : "Pick an option or type an answer to queue a batch."}
                   </span>
                 )}
                 {lastSent && lastSent.length > 0 && (

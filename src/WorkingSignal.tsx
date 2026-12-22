@@ -22,7 +22,7 @@ export function useRunnerLink(): RunnerLink {
 /** Project state word ("building" etc.) that never claims live work while the runner link is not up. */
 export function LiveProjectState({ state, className, testId }: { state: "asleep" | "on hold" | "building" | "idle"; className?: string; testId?: string }) {
   const live = liveProjectState(useRunnerLink(), state);
-  return <span className={className} data-state={live.state} data-testid={testId}>{live.text}</span>;
+  return <span className={className} data-state={live.state} data-warn={live.state === "stale" || live.state === "unknown" ? true : undefined} data-testid={testId}>{live.text}</span>;
 }
 
 /** Header state when there is no fresh scheduler snapshot: a warning, never "Building"; the roster count is shown as last known only. */
@@ -30,7 +30,8 @@ export function StatusUnknownState({ running, className }: { running: number | n
   const { lastKnown, n } = liveClaim("unknown", running);
   const count = Math.max(lastKnown, n);
   return <span className={className} data-state="unknown" data-warn data-testid="header-status-unknown" role="status"
-    title="No fresh scheduler snapshot: counts are last known, not live">
+    aria-label={`Status unknown${count > 0 ? ` · last known: ${count} ${count === 1 ? "agent" : "agents"}` : ""}`}
+    title={`Status unknown: no fresh scheduler snapshot, counts are last known, not live`}>
     Status unknown{count > 0 ? ` · last known: ${count} ${count === 1 ? "agent" : "agents"}` : ""}
   </span>;
 }
