@@ -92,6 +92,9 @@ function DecisionRow({ item, defaultOpen, reveal }: { item: DecisionItem; defaul
   // A free-text decision (no options) takes its answer here: the rail is the one place to answer.
   const freeText = !lean && alts.length === 0 && classifyDecisionRow(item) !== "action" && !item.action && !item.cardType;
 
+  // A decision with suggested options also takes a custom answer (Direction's reply box moved here): kind "answer" only; yes/no keeps its buttons.
+  const replyable = freeText || (hasChoices && classifyDecisionRow(item) === "answer" && !item.action && !item.cardType);
+
   async function choose(choice: StagedChoice, label: string): Promise<boolean> {
     const proposal = applyProposalIn(label);
     if (proposal) {
@@ -145,7 +148,7 @@ function DecisionRow({ item, defaultOpen, reveal }: { item: DecisionItem; defaul
         )}
         {!lean && alts.length === 0 && !freeText && <a href="?view=decisions">Open Decision Desk</a>}
       </div>
-      {freeText && !folded && <form className="shell-v2-right-reply" onSubmit={event => {
+      {replyable && !folded && <form className="shell-v2-right-reply" onSubmit={event => {
         event.preventDefault();
         const text = reply.trim();
         if (text && !sending) void choose({ choice: "reply", text }, "").then(ok => { if (ok) setReply(""); });
@@ -193,8 +196,8 @@ function BugsHitsPanel({ projectId, openBugs, decisionOpen }: { projectId: strin
   const [attempt, setAttempt] = useState(0);
 
   function retry() {
-    setOpen(true);
-    if (decisionOpen) setPeek(true);
+    // During a peek only the temporary peek opens: the owner's own closed/open choice stays.
+    if (decisionOpen) setPeek(true); else setOpen(true);
     setFailed(false);
     setAttempt(value => value + 1);
   }

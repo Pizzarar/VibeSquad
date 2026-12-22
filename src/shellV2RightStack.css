@@ -95,6 +95,8 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   border-radius: 8px;
   color: var(--st-attn);
   background: var(--st-attn-bg);
+  white-space: nowrap; /* "12" never stacks into digits */
+  flex: none;
 }
 .shell-v2-right-panels > section > p,
 .shell-v2-right-disclosure-body > p,
@@ -124,6 +126,7 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   background: none;
   color: inherit;
   font: inherit;
+  white-space: nowrap; /* "Needs you" stays on one line; the header's other controls give way */
   cursor: pointer;
 }
 html[data-vibe="boring"] .shell-v2-right-stack :is(a, .shell-v2-right-disclosure):focus-visible {
@@ -256,7 +259,9 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
     padding: 0 6px;
     font-size: 0.9em;
   }
-  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 { flex: 1 1 auto; min-width: 0; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header { gap: 4px 6px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > h2 { flex: 1 0 auto; min-width: 0; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels > section > header > a { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .shell-v2-cockpit-grid .shell-v2-right-chat-panel > header > h2 { flex: none; white-space: nowrap; }
   .shell-v2-cockpit-grid .shell-v2-right-chat-panel > header > .shell-v2-right-chat-lanes { flex: 1 1 0; }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"],
@@ -276,8 +281,13 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
     min-height: 370px; /* header, prompts and composer (~190px) plus the 180px transcript; folded rows give way first */
   }
   .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
-    min-height: 276px; /* an open decision keeps its answers on screen: the transcript may drop to 120px and the prompt chips step aside */
+    min-height: 244px; /* an open decision keeps its answers on screen: the transcript may drop to 120px, the prompt chips step aside and the header and composer tighten */
   }
+  html[data-vibe="boring"] .shell-v2-cockpit-grid .shell-v2-right-chat > .drawer > .composer { padding-block: 5px 6px; } /* the transcript gets the saved pixels (half the rail at 1440x900) */
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat-panel > header { padding-block: 2px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer { padding-block: 4px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer-row > textarea { min-height: 32px; height: 32px; padding-block: 5px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer-row > :is(.composer-more-tab, .shell-v2-chat-config-toggle, .btn.shell-v2-chat-send) { min-height: 32px; }
   .shell-v2-cockpit-grid .shell-v2-right-panels > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) { min-height: 58px; }
   /* The list keeps room for at least three folded rows and uses more of tall windows, then scrolls ("+N more" says how many are below);
      an open row switches it to the taller height so its answer buttons are reachable. The chat takes what is left. */
