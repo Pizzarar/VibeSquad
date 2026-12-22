@@ -42,7 +42,8 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   const Body = station?.Body;
   const label = station?.label ?? tab.label;
   const lookingAt = tag || (screenId ? `Screen ${screenId}` : artifactId ? `Mock ${artifactId}` : label);
-  const canSend = owner && !readOnly && !DEMO;
+  const displayOnly = Boolean(station?.readOnly);
+  const canSend = !displayOnly && owner && !readOnly && !DEMO;
   const unavailable = sending || !canSend;
   const member = tab.role === "overlord" ? overlord : tab.role === "riffbot" ? zones.riffbot.member
     : lanes.find(lane => lane.id === tab.id)?.agent;
@@ -80,7 +81,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
         {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
         <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>
         <span className="shell-v2-station-badge">{projectName}</span>
-        <div className="shell-v2-station-actions">
+        {!displayOnly && <div className="shell-v2-station-actions">
           <button type="button" aria-pressed={pin} onClick={() => { setPin(!pin); setMenu(false); }}>
             {pin ? "Click what’s wrong" : "Pin a hit"}
           </button>
@@ -91,7 +92,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
           <button type="button" aria-expanded={menu} disabled={!canSend} onClick={() => { setMenu(!menu); setPin(false); }}>
             Send to lane ▾
           </button>
-        </div>
+        </div>}
       </header>
       {menu && <div className="shell-v2-station-menu" aria-label="Send to lane">
         {lanes.length === 0 && <span>No live lanes in this project.</span>}
@@ -101,7 +102,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
             void send(agent.id, "Review this part of the station and draft a Promise for owner approval before building.", `Sent to ${lane}.`);
           }}>{lane}</button>)}
       </div>}
-      {pin && <div className="shell-v2-station-for">Click what looks wrong, then tell Bugs below.</div>}
+      {!displayOnly && pin && <div className="shell-v2-station-for">Click what looks wrong, then tell Bugs below.</div>}
       {Body && <p className="shell-v2-station-for">{station?.forLine ?? tab.forLine}</p>}
       <div className="shell-v2-station-body" data-pinning={pin || undefined} onClickCapture={event => {
         if (!pin || !(event.target instanceof Element)) return;
@@ -119,7 +120,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
             : <p className="shell-v2-station-empty">Choose a project to open this station.</p>}
       </div>
       {result && <p className="shell-v2-station-result" role={result.error ? "alert" : "status"}>{result.text}</p>}
-      <form className="shell-v2-station-hit" onSubmit={event => {
+      {!displayOnly && <form className="shell-v2-station-hit" onSubmit={event => {
         event.preventDefault();
         if (bugAgent && note.trim()) void send(bugAgent.agent.id, note.trim(), "Hit sent to Bugs.", true);
       }}>
@@ -131,7 +132,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
           value={note} maxLength={2000} disabled={sending} onChange={event => setNote(event.target.value)} />
         <button type="submit" disabled={unavailable || !bugAgent || !note.trim()}
           title={!bugAgent ? "No live Bugs agent for this project" : undefined}>Send hit</button>
-      </form>
+      </form>}
     </section>
   );
 }
