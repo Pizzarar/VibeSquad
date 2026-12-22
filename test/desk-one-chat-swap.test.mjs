@@ -209,8 +209,9 @@ test("One Chat composer: Switching… locks Send, failure offers Retry, settle r
         if (id.endsWith("/src/paseo.ts")) return `${code}\nglobalThis.__setStatus = (id, status) => upsertLocalAgent({ ...state.agents.get(id), status });\n`;
         if (!id.endsWith("/src/leadSuccessor.ts")) return;
         const out = code.replace("if (DEMO) return { exists: true,", "if (DEMO) await globalThis.__gate?.();\n  if (DEMO) return { exists: true,");
-        held = out !== code;
-        return out;
+        const both = out.replace('onStep?.("Retiring old lead…");', 'if (globalThis.__retireFails) throw new Error("retire failed");');
+        held = out !== code && both !== out;
+        return both;
       },
     }, react()],
     build: { outDir, emptyOutDir: true, minify: false, reportCompressedSize: false },
@@ -304,8 +305,21 @@ test("One Chat composer: Switching… locks Send, failure offers Retry, settle r
     await retry.click();
     await page.waitForFunction(() => globalThis.__ok);
     assert.equal(await send.isDisabled(), true);
-    await page.evaluate(() => globalThis.__ok());
+    await page.evaluate(() => { globalThis.__retireFails = true; globalThis.__ok(); });
     await page.waitForFunction(id => document.querySelector('[data-testid="shell-v2-right-chat-to"]')?.dataset.targetId !== id, oldId);
+    // M1: the chat shows the new lead, but the old one isn't retired: only Retry, no fresh switch, until that is done.
+    await error.waitFor();
+    assert.match(await error.innerText(), /retire failed/);
+    assert.equal(await chat.getByRole("button", { name: "Dismiss" }).count(), 0);
+    await page.evaluate(id => globalThis.__setStatus(id, "idle"), await to.getAttribute("data-target-id"));
+    await openMore();
+    assert.equal(await switchBtn.isDisabled(), true);
+    assert.equal(await picker.isDisabled(), true);
+    assert.match(await page.getByTestId("one-chat-swap-blocked").innerText(), /isn't finished/);
+    if (process.env.VS_TEST_SHOT_DIR) await page.screenshot({ path: join(process.env.VS_TEST_SHOT_DIR, "unfinished-1440.png") });
+    await page.evaluate(() => { globalThis.__retireFails = false; });
+    await retry.click();
+    await error.waitFor({ state: "detached" });
     await page.waitForFunction(() => document.querySelector(".shell-v2-chat-send")?.textContent === "Send");
     assert.equal(await area.inputValue(), "", "the sent draft went with the switch, not into the new composer");
     assert.equal(await error.count(), 0);
