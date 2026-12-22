@@ -1203,7 +1203,11 @@ export function CommandPaletteHost(props: {
     const draft = boundRouting.draft;
     if (route.kind === "send" && draft) {
       setMode(null);
-      draftInOneChat(draft.agentId, route.text, () => props.onTeam(draft.projectId));
+      draftInOneChat(draft.agentId, route.text, () => {
+        // Through the URL, like the Decision Desk jump: onTeam alone leaves an open lane chat (and its project's One Chat) on screen.
+        history.pushState(null, "", `${location.pathname}${serializeUrlState({ team: draft.projectId, agent: null }, location.search)}${location.hash}`);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
       return;
     }
     const openSession = session.current;
