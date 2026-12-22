@@ -19,8 +19,8 @@ import { useKeyBindings, usePref } from "./prefs";
 import { bindingLabel } from "./keymap";
 import { clientOnDaemonHost, ideUrl } from "./hunkUndo";
 import { KEY_COMMAND_EVENT } from "./CommandPalette";
-import { InlineEditBox, InlineEditReview, useInlineSession, useSessionContent } from "./InlineEdit";
-import { clampRange, lineRangeFromOffsets, textLines, type LineRange } from "./inlineEditLogic";
+import { draftInlineEdit, InlineEditBox, InlineEditReview, oneChatHere, useInlineSession, useSessionContent } from "./InlineEdit";
+import { clampRange, inlineEditFolds, lineRangeFromOffsets, textLines, type LineRange } from "./inlineEditLogic";
 
 type DirEntry = FileExplorerDirectoryPayload["entries"][number];
 
@@ -558,7 +558,14 @@ export function FilesPanel({
   const previewKind = openFile ? classifyPreviewKind(openFile, fileMime || undefined) : "text";
   const canTogglePreview = !!openFile && isSourceToggleable(openFile, fileMime || undefined);
 
-  // Ctrl+K (rebindable, scoped to the Files editor): the selected lines → the inline edit prompt box.
+  // With One Chat on screen the edit is drafted there (idea-3240 F6); the prompt box is the flag-OFF / no-One-Chat path.
+  const askInlineEdit = (range: LineRange, top: number) => {
+    if (!openFile) return;
+    if (!inlineEditFolds() || !oneChatHere()) { setInlineBox({ range, top }); return; }
+    setInlineBox(null);
+    void draftInlineEdit({ cwd, path: openFile, range, viewText: fileContent }).then((e) => { if (e) setInlineErr(e); });
+  };
+  // Ctrl+K (rebindable, scoped to the Files editor): the selected lines → One Chat, or the prompt box.
   const openInlineEdit = () => {
     setInlineErr("");
     const viewer = viewerRef.current;
@@ -573,7 +580,7 @@ export function FilesPanel({
       const lh = parseFloat(st.lineHeight) || 1.4 * parseFloat(st.fontSize) || 16;
       const taTop = ta.getBoundingClientRect().top - viewer.getBoundingClientRect().top;
       const top = taTop + parseFloat(st.paddingTop || "0") + range.to * lh - ta.scrollTop + 4;
-      setInlineBox({ range, top: Math.max(taTop, Math.min(top, taTop + ta.clientHeight - 8)) });
+      askInlineEdit(range, Math.max(taTop, Math.min(top, taTop + ta.clientHeight - 8)));
       return;
     }
     if ((isMd && !sourceView) || (canTogglePreview && !sourceView)) { setInlineErr("Switch to Source to select lines."); return; }
@@ -589,7 +596,7 @@ export function FilesPanel({
     if (!r.collapsed && r.endOffset === 0 && b !== a && b.previousElementSibling instanceof HTMLElement) b = b.previousElementSibling;
     const range = clampRange({ from: Number(a.dataset.line), to: Number(b.dataset.line) }, textLines(fileContent).length);
     const last = lineRefs.current.get(range.to);
-    setInlineBox({ range, top: last ? below(last.getBoundingClientRect()) : 40 });
+    askInlineEdit(range, last ? below(last.getBoundingClientRect()) : 40);
   };
   const openInlineEditRef = useRef(openInlineEdit);
   openInlineEditRef.current = openInlineEdit;
