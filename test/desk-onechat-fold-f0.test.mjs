@@ -176,3 +176,179 @@ test("receipts stay with their chat, are capped, and are placed by time", () => 
   const placed = M.placeGuests([1000, 3000], [{ id: "a", ts: new Date(2000).toISOString() }, { id: "b", ts: new Date(4000).toISOString() }]);
   assert.deepEqual([placed.before.map(b => b.map(r => r.id)), placed.tail.map(r => r.id)], [[[], ["a"]], ["b"]]);
 });
+
+// ── the real cockpit in demo; demo does not fake the inbox or council routes, so they are stubbed ──
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+const shots = process.env.VS_TEST_SHOT_DIR;
+if (shots) mkdirSync(shots, { recursive: true });
+
+test("One Chat composer: verbs, chip and one-send recipient; other composers are unchanged", { timeout: 180_000, skip }, async t => {
+  const { build, preview } = await import("vite");
+  const react = (await import("@vitejs/plugin-react")).default;
+  const outDir = mkdtempSync(join(tmpdir(), "onechat-fold-f0-dist-"));
+  t.after(() => rmSync(outDir, { recursive: true, force: true }));
+  let spied = false;
+  await build({
+    configFile: false, root: ROOT, base: "./", logLevel: "error",
+    plugins: [{
+      name: "f0-spies", enforce: "pre",
+      transform(code, id) {
+        if (id.endsWith("/src/oneChatPrefill.ts")) return `${code}\nglobalThis.__arm = { setOneChatChip, setOneChatRecipient };\n`;
+        if (!id.endsWith("/src/paseo.ts")) return;
+        const out = code.replace("export async function sendMessage(", `export async function sendMessage(...a: any[]) {
+          if (globalThis.__sendFails) throw new Error("offline");
+          (globalThis.__sent ??= []).push([a[0], a[1]]);
+          return (realSendMessage as any)(...a);
+        }
+        async function realSendMessage(`);
+        spied = out !== code;
+        return `${out}\nglobalThis.__setStatus = (id, status) => upsertLocalAgent({ ...state.agents.get(id), status });\n`;
+      },
+    }, react()],
+    build: { outDir, emptyOutDir: true, minify: false, reportCompressedSize: false },
+  });
+  assert.ok(spied, "send spy installed");
+  const serve = async () => {
+    const p = await preview({ configFile: false, root: ROOT, logLevel: "error", build: { outDir }, preview: { port: 0, host: "127.0.0.1" } });
+    return { server: p.httpServer, baseUrl: `http://127.0.0.1:${p.httpServer.address().port}` };
+  };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
+    const parked = [];
+    let inboxDown = true;
+    const routeHandlers = [
+      ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })],
+      ["**/__vibesquad/council/**", route => route.fulfill({ json: { ok: true, seats: [], asks: [] } })],
+      ["**/__vibesquad/inbox*", route => {
+        if (route.request().method() !== "POST") return route.fulfill({ json: { cards: [] } });
+        if (inboxDown) return route.fulfill({ status: 500, json: { error: "inbox is down" } });
+        parked.push(route.request().postDataJSON().text);
+        return route.fulfill({ json: { added: [{}], cards: [], summary: "parked 1 idea → Inbox" } });
+      }],
+    ];
+    const open = (path, shell) => openPage({
+      url: baseUrl + path, routeHandlers,
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "${shell}");`,
+    });
+    const { page } = await open("/?demo=1&view=home", "v2");
+    const chat = page.locator("#shell-v2-overlord-chat");
+    const area = chat.locator("textarea").first();
+    const armed = chat.getByTestId("one-chat-armed");
+    const receipts = chat.getByTestId("one-chat-receipt");
+    const error = chat.getByTestId("send-error");
+    const sent = () => page.evaluate(() => globalThis.__sent ?? []);
+    const shoot = async name => {
+      if (!shots) return;
+      for (const colorScheme of ["dark", "light"]) {
+        await page.emulateMedia({ colorScheme });
+        await page.waitForTimeout(150);
+        await page.screenshot({ path: join(shots, `${name}-1440-${colorScheme}.png`) });
+      }
+      await page.emulateMedia({ colorScheme: "dark" });
+    };
+    await area.waitFor({ timeout: 15_000 });
+    const chatId = await chat.getByTestId("shell-v2-right-chat-to").getAttribute("data-target-id");
+    const defaultPlaceholder = await area.getAttribute("placeholder");
+
+    // The menu: verbs first with their usage, only at the start of the message; every row can be reached.
+    await area.pressSequentially("/");
+    const items = chat.getByTestId("composer-slash-item");
+    assert.deepEqual((await items.allInnerTexts()).slice(0, 4).map(x => x.trim().split(/\s/)[0]), ["/idea", "/log", "/council", "/spawn"]);
+    assert.match(await items.first().innerText(), /<text>.*Park an idea/s);
+    assert.ok(await items.count() > 8, "the verbs push nothing out");
+    await shoot("verb-menu");
+    await area.press("ArrowUp");
+    assert.ok(await items.last().evaluate(el => {
+      const r = el.getBoundingClientRect(), m = el.parentElement.getBoundingClientRect();
+      return el.getAttribute("aria-selected") === "true" && r.top >= m.top - 1 && r.bottom <= m.bottom + 1;
+    }), "the active row is scrolled into view");
+    await area.fill("");
+    await area.pressSequentially("see /");
+    assert.equal((await items.allInnerTexts()).includes("/idea"), false);
+
+    // A verb while the agent is mid-turn: handled, never queued or sent. A failure puts the text back.
+    await area.fill("/idea dark mode");
+    await area.press("Enter");
+    await error.waitFor();
+    assert.match(await error.innerText(), /inbox is down/);
+    assert.equal(await area.inputValue(), "/idea dark mode");
+    inboxDown = false;
+    await area.press("Enter");
+    await receipts.first().waitFor();
+    assert.equal(await receipts.first().innerText(), "parked 1 idea → Inbox");
+    assert.equal(await area.inputValue(), "");
+    assert.equal(await error.count(), 0);
+    assert.deepEqual(parked, ["dark mode"]);
+    assert.deepEqual(await sent(), []);
+    assert.equal(await page.evaluate(() => Object.keys(localStorage).some(k => /queue/i.test(k) && localStorage[k].includes("dark mode"))), false, "not queued");
+
+    // One-send recipient: shown, survives a failed send, then the chat is back on its own agent.
+    const other = "demo-lead-ui-bois";
+    await page.evaluate(id => globalThis.__arm.setOneChatRecipient(id), other);
+    assert.match(await armed.innerText(), /^To: /);
+    assert.match(await area.getAttribute("placeholder"), /^Message /);
+    await page.evaluate(() => { globalThis.__sendFails = true; });
+    await area.fill("ship the header");
+    await shoot("recipient");
+    await area.press("Enter");
+    await error.waitFor();
+    assert.equal(await area.inputValue(), "ship the header");
+    assert.equal(await armed.count(), 1, "still armed after a failure");
+    await page.evaluate(() => { globalThis.__sendFails = false; });
+    await chat.getByTestId("send-retry").click();
+    await armed.waitFor({ state: "detached" });
+    assert.deepEqual(await sent(), [[other, "ship the header"]]);
+    assert.match(await receipts.last().innerText(), /^Sent to .*ship the header$/);
+    assert.equal(await area.getAttribute("placeholder"), defaultPlaceholder);
+    await page.evaluate(id => globalThis.__setStatus(id, "idle"), chatId);
+    await area.fill("and you?");
+    await area.press("Enter");
+    await page.waitForFunction(() => globalThis.__sent.length === 2);
+    assert.equal((await sent())[1][0], chatId, "one send only");
+
+    // Reply chip: Esc and ✕ clear it, a verb leaves it, a send goes to its owner and nowhere else.
+    const arm = () => page.evaluate(() => globalThis.__arm.setOneChatChip({ label: "Answering: which header?", payload: { send: async text => { globalThis.__reply = text; } } }));
+    await arm();
+    await area.press("Escape");
+    assert.equal(await armed.count(), 0);
+    await arm();
+    await armed.getByRole("button").click();
+    assert.equal(await armed.count(), 0);
+    await arm();
+    await area.fill("/idea tabs");
+    await area.press("Enter");
+    await page.waitForFunction(() => document.querySelector("#shell-v2-overlord-chat textarea").value === "");
+    assert.equal(await armed.count(), 1);
+    await area.fill("the new one");
+    assert.equal(await area.getAttribute("aria-label"), "Answering: which header?");
+    await shoot("chip");
+    if (shots) {
+      for (const [width, height] of [[1920, 1080], [320, 720]]) {
+        await page.setViewportSize({ width, height });
+        await page.waitForTimeout(150);
+        await page.screenshot({ path: join(shots, `chip-${width}-dark.png`) });
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
+    await area.press("Enter");
+    await armed.waitFor({ state: "detached" });
+    assert.equal(await page.evaluate(() => globalThis.__reply), "the new one");
+    assert.equal((await sent()).length, 2);
+
+    // Every other composer: no verbs offered, none intercepted.
+    const { page: classic } = await open(`/?demo=1&agent=${other}`, "classic");
+    const box = classic.locator(".composer-row textarea").first();
+    await box.waitFor({ timeout: 15_000 });
+    await box.pressSequentially("/");
+    assert.equal((await classic.getByTestId("composer-slash-item").allInnerTexts()).some(x => /idea|council|spawn|log/.test(x)), false);
+    const before = parked.length;
+    await classic.evaluate(id => globalThis.__setStatus(id, "idle"), other);
+    await box.fill("/idea stays a message");
+    await box.press("Enter");
+    await classic.waitForFunction(() => globalThis.__sent?.length === 1);
+    assert.deepEqual(await classic.evaluate(() => globalThis.__sent), [[other, "/idea stays a message"]]);
+    assert.equal(parked.length, before);
+  });
+});
