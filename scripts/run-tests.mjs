@@ -25,6 +25,7 @@ import { DEFAULT_SUITE_GLOBS } from "./suite-globs.mjs";
 import { ensureTestLockDir } from "../cli/fifo-queue.mjs";
 import { readLock } from "../runner/lock.mjs";
 import { killTree, startOrphanGuard } from "./orphan-guard.mjs";
+import { dropGuardFindings } from "./test-drop-guard.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Forge 11-23: runner shells export TMPDIR=~/.vibesquad/tmp, and temp homes under ~/.vibesquad trip the real-home guard. Move it
@@ -176,7 +177,7 @@ watchdog = startWatchdog({ progressFile, rootPid: child.pid, idleMs: fileIdleMs,
 
 let finished = false;
 function finish(exitCode, signal, extra = {}) {
-  if (finished) return;
+  if (finished) return exitCode;
   finished = true;
   orphanGuard?.stop();
   let summary = {};
@@ -184,14 +185,23 @@ function finish(exitCode, signal, extra = {}) {
   watchdog.stop();
   rmSync(summaryFile, { force: true });
   rmSync(progressFile, { force: true });
-  const failingFiles = [...new Set([...(summary.failingFiles ?? []), ...watchdog.killed])].map((f) => path.relative(root, f).split(path.sep).join("/"));
+  const rel = (f) => path.relative(root, f).split(path.sep).join("/");
+  // idea-3462: a file that stopped partway (tests queued but never ended) or hit late async activity after its tests ended is a FAIL
+  // even when node exits 0; name it loudly. See scripts/test-summary-reporter.mjs.
+  const guard = dropGuardFindings(summary, rel);
+  const guardedExit = guard.files.length && !exitCode && !signal ? 1 : exitCode;
+  for (const m of guard.messages) { try { console.error(m); } catch {} }
+  const failingFiles = [...new Set([...(summary.failingFiles ?? []).map(rel), ...watchdog.killed.map(rel), ...guard.files])];
+  exitCode = guardedExit;
+  if (guard.dropped.length) extra = { ...extra, droppedFiles: guard.dropped };
   // A non-zero exit with no counted failure (missing file, bad flag, killed mid-run) is still a FAIL: readers treat
   // fail > 0 as the failure signal, so a null or 0 here would read as a pass.
   const failedRun = exitCode !== 0 || !!signal;
   const incomplete = failedRun && !(summary.fail > 0);
   const fail = incomplete ? Math.max(Number(summary.fail) || 0, 1) : summary.fail;
   finishSlot(paths, slot, { ...summary, fail, failingFiles, exitCode: exitCode ?? null, signal: signal ?? null, ...(incomplete ? { incomplete: true } : {}), ...extra });
+  return exitCode;
 }
-child.on("exit", (code, sig) => { finish(code, sig); process.exit(code ?? (sig ? 1 : 0)); });
+child.on("exit", (code, sig) => { const eff = finish(code, sig); process.exit(eff ?? (sig ? 1 : 0)); });
 for (const s of ["SIGINT", "SIGTERM"]) process.on(s, () => { child.kill(s); });
 process.on("exit", (code) => finish(code, null));
