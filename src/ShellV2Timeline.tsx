@@ -1,3 +1,4 @@
+import { WorkingSignal } from "./WorkingSignal";
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type DragEvent, type RefObject,
@@ -687,6 +688,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         {space.needsCount > 0 && <span className="tl-needs-count" title={space.needsYou.join("; ")}>{space.needsCount}</span>}</span>
       <span className="tl-space-meta">
         <span className="tl-space-activity" data-activity={activity.state}><i aria-hidden="true" />{activity.label}</span>
+        <WorkingSignal running={(space.buildingAgents?.length ?? 0) + (space.workingAgents?.length ?? 0)} testId="row-working-signal" />
         {!compact && <><span className="tl-health">{space.cards.map(card => <i key={card.id} data-status={card.blocked ? "blocked" : card.status} />)}</span>
           <small>{space.cards.filter(card => card.wave === "shipped").length}/{space.cards.length}</small></>}
       </span>
@@ -758,7 +760,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         aria-label={building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} building or reviewing`
           : working > 0 ? `${working} ${working === 1 ? "lead or Buddy" : "leads and Buddies"} working, nothing building` : "Nothing building · lanes idle"}
         title={building > 0 ? "Agents building or reviewing" : working > 0 ? "Leads and Buddies are working; nothing is building" : "Nothing building · lanes idle"}>
-        <i aria-hidden="true" /><strong>{building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} building` : working > 0 ? `${working} working` : "0 agents building · quiet"}</strong>
+        <i aria-hidden="true" /><strong>{building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} building` : working > 0 ? `${working} working` : (building + working > 0 ? `${building + working} running` : "0 agents building · quiet")}</strong>
       </span>
       <div className="tl-lenses" role="group" aria-label="Timeline filters">
         {TIMELINE_LENSES.map(item => {

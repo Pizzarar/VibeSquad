@@ -1,5 +1,6 @@
 // Timeline board screen (idea-3147 T2b, option A: one row per lane around a NOW line). Rendering only: the data comes from
 // buildTimelineBoard and the rules from timelineBoardLayout, so a three-column view can replace this file's body alone.
+import { WorkingSignal } from "./WorkingSignal";
 import { useEffect, useRef, useState } from "react";
 import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic";
 import { NO_LANE_ID } from "./timelineBoardLogic";
@@ -70,7 +71,7 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle }: {
     <FoldControl hidden={hidden} noAgent={noAgent} expanded={open.has(side)} noun={noun} onToggle={() => onToggle(side)} />;
   return <div className="tb-lane" data-lane={lane.laneId} data-urgent={needs || undefined} data-has-blocked={lane.blocked.length > 0 || lane.blockedMore > 0 || undefined}>
     <div className="tb-name" title={`${lane.name}${lane.laneId === NO_LANE_ID ? "" : ` · @${lane.laneId}`}${lane.hidden ? " · hidden lane" : ""}`}>
-      <b>{lane.name}</b>{lane.laneId !== NO_LANE_ID && <code>@{lane.laneId}</code>}
+      <WorkingSignal running={new Set(lane.active.flatMap(i => i.agentId ? [i.agentId] : [])).size} testId="board-row-working-signal" /><b>{lane.name}</b>{lane.laneId !== NO_LANE_ID && <code>@{lane.laneId}</code>}
       {lane.hidden ? <small>hidden lane</small> : !lane.inRoster && lane.laneId !== NO_LANE_ID && <small>not in roster</small>}
     </div>
     <div className="tb-left">

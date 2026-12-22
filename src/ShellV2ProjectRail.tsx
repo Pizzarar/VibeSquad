@@ -1,3 +1,4 @@
+import { WorkingSignal } from "./WorkingSignal";
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { migrateLastFolder, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { refreshTeams, SLEEP_FOLDER_NAME, snapshotTeams, type FolderDef } from "./teams";
@@ -258,6 +259,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
                 </span>}
             </span>
             <span className="shell-v2-rail-dot" />
+            <WorkingSignal running={state === "asleep" ? 0 : project.running} className="shell-v2-rail-working" testId="rail-working-signal" />
             {needsYou > 0 && <span className="shell-v2-rail-badge">{needsYou}</span>}
           </span>
           <span className="shell-v2-rail-name">{shortName}</span>

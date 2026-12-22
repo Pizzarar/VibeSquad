@@ -42,6 +42,7 @@ async function loadTimelineModule() {
     "./teams": moduleUrl("export const countsAsNeedsYou = member => !!member.attention, isHiddenLane = (_team, lane) => lane.hidden === true;"),
     "./userName": moduleUrl("export const useDeviceRole = () => 'owner', useLocalReadOnly = () => false;"),
     "./shellV2Timeline.css": empty,
+    "./WorkingSignal": moduleUrl("export const WorkingSignal = () => null;"),
   };
   const rewritten = code.replace(/from "([^"]+)"/g, (_match, id) => `from ${JSON.stringify(imports[id] ?? import.meta.resolve(id))}`)
     .replace(/import "([^"]+)";/g, (_match, id) => `import ${JSON.stringify(imports[id] ?? import.meta.resolve(id))};`);

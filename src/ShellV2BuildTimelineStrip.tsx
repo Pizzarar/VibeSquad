@@ -210,7 +210,7 @@ function modelFor(input: ModelInput, view: TeamView | undefined, decisions: read
       || (node.state === "queued" && ["Queued", "Ready"].includes(node.label))),
     shipped: shipped.reverse(),
     needs,
-    building: activeWorkLanes.size,
+    building: Math.max(activeWorkLanes.size, view?.running ?? 0),
     loading: !status,
   };
 }
