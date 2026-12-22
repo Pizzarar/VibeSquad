@@ -147,7 +147,7 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     await olderRow.getByTestId("decision-card-pin").waitFor();
 
     // B6: the Direction tab is gone from the cockpit; the queue lives on as Needs you cards, and the Decision Desk
-    // stays reachable through the rail's "All projects" link.
+    // stays reachable by URL (the rail's "All projects" is an in-rail scope switch).
     assert.equal(await page.locator("#station-tab-direction").count(), 0, "no Direction tab in the cockpit strip");
     assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0, "no Decide button in the cockpit header");
     const railCount = async n => needs.locator(".shell-v2-right-count").getByText(String(n), { exact: true }).waitFor();
@@ -155,7 +155,10 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     const usagePanel = page.getByTestId("shell-v2-station-panel").and(page.getByRole("region", { name: "Usage", exact: true }));
     await usagePanel.waitFor();
     assert.equal(await page.locator(".shell-v2-project-rail").getByRole("link", { name: /^Decide/ }).count(), 0, "no Decide link in the cockpit rail");
-    await needs.getByRole("link", { name: "All projects" }).click();
+    // C3: "All projects" is a scope switch inside the rail; the classic all-projects desk is reached by its own URL.
+    await needs.getByRole("button", { name: "All projects" }).click();
+    assert.equal(await page.getByTestId("boring-decision-desk").count(), 0, "All projects stays in the cockpit");
+    await page.goto(new URL("?view=decisions", page.url()).href);
     const panel = page.getByTestId("boring-decision-desk");
     await panel.waitFor();
     await panel.getByText(independent.ask, { exact: true }).waitFor();

@@ -95,7 +95,7 @@ test("C1 fix r3", { skip, timeout: 280_000 }, async t => {
       const full = await choice.evaluate(el => ({ h: el.getBoundingClientRect().height, clamp: getComputedStyle(el).webkitLineClamp, text: el.textContent }));
       assert.ok(full.h > folded + 4, `focused option grows past its three-line clamp (${folded} -> ${full.h})`);
       assert.equal(full.clamp, "none", "no line clamp on focus");
-      const link = page.locator('section[aria-label="Needs you"] > header > a', { hasText: "All projects" });
+      const link = page.locator('section[aria-label="Needs you"] > header > button', { hasText: "All projects" });
       assert.ok(await link.evaluate(el => el.scrollWidth <= el.clientWidth), "All projects label is not truncated");
     });
   });

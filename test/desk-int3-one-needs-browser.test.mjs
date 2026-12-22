@@ -56,7 +56,7 @@ for (const width of [1091, 1100, 1280]) {
   test(`"All projects" has no overflow at ${width}`, { skip, timeout: 90_000 }, async t => {
     await visit(t, { items: [ask("a1"), ask("a2")], width, height: 800 }, async page => {
       const section = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" });
-      const link = section.getByRole("link", { name: "All projects" });
+      const link = section.getByRole("button", { name: "All projects" });
       await link.waitFor();
       const r = await link.evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth, right: el.getBoundingClientRect().right, left: el.getBoundingClientRect().left, box: el.closest("section").getBoundingClientRect() }));
       assert.ok(r.sw <= r.cw + 1, `text clipped ${JSON.stringify(r)}`);
