@@ -49,9 +49,11 @@ export type UseAgentConfigArgs = {
   enabled?: boolean;
   /** One Chat: why a provider switch cannot start now (it runs at once there, with no dialog). */
   switchBlocked?: string | null;
+  /** One Chat: demo runs the real Lead handoff too. Elsewhere demo flips the provider in place. */
+  demoHandoff?: boolean;
 };
 
-export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, stagedSwitch, onStageSwitch, enabled = true, switchBlocked = null }: UseAgentConfigArgs) {
+export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, stagedSwitch, onStageSwitch, enabled = true, switchBlocked = null, demoHandoff = false }: UseAgentConfigArgs) {
   const profilesState = useProfiles();
   const agentLabels = (agent.labels ?? {}) as Record<string, string>;
   const laneId = agentLabels.lane || agentLabels.lead;
@@ -160,8 +162,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
         ...agentLabels,
         ...(nextProfile ? { profile: nextProfile } : {}),
       };
-      // A Lead with a successor route takes it in demo too, so demo shows the real handoff.
-      if (DEMO && !(kindOf(agent) === "lead" && onSuccessor)) {
+      if (DEMO && !(demoHandoff && kindOf(agent) === "lead" && onSuccessor)) {
         upsertLocalAgent({
           ...agent,
           provider: target.provider,

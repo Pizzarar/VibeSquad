@@ -318,7 +318,14 @@ test("One Chat composer: Switching… locks Send, failure offers Retry, settle r
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "classic")',
       routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
     });
+    const classicPicker = classic.getByTestId("drawer-provider-select").first();
+    const was = await classicPicker.inputValue();
     await classic.getByTestId("drawer-switch-provider-btn").first().click();
+    await classic.waitForFunction(v => document.querySelector('[data-testid="drawer-provider-select"]').value !== v, was);
+    assert.equal(await classic.getByRole("dialog").count(), 0, "L1: Classic's demo one-click switch stays in place");
+    await classicPicker.selectOption(was);
+    await classic.locator(".composer-row textarea").first().fill("over to you");
+    await classic.locator(".composer-row button", { hasText: /^(Send|Queue)$/ }).first().click();
     const dialog = classic.getByRole("dialog", { name: /SPAWN SUCCESSOR/ });
     await dialog.waitFor();
     await dialog.getByRole("button", { name: /^Spawn ord/ }).click();
