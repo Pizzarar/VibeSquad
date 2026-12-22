@@ -23,9 +23,9 @@ const { getDraft, setDraft } = await import("../src/drafts.ts");
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const src = (f) => readFileSync(resolve(ROOT, "src", f), "utf8");
 
-function fakeDom({ withChat, visible = true, flash = false }) {
+function fakeDom({ withChat, visible = true, flash = false, value = "/idea " }) {
   const focused = [];
-  const box = { dataset: {}, value: "/idea ", sel: null, setSelectionRange(a, z) { this.sel = [a, z]; }, offsetParent: visible ? {} : null, focus: () => focused.push(true), getBoundingClientRect: () => ({ top: 10, bottom: 50 }) };
+  const box = { dataset: {}, value, sel: null, setSelectionRange(a, z) { this.sel = [a, z]; }, offsetParent: visible ? {} : null, focus: () => focused.push(true), getBoundingClientRect: () => ({ top: 10, bottom: 50 }) };
   globalThis.__box = box;
   const panel = {
     querySelector: (sel) => (sel === ".composer textarea" ? box : sel === "[data-target-id]" ? { dataset: { targetId: "ovl-1" } } : null),
@@ -46,7 +46,7 @@ test("empty Park with a One Chat composer on screen prefills /idea and focuses i
 
 test("an existing One Chat draft is kept, not overwritten", () => {
   setDraft("ovl-1:draft", "half a thought");
-  fakeDom({ withChat: true });
+  fakeDom({ withChat: true, value: "half a thought" });
   assert.equal(draftIdeaInOneChat(), true);
   assert.equal(getDraft("ovl-1:draft"), "half a thought");
 });
@@ -68,7 +68,7 @@ test("fold flag off: empty Park has no host", () => {
 
 test("existing One Chat draft: focus gets a brief flash marker", () => {
   setDraft("ovl-1:draft", "half a thought");
-  const focused = fakeDom({ withChat: true, flash: true });
+  const focused = fakeDom({ withChat: true, flash: true, value: "half a thought" });
   assert.equal(draftIdeaInOneChat(), true);
   assert.equal(focused.length, 1);
   assert.equal(globalThis.__box.dataset.parkFlash, "1");
@@ -100,7 +100,7 @@ test("Park button: visible label, action-matching accessible name, focusable whe
   assert.ok(!/data-testid="boring-composer-park-btn"[^>]*\sdisabled=/.test(bar));
   const comp = src("Composer.tsx");
   assert.match(comp, /"Park: draft an idea" : "Park in Inbox"/);
-  assert.match(comp, /Draft an idea/);
+  assert.match(comp, /label: parkEmpty \? "📥 Draft an idea" : "📥 Park in Inbox"/);
 });
 
 test("caret lands after `/idea ` so typing appends (own composer and One Chat)", () => {
@@ -109,10 +109,18 @@ test("caret lands after `/idea ` so typing appends (own composer and One Chat)",
   assert.deepEqual(own.sel, [6, 6]);
   const chat = mk(); focusAtEnd(chat);
   assert.deepEqual(chat.sel, [6, 6]);
+});
+
+test("One Chat caret waits for React to commit the value (box starts empty, fills later)", async () => {
   setDraft("ovl-1:draft", "");
-  fakeDom({ withChat: true });
-  draftIdeaInOneChat();
-  assert.deepEqual(globalThis.__box.sel, [6, 6]);
+  const focused = fakeDom({ withChat: true, value: "" });
+  const box = globalThis.__box;
+  assert.equal(draftIdeaInOneChat(), true);
+  assert.equal(box.sel, null, "must not place the caret on a stale empty value");
+  box.value = "/idea "; // the commit
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual(box.sel, [6, 6]);
+  assert.ok(focused.length >= 1, "focused early so keystrokes land");
 });
 
 test("Park flash ring survives the Normal-mode outline:none !important", () => {
