@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { workingSignalState, type RunnerLink } from "./workingSignal";
+import { workingSignalState, liveProjectState, type RunnerLink } from "./workingSignal";
 import { DEMO } from "./paseo";
 import { getRunnerLink, onRunnerLinkChange } from "./runnerBridge";
 import "./workingSignal.css";
@@ -17,6 +17,12 @@ const read = () => typeof window !== "undefined" && !!window.matchMedia && windo
 export function useRunnerLink(): RunnerLink {
   const link = useSyncExternalStore(onRunnerLinkChange, getRunnerLink, () => "unknown" as RunnerLink);
   return DEMO ? "up" : link;
+}
+
+/** Project state word ("building" etc.) that never claims live work while the runner link is not up. */
+export function LiveProjectState({ state, className, testId }: { state: "asleep" | "on hold" | "building" | "idle"; className?: string; testId?: string }) {
+  const live = liveProjectState(useRunnerLink(), state);
+  return <span className={className} data-state={live.state} data-testid={testId}>{live.text}</span>;
 }
 
 export function useWorkingSignal(running: number | null | undefined) {

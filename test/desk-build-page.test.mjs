@@ -98,7 +98,10 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.ok(await timeline.getByTestId("shell-v2-build-node-active").count() >= 1);
     assert.ok(await overview.locator(".shell-v2-build-slices li").count() >= 3);
     assert.equal(await page.getByTestId("shell-v2-build-presence").getAttribute("data-quiet"), null);
-    assert.match(await page.getByTestId("shell-v2-build-presence").innerText(), /[1-9]\d* building/);
+    // Intent: never "0 building" while agents run. Copy is "N agents running · M lanes building" (or either half alone).
+    const presenceText = await page.getByTestId("shell-v2-build-presence").innerText();
+    assert.match(presenceText, /[1-9]\d* (?:agents? running|lanes? building)/);
+    assert.doesNotMatch(presenceText, /\b0 building|lanes idle/);
 
     const needs = page.getByTestId("shell-v2-build-needs");
     await needs.waitFor();

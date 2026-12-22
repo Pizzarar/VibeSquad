@@ -412,3 +412,6 @@ html[data-vibe="boring"] .shell-v2-rail-plus-menu button:hover { background: var
 html[data-vibe="boring"] .shell-v2-rail-plus-menu button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .shell-v2-rail-plus-foot { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--rail-line); }
 .shell-v2-rail-plus-foot p { margin: 4px 10px 2px; color: var(--rail-muted); font-size: 11.5px; }
+
+/* Cached "building" with the runner link not up: no mint dot, only a hollow marker (last known). */
+.shell-v2-project-rail button[data-state="stale"] .shell-v2-rail-dot { background: transparent; box-shadow: inset 0 0 0 1px var(--rail-muted); }

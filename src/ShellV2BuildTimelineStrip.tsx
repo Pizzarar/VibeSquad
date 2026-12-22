@@ -7,7 +7,7 @@ import { RIGHT_STACK_DECISION_LIMIT, rightStackDecisions } from "./shellV2RightS
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 import { railRowId, revealRailNeedsYou } from "./shellV2CockpitNeeds";
-import { runningCopy, liveRunning, lastKnownCopy, type RunnerLink } from "./workingSignal";
+import { runningCopy, liveRunning, liveClaim, lastKnownCopy, type RunnerLink } from "./workingSignal";
 import { useRunnerLink } from "./WorkingSignal";
 import { UtilityIcon } from "./utilityIcons";
 
@@ -280,7 +280,8 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
   const tiles = flowTiles(model.nodes);
   const link = useRunnerLink();
   const runningNow = liveRunning(model.running, link);
-  const lanesBuilding = model.building;
+  const lanesClaim = liveClaim(link, model.building);
+  const lanesBuilding = lanesClaim.n;
   const stale = link !== "up";
   useEffect(() => {
     const flow = flowRef.current;
@@ -308,7 +309,7 @@ export function ShellV2BuildTimelineStrip({ model, onRefresh, onOpenLane, onOpen
           data-offline={stale || undefined}
           data-testid="shell-v2-build-presence" role="status" aria-live="polite">
           <span className="shell-v2-build-presence-dot" aria-hidden="true" />
-          <strong>{model.loading ? "Build status unavailable" : stale ? lastKnownCopy(link, lanesBuilding) : runningCopy(lanesBuilding, runningNow)}</strong>
+          <strong>{model.loading ? "Build status unavailable" : stale ? lastKnownCopy(link, lanesClaim.lastKnown) : runningCopy(lanesBuilding, runningNow)}</strong>
           {!model.loading && !stale && lanesBuilding + runningNow > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
         </div>
         {gatedCount > 0 && <button type="button" className="shell-v2-build-gated-chip" onClick={onOpenDecide}>

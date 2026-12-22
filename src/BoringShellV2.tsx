@@ -1,4 +1,4 @@
-import { WorkingSignal } from "./WorkingSignal";
+import { WorkingSignal, LiveProjectState } from "./WorkingSignal";
 import { filterAwakeViews } from "./boringFolders";
 import type { FeedEntry } from "./demo";
 import { useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
@@ -385,7 +385,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
       </span>
       {cockpit && <>
         <span className="shell-v2-sub">Wave {waveNumber ?? "—"}</span>
-        {railProject && <span className="shell-v2-project-state" data-state={railProject.state}>{railProject.state}</span>}
+        {railProject && <LiveProjectState className="shell-v2-project-state" state={railProject.state} />}
         {railProject && railProject.state !== "asleep" && <WorkingSignal running={railProject.running} labelled testId="header-working-signal" />}
       </>}
     </div>
