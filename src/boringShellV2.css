@@ -541,6 +541,9 @@ html[data-vibe="boring"] .station-spend-tokens::before { content: "· "; }
 /* U4 desktop workspace */
 html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace) { overflow-y: auto; }
 html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace) > * { flex-shrink: 0; }
+/* idea-3424: while the answer-notice strip is up (last child of this main), the workspace gives up its 500px floor so the
+   strip stays in view at the bottom instead of scrolling below it. Gone again once the owner closes the notices. */
+html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace):has(> .boring-decision-notice-dock) > .shell-v2-workspace { flex-shrink: 1; min-height: 0; }
 html[data-vibe="boring"] .shell-v2-center { container: shell-v2-center / size; }
 html[data-vibe="boring"] .shell-v2-center .home-columns[data-workspace] { grid-template-columns: minmax(0, 1fr); }
 html[data-vibe="boring"] .shell-v2-center .drawer > .composer { max-height: 40cqh; overflow-y: auto; }

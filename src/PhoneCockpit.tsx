@@ -424,8 +424,6 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
     <div className="phone-cockpit" ref={cockpitRef} data-testid="phone-cockpit" data-surface={shown} data-vibe={vibe} data-android={isAndroidUserAgent() ? "true" : undefined}>
       <PhoneUsageView />
       {attention.observers}
-      {/* idea-3424: answer notices (sent after Decide closed, no longer open) need a host on the phone too */}
-      <AnswerNoticeDock />
       <header className="phone-bar" ref={barRef}>
         <button
           type="button"
@@ -678,6 +676,8 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
             onOpen={id => { onSquad(id); pick("overlord"); }} />}
         </div>
       </div>
+      {/* idea-3424: answer notices (sent after Decide closed, no longer open), in flow above the bottom tabs */}
+      <AnswerNoticeDock />
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
         <ShellV2PhoneTabs active={activeTab === "Direction" ? "Needs" : activeTab} onPick={pickShellTab} needsCount={attention.total} />

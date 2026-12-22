@@ -1762,6 +1762,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           </div>
         )}
         </>)}
+        {/* idea-3424: answer notices with no answer surface mounted, in flow at the bottom of the centre column */}
+        {shellV2 && <DecisionDesk.AnswerNoticeDock />}
       </main>}
       {children}
     </div>

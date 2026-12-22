@@ -58,30 +58,53 @@ async function noOverflow(page, label) {
     assert.ok(box.left >= 0 && box.right <= (await page.evaluate(() => window.innerWidth)), `${label}: a notice leaves the screen`);
   }
 }
-/** The dock never covers an input, the chat composer (and its Send buttons) or the phone tabs; it stays left of the
- *  right rail, inside the screen, and its height is capped (the list scrolls). */
+/** The dock is an in-flow strip: it never covers an input, the chat composer (and its Send buttons), the phone tabs or the
+ *  right rail; it stays inside the screen, its height is capped (the list scrolls), and the first notice with its Close
+ *  is fully on screen. */
 async function dockClear(page, label) {
   const m = await page.evaluate(() => {
     const box = e => { if (!e || !e.getClientRects().length) return null; const r = e.getBoundingClientRect(); return r.width && r.height ? r.toJSON() : null; };
     const dock = document.querySelector('[data-testid="answer-notice-dock"]');
-    const obstacles = [...document.querySelectorAll('footer.composer, textarea, input:not([type="hidden"]), [contenteditable="true"], nav.shell-v2-phone-tabs')]
+    const obstacles = [...document.querySelectorAll('footer.composer, textarea, input:not([type="hidden"]), [contenteditable="true"], nav.shell-v2-phone-tabs, [data-testid="shell-v2-right-stack"]')]
       .filter(e => !dock?.contains(e)).map(e => ({ what: e.tagName + "." + e.className, box: box(e) })).filter(o => o.box);
     const cs = dock ? getComputedStyle(dock) : null;
-    return { dock: box(dock), rail: box(document.querySelector('[data-testid="shell-v2-right-stack"]')), obstacles, vw: innerWidth, vh: innerHeight,
+    const first = dock?.querySelector("li");
+    return { dock: box(dock), first: box(first), close: box(first?.querySelector("button")), obstacles, vw: innerWidth, vh: innerHeight,
+      rem: parseFloat(getComputedStyle(document.documentElement).fontSize), position: cs?.position,
       scrollH: dock?.scrollHeight ?? 0, clientH: dock?.clientHeight ?? 0, overflowY: cs?.overflowY, composers: obstacles.filter(o => o.what.startsWith("FOOTER")).length };
   });
   assert.ok(m.dock, `${label}: the dock is shown`);
   assert.ok(m.composers > 0, `${label}: a chat composer is on screen to check against`);
+  assert.ok(m.position !== "fixed" && m.position !== "absolute" && m.position !== "sticky", `${label}: the dock is in the page flow (position ${m.position})`);
   const d = m.dock;
   for (const o of m.obstacles) {
     const hit = d.left < o.box.right && o.box.left < d.right && d.top < o.box.bottom && o.box.top < d.bottom;
     assert.ok(!hit, `${label}: the dock covers ${o.what} ${JSON.stringify(o.box)} (dock ${JSON.stringify(d)})`);
   }
-  if (m.rail) assert.ok(d.right <= m.rail.left, `${label}: the dock reaches into the right rail`);
-  assert.ok(d.left >= 0 && d.right <= m.vw && d.top >= 0 && d.bottom <= m.vh, `${label}: the dock leaves the screen`);
-  assert.ok(d.height <= m.vh * 0.4 + 1, `${label}: the dock height is capped`);
+  assert.ok(d.left >= 0 && d.right <= m.vw && d.top >= 0 && d.bottom <= m.vh, `${label}: the dock leaves the screen ${JSON.stringify(d)}`);
+  assert.ok(d.height <= Math.max(m.vh * 0.4, 10 * m.rem) + 1, `${label}: the dock height is capped (${d.height})`);
+  assert.ok(m.first && m.close, `${label}: the first notice and its Close are shown`);
+  for (const [what, b] of [["first notice", m.first], ["its Close", m.close]]) {
+    assert.ok(b.top >= d.top - 0.5 && b.bottom <= d.bottom + 0.5 && b.bottom <= m.vh, `${label}: ${what} is cut off ${JSON.stringify(b)} (dock ${JSON.stringify(d)})`);
+  }
   if (m.scrollH > m.clientH + 1) assert.equal(m.overflowY, "auto", `${label}: a capped dock scrolls`);
   return m;
+}
+/** Send one answer from the Decision Desk, then leave it during the undo window: the shell's dock shows the Sent notice. */
+async function sendAndLeave(page, id, text) {
+  await typeAnswer(page, id, text);
+  await keyboardSend(page);
+  await waitActive(page, "boring-decision-undo-btn", 3000);
+  await page.getByRole("button", { name: "Home", exact: true }).first().click();
+  await page.waitForFunction(() => !location.search.includes("view=decisions"), null, { timeout: 5000 });
+  const notice = page.locator(`[data-testid="answer-notice-sent:${id}"]`);
+  await notice.waitFor({ timeout: 5000 });
+  return notice;
+}
+/** From Home, open the project's cockpit (in-app, so the in-memory notices survive). */
+async function openCockpit(page) {
+  await page.getByRole("button", { name: /^VibeSquad, / }).first().click();
+  await page.locator('[data-testid="shell-v2-cockpit-grid"]').waitFor({ timeout: 8000 });
 }
 async function shots(page, name, { dock = false } = {}) {
   for (const width of [320, 1440, 1920]) {
@@ -133,13 +156,7 @@ test("Undo returns focus to Send, and nothing is sent", { skip, timeout: 120_000
 const LONG = "Overview, with the release notes folded under it and the credits after them, so the owner can read the whole change list without opening a second tab or scrolling the rail";
 test("leaving Decide during the countdown sends once and the Sent notice stays on screen, clear of the chat composer", { skip, timeout: 120_000 }, async t => {
   await visit(t, [ask("a3", "Name the overview tab?")], async (page, state) => {
-    await typeAnswer(page, "a3", LONG);
-    await keyboardSend(page);
-    await waitActive(page, "boring-decision-undo-btn", 3000);
-    await page.getByRole("button", { name: "Home", exact: true }).first().click();
-    await page.waitForFunction(() => !location.search.includes("view=decisions"), null, { timeout: 5000 });
-    const notice = page.locator('[data-testid="answer-notice-sent:a3"]');
-    await notice.waitFor({ timeout: 5000 });
+    const notice = await sendAndLeave(page, "a3", LONG);
     assert.match(await notice.innerText(), /Sent 1 answer: Name the overview tab\? · reply "Overview, with the release notes/);
     assert.equal(state.posts.length, 1, "sent exactly once");
     await page.waitForTimeout(5600);
@@ -148,14 +165,14 @@ test("leaving Decide during the countdown sends once and the Sent notice stays o
     const lines = await notice.locator(".boring-decision-notice-text").evaluate(e => Math.round(e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight)));
     assert.ok(lines >= 3, `the long notice wraps to 3+ lines (got ${lines})`);
     await shots(page, "sent-after-close", { dock: true });
-    // The right rail minimized: the dock follows its new edge and still clears the composer.
+    // The right rail minimized: the strip keeps its place and still clears the composer.
     await page.setViewportSize({ width: 1440, height: 900 });
     const minimize = page.getByRole("button", { name: /^Minimize chat/ }).first();
-    if (await minimize.count()) {
+    assert.equal(await minimize.count(), 1, "the chat rail can be minimized here");
+    {
       await minimize.click();
-      await page.waitForTimeout(1300);
-      const m = await dockClear(page, "rail minimized @1440");
-      if (m.rail) assert.ok(m.dock.right <= m.rail.left);
+      await page.waitForTimeout(150);
+      await dockClear(page, "rail minimized @1440");
       if (SHOTS) await page.screenshot({ path: join(SHOTS, "sent-after-close-1440-light-rail-minimized.png") });
     }
     await notice.getByRole("button", { name: /^Close/ }).click();
@@ -218,5 +235,53 @@ test("three notices stack in the dock, capped and scrolling, clear of the compos
     assert.equal(await dock.locator("li").count(), 3);
     await shots(page, "dock-stacked", { dock: true });
     assert.equal(state.posts.length, 0);
+  });
+});
+
+test("cockpit: the dock clears the chat rail at its default width and after the rail is dragged wider or narrower", { skip, timeout: 120_000 }, async t => {
+  await visit(t, [ask("c1", "Name the overview tab?")], async (page, state) => {
+    await sendAndLeave(page, "c1", LONG);
+    await openCockpit(page);
+    await page.getByTestId("answer-notice-dock").waitFor({ timeout: 5000 });
+    await noOverflow(page, "cockpit @1440");
+    await dockClear(page, "cockpit default rail @1440");
+    const splitter = page.getByRole("separator", { name: "Overlord chat width" });
+    await splitter.waitFor({ timeout: 5000 });
+    for (const dx of [-240, 360]) {
+      const before = Number(await splitter.getAttribute("aria-valuenow"));
+      const h = await splitter.boundingBox();
+      await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(h.x + h.width / 2 + dx / 2, h.y + h.height / 2, { steps: 4 });
+      await page.mouse.move(h.x + h.width / 2 + dx, h.y + h.height / 2, { steps: 4 });
+      await page.mouse.up();
+      await page.waitForFunction(b => Number(document.querySelector('[aria-label="Overlord chat width"]')?.getAttribute("aria-valuenow")) !== b, before, { timeout: 3000 });
+      const after = Number(await splitter.getAttribute("aria-valuenow"));
+      assert.notEqual(after, before, `the drag by ${dx}px changed the rail width`);
+      await page.waitForTimeout(100);
+      await noOverflow(page, `cockpit rail ${after}px`);
+      await dockClear(page, `cockpit rail dragged to ${after}px @1440`);
+      if (SHOTS) await page.screenshot({ path: join(SHOTS, `cockpit-rail-${dx < 0 ? "wide" : "narrow"}-1440-light.png`) });
+    }
+    assert.equal(state.posts.length, 1);
+  });
+});
+
+test("short window (1440x500): the full first notice and its Close stay on screen, in the plain shell and the cockpit", { skip, timeout: 120_000 }, async t => {
+  await visit(t, [ask("s1", "Name the overview tab?")], async (page, state) => {
+    await sendAndLeave(page, "s1", LONG);
+    await page.setViewportSize({ width: 1440, height: 500 });
+    await page.waitForTimeout(150);
+    await noOverflow(page, "short @1440x500");
+    await dockClear(page, "short plain shell @1440x500");
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, "short-1440x500-plain.png") });
+    await openCockpit(page);
+    await page.waitForTimeout(150);
+    await noOverflow(page, "short cockpit @1440x500");
+    await dockClear(page, "short cockpit @1440x500");
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, "short-1440x500-cockpit.png") });
+    await page.locator('[data-testid="answer-notice-sent:s1"]').getByRole("button", { name: /^Close/ }).click();
+    await page.getByTestId("answer-notice-dock").waitFor({ state: "detached", timeout: 3000 });
+    assert.equal(state.posts.length, 1);
   });
 });

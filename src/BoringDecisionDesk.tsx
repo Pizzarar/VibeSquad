@@ -1,7 +1,7 @@
 import { ContextChip } from "./ContextChip";
 import { openContextAnswer } from "./chatContext";
 import { messageSource } from "./contextChipLogic";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
 import { cardTypeLabel } from "./inboxCardType";
@@ -1895,89 +1895,19 @@ export function AnswerNoticeList({ token, className = "boring-decision-notices" 
   return <AnswerNoticeItems notices={notices} className={className} testId="answer-notices" />;
 }
 
-/** What the dock must never cover: text inputs and the chat composer (with its Send buttons), and the phone's bottom tabs. */
-const DOCK_OBSTACLES = 'footer.composer, textarea, input:not([type="hidden"]), [contenteditable="true"], nav.shell-v2-phone-tabs';
-const DOCK_GAP = 8;
-const DOCK_MAX_WIDTH = 420;
-type Box = { left: number; top: number; right: number; bottom: number };
-const visibleBox = (el: Element | null): Box | null => {
-  if (!el || el.getClientRects().length === 0) return null;
-  const r = el.getBoundingClientRect();
-  return r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, right: r.right, bottom: r.bottom } : null;
-};
-const overlaps = (a: Box, b: Box) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-
 /**
- * Place the dock over the bottom of the centre column: its right edge stops short of the right rail (whatever its width,
- * resized or minimized), then it lifts above any input, composer or bottom tab bar it would cover. Its height is capped
- * to the room left, and the list scrolls inside it. Returns the box it took.
+ * The shell's fallback: when no answer surface is mounted (the Decide panel just closed), the notices show here. It is a
+ * plain strip in the page flow (bottom of the centre column on desktop, above the bottom tabs on the phone), so it takes
+ * its own space: it covers nothing and nothing can squeeze it to zero. Its height is capped by CSS and the list scrolls.
  */
-export function placeNoticeDock(dock: HTMLElement): Box {
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
-  const main = visibleBox(document.querySelector('[data-testid="boring-main"]'));
-  const rail = visibleBox(document.querySelector('[data-testid="shell-v2-right-stack"]'));
-  const minLeft = Math.max(DOCK_GAP, main ? main.left + DOCK_GAP : DOCK_GAP);
-  let right = Math.min(vw - DOCK_GAP, main ? main.right - DOCK_GAP : vw - DOCK_GAP);
-  if (rail && rail.left > minLeft + 160) right = Math.min(right, rail.left - DOCK_GAP);
-  const width = Math.max(0, Math.min(DOCK_MAX_WIDTH, right - minLeft));
-  const left = right - width;
-  const topLimit = main ? main.top + DOCK_GAP : DOCK_GAP;
-  let bottom = Math.min(vh - DOCK_GAP, main ? main.bottom - DOCK_GAP : vh - DOCK_GAP);
-  dock.style.left = `${left}px`;
-  dock.style.width = `${width}px`;
-  dock.style.right = "auto";
-  dock.style.maxHeight = "";
-  const natural = Math.min(dock.scrollHeight, Math.round(vh * 0.4));
-  const obstacles = [...document.querySelectorAll(DOCK_OBSTACLES)]
-    .filter((el) => !dock.contains(el))
-    .map(visibleBox)
-    .filter((b): b is Box => b !== null);
-  // Lift above whatever it would cover; a few passes settle stacked obstacles (a composer above the tab bar).
-  for (let pass = 0; pass < 6; pass++) {
-    const height = Math.max(0, Math.min(natural, bottom - topLimit));
-    const box = { left, right: left + width, top: bottom - height, bottom };
-    const hit = obstacles.filter((o) => overlaps(box, o));
-    if (hit.length === 0) break;
-    bottom = Math.min(...hit.map((o) => o.top)) - DOCK_GAP;
-  }
-  const height = Math.max(0, Math.min(natural, bottom - topLimit));
-  dock.style.top = `${bottom - height}px`;
-  dock.style.bottom = "auto";
-  dock.style.maxHeight = `${height}px`;
-  return { left, right: left + width, top: bottom - height, bottom };
-}
-
-/** The shell's fallback: when no answer surface is mounted (the Decide panel just closed), the notices show here. */
 export function AnswerNoticeDock() {
   const notices = useAnswerNotices();
   const hosted = useHasNoticeHost();
-  const ref = useRef<HTMLDivElement>(null);
-  const shown = !hosted && notices.length > 0;
-  useLayoutEffect(() => {
-    const dock = ref.current;
-    if (!shown || !dock || typeof window === "undefined") return;
-    let frame = 0;
-    const place = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => placeNoticeDock(dock)); };
-    placeNoticeDock(dock);
-    // Re-place when the rail is resized or minimized, the composer grows, the window resizes or the list changes.
-    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(place) : null;
-    const watch = () => {
-      ro?.disconnect();
-      for (const el of [dock, document.querySelector('[data-testid="shell-v2-right-stack"]'), document.querySelector('[data-testid="boring-main"]'),
-        ...document.querySelectorAll("footer.composer, nav.shell-v2-phone-tabs")]) if (el) ro?.observe(el);
-    };
-    watch();
-    window.addEventListener("resize", place);
-    // Panels mount and unmount without resizing anything we observe: re-check about once a second while shown.
-    const tick = window.setInterval(() => { watch(); place(); }, 1000);
-    return () => { cancelAnimationFrame(frame); ro?.disconnect(); window.removeEventListener("resize", place); window.clearInterval(tick); };
-  }, [shown, notices]);
-  if (!shown) return null;
+  if (hosted || notices.length === 0) return null;
   return (
-    <div ref={ref} className="boring-decision-notice-dock" data-testid="answer-notice-dock">
+    <section className="boring-decision-notice-dock" data-testid="answer-notice-dock" aria-label="Answer notices">
       <AnswerNoticeItems notices={notices} className="boring-decision-notices" testId="answer-notices" />
-    </div>
+    </section>
   );
 }
 

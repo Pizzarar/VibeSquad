@@ -448,7 +448,6 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   if (cockpit && project) return <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
     onDirectionOpened={directionOpened} openAttention={openAttention} renderCockpit={(tabs, station, stationId) => <>
     {attention.observers}
-    <AnswerNoticeDock />
     {frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
@@ -457,11 +456,12 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
         status={feed.status} error={feed.error} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
         onRefresh={() => { pending.refresh(); feed.refresh(); }}
         more={<ShellV2NeedsMore queue={direction} onOpen={openAttention} />} />
+      {/* idea-3424: answer notices with no answer surface mounted; in flow under the grid, so they cover nothing */}
+      <AnswerNoticeDock />
     </main>
   </>} />;
 
   return <>{attention.observers}
-    <AnswerNoticeDock />
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} /></div>}
     {frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
     onDirectionOpened={directionOpened} openAttention={openAttention} />)}{track}{right}{navigate}</>;
