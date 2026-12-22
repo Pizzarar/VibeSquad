@@ -10,7 +10,7 @@ const teams = ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]
 const live = 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
 
 async function queueSummaryCount(panel) {
-  const summary = panel.getByText(/^\d+ items? in Direction queue$/);
+  const summary = panel.getByText(/^\d+ chat-only items?$/);
   return await summary.count() ? Number((await summary.first().textContent()).match(/^\d+/)[0]) : 0;
 }
 
@@ -84,8 +84,10 @@ test("Done recently ignores malformed log payloads and renders valid entries", {
       ],
     });
     const done = page.getByTestId("boring-recent-done-toggle");
-    await done.click({ timeout: 5000 });
-    await page.getByText(entry.text, { exact: true }).waitFor();
+    // With 0 asks the Needs-you column is folded away (hidden), so the list is read from the DOM, not clicked on screen.
+    await done.waitFor({ state: "attached" });
+    await done.evaluate(button => button.click());
+    await page.getByText(entry.text, { exact: true }).waitFor({ state: "attached" });
     assert.equal(await page.getByTestId("root-error").count(), 0);
   });
 });
@@ -117,7 +119,7 @@ test("station strip offers scroll controls at 1280 and 700px", { timeout: 60_000
   });
 });
 
-test("phone Decide matches desktop and Try retries into an empty state", { timeout: 60_000, skip }, async t => {
+test("phone Needs you matches desktop and Try retries into an empty state", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let digestFails = true;
     let useDemoDecisions = true;
@@ -142,10 +144,10 @@ test("phone Decide matches desktop and Try retries into an empty state", { timeo
     const count = await desktop.textContent();
     await page.setViewportSize({ width: 320, height: 780 });
     const phone = page.getByTestId("phone-cockpit");
-    const decide = phone.getByRole("tab", { name: /Decide/ });
+    const decide = phone.getByRole("tab", { name: /Needs you/ });
     assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), count);
     await decide.click();
-    const panel = phone.getByRole("tabpanel", { name: /Decide/ });
+    const panel = phone.getByRole("tabpanel", { name: /Needs you/ });
     for (const [kind, ask] of [
       ["yesno", "Make Decision Desk the default Normal landing page?"],
       ["answer", "Which default timeout (ms) should idle worker health checks use?"],
@@ -168,13 +170,13 @@ test("phone Decide matches desktop and Try retries into an empty state", { timeo
     await loaded;
     await decide.click();
     // Demo agents still need attention, so the empty decision list gives way to the Direction-queue summary (BoringDecisionDesk queueSummary, ecdcbbb5/435646b4).
-    await panel.getByText(/^\d+ items? in Direction queue$/).waitFor();
+    await panel.getByText(/^\d+ chat-only items?$/).waitFor();
     assert.equal(await panel.locator("[data-row-type]").count(), 0);
     assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), String(await queueSummaryCount(panel)));
   });
 });
 
-test("phone Decide badge counts action decisions, other decisions, and pending proposals", { timeout: 60_000, skip }, async t => {
+test("phone Needs you badge counts action decisions, other decisions, and pending proposals", { timeout: 60_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "vibesquad";
     const decisions = [
@@ -201,9 +203,9 @@ test("phone Decide badge counts action decisions, other decisions, and pending p
       ],
     });
     const phone = page.getByTestId("phone-cockpit");
-    const decide = phone.getByRole("tab", { name: /Decide/ });
+    const decide = phone.getByRole("tab", { name: /Needs you/ });
     await decide.click();
-    const panel = phone.getByRole("tabpanel", { name: /Decide/ });
+    const panel = phone.getByRole("tabpanel", { name: /Needs you/ });
     await panel.locator('[data-row-type="action"]').getByText(decisions[0].ask, { exact: true }).waitFor();
     await panel.locator('[data-row-type="yesno"]').getByText(decisions[1].ask, { exact: true }).waitFor();
     const proposals = panel.getByTestId("boring-proposals-waiting-row");

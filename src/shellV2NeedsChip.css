@@ -1,0 +1,42 @@
+.shell-v2-needs-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 2px 10px;
+  border: 1px solid var(--border-strong, currentColor);
+  border-radius: 999px;
+  background: var(--surface-1, transparent);
+  color: var(--text-2, inherit);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+}
+button.shell-v2-needs-chip { cursor: pointer; border-color: var(--st-attn, #ffc46c); color: var(--text-1, inherit); }
+button.shell-v2-needs-chip:hover { background: color-mix(in srgb, var(--st-attn, #ffc46c) 16%, var(--surface-1, transparent)); }
+.shell-v2-needs-chip[data-empty] { opacity: 0.7; }
+.shell-v2-needs-chip-hidden { color: var(--st-attn, #ffc46c); font-weight: 600; }
+.shell-v2-right-more { margin-block-start: 6px; }
+.shell-v2-right-more > button { font: inherit; font-size: 12px; background: none; border: 0; color: var(--text-2, inherit); cursor: pointer; padding: 4px 2px; }
+.shell-v2-right-more-body { max-height: 46vh; overflow: auto; margin-block-start: 4px; }
+.shell-v2-center-chip { margin-inline-start: 10px; font-weight: 400; }
+html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace[data-no-needs] {
+  grid-template-columns: minmax(0, 1fr) clamp(190px, 22%, 320px);
+}
+html[data-vibe="boring"] .shell-v2-workspace[data-no-needs] > .shell-v2-column[hidden] { display: none; }
+html[data-vibe="boring"] .shell-v2-workspace[data-no-needs] > .shell-v2-station-panel { grid-area: 1 / 1 / 2 / -1; }
+.shell-v2-column-header:has(> .shell-v2-center-chip) { display: flex; align-items: baseline; }
+.shell-v2-column-header > .shell-v2-center-chip { margin-inline-start: 0; }
+/* "Decisions ·" never breaks mid-word in a narrow rail: the summary beside it wraps instead. */
+.shell-v2-right-more-body .boring-decision-sub { flex-wrap: wrap; gap: 2px 6px; }
+.shell-v2-right-more-body .boring-decision-sub-label { white-space: nowrap; flex: none; }
+/* M1/M2: with More open the Needs you panel takes the room (the transcript floor drops to the open-decision one) and More scrolls on its own,
+   so the filter pills and Done recently are never pushed under the chat panel. */
+@media (min-width: 1091px) {
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] > section[aria-label="Needs you"] { flex: 1 1 auto; min-height: 0; overflow: hidden; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] > section[aria-label="Needs you"] > .shell-v2-right-disclosure-body:not([hidden]) { flex: none; max-height: 96px; min-height: 0; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] > section[aria-label="Needs you"] > .shell-v2-right-more-body { flex: 1 1 0; min-height: 150px; max-height: none; overflow: auto; overscroll-behavior: contain; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] .shell-v2-right-chat .timeline { min-height: 120px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) { min-height: 244px; }
+  .shell-v2-cockpit-grid .shell-v2-right-panels[data-more-open] .shell-v2-right-prompts { display: none; }
+}

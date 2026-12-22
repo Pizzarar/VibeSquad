@@ -210,7 +210,8 @@ test("F1 source contracts: BoringAde passes allViews+folders, CSS scoped to .bor
   assert.match(ade, /const decideCount = shellV2 \? decideBadgeCount\(publishedAttention, shellProject\?\.id \?\? null, localDecideCount\) : localDecideCount/);
   assert.match(ade, /attentionCount=\{decideCount\}/);
   assert.match(ade, /const awakeViews = filterAwakeViews\(allViews, folders\);/);
-  assert.match(ade, /attention={<BoringInbox views=\{awakeViews\} rows=\{shownDecisionProject \? withoutDecisionAskers\(decisionScope\.visibleItems\) : portfolioAttention\}/);
+  assert.match(ade, /const inboxRows = shownDecisionProject \? withoutDecisionAskers\(decisionScope.visibleItems\) : portfolioAttention;/);
+  assert.match(ade, /attention={<BoringInbox views=\{awakeViews\} rows=\{inboxRows\}/);
   assert.match(ade, /<BoringDecisionDesk views=\{allViews\} scope=\{decisionScope\}/);
   assert.match(dd, /export const DECISION_LEANS_OPT_IN = true;/);
   assert.match(dd, /data-testid="boring-decision-pills"/);

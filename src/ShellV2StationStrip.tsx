@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { bustUrl } from "./boringBusts";
 import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
@@ -7,7 +7,7 @@ import { ShellV2DirectionQueue, type useDirectionQueue } from "./ShellV2Directio
 import { ShellV2StationFrame } from "./ShellV2StationFrame";
 import { stationTabs, type StationTab } from "./stations/catalog";
 import { getStations } from "./stations";
-import { clearStationOrder, moveLeft, moveRight, moveToIndex, readStationOrder, reconcileStationOrder, reset, writeStationOrder } from "./shellV2StationOrder";
+import { clearStationOrder, cockpitDefaultOrder, moveToIndex, moveWithin, splitCockpitOrder, readStationOrder, reconcileStationOrder, reset, writeStationOrder } from "./shellV2StationOrder";
 import "./stations/builtins";
 import "./shellV2Stations.css";
 
@@ -20,7 +20,7 @@ const subscribeCompact = (onChange: () => void) => {
   return () => query.removeEventListener("change", onChange);
 };
 const readCompactOnServer = () => false;
-const defaultStationOrder = stationTabs.map(item => item.id);
+const catalogOrder = stationTabs.map(item => item.id);
 const stationIconKeys = new Set(["home", "decide", "try", "conference", "search", "projects", "timeline"]);
 const stationIconAliases: Record<string, string> = { direction: "decide" };
 
@@ -50,20 +50,27 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   directionRequested: boolean;
   onDirectionOpened: () => void;
   openAttention: (row: NeedsYouRow) => void;
-  renderCockpit?: (controls: ReactNode, station: ReactNode) => ReactNode;
+  renderCockpit?: (controls: ReactNode, station: ReactNode, stationId: string) => ReactNode;
 }) {
   const strip = useRef<HTMLElement>(null);
   const disclosure = useRef<HTMLDetailsElement>(null);
   const narrow = useSyncExternalStore(subscribeCompact, readCompact, readCompactOnServer);
   const cockpit = !!renderCockpit;
   const collapsed = cockpit && narrow;
+  const defaultStationOrder = cockpit ? cockpitDefaultOrder(catalogOrder) : catalogOrder;
   const [order, setOrder] = useState<string[]>(() => readStationOrder(defaultStationOrder));
   const [reordering, setReordering] = useState(false);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState("");
-  const orderedIds = reconcileStationOrder(order, defaultStationOrder);
+  // Cockpit: the right rail's Needs you is the only place to see or answer asks, so there is no Direction tab or panel.
+  const orderedIds = reconcileStationOrder(order, defaultStationOrder).filter(id => !(cockpit && id === "direction"));
   const orderedTabs = orderedIds.map(id => stationTabs.find(item => item.id === id)!).filter(Boolean);
+  const groups = cockpit ? splitCockpitOrder(orderedIds) : { primary: orderedIds, more: [] as string[] };
+  const tabsOf = (ids: string[]) => ids.map(id => orderedTabs.find(item => item.id === id)!).filter(Boolean);
+  const primaryTabs = tabsOf(groups.primary);
+  const moreTabs = tabsOf(groups.more);
+  const moreRef = useRef<HTMLDetailsElement>(null);
 
   const [edges, setEdges] = useState({ left: false, right: false });
   const updateEdges = useCallback(() => {
@@ -98,10 +105,10 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const [selection, setSelection] = useState<{ id: string; routeId: string | null }>();
   if (selection && selection.routeId !== routeId) setSelection(undefined);
   useLayoutEffect(() => {
-    if (!directionRequested || !direction.canDecide) return;
+    if (!directionRequested || !direction.canDecide || cockpit) return;
     setSelection({ id: "direction", routeId });
     onDirectionOpened();
-  }, [directionRequested, direction.canDecide, routeId, onDirectionOpened]);
+  }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit]);
   const [host, setHost] = useState<Element | null>(null);
   const selected = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
   const tab = orderedTabs.find(item => item.id === selected) ?? stationTabs[0];
@@ -126,11 +133,19 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   }, [open, cockpit]);
 
   useLayoutEffect(() => {
-    if (!open && !collapsed) return;
+    if (!open && !collapsed && !cockpit) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
       if (event.target instanceof Element && event.target.closest(".shell-v2-cockpit-menu[open]")) return;
+      const more = moreRef.current;
+      if (more?.open) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        more.open = false;
+        more.querySelector("summary")?.focus();
+        return;
+      }
       const details = disclosure.current;
       if (!details?.open && !open) return;
       event.preventDefault();
@@ -146,7 +161,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, routeId, focusTab, collapsed]);
+  }, [open, routeId, focusTab, collapsed, cockpit]);
 
   const commitOrder = (next: string[]) => {
     setOrder(next);
@@ -157,68 +172,84 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     setOrderNotice(clearStationOrder() ? "" : "Station order reset for this session only; browser storage is unavailable.");
   };
 
-  const controls = <div className="shell-v2-station-scroll">
+  const renderTab = (item: StationTab, index: number, group: StationTab[], ids: string[]) => {
+    const next = item.id !== "try" && item.id !== "direction" && !stations.some(entry => entry.id === item.id);
+    return <div key={item.id} className="shell-v2-station-tab" style={stationAccent(item.id)} data-station-id={item.id}
+      data-drop-target={dropTarget === item.id ? "true" : undefined}
+      onDragOver={event => {
+        if (!draggedId || draggedId === item.id) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        setDropTarget(item.id);
+      }}
+      onDrop={event => {
+        event.preventDefault();
+        const source = draggedId ?? event.dataTransfer.getData("application/x-vibesquad-station");
+        if (source && source !== item.id) commitOrder(moveToIndex(orderedIds, source, orderedIds.indexOf(item.id)));
+        setDraggedId(null);
+        setDropTarget(null);
+      }}>
+      <button type="button" id={`station-tab-${item.id}`} aria-pressed={tab.id === item.id}
+        aria-label={next ? `${item.label}, Next` : undefined} title={item.forLine} draggable
+        onDragStart={event => {
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("application/x-vibesquad-station", item.id);
+          event.dataTransfer.setData("text/plain", item.id);
+          setDraggedId(item.id);
+        }}
+        onDragEnd={() => { setDraggedId(null); setDropTarget(null); }}
+        onClick={() => {
+          setSelection({ id: item.id, routeId });
+          const details = disclosure.current;
+          if (moreRef.current) moreRef.current.open = false;
+          if (details) {
+            details.open = false;
+            details.querySelector("summary")?.focus();
+          }
+        }}>
+        <StationArt item={item} />
+        {item.label}
+        {item.id === "direction" && direction.count > 0 && <span className="shell-v2-decide-count" aria-label={`${direction.count} open in this project’s Direction queue`} title="Part of Decide that belongs to this project">{direction.count}</span>}
+        {next && <i aria-hidden="true" />}
+      </button>
+      {reordering && <span className="shell-v2-station-move">
+        <button type="button" aria-label={`Move ${item.label} left`} disabled={index === 0}
+          onClick={() => commitOrder(moveWithin(orderedIds, ids, item.id, -1))}>◀</button>
+        <button type="button" aria-label={`Move ${item.label} right`} disabled={index === group.length - 1}
+          onClick={() => commitOrder(moveWithin(orderedIds, ids, item.id, 1))}>▶</button>
+      </span>}
+    </div>;
+  };
+  const moreActive = moreTabs.some(item => item.id === tab.id);
+  // Arrow keys walk every visible station button plus the More summary, in DOM order.
+  const walkStrip = (event: ReactKeyboardEvent<HTMLElement>) => {
+    const root = event.currentTarget.closest<HTMLElement>(".shell-v2-station-scroll");
+    const target = event.target as HTMLElement;
+    if (!root || !target.matches("button[id^='station-tab-'], summary.shell-v2-station-more-summary")) return;
+    const stops = [...root.querySelectorAll<HTMLElement>(".shell-v2-station-strip button[id^='station-tab-'], summary.shell-v2-station-more-summary, .shell-v2-station-more-menu button[id^='station-tab-']")]
+      .filter(node => node.getClientRects().length > 0);
+    const index = stops.indexOf(target);
+    if (index < 0) return;
+    const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+    const count = stops.length;
+    const next = step ? (index + step + count) % count : event.key === "Home" ? 0 : event.key === "End" ? count - 1 : -1;
+    if (next < 0) return;
+    event.preventDefault();
+    stops[next].focus();
+  };
+
+  const controls = <div className="shell-v2-station-scroll" data-more={cockpit ? "true" : undefined} onKeyDown={walkStrip}>
       <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations left"
         disabled={!edges.left} onClick={() => scrollStations(-1)}>‹</button>
-      <nav ref={strip} onScroll={updateEdges} className="shell-v2-station-strip" aria-label="Cockpit stations" data-testid="shell-v2-station-strip"
-        onKeyDown={event => {
-          const index = orderedTabs.findIndex(item => `station-tab-${item.id}` === (event.target as HTMLElement).id);
-          if (index < 0) return;
-          const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
-          const count = orderedTabs.length;
-          const next = step ? (index + step + count) % count : event.key === "Home" ? 0 : event.key === "End" ? count - 1 : -1;
-          if (next < 0) return;
-          event.preventDefault();
-          focusTab(orderedTabs[next].id);
-        }}>
-        {orderedTabs.map((item, index) => {
-          const next = item.id !== "try" && item.id !== "direction" && !stations.some(entry => entry.id === item.id);
-          return <div key={item.id} className="shell-v2-station-tab" style={stationAccent(item.id)} data-station-id={item.id}
-            data-drop-target={dropTarget === item.id ? "true" : undefined}
-            onDragOver={event => {
-              if (!draggedId || draggedId === item.id) return;
-              event.preventDefault();
-              event.dataTransfer.dropEffect = "move";
-              setDropTarget(item.id);
-            }}
-            onDrop={event => {
-              event.preventDefault();
-              const source = draggedId ?? event.dataTransfer.getData("application/x-vibesquad-station");
-              if (source && source !== item.id) commitOrder(moveToIndex(orderedIds, source, index));
-              setDraggedId(null);
-              setDropTarget(null);
-            }}>
-            <button type="button" id={`station-tab-${item.id}`} aria-pressed={tab.id === item.id}
-              aria-label={next ? `${item.label}, Next` : undefined} title={item.forLine} draggable
-              onDragStart={event => {
-                event.dataTransfer.effectAllowed = "move";
-                event.dataTransfer.setData("application/x-vibesquad-station", item.id);
-                event.dataTransfer.setData("text/plain", item.id);
-                setDraggedId(item.id);
-              }}
-              onDragEnd={() => { setDraggedId(null); setDropTarget(null); }}
-              onClick={() => {
-                setSelection({ id: item.id, routeId });
-                const details = disclosure.current;
-                if (details) {
-                  details.open = false;
-                  details.querySelector("summary")?.focus();
-                }
-              }}>
-              <StationArt item={item} />
-              {item.label}
-              {item.id === "direction" && direction.count > 0 && <span className="shell-v2-decide-count" aria-label={`${direction.count} open in this project’s Direction queue`} title="Part of Decide that belongs to this project">{direction.count}</span>}
-              {next && <i aria-hidden="true" />}
-            </button>
-            {reordering && <span className="shell-v2-station-move">
-              <button type="button" aria-label={`Move ${item.label} left`} disabled={index === 0}
-                onClick={() => commitOrder(moveLeft(orderedIds, item.id))}>◀</button>
-              <button type="button" aria-label={`Move ${item.label} right`} disabled={index === orderedTabs.length - 1}
-                onClick={() => commitOrder(moveRight(orderedIds, item.id))}>▶</button>
-            </span>}
-          </div>;
-        })}
+      <nav ref={strip} onScroll={updateEdges} className="shell-v2-station-strip" aria-label="Cockpit stations" data-testid="shell-v2-station-strip">
+        {primaryTabs.map((item, index) => renderTab(item, index, primaryTabs, groups.primary))}
       </nav>
+      {cockpit && <details ref={moreRef} className="shell-v2-station-more" data-active={moreActive || undefined}>
+        <summary className="shell-v2-station-more-summary" aria-label="More stations">More ▾</summary>
+        <div className="shell-v2-station-more-menu" role="group" aria-label="More stations">
+          {moreTabs.map((item, index) => renderTab(item, index, moreTabs, groups.more))}
+        </div>
+      </details>}
       <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations right"
         disabled={!edges.right} onClick={() => scrollStations(1)}>›</button>
       <div className="shell-v2-station-order-actions" role="group" aria-label="Station order">
@@ -233,7 +264,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       </div>
     </div>;
   const stripContent = collapsed ? <details ref={disclosure} className="shell-v2-cockpit-stations" onToggle={updateEdges}>
-    <summary>Stations{direction.count > 0 && <span className="shell-v2-decide-count" title={`${direction.count} open in this project's Direction queue (part of Decide)`}>{direction.count} in Direction</span>}</summary>{controls}
+    <summary>Stations</summary>{controls}
   </details> : controls;
   const panel = tab.id === "direction" ? (
     <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" aria-labelledby="station-tab-direction">
@@ -244,11 +275,11 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     </section>
   ) : open ? <ShellV2StationFrame
     key={JSON.stringify([project?.id, tab.id, routeId])} tab={tab} station={station}
-    project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner}
+    project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner} hideTitle={cockpit}
     screenId={tab.id === route?.kind ? route?.screenId : undefined}
     artifactId={tab.id === route?.kind ? route?.artifactId : undefined} /> : null;
 
-  return renderCockpit ? renderCockpit(stripContent, panel) : <>
+  return renderCockpit ? renderCockpit(stripContent, panel, tab.id) : <>
     {stripContent}
     {panel && host?.isConnected && createPortal(panel, host)}
   </>;

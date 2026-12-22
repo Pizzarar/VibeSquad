@@ -77,6 +77,13 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     // The pinned spot is the context that Ask Overlord drops into the One Chat draft.
     assert.equal(await panel.getAttribute("data-looking-at"), "Concept: coming later");
     assert.equal(await panel.getByRole("button", { name: /Send hit|Looks wrong|Tell Bugs/ }).count(), 0);
+    const ask = panel.getByRole("button", { name: "Ask Overlord", exact: true });
+    await ask.click();
+    const draft = page.locator("#shell-v2-overlord-chat .composer textarea");
+    await draft.waitFor();
+    const text = await draft.inputValue();
+    assert.match(text, /Station: .+/);
+    assert.match(text, /Looking at: Concept: coming later/);
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "detached" });
     const tryTab = strip.getByRole("button", { name: "Try", exact: true });
@@ -130,11 +137,17 @@ test("project cockpit stations replace the Build workspace beneath the station s
     assert.equal(await tryTab.getAttribute("aria-pressed"), "true");
     assert.ok((await strip.boundingBox()).y < (await center.boundingBox()).y, "Station tabs appear above the workspace");
 
+    const moreMenu = page.locator("details.shell-v2-station-more");
     for (const name of ["Storybook", "Blueprint", "Darkroom", "Wireframe", "Conference", "Inbox", "Gallery", "Squad"]) {
-      const tab = strip.getByRole("button", { name, exact: true });
+      // Inbox and Squad live behind More; open it, and choosing a station closes it again.
+      const behindMore = name === "Inbox" || name === "Squad";
+      if (behindMore) await moreMenu.locator("summary").click();
+      const tab = (behindMore ? moreMenu : strip).getByRole("button", { name, exact: true });
       await tab.click();
+      if (behindMore) assert.equal(await moreMenu.evaluate(node => node.open), false);
+      const pressed = behindMore ? moreMenu.locator("button[id^='station-tab-']", { hasText: name }) : tab;
       await panel.locator(".shell-v2-station-header").getByText("Live", { exact: true }).waitFor();
-      assert.equal(await tab.getAttribute("aria-pressed"), "true");
+      assert.equal(await pressed.getAttribute("aria-pressed"), "true");
       assert.equal(await overview.count(), 0);
       assert.equal(await timeline.count(), 0);
       assert.deepEqual(await panel.boundingBox(), await center.boundingBox(), name + " fills the center column");
@@ -169,7 +182,8 @@ test("registered Release station renders display-only: no send/ask/hit controls 
     await strip.waitFor();
     await page.waitForLoadState("networkidle");
     const before = logGets.length; // the shell itself may read the feed; the station must add exactly one GET
-    await strip.getByRole("button", { name: "Release", exact: true }).click();
+    await page.locator("details.shell-v2-station-more > summary").click();
+    await page.locator("details.shell-v2-station-more").getByRole("button", { name: "Release", exact: true }).click();
     const panel = page.getByTestId("shell-v2-station-panel");
     await panel.getByTestId("release-station").waitFor();
     for (const name of ["Ask Overlord", "Send to lane", "Send hit", "Pin a hit"]) {

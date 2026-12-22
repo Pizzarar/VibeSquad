@@ -32,6 +32,10 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) {
   grid-template-columns: 66px var(--cockpit-track-width, clamp(218px, 16vw, 304px)) 12px minmax(0, 1fr) 12px var(--cockpit-chat-width, max(260px, 22vw));
   grid-template-rows: minmax(0, 1fr);
 }
+/* B5: Timeline station has no Promise track column; the width goes to the center. */
+html[data-vibe="boring"] .shell-v2-cockpit-grid[data-no-track]:not([data-build]) {
+  grid-template-columns: 66px minmax(0, 1fr) 12px var(--cockpit-chat-width, max(260px, 22vw));
+}
 html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] {
   grid-template-columns: 66px minmax(0, 1fr) 12px var(--cockpit-chat-width, max(260px, 22vw));
   grid-template-rows: 140px minmax(0, 1fr);
@@ -123,6 +127,13 @@ html[data-vibe="boring"] .shell-v2-build-status-actions {
   background: currentColor;
   box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 18%, transparent);
 }
+/* Link down or no snapshot: a warning, never the green "building" look. */
+.shell-v2-build-presence[data-warn] {
+  border-color: var(--build-gated);
+  background: color-mix(in srgb, var(--build-gated) 13%, var(--surface-1));
+  color: var(--build-gated);
+}
+.shell-v2-build-flow > li[data-stale] { --build-tone: var(--text-3); }
 .shell-v2-build-presence[data-quiet] {
   min-height: 36px;
   border: 2px solid var(--build-quiet);
@@ -212,6 +223,8 @@ html[data-vibe="boring"] .shell-v2-build-status-actions {
 .shell-v2-build-node-lane { color: var(--build-tone); font-size: 10px; font-weight: 700; }
 .shell-v2-build-node-copy strong { margin-block-start: 3px; font-size: 12px; }
 .shell-v2-build-node-state { color: var(--build-tone); font-size: 10px; font-weight: 700; }
+/* Gated is state text, not a tag: no weight, fill or border, so it never reads as the retired gated pill. */
+.shell-v2-build-flow > li[data-state="gated"] .shell-v2-build-node-state { font-weight: 400; background: none; border: 0; padding: 0; border-radius: 0; text-transform: none; }
 .shell-v2-build-flow-empty {
   display: flex;
   align-items: center;
@@ -504,3 +517,6 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
   .shell-v2-build-flow > li { flex-basis: 210px; }
   .shell-v2-build-flow button { min-height: 48px; }
 }
+
+.shell-v2-exploring-head { all: unset; cursor: pointer; font: inherit; color: inherit; }
+.shell-v2-exploring-head:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }

@@ -75,7 +75,7 @@ html[data-vibe="boring"] .shell-v2-decide-body .boring-decision-bar:has(.boring-
 
 .shell-v2-phone-tabs {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, .75fr) minmax(0, 1.35fr) minmax(0, 1.2fr) minmax(0, 1.1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) minmax(0, 1.5fr) minmax(0, 1.2fr);
   flex: none;
   padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   border-top: 1px solid var(--border, var(--line));

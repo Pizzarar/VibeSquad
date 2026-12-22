@@ -18,6 +18,8 @@ import { test } from "node:test";
 // rules do not count).
 const JS_ONLY = new Set([
   // add a class here only if code reads it (querySelector / state flag) and it is never styled
+  "shell-v2-right-need-open", // focus target in ShellV2RightStack (querySelector); the button is styled by is-lean
+  "shell-v2-station-more-summary", // keyboard-nav hook in ShellV2StationStrip (matches/querySelector)
 ]);
 
 const SRC = new URL("../src/", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");

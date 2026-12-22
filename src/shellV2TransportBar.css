@@ -262,6 +262,7 @@ html[data-vibe="boring"] .shell-v2-project-avatar .team-emblem { display: inline
 }
 .shell-v2-project-state::first-letter { text-transform: uppercase; }
 .shell-v2-project-state[data-state="building"] { color: var(--st-ok); background: var(--st-run-bg); }
+.shell-v2-project-state[data-warn] { color: var(--st-attn); background: var(--st-attn-bg); border: 1px solid currentColor; }
 .shell-v2-project-state[data-state="on hold"] { color: var(--st-attn); background: var(--st-attn-bg); }
 
 .shell-v2-header[data-cockpit] :is(.shell-v2-transport-bar, .shell-v2-transport-metrics) { gap: 12px; }
@@ -308,7 +309,13 @@ html[data-vibe="boring"] .shell-v2-header[data-cockpit] [role="switch"] {
   gap: 2px !important;
   font-size: var(--t-small);
 }
-.shell-v2-exposure .exposed-network-banner > span { font-size: 0; }
+/* Painted chip text must clear AA (4.5:1) in both themes: a deep fill with white text, not the pastel title-bar gradient. */
+.shell-v2-exposure .exposed-network-banner,
+html[data-theme="light"] .shell-v2-exposure .exposed-network-banner {
+  background: #8f1250 !important;
+  color: #fff !important;
+}
+.shell-v2-exposure .exposed-network-banner > span { font-size: 0; color: #fff; }
 .shell-v2-exposure .exposed-network-banner > span::before { content: "LAN exposed" / ""; font-size: var(--t-small); }
 html[data-vibe="boring"] .shell-v2-frame .shell-v2-exposure button {
   min-width: 24px;

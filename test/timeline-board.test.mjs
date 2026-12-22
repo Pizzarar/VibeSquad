@@ -259,3 +259,11 @@ test("parked, held and blocked belong under Blocked with their reason in the cur
   assert.equal(get("h-future").waitsOn, "owner");
   assert.equal(get("p-future").waitsOn, "other");
 });
+
+test("a stale attempt never pulses the old lane: the agent now runs in another lane (M4)", () => {
+  const v = view([{ lane: L("old") }, { lane: L("new"), members: [member(agent("mover"))] }]);
+  const b = run(status({ work: [w("k-old", "old", "active", { dispatch: { attempts: [{ profile: "Implement", agentId: "mover" }] } })] }), [v]);
+  const old = byLane(b, "old"), now = byLane(b, "new");
+  assert.deepEqual(old.active.map(i => [i.agentId, i.noConfirmedAgent]), [[undefined, true]]);
+  assert.deepEqual(now.active.map(i => i.agentId), ["mover"]);
+});

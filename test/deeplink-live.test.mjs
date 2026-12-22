@@ -99,6 +99,10 @@ test("R5-1/R6-1: a deep link to an agent that sorts last in a 50-agent snapshot 
 
   streams[0].open();
   await frame();
+  // The HTTP stream opening is not runner confirmation: only the backend's own "connected" event sets conn.
+  assert.equal(paseo.getPaseoState().conn, "connecting", "an open stream alone is not connected");
+  streams[0].msg({ kind: "connected" });
+  await frame();
   const up = paseo.getPaseoState();
   assert.equal(up.conn, "connected");
   assert.equal(up.rosterLoaded, false, "connected is not loaded: no agent snapshot yet");

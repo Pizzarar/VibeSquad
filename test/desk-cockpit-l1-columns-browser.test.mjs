@@ -169,3 +169,18 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
     }
   });
 });
+
+test("B5: Timeline station has no Promise track or splitter and the center takes the width; other stations keep the track", { skip: browserSkipReason({ pw, exe }), timeout: 120_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const timeline = await open(t, openPage, baseUrl, "/?team=vibesquad&focus=1&agent=station%3Atimeline", { width: 1440, height: 900 });
+    assert.equal(await timeline.getByTestId("shell-v2-track").count(), 0, "no Promise track on Timeline");
+    assert.equal(await timeline.getByRole("separator", { name: "Track width" }).count(), 0, "no track splitter on Timeline");
+    const tw = await widths(timeline);
+    assert.equal(tw.track, 0);
+    assert.ok(tw.center > tw.grid * 0.6, `center gets the width back: ${tw.center} of ${tw.grid}`);
+    assert.equal(tw.overflow, false);
+    const usage = await open(t, openPage, baseUrl, stationUrl, { width: 1440, height: 900 });
+    assert.equal(await usage.getByTestId("shell-v2-track").count(), 1, "other stations keep the track");
+    assert.equal(await usage.getByRole("separator", { name: "Track width" }).count(), 1);
+  });
+});

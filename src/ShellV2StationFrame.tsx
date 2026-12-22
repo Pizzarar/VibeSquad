@@ -13,7 +13,7 @@ import { getDeviceRole, getLocalReadOnly, useLocalReadOnly } from "./userName";
 
 const pending = new Set<string>();
 
-export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner }: {
+export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner, hideTitle }: {
   tab: StationTab;
   station?: StationDescriptor;
   project: string;
@@ -21,6 +21,8 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   screenId?: string;
   artifactId?: string;
   owner: boolean;
+  /** Cockpit: the strip already names the station, so the panel header drops its own title. */
+  hideTitle?: boolean;
 }) {
   const view = useStationProject(project);
   const [pin, setPin] = useState(false);
@@ -38,6 +40,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   });
   const Body = station?.Body;
   const label = station?.label ?? tab.label;
+  const forLine = station?.forLine ?? tab.forLine;
   const lookingAt = tag || (screenId ? `Screen ${screenId}` : artifactId ? `Mock ${artifactId}` : label);
   const displayOnly = Boolean(station?.readOnly);
   const canSend = !displayOnly && owner && !readOnly && !DEMO;
@@ -73,7 +76,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
     <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" data-looking-at={lookingAt} aria-labelledby={`station-tab-${tab.id}`}>
       <header className="shell-v2-station-header">
         <img src={bustUrl(tab.role)} alt="" width={24} height={24} title={agentName || undefined} />
-        <strong>{label}</strong>
+        {!hideTitle && <strong>{label}</strong>}
         {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
         <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>
         <span className="shell-v2-station-badge">{projectName}</span>
@@ -81,11 +84,13 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
           <button type="button" aria-pressed={pin} onClick={() => { setPin(!pin); setMenu(false); }}>
             {pin ? "Click what’s wrong" : "Pin a hit"}
           </button>
-          <button type="button" disabled={unavailable || !overlord} title="Add this to the Overlord chat draft. Nothing is sent."
+          <button type="button" title="Add this to the right-side chat draft. Nothing is sent."
             onClick={() => {
               setMenu(false);
-              if (!overlord) return;
-              prefillOverlordChat(overlord.agent.id, `Project: ${projectName}\nStation: ${label}\nLooking at: ${lookingAt}\n`);
+              // The One Chat is the only chat: its current recipient (the Overlord, or the lead it falls back to) takes the draft.
+              const id = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId ?? overlord?.agent.id;
+              if (!id) { setResult({ text: "No chat is open to add this to.", error: true }); return; }
+              prefillOverlordChat(id, `Project: ${projectName}\nStation: ${label}\nLooking at: ${lookingAt}\n`);
               setResult({ text: "Added to the Overlord chat draft. Nothing was sent." });
             }}>Ask Overlord</button>
           <button type="button" aria-expanded={menu} disabled={!canSend} onClick={() => { setMenu(!menu); setPin(false); }}>
@@ -102,7 +107,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
           }}>{lane}</button>)}
       </div>}
       {!displayOnly && pin && <div className="shell-v2-station-for">Click what looks wrong, then Ask Overlord.</div>}
-      {Body && <p className="shell-v2-station-for">{station?.forLine ?? tab.forLine}</p>}
+      {Body && forLine && <p className="shell-v2-station-for">{forLine}</p>}
       <div className="shell-v2-station-body" data-pinning={pin || undefined} onClickCapture={event => {
         if (!pin || !(event.target instanceof Element)) return;
         event.preventDefault();

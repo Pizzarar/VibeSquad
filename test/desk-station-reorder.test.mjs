@@ -7,17 +7,22 @@ import { stationTabs } from "../src/stations/catalog.ts";
 import {
   STATION_ORDER_STORAGE_KEY,
   clearStationOrder,
+  cockpitDefaultOrder,
   moveLeft,
   moveRight,
   moveToIndex,
   readStationOrder,
   reconcileStationOrder,
   reset,
+  splitCockpitOrder,
   writeStationOrder,
 } from "../src/shellV2StationOrder.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
-const DEFAULT_ORDER = stationTabs.map(tab => tab.id);
+// The cockpit strip: nine primary stations, the rest behind More.
+const FULL_ORDER = cockpitDefaultOrder(stationTabs.map(tab => tab.id));
+const { primary: DEFAULT_ORDER, more: MORE_ORDER } = splitCockpitOrder(FULL_ORDER);
+const swapped = (order, a, b) => order.map(id => id === a ? b : id === b ? a : id);
 const screenshots = process.env.VS_TEST_STATION_REORDER_SHOTS;
 if (screenshots) mkdirSync(screenshots, { recursive: true });
 
@@ -92,6 +97,9 @@ async function checkComfortableBar(page, theme) {
   const tabHeight = await strip.locator("#station-tab-try").evaluate(node => node.getBoundingClientRect().height);
   assert.ok(tabHeight >= 36, `comfortable station hit target, got ${tabHeight}`);
   assert.equal(await strip.locator(":scope > .shell-v2-station-tab").count(), DEFAULT_ORDER.length);
+  // Exactly one Try, Conference and Usage in the whole cockpit strip DOM (primary row + More menu).
+  for (const id of ["try", "conference", "usage"]) assert.equal(await page.locator(`.shell-v2-station-scroll #station-tab-${id}`).count(), 1, `one ${id} tab`);
+  assert.equal(await page.locator(".shell-v2-station-scroll button[id^='station-tab-']").count(), FULL_ORDER.length);
   const visibleIcon = strip.locator(`#station-tab-try .shell-v2-station-icon-${theme}`);
   const hiddenIcon = strip.locator(`#station-tab-try .shell-v2-station-icon-${theme === "dark" ? "light" : "dark"}`);
   assert.equal(await visibleIcon.isVisible(), true);
@@ -124,20 +132,30 @@ test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons
       if (screenshots) await page.screenshot({ path: join(screenshots, `stations-${theme}-normal-2560x1369.png`), animations: "disabled" });
 
       await page.getByRole("button", { name: "Reorder", exact: true }).click();
-      assert.equal(await strip.getByRole("button", { name: "Move Direction queue left", exact: true }).isVisible(), true);
-      assert.equal(await strip.getByRole("button", { name: "Move Try left", exact: true }).isDisabled(), true);
-      assert.equal(await strip.getByRole("button", { name: "Move Squad right", exact: true }).isDisabled(), true);
+      assert.equal(await strip.getByRole("button", { name: "Move Usage left", exact: true }).isVisible(), true);
+      assert.equal(await strip.getByRole("button", { name: "Move Timeline left", exact: true }).isDisabled(), true);
+      const more = page.locator("details.shell-v2-station-more");
+      await more.locator("summary").click();
+      assert.deepEqual(await more.locator(".shell-v2-station-tab").evaluateAll(nodes => nodes.map(node => node.dataset.stationId)), MORE_ORDER);
+      assert.equal(await more.getByRole("button", { name: "Move Dial Room right", exact: true }).isDisabled(), true);
+      assert.equal(await more.getByRole("button", { name: "Move Release left", exact: true }).isDisabled(), true);
+      await more.getByRole("button", { name: "Move Release right", exact: true }).click();
+      const moreMoved = swapped(FULL_ORDER, "release", "playtest");
+      assert.deepEqual(await storedOrder(page), moreMoved, "reorder works inside More");
+      await more.getByRole("button", { name: "Move Release left", exact: true }).click();
+      assert.deepEqual(await storedOrder(page), FULL_ORDER);
+      await more.locator("summary").click();
       if (screenshots) await page.screenshot({ path: join(screenshots, `stations-${theme}-reorder-2560x1369.png`), animations: "disabled" });
 
-      await strip.getByRole("button", { name: "Move Direction queue left", exact: true }).click();
-      const arrowOrder = ["direction", "try", ...DEFAULT_ORDER.slice(2)];
-      assert.deepEqual(await tabOrder(strip), arrowOrder);
+      await strip.getByRole("button", { name: "Move Usage left", exact: true }).click();
+      const arrowOrder = swapped(FULL_ORDER, "usage", "conference");
+      assert.deepEqual(await tabOrder(strip), splitCockpitOrder(arrowOrder).primary);
       assert.deepEqual(await storedOrder(page), arrowOrder);
       assert.equal(await strip.locator("#station-tab-try").getAttribute("aria-pressed"), "true", "moving a tab does not switch stations");
       await page.getByRole("button", { name: "Done", exact: true }).click();
       await page.reload();
       await strip.waitFor();
-      assert.deepEqual(await tabOrder(strip), arrowOrder, "arrow order survives reload");
+      assert.deepEqual(await tabOrder(strip), splitCockpitOrder(arrowOrder).primary, "arrow order survives reload");
 
       await page.getByRole("button", { name: "Reorder", exact: true }).click();
       await page.getByRole("button", { name: "Reset station order", exact: true }).click();
@@ -146,13 +164,13 @@ test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons
       await page.getByRole("button", { name: "Done", exact: true }).click();
 
       await strip.locator("#station-tab-storybook").dragTo(strip.locator("#station-tab-try"));
-      const dragOrder = ["storybook", ...DEFAULT_ORDER.filter(id => id !== "storybook")];
-      await page.waitForFunction(expected => document.querySelector(".shell-v2-station-tab")?.dataset.stationId === expected, dragOrder[0]);
-      assert.deepEqual(await tabOrder(strip), dragOrder);
+      const dragOrder = moveToIndex(FULL_ORDER, "storybook", FULL_ORDER.indexOf("try"));
+      await page.waitForFunction(expected => document.querySelectorAll(".shell-v2-station-tab")[1]?.dataset.stationId === expected, "storybook");
+      assert.deepEqual(await tabOrder(strip), splitCockpitOrder(dragOrder).primary);
       assert.deepEqual(await storedOrder(page), dragOrder);
       await page.reload();
       await strip.waitFor();
-      assert.deepEqual(await tabOrder(strip), dragOrder, "drag order survives reload");
+      assert.deepEqual(await tabOrder(strip), splitCockpitOrder(dragOrder).primary, "drag order survives reload");
 
       await page.getByRole("button", { name: "Reorder", exact: true }).click();
       await page.getByRole("button", { name: "Reset station order", exact: true }).click();
@@ -205,13 +223,13 @@ test("compact station disclosure supports reorder controls, Reset, keyboard focu
       defaultTimeout: 10_000,
     });
     const details = page.locator("details.shell-v2-cockpit-stations");
-    await details.locator("summary").click();
+    await details.locator(":scope > summary").click();
     const strip = page.getByTestId("shell-v2-station-strip");
     await strip.waitFor();
     const selectedBefore = await strip.locator(":scope > .shell-v2-station-tab > button[aria-pressed=true]").getAttribute("id");
     await details.getByRole("button", { name: "Reorder", exact: true }).click();
-    await strip.getByRole("button", { name: "Move Direction queue left", exact: true }).click();
-    assert.equal((await tabOrder(strip))[0], "direction");
+    await strip.getByRole("button", { name: "Move Try left", exact: true }).click();
+    assert.equal((await tabOrder(strip))[0], "try");
     assert.equal(await details.evaluate(node => node.open), true);
     assert.equal(await strip.locator(":scope > .shell-v2-station-tab > button[aria-pressed=true]").getAttribute("id"), selectedBefore,
       "moving a compact tab does not switch stations");
@@ -221,10 +239,43 @@ test("compact station disclosure supports reorder controls, Reset, keyboard focu
 
     await strip.locator("#station-tab-try").focus();
     await page.keyboard.press("ArrowRight");
-    assert.equal(await strip.locator("#station-tab-direction").evaluate(node => document.activeElement === node), true);
+    assert.equal(await strip.locator("#station-tab-storybook").evaluate(node => document.activeElement === node), true);
     await strip.locator("#station-tab-try").click();
     assert.equal(await details.evaluate(node => node.open), false);
     assert.equal(await strip.locator("#station-tab-try").getAttribute("aria-pressed"), "true");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  });
+});
+
+test("More is reachable and operable by keyboard alone, and Escape closes it", { timeout: 75_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
+      contextOptions: { viewport: { width: 2560, height: 1440 }, colorScheme: "dark" },
+      initScript: initScript("dark"),
+      routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
+      defaultTimeout: 10_000,
+    });
+    const strip = page.getByTestId("shell-v2-station-strip");
+    await strip.waitFor();
+    const more = page.locator("details.shell-v2-station-more");
+    assert.equal(await more.evaluate(node => node.open), false);
+    // Walk right from the last primary tab: the next stop is the More summary.
+    await strip.locator(`#station-tab-${DEFAULT_ORDER.at(-1)}`).focus();
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await more.locator("summary").evaluate(node => document.activeElement === node), true, "ArrowRight reaches More");
+    await page.keyboard.press("Enter");
+    assert.equal(await more.evaluate(node => node.open), true, "Enter opens More");
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), `station-tab-${MORE_ORDER[0]}`, "arrow enters the menu");
+    await page.keyboard.press("Escape");
+    assert.equal(await more.evaluate(node => node.open), false, "Escape closes More");
+    assert.equal(await more.locator("summary").evaluate(node => document.activeElement === node), true, "focus returns to More");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator(`#station-tab-${MORE_ORDER[0]}`).getAttribute("aria-pressed"), "true", "Enter on a More item selects it");
+    assert.equal(await more.evaluate(node => node.open), false, "choosing closes More");
+    assert.equal(await more.getAttribute("data-active"), "true", "More shows the active state");
   });
 });

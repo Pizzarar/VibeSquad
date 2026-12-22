@@ -8,6 +8,8 @@ export type RailProject = {
   color: string;
   folder?: string;
   needsYou: number;
+  /** Runner-confirmed running agents (roster status "running") in this project. */
+  running: number;
   state: "asleep" | "on hold" | "building" | "idle";
 };
 
@@ -22,7 +24,7 @@ export function projectRailItems(
     const key = id.toLowerCase();
     const held = scheduler?.projects[key]?.held ?? Boolean(direction?.hold);
     const state = isViewAsleep(view, folders) ? "asleep" : held ? "on hold" : view.running ? "building" : "idle";
-    return { id, name: name || id, color, folder, needsYou: counts.get(key) ?? 0, state };
+    return { id, name: name || id, color, folder, needsYou: counts.get(key) ?? 0, running: view.running, state };
   });
 }
 
@@ -42,3 +44,4 @@ export function nextRailIndex(key: string, index: number, length: number): numbe
       return null;
   }
 }
+

@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useRef, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { useCockpitColumns } from "./ShellV2ChatSplitter";
-import { CockpitNeedsContext, isDecisionDeskNeed, revealRailNeedsYou } from "./shellV2CockpitNeeds";
+import { CockpitNeedsContext, publishCockpitExtras, revealRailNeedsYou } from "./shellV2CockpitNeeds";
 import {
   BuildStationIcon,
   ShellV2BuildTimelineStrip,
   useBuildPageModel,
   type BuildPageModel,
 } from "./ShellV2BuildTimelineStrip";
+import type { NeedsYouRow } from "./BoringInbox";
 import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logic";
 import "./shellV2CockpitGrid.css";
 
@@ -14,46 +15,30 @@ type CockpitCenterProps = {
   projectId: string;
   owner: boolean;
   status: SchedulerStatus | null;
+  /** Last scheduler read failed (the status is the retained, stale one). */
+  error?: boolean;
   work: SchedulerWork | null;
   selectedLaneId?: string | null;
   lanes: readonly { id: string; name: string }[];
   onOpenLane: (projectId: string, laneId: string) => void;
   proposal?: ProposedSlot;
   onRefresh: () => void;
+  openAttention?: (row: NeedsYouRow) => void;
 };
-
-function openDirectionQueue() {
-  const tab = document.getElementById("station-tab-direction");
-  if (tab instanceof HTMLButtonElement) {
-    tab.click();
-    return;
-  }
-  const decide = document.querySelector<HTMLAnchorElement>('a[href="?view=decisions"]');
-  if (decide) decide.click();
-  else window.location.assign("?view=decisions");
-}
 
 function BuildOverview({ model, projectId, onOpenLane }: {
   model: BuildPageModel;
   projectId: string;
   onOpenLane: (projectId: string, laneId: string) => void;
 }) {
+  // Agents run (roster) while no scheduled slice is active or ready: say "idle work · N agents running", never "Active / Ready 0".
+  const idleWithAgents = model.slices.length === 0 && model.running > 0;
   return <div className="shell-v2-build-overview" data-testid="shell-v2-build-overview" aria-label="Build overview">
-    {model.needs.length > 0 && <section className="shell-v2-build-needs" aria-label="Gating needs you" data-testid="shell-v2-build-needs">
-      <button type="button" className="shell-v2-build-needs-link" title="Open Needs you in the right rail" onClick={() => revealRailNeedsYou()}>
-        <BuildStationIcon kind="needs-you" />
-        <span className="shell-v2-build-need-copy">
-          <strong><span className="shell-v2-build-count">{model.needs.length}</span> build {model.needs.length === 1 ? "gate" : "gates"}</strong>
-          <span>Answer in the right rail</span>
-        </span>
-        <span className="shell-v2-build-need-action">Open <span aria-hidden="true">→</span></span>
-      </button>
-    </section>}
 
     <section className="shell-v2-build-slices" aria-labelledby="shell-v2-build-slices-title">
       <header>
-        <h2 id="shell-v2-build-slices-title">Active / Ready</h2>
-        <span className="shell-v2-build-count">{model.slices.length}</span>
+        <h2 id="shell-v2-build-slices-title">{idleWithAgents ? "Idle work" : "Active / Ready"}</h2>
+        {!idleWithAgents && <span className="shell-v2-build-count" data-testid="shell-v2-build-slices-count" title={model.loading ? "Status unknown" : undefined}>{model.loading ? "—" : model.slices.length}</span>}
       </header>
       {model.slices.length ? <ul>
         {model.slices.map(slice => <li key={slice.id} data-state={slice.state}>
@@ -63,7 +48,9 @@ function BuildOverview({ model, projectId, onOpenLane }: {
             <span className="shell-v2-build-slice-state">{slice.label}</span>
           </button>
         </li>)}
-      </ul> : <p className="shell-v2-build-empty">Nothing active or ready.</p>}
+      </ul> : <p className="shell-v2-build-empty">{idleWithAgents
+        ? `Nothing scheduled · ${model.running} ${model.running === 1 ? "agent" : "agents"} running`
+        : model.loading ? "Status unknown: no active or ready work to show." : "Nothing active or ready."}</p>}
     </section>
 
     <details className="shell-v2-build-shipped" data-testid="shell-v2-build-shipped">
@@ -84,7 +71,9 @@ function BuildOverview({ model, projectId, onOpenLane }: {
   </div>;
 }
 
-export function ShellV2CockpitGrid({ rail, track, right, station, ...center }: CockpitCenterProps & {
+export function ShellV2CockpitGrid({ rail, track, right, station, stationId, more, ...center }: CockpitCenterProps & {
+  stationId?: string;
+  more?: ReactNode;
   rail: ReactNode;
   track: ReactNode;
   right: ReactNode;
@@ -92,18 +81,27 @@ export function ShellV2CockpitGrid({ rail, track, right, station, ...center }: C
 }) {
   const model = useBuildPageModel(center);
   const build = !station;
+  // One predicate: the Promise track (and its splitter) shows on non-Timeline stations only. Undo: `const showTrack = !build;`
+  const showTrack = !build && stationId !== "timeline";
   const gridRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const toggle = gridRef.current?.querySelector(".shell-v2-right-toggle");
     toggle?.setAttribute("aria-label", build ? `Needs you and ${toggle.getAttribute("data-chat-label") ?? "Overlord chat"}` : "Needs you, Bugs and Overlord");
   });
-  const onOpenDecide = openDirectionQueue;
-  const { trackSplitter, chatSplitter } = useCockpitColumns(gridRef, !build);
-  const needs = useMemo(() => ({ extra: model.needs.filter(need => !isDecisionDeskNeed(need)), onOpen: onOpenDecide }), [model.needs]);
+  const onOpenDecide = useCallback(() => { revealRailNeedsYou(); }, []);
+  const { trackSplitter, chatSplitter } = useCockpitColumns(gridRef, showTrack);
+  // The rail's cards cover decisions, chat offers and attention rows themselves; the model contributes blocked promises and the proposal.
+  const extra = useMemo(() => model.needs.filter(need => need.id.startsWith("blocked:") || need.id.startsWith("proposal:")), [model.needs]);
+  const { projectId, proposal, onRefresh, openAttention, onOpenLane } = center;
+  const needs = useMemo(() => ({ extra, onOpen: onOpenDecide, openAttention, onOpenLane, proposal, onRefresh, cockpit: true, more }),
+    [extra, onOpenDecide, openAttention, onOpenLane, proposal, onRefresh, more]);
+  // The project's rail badge counts the same blocked/proposal cards the rail lists.
+  useEffect(() => { publishCockpitExtras({ projectId, extra }); });
+  useEffect(() => () => publishCockpitExtras(null), []);
   return <CockpitNeedsContext.Provider value={needs}>
-  <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined}>
+  <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined} data-no-track={(!build && !showTrack) || undefined}>
     <div className="shell-v2-rail-slot">{rail}</div>
-    {station ? <>{track}{trackSplitter}</> : <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
+    {showTrack ? <>{track}{trackSplitter}</> : station ? null : <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
       onOpenLane={laneId => center.onOpenLane(center.projectId, laneId)} onOpenDecide={onOpenDecide} />}
     <div className="shell-v2-cockpit-center">
       {station || <BuildOverview key={center.projectId} model={model} projectId={center.projectId}

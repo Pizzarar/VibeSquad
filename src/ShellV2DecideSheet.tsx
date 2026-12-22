@@ -34,7 +34,8 @@ export function ShellV2DecideSheet({ count, children, queueOnly, projectId, onOp
   const close = () => setOpen(false);
   return <>
     <button type="button" className="shell-v2-link" ref={trigger} aria-haspopup="dialog" aria-expanded={open}
-      data-testid="shell-v2-decide-open" title={`${count} open across all projects`} onClick={() => setOpen(true)}>
+      data-testid="shell-v2-decide-open" title={`${count} open across all projects`}
+      onClick={() => setOpen(true)}>
       Decide{count > 0 && <span className="shell-v2-decide-count">{count}</span>}
     </button>
     {open && createPortal(
@@ -44,7 +45,7 @@ export function ShellV2DecideSheet({ count, children, queueOnly, projectId, onOp
         onClick={event => { if (event.target === event.currentTarget) close(); }}>
         <div className="shell-v2-decide-panel">
           <header className="shell-v2-decide-heading">
-            <h2 id={titleId}>Decide</h2>
+            <h2 id={titleId}>Needs you</h2>
             {count > 0 && <span>{count} open across all projects</span>}
             <button type="button" className="btn" autoFocus onClick={close}>Close</button>
           </header>

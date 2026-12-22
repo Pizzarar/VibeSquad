@@ -151,7 +151,8 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
             const text = (b.textContent || "").trim();
             return {
               text, blank: !text,
-              clipped: b.scrollHeight > b.clientHeight + 1 || b.scrollWidth > b.clientWidth + 1,
+              // An open rail answer takes at most three lines (owner-approved clamp); its full text stays in the tooltip, so a titled clamp is not a clip.
+              clipped: (b.scrollHeight > b.clientHeight + 1 && !(getComputedStyle(b).webkitLineClamp === "3" && b.title === text)) || b.scrollWidth > b.clientWidth + 1,
               untitled: b.scrollWidth > b.clientWidth + 1 && b.title !== text,
               outside: r.right > box.right + 1 || r.left < box.left - 1,
               flat: r.height < 20,

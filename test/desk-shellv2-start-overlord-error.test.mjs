@@ -60,7 +60,11 @@ test("L1/M2/M3/M1: error is scoped to its Squad, landmark names the recipient, f
   assert.match(stack, /overlordError\?\.squadId\.toLowerCase\(\) === startView\.team\.id\.toLowerCase\(\) \? overlordError\.message : null/);
   assert.match(stack, /aria-label=\{overlord \? chatLabel : "Chat"\}/);
   assert.doesNotMatch(stack, /className="shell-v2-right-chat-panel" aria-label="Overlord chat"/);
-  assert.match(stack, /hubFallback \? projectDecisions : withoutChatDecisionMirrors\(projectDecisions/);
+  // B4 moved mirror suppression into the cockpitNeeds selector: a hub fallback's chat offers belong to no project, so
+  // the selector is told offersBelong=false and keeps every logged decision (nothing is hidden as a chat mirror).
+  assert.match(stack, /const cardInput = \{ decisions: items, offers: chatOffers, offersBelong: !hubFallback,/);
+  assert.match(stack, /cockpitNeeds\(\{ \.\.\.cardInput, projectId \}\)/);
+  assert.match(stack, /const hubFallback = target\.kind !== "project-overlord" && projectId !== null;/);
   const css = readFileSync(new URL("../src/boringShellV2.css", import.meta.url), "utf8");
   assert.doesNotMatch(css, /boring-needs-reason:not\(\.expanded\)[^}]*line-clamp: 5/);
   assert.match(css, /shell-v2-attention-body \.boring-needs-reason:not\(\.expanded\) \{ display: block; -webkit-line-clamp: unset/);

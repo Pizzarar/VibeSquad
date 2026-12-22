@@ -5,6 +5,6 @@ export const timelineStation: StationDescriptor = {
   id: "timeline",
   n: 16,
   label: "Timeline",
-  forLine: "Track waves, spaces, progress and blockers across the project.",
+  forLine: "",
   Body: ShellV2Timeline,
 };
