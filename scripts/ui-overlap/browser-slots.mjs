@@ -10,7 +10,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { accountHome } from "../../cli/fifo-queue.mjs";
 import { pidAlive, readLock, releaseLock, tryCreateLock } from "../../runner/lock.mjs";
 
-export const DEFAULT_BROWSER_SLOTS = 4;
+export const DEFAULT_BROWSER_SLOTS = 3;
 export const BROWSER_SLOT_WAIT_MS = 240_000;
 export const BROWSER_SLOT_STALE_MS = 15 * 60_000;
 const POLL_MS = 150;
