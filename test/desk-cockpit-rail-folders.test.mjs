@@ -78,7 +78,8 @@ test("rail folders move by drag and keyboard, persist, and respect read-only acc
     assert.equal(await garden.getAttribute("data-state"), "idle");
     assert.equal(await rail.getByRole("button", { name: "Manage Sleep folder" }).count(), 0);
 
-    await rail.getByRole("button", { name: "+ New folder", exact: true }).click();
+    await rail.locator(".shell-v2-rail-plus summary").click();
+    await rail.getByRole("button", { name: "New folder", exact: true }).click();
     await dialog.getByRole("textbox").fill("Studio");
     await dialog.getByRole("button", { name: "Create", exact: true }).click();
     const manage = rail.getByRole("button", { name: "Manage Studio folder" });

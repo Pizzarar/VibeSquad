@@ -162,13 +162,13 @@ test("Overlord decisions stay docked, mirror into Direction queue and Needs you,
     assert.deepEqual({
       tile: Number(await page.getByRole("button", { name: /^Project, 3 need you/ }).locator(".shell-v2-rail-badge").innerText()),
       needs: Number(await panel.getByTestId("boring-needs-you-count").innerText()),
-      rail: Number(await page.locator(".shell-v2-rail-utilities .shell-v2-rail-badge").innerText()),
+      railDecideLinks: await page.locator(".shell-v2-project-rail").getByRole("link", { name: /^Decide/ }).count(),
       decide: Number(await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").innerText()),
       badgeLayout,
     }, {
       tile: 3,
       needs: await panel.locator(".boring-needs-item").count(),
-      rail: 3,
+      railDecideLinks: 0,
       decide: 3,
       badgeLayout: [{ aligned: true, fits: true }, { aligned: true, fits: true }],
     });

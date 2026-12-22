@@ -351,3 +351,64 @@ html[data-vibe="boring"] .shell-v2-home-rail {
   min-height: 0;
   z-index: 2;
 }
+
+/* Cockpit variant (Timeline redesign B1): one ghost "+" menu under the projects, Settings gear pinned last. */
+html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-scroll { flex: 0 1 auto; overflow: hidden; }
+.shell-v2-rail-spacer { flex: 1 1 0; min-height: 0; }
+html[data-vibe="boring"] .shell-v2-rail-plus { position: relative; flex: none; margin-top: 2px; }
+html[data-vibe="boring"] .shell-v2-rail-plus summary,
+html[data-vibe="boring"] .shell-v2-rail-gear {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 1px dashed var(--rail-line);
+  border-radius: 10px;
+  background: none;
+  color: var(--rail-muted);
+  font: inherit;
+  font-size: 20px;
+  line-height: 1;
+  list-style: none;
+  cursor: pointer;
+}
+html[data-vibe="boring"] .shell-v2-rail-gear { flex: none; border-style: solid; font-size: 17px; }
+.shell-v2-rail-plus summary::-webkit-details-marker { display: none; }
+html[data-vibe="boring"] .shell-v2-rail-plus summary:hover,
+html[data-vibe="boring"] .shell-v2-rail-gear:hover,
+html[data-vibe="boring"] .shell-v2-rail-plus[open] summary {
+  border-color: var(--rail-accent);
+  background: var(--rail-hover);
+  color: var(--rail-text);
+}
+html[data-vibe="boring"] .shell-v2-rail-plus summary:focus-visible,
+html[data-vibe="boring"] .shell-v2-rail-gear:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+html[data-vibe="boring"] .shell-v2-rail-plus-menu {
+  position: absolute;
+  z-index: 5;
+  inset: auto auto 0 calc(100% + 8px);
+  display: grid;
+  gap: 2px;
+  width: 210px;
+  padding: 6px;
+  border: 1px solid var(--rail-line);
+  border-radius: 8px;
+  background: var(--rail-canvas);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 40%);
+}
+html[data-vibe="boring"] .shell-v2-rail-plus-menu button {
+  min-height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--rail-text);
+  font: inherit;
+  font-size: 13px;
+  text-align: start;
+  cursor: pointer;
+}
+html[data-vibe="boring"] .shell-v2-rail-plus-menu button:hover { background: var(--rail-hover); }
+html[data-vibe="boring"] .shell-v2-rail-plus-menu button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.shell-v2-rail-plus-foot { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--rail-line); }
+.shell-v2-rail-plus-foot p { margin: 4px 10px 2px; color: var(--rail-muted); font-size: 11.5px; }
