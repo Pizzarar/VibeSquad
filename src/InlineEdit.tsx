@@ -22,7 +22,8 @@ import { openRightDockTab } from "./RightDock";
 import { undoHunk, undoHunks, type Hunk } from "./hunkUndo";
 import { getDraft } from "./drafts";
 import { getPending, subscribePending } from "./pendingSend";
-import { openOneChat, prefillOverlordChat } from "./prefillOverlordChat";
+import { openOneChat } from "./openOneChat";
+import { prefillOverlordChat } from "./prefillOverlordChat";
 import { buildInlineEditPrompt, diffHunks, EDIT_SLOT, editHead, editTargets, hunkStats, pathForAgent, rangeLabel, sliceLines, snapshotHunkKey, type LineRange } from "./inlineEditLogic";
 
 type Phase = "pending" | "changed" | "untouched" | "error";

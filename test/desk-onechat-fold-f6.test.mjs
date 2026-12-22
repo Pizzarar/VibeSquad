@@ -33,6 +33,7 @@ async function loadInlineEdit(w) {
     "./ui": url("export const cleanTitle = (t) => t ?? '';"),
     "./RightDock": url("export const openRightDockTab = () => {};"),
     "./drafts": url("const w = globalThis.__f6; export const getDraft = (k) => w.drafts[k] ?? '';"),
+    "./openOneChat": file("openOneChat"),
     "./prefillOverlordChat": url("const w = globalThis.__f6; export const prefillOverlordChat = (id, t) => { const k = id + ':draft'; w.prefills++; w.drafts[k] = w.drafts[k] ? w.drafts[k] + '\\n' + t : t; };"),
     "./pendingSend": file("pendingSend"),
     "./hunkUndo": file("hunkUndo"),
