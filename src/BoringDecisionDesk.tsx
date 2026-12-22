@@ -3089,7 +3089,7 @@ export function BoringDecisionDesk({
                 aria-label="Note to all"
                 placeholder="Note to all…"
                 maxLength={2000}
-                disabled={sending || Boolean(pending)}
+                disabled={sending}
                 value={note}
                 onChange={(e) => updateNote(e.target.value)}
               />

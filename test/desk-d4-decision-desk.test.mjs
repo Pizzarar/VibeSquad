@@ -1386,10 +1386,15 @@ test("owning surface changes mid-send: exactly one POST; the other surface's row
   // The column (rank 0) mounts during the undo window and now owns the ask.
   const column = mount({ views, now: Date.now(), scope, undoMs: 30, cardsOnly: true });
   t.after(() => column.unmount());
+  column.render(); // registers; the next render sees the column as owner
   const colTree = column.render();
   assert.equal(M.getAnswerOwners().get("o1")?.kind, "column");
+  assert.ok(byId(colTree, "boring-decision-card-o1") || walk(colTree, (n) => n.props?.["data-testid"]?.endsWith?.("-o1")).length, "the column shows the ask");
   const colSend = byId(colTree, "boring-decision-send-btn");
+  // Pressing the column's Send (whatever its state) must not send the ask a second time.
   if (colSend) colSend.props.onClick();
+  const colSendNow = byId(column.render(), "boring-decision-send-now-btn");
+  if (colSendNow) colSendNow.props.onClick();
   const qTree = queue.render();
   const jump = walk(qTree, (n) => n.type?.name === "AnswerJumpRow" && n.props.item.id === "o1")[0];
   assert.ok(jump, "the queue shows a jump row to the column's card");
