@@ -40,12 +40,12 @@ function put(key: string, swap: Omit<OneChatSwap, "key"> | null) {
   listeners.forEach(l => l());
 }
 
-/** The switch this chat is part of: as the old lead, as its successor, or (while running) as the lane's newly seen lead. */
+/** The switch this chat is part of: as the old lead, as its successor, or (while running or half done) as the lane's current lead. */
 export function oneChatSwapFor(agent: Pick<PaseoAgent, "id" | "labels">): OneChatSwap | undefined {
   for (const swap of swaps.values()) if (swap.leadId === agent.id || swap.successorId === agent.id) return swap;
   const labels = (agent.labels ?? {}) as Record<string, string>;
   const inLane = swaps.get(keyOf(labels.team ?? "", labels.lane || labels.lead || ""));
-  return inLane?.phase === "switching" ? inLane : undefined;
+  return inLane && (inLane.phase === "switching" || inLane.successorId) ? inLane : undefined;
 }
 
 export function useOneChatSwap(agent: Pick<PaseoAgent, "id" | "labels"> | null): OneChatSwap | undefined {
@@ -59,6 +59,11 @@ export function swapBlockedReason(agent: Pick<PaseoAgent, "status" | "pendingPer
   if (agent.pendingPermissions?.length) return "Answer the open permission request before switching.";
   if (queued > 0) return "Send or cancel the queued message before switching.";
   return null;
+}
+
+/** Why a failed switch blocks a new one: its new lead exists, but the old lead or its workers are not all moved yet. */
+export function unfinishedSwapReason(swap: OneChatSwap | undefined): string | null {
+  return swap?.phase === "failed" && swap.successorId ? "The last switch isn't finished. Press Retry to finish it first." : null;
 }
 
 /** Whatever is still in the old lead's composer follows the chat to the new lead. */
@@ -95,6 +100,8 @@ export function startOneChatSwap({ view, lead, profileName, draft }: {
   if (existing?.phase === "switching") return false;
   // This lead already has a successor: finish that handoff, never spawn a second one.
   if (existing?.successorId && existing.leadId === lead.agent.id) return retryOneChatSwap(key);
+  // Any other lead here (its successor): a new switch would replace the only Retry that can finish the last one.
+  if (unfinishedSwapReason(existing)) return false;
 
   const spawnOnce = createSuccessorSpawn();
   const leadId = lead.agent.id;

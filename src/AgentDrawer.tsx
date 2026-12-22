@@ -44,7 +44,7 @@ import { CouncilAskModal } from "./CouncilAskModal";
 import { contextMessages, useCouncilAsks } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
 import { composeMessage, setAgentCwd, stageFiles, useAttachments } from "./attachments";
-import { dismissOneChatSwap, oneChatSwapFor, retryOneChatSwap, swapBlockedReason, useOneChatSwap } from "./oneChatSwap";
+import { dismissOneChatSwap, oneChatSwapFor, retryOneChatSwap, swapBlockedReason, unfinishedSwapReason, useOneChatSwap } from "./oneChatSwap";
 import { BoringAgentHeader } from "./BoringAgentHeader";
 import { ChatPromiseStatus } from "./ChatPromiseStatus";
 import { laneDisplayName } from "./boringLocation";
@@ -360,7 +360,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const inPlaceSwap = !!compactOverlordChat && !!onSuccessor && !isBs && kindOf(agent) === "lead";
   const swap = useOneChatSwap(inPlaceSwap ? agent : null);
   const swapping = swap?.phase === "switching";
-  const swapBlocked = inPlaceSwap ? swapBlockedReason(agent, queuedItems.length) : null;
+  const swapBlocked = inPlaceSwap ? unfinishedSwapReason(swap) ?? swapBlockedReason(agent, queuedItems.length) : null;
   const stagedSwapBlocked = inPlaceSwap && stagedSwitch
     ? swapBlocked ?? (imgs.images.length ? "Images can't go with a switch. Remove them, or cancel the switch." : null)
     : null;
