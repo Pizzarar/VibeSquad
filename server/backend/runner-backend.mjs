@@ -1948,7 +1948,7 @@ export class RunnerBackend {
   emitTimeline({ id, event: e }) {
     if (!id || !e || this.live.emitted.has(e)) return;
     this.live.emitted.add(e);
-    this.emitEvent({ kind: "timeline", agentId: id, seq: e.seq, type: e.type });
+    this.emitEvent({ kind: "timeline", agentId: id, seq: e.seq, type: e.type, ...(Number.isFinite(e.ts) ? { ts: e.ts } : {}) });
   }
 
   emitEvent(ev) {
@@ -2247,6 +2247,18 @@ export class RunnerBackend {
     if (e.type === "compacted") logRunnerMetric(`compacted agent=${id} before=${e.before ?? "?"} after=${e.after ?? "?"}${e.trigger ? ` trigger=${e.trigger}` : ""}`); // once per event: the hwm gate above drops replays
     const t0 = this.live.turn.get(id);
     const from = t0 && viewStatus(t0);
+    // idea-3453: an unarchive (a follow-up reviving an auto-archived worker, sendInput's revive) re-opens the agent's stream.
+    // It must run before the archived gate below, or the revived worker's events (status running, turn edges) stay swallowed
+    // and subscribers (the watch engine, push) keep reading it as archived with its previous turn's final message.
+    if (e.type === "unarchive") {
+      this.live.archived.delete(id);
+      const agent = (await bounded(this.fetchAgent(id)).catch(() => null))?.agent;
+      if (agent) {
+        this.live.known.set(id, agent);
+        this.emitEvent({ kind: "agent", agent: this.overlay(agent) });
+      }
+      return;
+    }
     // Archive is terminal. The killed child's exit / error / idle land AFTER the archive event: they must not resurrect the roster
     // row, but they may still close a turn that was open when the agent was archived (once).
     if (this.live.archived.has(id) && e.type !== "archive") {
@@ -2266,15 +2278,6 @@ export class RunnerBackend {
       if (fault?.kind === "quota" || fault?.kind === "balance") await this.noteQuotaNotice(id, t0, e, fault); // idea-1077 + idea-1101: quota/credit walls across all providers
       else if (fault?.kind === "transient-rate-limit" && t0?.errSinceInput) t0.rateLimited = true;
       else if (fault?.kind === "binary-missing") await this.capOnProviderError(id, e); // idea-826: binary-missing on error
-      return;
-    }
-    if (e.type === "unarchive") {
-      this.live.archived.delete(id);
-      const agent = (await bounded(this.fetchAgent(id)).catch(() => null))?.agent;
-      if (agent) {
-        this.live.known.set(id, agent);
-        this.emitEvent({ kind: "agent", agent: this.overlay(agent) });
-      }
       return;
     }
     if (e.type === "archive") {

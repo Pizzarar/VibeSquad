@@ -428,7 +428,12 @@ export function classifyItem(item, set, ctx) {
     // (completedTurnText). That reply, not a digest older than the watch, is the report: a digest cannot be bound to a turn
     // when turnStartedAt is unknown, so one filed before the watch could belong to an earlier turn. Only digests after
     // registration (floor) count; the archived final-message branch below needs no activity timestamp.
-    const floor = Math.max(created, o?.turnStartedAt ?? 0);
+    // idea-3453: a prompt the agent has not answered yet (a lead's follow-up to an idle or auto-archived worker, sent just
+    // before `vs watch add`) means its cached final message and any digest of it belong to the turn BEFORE that prompt. Only a
+    // turn that ended after the last prompt (and after registration, as before) completes the item. No known prompt: as before.
+    const promptAt = Number.isFinite(o?.promptAtMs) ? o.promptAtMs : -Infinity;
+    const pendingInput = promptAt > Math.max(o?.activeAt ?? -Infinity, o?.progressAtMs ?? -Infinity);
+    const floor = Math.max(created, o?.turnStartedAt ?? 0, promptAt);
     const reps = (ctx.reports.get(item.ref) ?? []).filter((r) => timeOf(r.ts) >= floor);
     const done = reps.filter((r) => r.type === "done").at(-1);
     const doneAt = done ? timeOf(done.ts) : -Infinity;
@@ -444,7 +449,7 @@ export function classifyItem(item, set, ctx) {
     // idea-352: the worker's final message is forwarded with the completion ping unless the worker filed its own report (no double delivery).
     const selfReported = reps.some((r) => r.type === "done" && r.agent === item.ref);
     const fin = !selfReported && o.finalText ? { final: String(o.finalText) } : {};
-    if (done && !busy) {
+    if (done && !busy && !pendingInput) {
       const attested = done.verdict?.reviewer === item.ref ? done.verdict.line : undefined;
       // A self-report suppresses duplicate delivery, not the final's verdict.
       // Empty means a final was available but did not contain a typed verdict.
@@ -461,10 +466,16 @@ export function classifyItem(item, set, ctx) {
     }
     // Bug A (11-13): a turn that ended with a non-empty final assistant message is a report, in any round (also after a
     // re-prompt). `finalText` is read from the timeline for an idle agent and cleared when a new turn starts.
-    if (!busy && (o.archived || o.status !== "closed") && o.status !== "error" && o.finalText && (o.archived || Math.max(o.activeAt ?? -Infinity, o.progressAtMs ?? -Infinity) >= floor)) return { phase: o.archived ? "archived" : o.status || "idle", state: "done", report: o.finalText, ...fin };
+    if (!busy && !pendingInput && (o.archived || o.status !== "closed") && o.status !== "error" && o.finalText && (o.archived || Math.max(o.activeAt ?? -Infinity, o.progressAtMs ?? -Infinity) >= floor)) return { phase: o.archived ? "archived" : o.status || "idle", state: "done", report: o.finalText, ...fin };
     // idea-3380: the turn ended cancelled or failed with no report (Grok ends a Review turn `cancelled` after a refused tool,
     // rn-ddcbc84a47dc / rn-bab3a43b3985): an early exit with no review output, not a reviewer that forgot its verdict line.
-    if (o.endedEarly) return { phase: o.archived ? "archived" : o.status || "idle", state: "stalled", reason: `ended-early (${o.endedEarly})` };
+    if (o.endedEarly && !pendingInput) return { phase: o.archived ? "archived" : o.status || "idle", state: "stalled", reason: `ended-early (${o.endedEarly})` };
+    // idea-3453: an archived agent with a newer prompt is being revived (the follow-up unarchives it first): wait for that turn,
+    // bounded by the stall clock, instead of stalling on (or completing with) the archive's last reply.
+    if (o.archived && pendingInput) {
+      const ps = since("prompted");
+      return t - ps > stallMs ? { phase: "prompted", phaseSince: iso(ps), state: "stalled", reason: "prompt-unanswered" } : { phase: "prompted", phaseSince: iso(ps), state: "waiting" };
+    }
     if (o.archived) return { phase: "archived", state: "stalled", reason: "archived" };
     if (o.lossPendingAt !== undefined) {
       const ps = since("recovering", o.lossPendingAt);
@@ -1066,6 +1077,15 @@ export function createWatchEngine({
     return o;
   }
 
+  /** idea-3453: record a prompt at `at` (ms) if it is newer than the last one known; the cached final text predates it. */
+  function noteInput(o, at) {
+    if (!Number.isFinite(at) || at <= (o.promptAtMs ?? -Infinity)) return false;
+    o.promptAtMs = at;
+    o.finalText = "";
+    o.finalChecked = 0;
+    return true;
+  }
+
   function observe(a, t, activity = true) {
     if (!a?.id) return;
     const o = obsFor(String(a.id));
@@ -1085,6 +1105,8 @@ export function createWatchEngine({
     // unlike updatedAt). A missed turn_started/turn_ended (restart, stream hiccup) leaves activeAt stale, so an idle worker whose
     // report is visible read as idle-no-report. When it advances, a cached finalText belongs to an earlier round: drop it so the
     // next tick re-reads the timeline.
+    // idea-3453: the runner's last prompt (input/created event). A newer one makes the cached final message an earlier turn's.
+    noteInput(o, Date.parse(String(a.lastPromptAt ?? "")));
     const prog = Date.parse(String(a.lastProgressAt ?? ""));
     if (Number.isFinite(prog) && prog > (o.progressAtMs ?? -Infinity)) {
       o.finalText = "";
@@ -1125,6 +1147,9 @@ export function createWatchEngine({
       }
       if (ev.agent) observe(ev.agent, t);
       else if (ev.agentId) obsFor(String(ev.agentId)).lastEventAt = t;
+      // idea-3453: a prompt landed in the agent's log (a follow-up). Its cached status/final may be an earlier turn's, also when
+      // no roster event follows (an older backend that swallowed a revived worker's events): re-read it on the next tick.
+      if (ev.kind === "timeline" && ev.type === "input" && ev.agentId && noteInput(obsFor(String(ev.agentId)), Number.isFinite(ev.ts) ? ev.ts : t)) lastSnap.delete(String(ev.agentId));
       // Bug B (idea-171): a permission event only raises attention while the snapshot it rides with (if any) still lists a
       // pending permission; a new or finished turn clears it (the answered request never sent its own "resolved" event).
       if (ev.kind === "permission" && ev.agentId && (!ev.agent || (ev.agent.pendingPermissions?.length ?? 0) > 0)) obsFor(String(ev.agentId)).attention = true;
