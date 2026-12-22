@@ -106,9 +106,9 @@ export function ShellV2DirectionQueue({ queue, onOpen }: {
   if (!views.length) return <p className="shell-v2-station-empty">Choose a project to open the Direction queue.</p>;
   if (!canDecide) return <p className="shell-v2-station-empty">The Direction queue is available to the owner with editing enabled.</p>;
 
-  return <BoringDecisionDesk views={views} scope={scope} now={now} inWorkspace embedded answerInRail
+  return <BoringDecisionDesk views={views} scope={scope} now={now} inWorkspace embedded
     attention={<BoringInbox views={views} rows={rows} now={now} onOpen={onOpen} showEveryRow hideEmpty
-      chat={{ offers, render: (offer, agentId) => <DecisionCard agentId={agentId} variant="queue" offer={offer} answerInRail /> }} />}
+      chat={{ offers, render: (offer, agentId) => <DecisionCard agentId={agentId} variant="queue" offer={offer} /> }} />}
   />;
 }
 
@@ -120,7 +120,7 @@ export function ShellV2NeedsMore({ queue, onOpen }: {
   const { canDecide, views, scope, rows, now } = queue;
   if (!views.length || !canDecide) return <p className="shell-v2-station-empty">Available to the owner with editing enabled.</p>;
   return <div data-testid="needs-you-more-body">
-    <BoringDecisionDesk views={views} scope={scope} now={now} inWorkspace embedded answerInRail moreOnly />
+    <BoringDecisionDesk views={views} scope={scope} now={now} inWorkspace embedded moreOnly />
     <BoringInbox views={views} rows={rows} now={now} onOpen={onOpen} showEveryRow doneOnly />
   </div>;
 }

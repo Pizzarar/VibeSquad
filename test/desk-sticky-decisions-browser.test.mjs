@@ -34,6 +34,7 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
   const openLogs = [log, independent];
   let localAccess = "owner";
   const sends = [];
+  const deskAnswers = [];
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -60,6 +61,7 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
         ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
         [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
         ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: openLogs } })],
+        ["**/__vibesquad/decisions/answer", route => { deskAnswers.push(route.request().postDataJSON()); return route.fulfill({ json: { ok: true, results: [{ id: "ny-independent", choice: "lean", status: "delivered" }] } }); }],
         ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
         [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({ json: { entries, hasOlder: false } })],
         ["**/__vibesquad/runner/agents/rn-overlord/input", route => {
@@ -194,6 +196,7 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
       }
       if (width <= 390) await active.getByTestId("decision-card-queue").first().waitFor();
       else await active.waitFor();
+      if (width > 390) await active.locator('[data-testid^="boring-decision-input-"]').first().waitFor();
       if (width <= 390) {
         // Chat offers answer in the rail, so nothing is queued here: the batch box is absent instead of floating over the phone.
         assert.equal(await active.getByTestId("boring-decision-bar").count(), 0);
@@ -202,9 +205,10 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
       const safeArea = await page.addStyleTag({ content: ".shell-v2-direction-body, .boring-decision-desk { padding-inline: 16px; padding-bottom: 20px; }" });
       for (const theme of ["dark", "light"]) {
         await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
-        // The queue carries no answer controls: its cards link to the rail (when the rail is on screen).
-        assert.equal(await active.getByTestId("decision-do").count(), 0, "no answer controls in the queue");
-        if (width <= 390) await active.getByTestId("decision-answer-in-rail").first().click({ trial: true });
+        // idea-3424: the cards are answerable where they are shown, with no link out to the rail.
+        if (width > 390) assert.ok(await active.locator('[data-testid^="boring-decision-lean-"], [data-testid^="boring-decision-alt-"]').count() > 0, `option buttons inline on the Decisions page at ${width} ${theme}`);
+        assert.equal(await active.getByText("Answer in the right rail").count(), 0, "no rail link");
+        assert.equal(await active.getByTestId("decision-answer-in-rail").count(), 0);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `viewport width ${width}, ${theme}`);
         const overflow = width > 390 ? [] : await active.locator(".boring-decision-desk").evaluate(el => {
           if (el.scrollWidth <= el.clientWidth + 1) return [];
@@ -238,6 +242,14 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
       }
       await safeArea.evaluate(el => el.remove());
     }
+
+    // idea-3424: on the Decisions page itself, a card's option button plus Send answers it there (same POST One Chat's cards resolve through), with no rail link.
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await panel.getByTestId("boring-decision-lean-ny-independent").click();
+    await panel.getByTestId("boring-decision-send-btn").click();
+    for (let i = 0; i < 100 && !deskAnswers.length; i++) await page.waitForTimeout(100);
+    assert.equal(deskAnswers.length, 1, "the Decisions page sent the answer itself");
+    assert.equal(await page.getByText("Answer in the right rail").count(), 0);
 
     // The answer (retry, delivery, history) happens on the Needs you card in the rail; back from the desk to the project.
     if (await panel.count()) await page.goto(cockpitUrl);
