@@ -144,7 +144,7 @@ html[data-skin="final-mock"] .usage-mock-shift-btn {
   flex: 0 0 auto;
 }
 
-html[data-skin="final-mock"] .usage-mock-shift-btn:disabled {
+html[data-skin="final-mock"] :is(.usage-mock-shift-btn, .usage-mock-tb-btn):disabled {
   cursor: not-allowed;
   border-image-source: none;
   background: var(--panel);
@@ -213,6 +213,10 @@ html[data-skin="final-mock"] .usage-mock-cap {
   padding: 16px 24px;
   background: var(--bg);
   border-bottom: 1px solid var(--line);
+}
+
+html[data-skin="final-mock"] .usage-mock-cap:focus {
+  outline: none;
 }
 
 html[data-skin="final-mock"] .usage-mock-cap-head {

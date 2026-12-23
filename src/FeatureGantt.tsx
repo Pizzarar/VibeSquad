@@ -604,6 +604,8 @@ export type FeatureGanttProps = {
   onOpenAgent?: (agentId: string) => void;
   onOpenFeature?: (key: string) => void;
   problems?: readonly string[];
+  /** What the last Ask Overlord press did; null until one is pressed. */
+  askNote?: { text: string; error?: boolean } | null;
   onRetry?: () => void;
 };
 
@@ -622,6 +624,7 @@ export function FeatureGantt({
   onOpenTry,
   onOpenFeature,
   problems,
+  askNote,
   onRetry,
 }: FeatureGanttProps) {
   const [filter, setFilter] = useState<GanttCategory | null>(null);
@@ -637,7 +640,13 @@ export function FeatureGantt({
   const barAnchorRefs = useRef(new Map<string, HTMLSpanElement>());
 
   const inboxCards = useInboxCards();
-  useEffect(() => { void refreshInboxCards(); }, []);
+  // refreshInboxCards never rejects: still not loaded once it settles means the request failed.
+  const [ideasFailed, setIdeasFailed] = useState(false);
+  const loadIdeas = () => {
+    setIdeasFailed(false);
+    void refreshInboxCards().then(() => setIdeasFailed(!isInboxLoadedOnce()));
+  };
+  useEffect(loadIdeas, []);
   const inboxLoaded = isInboxLoadedOnce() || inboxCards.length > 0;
   const openIdeas = useMemo(() => {
     const mine = inboxCards.filter(c => c.status === "parked" && ideaInProject(c, projectId));
@@ -925,6 +934,8 @@ export function FeatureGantt({
           {onRetry && <button type="button" className="mock-t" onClick={onRetry}>Retry</button>}
         </div>
       )}
+
+      {askNote && <div className="fg-notice" role={askNote.error ? "alert" : "status"} data-testid="fg-ask-note">{askNote.text}</div>}
 
       {/* 3. KPI filter strip */}
       <div className="fg-kpis" role="group" aria-label="Filter timeline rows">
@@ -1257,7 +1268,11 @@ export function FeatureGantt({
             <h2 className="mock-px">Ideas, not placed yet</h2>
             <span className="mock-rule" aria-hidden="true" />
           </div>
-          {!inboxLoaded ? (
+          {!inboxLoaded && ideasFailed ? (
+            <p className="fg-quiet-line" role="alert">
+              Ideas could not load <button type="button" className="mock-t" onClick={loadIdeas}>Retry</button>
+            </p>
+          ) : !inboxLoaded ? (
             <p className="fg-quiet-line">Loading ideas…</p>
           ) : openIdeas.length === 0 ? (
             <p className="fg-quiet-line">No ideas waiting right now.</p>

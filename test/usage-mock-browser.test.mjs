@@ -607,3 +607,90 @@ test("Set a cap: explicit confirm, other limits kept, failures shown, removal; T
     assert.equal(await page.getByTestId("usage-mock-period").count(), 0);
   });
 });
+
+test("hub234: Set a cap stays off until a project is picked by filter or URL", { skip }, async t => {
+  await ensureDist();
+  const scheduler = makeSchedulerFixture();
+  const routes = makeRoutes(makeUsageFixture(Date.now()), scheduler, []);
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: routes,
+      url: `${baseUrl}/?demo=1&riff=1&usage=1`,
+      contextOptions: { viewport: { width: 320, height: 800 }, colorScheme: "dark" },
+      initScript: DARK_INIT,
+      defaultTimeout: 10_000,
+    });
+    const id = name => page.getByTestId(`usage-mock-${name}`);
+    await id("set-cap").waitFor();
+    // The phone shell may add ?team= itself; the page under test is one without it.
+    await page.evaluate(() => { const u = new URL(location.href); u.searchParams.delete("team"); history.replaceState(history.state, "", u); });
+    await id("squad-select").selectOption("pixelforge");
+    await id("set-cap").click();
+    await id("cap").waitFor();
+    assert.match(await id("cap").innerText(), /Spending cap for Pixel ?forge/i);
+    await id("squad-select").selectOption("");
+    await id("cap").waitFor({ state: "detached" });
+    assert.equal(await id("set-cap").isDisabled(), true, "All squads and no ?team= must not guess a project");
+    assert.equal(await id("set-cap").getAttribute("aria-expanded"), "false");
+    assert.equal((await id("cap-hint").innerText()).trim(), "Pick a project first");
+    const wide = await page.locator('[data-view="usage-mock"]').evaluate(el => {
+      const right = el.getBoundingClientRect().right + 1;
+      return [...el.querySelectorAll("*")].filter(c => c.getBoundingClientRect().right > right).map(c => c.className);
+    });
+    assert.deepEqual(wide, []);
+    assert.deepEqual(await checkTextContrast(page, '[data-testid="usage-mock-cap-hint"], [data-testid="usage-mock-set-cap"]'), []);
+    await page.screenshot({ path: join(shotsDir, "usage-cap-off-320.png"), animations: "disabled" });
+
+    // A project in the URL is a choice too.
+    await page.goto(`${baseUrl}/?demo=1&riff=1&team=vibesquad&usage=1`, { waitUntil: "domcontentloaded" });
+    await id("set-cap").waitFor();
+    assert.equal(await id("set-cap").isDisabled(), false);
+    assert.equal(await id("cap-hint").count(), 0);
+    await id("set-cap").click();
+    assert.match(await id("cap").innerText(), /Spending cap for VibeSquad/i);
+  });
+});
+
+test("hub234: Escape while a cap is saving closes nothing; the result still shows, then Escape closes the panel", { skip }, async t => {
+  await ensureDist();
+  const scheduler = makeSchedulerFixture();
+  const { state, handler } = statefulScheduler(scheduler);
+  const routes = makeRoutes(makeUsageFixture(Date.now()), scheduler, []).map(([glob, h]) => (glob === "**/__vibesquad/scheduler/**" ? [glob, handler] : [glob, h]));
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    // The phone's Usage page is the parent that closes on Escape.
+    const { page } = await openPage({
+      routeHandlers: routes,
+      url: `${baseUrl}/?demo=1&riff=1&team=vibesquad&usage=1`,
+      contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: "dark" },
+      initScript: DARK_INIT,
+      defaultTimeout: 10_000,
+    });
+    const id = name => page.getByTestId(`usage-mock-${name}`);
+    await id("set-cap").click();
+    for (const [amount, mode, result] of [["600", "refuse", /not saved: scheduler requires owner/], ["700", "ok", /now capped at \$700/]]) {
+      state.mode = mode;
+      await id("cap-input").fill(amount);
+      await id("cap-review-btn").click();
+      let open;
+      state.gate = new Promise(res => { open = res; });
+      const sent = state.posts.length;
+      await id("cap-confirm").focus();
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => document.querySelector('[data-testid="usage-mock-cap-confirm"]')?.disabled);
+      await page.waitForTimeout(100); // the browser drops focus from a disabled button a frame later
+      await page.keyboard.press("Escape");
+      await page.keyboard.press("Escape");
+      assert.equal(await page.getByTestId("phone-usage-view").count(), 1, "the parent stays open during the save");
+      assert.equal(await id("cap").count(), 1, "the panel stays open during the save");
+      open();
+      state.gate = null;
+      await page.waitForFunction(() => document.querySelector('[data-testid="usage-mock-cap"]')?.getAttribute("aria-busy") === "false");
+      assert.match(await id("cap").innerText(), result);
+      assert.equal(state.posts.length, sent + 1);
+      if (mode === "refuse") await id("cap-back").click();
+    }
+    await page.keyboard.press("Escape");
+    await id("cap").waitFor({ state: "detached" });
+    assert.equal(await page.getByTestId("phone-usage-view").count(), 1, "that Escape belonged to the panel alone");
+  });
+});

@@ -394,6 +394,7 @@ async function openFixturePage(t, fixture, opts, body) {
     freezeNow = true,
     nowMs = DEMO_NOW,
     shot = "",
+    inboxRoute = null,
   } = opts;
 
   const statusUrls = [];
@@ -470,7 +471,7 @@ async function openFixturePage(t, fixture, opts, body) {
             fs.rmSync(home, { recursive: true, force: true });
           }
         }],
-        [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: inboxState } })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, r => inboxRoute?.(r) ?? r.fulfill({ json: { ok: true, cards: inboxState } })],
         ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
         [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, r => r.fulfill({ json: { ok: true, items: fixture.proposals, proposals: fixture.proposals } })],
         ["**/__vibesquad/proposals/find?*", r => r.fulfill({ json: { ok: true, items: fixture.proposals } })],
@@ -1167,5 +1168,60 @@ test("hub120 browser: items 1-5 (late promise stamp, refused start, unlinked lea
       return sliced;
     });
     assert.deepEqual(slicedRows, [], `no row should be sliced by the bottom panel at rest: ${JSON.stringify(slicedRows)}`);
+  });
+});
+
+test("hub234 browser: a failed inbox load says so and Retry loads the ideas; the normal state shows neither", { skip, timeout: 90_000 }, async t => {
+  const shot = SHOTS ? path.join(SHOTS, "gantt-normal-1440.png") : "";
+  await openFixturePage(t, makeDemoFixture(), { width: 1440, height: 900, shot }, async ({ page }) => {
+    assert.ok(await page.getByTestId("fg-ideas").locator(".fg-idea-item").count() > 0);
+    assert.equal(await page.getByTestId("fg-ideas").getByText("Ideas could not load").count(), 0);
+    assert.equal(await page.getByTestId("fg-ask-note").count(), 0);
+  });
+
+  let failing = true;
+  let failed = 0;
+  const inboxRoute = r => {
+    if (!failing) return null;
+    failed += 1;
+    return r.fulfill({ status: 503, json: { error: "restarting" } });
+  };
+  await openFixturePage(t, makeDemoFixture(), { width: 1440, height: 900, inboxRoute }, async ({ page }) => {
+    const ideas = page.getByTestId("fg-ideas");
+    await ideas.getByText("Ideas could not load").waitFor({ timeout: 5_000 });
+    assert.equal(await ideas.getByText("Loading ideas").count(), 0);
+    // Still down: Retry asks again and lands back on the same message.
+    const before = failed;
+    await ideas.getByRole("button", { name: "Retry" }).click();
+    await ideas.getByText("Ideas could not load").waitFor({ timeout: 5_000 });
+    assert.ok(failed > before, "Retry sends the request again");
+    failing = false;
+    await ideas.getByRole("button", { name: "Retry" }).click();
+    await ideas.locator(".fg-idea-item").first().waitFor({ timeout: 5_000 });
+    assert.equal(await ideas.getByText("Ideas could not load").count(), 0);
+  });
+});
+
+test("hub234 browser: asking the Overlord from the Timeline says what happened, or that no Overlord chat is open", { skip, timeout: 90_000 }, async t => {
+  await openFixturePage(t, makeDemoFixture(), { width: 1440, height: 900 }, async ({ page }) => {
+    await page.getByTestId("fg-missing").getByRole("button").first().click();
+    const note = page.getByTestId("fg-ask-note");
+    await note.waitFor({ timeout: 5_000 });
+    assert.equal(await note.getAttribute("role"), "status");
+    assert.equal((await note.innerText()).trim(), "Added to the Overlord chat draft. Nothing was sent.");
+    // A plain Ask Overlord drafts nothing, so the old line must not linger.
+    await page.getByTestId("fg-ask-overlord").click();
+    await note.waitFor({ state: "detached", timeout: 5_000 });
+  });
+
+  const alone = makeDemoFixture();
+  alone.agents = alone.agents.filter(a => a.id !== "rn-overlord");
+  await openFixturePage(t, alone, { width: 1440, height: 900 }, async ({ page }) => {
+    assert.equal(await page.getByTestId("fg-ask-note").count(), 0);
+    await page.getByTestId("fg-ask-overlord").click();
+    const note = page.getByTestId("fg-ask-note");
+    await note.waitFor({ timeout: 5_000 });
+    assert.equal(await note.getAttribute("role"), "alert");
+    assert.equal((await note.innerText()).trim(), "No Overlord chat is open");
   });
 });
