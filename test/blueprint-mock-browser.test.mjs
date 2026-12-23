@@ -370,7 +370,9 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     assert.equal(await root.locator(".bp-node[data-dim]").count(), 0);
     const stageBox = await root.locator(".bp-stage").boundingBox();
     await page.mouse.move(stageBox.x + 200, stageBox.y + 200);
-    await page.mouse.wheel(0, -400);
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, 400);
+    await page.keyboard.up("Control");
     await page.waitForFunction((was) => document.querySelector(".bp-map").style.transform !== was, fitted);
     await toolbar.getByRole("button", { name: "Fit" }).click();
     assert.equal(await transform(), fitted);
@@ -404,11 +406,13 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     await inspector.getByText("src/Playtest.tsx:14", { exact: true }).first().waitFor();
     await inspector.getByRole("button", { name: "Hide details" }).click();
 
-    // Verify Show dead ends filters down to dead screens (3)
+    // Show dead ends keeps the map in place and leaves only the 3 dead screens lit (as in the approved mock)
     await toolbar.getByRole("button", { name: "Show dead ends" }).click();
-    assert.equal(await root.locator(".bp-node").count(), 3);
-    await toolbar.getByRole("button", { name: "Show all screens" }).click();
     assert.equal(await root.locator(".bp-node").count(), 10);
+    assert.equal(await root.locator(".bp-node:not([data-dim])").count(), 3);
+    assert.equal(await root.locator('.bp-node:not([data-dim])[data-bp-health="dead"]').count(), 3);
+    await toolbar.getByRole("button", { name: "Show everything" }).click();
+    assert.equal(await root.locator(".bp-node:not([data-dim])").count(), 10);
     await toolbar.getByRole("button", { name: "Fit" }).click();
 
     // Verify Light theme readability + screenshot
