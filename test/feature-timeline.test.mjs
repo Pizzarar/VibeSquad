@@ -419,6 +419,30 @@ test("M3: a reviewer joins the work row of a writer in its worktree; writers on 
   assert.deepEqual(run(status({ work: [wk3] }), [v3]).shown.map(r => [r.key, r.agentIds.sort()]), [["work:w1", ["rv1", "wr1", "wr3"]]]);
 });
 
+test("Desk188 low: a reviewer stays on the worktree row when another writer in that worktree names no row", () => {
+  const wk = w("w1", "a", "active", { nextAction: "Build the foo thing", dispatch: { attempts: [{ agentId: "wr1" }] } });
+  const v = view([{ lane: L("a"), members: [
+    member(agent("wr1", { cwd: WT("shared") })), member(agent("wr9", { cwd: WT("shared") })),
+    member(agent("rv1", { cwd: WT("shared") }), { agentType: "review" }),
+  ] }]);
+  const t = run(status({ work: [wk] }), [v]);
+  assert.deepEqual(t.shown.map(r => [r.key, r.agentIds.sort()]).sort(), [["work:w1", ["wr1"]], ["wt:site/shared", ["rv1", "wr9"]]]);
+});
+
+test("Desk189 item 6: an Implement writer whose job reads like a review ('gate ...') keeps its labels.feature over the worktree name", () => {
+  // Live rn-14469eaf913f: profile Implement, job "gate answer store", feature "Decide inline", cwd desk-answer-store; classifyAgent guessed "review".
+  const v = view([{ lane: L("desk-redesign"), members: [
+    member(agent("w1", { cwd: WT("desk-answer-store"), labels: { profile: "Implement", job: "gate answer store", feature: "Decide inline" } }), { agentType: "review" }),
+  ] }]);
+  const r = run(status(), [v]).shown[0];
+  assert.deepEqual([r.key, r.name], ["feat:decide inline", "Decide inline"]);
+  // A real Review profile still never names the row while a worktree can.
+  const v2 = view([{ lane: L("desk-redesign"), members: [
+    member(agent("r1", { cwd: WT("desk-answer-store"), labels: { profile: "Review", feature: "Decide inline" } }), { agentType: "implement" }),
+  ] }]);
+  assert.equal(run(status(), [v2]).shown[0].name, "Answer store");
+});
+
 test("M4: stopped work with nothing to answer never needs you (features)", () => {
   const s = status({ work: [w("w-s", "a", "blocked", { nextAction: "Wave unit", retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED" } })] });
   const t = run(s, [view([{ lane: L("a") }])]);

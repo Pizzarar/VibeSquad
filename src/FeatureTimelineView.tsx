@@ -151,6 +151,31 @@ function FeatureRowView({ row, live, clockNow, selected, onSelect, canJump, onJu
   </div>;
 }
 
+/** The Now list header names what it counts, by state ("4 running · 11 errored"), so it matches the Now tile (Desk189 minor 2). */
+const HEAD_WORD: Record<WorkState, string> = { running: "running", "needs-owner": "need you", errored: "errored", idle: "idle", done: "done", unknown: "status unknown" };
+export function shownHead(rows: readonly FeatureRow[], known: boolean): string {
+  if (!rows.length) return "Shown · 0";
+  const n = new Map<string, number>();
+  for (const row of rows) { const w = row.stopped ? "stopped" : HEAD_WORD[row.state]; n.set(w, (n.get(w) ?? 0) + 1); }
+  const order = ["running", "need you", "errored", "stopped", "idle", "done", "status unknown"];
+  const text = order.filter(w => n.has(w)).map(w => `${n.get(w)} ${w}`).join(" · ");
+  return known ? text : `last known: ${text}`;
+}
+/** One line on the Now view naming what is lined up, in the Coming list's order (Desk189 major). "Coming", never "next": nothing here
+ *  is started or promised an order. null = unknown (load failed or not live): says so, never 0. */
+const COMING_NAMES = 3;
+export function comingLineText(coming: readonly ComingRow[] | null): string {
+  if (coming === null) return "Coming: status unknown";
+  if (!coming.length) return "Coming: nothing is lined up";
+  const more = coming.length - COMING_NAMES;
+  return `Coming: ${coming.slice(0, COMING_NAMES).map(c => c.name).join(" · ")}${more > 0 ? ` · +${more} more` : ""}`;
+}
+function ComingLine({ coming, onOpen }: { coming: readonly ComingRow[] | null; onOpen: () => void }) {
+  const text = comingLineText(coming);
+  return <button type="button" className="fx-coming-line" data-testid="fx-coming-line" data-unknown={coming === null || undefined} onClick={onOpen}
+    title={coming?.length ? `${coming.map(c => c.name).join(" · ")}. Show the Coming list` : "Show the Coming list"}><span>{text}</span></button>;
+}
+
 const QUIET_GLYPH: Record<WorkState, string> = { idle: "·", done: "✓", errored: "⚠", running: "•", "needs-owner": "!", unknown: "?" };
 
 export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onSelect, onAsk, onOpenAgent, onOpenTry, laneName, asOf, viewToggle, problems, onRetry, loading = false }: {
@@ -290,11 +315,12 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     // Now: the shown rows, then one Quiet row that folds everything else.
     if (!timeline.known && !shown.length) return <p className="fx-empty"><UnknownNote text="Status unknown: cannot tell what is running, waiting on you or coming." testId="fx-unknown" /></p>;
     return <>
-      <div className="fx-sec">Shown · {shown.length}</div>
+      <div className="fx-sec" data-testid="fx-shown-head">{shownHead(shown, known)}</div>
       {!shown.length && <p className="fx-empty" role="status">{known ? "Nothing is running and nothing needs you right now." : <UnknownNote text="Status unknown: nothing confirmed running." />}</p>}
       {groupErrors(shown).map(part => "rows" in part
-        ? <ErrorGroup key={part.key} group={part} render={row => <FeatureRowView key={row.key} {...rowProps(row)} />} />
+        ? <ErrorGroup key={part.key} group={part} live={known} render={row => <FeatureRowView key={row.key} {...rowProps(row)} />} />
         : <FeatureRowView key={part.key} {...rowProps(part)} />)}
+      <ComingLine coming={known && counts.coming !== null ? timeline.coming : null} onOpen={() => choose("coming")} />
       {quiet.length > 0 && <>
         <div className="fx-quiet" data-testid="fx-quiet" data-open={quietOpen || undefined} ref={quietRef}>
           <button type="button" aria-expanded={quietOpen} aria-controls="fx-quiet-list" onClick={() => setQuietOpen(v => !v)}>
@@ -389,7 +415,7 @@ const SEEN_KEY = "vs.timeline.errgroup.seen.v1";
 function readSeen(): Record<string, string[]> {
   try { return JSON.parse(sessionStorage.getItem(SEEN_KEY) ?? "{}") ?? {}; } catch { return {}; }
 }
-function ErrorGroup({ group, render }: { group: ErrorGroupPart; render: (row: FeatureRow) => ReactNode }) {
+function ErrorGroup({ group, live, render }: { group: ErrorGroupPart; live: boolean; render: (row: FeatureRow) => ReactNode }) {
   const [open, setOpen] = useState(false);
   // Rows the owner saw the last time they opened this group. A row not in that list is new: the closed header says so.
   const [seen, setSeen] = useState<string[] | undefined>(() => readSeen()[group.text]);
@@ -400,6 +426,8 @@ function ErrorGroup({ group, render }: { group: ErrorGroupPart; render: (row: Fe
     setSeen(keys);
   };
   const toggle = () => { if (!open) markSeen(); setOpen(v => !v); };
+  // No stored baseline: the rows shown on the first live render are the baseline, so later arrivals count as new (Desk189 minor 3).
+  useEffect(() => { if (!seen && live) markSeen(); }, [seen, live]); // eslint-disable-line react-hooks/exhaustive-deps
   // While open, a row that joins the group is on screen, so it counts as seen.
   useEffect(() => { if (open && fresh > 0) markSeen(); }, [open, fresh]); // eslint-disable-line react-hooks/exhaustive-deps
   const n = group.rows.length;
@@ -422,7 +450,7 @@ export function NeedsCaption({ features, openAsks }: { features: number | null; 
   const open = () => window.dispatchEvent(new CustomEvent(NEEDS_CHIP_OPEN_EVENT));
   const text = openAsks === null ? "Features only. Other open asks are in Needs you."
     : openAsks === 0 ? "Features only. No other ask is open."
-    : `Features only. ${openAsks.toLocaleString("en-US")} open ${openAsks === 1 ? "ask" : "asks"} in all ${openAsks === 1 ? "waits" : "wait"} in Needs you${features === 0 ? ", none tied to a feature" : ""}.`;
+    : `Features only. ${openAsks.toLocaleString("en-US")} open ${openAsks === 1 ? "ask waits" : "asks wait"} in Needs you${features === 0 ? ", none tied to a feature" : ""}.`;
   return <small className="fx-needs-cap" data-testid="fx-needs-caption">{text}
     {openAsks !== 0 && <button type="button" className="fx-linkbtn" onClick={open} title="Open the Needs you list">Open Needs you</button>}</small>;
 }

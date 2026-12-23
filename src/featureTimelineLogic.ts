@@ -277,7 +277,13 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     return { state: m.agent.status === "running" ? "running" : "idle" };
   };
   const featureOf = (m: Member) => low(clean(labelsOf(m.agent).feature).replace(/\s+/g, " "));
-  const isWriter = (m: Member) => m.kind === "worker" && m.agentType !== "review";
+  // The recorded spawn profile decides; the title/job word guess (classifyAgent) only when there is none. A job like "gate answer store"
+  // made the guess read "review", so an Implement writer's labels.feature lost to its worktree name (Desk189 item 6).
+  const isWriter = (m: Member) => {
+    if (m.kind !== "worker") return false;
+    const profile = low(clean(labelsOf(m.agent).profile));
+    return profile ? !/^review\b/.test(profile) : m.agentType !== "review";
+  };
   const wtOf = (m: Member) => { const wt = managedWorktree(m.agent.cwd); return wt && sameStr(wt.project, projectId) ? wt : null; };
   /** The row an agent names by itself: a work item that lists it, a recorded unit (labels.unit or its worktree), or labels.feature. */
   const ownTarget = (m: Member & { lane: string }): string | null => {
@@ -294,17 +300,22 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     return feat ? `feat:${feat}` : null;
   };
   // A managed worktree's writers' rows. A reviewer or helper with no row of its own joins its writer's row when the worktree's writers
-  // all name one row; writers on different rows (two features in one worktree) leave it on its own worktree row rather than guess.
+  // all name one row; writers on different rows (two features in one worktree), or any writer there that names no row, leave it on its
+  // own worktree row rather than guess (Desk188 low: the unnamed writer may be the one it reviews).
   const writerRowsOfWt = new Map<string, Set<string>>();
+  const unnamedWritersOfWt = new Map<string, number>();
   for (const m of roster) {
-    const wt = wtOf(m), key = isWriter(m) ? ownTarget(m) : null;
-    if (wt && key) { const set = writerRowsOfWt.get(wt.unit) ?? new Set<string>(); set.add(key); writerRowsOfWt.set(wt.unit, set); }
+    const wt = wtOf(m);
+    if (!wt || !isWriter(m)) continue;
+    const key = ownTarget(m);
+    if (key) { const set = writerRowsOfWt.get(wt.unit) ?? new Set<string>(); set.add(key); writerRowsOfWt.set(wt.unit, set); }
+    else unnamedWritersOfWt.set(wt.unit, (unnamedWritersOfWt.get(wt.unit) ?? 0) + 1);
   }
   const targetOf = (m: Member & { lane: string }): string => {
     const own = ownTarget(m);
     if (own) return own;
     const wt = wtOf(m);
-    if (wt) { const rows = writerRowsOfWt.get(wt.unit); return rows?.size === 1 ? [...rows][0] : `wt:${wt.project}/${wt.unit}`; }
+    if (wt) { const rows = writerRowsOfWt.get(wt.unit); return rows?.size === 1 && !unnamedWritersOfWt.get(wt.unit) ? [...rows][0] : `wt:${wt.project}/${wt.unit}`; }
     const other = managedWorktree(m.agent.cwd);
     if (other) return `wt:${other.project}/${other.unit}`;
     return `lane:${low(m.lane)}`;

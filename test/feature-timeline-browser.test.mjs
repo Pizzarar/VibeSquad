@@ -405,3 +405,28 @@ test("Major 2: errored rows with the same reason fold into one row with a count;
     assert.equal(await fx.locator(".fx-list > .fx-row", { hasText: "Silent" }).count(), 1);
   });
 });
+
+test("Desk189 minor 3: with no stored baseline the first render seeds it, so a later arrival reads as new and the first ones do not", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { agents: SILENT }, async page => {
+    const group = page.getByTestId("fx-error-group");
+    assert.equal(await group.count(), 1);
+    assert.equal(await group.getByTestId("fx-error-group-new").count(), 0, "the errors already there are not new");
+    await page.evaluate(agents => window.__fxEs.onmessage({ data: JSON.stringify({ kind: "roster", agents }) }), [...AGENTS, ...SILENT, silentErr("rn-s4", "Silent four")]);
+    await page.waitForTimeout(500);
+    assert.equal((await group.getByTestId("fx-error-group-new").innerText()).trim(), "1 new", "never opened, still counted");
+  });
+});
+
+test("Desk189 major: the Now view names what is coming above the fold and opens the Coming list", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { agents: SILENT }, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    const line = fx.getByTestId("fx-coming-line");
+    assert.match(await line.innerText(), /^Coming: Coming tile list · Ideas footer polish/);
+    assert.doesNotMatch(await line.innerText(), /next|\+0 more/i);
+    const box = await line.boundingBox();
+    assert.ok(box && box.y + box.height <= 900, `visible without scrolling: ${JSON.stringify(box)}`);
+    assert.match(await fx.getByTestId("fx-shown-head").innerText(), /running/i);
+    await line.click();
+    assert.equal(await fx.getByTestId("fx-tile-coming").getAttribute("aria-pressed"), "true");
+  });
+});

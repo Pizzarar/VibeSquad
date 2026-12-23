@@ -587,3 +587,8 @@ html[data-theme="light"] .fx { --tl-mint: #086b57; }
 .fx-eg-list { display: flex; flex-direction: column; gap: 4px; padding: 0 6px 6px; }
 html[data-vibe="boring"] .fx-eg-new { border-radius: 999px; }
 
+/* Desk189 major: one "Coming: a · b · c · +N more" line on the Now view; long names truncate, the line never wraps or widens the list. */
+.fx .fx-coming-line { display: flex; flex: none; align-items: center; min-width: 0; max-width: 100%; padding: 5px 10px; border: 1px dashed var(--border); border-radius: 5px; background: transparent; color: var(--text-2); font-size: 12.5px; text-align: left; cursor: pointer; }
+.fx-coming-line > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.fx .fx-coming-line:hover { color: var(--text-1); border-color: var(--text-3); }
+.fx-coming-line[data-unknown] { color: var(--text-3); font-style: italic; }
