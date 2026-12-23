@@ -233,7 +233,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const selected = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
   const matchedTab = selected ? orderedTabs.find(item => item.id === selected) : undefined;
   const tab = matchedTab ?? stationTabs[0];
-  const activeTabIdForUi = matchedTab?.id ?? (tryOpensPanel ? undefined : "try");
+  // Final mock: a Feature page is opened from the Timeline, so that tab stays lit. Home and Decide are not the cockpit, so it never lights there.
+  const featureTabId = isMock && cockpit && route?.kind === "feature" && !selection ? "timeline" : undefined;
+  const activeTabIdForUi = matchedTab?.id ?? featureTabId ?? (tryOpensPanel ? undefined : "try");
   const stations = getStations();
   const station = tab.id === "try" && tryOpensPanel ? tryStationDescriptor : stations.find(item => item.id === tab.id);
   const open = tryOpensPanel ? !!matchedTab : tab.id !== "try";

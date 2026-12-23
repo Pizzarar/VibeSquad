@@ -751,6 +751,7 @@ html[data-skin="final-mock"] .sg-mock-rule-num {
   flex: 0 0 14px;
   font-family: "DotGothic16", monospace;
   font-size: 15px;
+  letter-spacing: 0.1em;
   font-weight: 400;
   color: var(--amber, #ffc46c);
   text-align: center;
