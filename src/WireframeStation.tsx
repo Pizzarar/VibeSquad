@@ -8,16 +8,23 @@ import {
 } from "./wireframeStationLogic";
 import { getWireframe, putWireframe } from "./wireframeApi";
 import type { GridKind } from "./wireframeGrid";
-import { builtLayoutFor, builtOnlyNotes, diffLayouts, diffToast, type Mismatch } from "./wireframeDiff";
+import type { UiPackRegion } from "./mockArtifactView";
+import { builtLayoutFor, builtLayoutFromRegions, builtOnlyNotes, diffLayouts, diffToast, type Mismatch } from "./wireframeDiff";
+import { sampleById } from "./wireframeSamples";
 
 export type WireframeBodyProps = {
   project: string;
   screenId?: string;
+  screenLabel?: string;
   artifactId?: string;
   active?: boolean;
   diffMode?: boolean;
   hideScreenPicker?: boolean;
   hideDiffToggle?: boolean;
+  captureBgUrl?: string;
+  captureRegions?: readonly UiPackRegion[];
+  captureViewport?: { width: number; height: number };
+  hasCaptureMock?: boolean;
   onDiffModeChange?: (on: boolean) => void;
   onScreenChange?: (screenId: string) => void;
   onPin?: (pinned: boolean) => void;
@@ -43,7 +50,14 @@ function Mini({ cols, rows, boxes, h }: { cols: number; rows: number; boxes: rea
 }
 
 function screenName(id: string) {
-  return SCREEN_NAMES.get(id) ?? id;
+  if (SCREEN_NAMES.has(id)) return SCREEN_NAMES.get(id)!;
+  const sample = sampleById(id);
+  if (sample) return sample.label;
+  return id
+    .split("-")
+    .filter(Boolean)
+    .map((w) => w[0].toUpperCase() + w.slice(1))
+    .join(" ") || id;
 }
 
 function loadDraft(project: string, screenId: string) {
@@ -59,14 +73,19 @@ function loadDraft(project: string, screenId: string) {
   };
 }
 
-function Editor({ project, screenId, artifactId, active = true, diffMode, hideScreenPicker = false, hideDiffToggle = false, onDiffModeChange, onPin, onScreen }: {
+function Editor({ project, screenId, screenLabel, artifactId, active = true, diffMode, hideScreenPicker = false, hideDiffToggle = false, captureBgUrl, captureRegions, captureViewport, hasCaptureMock = false, onDiffModeChange, onPin, onScreen }: {
   project: string;
   screenId: string;
+  screenLabel?: string;
   artifactId?: string;
   active?: boolean;
   diffMode?: boolean;
   hideScreenPicker?: boolean;
   hideDiffToggle?: boolean;
+  captureBgUrl?: string;
+  captureRegions?: readonly UiPackRegion[];
+  captureViewport?: { width: number; height: number };
+  hasCaptureMock?: boolean;
   onDiffModeChange?: (on: boolean) => void;
   onPin?: (pinned: boolean) => void;
   onScreen: (id: string) => void;
@@ -77,6 +96,7 @@ function Editor({ project, screenId, artifactId, active = true, diffMode, hideSc
   const syncRef = useRef<ReturnType<typeof createScreenSync> | null>(null), skipSave = useRef(false);
   const [syncActivated, setSyncActivated] = useState(active);
   useEffect(() => { if (active) setSyncActivated(true); }, [active]);
+  const seededRef = useRef(false);
   const [view, setView] = useState<string>("yours"); // "yours" or a riff id
   const [showPk, setShowPk] = useState(false);
   const [showBrief, setShowBrief] = useState(false);
@@ -103,6 +123,31 @@ function Editor({ project, screenId, artifactId, active = true, diffMode, hideSc
   useEffect(() => { if (skipSave.current) { skipSave.current = false; return; } if (d !== first.current) syncRef.current?.save(d); }, [d]);
   useEffect(() => { if (!st.toast) return; const t = setTimeout(() => dispatch({ type: "dismissToast" }), 8000); return () => clearTimeout(t); }, [st.toast]);
 
+  // Item 1: Seed starter boxes once from capture regions when the screen has a capture mock and no saved boxes.
+  useEffect(() => {
+    if (!hasCaptureMock || !captureRegions?.length || seededRef.current) return;
+    if (syncState === "syncing") return;
+    if (d.boxes.length > 0 || st.past.length > 0) {
+      seededRef.current = true;
+      return;
+    }
+    const built = builtLayoutFromRegions(captureRegions, captureViewport, d.cols, d.rows);
+    if (!built?.boxes.length) return;
+    seededRef.current = true;
+    const starter: Box[] = built.boxes.map((b) => ({
+      id: b.id,
+      title: b.title,
+      kind: archOf(b.kind)[0],
+      x: b.x,
+      y: b.y,
+      w: b.w,
+      h: b.h,
+      intent: "",
+      steer: [],
+    }));
+    dispatch({ type: "seed", boxes: starter });
+  }, [hasCaptureMock, captureRegions, captureViewport, syncState, d.boxes.length, d.cols, d.rows, st.past.length]);
+
   const riff = view === "yours" ? null : d.riffs.find((r) => r.id === view) ?? null;
   const yours = !riff;
   const shown = riff ? riff.boxes : d.boxes;
@@ -110,12 +155,16 @@ function Editor({ project, screenId, artifactId, active = true, diffMode, hideSc
   const pk = useMemo(() => (yours && showPk ? pockets(d.cols, d.rows, d.boxes) : []), [yours, showPk, d.cols, d.rows, d.boxes]);
   const ov = useMemo(() => overlapIds(shown), [shown]);
   const pct = usedPct(d.cols, d.rows, shown);
-  const name = d.name;
+  const name = screenLabel ?? (d.name === screenId ? screenName(screenId) : d.name);
   const isText = briefMode === "text";
   const specErrors = useMemo(() => (showBrief && briefMode === "json" ? specErrorsOf(name, d.cols, d.rows, shown) : []), [showBrief, briefMode, name, d.cols, d.rows, shown]);
   const briefText = showBrief ? (briefMode === "json" ? exportJSON(name, d.cols, d.rows, shown) : exportBrief(name, d.cols, d.rows, shown)) : "";
 
-  const built = useMemo(() => (diff.on ? builtLayoutFor(screenId, d.boxes, d.cols, d.rows) : null), [diff.on, screenId, d.boxes, d.cols, d.rows]);
+  const captureFallback = useMemo(
+    () => (hasCaptureMock && captureRegions?.length ? { regions: captureRegions, viewport: captureViewport } : undefined),
+    [hasCaptureMock, captureRegions, captureViewport],
+  );
+  const built = useMemo(() => (diff.on ? builtLayoutFor(screenId, d.boxes, d.cols, d.rows, captureFallback) : null), [diff.on, screenId, d.boxes, d.cols, d.rows, captureFallback]);
   const mism = useMemo<Mismatch[] | null>(() => (built ? diffLayouts(d.boxes, built) : null), [built, d.boxes]);
   const diffs = useMemo(() => (mism && yours ? new Map(mism.map((m) => [m.boxId, m.note])) : undefined), [mism, yours]);
   const diffNotes = useMemo(() => (mism && yours ? new Map(mism.map((m) => [m.boxId, m.notes])) : undefined), [mism, yours]);
@@ -133,18 +182,18 @@ function Editor({ project, screenId, artifactId, active = true, diffMode, hideSc
   useEffect(() => {
     if (diffMode === undefined) return;
     if (diffMode) {
-      setDiff((cur) => (cur.on || cur.nobuilt) ? cur : (builtLayoutFor(screenId, d.boxes, d.cols, d.rows) ? { on: true, nobuilt: false, dismissed: false } : { on: false, nobuilt: true, dismissed: false }));
+      setDiff((cur) => (cur.on || cur.nobuilt) ? cur : (builtLayoutFor(screenId, d.boxes, d.cols, d.rows, captureFallback) ? { on: true, nobuilt: false, dismissed: false } : { on: false, nobuilt: true, dismissed: false }));
     } else {
       setDiff((cur) => (!cur.on && !cur.nobuilt) ? cur : { on: false, nobuilt: false, dismissed: false });
     }
-  }, [diffMode, screenId, d.boxes, d.cols, d.rows]);
+  }, [diffMode, screenId, d.boxes, d.cols, d.rows, captureFallback]);
   const toggleDiff = () => {
     if (diff.on || diff.nobuilt) {
       setDiff({ on: false, nobuilt: false, dismissed: false });
       onDiffModeChange?.(false);
       return;
     }
-    setDiff(builtLayoutFor(screenId, d.boxes, d.cols, d.rows) ? { on: true, nobuilt: false, dismissed: false } : { on: false, nobuilt: true, dismissed: false });
+    setDiff(builtLayoutFor(screenId, d.boxes, d.cols, d.rows, captureFallback) ? { on: true, nobuilt: false, dismissed: false } : { on: false, nobuilt: true, dismissed: false });
     onDiffModeChange?.(true);
   };
   const add = useCallback((kind: GridKind, at?: [number, number]) => { if (yours) dispatch({ type: "add", kind, id: freshId(d.boxes), at }); }, [yours, d.boxes]);
@@ -246,6 +295,7 @@ function Editor({ project, screenId, artifactId, active = true, diffMode, hideSc
           ) : null}
           <WireframeCanvas
             cols={d.cols} rows={d.rows} boxes={shown} selId={sel?.id ?? null} readOnly={!yours} overlaps={ov} pockets={pk} diffs={diffs} diffNotes={diffNotes}
+            captureBgUrl={hasCaptureMock ? captureBgUrl : undefined}
             onSelect={select} onDelete={del} onRect={rect} onDraw={(r) => { titleFocus.current = true; dispatch({ type: "draw", id: freshId(d.boxes), rect: r }); }}
             onDrop={(k, x, y) => add(k, [x, y])} onFill={(i) => dispatch({ type: "fill", index: i, id: freshId(d.boxes) })} onPull={(i) => dispatch({ type: "pull", index: i })}
           />
@@ -317,12 +367,12 @@ function Editor({ project, screenId, artifactId, active = true, diffMode, hideSc
 }
 
 /** Station body. `screenId` is the open screen (tab kind `wireframe:<screenId>`); `artifactId` rides along for the linked mock. */
-export default function WireframeStation({ project, screenId, artifactId, active = true, diffMode, hideScreenPicker = false, hideDiffToggle = false, onDiffModeChange, onScreenChange, onPin }: WireframeBodyProps) {
+export default function WireframeStation({ project, screenId, screenLabel, artifactId, active = true, diffMode, hideScreenPicker = false, hideDiffToggle = false, captureBgUrl, captureRegions, captureViewport, hasCaptureMock = false, onDiffModeChange, onScreenChange, onPin }: WireframeBodyProps) {
   const [scr, setScr] = useState(screenId || DEFAULT_SCREEN);
   useEffect(() => { if (screenId) setScr(screenId); }, [screenId]);
   const handleScreen = (next: string) => {
     setScr(next);
     onScreenChange?.(next);
   };
-  return <Editor key={`${project}\u0000${scr}`} project={project} screenId={scr} artifactId={artifactId} active={active} diffMode={diffMode} hideScreenPicker={hideScreenPicker} hideDiffToggle={hideDiffToggle} onDiffModeChange={onDiffModeChange} onPin={onPin} onScreen={handleScreen} />;
+  return <Editor key={`${project}\u0000${scr}`} project={project} screenId={scr} screenLabel={screenLabel} artifactId={artifactId} active={active} diffMode={diffMode} hideScreenPicker={hideScreenPicker} hideDiffToggle={hideDiffToggle} captureBgUrl={captureBgUrl} captureRegions={captureRegions} captureViewport={captureViewport} hasCaptureMock={hasCaptureMock} onDiffModeChange={onDiffModeChange} onPin={onPin} onScreen={handleScreen} />;
 }

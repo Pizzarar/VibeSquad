@@ -277,6 +277,36 @@ await withBrowserSession({ chromium: pw.chromium, exe }, async ({ openPage, base
 
       const pngFile = `${slug}.png`;
       const htmlFile = `${slug}.html`;
+      const regions = await page.evaluate(() => {
+        const specs = [
+          { id: "rail", title: "Nav rail", kind: "nav", sel: 'aside.boring-rail, nav.boring-rail, [data-testid="shell-v2-project-rail"], .boring-rail' },
+          { id: "topbar", title: "Top bar", kind: "topbar", sel: '[data-testid="boring-topbar"], header.boring-topbar, [data-testid="shell-v2-transport-bar"]' },
+          { id: "tabs", title: "Station tabs", kind: "tabs", sel: '[data-testid="shell-v2-station-strip"], .shell-v2-station-bar' },
+          { id: "main", title: "Main", kind: "stage", sel: '[data-testid="shell-v2-station-panel"], [data-testid="shell-v2-build-overview"], main.boring-main, .shell-v2-center, main' },
+          { id: "chat", title: "Chat", kind: "chat", sel: '[data-testid="shell-v2-right-stack"], #shell-v2-overlord-chat' },
+        ];
+        const vw = window.innerWidth || 1440;
+        const vh = window.innerHeight || 900;
+        const out = [];
+        for (const spec of specs) {
+          const el = [...document.querySelectorAll(spec.sel)].find((node) => {
+            const st = getComputedStyle(node);
+            if (st.display === "none" || st.visibility === "hidden") return false;
+            const r = node.getBoundingClientRect();
+            return r.width >= 20 && r.height >= 20;
+          });
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          const x = Math.max(0, Math.round(r.left));
+          const y = Math.max(0, Math.round(r.top));
+          const x2 = Math.min(vw, Math.round(r.right));
+          const y2 = Math.min(vh, Math.round(r.bottom));
+          if (x2 - x >= 20 && y2 - y >= 20) {
+            out.push({ id: spec.id, title: spec.title, kind: spec.kind, x, y, w: x2 - x, h: y2 - y });
+          }
+        }
+        return out;
+      });
       await page.screenshot({ path: path.join(OUT_DIR, pngFile), fullPage: false });
       fs.writeFileSync(path.join(OUT_DIR, htmlFile), await snapshotStaticHtml(page), "utf8");
       existing.set(slug, {
@@ -287,6 +317,8 @@ await withBrowserSession({ chromium: pw.chromium, exe }, async ({ openPage, base
         capturedAt: new Date().toISOString(),
         htmlFile,
         pngFile,
+        viewport: { width: 1440, height: 900 },
+        regions,
       });
       console.log(`Captured ${slug}`);
       await context.close();

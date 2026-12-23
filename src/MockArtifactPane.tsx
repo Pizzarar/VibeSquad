@@ -29,6 +29,12 @@ export type MockArtifactPaneProps = {
   screens?: readonly UiPackScreen[];
   screensLoading?: boolean;
   screensError?: string | null;
+  currentArtifactId?: string | null;
+  mockHistory?: readonly string[];
+  onSelectHistoryMock?: (artifactId: string) => void;
+  pendingCapture?: { screenEntryId: string; name: string; theme: "dark" | "light" } | null;
+  onStartFreshCapture?: (screenEntryId: string) => void;
+  onDismissPendingCapture?: () => void;
   onPickScreen?: (screenEntryId: string) => void;
   onCreate: (spec: string) => void;
   onRiff: (instruction: string) => void;
@@ -37,6 +43,7 @@ export type MockArtifactPaneProps = {
   /** @Dra seat fix H2: may the selected version's scripts run? (default false: fail closed) false shows a script-less preview and a "Run scripts" button. */
   scriptsAllowed?: boolean;
   onRunScripts?: (version: number) => void;
+  onPauseScripts?: (version: number) => void;
 };
 
 export default function MockArtifactPane({
@@ -50,6 +57,12 @@ export default function MockArtifactPane({
   screens = [],
   screensLoading = false,
   screensError = null,
+  currentArtifactId = null,
+  mockHistory = [],
+  onSelectHistoryMock,
+  pendingCapture = null,
+  onStartFreshCapture,
+  onDismissPendingCapture,
   onPickScreen,
   onCreate,
   onRiff,
@@ -57,6 +70,7 @@ export default function MockArtifactPane({
   onSelect,
   scriptsAllowed = false,
   onRunScripts,
+  onPauseScripts,
 }: MockArtifactPaneProps) {
   const [spec, setSpec] = useState("");
   const [chatOn, setChatOn] = useState(oneChatOnScreen);
@@ -73,9 +87,13 @@ export default function MockArtifactPane({
   const folded = chatOn && oneChatFoldOn("f7");
   const chipLabel = current ? riffChipLabel(current.title, current.version) : "";
 
-  // Live: a One Chat that mounts, unmounts or is minimized later flips the fold; losing the composer un-arms our chip.
+  // Live: a One Chat that mounts, unmounts or is minimized later flips the fold; losing the composer or leaving this screen un-arms our chip.
   useEffect(() => {
-    if (!active) return;
+    if (!active || !current) {
+      clearRiffChip(chipRef.current);
+      chipRef.current = null;
+      return;
+    }
     const check = () => {
       const on = oneChatOnScreen();
       setChatOn(on);
@@ -87,8 +105,13 @@ export default function MockArtifactPane({
     let raf = 0;
     const mo = new MutationObserver(() => { if (raf) return; raf = requestAnimationFrame(() => { raf = 0; check(); }); });
     mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-minimized"] });
-    return () => { mo.disconnect(); if (raf) cancelAnimationFrame(raf); };
-  }, [active]);
+    return () => {
+      mo.disconnect();
+      if (raf) cancelAnimationFrame(raf);
+      clearRiffChip(chipRef.current);
+      chipRef.current = null;
+    };
+  }, [active, currentArtifactId, current?.version]);
 
   // Measure the preview stage so 1440px full pages scale smoothly to fit the available width.
   useEffect(() => {
@@ -236,6 +259,19 @@ export default function MockArtifactPane({
   return (
     <div className="mock-artifact-pane" data-testid="mock-pane">
       <div className="mock-artifact-bar" role="toolbar" aria-label="Mock controls">
+        {mockHistory.length > 1 && currentArtifactId && onSelectHistoryMock ? (
+          <select
+            className="mock-select"
+            data-testid="mock-history-picker"
+            aria-label="Previous mocks"
+            value={currentArtifactId}
+            onChange={e => onSelectHistoryMock(e.target.value)}
+          >
+            {mockHistory.map((id, idx) => (
+              <option key={id} value={id}>{idx === 0 ? `Latest (${id.slice(0, 10)})` : `Previous ${idx} (${id.slice(0, 10)})`}</option>
+            ))}
+          </select>
+        ) : null}
         <select
           className="mock-select"
           data-testid="mock-version-picker"
@@ -271,6 +307,30 @@ export default function MockArtifactPane({
         )}
       </div>
 
+      {pendingCapture ? (
+        <div className="mock-missing-banner" role="status" data-testid="mock-existing-capture-banner">
+          <span>{`Opened existing mock for ${pendingCapture.name}.`}</span>
+          <span className="mock-start-actions">
+            {onStartFreshCapture ? (
+              <button
+                type="button"
+                className="mock-btn primary"
+                data-testid="mock-start-fresh-capture"
+                disabled={busy}
+                onClick={() => onStartFreshCapture(pendingCapture.screenEntryId)}
+              >
+                {`Start fresh from this screen (${pendingCapture.theme === "dark" ? "Dark" : "Light"})`}
+              </button>
+            ) : null}
+            {onDismissPendingCapture ? (
+              <button type="button" className="mock-btn" data-testid="mock-dismiss-capture" onClick={onDismissPendingCapture}>
+                Dismiss
+              </button>
+            ) : null}
+          </span>
+        </div>
+      ) : null}
+
       {!scriptsAllowed ? (
         <div className="mock-artifact-inert" role="status" data-testid="mock-scripts-off">
           <span>{statusText}</span>
@@ -280,7 +340,16 @@ export default function MockArtifactPane({
             </button>
           ) : null}
         </div>
-      ) : null}
+      ) : (
+        <div className="mock-artifact-inert mock-scripts-on" role="status" data-testid="mock-scripts-on">
+          <span>{`Scripts on (v${current.version}).`}</span>
+          {onPauseScripts ? (
+            <button type="button" className="mock-btn" data-testid="mock-pause-scripts" onClick={() => onPauseScripts(current.version)}>
+              Pause scripts
+            </button>
+          ) : null}
+        </div>
+      )}
 
       {chatHint ? <div className="mock-chat-hint" role="status" data-testid="mock-chat-hint">{chatHint}</div> : null}
 
@@ -289,6 +358,9 @@ export default function MockArtifactPane({
         className={`mock-frame-stage${fullPage ? (scaled ? " fit" : " actual") : ""}`}
         data-testid="mock-frame-stage"
         data-scale-mode={fullPage ? scaleMode : "fluid"}
+        tabIndex={fullPage && scaleMode === "actual" ? 0 : undefined}
+        role={fullPage && scaleMode === "actual" ? "region" : undefined}
+        aria-label={fullPage && scaleMode === "actual" ? "Actual size mock preview" : undefined}
       >
         {fullPage ? (
           <div

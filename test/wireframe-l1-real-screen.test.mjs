@@ -99,6 +99,7 @@ test("listing, png serving, and picking create v1 with createdBy snapshot (clien
   const img = await fetch(`http://127.0.0.1:${server.address().port}${l.data.screens[0].pngUrl}`, { headers: owner });
   assert.equal(img.status, 200);
   assert.equal(img.headers.get("content-type"), "image/png");
+  assert.equal(img.headers.get("x-content-type-options"), "nosniff");
   assert.deepEqual(Buffer.from(await img.arrayBuffer()), TINY_PNG);
 
   // Client attempts to spoof createdBy: "owner" — server must force "snapshot".
@@ -119,6 +120,38 @@ test("auth: non-owner and unauthenticated callers are refused on screen routes",
   assert.equal((await reqJson(agent, "/screens?project=game")).status, 403);
   assert.equal((await reqJson(agent, "/from-screen", { project: "game", screenId: "home-dark" })).status, 403);
   assert.equal((await reqJson({}, "/screens?project=game")).status, 403);
+});
+
+test("png route refuses non-.png extensions and non-PNG magic bytes", async () => {
+  cleanPack("game");
+  writePack("game", [
+    {
+      id: "svg-spoof",
+      screenId: "home",
+      name: "Home",
+      theme: "dark",
+      capturedAt: "2026-12-23T01:00:00.000Z",
+      htmlFile: "home-dark.html",
+      pngFile: "home-dark.svg",
+    },
+    {
+      id: "bad-magic",
+      screenId: "home",
+      name: "Home",
+      theme: "dark",
+      capturedAt: "2026-12-23T01:00:00.000Z",
+      htmlFile: "home-dark.html",
+      pngFile: "fake.png",
+    },
+  ], {
+    "home-dark.html": "<!doctype html><html><body>Hi</body></html>",
+    "home-dark.svg": "<svg xmlns='http://www.w3.org/2000/svg'/>",
+    "fake.png": "not-a-png",
+  });
+  const r1 = await fetch(`${base}/screens/svg-spoof/png?project=game`, { headers: owner });
+  assert.equal(r1.status, 400);
+  const r2 = await fetch(`${base}/screens/bad-magic/png?project=game`, { headers: owner });
+  assert.equal(r2.status, 400);
 });
 
 test("bad manifest is refused with 422 INVALID_MANIFEST", async () => {

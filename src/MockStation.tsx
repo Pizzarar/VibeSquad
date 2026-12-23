@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import MockArtifactPane from "./MockArtifactPane";
 import { resolveSelected, type MockVersion, type UiPackScreen } from "./mockArtifactView";
 import { addMockVersion, createMock, createMockFromScreen, createMockFromSpec, getMock, listMockVersions, listUiPackScreens, pinMock, riffMock } from "./mockApi";
-import { approveRun, looksLikeHtml, mergeLoadedVersion, scriptsAllowed, startMockMountLoad } from "./mockStationLogic";
+import { approveRun, looksLikeHtml, mergeLoadedVersion, revokeRun, scriptsAllowed, startMockMountLoad } from "./mockStationLogic";
 import { pinMockAsSpec } from "./mockPin";
 
 export type MockStationProps = {
@@ -13,7 +13,17 @@ export type MockStationProps = {
   artifactId?: string;
   active?: boolean;
   embedded?: boolean;
-  onArtifactId?: (artifactId: string, meta?: { screenId?: string; screenName?: string }) => void;
+  uiPackScreens?: readonly UiPackScreen[];
+  uiPackLoading?: boolean;
+  uiPackError?: string | null;
+  mockHistory?: readonly string[];
+  existingArtifactForScreen?: (screenId: string) => string | undefined;
+  pendingCapture?: { screenEntryId: string; name: string; theme: "dark" | "light" } | null;
+  onClearPendingCapture?: () => void;
+  onOpenExistingScreen?: (screenId: string, capture: { screenEntryId: string; name: string; theme: "dark" | "light" }) => void;
+  onSelectHistoryMock?: (artifactId: string) => void;
+  onVersionMeta?: (meta: { createdBy?: string | null }) => void;
+  onArtifactId?: (artifactId: string, meta?: { screenId?: string; screenName?: string; createdBy?: string | null }) => void;
   onClearLink?: () => void;
 };
 
@@ -26,6 +36,16 @@ export default function MockStation({
   artifactId: initialArtifactId,
   active = true,
   embedded = false,
+  uiPackScreens,
+  uiPackLoading,
+  uiPackError,
+  mockHistory,
+  existingArtifactForScreen,
+  pendingCapture = null,
+  onClearPendingCapture,
+  onOpenExistingScreen,
+  onSelectHistoryMock,
+  onVersionMeta,
   onArtifactId,
   onClearLink,
 }: MockStationProps) {
@@ -94,7 +114,7 @@ export default function MockStation({
     });
   }, [project, initialArtifactId]);
 
-  const needScreens = active && (!initialArtifactId || missingLink) && versions.length === 0;
+  const needScreens = uiPackScreens === undefined && active && (!initialArtifactId || missingLink) && versions.length === 0;
   useEffect(() => {
     if (!needScreens) return;
     let cancelled = false;
@@ -107,6 +127,10 @@ export default function MockStation({
     return () => { cancelled = true; };
   }, [project, needScreens]);
 
+  const effectiveScreens = uiPackScreens ?? screens;
+  const effectiveScreensLoading = uiPackScreens !== undefined ? (uiPackLoading ?? false) : screensLoading;
+  const effectiveScreensError = uiPackScreens !== undefined ? (uiPackError ?? null) : screensError;
+
   const onCreate = (text: string) => run(async () => {
     const pasted = looksLikeHtml(text);
     const made = pasted ? await createMock(project, text) : await createMockFromSpec(project, text);
@@ -115,19 +139,33 @@ export default function MockStation({
     onArtifactId?.(made.artifactId);
   });
 
-  const onPickScreen = (screenEntryId: string) => run(async () => {
-    const matched = screens.find(s => s.id === screenEntryId);
+  const createFromCapture = async (screenEntryId: string) => {
+    const matched = effectiveScreens.find(s => s.id === screenEntryId);
     const made = await createMockFromScreen(project, screenEntryId);
     const pickedScreenId = made.screenId ?? matched?.screenId;
     const pickedScreenName = matched?.name;
     setSpec("");
     if (pickedScreenId && screenId && pickedScreenId !== screenId && onArtifactId) {
       // Switching to another screen's tab: let WireframeBody link & open that screen without attaching it to this screen.
-      onArtifactId(made.artifactId, { screenId: pickedScreenId, screenName: pickedScreenName });
+      onArtifactId(made.artifactId, { screenId: pickedScreenId, screenName: pickedScreenName, createdBy: "snapshot" });
       return;
     }
     await load(made.artifactId, made.version);
-    onArtifactId?.(made.artifactId, pickedScreenId ? { screenId: pickedScreenId, screenName: pickedScreenName } : undefined);
+    onArtifactId?.(made.artifactId, pickedScreenId ? { screenId: pickedScreenId, screenName: pickedScreenName, createdBy: "snapshot" } : undefined);
+  };
+
+  const onPickScreen = (screenEntryId: string) => run(async () => {
+    const matched = effectiveScreens.find(s => s.id === screenEntryId);
+    const existingId = matched?.screenId ? existingArtifactForScreen?.(matched.screenId) : undefined;
+    if (existingId && matched && onOpenExistingScreen) {
+      onOpenExistingScreen(matched.screenId, { screenEntryId, name: matched.name, theme: matched.theme });
+      return;
+    }
+    await createFromCapture(screenEntryId);
+  });
+
+  const onStartFreshCapture = (screenEntryId: string) => run(async () => {
+    await createFromCapture(screenEntryId);
   });
 
   const onRiff = (text: string) => run(async () => {
@@ -163,8 +201,12 @@ export default function MockStation({
   };
 
   const current = resolveSelected(versions, selected); // the version the pane shows
+  useEffect(() => {
+    if (current) onVersionMeta?.({ createdBy: current.createdBy });
+  }, [current?.version, current?.createdBy]);
   const allowed = scriptsAllowed(current, artifactId, approved);
   const onRunScripts = (version: number) => { if (artifactId) setApproved(a => approveRun(a, artifactId, version)); };
+  const onPauseScripts = (version: number) => { if (artifactId) setApproved(a => revokeRun(a, artifactId, version)); };
 
   return (
     <div className="mock-station" data-testid="mock-station">
@@ -177,9 +219,15 @@ export default function MockStation({
         missingLink={missingLink}
         onClearMissingLink={missingLink ? handleClearMissingLink : undefined}
         active={active}
-        screens={screens}
-        screensLoading={screensLoading}
-        screensError={screensError}
+        screens={effectiveScreens}
+        screensLoading={effectiveScreensLoading}
+        screensError={effectiveScreensError}
+        currentArtifactId={artifactId}
+        mockHistory={mockHistory}
+        onSelectHistoryMock={onSelectHistoryMock}
+        pendingCapture={pendingCapture}
+        onStartFreshCapture={onStartFreshCapture}
+        onDismissPendingCapture={onClearPendingCapture}
         onPickScreen={onPickScreen}
         onCreate={onCreate}
         onRiff={onRiff}
@@ -187,6 +235,7 @@ export default function MockStation({
         onSelect={onSelect}
         scriptsAllowed={allowed}
         onRunScripts={onRunScripts}
+        onPauseScripts={onPauseScripts}
       />
       {note ? <div className="mock-note" role="status" data-testid="mock-note">{note}</div> : null}
     </div>

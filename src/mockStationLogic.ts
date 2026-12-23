@@ -115,3 +115,9 @@ export function scriptsAllowed(
 export function approveRun(approved: ReadonlySet<string>, artifactId: string, version: number): Set<string> {
   return new Set([...approved, versionKey(artifactId, version)]);
 }
+/** A new set with this one version's script approval revoked ("Pause scripts"). */
+export function revokeRun(approved: ReadonlySet<string>, artifactId: string, version: number): Set<string> {
+  const next = new Set(approved);
+  next.delete(versionKey(artifactId, version));
+  return next;
+}

@@ -189,6 +189,7 @@ export type Action =
   | { type: "version"; v: number }
   | { type: "adopt"; riffId: string }
   | { type: "import"; name: string; cols: number; rows: number; boxes: Box[] }
+  | { type: "seed"; boxes: Box[] }
   | { type: "pin" }
   | { type: "undo" }
   | { type: "dismissToast" }
@@ -274,9 +275,16 @@ export function reduce(s: State, a: Action): State {
       d.boxes = clone(r.boxes); d.ver = v; sel = d.boxes[0]?.id ?? null; msg = `Using ${r.model}’s layout. Your old one is in Versions.`; break;
     }
     case "import": {
-      const v = nextV(); d.versions.push({ v, label: "Before import", boxes: clone(d.boxes), name: d.name, cols: d.cols, rows: d.rows, riffs: clone(d.riffs) });
+      const v = nextV(); d.versions.push({ v, label: "Before import", boxes: clone(s.data.boxes), name: s.data.name, cols: s.data.cols, rows: s.data.rows, riffs: clone(s.data.riffs) });
       if (a.cols !== d.cols || a.rows !== d.rows) d.riffs = []; // riffs are drawn on the old grid; the snapshot above keeps them for restore
       d.name = a.name; d.cols = a.cols; d.rows = a.rows; d.boxes = clone(a.boxes); d.ver = v; sel = d.boxes[0]?.id ?? null; msg = `Imported ${boxesLabel(a.boxes.length)}. Your old layout is in Versions.`; break;
+    }
+    case "seed": {
+      if (d.boxes.length || !a.boxes.length) return s;
+      d.boxes = clone(a.boxes);
+      sel = d.boxes[0]?.id ?? null;
+      msg = `Seeded ${boxesLabel(d.boxes.length)} from the captured screen.`;
+      break;
     }
     case "pin": d.pinned = !d.pinned; msg = d.pinned ? `Pinned ${d.name} as the layout. Agents build to these boxes now.` : "Layout unpinned."; break;
   }
@@ -791,9 +799,50 @@ export function linkedScreenForArtifact(project: string, artifactId: string, sto
   return undefined;
 }
 
+const mockHistoryStorageKey = (project: string) => `vibesquad.wireframe.mockHistory.v1:${project}`;
+
+export function loadMockHistoryMap(project: string, store: Store | null = defaultStore()): Record<string, string[]> {
+  if (!store || !project) return {};
+  try {
+    const raw = store.getItem(mockHistoryStorageKey(project));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    const rec = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+    if (!rec || rec.v !== MOCK_LINK_STORAGE_VERSION || typeof rec.history !== "object" || rec.history === null || Array.isArray(rec.history)) return {};
+    const out: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(rec.history as Record<string, unknown>)) {
+      if (!SCREEN_ID_RE.test(k) || !Array.isArray(v)) continue;
+      const valid = v.filter((id): id is string => typeof id === "string" && MOCK_ARTIFACT_ID_RE.test(id));
+      if (valid.length) out[k] = valid;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function loadScreenMockHistory(project: string, screenId: string, store: Store | null = defaultStore()): string[] {
+  if (!SCREEN_ID_RE.test(screenId)) return [];
+  return loadMockHistoryMap(project, store)[screenId] ?? [];
+}
+
+export function recordScreenMockHistory(project: string, screenId: string, artifactId: string, store: Store | null = defaultStore()): void {
+  if (!store || !project || !SCREEN_ID_RE.test(screenId) || !MOCK_ARTIFACT_ID_RE.test(artifactId)) return;
+  try {
+    const map = loadMockHistoryMap(project, store);
+    const prev = map[screenId] ?? [];
+    const next = [artifactId, ...prev.filter((id) => id !== artifactId)].slice(0, 20);
+    map[screenId] = next;
+    store.setItem(mockHistoryStorageKey(project), JSON.stringify({ v: MOCK_LINK_STORAGE_VERSION, history: map }));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function linkScreenMock(project: string, screenId: string, artifactId: string, store: Store | null = defaultStore()): boolean {
   if (!store || !project || !SCREEN_ID_RE.test(screenId) || !MOCK_ARTIFACT_ID_RE.test(artifactId)) return false;
   try {
+    recordScreenMockHistory(project, screenId, artifactId, store);
     const links = loadMockLinks(project, store);
     if (links[screenId] === artifactId) return true;
     links[screenId] = artifactId;

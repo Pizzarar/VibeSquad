@@ -8,6 +8,7 @@
   position: relative; display: flex; flex-direction: column; gap: 8px; height: 100%; min-height: 0; min-width: 0; padding: 8px;
   container-type: inline-size; container-name: wfst; color: var(--wf-tx); font-size: 12.5px;
 }
+:root[data-theme="light"] .wf-station { --wf-inset: #eef0f3; }
 .wf-station button, .wf-station input, .wf-station select, .wf-station textarea { font: inherit; color: inherit; }
 .wf-grow { flex: 1 1 0; }
 .wf-dim, .wf-station .dim { color: var(--wf-tx3); }
@@ -39,7 +40,7 @@
 .wf-sel { flex: 0 1 150px; height: 26px; }
 .wf-title { flex: none; font-weight: 650; }
 .wf-intent { flex: none; height: auto; padding: 5px 8px; resize: none; line-height: 1.4; }
-.wf-btn:focus-visible, .wf-in:focus-visible, .wf-box:focus-visible, .wf-stamp:focus-visible, .wf-view:focus-visible { outline: 2px solid var(--wf-mint); outline-offset: 1px; }
+.wf-btn:focus-visible, .wf-in:focus-visible, .wf-box:focus-visible, .wf-stamp:focus-visible, .wf-view:focus-visible, .wf-lnk:focus-visible, .wf-pre:focus-visible, .wf-ver:focus-visible, .wf-x:focus-visible, .wf-viewscreen:focus-visible { outline: 2px solid var(--wf-mint, var(--mint-t)); outline-offset: 1px; }
 
 .wf-main { flex: 1 1 0; min-height: 0; display: grid; gap: 8px; grid-template-columns: 150px minmax(0, 1fr) 236px; grid-template-areas: "stamps can ins"; }
 .wf-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--wf-p2); border: 1px solid var(--wf-line); border-radius: 4px; box-shadow: var(--bevel); }
@@ -77,6 +78,7 @@
 .wf-grid.phone { border: 7px solid #2e3454; border-radius: 22px; }
 .wf-grid.ro { cursor: default; }
 .wf-grid.drop { outline: 2px dashed var(--wf-mint); outline-offset: 2px; }
+.wf-capture-bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; opacity: 0.22; pointer-events: none; user-select: none; border-radius: 3px; }
 .wf-box { container-type: size; container-name: wfbox; position: absolute; display: flex; flex-direction: column; border: 1.5px solid var(--wf-line); border-left: 4px solid var(--kc); border-radius: 4px; background: var(--wf-p2); overflow: hidden; cursor: move; box-shadow: 0 1px 0 var(--bevel-lo); }
 .wf-grid.ro .wf-box { cursor: default; }
 .wf-box:hover { border-color: var(--wf-tx3); border-left-color: var(--kc); }
