@@ -1369,7 +1369,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * runner-log record of who wrote the branch (or the range from `base`, reviewRangeBaseOf). With it, a candidate run counts
  * only when writerRunsByEvidence says it wrote the scope, and the result carries `scope` per branch
  * ("range" | "branch" | "fallback"). A loader that throws or returns null = every candidate counts (pre-1782).
- * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: (explainedTip: string) => Promise<{families: string[], unknownCoauthor: boolean} | null>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string, promiseContext?: Record<string, any> | null} | null, runWorktrees?: ((runs: any[]) => Promise<Map<string, {branches: string[], made: Set<string>, unreadable: boolean}>>) | null, namesBranch?: ((run: any, names: string[]) => Promise<boolean | null>) | null}} [opts]
+ * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: (explainedTip: string) => Promise<{families: string[], unknownCoauthor: boolean} | null>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string, promiseContext?: Record<string, any> | null, loadPromiseContext?: (() => Promise<Record<string, any> | null>) | null} | null, runWorktrees?: ((runs: any[]) => Promise<Map<string, {branches: string[], made: Set<string>, unreadable: boolean}>>) | null, namesBranch?: ((run: any, names: string[]) => Promise<boolean | null>) | null}} [opts]
  * idea-2840: `runWorktrees` (loadRunWorktrees) widens a branch's runs by worktree git state; `namesBranch` (runLogNamesBranch)
  * judges a run whose worktree is gone.
  * idea-1798: also `writerModels` (Claude model lines: branch record UNION labels), `writerModelsKnown` (EVERY branch looked up
@@ -1385,7 +1385,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * B3 (`perFamily: true`, the hook's call; off keeps the pre-B3 shape): `lines` = { [family]: { writerModels, records, writerModelsKnown } } for every writer family with model lines (claude's
  * equal the top-level fields); `unresolved` = no attribution, fallback Git credits or an ambiguous run (no cross-line grant);
  * `invalid` (r2 H2) = unknown explicit writer tokens or unresolved Co-Authored-By credits (the spawn refuses).
- * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, rangeFailures?: Array<{branch: string, reason: string}>, promiseContext?: Record<string, any>, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>, lines: Record<string, {writerModels: string[], records: string[][], writerModelsKnown: boolean}>, unresolved?: boolean, invalid?: string[]}>}
+ * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, rangeFailures?: Array<{branch: string, reason: string}>, promiseContext?: Record<string, any>, loadPromiseContext?: () => Promise<Record<string, any> | null>, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>, lines: Record<string, {writerModels: string[], records: string[][], writerModelsKnown: boolean}>, unresolved?: boolean, invalid?: string[]}>}
  */
 export async function resolveWriterFamilies({ labels, cwd, agents, evidence, rangeWriters, perFamily = false, promise = null, runWorktrees = null, namesBranch = null } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
@@ -1396,10 +1396,12 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
   // Report scope="promise" so metrics never confuse Tier A full-promise scope
   // with a non-Tier-A range falling back to branch scope (idea-3552).
   if (promise) {
-    const { families, branch, tip, promiseContext } = promise;
+    const { families, branch, tip, promiseContext, loadPromiseContext } = promise;
     return { families, branch, tipBranch: branch, source: fromLabel.length ? "label+branch" : "branch",
       scope: "promise", tips: { [branch]: tip }, writerModels: [], records: [], writerModelsKnown: false,
-      lines: {}, invalid, unresolved: false, ...(promiseContext ? { promiseContext } : {}) };
+      lines: {}, invalid, unresolved: false,
+      ...(promiseContext ? { promiseContext } : {}),
+      ...(typeof loadPromiseContext === "function" ? { loadPromiseContext } : {}) };
   }
   const branches = reviewBranchesOf(labels, cwd);
   const branch = branch0(branches);

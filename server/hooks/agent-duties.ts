@@ -3432,7 +3432,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           unresolved?: boolean;
           crossUnresolved?: boolean;
           promiseContext?: Record<string, any>;
+          loadPromiseContext?: () => Promise<Record<string, any> | null>;
         } | null = null;
+        const resolvePromiseContext = async (writers?: string[] | null) => {
+          if (!reviewWriter) return null;
+          const count = new Set((writers ?? []).map((w) => String(w ?? "").trim()).filter(Boolean)).size;
+          if (count <= 1) return null;
+          if (reviewWriter.promiseContext) return reviewWriter.promiseContext;
+          if (typeof reviewWriter.loadPromiseContext === "function") {
+            reviewWriter.promiseContext = (await reviewWriter.loadPromiseContext().catch(() => null)) ?? undefined;
+          }
+          return reviewWriter.promiseContext ?? null;
+        };
         const refuseTierAReviewModel = (model: string) => {
           throw reviewTierARefusal(requestedProfileName || matchedProfile?.name || "Review", model);
         };
@@ -3501,7 +3512,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   reviewCaller, labels: reqLabels, env, cwd, review: risk, writerLabels: writerLabelsForWaiver,
                 });
               }
-              promise = { families: evidence.families, branch: risk.branch, tip: risk.tip, promiseContext: evidence.promiseContext };
+              promise = { families: evidence.families, branch: risk.branch, tip: risk.tip, loadPromiseContext: evidence.loadPromiseContext };
             } catch (error) {
               logReviewerIneligible("unknown", "refused");
               throw error;
@@ -3534,6 +3545,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             unresolved: got.unresolved === true,
             crossUnresolved: (got as any).crossUnresolved === true,
             ...(got.promiseContext ? { promiseContext: got.promiseContext } : {}),
+            ...(typeof got.loadPromiseContext === "function" ? { loadPromiseContext: got.loadPromiseContext } : {}),
           };
           if (got.rangeFailures?.length) {
             for (const rf of got.rangeFailures) {
@@ -3675,14 +3687,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (waits) {
               if (needsIndependent) for (const family of waits.writer) logReviewerIneligible(family, "refused");
               if (waits.kind === "tierA-only") refuseTierAReviewModel(waits.pinned);
+              const promiseContext = await resolvePromiseContext(waits.writer);
               const text = formatReviewWaits({
                 ...waits, ...reviewCapInfo(waits.waitingOn ?? []),
                 independent: needsIndependent, family: waits.crossFamily || DEFAULT_REVIEW_FAMILY,
-                promiseContext: reviewWriter?.promiseContext,
+                promiseContext,
               });
               const promiseTag = reviewWriter?.scope === "promise" ? " scope=promise" : "";
               logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName} writer=${waits.writer.join("+")} source=${reviewWriter?.source ?? "?"}${promiseTag} ${waits.kind === "pinned" ? `pinned=${waits.pinned}` : reviewWaitMetric(waits)}`, []);
-              for (const pm of formatPromiseScopeMetrics(reviewWriter?.promiseContext, waits.writer)) {
+              for (const pm of formatPromiseScopeMetrics(promiseContext, waits.writer)) {
                 logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
               }
               throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
@@ -3996,14 +4009,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ] : [], blocked ? legacySpill?.exclusions : {}, reviewAvailability);
             const crossReason = !blocked && landed ? crossWhy(landed, String(matchedProfile.model ?? "")) : "";
             if (needsIndependent) for (const family of reviewWriter.families) logReviewerIneligible(family, "refused");
+            const promiseContext = await resolvePromiseContext(reviewWriter.families);
             const text = formatReviewWaits({
               ...waits, ...reviewCapInfo(waits.waitingOn), independent: needsIndependent, writer: reviewWriter.families,
               pinned: blocked ? "" : matchedProfile.name, crossReason, family: landed || DEFAULT_REVIEW_FAMILY,
-              promiseContext: reviewWriter.promiseContext,
+              promiseContext,
             });
             const promiseTag = reviewWriter.scope === "promise" ? " scope=promise" : "";
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName || matchedProfile.name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source}${promiseTag} legacy=${matchedProfile.name} ${blocked ? reviewWaitMetric(waits) : "pinned"}`, []);
-            for (const pm of formatPromiseScopeMetrics(reviewWriter.promiseContext, reviewWriter.families)) {
+            for (const pm of formatPromiseScopeMetrics(promiseContext, reviewWriter.families)) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
             throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
@@ -4945,8 +4959,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const onWriter = finalFam && reviewWriter.families.includes(finalFam);
           if (needsIndependent && (!finalFam || finalMaybeWriter.length || (onWriter && !waiver))) {
             logReviewerIneligible(finalFam, "refused");
-            const note = formatPromiseScopeNote(reviewWriter.promiseContext, reviewWriter.families);
-            for (const pm of formatPromiseScopeMetrics(reviewWriter.promiseContext, reviewWriter.families)) {
+            const promiseContext = await resolvePromiseContext(reviewWriter.families);
+            const note = formatPromiseScopeNote(promiseContext, reviewWriter.families);
+            for (const pm of formatPromiseScopeMetrics(promiseContext, reviewWriter.families)) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
             throw Object.assign(
@@ -4993,19 +5008,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (!waived) claudeCrossSpawns.set(reqAgentId || `${title}::${cwd}`, { text: crossText, at: Date.now() });
           } else if (verdict) {
             const name = requestedProfileName || matchedProfile?.name || "Review";
-            const text = formatReviewWaits({ writer: reviewWriter.families, pinned, crossReason: verdict.reason, family: finalFam, promiseContext: reviewWriter.promiseContext });
+            const promiseContext = await resolvePromiseContext(reviewWriter.families);
+            const text = formatReviewWaits({ writer: reviewWriter.families, pinned, crossReason: verdict.reason, family: finalFam, promiseContext });
             const promiseTag = reviewWriter.scope === "promise" ? " scope=promise" : "";
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source}${promiseTag} final=${pinned}${keepCaller ? " profile-override" : ""}`, []);
-            for (const pm of formatPromiseScopeMetrics(reviewWriter.promiseContext, reviewWriter.families)) {
+            for (const pm of formatPromiseScopeMetrics(promiseContext, reviewWriter.families)) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
             throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           } else if (finalMaybeWriter.length) {
             const name = requestedProfileName || matchedProfile?.name || "Review";
-            const text = formatReviewWaits({ writer: reviewWriter.families, pinned, promiseContext: reviewWriter.promiseContext });
+            const promiseContext = await resolvePromiseContext(reviewWriter.families);
+            const text = formatReviewWaits({ writer: reviewWriter.families, pinned, promiseContext });
             const promiseTag = reviewWriter.scope === "promise" ? " scope=promise" : "";
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source}${promiseTag} final=${pinned} reviewer-family-unknown maybe=${finalMaybeWriter.join("+")}${keepCaller ? " profile-override" : ""}`, []);
-            for (const pm of formatPromiseScopeMetrics(reviewWriter.promiseContext, reviewWriter.families)) {
+            for (const pm of formatPromiseScopeMetrics(promiseContext, reviewWriter.families)) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
             throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });

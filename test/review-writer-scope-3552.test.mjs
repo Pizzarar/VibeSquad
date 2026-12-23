@@ -447,26 +447,30 @@ test("stacked-on-unpushed-batch promise refusal is self-explaining and still ref
   assert.equal(risk.stakes, "tierA-invariant");
   const ev = await promiseWriterEvidence(repo, reqLabels, risk, agents);
   assert.deepEqual(ev.families, ["claude", "gemini"]);
-  assert.equal(ev.promiseContext.scanBaseRef, "origin/master");
-  assert.equal(ev.promiseContext.scanBaseSha, rootSha.slice(0, 9));
-  assert.equal(ev.promiseContext.requestedRange, reviewRange);
-  assert.deepEqual(ev.promiseContext.riskClasses, ["persistence", "spending-controls"]);
-  assert.ok(ev.promiseContext.elevatingPaths.some((p) => p.path === "runner/limits.mjs"));
-  assert.ok(ev.promiseContext.elevatingPaths.some((p) => p.path === "server/desk-answer-store.mjs"));
-  assert.ok(ev.promiseContext.unpushedBranches.includes("hub58-land-c"));
-  assert.ok(ev.promiseContext.unpushedBranches.includes("desk-answer-store"));
-  assert.equal(ev.promiseContext.unpushedBaseBranch, "hub58-land-c");
-  assert.ok(ev.promiseContext.contributors.some((c) => c.id === "rn-claude1" && c.branch === "desk-answer-store" && c.families.includes("claude")));
-  assert.ok(ev.promiseContext.contributors.some((c) => c.id === "rn-gemini1" && c.branch === "batch2-fixes" && c.families.includes("gemini")));
+  assert.equal(ev.promiseContext, undefined, "L4: promiseContext must be built lazily, not eagerly");
+  assert.equal(typeof ev.loadPromiseContext, "function");
+  const promiseContext = await ev.loadPromiseContext();
+  assert.equal(promiseContext.scanBaseRef, "origin/master");
+  assert.equal(promiseContext.scanBaseSha, rootSha.slice(0, 9));
+  assert.equal(promiseContext.requestedRange, reviewRange);
+  assert.deepEqual(promiseContext.riskClasses, ["persistence", "spending-controls"]);
+  assert.ok(promiseContext.elevatingPaths.some((p) => p.path === "runner/limits.mjs"));
+  assert.ok(promiseContext.elevatingPaths.some((p) => p.path === "server/desk-answer-store.mjs"));
+  assert.ok(promiseContext.unpushedBranches.includes("hub58-land-c"));
+  assert.ok(promiseContext.unpushedBranches.includes("desk-answer-store"));
+  assert.equal(promiseContext.unpushedBaseBranch, "hub58-land-c");
+  assert.ok(promiseContext.contributors.some((c) => c.id === "rn-claude1" && c.branch === "desk-answer-store" && c.families.includes("claude")));
+  assert.ok(promiseContext.contributors.some((c) => c.id === "rn-gemini1" && c.branch === "batch2-fixes" && c.families.includes("gemini")));
 
   const resolved = await resolveWriterFamilies({
     labels: reqLabels,
     cwd: repo,
     agents: [],
-    promise: { families: ev.families, branch: risk.branch, tip: risk.tip, promiseContext: ev.promiseContext },
+    promise: { families: ev.families, branch: risk.branch, tip: risk.tip, loadPromiseContext: ev.loadPromiseContext },
   });
   assert.equal(resolved.scope, "promise");
-  assert.deepEqual(resolved.promiseContext, ev.promiseContext);
+  assert.equal(resolved.loadPromiseContext, ev.loadPromiseContext);
+  assert.deepEqual(await resolved.loadPromiseContext(), promiseContext);
 
   // Full hook refusal test: pin claude on claude+gemini stacked promise scope.
   const before = new Map();
@@ -612,8 +616,10 @@ test("L2: requestedRange strips newlines/control chars and promise scope note ca
   const reqLabels = { team: "vibesquad", lane: "vibesquad", role: "worker", profile: "Review", branch: "l2-unit", reviewRange: dirtyRange };
   const risk = await inspectReview(repo, reqLabels);
   const ev = await promiseWriterEvidence(repo, reqLabels, risk, agents);
-  assert.ok(!/[\x00-\x1f\x7f]/.test(ev.promiseContext.requestedRange), `control char survived: ${JSON.stringify(ev.promiseContext.requestedRange)}`);
-  assert.ok(ev.promiseContext.requestedRange.includes("..HEAD"));
+  assert.equal(ev.promiseContext, undefined);
+  const promiseContext = await ev.loadPromiseContext();
+  assert.ok(!/[\x00-\x1f\x7f]/.test(promiseContext.requestedRange), `control char survived: ${JSON.stringify(promiseContext.requestedRange)}`);
+  assert.ok(promiseContext.requestedRange.includes("..HEAD"));
 
   // Direct formatter also strips control chars and caps whole note at 1200 chars.
   const longCtx = {

@@ -175,48 +175,62 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
     for (const run of runs) activity[run.id] = await readRunActivity(run.id);
     return activity;
   }, describeUnexplained: (unexplained, runs) => describeUnexplained(cwd, unexplained, runs, review.stakes) });
-  // idea-3552: capture why Tier A cumulative scope widened so mixed-writer refusals are self-explaining.
-  const scanBaseRef = (await scanBaseRefOf(cwd, review.base)) || "base";
+  // idea-3552 (L4): build promiseContext lazily only when a mixed-writer refusal is formatted,
+  // avoiding extra git calls (scanBaseRefOf, rev-parse, first-parent log) on normal Tier A admissions.
   const rawRange = REVIEW_RANGE_LABEL_KEYS.map(k => cleanText(labels?.[k])).find(Boolean) || "";
   const rawRangeBase = reviewRangeBaseOf(labels);
-  const requestedBaseSha = rawRangeBase
-    ? (await defaultGit(cwd, ["rev-parse", "--verify", "--quiet", `${rawRangeBase}^{commit}`]))?.trim() || ""
-    : "";
+  const scanBaseSha = String(review.base || "").slice(0, 9);
   const requestedRange = rawRange
     ? cleanText(rawRange.includes("..") ? rawRange : `${rawRange}..${review.tip.slice(0, 9)}`)
     : "";
-  const fpLog = unpushedBranches.length > 1
-    ? await defaultGit(cwd, ["log", "--first-parent", "--decorate=full", "--format=%D",
-      `--max-count=${MAX_BRANCH_COMMITS + 1}`, ...review.range, "--"])
-    : null;
-  const firstParentBranches = [];
-  for (const line of fpLog?.trim().split("\n") ?? []) {
-    for (const match of line.matchAll(/refs\/heads\/([^, ]+)/g)) {
-      if (!firstParentBranches.includes(match[1])) firstParentBranches.push(match[1]);
+  const riskClasses = [...(review.capabilities ?? [])];
+  const reviewMatches = [...(review.matches ?? [])];
+  const reviewRange = [...review.range];
+  const contributors = result.contributors ?? [];
+  let cachedPromiseContext = null;
+  const loadPromiseContext = () => {
+    if (!cachedPromiseContext) {
+      cachedPromiseContext = (async () => {
+        const scanBaseRef = (await scanBaseRefOf(cwd, review.base)) || "base";
+        const requestedBaseSha = rawRangeBase
+          ? (await defaultGit(cwd, ["rev-parse", "--verify", "--quiet", `${rawRangeBase}^{commit}`]))?.trim() || ""
+          : "";
+        const fpLog = unpushedBranches.length > 1
+          ? await defaultGit(cwd, ["log", "--first-parent", "--decorate=full", "--format=%D",
+            `--max-count=${MAX_BRANCH_COMMITS + 1}`, ...reviewRange, "--"])
+          : null;
+        const firstParentBranches = [];
+        for (const line of fpLog?.trim().split("\n") ?? []) {
+          for (const match of line.matchAll(/refs\/heads\/([^, ]+)/g)) {
+            if (!firstParentBranches.includes(match[1])) firstParentBranches.push(match[1]);
+          }
+        }
+        const unpushedBaseBranch =
+          unpushedBranches.find(b => requestedBaseSha && branchTips.get(b) === requestedBaseSha)
+          || firstParentBranches.find(b => unpushedBranches.includes(b))
+          || unpushedBranches[0]
+          || "";
+        const pathCaps = new Map();
+        for (const m of reviewMatches) {
+          if (!pathCaps.has(m.path)) pathCaps.set(m.path, new Set());
+          pathCaps.get(m.path).add(m.capability);
+        }
+        const elevatingPaths = [...pathCaps.entries()].map(([p, caps]) => ({ path: p, capabilities: [...caps].sort() }));
+        return {
+          scanBaseRef,
+          scanBaseSha,
+          requestedRange,
+          riskClasses,
+          elevatingPaths,
+          unpushedBranches,
+          unpushedBaseBranch,
+          contributors,
+        };
+      })();
     }
-  }
-  const unpushedBaseBranch =
-    unpushedBranches.find(b => requestedBaseSha && branchTips.get(b) === requestedBaseSha)
-    || firstParentBranches.find(b => unpushedBranches.includes(b))
-    || unpushedBranches[0]
-    || "";
-  const pathCaps = new Map();
-  for (const m of review.matches ?? []) {
-    if (!pathCaps.has(m.path)) pathCaps.set(m.path, new Set());
-    pathCaps.get(m.path).add(m.capability);
-  }
-  const elevatingPaths = [...pathCaps.entries()].map(([p, caps]) => ({ path: p, capabilities: [...caps].sort() }));
-  const promiseContext = {
-    scanBaseRef,
-    scanBaseSha: String(review.base || "").slice(0, 9),
-    requestedRange,
-    riskClasses: [...(review.capabilities ?? [])],
-    elevatingPaths,
-    unpushedBranches,
-    unpushedBaseBranch,
-    contributors: result.contributors ?? [],
+    return cachedPromiseContext;
   };
-  return { ...result, promiseContext };
+  return { ...result, loadPromiseContext };
 }
 
 // A prospective writer can use its own labels for admission only. Review
