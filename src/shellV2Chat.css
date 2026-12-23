@@ -178,7 +178,7 @@ html[data-vibe="boring"] .shell-v2-right-chat .timeline :is(.shell-v2-chat-tool 
   display: flex;
   flex-wrap: wrap; /* short labels keep it to one row at the default rail width */
   gap: 3px;
-  margin-block-end: 5px;
+  margin-block-end: 4px;
 }
 
 .shell-v2-right-chat .shell-v2-right-prompts button {
@@ -255,13 +255,13 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .shell-v2-chat-con
   align-items: center;
   gap: 8px;
   min-width: 0;
-  margin-block-end: 5px;
+  margin-block-end: 4px;
 }
 html[data-vibe="boring"] .shell-v2-right-chat .shell-v2-chat-status > .btn {
   flex: none;
-  min-height: 26px;
+  min-height: 24px;
   margin-inline-start: auto;
-  padding: 1px 8px;
+  padding: 0 8px;
   border: 1px solid var(--border-strong);
   border-radius: 6px;
   background: var(--surface-1);

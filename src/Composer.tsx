@@ -283,7 +283,8 @@ export function Composer({
     if (!foldOn) { ta.style.height = ""; ta.style.overflowY = ""; return; } // flag off: no inline sizing
     ta.style.height = "auto";
     const cap = 134;
-    ta.style.height = `${Math.min(Math.max(ta.scrollHeight + 2, 40), cap)}px`;
+    // The stylesheet's floor: 40px, or 32px while a decision is open above One Chat.
+    ta.style.height = `${Math.min(Math.max(ta.scrollHeight + 2, parseFloat(getComputedStyle(ta).minHeight) || 40), cap)}px`;
     ta.style.overflowY = ta.scrollHeight + 2 > cap ? "auto" : "hidden";
   }, [draft, compactOverlordChat, foldOn]);
   const disarm = () => { setOneChatChip(null); setOneChatRecipient(null); taRef.current?.focus(); };
