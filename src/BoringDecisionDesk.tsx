@@ -3144,12 +3144,12 @@ export function BoringDecisionDesk({
     : hiddenAsleepParts.length === 2
       ? `${hiddenAsleepParts[0]} and ${hiddenAsleepParts[1]}`
       : `${hiddenAsleepParts.slice(0, -1).join(", ")} and ${hiddenAsleepParts[hiddenAsleepParts.length - 1]}`;
-  const hiddenAsleepOldestTs = [
-    decideCounts.asleepOldestTs,
-    ...hiddenAsleepWaitingRows.map((r) => (Number.isFinite(r.since) && r.since > 0 ? r.since : null)),
-    ...hiddenAsleepStoppedRows.map((r) => (Number.isFinite(r.since) && r.since > 0 ? r.since : null)),
-    ...hiddenAsleepHeldRows.map((r) => (r.since && Number.isFinite(r.since) && r.since > 0 ? r.since : null)),
-  ].reduce<number | null>((min, ts) => (ts === null ? min : min === null ? ts : Math.min(min, ts)), null);
+  const hiddenAsleepOldest = [
+    ...(decideCounts.asleepOldestTs ? [{ ts: decideCounts.asleepOldestTs, label: "ask" }] : []),
+    ...hiddenAsleepWaitingRows.flatMap((r) => (Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "waiting" }] : [])),
+    ...hiddenAsleepStoppedRows.flatMap((r) => (Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "stopped" }] : [])),
+    ...hiddenAsleepHeldRows.flatMap((r) => (r.since && Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "held" }] : [])),
+  ].reduce<{ ts: number; label: string } | null>((best, cur) => (best === null || cur.ts < best.ts ? cur : best), null);
   const anyAsleepShown = shownAsleepPills.length > 0;
 
   useEffect(() => {
@@ -3596,7 +3596,7 @@ export function BoringDecisionDesk({
       {isOneDecide && hasHiddenAsleep && (
         <div className="boring-one-decide-scope" data-testid="decide-asleep-scope">
           {anyAsleepShown ? "Heading counts awake projects only" : "Awake projects only"} · {hiddenAsleepSummary} in {anyAsleepShown ? "other " : ""}asleep projects not shown
-          {!anyAsleepShown && hiddenAsleepOldestTs ? ` (oldest ${formatAge(hiddenAsleepOldestTs, now)})` : ""} ·{" "}
+          {!anyAsleepShown && hiddenAsleepOldest ? ` (oldest ${hiddenAsleepOldest.label} ${formatAge(hiddenAsleepOldest.ts, now)})` : ""} ·{" "}
           <button type="button" className="boring-decision-offscreen-link" data-testid="decide-show-asleep" onClick={() => {
             const firstHidden = hiddenAsleepPills.find((p) => p.openCount > 0) ?? hiddenAsleepPills[0];
             if (firstHidden) setRevealSquad(firstHidden.squadId);
