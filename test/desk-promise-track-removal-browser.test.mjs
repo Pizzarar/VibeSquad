@@ -27,7 +27,7 @@ const WORK = [
 ];
 const LANE_NEXT = { "vibesquad/desk": [{ id: "unit-a", goal: "Coming tile list with a fairly long goal so the name has to share the row", status: "todo" }] };
 
-async function visit(t, { width = 1440, height = 900, theme = "dark", url = "/?team=vibesquad&focus=1&agent=station%3Atimeline", init = "", proposal = null }, body) {
+async function visit(t, { width = 1440, height = 900, theme = "dark", url = "/?team=vibesquad&focus=1&agent=station%3Atimeline", init = "", proposal = null, lanes = [] }, body) {
   const writes = [];
   const unexpected = [];
   const item = proposal && { laneId: "desk", authorizationState: "none", proposal: {
@@ -47,7 +47,11 @@ async function visit(t, { width = 1440, height = 900, theme = "dark", url = "/?t
           if (r.request().method() !== "GET") { unexpected.push(`${r.request().method()} ${new URL(r.request().url()).pathname}`); return r.fulfill({ status: 403, json: { ok: false } }); }
           return r.fallback();
         }],
-        ["**/api/teams", r => r.fulfill({ json: { teams, folders: [] } })],
+        ["**/api/teams", r => r.fulfill({ json: { teams: teams.map(team => ({ ...team, lanes: [...team.lanes, ...lanes] })), folders: [] } })],
+        // Wireframe sync: no saved screen, and a save gets 503 (the editor keeps the draft locally as "Saved here only").
+        [/\/__vibesquad\/wireframes(?:\/|\?|$)/, r => r.request().method() === "GET"
+          ? r.fulfill({ status: 404, json: { ok: false, error: "SCREEN_NOT_FOUND" } })
+          : r.fulfill({ status: 503, json: { ok: false, error: "OFFLINE" } })],
         [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
         // App-wide startup push-events sync (notifications.tsx), not this feature: stubbed, never reaches a server.
         ["**/__vibesquad/settings", r => r.request().method() === "POST" ? r.fulfill({ json: { ok: true } }) : r.fallback()],
@@ -301,5 +305,92 @@ test("after a Features pick, Navigate → Home shows the picked card and Open la
     assert.match(await page.getByTestId("shell-v2-selection").innerText(), /Desk Redesign/);
     await page.getByTestId("shell-v2-open-card-lane").click();
     await page.waitForFunction(() => new URLSearchParams(location.search).get("agent") === "rn-desklead");
+  });
+});
+
+// UX review FAIL (idea-3140): with a station open, Navigate → Project overview changed the breadcrumb but the station panel
+// stayed on top and covered the overview, so the Done (N) fold (where finished lanes live since the Promise track went) was
+// unreachable. The station now hides but stays mounted; Back to Cockpit or its station button brings it back.
+const DONE_LANE = { id: "old-done", name: "Finished lane", state: "done" };
+const openOverview = async page => {
+  await page.locator(".shell-v2-cockpit-menu > summary").click();
+  await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+};
+// Really visible: a non-zero box and the topmost element at its centre is the toggle (or inside it), not a station on top.
+const onTop = locator => locator.evaluate(node => {
+  const r = node.getBoundingClientRect();
+  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  return { width: r.width, height: r.height, top: !!hit && node.contains(hit), hit: hit ? `${hit.tagName}.${hit.className}` : null };
+});
+const assertOnTop = async (locator, what) => {
+  const box = await onTop(locator);
+  assert.ok(box.width > 0 && box.height > 0, `${what}: non-zero size (${box.width}x${box.height})`);
+  assert.ok(box.top, `${what}: on top at its centre (hit ${box.hit})`);
+};
+
+test("from Timeline, Navigate → Project overview shows the overview with the Done fold on top; Back to Cockpit brings Timeline back", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { lanes: [DONE_LANE] }, async page => {
+    await page.getByTestId("feature-timeline").waitFor();
+    await openOverview(page);
+    const toggle = page.getByTestId("boring-done-lanes-toggle");
+    await toggle.waitFor();
+    assert.match(await toggle.innerText(), /Done \(1\)/);
+    await assertOnTop(toggle, "Done fold");
+    // Hidden, not closed: the station panel is still in the DOM with the hidden attribute, and its button is not pressed.
+    const panel = page.getByTestId("shell-v2-station-panel");
+    assert.equal(await panel.count(), 1, "station kept mounted");
+    assert.equal(await panel.getAttribute("hidden"), "");
+    assert.equal(await page.locator("#station-tab-timeline").getAttribute("aria-pressed"), "false");
+    await toggle.click();
+    await page.getByTestId("boring-done-lanes-list").getByTestId(`boring-lane-row-${DONE_LANE.id}`).waitFor();
+    await page.getByRole("button", { name: "Back to Cockpit", exact: true }).click();
+    const fx = page.getByTestId("feature-timeline");
+    await fx.waitFor();
+    await assertOnTop(fx, "Timeline after Back to Cockpit");
+  });
+});
+
+test("from the overview, pressing a station button shows that station over the overview", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { lanes: [DONE_LANE] }, async page => {
+    await page.getByTestId("feature-timeline").waitFor();
+    await openOverview(page);
+    await page.getByTestId("boring-done-lanes-toggle").waitFor();
+    await page.locator("#station-tab-timeline").click();
+    const fx = page.getByTestId("feature-timeline");
+    await fx.waitFor();
+    await assertOnTop(fx, "Timeline from its button");
+    assert.equal(await page.locator("#station-tab-timeline").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.getByTestId("boring-done-lanes-toggle").isVisible(), false, "the station covers the overview again");
+    // Another station's button works the same way.
+    await page.locator("#station-tab-usage").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage");
+    assert.equal(await page.getByTestId("shell-v2-station-panel").isVisible(), true);
+  });
+});
+
+test("an unsaved Wireframe draft survives Project overview and back (Back to Cockpit, and the station button)", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { url: "/?team=vibesquad&focus=1&agent=station%3Awireframe", lanes: [DONE_LANE] }, async page => {
+    const station = page.getByTestId("wireframe-station");
+    await station.waitFor();
+    const boxes = station.locator(".wf-box");
+    assert.equal(await boxes.count(), 0);
+    await station.locator(".wf-stamp").first().click();
+    await station.locator(".wf-stamp").nth(1).click();
+    assert.equal(await boxes.count(), 2, "two boxes drafted");
+    // The server save is refused (503): the draft is local only, never synced.
+    await page.waitForFunction(() => /here only|Not saved/.test(document.querySelector('[data-testid="wf-sync"]')?.textContent ?? ""));
+    await openOverview(page);
+    await assertOnTop(page.getByTestId("boring-done-lanes-toggle"), "Done fold over Wireframe");
+    assert.equal(await station.count(), 1, "Wireframe kept mounted while the overview shows");
+    assert.equal(await station.isVisible(), false);
+    await page.getByRole("button", { name: "Back to Cockpit", exact: true }).click();
+    await station.waitFor();
+    assert.equal(await boxes.count(), 2, "draft back after Back to Cockpit");
+    await openOverview(page);
+    await page.getByTestId("boring-done-lanes-toggle").waitFor();
+    await page.locator("#station-tab-wireframe").click();
+    await station.waitFor();
+    await assertOnTop(station, "Wireframe from its button");
+    assert.equal(await boxes.count(), 2, "draft back after the station button");
   });
 });

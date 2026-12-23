@@ -304,7 +304,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
+export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -332,6 +332,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   onOpenLane: (projectId: string, laneId: string) => void;
   onClassic: () => void;
   onCockpit?: () => void;
+  /** Navigate → Project overview is on screen: an open station hides (stays mounted) so the overview shows. */
+  overview?: boolean;
   cockpit?: {
     mainRef: Ref<HTMLElement>;
     banners: ReactNode;
@@ -460,5 +462,5 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   return <>{attention.observers}
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} /></div>}
     {frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} />)}{right}{navigate}</>;
+    onDirectionOpened={directionOpened} openAttention={openAttention} overview={overview} />)}{right}{navigate}</>;
 }
