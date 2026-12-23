@@ -138,6 +138,41 @@ test("mock chat: one tool line, teal refs, no answer buttons, screenshots in dar
   });
 });
 
+test("mock chat: spacing beside the mock, wide and at the narrowest side column", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    for (const viewport of [{ width: 1920, height: 1040 }, { width: 1100, height: 900 }]) {
+      const { page, chat } = await openChat(openPage, baseUrl, { viewport });
+      await chat.getByText("Run the checks again.").waitFor();
+      const at = `at ${viewport.width}px`;
+      // The longest usual line; the narrow column has to wrap it, not cut it.
+      const line = chat.locator(".timeline button.tl-tool[aria-expanded] .boring-toolgroup-summary").last();
+      await line.evaluate(el => { el.textContent = "15 tools, 11 failed, 12 still running"; });
+      assert.ok(await line.evaluate(el => el.scrollWidth <= el.clientWidth), `the tool line is not cut ${at}`);
+      const m = await chat.evaluate(root => {
+        const box = selector => { const r = root.querySelector(selector).getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; };
+        const meta = [...root.querySelectorAll(".shell-v2-chat-meta")].at(-1);
+        const name = document.createRange();
+        name.selectNodeContents(meta.firstChild);
+        const card = root.querySelector(".decision-card");
+        return {
+          well: box(".composer-row"), send: box(".shell-v2-chat-send"), traffic: box(".shell-v2-right-traffic-slot button"),
+          nameGap: meta.querySelector("time").getBoundingClientRect().left - name.getBoundingClientRect().right,
+          belowCard: card.closest(".tl-assistant").getBoundingClientRect().bottom - card.getBoundingClientRect().bottom,
+          radii: [card, card.querySelector("button")].map(el => getComputedStyle(el).borderRadius),
+          jump: box(".decision-card button"), actions: box(".tl-assistant:has(.decision-card) > .tl-actions"),
+        };
+      });
+      assert.ok(Math.abs(m.traffic.right - 8 - m.well.right) <= 1, `Agent traffic ends with the message box ${at}`);
+      assert.ok(m.well.right - m.send.right <= 16, `Send is on the right ${at}`);
+      assert.ok(m.nameGap >= 8 && m.nameGap <= 12, `name to time is ${m.nameGap}px ${at}`);
+      assert.ok(m.belowCard <= 10, `${m.belowCard}px empty below the decision card ${at}`);
+      assert.deepEqual(m.radii, ["0px", "0px"]);
+      assert.ok(m.actions.bottom <= m.jump.top, `the hover actions stay clear of Open in Decide ${at}`);
+      await page.close();
+    }
+  });
+});
+
 test("mock chat: Full size and back keeps the draft and the reader's place", { skip }, async t => {
   await session(t, async ({ openPage, baseUrl }) => {
     const { page, chat } = await openChat(openPage, baseUrl);
