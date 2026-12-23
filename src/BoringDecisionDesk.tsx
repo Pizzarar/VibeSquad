@@ -2411,6 +2411,7 @@ export function BoringDecisionDesk({
       if (timerRef.current) clearTimeout(timerRef.current);
       if (tickRef.current) clearInterval(tickRef.current);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      if (flashSquadTimerRef.current) clearTimeout(flashSquadTimerRef.current);
       const queued = pendingSendRef.current;
       if (timerRef.current && queued && !sendingRef.current) {
         timerRef.current = null;
@@ -2514,7 +2515,9 @@ export function BoringDecisionDesk({
     }),
     [store.items, store.loaded, store.error, views, folders, chatOffersByProject, proposalCounts],
   );
-  const [showAsleep, setShowAsleep] = useState(false);
+  const [revealSquad, setRevealSquad] = useState<string | null>(null);
+  const [flashSquadId, setFlashSquadId] = useState<string | null>(null);
+  const flashSquadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [stoppedOpen, setStoppedOpen] = useState(false);
   const visibleWaitingInChat = useMemo(
     () => waitingInChat.filter((r) => visibleIds.has(r.teamId.toLowerCase()) || decideTarget.askId === `attention:${r.item.id}`),
@@ -2625,7 +2628,6 @@ export function BoringDecisionDesk({
       const proj = matchedItem.squad.toLowerCase();
       if (!visibleIds.has(proj)) {
         const pill = pills.all.find((p) => p.squadId.toLowerCase() === proj);
-        if (pill?.asleep) setShowAsleep(true);
         updateOverrides({ ...overrides, [proj]: true });
         return;
       }
@@ -2639,8 +2641,6 @@ export function BoringDecisionDesk({
       if (matchedRow) {
         const proj = matchedRow.teamId.toLowerCase();
         if (!visibleIds.has(proj)) {
-          const pill = pills.all.find((p) => p.squadId.toLowerCase() === proj);
-          if (pill?.asleep) setShowAsleep(true);
           updateOverrides({ ...overrides, [proj]: true });
         }
         return;
@@ -2654,8 +2654,6 @@ export function BoringDecisionDesk({
       const parts = askId.split(":");
       const proj = parts[1]?.toLowerCase();
       if (proj && !visibleIds.has(proj)) {
-        const pill = pills.all.find((p) => p.squadId.toLowerCase() === proj);
-        if (pill?.asleep) setShowAsleep(true);
         updateOverrides({ ...overrides, [proj]: true });
         return;
       }
@@ -3028,8 +3026,29 @@ export function BoringDecisionDesk({
   const leadStateLabelRaw = (s: StatusLaneLine["leadState"]) =>
     s === "running" ? "running" : s === "needs-you" ? "needs you" : s === "error" ? "error" : s === "idle" ? "idle" : "no lead";
 
+  const shownAsleepPills = pills.onHold.filter((p) => p.active);
+  const hiddenAsleepPills = pills.onHold.filter((p) => !p.active);
+  const hiddenAsleepCount = hiddenAsleepPills.reduce((sum, p) => sum + p.openCount, 0);
+  const anyAsleepShown = shownAsleepPills.length > 0;
+
+  useEffect(() => {
+    if (!revealSquad || typeof document === "undefined") return;
+    const key = revealSquad;
+    const target =
+      document.querySelector<HTMLElement>(`[data-testid="boring-decision-squad-${CSS.escape(key)}"]`)
+      ?? document.querySelector<HTMLElement>(`[data-testid="boring-decision-deferred-squad-${CSS.escape(key)}"]`)
+      ?? document.querySelector<HTMLElement>(`[data-testid="boring-proposals-waiting-group-${CSS.escape(key)}"]`)
+      ?? document.querySelector<HTMLElement>(`[data-squad="${CSS.escape(key)}"]`);
+    if (!target) return;
+    target.scrollIntoView?.({ block: "center", behavior: "auto" });
+    setFlashSquadId(key);
+    setRevealSquad(null);
+    if (flashSquadTimerRef.current) clearTimeout(flashSquadTimerRef.current);
+    flashSquadTimerRef.current = setTimeout(() => setFlashSquadId(null), 1500);
+  }, [revealSquad, visibleIds, store.items, waitingInChat]);
+
   const renderSquadFeed = (groups: ReturnType<typeof groupFeedBySquad>, testId = "boring-decision-squad") => groups.map((grp) => (
-    <div key={grp.squad} className="boring-decision-squad-group" data-testid={`${testId}-${grp.squad}`}>
+    <div key={grp.squad} className={`boring-decision-squad-group${flashSquadId === grp.squad ? " is-flash" : ""}`} data-testid={`${testId}-${grp.squad}`} data-revealed={flashSquadId === grp.squad || undefined}>
       <div className="boring-decision-squad-label">
         <span>{views.find(view => view.team.id.toLowerCase() === grp.squad.toLowerCase())?.team.name?.trim() || grp.squadName}</span>
         <span className="boring-decision-squad-count">{grp.items.length} {grp.items.length === 1 ? "decision" : "decisions"}</span>
@@ -3413,9 +3432,14 @@ export function BoringDecisionDesk({
                       title={
                         hiddenCount > 0
                           ? `${hiddenCount} staged ${hiddenCount === 1 ? "answer" : "answers"} hidden. In an asleep folder. Click to show.`
-                          : "In an asleep folder. Click to show anyway."
+                          : p.active
+                            ? "In an asleep folder. Shown now — click to hide."
+                            : "In an asleep folder. Click to show anyway."
                       }
-                      onClick={() => updateOverrides(toggleDecisionPill(overrides, p.squadId, p.asleep))}
+                      onClick={() => {
+                        if (!p.active) setRevealSquad(p.squadId);
+                        updateOverrides(toggleDecisionPill(overrides, p.squadId, p.asleep));
+                      }}
                     >
                       {hiddenCount > 0 && (
                         <span className="boring-decision-pill-staged-dot" data-testid={`boring-decision-pill-staged-dot-${p.squadId}`} aria-hidden="true" />
@@ -3431,14 +3455,25 @@ export function BoringDecisionDesk({
         )}
       </header>}
 
-      {isOneDecide && decideCounts.asleepCount > 0 && !showAsleep && (
+      {isOneDecide && hiddenAsleepCount > 0 && (
         <div className="boring-one-decide-scope" data-testid="decide-asleep-scope">
-          Awake projects only · {decideCounts.asleepCount} {decideCounts.asleepCount === 1 ? "ask" : "asks"} in asleep projects not shown
-          {decideCounts.asleepOldestTs ? ` (oldest ${formatAge(decideCounts.asleepOldestTs, now)})` : ""} ·{" "}
+          {anyAsleepShown ? "Heading counts awake projects only" : "Awake projects only"} · {hiddenAsleepCount} {hiddenAsleepCount === 1 ? "ask" : "asks"} in {anyAsleepShown ? "other " : ""}asleep projects not shown
+          {!anyAsleepShown && decideCounts.asleepOldestTs ? ` (oldest ${formatAge(decideCounts.asleepOldestTs, now)})` : ""} ·{" "}
           <button type="button" className="boring-decision-offscreen-link" data-testid="decide-show-asleep" onClick={() => {
-            setShowAsleep(true);
+            const firstHidden = hiddenAsleepPills.find((p) => p.openCount > 0) ?? hiddenAsleepPills[0];
+            if (firstHidden) setRevealSquad(firstHidden.squadId);
             updateOverrides(applyAllPreset(pills.all));
           }}>Show them</button>
+        </div>
+      )}
+      {isOneDecide && hiddenAsleepCount === 0 && anyAsleepShown && (
+        <div className="boring-one-decide-scope" data-testid="decide-asleep-shown-note">
+          Showing asleep projects too · heading counts awake projects only ·{" "}
+          <button type="button" className="boring-decision-offscreen-link" data-testid="decide-hide-asleep" onClick={() => {
+            const next = { ...overrides };
+            for (const p of pills.onHold) delete next[p.squadId.toLowerCase()];
+            updateOverrides(next);
+          }}>Hide asleep</button>
         </div>
       )}
 

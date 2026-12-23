@@ -209,3 +209,32 @@ test("F2: answered ask appears under Done recently as ask → choice, plain owne
     assert.match(await page.getByTestId("boring-recent-done-head").innerText(), /Done recently · 1/);
   });
 });
+
+test("F3: clicking asleep pill removes not-shown banner, explains awake heading count, and scrolls revealed group into view", { skip, timeout: 120_000 }, async (t) => {
+  const items = [
+    ...Array.from({ length: 6 }, (_, i) => ask(`a${i}`, "alpha", { ask: `Alpha ask ${i}?` })),
+    ask("s1", "sleepy", { ask: "Asleep ask s1?" }),
+  ];
+  await openMockPage(t, { items, agents: [lead("alpha")] }, async (page) => {
+    await page.getByTestId("decide-asleep-scope").waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "6 asks need you");
+
+    await page.getByTestId("boring-decision-pill-sleepy").click();
+    await page.getByTestId("boring-decision-squad-sleepy").waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByTestId("decide-asleep-scope").count(), 0, "not-shown banner removed after clicking asleep pill");
+    const shownNote = page.getByTestId("decide-asleep-shown-note");
+    await shownNote.waitFor({ timeout: 5_000 });
+    assert.match(await shownNote.innerText(), /heading counts awake projects only/i);
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "6 asks need you", "heading keeps counting awake projects");
+
+    const inView = await page.getByTestId("boring-decision-squad-sleepy").evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return r.top < window.innerHeight && r.bottom > 0;
+    });
+    assert.equal(inView, true, "revealed asleep group is scrolled into view");
+
+    await page.getByTestId("decide-hide-asleep").click();
+    await page.getByTestId("decide-asleep-scope").waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByTestId("boring-decision-squad-sleepy").count(), 0, "Hide asleep hides the asleep group again");
+  });
+});

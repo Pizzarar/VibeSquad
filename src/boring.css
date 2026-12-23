@@ -3009,6 +3009,7 @@ html[data-vibe="boring"] .boring-decision-need-look:focus-visible { outline: 2px
 html[data-vibe="boring"] .boring-decision-card:focus { outline: none; }
 html[data-vibe="boring"] .boring-decision-card:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 html[data-vibe="boring"] .boring-decision-card.is-flash,
+html[data-vibe="boring"] .boring-decision-squad-group.is-flash,
 html[data-vibe="boring"] .boring-decision-card[data-targeted="true"],
 html[data-vibe="boring"] .boring-decision-offscreen-row[data-targeted="true"],
 html[data-vibe="boring"] .boring-proposals-waiting-row[data-targeted="true"],
