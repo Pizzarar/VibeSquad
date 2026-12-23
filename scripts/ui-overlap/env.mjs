@@ -403,6 +403,7 @@ export async function serveDist() {
 export const DEFAULT_LAUNCH_TIMEOUT_MS = 45_000;
 export const DEFAULT_STEP_TIMEOUT_MS = 30_000;
 export const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
+export const DEFAULT_WORK_TIMEOUT_MS = 120_000;
 
 /**
  * Run `work` (a promise or thunk) under a hard deadline and optional AbortSignal, rejecting with an error
@@ -530,7 +531,7 @@ export async function withBrowserSession({
   stepTimeoutMs = DEFAULT_STEP_TIMEOUT_MS,
   closeTimeoutMs = DEFAULT_CLOSE_TIMEOUT_MS,
   slotWaitMs = BROWSER_SLOT_WAIT_MS,
-  workTimeoutMs = 0,
+  workTimeoutMs,
 } = {}, fn) {
   let server = null;
   let baseUrl = "";
@@ -596,14 +597,16 @@ export async function withBrowserSession({
     }
     applySnapSafeTmpdir(exe);
     // Only a real Playwright BrowserType queues: the hang-guard tests inject fakes under 2s deadlines that a queue wait would eat.
-    if (typeof chromium?.name === "function") {
+    const isRealBrowser = typeof chromium?.name === "function";
+    const effectiveWorkTimeoutMs = workTimeoutMs ?? (isRealBrowser ? DEFAULT_WORK_TIMEOUT_MS : 0);
+    if (isRealBrowser) {
       slot = await acquireBrowserSlot({ signal, waitMs: slotWaitMs, throwOnTimeout: true }); // outside any step(): queueing must not eat the launch/step/work deadlines
     }
-    if (workTimeoutMs > 0) {
+    if (effectiveWorkTimeoutMs > 0) {
       workController = new AbortController();
       workTimer = setTimeout(() => {
-        workController.abort(new Error(`browser session timed out after ${workTimeoutMs}ms`));
-      }, workTimeoutMs);
+        workController.abort(new Error(`browser session timed out after ${effectiveWorkTimeoutMs}ms`));
+      }, effectiveWorkTimeoutMs);
       workTimer.unref?.();
       workController.signal.addEventListener("abort", onAbort, { once: true });
       sessionSignal = signal ? AbortSignal.any([signal, workController.signal]) : workController.signal;
@@ -656,7 +659,7 @@ export async function withBrowserSession({
     return await new Promise((resolve, reject) => {
       const onWorkAbort = () => {
         forceClose = true;
-        reject(workController.signal.reason ?? new Error(`browser session timed out after ${workTimeoutMs}ms`));
+        reject(workController.signal.reason ?? new Error(`browser session timed out after ${effectiveWorkTimeoutMs}ms`));
       };
       if (workController.signal.aborted) {
         onWorkAbort();

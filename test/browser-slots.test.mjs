@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { acquireBrowserSlot, browserSlotCount, browserSlotsDir, DEFAULT_BROWSER_SLOTS } from "../scripts/ui-overlap/browser-slots.mjs";
 
-const mk = () => fs.mkdtempSync(path.join(os.tmpdir(), "vs-slots-"));
+const mk = () => fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "vs-slots-"));
 
 test("browserSlotCount: default, override, junk falls back", () => {
   assert.equal(browserSlotCount({}), DEFAULT_BROWSER_SLOTS);
@@ -187,13 +187,13 @@ test("idea-3501: queued session passes when slot wait exceeds workTimeoutMs, and
     const chromium = { name() { return "chromium"; }, launch: async () => fakeBrowser };
     const base = { exe: "/bin/true", ensure: async () => {}, serve: null, stepTimeoutMs: 5_000, launchTimeoutMs: 5_000, closeTimeoutMs: 2_000 };
 
-    // Fake slot holder keeps the only slot busy for 450ms (> workTimeoutMs of 250ms), then releases it.
+    // Fake slot holder keeps the only slot busy for 1500ms (> workTimeoutMs of 1000ms), then releases it.
     const holder = await acquireBrowserSlot({ env: { VS_BROWSER_SLOTS_DIR: dir, VS_BROWSER_SLOTS: "1" } });
     assert.equal(holder.slot, 0);
-    setTimeout(() => holder.release(), 450);
+    setTimeout(() => holder.release(), 1500);
 
     let ran = false;
-    await withBrowserSession({ ...base, chromium, workTimeoutMs: 250, slotWaitMs: 5_000 }, async () => {
+    await withBrowserSession({ ...base, chromium, workTimeoutMs: 1_000, slotWaitMs: 5_000 }, async () => {
       await new Promise((r) => setTimeout(r, 50));
       ran = true;
     });
