@@ -830,9 +830,13 @@ test("B3 Feature page browser: recorded plan and Done when show; Park asks, repo
     await page.getByTestId("shell-v2-wordmark").click();
     await page.getByTestId("boring-home-view").waitFor();
     assert.equal(await lit(), 0, "no tab is lit on Home");
+    // One page at a time: two Backs before the first page is drawn can miss the Feature page (App.tsx URL sync, reported separately).
     await page.goBack();
+    await page.getByTestId("boring-decisions-view").waitFor();
+    assert.equal(await lit(), 0, "no tab is lit on Decide after Back");
     await page.goBack();
     await detail.waitFor();
+    assert.equal(await page.locator("#station-tab-timeline").getAttribute("aria-pressed"), "true", "Back to the Feature page lights Timeline again");
 
     await page.setViewportSize({ width: 320, height: 800 });
     await page.waitForTimeout(300);
