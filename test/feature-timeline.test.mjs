@@ -359,3 +359,75 @@ test("coming state: plain words only, never the raw lane status", () => {
   assert.equal(comingStateLabel("evidence-ready"), "Ready for review");
   assert.equal(comingStateLabel(" In-Progress "), "Started");
 });
+
+// Round-2 fixes (Desk174 M1-M4, L1).
+const errM = (id, extra = {}) => member(agent(id, { status: "error", lastError: `${id} broke`, ...extra }), { attention: attn("error", `${id} broke`) });
+
+test("M1: a running agent keeps the row running and its errored agent still shows, with its own Dismiss", () => {
+  const v = view([{ lane: L("a"), members: [
+    member(agent("r1", { labels: { feature: "Shared feature" } })),
+    errM("e1", { labels: { feature: "Shared feature" } }),
+  ] }]);
+  const t = run(status(), [v]);
+  assert.equal(t.shown.length, 1);
+  const r = t.shown[0];
+  assert.equal(r.state, "running");
+  assert.deepEqual(r.errors, [{ id: "e1", reason: "e1 broke", name: "" }]);
+  assert.equal(r.onlyErrors, false, "the running agent is left when the error is dismissed");
+  // An errored lead absorbed into a lane row with a running worker shows too.
+  const lead = view([{ lane: L("b"), members: [member(agent("w1", { cwd: WT("b-x") })), member(agent("l1", { status: "error", lastError: "lead died" }), { kind: "lead", agentType: "lead" })] }]);
+  const t2 = run(status(), [lead]);
+  assert.deepEqual([t2.shown.length, t2.shown[0].state, t2.shown[0].errors.map(e => e.id)], [1, "running", ["l1"]]);
+});
+
+test("M2: two errored agents in one row are two dismiss records; the row is only errors", () => {
+  const v = view([{ lane: L("a"), members: [errM("e1", { labels: { feature: "F" } }), errM("e2", { labels: { feature: "F" } })] }]);
+  const r = run(status(), [v]).shown[0];
+  assert.equal(r.state, "errored");
+  assert.deepEqual(r.errors.map(e => e.id), ["e1", "e2"]);
+  assert.equal(r.onlyErrors, true);
+  // A blocked work row with an errored agent on it keeps the work's own error after the agent is dismissed.
+  const wv = view([{ lane: L("a"), members: [errM("e3")] }]);
+  const wr = run(status({ work: [w("w-b", "a", "blocked", { nextAction: "Blocked thing", blockReason: "disk full", dispatch: { attempts: [{ agentId: "e3" }] } })] }), [wv]);
+  const row = [...wr.shown, ...wr.quiet].find(x => x.key === "work:w-b");
+  assert.deepEqual([row.errors.map(e => e.id), row.onlyErrors], [["e3"], false]);
+});
+
+test("M3: a reviewer joins the work row of a writer in its worktree; writers on different rows keep it apart", () => {
+  const wk = w("w1", "a", "active", { nextAction: "Build the foo thing", dispatch: { attempts: [{ agentId: "wr1" }] } });
+  const v = view([{ lane: L("a"), members: [
+    member(agent("wr1", { cwd: WT("a-desk-foo-r1") })),
+    member(agent("rv1", { cwd: WT("a-desk-foo-r1") }), { agentType: "review" }),
+  ] }]);
+  const t = run(status({ work: [wk] }), [v]);
+  assert.equal(t.shown.length, 1);
+  assert.deepEqual([t.shown[0].key, t.shown[0].agentIds.sort()], ["work:w1", ["rv1", "wr1"]]);
+  // Two writers in one worktree on two different work items: the reviewer cannot tell which it reviews, so it keeps its own row.
+  const w2 = w("w2", "a", "active", { nextAction: "Other thing", dispatch: { attempts: [{ agentId: "wr2" }] } });
+  const v2 = view([{ lane: L("a"), members: [
+    member(agent("wr1", { cwd: WT("shared") })), member(agent("wr2", { cwd: WT("shared") })),
+    member(agent("rv1", { cwd: WT("shared") }), { agentType: "review" }),
+  ] }]);
+  const t2 = run(status({ work: [wk, w2] }), [v2]);
+  assert.deepEqual(t2.shown.map(r => [r.key, r.agentIds]).sort(), [["work:w1", ["wr1"]], ["work:w2", ["wr2"]], ["wt:site/shared", ["rv1"]]]);
+  // Two writers in one worktree on the same row: the reviewer joins it.
+  const v3 = view([{ lane: L("a"), members: [
+    member(agent("wr1", { cwd: WT("shared") })), member(agent("wr3", { cwd: WT("shared") })),
+    member(agent("rv1", { cwd: WT("shared") }), { agentType: "review" }),
+  ] }]);
+  const wk3 = w("w1", "a", "active", { nextAction: "Build the foo thing", dispatch: { attempts: [{ agentId: "wr1" }, { agentId: "wr3" }] } });
+  assert.deepEqual(run(status({ work: [wk3] }), [v3]).shown.map(r => [r.key, r.agentIds.sort()]), [["work:w1", ["rv1", "wr1", "wr3"]]]);
+});
+
+test("M4: stopped work with nothing to answer never needs you (features)", () => {
+  const s = status({ work: [w("w-s", "a", "blocked", { nextAction: "Wave unit", retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED" } })] });
+  const t = run(s, [view([{ lane: L("a") }])]);
+  assert.deepEqual([t.shown.length, t.counts.needsYou, t.quiet[0].stopped, t.quiet[0].ask], [0, 0, true, null]);
+});
+
+test("L1: two units with the same goal in one lane are two Coming rows", () => {
+  const ln = { [`${P}/a`]: [{ id: "u-1", goal: "Same goal", status: "open" }, { id: "u-2", goal: "Same goal", status: "open" }] };
+  const t = run(status({ laneNext: ln }), [view([{ lane: L("a") }])]);
+  assert.deepEqual(t.coming.map(c => c.name), ["Same goal", "Same goal"]);
+  assert.equal(t.counts.coming, 2);
+});

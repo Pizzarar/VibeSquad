@@ -25,9 +25,14 @@ export type FeatureRow = {
   tool: { name: string; since: number } | null;
   agentIds: string[]; laneIds: string[];
   dismissAgent: { id: string; reason: string } | null;
+  /** Every errored agent on this row the owner can dismiss, whatever the row's own state (a running row can carry one). Added round 2. */
+  errors: AgentError[];
+  /** True when the row holds nothing but those agent errors: once all are dismissed, nothing is left to show. */
+  onlyErrors: boolean;
   /** The unit stopped or retired with outcome needs-owner but no open ask backs it (e.g. PROMISE_UNAUTHORIZED): state "errored", ask null, in `quiet`. */
   stopped: boolean;
 };
+export type AgentError = { id: string; reason: string; name: string };
 export type ComingRow = { key: string; name: string; source: "promise" | "work" | "proposal" | "laneNext"; state: string; awaitingOwnerOk: boolean; laneId: string };
 /** Plain words for a Coming row's recorded state. Every Coming row is not started yet, so "todo", "queued" and the like add nothing and
  *  show no word; a state not listed here shows nothing rather than a raw value. */
@@ -147,7 +152,7 @@ function jobOf(m: Member): string {
 
 type Cand = { rank: Rank; text: string };
 type Acc = {
-  key: string; cands: Cand[]; states: { state: WorkState; dismiss?: { id: string; reason: string }; stopped?: boolean }[];
+  key: string; cands: Cand[]; states: { state: WorkState; dismiss?: AgentError; stopped?: boolean }[];
   next: string | null; reason: string | null; reasonCode: string | null; ask: FeatureRow["ask"]; tool: FeatureRow["tool"];
   agentIds: string[]; laneIds: string[]; ids: Set<string>; rawNext: string | null;
 };
@@ -236,7 +241,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
         // Open ask the owner can answer = the scheduler row is "held" (the owner resumes it). A stopped or parked row whose retired /
         // dispatch record only says needs-owner (e.g. PROMISE_UNAUTHORIZED) has no ask behind it: stopped, quiet, reason kept.
         const realAsk = item.waitsOn === "owner" && w.state === "held";
-        a.states.push(realAsk ? { state: "needs-owner" } : { state: "errored", stopped: item.waitsOn === "owner" });
+        a.states.push(realAsk ? { state: "needs-owner" } : { state: "errored", stopped: item.stopped === true });
         a.reason = item.reason ?? NO_REASON; a.reasonCode = item.reasonCode ?? null;
         if (realAsk) a.ask = { id: null, text: item.reason ?? NO_REASON };
       }
@@ -256,14 +261,14 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   for (const a of accs.values()) for (const id of a.agentIds) workKeyOfAgent.set(id, a.key);
 
   // 2. Agents. Workers first; a lead or Buddy only joins an existing lane row, or makes one when it is itself live news.
-  const stateOf = (m: Member & { lane: string }): { state: WorkState; dismiss?: { id: string; reason: string }; ask?: string } => {
+  const stateOf = (m: Member & { lane: string }): { state: WorkState; dismiss?: AgentError; ask?: string } => {
     const kind = kindOfAttention(m);
     const needs = countsAsNeedsYou(m, roster);
     const erroredLead = m.kind === "lead" && m.agent.status === "error";
     if (needs || erroredLead) {
       const tone = m.attention?.tone;
       if (tone === "error" || (!tone && erroredLead)) {
-        return { state: "errored", dismiss: { id: m.agent.id, reason: m.agent.lastError ?? "error" } };
+        return { state: "errored", dismiss: { id: m.agent.id, reason: m.agent.lastError ?? "error", name: jobOf(m) } };
       }
       return { state: "needs-owner", ask: clean(m.attention?.reason) || "Needs you" };
     }
@@ -272,26 +277,36 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     return { state: m.agent.status === "running" ? "running" : "idle" };
   };
   const featureOf = (m: Member) => low(clean(labelsOf(m.agent).feature).replace(/\s+/g, " "));
-  // A worktree whose writer carries labels.feature: its reviewers and helpers join that feature row.
-  const featureOfWt = new Map<string, string>();
-  for (const m of roster) {
-    const wt = managedWorktree(m.agent.cwd), f = featureOf(m);
-    if (wt && f && sameStr(wt.project, projectId) && m.kind === "worker" && m.agentType !== "review") featureOfWt.set(wt.unit, `feat:${f}`);
-  }
-  const targetOf = (m: Member & { lane: string }): string => {
+  const isWriter = (m: Member) => m.kind === "worker" && m.agentType !== "review";
+  const wtOf = (m: Member) => { const wt = managedWorktree(m.agent.cwd); return wt && sameStr(wt.project, projectId) ? wt : null; };
+  /** The row an agent names by itself: a work item that lists it, a recorded unit (labels.unit or its worktree), or labels.feature. */
+  const ownTarget = (m: Member & { lane: string }): string | null => {
     const named = workKeyOfAgent.get(m.agent.id);
     if (named) return named;
-    const labelUnit = low(clean(labelsOf(m.agent).unit));
-    const wt = managedWorktree(m.agent.cwd);
-    for (const unit of [labelUnit, wt && sameStr(wt.project, projectId) ? wt.unit : ""]) {
+    const wt = wtOf(m);
+    for (const unit of [low(clean(labelsOf(m.agent).unit)), wt ? wt.unit : ""]) {
       if (!unit) continue;
-      if (accs.has(`work:${[...workById.keys()].find(id => low(id) === unit) ?? ""}`)) return `work:${[...workById.keys()].find(id => low(id) === unit)}`;
+      const workId = [...workById.keys()].find(id => low(id) === unit);
+      if (workId && accs.has(`work:${workId}`)) return `work:${workId}`;
       if (units.has(unit) || [...accs.values()].some(a => a.ids.has(unit))) return [...accs.values()].find(a => a.ids.has(unit))?.key ?? `unit:${unit}`;
     }
     const feat = featureOf(m);
-    if (feat) return `feat:${feat}`;
-    if (wt && sameStr(wt.project, projectId)) return featureOfWt.get(wt.unit) ?? `wt:${wt.project}/${wt.unit}`;
-    if (wt) return `wt:${wt.project}/${wt.unit}`;
+    return feat ? `feat:${feat}` : null;
+  };
+  // A managed worktree's writers' rows. A reviewer or helper with no row of its own joins its writer's row when the worktree's writers
+  // all name one row; writers on different rows (two features in one worktree) leave it on its own worktree row rather than guess.
+  const writerRowsOfWt = new Map<string, Set<string>>();
+  for (const m of roster) {
+    const wt = wtOf(m), key = isWriter(m) ? ownTarget(m) : null;
+    if (wt && key) { const set = writerRowsOfWt.get(wt.unit) ?? new Set<string>(); set.add(key); writerRowsOfWt.set(wt.unit, set); }
+  }
+  const targetOf = (m: Member & { lane: string }): string => {
+    const own = ownTarget(m);
+    if (own) return own;
+    const wt = wtOf(m);
+    if (wt) { const rows = writerRowsOfWt.get(wt.unit); return rows?.size === 1 ? [...rows][0] : `wt:${wt.project}/${wt.unit}`; }
+    const other = managedWorktree(m.agent.cwd);
+    if (other) return `wt:${other.project}/${other.unit}`;
     return `lane:${low(m.lane)}`;
   };
   const absorb = (a: Acc, m: Member & { lane: string }, st: ReturnType<typeof stateOf>) => {
@@ -303,7 +318,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const u = unit ? units.get(low(unit)) : undefined;
     if (u) { a.ids.add(low(unit)); if (featureName(u.goal)) a.cands.push({ rank: "unit", text: featureName(u.goal) }); }
     // A reviewer or helper never names a row while the worktree or a writer can: its own feature/job ranks last.
-    const writer = m.kind === "worker" && m.agentType !== "review";
+    const writer = isWriter(m);
     const feat = featureName(labelsOf(m.agent).feature);
     if (feat) a.cands.push({ rank: writer ? "feature" : "helper", text: feat });
     const wt = managedWorktree(m.agent.cwd);
@@ -351,15 +366,19 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const lane = a.laneIds[0] ?? "";
     const name = pick?.text ?? featureName(laneName.get(low(lane)) ?? lane);
     // Only the owner-routed error is the owner's to dismiss; a mixed row dismisses only when it is itself errored.
-    const dismiss = state === "errored" ? a.states.find(s => s.state === "errored" && s.dismiss)?.dismiss ?? null : null;
+    // Every owner-dismissable agent error stays on the row, even when another agent keeps it running (Desk174 M1/M2).
+    const errors = a.states.flatMap(s => s.dismiss ? [s.dismiss] : []).filter((e, i, all) => all.findIndex(x => x.id === e.id) === i);
+    const onlyErrors = errors.length > 0 && a.states.every(s => !!s.dismiss);
+    const first = errors[0];
+    const dismiss = state === "errored" && first ? { id: first.id, reason: first.reason } : null;
     const finalName = name || (laneName.get(low(lane)) ?? "Unnamed work");
     rows.push({
       key: a.key, name: finalName, nameSource: pick ? SOURCE_OF[pick.rank] : "lane", state,
       next: nextLine(a.rawNext, finalName), reason: state === "needs-owner" || state === "errored" || state === "idle" ? a.reason : null,
       reasonCode: state === "needs-owner" || state === "errored" ? a.reasonCode : null,
       ask: state === "needs-owner" ? a.ask : null, tool: state === "running" ? a.tool : null,
-      agentIds: a.agentIds, laneIds: a.laneIds, dismissAgent: dismiss, stopped: state === "errored" && a.states.filter(x => x.state === "errored").every(x => x.stopped === true), _lane: lane,
-      hasOneTapAction: dismiss !== null, id: a.key,
+      agentIds: a.agentIds, laneIds: a.laneIds, dismissAgent: dismiss, errors, onlyErrors, stopped: state === "errored" && a.states.filter(x => x.state === "errored").every(x => x.stopped === true), _lane: lane,
+      hasOneTapAction: errors.length > 0, id: a.key,
     } as FeatureRow & { _lane: string });
   }
   const folded = foldQuiet(rows as unknown as (FeatureRow & { id: string; state: WorkState; hasOneTapAction: boolean; _lane: string })[]);
@@ -386,7 +405,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const id = clean(workId).replace(/^promise:/, "");
     return workId?.startsWith("promise:") ? (status?.promises ?? []).find(e => sameStr(e.project, projectId) && sameStr(e.proposalId, id)) : undefined;
   };
-  const seen = new Set<string>();
+  const seen = new Map<string, Set<string>>();
   for (const i of comingItems) {
     // Work already under way is not coming: a laneNext unit with status "running" only names a running row (via labels.unit).
     if (i.source === "laneNext" && low(clean(i.state)) === "running") continue;
@@ -405,9 +424,11 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     if (!text) text = featureName(laneName.get(low(laneId))) ? `Queued work in ${laneName.get(low(laneId))}` : "Queued work";
     const unitId = i.source === "laneNext" ? i.key.split(":").slice(2).join(":") : "";
     if ((unitId && featureIds.has(low(unitId))) || (i.workId && featureIds.has(low(i.workId)))) continue;
+    // Same name in one lane is one thing, except two recorded units with their own ids (L1): those are two Coming rows.
     const dupKey = `${low(laneId)}|${norm(text)}`;
-    if (seen.has(dupKey) || rowNames.has(dupKey)) continue;
-    seen.add(dupKey);
+    const ids = seen.get(dupKey);
+    if (rowNames.has(dupKey) || (ids && (!unitId || ids.has("") || ids.has(low(unitId))))) continue;
+    seen.set(dupKey, (ids ?? new Set<string>()).add(low(unitId)));
     (entry?.state === "awaiting-start" || inProgress ? approvedOut : comingOut)
       .push({ key: i.key, name: text, source: i.source as ComingRow["source"], state: i.state ?? "", awaitingOwnerOk: i.awaitingOwnerOk === true, laneId });
   }
