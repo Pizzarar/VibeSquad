@@ -162,9 +162,18 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     await chatToggle.click();
     await chat.getByRole("region", { name: "Overlord chat" }).waitFor();
 
-    // Clicking a gated Build tile jumps to the Decide page.
+    // Clicking a gated Build tile jumps to the Decide page and focuses that blocked row.
     await gated.getByRole("button").click();
     await page.getByTestId("boring-decisions-view").waitFor();
+    const blockedRow = page.getByTestId("decide-blocked-blocked:owner-gate");
+    await blockedRow.waitFor();
+    assert.equal(await page.getByTestId("decide-blocked-work-count").innerText(), "1");
+    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /^Decide\s*1$/, "blocked work stays outside the Decide total");
+    assert.match(await blockedRow.innerText(), /Approve the release gate/);
+    assert.match(await blockedRow.innerText(), /Release only after the owner chooses a channel/);
+    assert.equal(await blockedRow.getByRole("button", { name: "Open lane" }).count(), 1);
+    assert.equal(await blockedRow.getAttribute("data-targeted"), "true");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-need-id")), "blocked:owner-gate");
   });
 });
 
@@ -203,7 +212,8 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
     assert.ok(gatedCount >= 5);
     assert.equal(await timeline.locator("header").getByRole("button", { name: /gated.*Needs you/i }).count(), 0, "no gated pill");
     assert.equal(await page.getByTestId("shell-v2-build-needs").count(), 0, "no gates bar");
-    const needCount = gatedCount;
+    const blockedCount = busyWork.filter(item => item.state === "blocked").length;
+    assert.ok(blockedCount >= 5);
     assert.equal(await flow.getByRole("listitem").first().getAttribute("data-state"), "gated");
 
     for (const [width, height] of [[1280, 800], [1440, 900], [2560, 1440], [1920, 1080]]) {
@@ -224,6 +234,24 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
     assert.ok(await page.getByTestId("shell-v2-decide-open").isVisible());
     await page.getByTestId("shell-v2-decide-open").click();
     await page.getByTestId("boring-decisions-view").waitFor();
+    // Every blocked row the Build page counts can be reached in Decide's Blocked work section (scrolling if needed).
+    // (The extra demo=1 gated tiles are live lane attention gates `gate:*`, not `blocked:*` scheduler items.)
+    const blockedSection = page.getByTestId("decide-blocked-work");
+    await blockedSection.waitFor();
+    assert.equal(await blockedSection.getByTestId("decide-blocked-work-count").innerText(), String(blockedCount));
+    const reached = await blockedSection.locator("[data-need-id]").evaluateAll(rows => rows.map(row => row.getAttribute("data-need-id")));
+    assert.equal(reached.length, blockedCount, `Decide lists all ${blockedCount} blocked rows: ${reached}`);
+    assert.equal(new Set(reached).size, reached.length, "each row once");
+    for (const id of busyWork.filter(item => item.state === "blocked").map(item => `blocked:${item.workId}`)) {
+      assert.ok(reached.includes(id), `Decide lists ${id}`);
+    }
+    for (let index = 0; index < reached.length; index++) {
+      const row = blockedSection.locator("[data-need-id]").nth(index);
+      await row.scrollIntoViewIfNeeded();
+      assert.ok(await row.isVisible(), `blocked row ${index} is reachable`);
+    }
+    assert.equal(await page.getByTestId("boring-decision-empty-blocked").count(), 1);
+    assert.doesNotMatch(await page.getByTestId("boring-decision-empty").innerText(), /Lanes are running|nothing needs you/i);
     await page.goto(buildUrl);
     await flow.getByTestId("shell-v2-build-node-gated").first().waitFor();
 
@@ -287,6 +315,11 @@ test("Build quiet state is loud, needs-you auto-hides, and a failed status never
     await timeline.getByTestId("shell-v2-build-node-gated").waitFor();
     await presence.getByText("Status unknown", { exact: true }).waitFor();
     assert.equal(await timeline.getByRole("button", { name: "Retry", exact: true }).count(), 0);
+    // On Decide, unknown scheduler state never claims zero blocked items.
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("decide-blocked-work-unknown").waitFor();
+    assert.equal(await page.getByTestId("decide-blocked-work-count").innerText(), "— unknown");
+    await page.goto(baseUrl + "/?team=vibesquad&focus=1");
     failStatus = false;
     await page.reload();
     await presence.getByText("Runner status unknown", { exact: true }).waitFor();

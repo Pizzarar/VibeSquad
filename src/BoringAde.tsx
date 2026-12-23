@@ -49,6 +49,7 @@ import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } fr
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
 import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, spendSummary } from "./shellV2Logic";
 import { liveLaneState } from "./ShellV2PromiseTrack";
+import { blockedWorkNeeds } from "./ShellV2BuildTimelineStrip";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
 import { ThinkingSpacePill } from "./ThinkingSpacePill";
@@ -1435,11 +1436,18 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     window.addEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
     return () => window.removeEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
   }, []);
+  const blockedProjectId = shownDecisionProject ?? shellProject?.id ?? null;
+  const blockedProjectView = blockedProjectId ? allViews.find(v => v.team.id.toLowerCase() === blockedProjectId.toLowerCase()) : undefined;
+  const blockedWork = shellV2 && owner && blockedProjectView ? blockedWorkNeeds(blockedProjectView.team.id, schedulerFeed.status, blockedProjectView) : [];
+  const blockedWorkUnknown = shellV2 && owner && Boolean(blockedProjectView) && (!schedulerFeed.status || schedulerFeed.error);
   const decisionDesk = (
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
       <BoringDecisionDesk views={allViews} folders={folders} scope={decisionScope} key={decisionProject ?? ""}
         doneSlot={<BoringInbox views={awakeViews} rows={inboxRows} now={now} onOpen={openNeedsYou} showEveryRow doneOnly />}
         stoppedAgents={stoppedAgents}
+        blockedWork={blockedWork}
+        blockedWorkUnknown={blockedWorkUnknown}
+        onOpenLane={blockedProjectView ? laneId => openShellLane(blockedProjectView.team.id, laneId) : undefined}
         onOpenNeedsRow={openNeedsYou}
         inWorkspace={workspace} now={now} onOpenAgent={openAgentIn} onOpenProject={id => { onSelectSquad(id); setMode("project"); }} />
     </div>
