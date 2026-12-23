@@ -593,6 +593,14 @@ for (const cfg of [
       await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=&lanes=24&view=decisions`, { waitUntil: "domcontentloaded" }), t);
       await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
       await page.waitForTimeout(700);
+      // Measure landing fold before expanding More below Waiting in chat / Blocked work (which scrolls the page down).
+      const landingCardsAbove = await page.evaluate(() => {
+        const barEl = document.querySelector('[data-testid="boring-decision-bar"]');
+        const barTop = barEl ? barEl.getBoundingClientRect().top : innerHeight;
+        return [...document.querySelectorAll(".boring-decision-card")]
+          .map((c) => c.getBoundingClientRect())
+          .filter((r) => r.top >= 0 && r.bottom <= barTop).length;
+      });
       // One Decide folds Live status under More (no is-wide right rail); open More to inspect the stacked strip.
       await page.locator('[data-testid="decide-more-fold"] > summary').click();
       await page.waitForTimeout(150);
@@ -673,7 +681,7 @@ for (const cfg of [
         g.tabOrder.lastFeed >= 0 && g.tabOrder.lastFeed < g.tabOrder.firstOff && g.tabOrder.lastOff < g.tabOrder.firstStrip,
         `P2b m1: Tab focus order is feed -> off-screen -> strip (${JSON.stringify(g.tabOrder)})`,
       );
-      assert.ok(g.cardsAbove >= 1, `at least 1 decision card sits above the send bar (got ${g.cardsAbove})`);
+      assert.ok(landingCardsAbove >= 1, `at least 1 decision card sits above the send bar (got ${landingCardsAbove})`);
 
       {
         const cap = Math.min(320, Math.round(g.innerHeight * 0.35)) + 2;
