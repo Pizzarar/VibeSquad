@@ -2297,7 +2297,8 @@ export function BoringDecisionDesk({
   const ownerResultHeading = useRef<HTMLHeadingElement>(null);
   // L3 idea-1160: sent details outlive the banner text; kept until the next Send replaces them.
   const [lastSent, setLastSent] = useState<SentAnswerSummary[] | null>(null);
-  const wide = useWideRail() && !inWorkspace;
+  const isOneDecide = !cardsOnly && !moreOnly && !embedded;
+  const wide = useWideRail() && !inWorkspace && !isOneDecide;
   const [quietOpen, setQuietOpen] = useState<Record<string, boolean>>({});
   const [sourceOpen, setSourceOpen] = useState<Record<string, boolean>>({});
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
@@ -2388,7 +2389,6 @@ export function BoringDecisionDesk({
     };
   }, []);
 
-  const isOneDecide = !cardsOnly && !moreOnly && !embedded;
   const [chatSnapshots, setChatSnapshots] = useState<Record<string, ChatDecisionState[]>>({});
   const noteChatOffers = useCallback((id: string, offers: ChatDecisionState[]) => {
     setChatSnapshots((prev) => {
