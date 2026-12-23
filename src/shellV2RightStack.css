@@ -295,7 +295,7 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   /* Repeated class names outrank the Build/chat-panel flex rules: the chat takes what is left, never less than its floor. */
   :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
     flex: 1 1 0;
-    min-height: calc(372px + var(--one-chat-extra, 0px)); /* header, prompts, context line and composer (~190px) plus the 180px transcript; folded rows give way first */
+    min-height: calc(372px + var(--one-chat-header-extra, 0px) + var(--one-chat-extra, 0px)); /* header, prompts, context line and composer (~190px) plus the 180px transcript; folded rows give way first */
   }
   :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-decision-open] > .shell-v2-right-chat-panel.shell-v2-right-chat-panel.shell-v2-right-chat-panel:has(.shell-v2-right-chat:not([hidden])) {
     min-height: 252px; /* an open decision keeps its answers on screen: the transcript may drop to 120px, the prompt chips step aside and the header and composer tighten */
@@ -306,8 +306,14 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
     .shell-v2-right-panels:not([data-decision-open]) > .shell-v2-right-chat-panel { --one-chat-extra: 27px; }
     .shell-v2-right-panels:not([data-decision-open]) > .shell-v2-right-chat-panel:has(.composer-stop-btn) { --one-chat-extra: 66px; }
   }
-  /* Build's chat header is as slim as every other page's: with the context line, the messages need those 12px. */
-  .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > .shell-v2-right-chat-panel > header { padding-block: 3px; }
+  /* Build's chat header is as slim as every other page's: with the context line, the messages need those 12px.
+     A short window scrolls the rail anyway, so it keeps the 12px taller header (shellV2CockpitGrid.css) and the floor counts it. */
+  @media (min-height: 671px) {
+    .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels > .shell-v2-right-chat-panel > header { padding-block: 3px; }
+  }
+  @media (max-height: 670px) {
+    .shell-v2-cockpit-grid[data-build="true"] .shell-v2-right-panels { --one-chat-header-extra: 12px; }
+  }
   /* Build in a short window: the chips step aside, so the composer is no further down than it has to be. A narrow column needs it sooner (its buttons wrap). */
   @media (max-height: 670px) {
     @container one-chat-rail (width > 320px) {
@@ -344,7 +350,8 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   /* Narrow and mid-turn with a decision open: Stop and Interrupt sit beside the draft instead of taking a line from the answers. */
   @container one-chat-row (max-width: 300px) {
     html[data-vibe="boring"] :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-panels[data-decision-open] .shell-v2-right-chat .composer-row:has(> .composer-stop-btn) {
-      > textarea { flex: 1 1 0; }
+      > textarea { flex: 1 1 calc(100% - 78px); }
+      > textarea::placeholder { white-space: nowrap; }
       > :is(.boring-composer-icon, .shell-v2-chat-config-toggle, .btn.shell-v2-chat-send) { order: 1; }
       > .shell-v2-chat-config-toggle { flex-basis: calc(100% - 110px); }
       .composer-interrupt-label { display: none; }
