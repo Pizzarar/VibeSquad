@@ -335,7 +335,7 @@ for (const cfg of [
       // 1. Explicit Decision Desk route + sidebar badge + URL agreement
       assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions", "explicit Decision Desk route keeps ?view=decisions");
       assert.deepEqual(await page.evaluate(() => window.__urls.filter((u) => new URLSearchParams(u).get("team"))), [], "m3: landing never writes ?team= before the Desk");
-      assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${12 + await page.getByTestId("boring-needs-you-item").count()}`);
+      assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 12");
       assert.equal(await page.locator('[data-testid="one-decide-count"]').textContent(), "12 asks need you");
 
       // 2. Live status strip: folded under More on One Decide, every lane line present without leaving the page
@@ -395,7 +395,7 @@ for (const cfg of [
             ["ny-00000000000000000003", "reply", "45000"],
           ],
         );
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${9 + await page.getByTestId("boring-needs-you-item").count()}`);
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 9");
         assert.equal(await page.locator('[data-testid="one-decide-count"]').textContent(), "9 asks need you");
         assert.equal(await page.locator('[data-testid="boring-decision-offscreen"] .boring-decision-offscreen-row').count(), 3);
         const stripText = await page.locator('[data-testid="boring-decision-strip"]').textContent();
@@ -433,7 +433,7 @@ for (const cfg of [
         await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
         await page.waitForTimeout(500);
         assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions");
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${9 + await page.getByTestId("boring-needs-you-item").count()}`);
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 9");
       }
 
       assert.deepEqual(errs, [], `zero pageerrors: ${errs.join("; ")}`);
