@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { chatDecisionStates, decisionFromEntries, type DecisionOffer } from "./decisionLogic";
+import { chatDecisionStates, decisionFromEntries, scopedChatAskId, type DecisionOffer } from "./decisionLogic";
 import { dismissedVersion, isDecisionDismissed, subscribeDismissed } from "./pinActions";
 import { getPaseoState } from "./paseo";
 import { AgentContextChip } from "./ContextChip";
@@ -19,19 +19,23 @@ export const ChatDecisionContext = createContext<{ hasHeader: boolean; pinnedAns
 
 export function DecisionCard({ agentId, offer, variant = "pin", answered = false, applyCard = true }: Props) {
   const { hasHeader, pinnedAnswerId, sticky, decisionStates } = useContext(ChatDecisionContext);
+  const agent = getPaseoState().agents.get(agentId);
+  const pin = findPinForAgent(agentId);
+  const agentLabels = (agent?.labels ?? {}) as Record<string, string>;
+  const projectScope = pin?.squad.id ?? agentLabels.team ?? "";
+  const canonicalId = scopedChatAskId(offer.id, projectScope);
   const dv = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
-  const [hidden, setHidden] = useState(() => isDecisionDismissed(offer.id));
+  const [hidden, setHidden] = useState(() => isDecisionDismissed(canonicalId));
   const [full, setFull] = useState(false); // touch has no title tooltip: tapping a pin's one-line question shows all of it
   useEffect(() => {
-    setHidden(isDecisionDismissed(offer.id));
+    setHidden(isDecisionDismissed(canonicalId));
     setFull(false);
-  }, [offer.id, dv]);
+  }, [canonicalId, dv]);
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
   const [notNow, setNotNow] = useState(false); // UX R6 m1: "Not now" hid the card; an Apply option brings it back
   const [focusTick, setFocusTick] = useState(0);
   const decisionRef = useRef<HTMLElement>(null);
-  const agent = getPaseoState().agents.get(agentId);
   const isAnswer = offer.kind === "answer";
   // idea-2697: an "Apply prop-xxxx" option gets the real Apply control, not just a reply. Inline only: the pin above the chat mirrors the same offer, and two live cards would race two 8s windows.
   const applyId = isAnswer || variant === "pin" || !applyCard ? null : decisionApplyProposal(offer);
@@ -53,7 +57,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
     return () => reopenHost.removeEventListener("vs:reopen-apply", reopen);
   }, [notNow, reopenHost]);
   // Every hook is above this line: an early return below a hook is React #300 (test/desk-apply-a3-chat.test.mjs).
-  const applyTeam = applyId ? findPinForAgent(agentId)?.squad.id : undefined;
+  const applyTeam = applyId ? pin?.squad.id : undefined;
   const canAnswer = role === "owner" && !readOnly;
   const applySlot = canAnswer && applyId && applyTeam && !notNow &&
     <div className="decision-apply-slot" data-testid="decision-apply-slot" data-proposal-id={applyId}><ChatProposalApplyCard key={applyId} teamId={applyTeam} proposalId={applyId} onDismiss={() => setNotNow(true)} /></div>;
@@ -88,7 +92,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
       ref={decisionRef}
       className={`decision-card ${variant} boring-decision-card boring-decision-compact${isAnswer ? " dc-answer" : ""}${compactPin ? " dc-compact-pin" : ""}${full ? " dc-full" : ""}`}
       data-testid={`decision-card-${variant}`}
-      data-ask-id={offer.id}
+      data-ask-id={canonicalId}
       aria-label="Overlord decision"
     >
       {agent && !hasHeader && <AgentContextChip agent={agent} />}
@@ -103,15 +107,13 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
       <button
         type="button"
         className="boring-decision-pill-preset"
-        data-testid={`decision-jump-${offer.id}`}
+        data-testid={`decision-jump-${canonicalId}`}
         onClick={() => {
-          const labels = (agent?.labels ?? {}) as Record<string, string>;
-          const pin = findPinForAgent(agentId);
-          const projectId = pin?.squad.id ?? labels.team ?? "";
+          const projectId = projectScope;
           const projectName = pin?.squad.name || projectId || "Chat";
-          const laneLabel = labels.lane && labels.lane !== "hub" && labels.lane !== "riffbot" ? labels.lane : undefined;
+          const laneLabel = agentLabels.lane && agentLabels.lane !== "hub" && agentLabels.lane !== "riffbot" ? agentLabels.lane : undefined;
           const agentTitle = agent?.title ? cleanTitle(agent.title) : "Chat";
-          openDecideAt(offer.id, { agentId, agentTitle, projectId, projectName, laneLabel, offer });
+          openDecideAt(canonicalId, { agentId, agentTitle, projectId, projectName, laneLabel, offer: { ...offer, id: canonicalId } });
         }}
       >
         Open in Decide ↗
@@ -125,16 +127,20 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
 /** Pin the latest decision or an unanswered question above the chat. */
 export function usePinnedDecision(agentId: string, entries: Parameters<typeof decisionFromEntries>[1], pin: boolean) {
   useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
-  return pin ? decisionFromEntries(agentId, entries, isDecisionDismissed) : null;
+  const agent = getPaseoState().agents.get(agentId);
+  const projectScope = findPinForAgent(agentId)?.squad.id ?? ((agent?.labels ?? {}) as Record<string, string>).team ?? "";
+  return pin ? decisionFromEntries(agentId, entries, (id) => isDecisionDismissed(scopedChatAskId(id, projectScope))) : null;
 }
 
 export type ChatDecisionState = ReturnType<typeof chatDecisionStates>[number];
 const noDecisions: ChatDecisionState[] = [];
 
-export function useChatDecisions(agentId: string, entries: Parameters<typeof chatDecisionStates>[1], enabled = true) {
+export function useChatDecisions(agentId: string, entries: Parameters<typeof chatDecisionStates>[1], enabled = true, projectScope?: string) {
   const version = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
-  return useMemo(() => enabled ? chatDecisionStates(agentId, entries, isDecisionDismissed) : noDecisions,
-    [agentId, entries, enabled, version]);
+  const agent = getPaseoState().agents.get(agentId);
+  const scope = projectScope ?? findPinForAgent(agentId)?.squad.id ?? ((agent?.labels ?? {}) as Record<string, string>).team ?? "";
+  return useMemo(() => enabled ? chatDecisionStates(agentId, entries, (id) => isDecisionDismissed(scopedChatAskId(id, scope))) : noDecisions,
+    [agentId, entries, enabled, version, scope]);
 }
 
 export function DecisionStickyStack({ agentId, offers, focus }: {

@@ -302,6 +302,61 @@ export function useDecisionNote(): string {
   return useSyncExternalStore((f) => { noteSubs.add(f); return () => void noteSubs.delete(f); }, getDecisionNote, getDecisionNote);
 }
 
+// ---- Chat ask reply drafts (canonical ask id, shared across mounts; never pruned by logged-decision refresh) ----------
+let chatDrafts: Record<string, string> = {};
+const chatDraftSubs = new Set<() => void>();
+const emitChatDrafts = () => chatDraftSubs.forEach((f) => f());
+const subscribeChatDrafts = (f: () => void) => { chatDraftSubs.add(f); return () => void chatDraftSubs.delete(f); };
+
+export const getChatAskDraft = (id: string): string => chatDrafts[id] ?? "";
+export function useChatAskDraft(id: string): string {
+  return useSyncExternalStore(subscribeChatDrafts, () => chatDrafts[id] ?? "", () => "");
+}
+export function setChatAskDraft(id: string, text: string): void {
+  if (!id) return;
+  const prev = chatDrafts[id] ?? "";
+  if (prev === text) return;
+  const next = { ...chatDrafts };
+  if (text) next[id] = text;
+  else delete next[id];
+  chatDrafts = next;
+  emitChatDrafts();
+}
+export function clearChatAskDraft(id: string): void {
+  if (!(id in chatDrafts)) return;
+  const next = { ...chatDrafts };
+  delete next[id];
+  chatDrafts = next;
+  emitChatDrafts();
+}
+/**
+ * Migrate any saved draft stored under a legacy unscoped `decision:*:...` id to its canonical scoped id ONLY when
+ * exactly one open ask shares that legacy id. Ambiguous (2+ projects) or closed legacy drafts stay untouched so a saved
+ * draft never vanishes or moves to another ask.
+ */
+export function migrateLegacyChatAskDrafts(openAsks: readonly { id: string; legacyId?: string }[]): void {
+  const byLegacy = new Map<string, Set<string>>();
+  for (const ask of openAsks) {
+    if (!ask.legacyId || ask.legacyId === ask.id) continue;
+    const set = byLegacy.get(ask.legacyId) ?? new Set<string>();
+    set.add(ask.id);
+    byLegacy.set(ask.legacyId, set);
+  }
+  let next: Record<string, string> | null = null;
+  for (const [legacyId, matches] of byLegacy) {
+    if (!(legacyId in chatDrafts) || matches.size !== 1) continue;
+    const [canonicalId] = matches;
+    if (canonicalId in chatDrafts) continue;
+    next ??= { ...chatDrafts };
+    next[canonicalId] = next[legacyId];
+    delete next[legacyId];
+  }
+  if (next) {
+    chatDrafts = next;
+    emitChatDrafts();
+  }
+}
+
 export function resetDecisionDraftsForTest(): void {
   draftState = { drafts: {}, locked: new Set(), undoable: new Set() };
   lockHolders.clear();
@@ -314,4 +369,5 @@ export function resetDecisionDraftsForTest(): void {
   lastOpenIds = new Set();
   autoDrafts.clear();
   noteDraft = "";
+  chatDrafts = {};
 }

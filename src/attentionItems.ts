@@ -3,6 +3,7 @@
 import type { PaseoAgent } from "./agentTypes";
 import { isLocallyHidden, isMarkedUnread } from "./attentionLocal.ts";
 import { BORING_STALL_SECONDS, boringNeedsYouStall, formatToolMinutes, shortToolName } from "./boringHeaderStrip.ts";
+import { parseScopedChatAskId } from "./decisionLogic.ts";
 import type { Member } from "./teams.ts";
 
 export const LATER_MS = 2 * 3_600_000;
@@ -327,10 +328,14 @@ export async function applyLabelsOptimistic(
 
 /** A chat offer and a Decision Desk row can point to the same ask. */
 export function matchesChatDecision(
-  item: { id: string; decisionId?: string; sourceIds?: readonly string[]; sourceRef?: string },
+  item: { id: string; decisionId?: string; sourceIds?: readonly string[]; sourceRef?: string; squad?: string },
   offer: { id: string; sourceRef?: string },
 ): boolean {
+  const parsed = parseScopedChatAskId(offer.id);
+  if (parsed.scope && item.squad && item.squad.toLowerCase() !== parsed.scope) return false;
+  const base = parsed.baseId !== offer.id ? parsed.baseId : null;
   return item.id === offer.id || item.decisionId === offer.id || Boolean(item.sourceIds?.includes(offer.id)) ||
+    Boolean(base && (item.id === base || item.decisionId === base || item.sourceIds?.includes(base))) ||
     Boolean(offer.sourceRef && item.sourceRef === offer.sourceRef);
 }
 

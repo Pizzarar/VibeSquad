@@ -1,7 +1,8 @@
-import { withoutChatDecisionMirrors } from "./attentionItems.ts";
+import { matchesChatDecision } from "./attentionItems.ts";
 import { isViewAsleep } from "./boringFolders.ts";
 import type { DecisionItem } from "./BoringDecisionDesk";
 import type { ChatDecisionState } from "./DecisionCard";
+import { scopedChatAskId } from "./decisionLogic.ts";
 import type { FolderDef, TeamView } from "./teams";
 
 export type DecideCountInput = {
@@ -11,7 +12,7 @@ export type DecideCountInput = {
   views: readonly TeamView[];
   /** Folder definitions (used to identify asleep projects). */
   folders: readonly FolderDef[];
-  /** Unanswered chat asks per project (keyed by lowercase projectId). */
+  /** Unanswered (and answered, for mirror suppression) chat asks per project (keyed by lowercase projectId). */
   chatOffersByProject: ReadonlyMap<string, readonly ChatDecisionState[]>;
   /** Waiting proposals per project (keyed by projectId, case-insensitive). */
   proposalCounts?: Readonly<Record<string, number>>;
@@ -28,10 +29,12 @@ export type DecideCounts = {
   asleepCount: number;
   /** Oldest asleep ask timestamp (ms), or null if none. */
   asleepOldestTs: number | null;
-  /** Deduped awake logged decisions (with chat mirrors suppressed). */
+  /** Deduped awake logged decisions (canonical; kept over unanswered chat mirrors). */
   awakeDecisions: DecisionItem[];
-  /** Deduped asleep logged decisions (with chat mirrors suppressed). */
+  /** Deduped asleep logged decisions (canonical; kept over unanswered chat mirrors). */
   asleepDecisions: DecisionItem[];
+  /** Deduped unanswered unlogged chat asks per project (canonical scoped ids; same collection counted in total & byProject). */
+  unloggedChatOffersByProject: ReadonlyMap<string, ChatDecisionState[]>;
 };
 
 function dedupeDecisions(decisions: readonly DecisionItem[]): DecisionItem[] {
@@ -45,19 +48,14 @@ function dedupeDecisions(decisions: readonly DecisionItem[]): DecisionItem[] {
   return out;
 }
 
-function dedupeUnansweredOffers(offers: readonly ChatDecisionState[], seen: Set<string>): ChatDecisionState[] {
-  const out: ChatDecisionState[] = [];
-  for (const offer of offers) {
-    if (offer.answered || seen.has(offer.id)) continue;
-    seen.add(offer.id);
-    out.push(offer);
-  }
-  return out;
-}
-
 /**
- * Single source of truth for Decide counts across every button, badge, tab, and the One Decide page.
- * Count = open logged decisions (off-screen included) + unanswered chat asks, in awake projects, deduped.
+ * Single source of truth for Decide counts and outstanding asks across every button, badge, tab, and One Decide.
+ * Canonical precedence:
+ * - An open logged decision (`ny-`/`nl-`) wins over any unanswered chat mirror of the same ask, so answering uses
+ *   the server's claim/closed checks and the ask is counted once.
+ * - An answered chat offer suppresses its matching logged mirror (the ask was already answered in chat).
+ * - Unlogged unanswered chat asks are scoped by project (`scopedChatAskId`) so identical choice asks from different
+ *   projects stay distinct with their own counts, drafts, and dismissals.
  * Stopped or errored agents never count. Asleep projects' asks are tracked separately and uncounted.
  * Unknown data (not yet loaded or feed error) yields `total: null`.
  */
@@ -69,12 +67,27 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
       .map((view) => view.team.id.toLowerCase()),
   );
 
-  let dedupedDecisions = dedupeDecisions(input.decisions);
-  for (const [projectId, offers] of input.chatOffersByProject) {
-    if (offers.length) {
-      dedupedDecisions = withoutChatDecisionMirrors(dedupedDecisions, projectId, offers);
+  // Build normalized chat offer list per project (lowercase key), scoping ids to their project origin.
+  const normalizedOffersByProject = new Map<string, ChatDecisionState[]>();
+  const answeredByProject = new Map<string, ChatDecisionState[]>();
+  for (const [rawProjectId, offers] of input.chatOffersByProject) {
+    const projectId = rawProjectId.toLowerCase();
+    const list = normalizedOffersByProject.get(projectId) ?? [];
+    const answered = answeredByProject.get(projectId) ?? [];
+    for (const offer of offers) {
+      const canonical = { ...offer, id: scopedChatAskId(offer.id, projectId) };
+      list.push(canonical);
+      if (canonical.answered) answered.push(canonical);
     }
+    if (list.length) normalizedOffersByProject.set(projectId, list);
+    if (answered.length) answeredByProject.set(projectId, answered);
   }
+
+  // Only answered chat offers suppress matching logged decisions; unanswered chat mirrors yield to the logged decision.
+  const dedupedDecisions = dedupeDecisions(input.decisions).filter((item) => {
+    const answered = answeredByProject.get(item.squad.toLowerCase());
+    return !answered || !answered.some((offer) => matchesChatDecision(item, offer));
+  });
 
   const awakeDecisions: DecisionItem[] = [];
   const asleepDecisions: DecisionItem[] = [];
@@ -85,8 +98,12 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
     if (!asleepProjects.has(id)) byProject.set(id, 0);
   }
 
+  const openDecisionsByProject = new Map<string, DecisionItem[]>();
   for (const item of dedupedDecisions) {
     const projectId = item.squad.toLowerCase();
+    const projList = openDecisionsByProject.get(projectId) ?? [];
+    projList.push(item);
+    openDecisionsByProject.set(projectId, projList);
     if (asleepProjects.has(projectId)) {
       asleepDecisions.push(item);
     } else {
@@ -96,6 +113,7 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
   }
 
   const seenOffers = new Set<string>();
+  const unloggedChatOffersByProject = new Map<string, ChatDecisionState[]>();
   let awakeOfferCount = 0;
   let asleepOfferCount = 0;
   let asleepOldestTs: number | null = null;
@@ -107,15 +125,22 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
 
   for (const item of asleepDecisions) noteAsleepTs(item.ts);
 
-  for (const [rawProjectId, offers] of input.chatOffersByProject) {
-    const projectId = rawProjectId.toLowerCase();
-    const unanswered = dedupeUnansweredOffers(offers, seenOffers);
-    if (!unanswered.length) continue;
+  for (const [projectId, offers] of normalizedOffersByProject) {
+    const openDecisions = openDecisionsByProject.get(projectId) ?? [];
+    const unlogged: ChatDecisionState[] = [];
+    for (const offer of offers) {
+      if (offer.answered || seenOffers.has(offer.id)) continue;
+      if (openDecisions.some((item) => matchesChatDecision(item, offer))) continue;
+      seenOffers.add(offer.id);
+      unlogged.push(offer);
+    }
+    if (!unlogged.length) continue;
+    unloggedChatOffersByProject.set(projectId, unlogged);
     if (asleepProjects.has(projectId)) {
-      asleepOfferCount += unanswered.length;
+      asleepOfferCount += unlogged.length;
     } else {
-      awakeOfferCount += unanswered.length;
-      byProject.set(projectId, (byProject.get(projectId) ?? 0) + unanswered.length);
+      awakeOfferCount += unlogged.length;
+      byProject.set(projectId, (byProject.get(projectId) ?? 0) + unlogged.length);
     }
   }
 
@@ -143,6 +168,7 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
     asleepOldestTs,
     awakeDecisions,
     asleepDecisions,
+    unloggedChatOffersByProject,
   };
 }
 

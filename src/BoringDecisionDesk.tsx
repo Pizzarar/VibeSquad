@@ -5,17 +5,17 @@ import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
 import { cardTypeLabel } from "./inboxCardType";
 import { CardPayloadLine } from "./CardPayloadLine";
-import { formatAge, matchesChatDecision, withoutChatDecisionMirrors } from "./attentionItems";
+import { formatAge, matchesChatDecision } from "./attentionItems";
 import { etClock, etDateTime } from "./etTime";
-import { clearDecideTarget, consumeDecideHeadingFocus, useDecideTarget } from "./decideLink";
+import { clearDecideTarget, consumeDecideHeadingFocus, forgetRememberedChatAsk, useDecideTarget, useRememberedChatAsks } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
-import { InboxChatDecisions, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
+import { chatAskMembersForView, InboxChatDecisions, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
 import { dismissDecision, dismissedVersion, isDecisionDismissed, subscribeDismissed } from "./pinActions";
-import { clearNeedsYou, getPaseoState, sendMessage } from "./paseo";
+import { clearNeedsYou, getPaseoState, retryAskSend, sendAskMessage, useAskSendState } from "./paseo";
 import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { getDeviceRole, getLocalReadOnly } from "./userName";
-import { alternativeText, approvalText, splitCreativeQuestions } from "./decisionLogic";
+import { alternativeText, approvalText, needsYouMatchesChatOffer, parseScopedChatAskId, scopedChatAskId, splitCreativeQuestions } from "./decisionLogic";
 import { laneCode, laneDisplayName } from "./boringLocation";
 import { isHubPin, isLive, liveBuddyId, pinsForSquad, quickBugsChipState } from "./pins";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -26,15 +26,15 @@ import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
-  answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, getDecisionNote, isLockedBy, lockDecisionAsks, markDraftGone, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, setDecisionNote, takeUnshownNotices,
-  unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useDecisionDrafts, useDecisionNote, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
+  answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearChatAskDraft, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, getChatAskDraft, getDecisionNote, isLockedBy, lockDecisionAsks, markDraftGone, migrateLegacyChatAskDrafts, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, setChatAskDraft, setDecisionNote, takeUnshownNotices,
+  unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useChatAskDraft, useDecisionDrafts, useDecisionNote, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerSurfaceKind, type StagedChoice,
 } from "./decisionDrafts";
 // Shared answer state lives in ./decisionDrafts (no UI imports); re-exported so existing importers and test stubs keep working.
 export {
-  ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getDecisionDrafts, getDecisionNote,
-  draftTypedText, endUndoWindow, goneDraftText, isAutoDraft, isLockedBy, lockDecisionAsks, markDraftGone, notSentText, pruneDecisionDrafts, pushAnswerNotice, setDecisionNote, takeUnshownNotices, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
-  useDecisionDrafts, useDecisionNote, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
+  ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearChatAskDraft, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getChatAskDraft, getDecisionDrafts, getDecisionNote,
+  draftTypedText, endUndoWindow, goneDraftText, isAutoDraft, isLockedBy, lockDecisionAsks, markDraftGone, migrateLegacyChatAskDrafts, notSentText, pruneDecisionDrafts, pushAnswerNotice, setChatAskDraft, setDecisionNote, takeUnshownNotices, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
+  useChatAskDraft, useDecisionDrafts, useDecisionNote, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerOwners, type AnswerSurfaceKind, type DraftState,
 } from "./decisionDrafts";
 import { isViewAsleep } from "./boringFolders";
@@ -2163,8 +2163,34 @@ export function DecisionDeskWorkspace({ active, attention, centerTitle, children
   );
 }
 
-const pendingOneDecideChatAsks = new Set<string>();
-const chatAskDrafts = new Map<string, string>();
+const RESUME_HELD_VERBS = new Set(["unhold", "resume", "resume-work", "unhold-work", "scheduler.unhold"]);
+
+/**
+ * True only when a logged decision explicitly references the exact same held work item and offers the same
+ * resume/unhold action. An unrelated ask from a worker listed in dispatch attempts must never hide Resume.
+ */
+export function decisionCoversHeldWork(
+  item: Pick<DecisionItem, "id" | "squad" | "kind" | "action" | "payload" | "sourceIds">,
+  held: Pick<BuildNeed, "id" | "projectId" | "workId">,
+): boolean {
+  if (!held.projectId || !held.workId) return false;
+  if (item.squad.toLowerCase() !== held.projectId.toLowerCase()) return false;
+  const workId = held.workId;
+  const argsWorkId = item.action?.args && typeof item.action.args === "object"
+    ? (item.action.args as Record<string, unknown>).workId
+    : undefined;
+  const payloadWorkId = item.payload && typeof item.payload === "object"
+    ? (item.payload as Record<string, unknown>).workId
+    : undefined;
+  const refsWork =
+    item.id === `held:${workId}` ||
+    Boolean(item.sourceIds?.includes(`held:${workId}`)) ||
+    argsWorkId === workId ||
+    payloadWorkId === workId;
+  if (!refsWork) return false;
+  const verb = typeof item.action?.verb === "string" ? item.action.verb.toLowerCase() : "";
+  return item.kind === "action" && RESUME_HELD_VERBS.has(verb);
+}
 
 function OneDecideChatAskCard({
   projectId,
@@ -2183,43 +2209,55 @@ function OneDecideChatAskCard({
   offer: ChatDecisionState;
   targeted: boolean;
 }) {
-  const [reply, setReplyState] = useState(() => chatAskDrafts.get(offer.id) ?? "");
-  useEffect(() => {
-    setReplyState(chatAskDrafts.get(offer.id) ?? "");
-  }, [offer.id]);
-  const setReply = (value: string) => {
-    if (value) chatAskDrafts.set(offer.id, value);
-    else chatAskDrafts.delete(offer.id);
-    setReplyState(value);
-  };
-  const [busy, setBusy] = useState(false);
+  const reply = useChatAskDraft(offer.id);
+  const setReply = (value: string) => setChatAskDraft(offer.id, value);
+  const sendState = useAskSendState(offer.id);
+  const sending = sendState?.status === "sending";
+  const failed = sendState?.status === "failed";
+  const delivered = sendState?.status === "delivered";
+  const controlsLocked = sending || failed || delivered;
   const [err, setErr] = useState("");
   const canAnswer = getDeviceRole() === "owner" && !getLocalReadOnly();
 
+  const finalizeDelivered = useCallback(() => {
+    const agent = getPaseoState().agents.get(agentId);
+    const ny = agent ? ownerNeedsYouOf(agent) : null;
+    if (ny && needsYouMatchesChatOffer(ny, offer)) {
+      void clearNeedsYou(agent!, { optimistic: true }).catch(() => undefined);
+    }
+    clearChatAskDraft(offer.id);
+    forgetRememberedChatAsk(offer.id);
+    dismissDecision(offer.id);
+  }, [agentId, offer]);
+
   const send = async (text: string) => {
-    if (!canAnswer || pendingOneDecideChatAsks.has(offer.id)) return;
-    pendingOneDecideChatAsks.add(offer.id);
-    setBusy(true);
+    if (!canAnswer || controlsLocked) return;
     setErr("");
     try {
-      await sendMessage(agentId, text);
-      const agent = getPaseoState().agents.get(agentId);
-      if (agent && ownerNeedsYouOf(agent)) await clearNeedsYou(agent, { optimistic: true }).catch(() => undefined);
-      setReply("");
-      dismissDecision(offer.id);
+      await sendAskMessage(offer.id, agentId, text, { onDelivered: finalizeDelivered });
     } catch (e) {
       setErr(`Could not send: ${(e as Error)?.message ?? e}`);
-    } finally {
-      pendingOneDecideChatAsks.delete(offer.id);
-      setBusy(false);
+    }
+  };
+
+  const retry = async () => {
+    if (!canAnswer || !failed) return;
+    setErr("");
+    try {
+      await retryAskSend(offer.id);
+    } catch (e) {
+      setErr(`Could not send: ${(e as Error)?.message ?? e}`);
     }
   };
 
   const dismiss = () => {
-    if (!canAnswer || pendingOneDecideChatAsks.has(offer.id)) return;
-    setReply("");
+    if (!canAnswer || sending || failed) return;
+    clearChatAskDraft(offer.id);
+    forgetRememberedChatAsk(offer.id);
     dismissDecision(offer.id);
   };
+
+  const shownErr = err || (failed && sendState?.error ? `Could not send: ${sendState.error}` : "");
 
   return (
     <article
@@ -2248,7 +2286,7 @@ function OneDecideChatAskCard({
                 type="button"
                 className="boring-decision-choice is-lean suggested"
                 data-testid={`decide-chat-lean-${offer.id}`}
-                disabled={busy}
+                disabled={controlsLocked}
                 onClick={() => void send(approvalText(offer))}
               >
                 <span className="boring-decision-choice-tag">Lean</span>
@@ -2261,7 +2299,7 @@ function OneDecideChatAskCard({
                 type="button"
                 className="boring-decision-choice"
                 data-testid={`decide-chat-alt-${offer.id}-${idx}`}
-                disabled={busy}
+                disabled={controlsLocked}
                 onClick={() => void send(alternativeText(alt))}
               >
                 <span className="boring-decision-choice-tag is-alt">Or</span>
@@ -2276,7 +2314,7 @@ function OneDecideChatAskCard({
               data-testid={`decide-chat-input-${offer.id}`}
               aria-label={`Reply to ${offer.summary}`}
               placeholder="Type a reply…"
-              disabled={busy}
+              disabled={controlsLocked}
               value={reply}
               onChange={(e) => setReply(e.target.value)}
               onKeyDown={(e) => {
@@ -2286,12 +2324,21 @@ function OneDecideChatAskCard({
                 }
               }}
             />
-            {reply.trim() && (
+            {failed ? (
+              <button
+                type="button"
+                className="boring-decision-send-btn"
+                data-testid={`decide-chat-retry-${offer.id}`}
+                onClick={() => void retry()}
+              >
+                Send again
+              </button>
+            ) : reply.trim() && (
               <button
                 type="button"
                 className="boring-decision-send-btn"
                 data-testid={`decide-chat-send-${offer.id}`}
-                disabled={busy}
+                disabled={controlsLocked}
                 onClick={() => void send(encodeChatTransfer(reply.trim(), offer.sourceRef, agentTitle))}
               >
                 Send
@@ -2301,7 +2348,7 @@ function OneDecideChatAskCard({
               type="button"
               className="boring-decision-dismiss"
               data-testid={`decide-chat-dismiss-${offer.id}`}
-              disabled={busy}
+              disabled={sending || failed}
               onClick={dismiss}
             >
               Not now
@@ -2309,12 +2356,12 @@ function OneDecideChatAskCard({
           </div>
         </>
       )}
-      {busy && (
+      {sending && (
         <span className="boring-decision-bar-status" role="status" data-testid={`decide-chat-sending-${offer.id}`}>
           Sending…
         </span>
       )}
-      {err && <div className="boring-decision-row-err" role="alert">{err}</div>}
+      {shownErr && <div className="boring-decision-row-err" role="alert">{shownErr}</div>}
     </article>
   );
 }
@@ -2381,20 +2428,7 @@ export function BoringDecisionDesk({
   const { overrides, updateOverrides, pills: scopePills, visibleItems: scopeVisibleItems, waitingProposals, totalProposals, proposalCounts } = scope;
   const dedupedHeldWork = useMemo(() => {
     if (!isOneDecide || heldWork.length === 0) return heldWork;
-    const askersByProject = new Map<string, Set<string>>();
-    for (const d of store.items) {
-      const proj = d.squad.toLowerCase();
-      const set = askersByProject.get(proj) ?? new Set<string>();
-      if (d.asker?.id) set.add(d.asker.id);
-      if (d.askerId) set.add(d.askerId);
-      askersByProject.set(proj, set);
-    }
-    return heldWork.filter((h) => {
-      if (!h.agentIds?.length || !h.projectId) return true;
-      const askers = askersByProject.get(h.projectId.toLowerCase());
-      if (!askers) return true;
-      return !h.agentIds.some((id) => askers.has(id));
-    });
+    return heldWork.filter((h) => !store.items.some((d) => decisionCoversHeldWork(d, h)));
   }, [isOneDecide, heldWork, store.items]);
   const pills = useMemo(() => {
     if (!isOneDecide || (waitingInChat.length === 0 && stoppedAgents.length === 0 && dedupedHeldWork.length === 0)) return scopePills;
@@ -2560,6 +2594,8 @@ export function BoringDecisionDesk({
     });
   }, []);
   const decideTarget = useDecideTarget();
+  const rememberedChatAsks = useRememberedChatAsks();
+  const seenLoggedMirrorsRef = useRef<Map<string, Set<string>>>(new Map());
   const decideHeadingRef = useRef<HTMLHeadingElement>(null);
   const heldSectionRef = useRef<HTMLElement>(null);
   const heldHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -2579,62 +2615,108 @@ export function BoringDecisionDesk({
     document.addEventListener("vs:hold-lift-error", onLiftError);
     return () => document.removeEventListener("vs:hold-lift-error", onLiftError);
   }, [isOneDecide]);
-  const chatAsks = useMemo(() => {
-    if (!isOneDecide) return [];
-    const seen = new Set<string>();
-    const out: { projectId: string; projectName: string; laneLabel?: string; agentId: string; agentTitle: string; offer: ChatDecisionState }[] = [];
-    for (const v of views) {
-      const member = skyZonesFor(v).overlord.member;
-      if (!member) continue;
-      const offers = chatSnapshots[member.agent.id] ?? [];
-      for (const offer of offers) {
-        if (offer.answered || seen.has(offer.id)) continue;
-        seen.add(offer.id);
-        out.push({
-          projectId: v.team.id,
-          projectName: v.team.name || v.team.id,
-          agentId: member.agent.id,
-          agentTitle: cleanTitle(member.agent.title) || "Overlord",
-          offer,
-        });
+  // Track message sourceRefs belonging to logged needs-you entries so a closed logged mirror never reappears as a
+  // second answerable chat card when the chat transcript still contains the original fence.
+  const closedMirrorRefsByProject = useMemo(() => {
+    if (!store.loaded || store.error) return new Map<string, Set<string>>();
+    const openByProject = new Map<string, Set<string>>();
+    for (const item of store.items) {
+      if (!item.sourceRef) continue;
+      const proj = item.squad.toLowerCase();
+      const set = openByProject.get(proj) ?? new Set<string>();
+      set.add(item.sourceRef);
+      openByProject.set(proj, set);
+      const seen = seenLoggedMirrorsRef.current.get(proj) ?? new Set<string>();
+      seen.add(item.sourceRef);
+      seenLoggedMirrorsRef.current.set(proj, seen);
+    }
+    const closed = new Map<string, Set<string>>();
+    const markClosed = (proj: string, ref: string) => {
+      if (openByProject.get(proj)?.has(ref)) return;
+      const set = closed.get(proj) ?? new Set<string>();
+      set.add(ref);
+      closed.set(proj, set);
+    };
+    for (const [proj, refs] of seenLoggedMirrorsRef.current) {
+      for (const ref of refs) markClosed(proj, ref);
+    }
+    for (const [teamId, entries] of Object.entries(logsByTeam)) {
+      const proj = teamId.toLowerCase();
+      for (const e of entries) {
+        if ((e as { type?: string })?.type !== "needs-you") continue;
+        const refs = (e as { refs?: unknown }).refs;
+        if (!Array.isArray(refs)) continue;
+        for (const r of refs) {
+          if (typeof r === "string" && r.startsWith("message:")) markClosed(proj, r);
+        }
       }
     }
-    // Include a jumped-from chat ask (worker, Buddy, older timeline entry, other project, or while Overlord timeline is loading/errored)
-    // when it is still unanswered/undismissed and not already represented by an open logged decision.
-    const jumped = decideTarget.chatAsk;
-    if (jumped && !seen.has(jumped.offer.id) && !isDecisionDismissed(jumped.offer.id)) {
-      const mirroredInStore = store.items.some((item) => matchesChatDecision(item, jumped.offer));
-      if (!mirroredInStore) {
-        const view = jumped.projectId ? views.find((v) => v.team.id.toLowerCase() === jumped.projectId.toLowerCase()) : undefined;
-        out.push({
-          projectId: view?.team.id ?? jumped.projectId,
-          projectName: view?.team.name || jumped.projectName || "Chat",
-          laneLabel: jumped.laneLabel,
-          agentId: jumped.agentId,
-          agentTitle: jumped.agentTitle || "Chat",
-          offer: { ...jumped.offer, answered: false },
-        });
+    return closed;
+  }, [store.loaded, store.error, store.items, logsByTeam]);
+  const chatCollection = useMemo(() => {
+    const offersByProject = new Map<string, ChatDecisionState[]>();
+    const metaById = new Map<string, { projectId: string; projectName: string; laneLabel?: string; agentId: string; agentTitle: string }>();
+    const seenByProject = new Map<string, Set<string>>();
+    const addOffer = (
+      projectId: string,
+      projectName: string,
+      agentId: string,
+      agentTitle: string,
+      rawOffer: ChatDecisionState,
+      laneLabel?: string,
+    ) => {
+      const proj = projectId.toLowerCase();
+      const canonicalId = scopedChatAskId(rawOffer.id, proj);
+      const seen = seenByProject.get(proj) ?? new Set<string>();
+      if (seen.has(canonicalId)) return;
+      seen.add(canonicalId);
+      seenByProject.set(proj, seen);
+      const closedMirror = Boolean(rawOffer.sourceRef && closedMirrorRefsByProject.get(proj)?.has(rawOffer.sourceRef));
+      const answered = rawOffer.answered || closedMirror || isDecisionDismissed(canonicalId);
+      const offer: ChatDecisionState = canonicalId === rawOffer.id && answered === rawOffer.answered
+        ? rawOffer
+        : { ...rawOffer, id: canonicalId, answered };
+      const list = offersByProject.get(proj) ?? [];
+      list.push(offer);
+      offersByProject.set(proj, list);
+      if (!metaById.has(canonicalId)) {
+        metaById.set(canonicalId, { projectId, projectName, laneLabel, agentId, agentTitle });
+      }
+    };
+
+    for (const v of views) {
+      const proj = v.team.id;
+      const projName = v.team.name || proj;
+      for (const member of chatAskMembersForView(v)) {
+        const offers = chatSnapshots[member.agent.id] ?? [];
+        const labels = (member.agent.labels ?? {}) as Record<string, string>;
+        const laneLabel = labels.lane && labels.lane !== "hub" && labels.lane !== "riffbot" ? labels.lane : undefined;
+        const agentTitle = cleanTitle(member.agent.title) || (member.kind === "lead" && !laneLabel ? "Overlord" : member.kind === "brainstorm" ? "Buddy" : "Worker");
+        for (const offer of offers) {
+          addOffer(proj, projName, member.agent.id, agentTitle, offer, laneLabel);
+        }
       }
     }
-    return out;
-  }, [isOneDecide, views, chatSnapshots, decideTarget.chatAsk, store.items, dismissedRev]);
-  const chatOffersByProject = useMemo(() => {
-    const map = new Map<string, ChatDecisionState[]>();
-    for (const v of views) {
-      const member = skyZonesFor(v).overlord.member;
-      const offers = (member && chatSnapshots[member.agent.id]) || [];
-      if (offers.length) map.set(v.team.id.toLowerCase(), offers);
+
+    // Include unlogged chat asks remembered from jumps (older timeline entries, loading/errored chats, or other projects)
+    // until answered, dismissed, observed as answered, or closed as a logged mirror.
+    for (const saved of rememberedChatAsks.values()) {
+      const view = saved.projectId ? views.find((v) => v.team.id.toLowerCase() === saved.projectId.toLowerCase()) : undefined;
+      const proj = view?.team.id ?? saved.projectId;
+      const projName = view?.team.name || saved.projectName || "Chat";
+      addOffer(
+        proj,
+        projName,
+        saved.agentId,
+        saved.agentTitle || "Chat",
+        { ...saved.offer, answered: false },
+        saved.laneLabel,
+      );
     }
-    return map;
-  }, [views, chatSnapshots]);
-  const visibleItems = useMemo(() => {
-    if (!isOneDecide) return scopeVisibleItems;
-    let items = scopeVisibleItems;
-    for (const [projectId, offers] of chatOffersByProject) {
-      if (offers.length) items = withoutChatDecisionMirrors(items, projectId, offers);
-    }
-    return items;
-  }, [isOneDecide, scopeVisibleItems, chatOffersByProject]);
+
+    return { offersByProject, metaById };
+  }, [views, chatSnapshots, rememberedChatAsks, closedMirrorRefsByProject, dismissedRev]);
+  const chatOffersByProject = chatCollection.offersByProject;
   const decideCounts = useMemo(
     () => computeDecideCounts({
       decisions: store.items,
@@ -2646,6 +2728,49 @@ export function BoringDecisionDesk({
     }),
     [store.items, store.loaded, store.error, views, folders, chatOffersByProject, proposalCounts],
   );
+  // Logged decisions always win over unanswered chat mirrors on One Decide so answers go through server claim/closed checks.
+  const visibleItems = useMemo(() => {
+    if (!isOneDecide) return scopeVisibleItems;
+    const canonicalIds = new Set([...decideCounts.awakeDecisions, ...decideCounts.asleepDecisions].map((i) => i.id));
+    return scopeVisibleItems.filter((i) => canonicalIds.has(i.id));
+  }, [isOneDecide, scopeVisibleItems, decideCounts.awakeDecisions, decideCounts.asleepDecisions]);
+  // The rendered chat asks come straight from the same collection computeDecideCounts counted.
+  const chatAsks = useMemo(() => {
+    if (!isOneDecide) return [];
+    const out: { projectId: string; projectName: string; laneLabel?: string; agentId: string; agentTitle: string; offer: ChatDecisionState }[] = [];
+    for (const [proj, offers] of decideCounts.unloggedChatOffersByProject) {
+      for (const offer of offers) {
+        const meta = chatCollection.metaById.get(offer.id);
+        out.push({
+          projectId: meta?.projectId ?? proj,
+          projectName: meta?.projectName ?? proj,
+          laneLabel: meta?.laneLabel,
+          agentId: meta?.agentId ?? "",
+          agentTitle: meta?.agentTitle ?? "Chat",
+          offer,
+        });
+      }
+    }
+    return out;
+  }, [isOneDecide, decideCounts.unloggedChatOffersByProject, chatCollection.metaById]);
+  // Forget remembered chat asks once they are observed answered or closed as a logged mirror.
+  useEffect(() => {
+    if (!isOneDecide || rememberedChatAsks.size === 0) return;
+    for (const saved of rememberedChatAsks.values()) {
+      const proj = saved.projectId.toLowerCase();
+      const canonicalId = scopedChatAskId(saved.offer.id, proj);
+      const observed = chatOffersByProject.get(proj)?.find((o) => o.id === canonicalId);
+      if (observed?.answered) forgetRememberedChatAsk(canonicalId);
+    }
+  }, [isOneDecide, rememberedChatAsks, chatOffersByProject]);
+  // Migrate legacy unscoped chat ask drafts when exactly one open ask shares that legacy base id.
+  useEffect(() => {
+    if (!isOneDecide || chatAsks.length === 0) return;
+    migrateLegacyChatAskDrafts(chatAsks.map((c) => ({
+      id: c.offer.id,
+      legacyId: parseScopedChatAskId(c.offer.id).baseId,
+    })));
+  }, [isOneDecide, chatAsks]);
   const [revealSquad, setRevealSquad] = useState<string | null>(null);
   const [flashSquadId, setFlashSquadId] = useState<string | null>(null);
   const flashSquadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2692,12 +2817,12 @@ export function BoringDecisionDesk({
     () => chatAsks.filter((c) => !c.projectId || visibleIds.has(c.projectId.toLowerCase()) || c.offer.id === decideTarget.askId),
     [chatAsks, visibleIds, decideTarget.askId],
   );
-  const overlordIds = useMemo(
-    () => views.map((v) => skyZonesFor(v).overlord.member?.agent.id).filter((id): id is string => Boolean(id)),
+  const observedChatIds = useMemo(
+    () => views.flatMap((v) => chatAskMembersForView(v).map((m) => m.agent.id)),
     [views],
   );
-  const allChatsLoaded = overlordIds.every((id) => chatStatuses[id]?.loaded);
-  const anyChatError = overlordIds.some((id) => Boolean(chatStatuses[id]?.error));
+  const allChatsLoaded = observedChatIds.every((id) => chatStatuses[id]?.loaded);
+  const anyChatError = observedChatIds.some((id) => Boolean(chatStatuses[id]?.error));
   const proposalStatus = useProposalStatus();
   const [targetedAskId, setTargetedAskId] = useState<string | null>(null);
   const [askGoneNotice, setAskGoneNotice] = useState(false);
@@ -2717,7 +2842,12 @@ export function BoringDecisionDesk({
       return;
     }
     const askId = decideTarget.askId;
-    const matchedItem = store.items.find((i) => i.id === askId || i.sourceIds?.includes(askId));
+    const chatAskRef = decideTarget.chatAsk;
+    const matchedItem = store.items.find((i) =>
+      i.id === askId ||
+      i.sourceIds?.includes(askId) ||
+      Boolean(chatAskRef && matchesChatDecision(i, { id: askId, sourceRef: chatAskRef.offer.sourceRef })),
+    );
     const resolvedId = matchedItem ? matchedItem.id : askId;
     const el = typeof document !== "undefined"
       ? (document.querySelector<HTMLElement>(`[data-ask-id="${CSS.escape(askId)}"]`)
@@ -2856,7 +2986,7 @@ export function BoringDecisionDesk({
     if (!store.loaded || store.error || !allChatsLoaded || anyChatError) return;
     setTargetedAskId(null);
     setAskGoneNotice(true);
-  }, [isOneDecide, decideTarget.askId, decideTarget.seq, store.loaded, store.error, store.items, chatAsks, waitingInChat, visibleWaitingInChat, waitingAllOpen, stoppedAgents, stoppedOpen, proposalStatus, dedupedHeldWork, visibleHeldWork, heldAllOpen, heldWorkUnknown, blockedWork, blockedAllOpen, blockedWorkUnknown, visibleIds, pills.all, overrides, updateOverrides, deferredOpen, allChatsLoaded, anyChatError]);
+  }, [isOneDecide, decideTarget.askId, decideTarget.seq, decideTarget.chatAsk, store.loaded, store.error, store.items, chatAsks, waitingInChat, visibleWaitingInChat, waitingAllOpen, stoppedAgents, stoppedOpen, proposalStatus, dedupedHeldWork, visibleHeldWork, heldAllOpen, heldWorkUnknown, blockedWork, blockedAllOpen, blockedWorkUnknown, visibleIds, pills.all, overrides, updateOverrides, deferredOpen, allChatsLoaded, anyChatError]);
 
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
@@ -3586,10 +3716,11 @@ export function BoringDecisionDesk({
 
   return (
     <div className={`boring-decision-desk${wide && !isOneDecide ? " is-wide" : ""}`} data-testid="boring-decision-desk" data-answer-surface={moreOnly ? undefined : cardsOnly ? "column" : "queue"}>
-      {isOneDecide && views.map((v) => {
-        const member = skyZonesFor(v).overlord.member;
-        return member ? <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatOffers} onStatus={noteChatStatus} /> : null;
-      })}
+      {isOneDecide && views.flatMap((v) =>
+        chatAskMembersForView(v).map((member) => (
+          <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatOffers} onStatus={noteChatStatus} />
+        )),
+      )}
       {!isOneDecide && attention}
       {!cardsOnly && <header className="boring-decision-head">
         {isOneDecide ? (
@@ -3681,7 +3812,12 @@ export function BoringDecisionDesk({
               <div className="boring-decision-pill-group is-on-hold" data-testid="boring-decision-pills-on-hold">
                 <span className="boring-decision-pill-group-label" title="In an asleep folder. Click a pill to show anyway.">Asleep</span>
                 {pills.onHold.map((p) => {
-                  const hiddenCount = !p.active ? (hiddenStaged.bySquad[p.squadId.toLowerCase()] ?? 0) : 0;
+                  const asleepKey = p.squadId.toLowerCase();
+                  const hiddenCount = !p.active ? (hiddenStaged.bySquad[asleepKey] ?? 0) : 0;
+                  const asleepPillCount =
+                    decideCounts.asleepDecisions.filter((i) => i.squad.toLowerCase() === asleepKey).length +
+                    (decideCounts.unloggedChatOffersByProject.get(asleepKey)?.length ?? 0) +
+                    (proposalCounts[asleepKey] ?? 0);
                   return (
                     <button
                       key={p.squadId}
@@ -3690,7 +3826,7 @@ export function BoringDecisionDesk({
                       data-testid={`boring-decision-pill-${p.squadId}`}
                       data-asleep="true"
                       aria-pressed={p.active}
-                      aria-label={hiddenCount > 0 ? `${p.squadName}, ${p.openCount} open, ${hiddenCount} staged hidden` : `${p.squadName}, ${p.openCount} open`}
+                      aria-label={hiddenCount > 0 ? `${p.squadName}, ${asleepPillCount} open, ${hiddenCount} staged hidden` : `${p.squadName}, ${asleepPillCount} open`}
                       title={
                         hiddenCount > 0
                           ? `${hiddenCount} staged ${hiddenCount === 1 ? "answer" : "answers"} hidden. In an asleep folder. Click to show.`
@@ -3707,7 +3843,7 @@ export function BoringDecisionDesk({
                         <span className="boring-decision-pill-staged-dot" data-testid={`boring-decision-pill-staged-dot-${p.squadId}`} aria-hidden="true" />
                       )}
                       <span className="boring-decision-pill-name">{p.squadName}</span>
-                      <span className="boring-decision-pill-count">{decideCounts.total === null ? "—" : p.openCount}</span>
+                      <span className="boring-decision-pill-count">{decideCounts.total === null ? "—" : asleepPillCount}</span>
                     </button>
                   );
                 })}

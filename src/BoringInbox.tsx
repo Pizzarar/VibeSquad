@@ -211,6 +211,26 @@ export function doneRecently(finished: NeedsYouRow[], logs: DoneLog[], limit = R
  * `sidebarMenu` (Psycho left sidebar, default false = Normal markup unchanged): the hover `⋯` menu drops role="menu"/"menuitem", because the
  * always-mounted hidden menu would match SKY_ESC_POPOVER_SELECTOR (`[role='menu']`) and make an open sky takeover ignore Esc.
  */
+/**
+ * Live, non-retired members of a project view whose chats can contain open unlogged `vs:decision` asks
+ * (Overlord, lane leads, Buddies, and workers). Deduplicated by agent id.
+ */
+export function chatAskMembersForView(view: TeamView): Member[] {
+  const seen = new Set<string>();
+  const out: Member[] = [];
+  const add = (m: Member | null | undefined) => {
+    if (!m?.agent?.id || seen.has(m.agent.id)) return;
+    if (m.kind === "old-lead" || m.agent.archived || m.agent.archivedAt || m.agent.status === "closed") return;
+    const role = String(((m.agent.labels ?? {}) as Record<string, string>).role ?? "").toLowerCase();
+    if (role === "former-lead" || role === "former-brainstorm") return;
+    seen.add(m.agent.id);
+    out.push(m);
+  };
+  add(skyZonesFor(view).overlord.member);
+  for (const m of view.members ?? []) add(m);
+  return out;
+}
+
 export function InboxChatDecisions({ member, onChange, onStatus }: {
   member: Member;
   onChange: (agentId: string, decisions: ChatDecisionState[]) => void;
@@ -219,8 +239,9 @@ export function InboxChatDecisions({ member, onChange, onStatus }: {
   const { id, status, labels } = member.agent;
   const restartedFrom = labels?.["vs.restarted-from"];
   const predecessorId = restartedFrom && restartedFrom !== "start-brainstorm" ? restartedFrom : undefined;
+  const projectScope = member.team?.id ?? labels?.team ?? "";
   const { entries, loaded, error } = useTimeline(id, status, true, predecessorId);
-  const offers = useChatDecisions(id, entries);
+  const offers = useChatDecisions(id, entries, true, projectScope);
   useEffect(() => onChange(id, offers), [id, offers, onChange]);
   useEffect(() => onStatus?.(id, { loaded, error }), [id, loaded, error, onStatus]);
   useEffect(() => () => {

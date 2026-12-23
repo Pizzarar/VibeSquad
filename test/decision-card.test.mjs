@@ -105,7 +105,7 @@ test("needs-you is active on the current or legacy label, not once cleared, neve
   assert.equal(ownerNeedsYouOf({ "needs-you": "cleared", [LEGACY_NEEDS_LABEL]: "cleared" }), null);
   assert.equal(ownerNeedsYouOf(undefined), null);
   assert.equal(ownerNeedsYouOf({ "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON }), null);
-  assert.match(readFileSync(new URL("../src/BoringDecisionDesk.tsx", import.meta.url), "utf8"), /agent && ownerNeedsYouOf\(agent\)\) await clearNeedsYou/);
+  assert.match(readFileSync(new URL("../src/BoringDecisionDesk.tsx", import.meta.url), "utf8"), /ownerNeedsYouOf\(agent\)[\s\S]{0,120}needsYouMatchesChatOffer\(ny, offer\)[\s\S]{0,80}clearNeedsYou/);
 });
 
 test("double-tap: the second synchronous acquire is refused until released", async () => {
@@ -252,6 +252,6 @@ test("Answer-in-context reply carries sourceRef and chatDecisionStates marks it 
   assert.equal(states[0].answered, true);
   // DecisionCard jumps to One Decide instead of answering in context; OneDecideChatAskCard encodes typed replies with offer.sourceRef.
   const cardSrc = readFileSync("src/DecisionCard.tsx", "utf8");
-  assert.match(cardSrc, /openDecideAt\(offer\.id\b/);
+  assert.match(cardSrc, /openDecideAt\(canonicalId\b/);
   assert.doesNotMatch(cardSrc, /openContextAnswer|decision-do|decision-more/);
 });

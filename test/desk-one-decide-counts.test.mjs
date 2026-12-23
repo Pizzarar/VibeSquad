@@ -63,7 +63,7 @@ test("openDecideAt: sets and clears target askId with monotonic seq", () => {
   assert.equal(t2.seq, s0 + 2);
 });
 
-test("computeDecideCounts: orphan decision suppressed as chat mirror is omitted from byProject (pill falls back to 0, not p.openCount)", () => {
+test("computeDecideCounts: open logged decision wins over unanswered chat mirror (counted once, routed to server claim/close)", () => {
   const counts = computeDecideCounts({
     decisions: [
       { id: "orphan-mirror", squad: "orphan-proj", lane: "desk", ask: "Mirror", kind: "yesno", sourceRef: "ref-orphan", ts: 3000 },
@@ -77,8 +77,29 @@ test("computeDecideCounts: orphan decision suppressed as chat mirror is omitted 
     ]),
     decisionsKnown: true,
   });
-  assert.equal(counts.awakeDecisions.length, 0, "mirror suppressed");
-  assert.equal(counts.byProject.get("orphan-proj"), 1, "only the unanswered chat ask counts, not mirror + chat");
+  assert.deepEqual(counts.awakeDecisions.map((d) => d.id), ["orphan-mirror"], "open logged decision is canonical");
+  assert.equal(counts.unloggedChatOffersByProject.get("orphan-proj"), undefined, "unanswered chat mirror yields to logged decision");
+  assert.equal(counts.byProject.get("orphan-proj"), 1, "counted once, not mirror + chat");
+});
+
+test("computeDecideCounts: identical choice asks from two projects stay distinct with separate counts", () => {
+  const counts = computeDecideCounts({
+    decisions: [],
+    views: [makeView("alpha"), makeView("beta")],
+    folders: [],
+    chatOffersByProject: new Map([
+      ["alpha", [{ id: "decision:*:-:samehash", summary: "Ship?", action: "Yes", alternatives: ["No"], answered: false, riffLane: null }]],
+      ["beta", [{ id: "decision:*:-:samehash", summary: "Ship?", action: "Yes", alternatives: ["No"], answered: false, riffLane: null }]],
+    ]),
+    decisionsKnown: true,
+  });
+  assert.equal(counts.total, 2);
+  assert.equal(counts.byProject.get("alpha"), 1);
+  assert.equal(counts.byProject.get("beta"), 1);
+  const [alphaOffer] = counts.unloggedChatOffersByProject.get("alpha") ?? [];
+  const [betaOffer] = counts.unloggedChatOffersByProject.get("beta") ?? [];
+  assert.ok(alphaOffer && betaOffer);
+  assert.notEqual(alphaOffer.id, betaOffer.id);
 });
 
 test("computeDecideCounts: orphan project whose sole decision is suppressed by another project key is absent from byProject", () => {

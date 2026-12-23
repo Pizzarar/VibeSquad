@@ -3,8 +3,11 @@ import { publishAttention } from "./shellV2AttentionCounts";
 import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems";
 import { cockpitNeeds, cockpitNeedKinds, usePublishedExtras } from "./shellV2CockpitNeeds";
 import { computeDecideCounts } from "./decideCounts";
+import { useRememberedChatAsks } from "./decideLink";
+import { scopedChatAskId } from "./decisionLogic";
+import { isDecisionDismissed } from "./pinActions";
 import { BoringDecisionDesk, useDecisionKnown, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
-import { BoringInbox, InboxChatDecisions, needsYouRows, type NeedsYouRow } from "./BoringInbox";
+import { BoringInbox, chatAskMembersForView, InboxChatDecisions, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import { DecisionCard, type ChatDecisionState } from "./DecisionCard";
 import { hasWaitingProposalsOwner } from "./BoringProposalsWaiting";
 import { isWaiting } from "./proposalsWaiting";
@@ -67,6 +70,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
     };
   }, [canDecide, teamIdsKey]);
   const published = usePublishedExtras();
+  const rememberedChatAsks = useRememberedChatAsks();
   const [snapshots, setSnapshots] = useState<Record<string, ChatDecisionState[]>>({});
   const noteOffers = useCallback((id: string, offers: ChatDecisionState[]) => {
     setSnapshots(previous => {
@@ -83,26 +87,53 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
   const chatOffersByProject = new Map<string, ChatDecisionState[]>();
   const queueOnly = new Map<string, number>();
   let items = open;
-  const observers = canDecide ? views.map(view => {
+  const observers = canDecide ? views.flatMap(view => {
     const project = view.team.id.toLowerCase();
-    const member = skyZonesFor(view).overlord.member;
-    const offers = (member && snapshots[member.agent.id]) || [];
+    const overlord = skyZonesFor(view).overlord.member;
+    const members = chatAskMembersForView(view);
+    const seenOfferIds = new Set<string>();
+    const offers: ChatDecisionState[] = [];
+    for (const m of members) {
+      for (const raw of snapshots[m.agent.id] ?? []) {
+        const canonicalId = scopedChatAskId(raw.id, project);
+        if (seenOfferIds.has(canonicalId)) continue;
+        seenOfferIds.add(canonicalId);
+        offers.push(canonicalId === raw.id ? raw : { ...raw, id: canonicalId });
+      }
+    }
+    for (const saved of rememberedChatAsks.values()) {
+      if (saved.projectId.toLowerCase() !== project) continue;
+      const canonicalId = scopedChatAskId(saved.offer.id, project);
+      if (seenOfferIds.has(canonicalId) || isDecisionDismissed(canonicalId)) continue;
+      seenOfferIds.add(canonicalId);
+      offers.push({ ...saved.offer, id: canonicalId, answered: false });
+    }
     if (offers.length) chatOffersByProject.set(project, offers);
     const visibleItems = withoutChatDecisionMirrors(open.filter(item => item.squad.toLowerCase() === project), project, offers);
     if (offers.length) items = withoutChatDecisionMirrors(items, project, offers);
     const askers = new Set(visibleItems.map(item => item.asker?.id ?? item.askerId));
     const unanswered = offers.filter(offer => !offer.answered);
-    if (member && unanswered.length) askers.add(member.agent.id);
+    if (overlord && unanswered.length) askers.add(overlord.agent.id);
     const allRows = needsYouRows([view], now);
     const rows = allRows.filter(({ item }) => item.kind !== "label" || !askers.has(item.agent.id));
     const onScreen = published?.projectId.toLowerCase() === project;
-    const cards = cockpitNeeds({ decisions: open, projectId: project, offers, offerAgentId: member?.agent.id, attention: allRows, extra: onScreen ? published.extra : [] });
+    const cards = cockpitNeeds({ decisions: open, projectId: project, offers, offerAgentId: overlord?.agent.id, attention: allRows, extra: onScreen ? published.extra : [] });
     const kinds = cockpitNeedKinds(cards);
     const extra = kinds.offer + kinds.attention;
     if (extra > 0) queueOnly.set(view.team.id, extra);
     projects.set(project, { offers, rows });
-    return member && <InboxChatDecisions key={member.agent.id} member={member} onChange={noteOffers} />;
+    return members.map(m => <InboxChatDecisions key={m.agent.id} member={m} onChange={noteOffers} />);
   }) : [];
+  for (const saved of rememberedChatAsks.values()) {
+    const project = saved.projectId.toLowerCase();
+    if (!project || views.some(v => v.team.id.toLowerCase() === project)) continue;
+    const canonicalId = scopedChatAskId(saved.offer.id, project);
+    if (isDecisionDismissed(canonicalId)) continue;
+    const list = chatOffersByProject.get(project) ?? [];
+    if (!list.some(o => o.id === canonicalId)) {
+      chatOffersByProject.set(project, [...list, { ...saved.offer, id: canonicalId, answered: false }]);
+    }
+  }
   const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, proposalCounts: proposals, decisionsKnown });
   const counts = decideCounts.byProject;
   const total = canDecide ? decideCounts.total : 0;

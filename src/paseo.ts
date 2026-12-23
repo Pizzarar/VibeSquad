@@ -221,6 +221,157 @@ export async function retrySend(id: string): Promise<void> {
   await retryableSends.get(id)?.().catch(() => undefined);
 }
 
+// ---- Per-ask prepared sends (canonical ask id, shared across One Decide, remounts, and Timeline retry) ---------------
+export type AskSendStatus = "idle" | "sending" | "failed" | "delivered";
+export type AskSendSnapshot = {
+  askId: string;
+  agentId: string;
+  text: string;
+  clientMsgId: string | null;
+  status: AskSendStatus;
+  error?: string;
+};
+type AskSendEntry = AskSendSnapshot & {
+  attempt?: Promise<void>;
+  onDelivered?: () => void;
+  deliveredNotified: boolean;
+  send: () => Promise<void>;
+};
+
+const askSends = new Map<string, AskSendEntry>();
+const askSendSnapshots = new Map<string, AskSendSnapshot>();
+const askSendSubs = new Set<() => void>();
+const notifyAskSend = (entry: AskSendEntry) => {
+  askSendSnapshots.set(entry.askId, {
+    askId: entry.askId,
+    agentId: entry.agentId,
+    text: entry.text,
+    clientMsgId: entry.clientMsgId,
+    status: entry.status,
+    ...(entry.error ? { error: entry.error } : {}),
+  });
+  for (const l of askSendSubs) l();
+};
+
+export const subscribeAskSend = (l: () => void): (() => void) => {
+  askSendSubs.add(l);
+  return () => { askSendSubs.delete(l); };
+};
+
+export function getAskSendState(askId: string): AskSendSnapshot | null {
+  return askSendSnapshots.get(askId) ?? null;
+}
+
+export function useAskSendState(askId: string): AskSendSnapshot | null {
+  return useSyncExternalStore(
+    subscribeAskSend,
+    () => askSendSnapshots.get(askId) ?? null,
+    () => null,
+  );
+}
+
+/**
+ * Prepare (or reuse) the single optimistic send for a canonical ask id.
+ * Calling again after a lost response/failure — from One Decide's "Send again" or from Timeline's failed chat bubble
+ * `retrySend(clientMsgId)` — always reuses the exact same `clientMsgId` and shared state so the runner cannot receive
+ * the answer twice.
+ */
+export function prepareAskSend(
+  askId: string,
+  agentId: string,
+  text: string,
+  opts?: SendArgs & { onDelivered?: () => void },
+): () => Promise<void> {
+  const existing = askSends.get(askId);
+  if (existing) {
+    if (opts?.onDelivered) existing.onDelivered = opts.onDelivered;
+    return existing.send;
+  }
+  const entry: AskSendEntry = {
+    askId,
+    agentId,
+    text,
+    clientMsgId: null,
+    status: "idle",
+    onDelivered: opts?.onDelivered,
+    deliveredNotified: false,
+    send: async () => {
+      if (entry.status === "delivered") return;
+      if (DEMO) {
+        entry.status = "delivered";
+        entry.error = undefined;
+        notifyAskSend(entry);
+        if (!entry.deliveredNotified) {
+          entry.deliveredNotified = true;
+          entry.onDelivered?.();
+        }
+        return;
+      }
+      if (entry.attempt) return entry.attempt;
+      if (entry.clientMsgId) {
+        retryPending(entry.clientMsgId);
+      } else {
+        entry.clientMsgId = addPending(entry.agentId, entry.text);
+        retryableSends.set(entry.clientMsgId, entry.send);
+      }
+      const sendId = entry.clientMsgId;
+      entry.status = "sending";
+      entry.error = undefined;
+      notifyAskSend(entry);
+      entry.attempt = deliver(entry.agentId, entry.text, { images: opts?.images, opts: opts?.opts }, sendId).then(
+        () => {
+          entry.attempt = undefined;
+          entry.status = "delivered";
+          entry.error = undefined;
+          retryableSends.delete(sendId);
+          markDelivered(sendId);
+          notifyAskSend(entry);
+          if (!entry.deliveredNotified) {
+            entry.deliveredNotified = true;
+            entry.onDelivered?.();
+          }
+        },
+        (error) => {
+          const msg = error instanceof Error ? error.message : String(error);
+          entry.attempt = undefined;
+          entry.status = "failed";
+          entry.error = msg;
+          failPending(sendId, msg);
+          notifyAskSend(entry);
+          throw error;
+        },
+      );
+      return entry.attempt;
+    },
+  };
+  askSends.set(askId, entry);
+  notifyAskSend(entry);
+  return entry.send;
+}
+
+export async function sendAskMessage(
+  askId: string,
+  agentId: string,
+  text: string,
+  opts?: SendArgs & { onDelivered?: () => void },
+): Promise<void> {
+  return prepareAskSend(askId, agentId, text, opts)();
+}
+
+export async function retryAskSend(askId: string): Promise<void> {
+  const entry = askSends.get(askId);
+  if (!entry) return;
+  await entry.send();
+}
+
+export function resetAskSendsForTest(): void {
+  for (const entry of askSends.values()) {
+    if (entry.clientMsgId) retryableSends.delete(entry.clientMsgId);
+  }
+  askSends.clear();
+  askSendSnapshots.clear();
+}
+
 export async function archiveAgent(agentId: string): Promise<{ archivedAt: string }> {
   if (DEMO) return { archivedAt: new Date().toISOString() };
   const res = await runnerArchive(agentId);

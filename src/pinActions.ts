@@ -6,6 +6,7 @@ import type { PaseoAgent } from "./agentTypes";
 import { archiveAgent, archiveWorkspace, detachAgent, getPaseoState, retireAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
 import { DEMO } from "./demoFlag";
 import { canonicalCardId } from "../server/pin-ideas.mjs";
+import { parseScopedChatAskId } from "./decisionLogic";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { isRemote } from "./remoteSession";
 import {
@@ -764,7 +765,11 @@ export const isSendToDismissed = (messageId: string, legacyIds?: string[]): bool
 export const dismissSendTo = (messageId: string): void => dismiss(SEND_TO_KEY, messageId);
 
 const DECISION_KEY = "vibesquad.decisionDismissed";
-export const isDecisionDismissed = (cardId: string): boolean => isDismissed(DECISION_KEY, cardId);
+export const isDecisionDismissed = (cardId: string, legacyIds: string[] = []): boolean => {
+  const parsed = parseScopedChatAskId(cardId);
+  const extra = parsed.baseId !== cardId ? [parsed.baseId, ...legacyIds] : legacyIds;
+  return isDismissed(DECISION_KEY, cardId, extra);
+};
 export const dismissDecision = (cardId: string): void => dismiss(DECISION_KEY, cardId);
 
 const SPIN_OFF_KEY = "vibesquad.spinOffDismissed";

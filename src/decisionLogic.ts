@@ -90,6 +90,55 @@ export function decisionCardId(_agentId: string, d: Decision, sourceRef?: string
   return `decision:*:${d.riffLane ?? "-"}:${hash.toString(36)}`;
 }
 
+/** Normalize a project/origin scope key (lowercase, trimmed). Empty string when absent. */
+export function normalizeAskScope(scope?: string | null): string {
+  return String(scope ?? "").trim().toLowerCase();
+}
+
+/**
+ * Canonical ask id for a chat decision card in a project/origin scope.
+ * Keeps `decisionCardId`'s agent-free base id so dismissals survive agent resumes and work across devices,
+ * while keeping identical choice asks from different projects distinct. Non-`decision:` and already-scoped ids pass through.
+ */
+export function scopedChatAskId(baseId: string, scope?: string | null): string {
+  const raw = String(baseId ?? "");
+  if (!raw || raw.startsWith("decision-p:") || !raw.startsWith("decision:")) return raw;
+  const normScope = normalizeAskScope(scope);
+  if (!normScope) return raw;
+  return `decision-p:${encodeURIComponent(normScope)}:${raw.slice("decision:".length)}`;
+}
+
+/** Extract the legacy unscoped `decision:*:...` base id and optional project scope from a chat ask id. */
+export function parseScopedChatAskId(id: string): { baseId: string; scope: string | null } {
+  const raw = String(id ?? "");
+  if (!raw.startsWith("decision-p:")) return { baseId: raw, scope: null };
+  const rest = raw.slice("decision-p:".length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0) return { baseId: raw, scope: null };
+  let scope = rest.slice(0, sep);
+  try {
+    scope = decodeURIComponent(scope);
+  } catch {
+    // keep raw segment
+  }
+  return { baseId: `decision:${rest.slice(sep + 1)}`, scope: normalizeAskScope(scope) || null };
+}
+
+/**
+ * True only when an agent's active owner `needs-you` label explicitly matches the answered chat ask summary.
+ * Prevents answering an unlogged chat ask from clearing an unrelated `needs-you` label on the same agent.
+ */
+export function needsYouMatchesChatOffer(
+  ny: { reason: string; at?: string } | null | undefined,
+  offer: Pick<Decision, "summary">,
+): boolean {
+  if (!ny) return false;
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+  const reason = norm(ny.reason);
+  const summary = norm(offer.summary);
+  return reason.length > 0 && reason === summary;
+}
+
 /** A fence nested in another fence is an example. */
 function decisionsFromText(agentId: string, text: string, sourceRef?: string): (DecisionOffer | null)[] {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");

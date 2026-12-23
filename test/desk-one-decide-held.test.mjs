@@ -159,9 +159,14 @@ async function openMockPage(t, {
   });
 }
 
-test("M1 desktop: On hold section shows row fields, keeps counts/badges unchanged, preserves section order, and skips duplicate open ask", { skip, timeout: 120_000 }, async (t) => {
+test("M1 desktop: On hold section shows row fields, keeps counts/badges unchanged, preserves section order, and skips exact matching resume ask only", { skip, timeout: 120_000 }, async (t) => {
   const items = [
-    ask("a1", "alpha", { asker: { id: "rn-dup", title: "Dup worker", live: true } }),
+    ask("a1", "alpha", {
+      kind: "action",
+      action: { verb: "unhold", args: { workId: "w-held-dup" } },
+      asker: { id: "rn-dup", title: "Dup worker", live: true },
+    }),
+    ask("a-unrelated", "alpha", { asker: { id: "rn-dup", title: "Dup worker", live: true } }),
   ];
   const agents = [
     lead("alpha"),
@@ -170,8 +175,10 @@ test("M1 desktop: On hold section shows row fields, keeps counts/badges unchange
     { id: "rn-dup", title: "Dup worker", status: "idle", provider: "codex", cwd: "/workspace/alpha", labels: { team: "alpha", lane: "main", role: "worker" } },
   ];
   const work = [
-    heldWork("w-held-1", "alpha", "main", "Paused export job", "Waiting for owner review", 12),
-    heldWork("w-held-dup", "alpha", "main", "Dup held job", "Has matching open ask", 9, {
+    heldWork("w-held-1", "alpha", "main", "Paused export job", "Waiting for owner review", 12, {
+      dispatch: { attempts: [{ agentId: "rn-dup", ts: iso(NOW - 12 * 60_000) }] },
+    }),
+    heldWork("w-held-dup", "alpha", "main", "Dup held job", "Has matching open resume action", 9, {
       dispatch: { attempts: [{ agentId: "rn-dup", ts: iso(NOW - 9 * 60_000) }] },
     }),
     blockedWork("w-blocked-1", "alpha", "main", "Blocked deploy"),
@@ -179,7 +186,7 @@ test("M1 desktop: On hold section shows row fields, keeps counts/badges unchange
   await openMockPage(t, { items, agents, work }, async (page) => {
     const heldSec = page.getByTestId("decide-held-work");
     await heldSec.waitFor({ timeout: 10_000 });
-    assert.equal(await page.getByTestId("decide-held-work-count").innerText(), "1", "duplicate held row excluded");
+    assert.equal(await page.getByTestId("decide-held-work-count").innerText(), "1", "exact matching resume ask excluded; unrelated ask keeps held row visible");
     assert.equal(await page.getByTestId("decide-held-held:w-held-dup").count(), 0);
     const row = page.getByTestId("decide-held-held:w-held-1");
     const rowText = await row.innerText();
@@ -190,12 +197,12 @@ test("M1 desktop: On hold section shows row fields, keeps counts/badges unchange
     assert.match(rowText, /12m/);
     assert.match(await page.getByTestId("decide-held-work-note").innerText(), /Not counted above/);
 
-    // One Decide count and all badges stay strictly equal to asks + proposals (1).
-    assert.equal(await page.getByTestId("one-decide-count").innerText(), "1 ask needs you");
-    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /(?<!\d)1(?!\d)/);
-    assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /(?<!\d)1(?!\d)/);
-    assert.equal(await page.getByTestId("boring-decision-pill-alpha").locator(".boring-decision-pill-count").innerText(), "1");
-    assert.equal(await page.title(), "(1) VibeSquad");
+    // One Decide count and all badges stay strictly equal to asks + proposals (2).
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "2 asks need you");
+    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /(?<!\d)2(?!\d)/);
+    assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /(?<!\d)2(?!\d)/);
+    assert.equal(await page.getByTestId("boring-decision-pill-alpha").locator(".boring-decision-pill-count").innerText(), "2");
+    assert.equal(await page.title(), "(2) VibeSquad");
 
     // Section order: decision feed -> waiting in chat -> On hold -> Blocked work -> More/Done.
     const order = await page.evaluate(() => {
@@ -516,7 +523,11 @@ test("F2 desktop: successful Resume moves focus to next row, prev row, On hold h
     await r1.getByRole("button", { name: /Lift hold: Card/ }).click();
     await r1.getByTestId("shell-v2-lift-yes").click();
     await page.getByTestId("decide-held-work-count").getByText("last known 1").waitFor({ timeout: 10_000 });
-    currentItems = [ask("a-dup", "alpha", { asker: { id: "rn-dup", title: "Dup worker", live: true } })];
+    currentItems = [ask("a-dup", "alpha", {
+      kind: "action",
+      action: { verb: "unhold", args: { workId: "w-f2-1" } },
+      asker: { id: "rn-dup", title: "Dup worker", live: true },
+    })];
     await page.evaluate(() => document.querySelector('[data-testid="boring-decision-refresh"]')?.click());
     await page.getByTestId("decide-held-work-unknown").waitFor({ timeout: 10_000 });
     assert.deepEqual(await activeInfo(), { tag: "H2", text: "On hold", row: null });
