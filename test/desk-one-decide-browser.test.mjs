@@ -1608,16 +1608,16 @@ test("One Decide R2 fix 1: page total, top tab, rail badge, Home badge, Home pro
 
     // 1 ask + 1 waiting proposal = 2 everywhere (worker attention row without card is outside total)
     assert.equal(await page.getByTestId("one-decide-count").innerText(), "2 asks need you", "page total includes waiting proposal");
-    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /\b2\b/, "top tab badge includes waiting proposal");
-    assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /\b2\b/, "sidebar badge includes waiting proposal");
+    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /(?<!\d)2(?!\d)/, "top tab badge includes waiting proposal");
+    assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /(?<!\d)2(?!\d)/, "sidebar badge includes waiting proposal");
     assert.equal(await page.getByTestId("boring-decision-pill-alpha").locator(".boring-decision-pill-count").innerText(), "2", "pill does not double-count proposal");
     assert.match(await page.getByTestId("boring-decision-squad-alpha").locator(".boring-decision-squad-count").innerText(), /decision/i, "group header count label makes scope clear");
 
     // Navigate to Home: counts stay 2 on top tab, rail, and Home project card (not raw agent attention count)
     await page.getByRole("button", { name: "Home", exact: true }).click();
     await page.getByTestId("boring-home-view").waitFor();
-    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /\b2\b/, "top tab stays 2 on Home");
-    assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /\b2\b/, "rail stays 2 on Home");
+    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /(?<!\d)2(?!\d)/, "top tab stays 2 on Home");
+    assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /(?<!\d)2(?!\d)/, "rail stays 2 on Home");
     const alphaCard = page.getByTestId("home-project-alpha");
     await alphaCard.getByRole("button", { name: "2 need you in Alpha" }).waitFor({ timeout: 5_000 });
     assert.equal(await alphaCard.locator(".home-attention").innerText(), "2 need you", "Home project card uses unified Decide count");
