@@ -274,3 +274,21 @@ test("idea-3567: all classic chrome controls are reachable from Project overview
     await page.getByRole("button", { name: "Light", exact: true }).waitFor();
   });
 });
+
+test("idea-3567: Decide buttons show the waiting ask count while Project overview is open", { skip, timeout: 90_000 }, async t => {
+  await visit(t, async page => {
+    await page.getByTestId("shell-v2-build-timeline").waitFor();
+    const headerDecide = page.getByTestId("shell-v2-decide-open");
+    const railDecide = page.getByTestId("shell-v2-rail-decide");
+    await headerDecide.locator(".shell-v2-decide-count").waitFor();
+    assert.equal((await headerDecide.locator(".shell-v2-decide-count").textContent())?.trim(), "1", "header Decide shows 1 before overview");
+    assert.equal((await railDecide.locator(".shell-v2-rail-badge").textContent())?.trim(), "1", "rail Decide shows 1 before overview");
+
+    await openOverview(page);
+    await page.getByTestId("boring-overview-title").waitFor();
+    await assertOnTop(headerDecide, "header Decide button from overview");
+    await assertOnTop(railDecide, "rail Decide link from overview");
+    assert.equal((await headerDecide.locator(".shell-v2-decide-count").textContent())?.trim(), "1", "header Decide shows 1 while overview is open");
+    assert.equal((await railDecide.locator(".shell-v2-rail-badge").textContent())?.trim(), "1", "rail Decide shows 1 while overview is open");
+  });
+});
