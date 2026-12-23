@@ -1207,6 +1207,8 @@ export function routingMode(provider, model, { modes = {}, modelModes = {} } = {
   const row = modeRow(model);
   const pool = poolOfRun(runner, model) || row?.pool || id;
   const direct = ROUTE_POOLS[pool]?.direct;
+  // Effort-suffixed direct-provider rows (e.g. gemini-helium-high -> gemini-helium,
+  // gemini-4-hydrogen-medium -> gemini-4-hydrogen) also inherit their base model's switch.
   const bare = registryRow(String(row?.id ?? model).replace(/-(?:minimal|low|medium|high|xhigh|max)$/i, ""));
   const family = lineageOfModel(model);
   // A dedicated runner switch controls its own account, even if its name is also a model lineage.

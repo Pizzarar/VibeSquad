@@ -14,7 +14,7 @@ VS has only one build sample so far (`n=1`, below the `n>=20` threshold required
 
 ## Web prior scoring
 
-No measured score (`n=0`, `basis=web`). Carries Helium's existing `implement` web prior of `71` from `docs/lanes/usage/MODEL_RESEARCH_1218B.md#L32`, keeping it ahead of `gemini-4-hydrogen-medium` (`70`, `docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L30`) as the Gemini mid Implement fallback.
+No measured score (`n=0`, `basis=web`). Carries Helium's existing `implement` web prior of `71` from `docs/lanes/usage/MODEL_RESEARCH_1218B.md#L33`, keeping it ahead of `gemini-4-hydrogen-medium` (`70`, `docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L30`) as the Gemini mid Implement fallback.
 
 | model | role | score | basis | n | asOf |
 | --- | --- | --- | --- | --- | --- |
@@ -26,4 +26,4 @@ No new price row is needed: `listPriceFor("gemini-helium-high")` strips the `-hi
 
 ## Counter-evidence
 
-In-repo Lead bake-off data (`docs/lanes/model-agnostic-ops/LEAD_BAKEOFF_1219.md#L97`, `#L121`) argues against `gemini-helium-high` on cost efficiency: across Lead runs `bk-d-t1` and `bk-d-t2`, `gemini-helium-high` cost **2.7× more per token** (`$0.42/M` vs `$0.16/M` for `gemini-4-hydrogen-medium`), driven largely by a lower cache hit rate (**82.8%–83.8%** vs **96.3%–97.7%**). Those were Lead runs, not Implement runs.
+In-repo Lead bake-off data (`docs/lanes/model-agnostic-ops/LEAD_BAKEOFF_1219.md#L97`, `#L121`) argues against `gemini-helium-high` on cost efficiency: across Lead runs `bk-d-t1` and `bk-d-t2`, `gemini-helium-high` cost **2.7× more per token** (`$0.42/M` vs `$0.16/M` for `gemini-4-hydrogen-medium`), driven largely by a lower cache hit rate (**82.8%–83.8%** vs **96.3%–97.7%**). Both `bk-d-t1` and `bk-d-t2` were stopped with no merge (`0/3` and `0/2` units, `docs/lanes/model-agnostic-ops/LEAD_BAKEOFF_1219.md#L29-L30`). Those were Lead runs, not Implement runs.

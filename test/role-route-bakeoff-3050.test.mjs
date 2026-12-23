@@ -118,6 +118,116 @@ test("H2 regression: base gemini-helium off/manual-only and exact gemini-helium-
   assert.equal(exactOffManual.reason, "model-disabled", "exact off blocks manual pick");
 });
 
+test("r2 H1 regression (Lead/claude manual-only -> claude-opus-5-6)", () => {
+  const route = resolveRoute({
+    role: "lead", stakes: "normal", explicit: { provider: "claude" }, ...HERMETIC,
+    routingModes: { modes: { claude: "manual-only" } },
+  });
+  assert.deepEqual([route.provider, route.model], ["claude", "claude-opus-5-6"]);
+  const offRoute = resolveRoute({
+    role: "lead", stakes: "normal", explicit: { provider: "claude" }, ...HERMETIC,
+    routingModes: { modes: { claude: "off" } },
+  });
+  assert.deepEqual([offRoute.reason, offRoute.model], ["provider-disabled", undefined]);
+});
+
+test("r2 H1 regression (Tier A Implement/codex manual-only -> gpt-6.3-astra)", () => {
+  const route = resolveRoute({
+    role: "implement", stakes: "tierA-invariant", explicit: { provider: "codex" }, ...HERMETIC,
+    routingModes: { modes: { codex: "manual-only" } },
+  });
+  assert.deepEqual([route.provider, route.model], ["codex", "gpt-6.3-astra"]);
+  const offRoute = resolveRoute({
+    role: "implement", stakes: "tierA-invariant", explicit: { provider: "codex" }, ...HERMETIC,
+    routingModes: { modes: { codex: "off" } },
+  });
+  assert.deepEqual([offRoute.reason, offRoute.model], ["provider-disabled", undefined]);
+});
+
+test("r2 H1 regression (Implement/antigravity-cli manual-only -> gemini-helium-high)", () => {
+  const route = resolveRoute({
+    role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli" }, ...HERMETIC,
+    routingModes: { modes: { "antigravity-cli": "manual-only" } },
+  });
+  assert.deepEqual([route.provider, route.model], ["antigravity-cli", "gemini-helium-high"]);
+  const offRoute = resolveRoute({
+    role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli" }, ...HERMETIC,
+    routingModes: { modes: { "antigravity-cli": "off" } },
+  });
+  assert.deepEqual([offRoute.reason, offRoute.model], ["provider-disabled", undefined]);
+});
+
+test("r2 L1 regression: exact gemini-helium-high pin keeps suffix effort on top/cheap tiers; explicit effort still wins", () => {
+  for (const [role, stakes] of [
+    ["lead", "normal"],
+    ["implement", "tierA-invariant"],
+    ["implement", "mechanical"],
+  ]) {
+    const r = resolveRoute({
+      role, stakes, explicit: { provider: "antigravity-cli", model: "gemini-helium-high" }, ...HERMETIC,
+    });
+    assert.deepEqual([r.provider, r.model, r.effort], ["antigravity-cli", "gemini-helium-high", "high"], `${role}/${stakes} keeps -high suffix effort`);
+
+    const explicitMed = resolveRoute({
+      role, stakes, explicit: { provider: "antigravity-cli", model: "gemini-helium-high", effort: "medium" }, ...HERMETIC,
+    });
+    assert.deepEqual([explicitMed.provider, explicitMed.model, explicitMed.effort], ["antigravity-cli", "gemini-helium-medium", "medium"], `${role}/${stakes} explicit effort wins`);
+  }
+});
+
+test("r2 L2 regression: gemini-4-hydrogen-medium inherits base gemini-4-hydrogen mode switch", () => {
+  for (const mode of ["off", "manual-only"]) {
+    const modes = { modelModes: { "gemini-4-hydrogen": mode } };
+    assert.equal(routingMode("antigravity-cli", "gemini-4-hydrogen-medium", modes), mode, `hydrogen-medium inherits ${mode}`);
+  }
+  assert.equal(routingMode("antigravity-cli", "gemini-4-hydrogen-medium", { modelModes: { "gemini-4-hydrogen-medium": "manual-only" } }), "manual-only");
+});
+
+test("r2 L3 regression: Helium cap seen at launch swaps in gemini-4-hydrogen-medium and resets effort to medium", async (t) => {
+  const dir = mkdtempSync(join(TMP, "helium-launch-cap-"));
+  const ENV_KEYS = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH"];
+  const prev = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const teams = join(dir, "teams.json");
+  const profilesFile = join(dir, "profiles.json");
+  writeFileSync(teams, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
+  writeFileSync(profilesFile, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }), "utf8");
+  Object.assign(process.env, {
+    VIBESQUAD_HOME: dir,
+    VIBESQUAD_TEAMS_FILE: teams,
+    VIBESQUAD_PROFILES_PATH: profilesFile,
+    VIBESQUAD_CAPPED_PROVIDERS_PATH: join(dir, "capped.json"),
+  });
+
+  const before = new Map();
+  const server = { before: (n, fn) => (before.set(n, fn), () => before.delete(n)), on: () => () => {} };
+  let tNow = 0;
+  const stop = createPlugin({
+    dispatchSlots: createDispatchSlots({ clock: () => (tNow += 10), ttlMs: 1 }),
+    startWatcher: false,
+    cappedProviders: { "gemini-helium": { until: "2999-01-01T00:00:00Z", reason: "capped" } },
+    setLabels: async () => {},
+    archiveAgent: async () => {},
+    applyAgentSettings: async () => {},
+    refuseAgent: async () => {},
+  })(server);
+  t.after(() => stop?.());
+
+  const runHook = routingFixture(before.get("agent.create"));
+  const out = await runHook({
+    request: {
+      config: { cwd: "/projects/VibeSquad/.worktrees/helium-l3", provider: "antigravity-cli", model: "gemini-helium-high", thinkingOptionId: "high" },
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "normal" },
+    },
+  });
+  assert.equal(out.config.provider, "antigravity-cli");
+  assert.equal(out.config.model, "gemini-4-hydrogen-medium");
+  assert.equal(out.config.thinkingOptionId, "medium", "effort resets to match fallback id");
+});
+
 test("M1 regression: any Helium cap falls back Implement to gemini-4-hydrogen-medium without capping antigravity-cli", () => {
   const adv = { "antigravity-cli": { models: [{ id: "gemini-helium-high" }, { id: "gemini-helium-medium" }, { id: "gemini-4-hydrogen-medium" }, { id: "gemini-4-hydrogen-low" }, { id: "gemini-4-neon-medium" }] } };
   for (const cap of ["gemini-helium", "gemini-helium-medium", "gemini-helium-high"]) {

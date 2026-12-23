@@ -12,7 +12,7 @@ import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProf
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, rungModels, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, capBlocksModel, isCheapModelCap } from "./provider-registry.mjs";
+import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, rungModels, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, capBlocksModel, isCheapModelCap, providerUsesThinkingSuffixes, splitThinkingSuffix } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -560,14 +560,22 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     const fallback = (exProvider || exModel) && !disabledOverride ? rungs[provider]?.[tier] : undefined;
     const pinnedModel = !disabledOverride && exModel;
     const matchedRung = pinnedModel && fallback ? rungModels(fallback).find(c => c.model === exModel) : undefined;
-    const pinned = !pinnedModel && fallback && roleRungs(provider, tier, found?.key, fallback,
-      { routingModes, explicit: false, writers, modality, now, lookup, stakes: rs,
-        selectModel: (model, effort) => modelCapped(model) ? null : select(provider, model, checkEffort(provider, effort, model)) })[0];
+    const pinnedOpts = {
+      routingModes, writers, modality, now, lookup, stakes: rs,
+      selectModel: (model, effort) => modelCapped(model) ? null : select(provider, model, checkEffort(provider, effort, model)),
+    };
+    const pinned = !pinnedModel && fallback && (
+      roleRungs(provider, tier, found?.key, fallback, { ...pinnedOpts, explicit: false })[0]
+      || roleRungs(provider, tier, found?.key, fallback, { ...pinnedOpts, explicit: true })[0]
+    );
+    const pinnedSuffix = pinnedModel && !exEffort && providerUsesThinkingSuffixes(ROUTE_POOLS[provider]?.runner ?? provider)
+      ? splitThinkingSuffix(exModel).effort
+      : null;
     const rung = roleDef ? (matchedRung || pinned || choice(provider) || fallback || {}) : {};
     // agy-claude runs on the antigravity-cli runner: same mode set as Gemini unless a stored role names its own.
     // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
     model = rung.model;
-    effort = launchEffort(provider, rung.effort, pinnedModel ? exModel : rung.model);
+    effort = pinnedSuffix ?? launchEffort(provider, rung.effort, pinnedModel ? exModel : rung.model);
     modeId = modeOf(provider).modeId;
   }
   if (!disabledOverride) {
