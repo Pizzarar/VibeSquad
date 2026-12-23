@@ -65,6 +65,7 @@ async function loadStrip() {
     "./BoringDecisionDesk": url("export const useOpenDecisions = () => [];"),
     "./shellV2RightStackLogic": url("export const rightStackDecisions = () => [], RIGHT_STACK_DECISION_LIMIT = 3;"),
     "./shellV2CockpitNeeds": url("export const railRowId = id => id, revealRailNeedsYou = () => {};"),
+    "./shellV2ProjectRailLogic": url("export const jumpToAsk = () => {};"),
     "./teams": url("export const countsAsNeedsYou = m => !!m.attention, isHiddenLane = () => false;"),
     "./ui": url("export const derived = () => ({ views: [] }), subscribeTree = () => () => {};"),
     "./workingSignalLogic": new URL("../src/workingSignalLogic.ts", import.meta.url).href,
