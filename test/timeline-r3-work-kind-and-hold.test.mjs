@@ -11,7 +11,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { resetTimelineHistoryCache, scanTimelineHistory } from "../server/timeline-history.mjs";
 import { schedulerStatus } from "../server/studio-scheduler.mjs";
-import { holdTargets, SKIN_VALUE } from "../src/shellV2Logic.ts";
+import { holdTargets, parseSchedulerStatus, SKIN_VALUE } from "../src/shellV2Logic.ts";
 
 const TMP_BASE = join(homedir(), ".cache", "vs-test-tmp", "hub114");
 
@@ -128,6 +128,108 @@ test("timeline-history carries vs.work-id and vs.work-kind; vs.work-kind wins; l
   assert.equal("workId" in byUnit.get("folder-rev"), false);
   assert.equal(byUnit.get("folder-conflict").kind, null);
   assert.equal("workId" in byUnit.get("folder-conflict"), false);
+  assert.equal("runId" in byUnit.get("folder-conflict"), false);
+  assert.equal("agentId" in byUnit.get("folder-conflict"), false, "conflicting writer agentIds must be omitted");
+});
+
+test("timeline-history emits runId, attemptId, agentId, promiseId and revision only when recorded and unambiguous", async t => {
+  const { root, agentsDir, teamsConfig } = mkSandbox(t);
+  const now = 1_800_000_000_000;
+  const wt = unit => `/home/u/.vibesquad/worktrees/VibeSquad/${unit}`;
+  const created = (unit, profile, labels, tsOffset = 400_000, extra = {}) => ({
+    seq: 0, ts: now - tsOffset, type: "created", cwd: wt(unit), ...extra,
+    meta: { team: "studio", role: "worker", profile, labels },
+  });
+
+  // Full recorded link set on a single writer.
+  writeAgent(agentsDir, "rn-full-agent", [
+    created("u-full", "Implement", {
+      "vs.work-id": "wrk_full",
+      "vs.work-kind": "deliver",
+      "vs.controller-run": "run-42",
+      "vs.scheduler-attempt": "att-7",
+      "vs.promise-ref": "proposal:prop-99",
+      "vs.promise-revision": "3",
+    }),
+  ], now - 10_000);
+
+  // Bare writer with reviewer carrying link labels: reviewer labels must not leak; only writer agentId from filename is recorded.
+  writeAgent(agentsDir, "rn-rev-links", [
+    created("u-bare", "Review", {
+      "vs.work-id": "wrk_rev",
+      "vs.controller-run": "run-rev",
+      "vs.scheduler-attempt": "att-rev",
+      "vs.promise-ref": "proposal:prop-rev",
+      "vs.promise-revision": "9",
+    }, 500_000),
+  ], now - 10_000);
+  writeAgent(agentsDir, "rn-bare-writer", [
+    created("u-bare", "Implement", {}),
+  ], now - 10_000);
+
+  // Conflicting promiseIds across two writers must omit both promiseId and revision.
+  writeAgent(agentsDir, "rn-p1", [
+    created("u-pconflict", "Implement", { "vs.promise-ref": "proposal:p-a", "vs.promise-revision": 2 }, 400_000),
+  ], now - 10_000);
+  writeAgent(agentsDir, "rn-p2", [
+    created("u-pconflict", "Implement", { "vs.promise-ref": "proposal:p-b" }, 300_000),
+  ], now - 10_000);
+
+  // Explicit auth-revision numeric string + bare promise id (no prefix) + explicit obj.agentId.
+  writeAgent(agentsDir, "rn-alt-file", [
+    created("u-alt", "Implement", {
+      "vs.promise-ref": "prop-alt",
+      "vs.auth-revision": "5",
+    }, 350_000, { agentId: "rn-explicit-id" }),
+  ], now - 10_000);
+
+  // Non-numeric revision label must be ignored.
+  writeAgent(agentsDir, "rn-badrev", [
+    created("u-badrev", "Implement", { "vs.promise-revision": "not-a-rev" }),
+  ], now - 10_000);
+
+  const snap = await scanTimelineHistory({
+    homeDir: root, rootDir: root, teamsConfig, project: "studio",
+    nowFn: () => now, gitLogFn: async () => "",
+  });
+  const byUnit = new Map(snap.units.map(u => [u.unit, u]));
+
+  const full = byUnit.get("u-full");
+  assert.equal(full.workId, "wrk_full");
+  assert.equal(full.runId, "run-42");
+  assert.equal(full.attemptId, "att-7");
+  assert.equal(full.agentId, "rn-full-agent");
+  assert.equal(full.promiseId, "prop-99");
+  assert.equal(full.revision, 3);
+
+  const bare = byUnit.get("u-bare");
+  assert.equal(bare.agentId, "rn-bare-writer");
+  for (const k of ["workId", "runId", "attemptId", "promiseId", "revision"]) {
+    assert.equal(k in bare, false, `missing/reviewer ${k} must be omitted`);
+  }
+
+  const pconf = byUnit.get("u-pconflict");
+  assert.equal("promiseId" in pconf, false);
+  assert.equal("revision" in pconf, false, "revision must not emit when promiseId conflicts");
+
+  const alt = byUnit.get("u-alt");
+  assert.equal(alt.agentId, "rn-explicit-id");
+  assert.equal(alt.promiseId, "prop-alt");
+  assert.equal(alt.revision, 5);
+
+  assert.equal("revision" in byUnit.get("u-badrev"), false);
+
+  // Verify parseSchedulerStatus preserves the exact optional fields and omits absent ones.
+  const parsed = parseSchedulerStatus({ projects: {}, work: [], history: snap });
+  const pFull = parsed?.history?.units.find(u => u.unit === "u-full");
+  const pBare = parsed?.history?.units.find(u => u.unit === "u-bare");
+  assert.deepEqual(
+    { workId: pFull?.workId, runId: pFull?.runId, attemptId: pFull?.attemptId, agentId: pFull?.agentId, promiseId: pFull?.promiseId, revision: pFull?.revision },
+    { workId: "wrk_full", runId: "run-42", attemptId: "att-7", agentId: "rn-full-agent", promiseId: "prop-99", revision: 3 },
+  );
+  for (const k of ["workId", "runId", "attemptId", "promiseId", "revision"]) {
+    assert.equal(k in (pBare ?? {}), false, `parseSchedulerStatus must omit absent ${k}`);
+  }
 });
 
 test("end-to-end schedulerStatus resolves work kind with distinct worktree folder and merge SHA != branch tip", async t => {

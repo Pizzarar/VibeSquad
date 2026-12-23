@@ -36,6 +36,16 @@ const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLow
 const nonEmpty = v => (typeof v === "string" && v.trim() ? v.trim() : null);
 const finiteNum = v => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
+function readRevision(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (/^\d+$/.test(s)) return Number(s);
+    return null;
+  }
+  return null;
+}
+
 function readWorkKind(raw) {
   const k = nonEmpty(raw);
   if (!k) return null;
@@ -179,6 +189,12 @@ async function readAgentRecord(fullPath, expectedStat, cutoff, onFileRead, openF
       const lastEventAt = first.eof ? createdAt : await readTailLastEventTs(fh, fst.size);
 
       const workId = nonEmpty(labels["vs.work-id"]);
+      const runId = nonEmpty(labels["vs.controller-run"]);
+      const attemptId = nonEmpty(labels["vs.scheduler-attempt"]);
+      const agentId = nonEmpty(obj.agentId) ?? nonEmpty(obj.id) ?? (fullPath.endsWith(".jsonl") ? nonEmpty(basename(fullPath, ".jsonl")) : null);
+      const rawPromiseRef = nonEmpty(labels["vs.promise-ref"]);
+      const promiseId = rawPromiseRef ? nonEmpty(rawPromiseRef.replace(/^proposal:/i, "")) : null;
+      const revision = readRevision(labels["vs.promise-revision"] ?? labels["vs.auth-revision"]);
       const rawWorkKind = nonEmpty(labels["vs.work-kind"]);
       const kindExplicit = rawWorkKind !== null;
       const kind = kindExplicit ? readWorkKind(rawWorkKind) : readWorkKind(labels.kind);
@@ -190,6 +206,11 @@ async function readAgentRecord(fullPath, expectedStat, cutoff, onFileRead, openF
           team: nonEmpty(meta.team),
           unit: wt.unit,
           workId,
+          runId,
+          attemptId,
+          agentId,
+          promiseId,
+          revision,
           feature: nonEmpty(labels.feature),
           kind,
           kindExplicit,
@@ -320,6 +341,11 @@ function aggregateUnits(records, scope, mergesByUnit) {
         anyFeature: null,
         anyFeatureAt: Infinity,
         writerWorkIds: new Map(),
+        writerRunIds: new Map(),
+        writerAttemptIds: new Map(),
+        writerAgentIds: new Map(),
+        writerPromiseIds: new Map(),
+        writerRevisions: new Set(),
         writerExplicitKinds: new Set(),
         writerFallbackKinds: new Set(),
       };
@@ -343,16 +369,36 @@ function aggregateUnits(records, scope, mergesByUnit) {
         agg.anyFeatureAt = orderAt;
       }
     }
-    if (r.isWriter && r.workId !== null) {
-      const wk = r.workId.toLowerCase();
-      if (!agg.writerWorkIds.has(wk)) agg.writerWorkIds.set(wk, r.workId);
-    }
-    if (r.isWriter && r.kind !== null) {
-      if (r.kindExplicit) agg.writerExplicitKinds.add(r.kind);
-      else agg.writerFallbackKinds.add(r.kind);
+    if (r.isWriter) {
+      if (r.workId !== null) {
+        const k = r.workId.toLowerCase();
+        if (!agg.writerWorkIds.has(k)) agg.writerWorkIds.set(k, r.workId);
+      }
+      if (r.runId !== null) {
+        const k = r.runId.toLowerCase();
+        if (!agg.writerRunIds.has(k)) agg.writerRunIds.set(k, r.runId);
+      }
+      if (r.attemptId !== null) {
+        const k = r.attemptId.toLowerCase();
+        if (!agg.writerAttemptIds.has(k)) agg.writerAttemptIds.set(k, r.attemptId);
+      }
+      if (r.agentId !== null) {
+        const k = r.agentId.toLowerCase();
+        if (!agg.writerAgentIds.has(k)) agg.writerAgentIds.set(k, r.agentId);
+      }
+      if (r.promiseId !== null) {
+        const k = r.promiseId.toLowerCase();
+        if (!agg.writerPromiseIds.has(k)) agg.writerPromiseIds.set(k, r.promiseId);
+      }
+      if (r.revision !== null) agg.writerRevisions.add(r.revision);
+      if (r.kind !== null) {
+        if (r.kindExplicit) agg.writerExplicitKinds.add(r.kind);
+        else agg.writerFallbackKinds.add(r.kind);
+      }
     }
   }
 
+  const singleValue = map => (map.size === 1 ? [...map.values()][0] : null);
   const units = [];
   for (const agg of byUnit.values()) {
     let landedAt = null;
@@ -368,7 +414,13 @@ function aggregateUnits(records, scope, mergesByUnit) {
         }
       }
     }
-    const workId = agg.writerWorkIds.size === 1 ? [...agg.writerWorkIds.values()][0] : null;
+    const workId = singleValue(agg.writerWorkIds);
+    const runId = singleValue(agg.writerRunIds);
+    const attemptId = singleValue(agg.writerAttemptIds);
+    const agentId = singleValue(agg.writerAgentIds);
+    const promiseId = singleValue(agg.writerPromiseIds);
+    const revision = agg.writerPromiseIds.size <= 1 && agg.writerRevisions.size === 1
+      ? [...agg.writerRevisions][0] : null;
     const kind = agg.writerExplicitKinds.size === 1 ? [...agg.writerExplicitKinds][0]
       : agg.writerExplicitKinds.size > 1 ? null
       : agg.writerFallbackKinds.size === 1 ? [...agg.writerFallbackKinds][0]
@@ -376,6 +428,11 @@ function aggregateUnits(records, scope, mergesByUnit) {
     units.push({
       unit: agg.unit,
       ...(workId ? { workId } : {}),
+      ...(runId ? { runId } : {}),
+      ...(attemptId ? { attemptId } : {}),
+      ...(agentId ? { agentId } : {}),
+      ...(promiseId ? { promiseId } : {}),
+      ...(revision !== null ? { revision } : {}),
       feature: agg.writerFeature ?? agg.anyFeature ?? null,
       kind,
       writerStartAt: agg.writerStartAt,

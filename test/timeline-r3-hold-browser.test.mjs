@@ -31,9 +31,9 @@ async function waitForHold(holds, count, timeoutMs = 5000) {
   while (holds.length < count && Date.now() - start < timeoutMs) await new Promise(r => setTimeout(r, 25));
 }
 
-async function visit(t, { init = "", work = WORK, promises = [], agents = AGENTS }, body) {
+async function visit(t, { init = "", work = WORK, promises = [], laneNext = {}, agents = AGENTS }, body) {
   const holds = [];
-  const state = { status: { projects: { vibesquad: { waveNumber: 1 } }, work, laneNext: {}, promises } };
+  const state = { status: { projects: { vibesquad: { waveNumber: 1 } }, work, laneNext, promises } };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       defaultTimeout: 8000,
@@ -257,5 +257,59 @@ test("hub114 (skin off): switching from Waves with a picked card to Board clears
     }, null, { timeout: 5000 });
     assert.equal(await holdCard.isDisabled(), true, "Hold card must clear when switching to a view with no pick");
     assert.equal(holds.length, 0);
+  });
+});
+
+test("hub112 addition (final-mock): 'no guess yet' label never overlaps incoming dependency line", { skip, timeout: 90_000 }, async t => {
+  const now = Date.now();
+  const min = 60_000;
+  const iso = ms => new Date(ms).toISOString();
+  const work = [
+    { workId: "w-now", project: "vibesquad", lane: "desk", state: "active", nextAction: "Now bar", dispatch: { attempts: [{ agentId: "rn-run1", ts: iso(now - 30 * min) }] } },
+    { workId: "w-hr", project: "vibesquad", lane: "desk", state: "done", nextAction: "Done one", createdAt: iso(now - 120 * min), updatedAt: iso(now - 90 * min) },
+    { workId: "w-wk", project: "vibesquad", lane: "desk", state: "queued", nextAction: "Week bar", deadlineAt: iso(now + 4 * 24 * 60 * min) },
+  ];
+  const laneNext = {
+    "vibesquad/desk": [
+      { id: "u-after-now", goal: "After now", status: "todo", dependsOn: ["w-now"] },
+      { id: "u-after-wk", goal: "After week", status: "todo", dependsOn: ["w-wk"] },
+    ],
+  };
+  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");', work, laneNext }, async page => {
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor();
+    await page.waitForSelector('[data-testid="fg-deps-svg"] path');
+    // Allow layout effect settle after labelClear state update.
+    await new Promise(r => setTimeout(r, 150));
+
+    const issues = await page.evaluate(() => {
+      const out = [];
+      const chart = document.querySelector(".fg-chart-inner");
+      const scroll = document.querySelector(".fg-chart-scroll");
+      if (!chart || !scroll) return ["missing chart/scroll"];
+      const cRect = chart.getBoundingClientRect();
+      const sRect = scroll.getBoundingClientRect();
+      const labels = [...document.querySelectorAll(".fg-bar-label")].filter(el => (el.textContent || "").includes("no guess yet"));
+      if (labels.length < 2) return [`expected >= 2 'no guess yet' labels, got ${labels.length}`];
+      const paths = [...document.querySelectorAll('[data-testid="fg-deps-svg"] path')];
+      for (const label of labels) {
+        const r = label.getBoundingClientRect();
+        if (r.right > sRect.right + 1) out.push(`overflow: ${label.textContent} (${Math.round(r.right)} > ${Math.round(sRect.right)})`);
+        for (const p of paths) {
+          const nums = (p.getAttribute("d") || "").match(/-?[\d.]+/g)?.map(Number) ?? [];
+          for (let i = 0; i + 3 < nums.length; i += 2) {
+            const x1 = cRect.left + nums[i], y1 = cRect.top + nums[i + 1];
+            const x2 = cRect.left + nums[i + 2], y2 = cRect.top + nums[i + 3];
+            const sx1 = Math.min(x1, x2), sx2 = Math.max(x1, x2);
+            const sy1 = Math.min(y1, y2), sy2 = Math.max(y1, y2);
+            if (sx2 > r.left + 1 && sx1 < r.right - 1 && sy2 > r.top + 1 && sy1 < r.bottom - 1) {
+              out.push(`overlap: "${label.textContent}" (${Math.round(r.left)}..${Math.round(r.right)}, ${Math.round(r.top)}..${Math.round(r.bottom)}) vs seg (${Math.round(sx1)}..${Math.round(sx2)}, ${Math.round(sy1)}..${Math.round(sy2)})`);
+            }
+          }
+        }
+      }
+      return out;
+    });
+    assert.deepEqual(issues, [], `expected zero 'no guess yet' overlaps: ${JSON.stringify(issues)}`);
   });
 });

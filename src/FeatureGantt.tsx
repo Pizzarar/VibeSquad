@@ -552,6 +552,7 @@ export function FeatureGantt({
   const [ideaNote, setIdeaNote] = useState<string | null>(null);
   const [busyIdeaId, setBusyIdeaId] = useState<string | null>(null);
   const [edges, setEdges] = useState<DepEdge[]>([]);
+  const [labelClear, setLabelClear] = useState<Readonly<Record<string, { leftPx?: number; above?: boolean }>>>({});
   const [svgSize, setSvgSize] = useState<{ w: number; h: number }>({ w: 1000, h: 400 });
 
   const chartInnerRef = useRef<HTMLDivElement>(null);
@@ -607,6 +608,7 @@ export function FeatureGantt({
       setSvgSize(prev => (prev.w === w && prev.h === h ? prev : { w, h }));
 
       const nextEdges: DepEdge[] = [];
+      const nextLabelClear: Record<string, { leftPx?: number; above?: boolean }> = {};
       for (const child of allRows) {
         if (!child.dependsOn.length) continue;
         const childAnchor = barAnchorRefs.current.get(child.key);
@@ -616,6 +618,10 @@ export function FeatureGantt({
         const chBarRect = childAnchor.getBoundingClientRect();
         const y2 = chRect.top - cRect.top + chRect.height / 2;
         const x2 = chBarRect.left - cRect.left;
+
+        const childBar = barsByKey.get(child.key);
+        const isNoGuess = !!childBar?.dashedLabel && childBar.dashedLabel.startsWith(NO_GUESS_LABEL);
+        let maxIncomingRight = -Infinity;
 
         for (const parentKey of child.dependsOn) {
           if (!rowByKey.has(parentKey)) continue;
@@ -630,11 +636,36 @@ export function FeatureGantt({
           const elbowX = x1 + 8;
           const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y2.toFixed(1)} L ${Math.max(0, x2).toFixed(1)} ${y2.toFixed(1)}`;
           nextEdges.push({ key: `${parentKey}->${child.key}`, d, active });
+          if (isNoGuess) maxIncomingRight = Math.max(maxIncomingRight, elbowX, x2);
+        }
+
+        if (isNoGuess && Number.isFinite(maxIncomingRight)) {
+          const trackRect = childAnchor.parentElement?.getBoundingClientRect();
+          if (trackRect) {
+            const labelBasePx = ((childBar!.dashedLabelLeftPct ?? GANTT_NOW_PCT) / 100) * trackRect.width;
+            const clearRightPx = maxIncomingRight + cRect.left - trackRect.left + 6;
+            if (clearRightPx > labelBasePx) {
+              nextLabelClear[child.key] = trackRect.width - clearRightPx >= 96
+                ? { leftPx: Math.ceil(clearRightPx) }
+                : { above: true };
+            }
+          }
         }
       }
       // Draw inactive lines first, active selected lines last (on top).
       nextEdges.sort((a, b) => Number(a.active) - Number(b.active));
       setEdges(nextEdges);
+      setLabelClear(prev => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(nextLabelClear);
+        if (prevKeys.length !== nextKeys.length) return nextLabelClear;
+        for (const k of nextKeys) {
+          if (prev[k]?.leftPx !== nextLabelClear[k]?.leftPx || prev[k]?.above !== nextLabelClear[k]?.above) {
+            return nextLabelClear;
+          }
+        }
+        return prev;
+      });
     };
 
     recompute();
@@ -955,12 +986,19 @@ export function FeatureGantt({
 
                     {bar.dashedLabel && bar.dashedLabelLeftPct !== null && (() => {
                       const hasOutgoingEdge = row.holdsUp.some(k => rowByKey.has(k));
+                      const hasIncomingEdge = row.dependsOn.some(k => rowByKey.has(k));
+                      const clear = labelClear[row.key];
+                      const style = clear?.leftPx !== undefined
+                        ? { left: `${clear.leftPx}px`, marginLeft: 0 }
+                        : clear?.above
+                          ? { left: `${bar.dashedLabelLeftPct}%`, top: 2, transform: "none" }
+                          : { left: `${bar.dashedLabelLeftPct}%` };
                       return (
                         <span
                           className="fg-bar-label"
                           data-muted={bar.dashedLabelMuted || undefined}
-                          data-has-edge={hasOutgoingEdge || undefined}
-                          style={{ left: `${bar.dashedLabelLeftPct}%` }}
+                          data-has-edge={hasOutgoingEdge || hasIncomingEdge || undefined}
+                          style={style}
                           title={bar.dashedLabel}
                         >
                           {bar.dashedLabel}
