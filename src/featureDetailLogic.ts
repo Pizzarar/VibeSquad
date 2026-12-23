@@ -1,6 +1,6 @@
 // Pure data model for the Feature detail page (docs/PLAN_FINAL_MOCK_1222.md, Block B3, mock 03-feature).
 // Strictly reuses featureTimelineLogic + featureTimelineTiming + SchedulerStatus — no new server fields.
-// Sections without real data (e.g. "Done when" checklist, diagram, cost split) are omitted.
+// Sections without real data (e.g. diagram, cost split) are omitted. The full plan text is loaded by featurePageActions.ts.
 import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic.ts";
 import {
   buildFeatureTimelineTiming,
@@ -10,6 +10,7 @@ import {
   plainOwnerReason,
   startOfTodayEtMs,
   type FeatureAgentBadge,
+  type FeatureFinishedRow,
   type FeatureRowTiming,
 } from "./featureTimelineTiming.ts";
 import { formatTokens, formatUsd, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
@@ -57,6 +58,13 @@ export type FeatureDetailModel = {
   events: FeatureTimelineEvent[];
   spend: { usd: number | null; tokens: number | null; usdLabel: string | null; tokensLabel: string | null } | null;
   touches: { lanes: string[]; waitsFor: string[]; holdsUp: string[] } | null;
+  /** `touches` as plain sentences. */
+  touchesText: string | null;
+  /** Scheduler work behind this feature: what Park would hold. */
+  workIds: string[];
+  /** The one proposal behind this feature, for its full plan text. Null when none or more than one is recorded. */
+  proposalId: string | null;
+  proposalRevision: number | null;
   askContext: string;
 };
 
@@ -78,6 +86,41 @@ function isReadyToTryRow(row: FeatureRow): boolean {
 
 function formatEventTime(ts: number, todayStartMs: number): string {
   return ts >= todayStartMs ? `${formatEtTime(ts)} ET` : `${formatEtDateTimeShort(ts, todayStartMs)} ET`;
+}
+
+/** Hold controls elsewhere in the app record their own button name; say what happened instead. */
+function plainCheckpoint(summary: string, actor: string | undefined): string {
+  if (actor !== "scheduler") return summary;
+  if (/^(hold|hold (card|lane|all) \(Shell v2\))$/i.test(summary)) return "Put on hold";
+  if (/^park$/i.test(summary)) return "Parked";
+  return summary;
+}
+
+function sentenceList(names: readonly string[]): string {
+  return names.length < 2 ? names[0] ?? "" : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+function touchesSentences(t: { lanes: string[]; waitsFor: string[]; holdsUp: string[] }): string {
+  return [
+    t.lanes.length ? `Part of ${sentenceList(t.lanes)}.` : "",
+    t.waitsFor.length ? `Waits for ${sentenceList(t.waitsFor)}.` : "",
+    t.holdsUp.length ? `${sentenceList(t.holdsUp)} ${t.holdsUp.length > 1 ? "wait" : "waits"} for this one.` : "",
+  ].filter(Boolean).join(" ");
+}
+
+const proposalIdOf = (raw: string | null | undefined) => (raw ?? "").trim().replace(/^proposal:/i, "").toLowerCase();
+
+/** Every proposal a feature key or its work names. Keys: promise:<id>[@rev], work:promise:<id>, proposal:<team>:<lane>:<id>. */
+function proposalIdsFor(featureKey: string, linkedWork: readonly SchedulerWork[], status: SchedulerStatus | null, projectId: string): string[] {
+  const key = featureKey.replace(/^work:(?=promise:)/, "");
+  if (key.startsWith("promise:")) return [proposalIdOf(key.slice("promise:".length).split("@")[0])];
+  if (key.startsWith("proposal:")) return [proposalIdOf(key.split(":").slice(3).join(":"))].filter(Boolean);
+  const ids = new Set(linkedWork.map(w => proposalIdOf(w.promiseRef)).filter(Boolean));
+  const work = new Set(linkedWork.map(w => w.workId));
+  for (const p of status?.promises ?? []) {
+    if (same(p.project, projectId) && p.workIds?.some(id => work.has(id))) ids.add(proposalIdOf(p.proposalId));
+  }
+  return [...ids];
 }
 
 function buildEventsForWork(
@@ -102,7 +145,7 @@ function buildEventsForWork(
     if (Array.isArray(w.checkpoints)) {
       for (const cp of w.checkpoints) {
         const ts = parseMs(cp.ts);
-        const summary = (cp.summary ?? "").trim();
+        const summary = plainCheckpoint((cp.summary ?? "").trim(), cp.actor);
         if (!summary) continue;
         push(ts, summary);
       }
@@ -124,9 +167,11 @@ function buildEventsForWork(
         }
       }
     }
+    // The scheduler writes a checkpoint at the same instant as a hold or park: show that one line, not two.
+    const noted = (at: string) => (w.checkpoints ?? []).some(cp => cp.actor === "scheduler" && cp.ts === at && !!cp.summary?.trim());
     if (w.resumedAt) push(parseMs(w.resumedAt), "Resumed");
-    if (w.heldAt) push(parseMs(w.heldAt), "Put on hold");
-    if (w.parkedAt) push(parseMs(w.parkedAt), "Parked");
+    if (w.heldAt && !noted(w.heldAt)) push(parseMs(w.heldAt), "Put on hold");
+    if (w.parkedAt && !noted(w.parkedAt)) push(parseMs(w.parkedAt), "Parked");
     if (w.publish?.startedAt) push(parseMs(w.publish.startedAt), "Publish started");
     if (w.publish?.finishedAt) push(parseMs(w.publish.finishedAt), "Published");
     if (w.retired?.ts) {
@@ -204,6 +249,80 @@ function computeSpend(workRows: readonly SchedulerWork[]): FeatureDetailModel["s
   };
 }
 
+/**
+ * The one place a feature's stage is decided, so every page that shows it agrees (Feature page, Decide).
+ * Rows come from buildFeatureTimeline / buildFeatureTimelineTiming; `linkedWork` is the scheduler work named by activeRow.workIds.
+ */
+export function featureStageFor({ activeRow, comingRow, finishedRow, timing, linkedWork, live }: {
+  activeRow: FeatureRow | null;
+  comingRow: ComingRow | null;
+  finishedRow: FeatureFinishedRow | null;
+  timing: FeatureRowTiming | undefined;
+  linkedWork: readonly SchedulerWork[];
+  live: boolean;
+}): { stageIndex: number; stageId: FeatureStageId; stageTone: FeatureStageTone; subtitle: string } {
+  let stageIndex = 1;
+  let stageTone: FeatureStageTone = "ok";
+  let subtitle = "";
+
+  if (finishedRow) {
+    stageIndex = 5;
+    stageTone = "done";
+    subtitle = finishedRow.endedAt !== null
+      ? `${finishedRow.liveWord} ${formatEtTime(finishedRow.endedAt)} ET.`
+      : finishedRow.liveWord === "Live since" ? "Live." : "Finished.";
+  } else if (comingRow) {
+    stageIndex = comingRow.source === "proposal" ? 0 : 1;
+    stageTone = comingRow.awaitingOwnerOk ? "warn" : "planned";
+    subtitle = comingRow.awaitingOwnerOk
+      ? "Planned. Needs your OK to start."
+      : "Planned. Not started yet.";
+  } else if (activeRow) {
+    const ready = isReadyToTryRow(activeRow);
+    const hasStarted = (timing?.startedAt != null) || linkedWork.some(w => ["running", "active", "in-progress", "review", "in-review", "evidence-ready"].includes(w.state));
+    const checking = !!timing?.isChecking || linkedWork.some(w => ["review", "in-review", "evidence-ready"].includes(w.state));
+    const prefix = live ? "" : "Last known: ";
+
+    const isBlockedOrFrozen = activeRow.state === "errored"
+      || (timing?.frozenMs != null && timing.frozenMs > 0)
+      || (timing?.agentBadges ?? []).some(b => b.frozen)
+      || linkedWork.some(w => w.state === "blocked");
+    if (ready) {
+      stageIndex = 4;
+      stageTone = "warn";
+      subtitle = `${prefix}Ready for you to try.`;
+    } else if (isBlockedOrFrozen) {
+      stageIndex = checking ? 3 : hasStarted ? 2 : 1;
+      stageTone = "bad";
+      const why = timing?.plainReason
+        || plainOwnerReason(activeRow.reason, activeRow.reasonCode)
+        || linkedWork.map(w => plainOwnerReason(w.blockReason)).find(Boolean);
+      subtitle = why ? `${prefix}${why}` : `${prefix}Stopped or stalled.`;
+    } else if (activeRow.state === "needs-owner") {
+      stageIndex = checking ? 3 : hasStarted ? 2 : 1;
+      stageTone = "warn";
+      const parked = linkedWork.length > 0 && linkedWork.every(w => w.state === "held");
+      const why = parked ? "Parked. Nothing runs on it until you resume."
+        : timing?.plainReason || (activeRow.ask?.text ? plainOwnerReason(activeRow.ask.text) : plainOwnerReason(activeRow.reason, activeRow.reasonCode, { askOpen: true }));
+      subtitle = why ? `${prefix}${why}` : `${prefix}Waiting on your answer.`;
+    } else if (checking) {
+      stageIndex = 3;
+      stageTone = "ok";
+      subtitle = `${prefix}Being checked. Nothing needed from you.`;
+    } else if (activeRow.state === "running" || hasStarted) {
+      stageIndex = 2;
+      stageTone = "ok";
+      subtitle = `${prefix}Being built. Nothing needed from you.`;
+    } else {
+      stageIndex = 1;
+      stageTone = "planned";
+      subtitle = `${prefix}Planned. Not started yet.`;
+    }
+  }
+
+  return { stageIndex, stageId: FEATURE_STAGES[stageIndex].id, stageTone, subtitle };
+}
+
 export function buildFeatureDetailModel(input: {
   featureKey: string;
   projectId: string;
@@ -273,6 +392,10 @@ export function buildFeatureDetailModel(input: {
       events: [],
       spend: null,
       touches: null,
+      touchesText: null,
+      workIds: [],
+      proposalId: null,
+      proposalRevision: null,
       askContext: `About feature ${featureKey}: `,
     };
   }
@@ -288,64 +411,7 @@ export function buildFeatureDetailModel(input: {
 
   const title = activeRow?.name ?? comingRow?.name ?? finishedRow?.name ?? "Feature";
 
-  let stageIndex = 1;
-  let stageTone: FeatureStageTone = "ok";
-  let subtitle = "";
-
-  if (finishedRow) {
-    stageIndex = 5;
-    stageTone = "done";
-    subtitle = finishedRow.endedAt !== null
-      ? `${finishedRow.liveWord} ${formatEtTime(finishedRow.endedAt)} ET.`
-      : finishedRow.liveWord === "Live since" ? "Live." : "Finished.";
-  } else if (comingRow) {
-    stageIndex = comingRow.source === "proposal" ? 0 : 1;
-    stageTone = comingRow.awaitingOwnerOk ? "warn" : "planned";
-    subtitle = comingRow.awaitingOwnerOk
-      ? "Planned. Needs your OK to start."
-      : "Planned. Not started yet.";
-  } else if (activeRow) {
-    const ready = isReadyToTryRow(activeRow);
-    const hasStarted = (timing?.startedAt != null) || linkedWork.some(w => ["running", "active", "in-progress", "review", "in-review", "evidence-ready"].includes(w.state));
-    const checking = !!timing?.isChecking || linkedWork.some(w => ["review", "in-review", "evidence-ready"].includes(w.state));
-    const prefix = live ? "" : "Last known: ";
-
-    const isBlockedOrFrozen = activeRow.state === "errored"
-      || (timing?.frozenMs != null && timing.frozenMs > 0)
-      || (timing?.agentBadges ?? []).some(b => b.frozen)
-      || linkedWork.some(w => w.state === "blocked");
-    if (ready) {
-      stageIndex = 4;
-      stageTone = "warn";
-      subtitle = `${prefix}Ready for you to try.`;
-    } else if (isBlockedOrFrozen) {
-      stageIndex = checking ? 3 : hasStarted ? 2 : 1;
-      stageTone = "bad";
-      const why = timing?.plainReason
-        || plainOwnerReason(activeRow.reason, activeRow.reasonCode)
-        || linkedWork.map(w => plainOwnerReason(w.blockReason)).find(Boolean);
-      subtitle = why ? `${prefix}${why}` : `${prefix}Stopped or stalled.`;
-    } else if (activeRow.state === "needs-owner") {
-      stageIndex = checking ? 3 : hasStarted ? 2 : 1;
-      stageTone = "warn";
-      const why = timing?.plainReason || (activeRow.ask?.text ? plainOwnerReason(activeRow.ask.text) : plainOwnerReason(activeRow.reason, activeRow.reasonCode, { askOpen: true }));
-      subtitle = why ? `${prefix}${why}` : `${prefix}Waiting on your answer.`;
-    } else if (checking) {
-      stageIndex = 3;
-      stageTone = "ok";
-      subtitle = `${prefix}Being checked. Nothing needed from you.`;
-    } else if (activeRow.state === "running" || hasStarted) {
-      stageIndex = 2;
-      stageTone = "ok";
-      subtitle = `${prefix}Being built. Nothing needed from you.`;
-    } else {
-      stageIndex = 1;
-      stageTone = "planned";
-      subtitle = `${prefix}Planned. Not started yet.`;
-    }
-  }
-
-  const stageId = FEATURE_STAGES[stageIndex].id;
+  const { stageIndex, stageId, stageTone, subtitle } = featureStageFor({ activeRow, comingRow, finishedRow, timing, linkedWork, live });
   const canTryEarly = stageIndex >= 2;
   const tryLabel = stageIndex >= 4 ? "Try it" : "Try it early";
 
@@ -356,6 +422,10 @@ export function buildFeatureDetailModel(input: {
   ].filter(Boolean);
   const planCandidate = candidates.find(c => normCmp(c) !== normCmp(title)) ?? "";
   const planText = planCandidate || null;
+
+  const proposalIds = proposalIdsFor(featureKey, linkedWork, status, projectId);
+  const proposalId = proposalIds.length === 1 ? proposalIds[0] : null;
+  const proposalPromises = (status?.promises ?? []).filter(p => same(p.project, projectId) && proposalIdOf(p.proposalId) === proposalId);
 
   const workers = buildWorkerItems(activeRow, timing, agentById);
   const events = buildEventsForWork(linkedWork, timing, finishedRow?.endedAt ?? null, now);
@@ -389,6 +459,10 @@ export function buildFeatureDetailModel(input: {
     events,
     spend,
     touches,
+    touchesText: touches ? touchesSentences(touches) : null,
+    workIds: linkedWork.map(w => w.workId),
+    proposalId,
+    proposalRevision: Math.max(0, ...proposalPromises.map(p => p.revision ?? 0)) || null,
     askContext: `About "${title}": `,
   };
 }

@@ -1,9 +1,11 @@
 // Feature detail page (docs/PLAN_FINAL_MOCK_1222.md, Block B3, mock 03-feature).
 // Opened via route `feature:<key>` (from Timeline "Open feature" or Decide "The feature").
 // Strictly reuses featureDetailLogic + featureTimelineLogic + featureTimelineTiming + SchedulerStatus — no new server fields.
-// Sections without real data (e.g. "Done when" checklist, diagram, cost split) are omitted.
-import { useEffect, useMemo, useState } from "react";
+// The plan, "Done when" and Park / Resume come from featurePageActions.ts. Sections without real data (diagram, per-line
+// passed/checking words, cost split) are omitted.
+import { useEffect, useMemo, useRef, useState } from "react";
 import { buildFeatureDetailModel, FEATURE_STAGES } from "./featureDetailLogic.ts";
+import { parkControl, useFeaturePlan, useParkAction, type ParkControl } from "./featurePageActions.ts";
 import type { FeatureAgentBadge } from "./featureTimelineTiming.ts";
 import { usePendingPromises } from "./ShellV2PromiseTrack.tsx";
 import { useRunnerLink } from "./WorkingSignal.tsx";
@@ -126,18 +128,52 @@ export function FeatureDetailView({
     [featureKey, project, scheduler.status, pending.rows, view, now, gate.known],
   );
 
+  const planState = useFeaturePlan(project, model.proposalId, model.proposalRevision);
+  const sameText = (a: string, b: string) => a.trim().toLowerCase().replace(/[.!?]+$/, "") === b.trim().toLowerCase().replace(/[.!?]+$/, "");
+  const recordedPlan = (planState.plan?.plan ?? []).filter(line => !sameText(line, model.title));
+  const planLines = recordedPlan.length ? recordedPlan : model.planText ? [model.planText] : [];
+  const doneWhen = planState.plan?.doneWhen ?? [];
+
+  const control = useMemo(
+    () => (scheduler.error ? null : parkControl(scheduler.status, project, model.workIds)),
+    [scheduler.error, scheduler.status, project, model.workIds],
+  );
+  const park = useParkAction(project, model.workIds, featureKey);
+  const [asked, setAsked] = useState<{ key: string; control: ParkControl } | null>(null);
+  // The question goes away by itself when the feature or its state changes under it.
+  const asking = asked && asked.key === featureKey && control?.action === asked.control.action ? asked.control : null;
+  const parkBtnRef = useRef<HTMLButtonElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (asking) confirmRef.current?.focus(); }, [asking]);
+  const closeAsk = () => { setAsked(null); parkBtnRef.current?.focus(); };
+  const parkWord = control?.action === "resume" ? "Resume" : "Park";
+
   const askOverlord = () => {
     if (!overlord) return;
     prefillOverlordChat(overlord.id, model.askContext);
   };
 
-  const planSection = model.planText ? (
+  const planSection = planLines.length > 0 ? (
     <section key="plan" className="fd-section" aria-labelledby="fd-sec-plan" data-testid="fd-plan">
       <div className="fd-sec-head">
         <h2 id="fd-sec-plan" className="mock-px">The plan</h2>
         <span className="mock-rule" aria-hidden="true" />
       </div>
-      <p className="fd-prose">{model.planText}</p>
+      {planLines.map((line, i) => <p key={i} className="fd-prose">{line}</p>)}
+    </section>
+  ) : planState.error ? (
+    <p key="plan" className="fd-quiet" data-testid="fd-plan-error">Couldn't load the plan. It will try again when you come back to this page.</p>
+  ) : null;
+
+  const doneSection = doneWhen.length > 0 ? (
+    <section key="done" className="fd-section" aria-labelledby="fd-sec-done" data-testid="fd-done-when">
+      <div className="fd-sec-head">
+        <h2 id="fd-sec-done" className="mock-px">Done when</h2>
+        <span className="mock-rule" aria-hidden="true" />
+      </div>
+      <ul className="fd-done">
+        {doneWhen.map((line, i) => <li key={i}>{line}</li>)}
+      </ul>
     </section>
   ) : null;
 
@@ -155,8 +191,8 @@ export function FeatureDetailView({
               data-frozen={w.frozen || undefined}
               src={mascotSrcFor(w.role, light)}
               alt=""
-              width={48}
-              height={48}
+              width={64}
+              height={64}
             />
             <div className="fd-worker-meta">
               {onOpenAgent ? (
@@ -212,33 +248,15 @@ export function FeatureDetailView({
         <h2 id="fd-sec-touches" className="mock-px">What it touches</h2>
         <span className="mock-rule" aria-hidden="true" />
       </div>
-      <dl className="fd-touches-dl">
-        {model.touches.lanes.length > 0 && (
-          <>
-            <dt>Lanes</dt>
-            <dd>{model.touches.lanes.join(", ")}</dd>
-          </>
-        )}
-        {model.touches.waitsFor.length > 0 && (
-          <>
-            <dt>Waits for</dt>
-            <dd>{model.touches.waitsFor.join(", ")}</dd>
-          </>
-        )}
-        {model.touches.holdsUp.length > 0 && (
-          <>
-            <dt>Holds up</dt>
-            <dd>{model.touches.holdsUp.join(", ")}</dd>
-          </>
-        )}
-      </dl>
+      <p className="fd-prose fd-touches-text">{model.touchesText}</p>
     </section>
   ) : null;
 
   const leftSections = [];
   const rightSections = [];
-  if (planSection) {
-    leftSections.push(planSection);
+  if (planSection || doneSection) {
+    if (planSection) leftSections.push(planSection);
+    if (doneSection) leftSections.push(doneSection);
     if (onItSection) rightSections.push(onItSection);
     if (soFarSection) rightSections.push(soFarSection);
     if (costSection) rightSections.push(costSection);
@@ -288,6 +306,20 @@ export function FeatureDetailView({
           >
             Ask Overlord
           </button>
+          {model.found && control && (
+            <button
+              ref={parkBtnRef}
+              type="button"
+              className="mock-t"
+              data-testid="fd-park"
+              aria-disabled={park.busy || undefined}
+              aria-expanded={!!asking}
+              title={control.action === "resume" ? "Let work start on this again" : "Put this on hold and stop the agents on it"}
+              onClick={() => { if (!park.busy) setAsked(asking ? null : { key: featureKey, control }); }}
+            >
+              {park.busy ? "Working…" : parkWord}
+            </button>
+          )}
         </div>
         {model.found && model.waveNumber !== null && (
           <span className="fd-wave" data-testid="fd-wave">Wave {model.waveNumber}</span>
@@ -346,6 +378,33 @@ export function FeatureDetailView({
                 </button>
               )}
             </header>
+
+            {asking && (
+              <div
+                className="fd-confirm"
+                role="group"
+                aria-labelledby="fd-confirm-text"
+                data-testid="fd-park-confirm"
+                onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); closeAsk(); } }}
+              >
+                <p id="fd-confirm-text">
+                  {asking.action === "park"
+                    ? "Park this feature? Any agent working on it is stopped, and nothing runs on it until you resume."
+                    : `Resume this feature?${asking.reason ? ` It was put on hold: ${asking.reason}` : " Work can start on it again."}`}
+                </p>
+                <button
+                  ref={confirmRef}
+                  type="button"
+                  className="mock-b1"
+                  data-testid="fd-park-yes"
+                  onClick={() => { closeAsk(); void park.run(asking); }}
+                >
+                  {asking.action === "park" ? "Yes, park it" : "Yes, resume"}
+                </button>
+                <button type="button" className="mock-b2" data-testid="fd-park-no" onClick={closeAsk}>Cancel</button>
+              </div>
+            )}
+            <p className="fd-park-error" role="alert" data-testid="fd-park-error">{park.error}</p>
 
             <div className="fd-stages" role="group" aria-label="Feature progress" data-testid="fd-stages" data-stage={model.stageId}>
               {FEATURE_STAGES.map((step, i) => {
