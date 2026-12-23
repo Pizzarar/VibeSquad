@@ -65,12 +65,12 @@ function makeDemoFixture() {
       landedSha: `aaa000${i}`,
     });
     historyUnits.push({
-      unit: `hist-night-${i}`,
-      feature: `Past Night ${i}`,
-      kind: "ui-night",
+      unit: `hist-sprites-${i}`,
+      feature: `Past Sprites ${i}`,
+      kind: "sprites",
       writerStartAt: DEMO_NOW - (i + 3) * 24 * HR,
-      lastEventAt: DEMO_NOW - (i + 3) * 24 * HR + 180 * MIN,
-      landedAt: DEMO_NOW - (i + 3) * 24 * HR + 180 * MIN,
+      lastEventAt: DEMO_NOW - (i + 3) * 24 * HR + 40 * MIN,
+      landedAt: DEMO_NOW - (i + 3) * 24 * HR + 40 * MIN,
       landedSha: `bbb000${i}`,
     });
     historyUnits.push({
@@ -161,7 +161,7 @@ function makeDemoFixture() {
       project: "vibesquad",
       lane: "art",
       state: "active",
-      kind: "ui-night",
+      kind: "sprites",
       nextAction: "Neon-noir sprites",
       dispatch: {
         attempts: [
@@ -546,7 +546,7 @@ test("B2 final-mock Gantt: demo 10 rows, B0 tokens, fonts, row order, labels, no
     assert.equal((await gantt.getByTestId("fg-kpi-planned").locator(".fg-kpi-num").innerText()).trim(), "3");
     assert.equal((await gantt.getByTestId("fg-kpi-finished").locator(".fg-kpi-num").innerText()).trim(), "1");
 
-    // 4. Item 5: exact row order (finished; moving + planned deps; waiting owner + planned deps; ready to try; frozen; remaining planned)
+    // 4. Exact dependency-grouped row order matching the mock (connected blocker+dependent clusters, zero hard-coded titles)
     const rows = gantt.getByTestId("fg-row");
     assert.equal(await rows.count(), 10, "demo fixture renders 10 rows");
     const rowKeys = await rows.evaluateAll(els => els.map(e => e.getAttribute("data-feature")));
@@ -554,20 +554,26 @@ test("B2 final-mock Gantt: demo 10 rows, B0 tokens, fonts, row order, labels, no
     assert.deepEqual(rowKeys, [
       "work:w-rail-group",
       "work:w-layout",
-      "proposal:vibesquad:ui:prop-compact",
       "next:ui:u-contrast",
+      "proposal:vibesquad:ui:prop-compact",
       "work:w-crash",
-      "next:rel:u-beta2",
-      "work:w-sprites",
       "work:w-approve",
+      "next:rel:u-beta2",
       "work:w-verify-1440",
+      "work:w-sprites",
       "work:w-team-actions",
     ]);
     const chartText = await gantt.getByTestId("fg-chart-scroll").innerText();
     assert.doesNotMatch(chartText, /rn-layout-rev|rn-crash-1|rn-frozen/);
 
-    // 4b. Item 6: demo moving rows are all under their fixture medians, so no Working pill; Frozen pill stays
-    assert.equal(await gantt.locator(".fg-pill:not([data-tone='frozen'])").count(), 0, "no Working pill when below median");
+    // 4a. Provider family labels read GPT / Grok (never Openai / Grok Build)
+    assert.match(chartText, /Building, Claude and Grok/);
+    assert.match(chartText, /Building, Claude and GPT/);
+    assert.doesNotMatch(chartText, /Openai|Grok Build/);
+
+    // 4b. Working pill shows from real start times (94 min > 40 min sprites median); Frozen pill stays
+    assert.equal(await gantt.locator('[data-feature="work:w-sprites"] .fg-pill').innerText(), "Working 1h 34m");
+    assert.equal(await gantt.locator(".fg-pill:not([data-tone='frozen'])").count(), 1, "only over-median moving row shows Working pill");
     assert.equal(await gantt.locator('.fg-pill[data-tone="frozen"]').count(), 1, "Frozen pill stays");
 
     // 4c. Item 7: all bar labels sit right of their bar, carry title, and do not overlap bars, edges, or viewport right edge
@@ -859,12 +865,47 @@ for (const useSharedPromiseRef of [false, true]) {
   });
 }
 
+test("B2 final-mock Gantt: H6 in-progress promise with only an idle worker shows as idle, not dropped or waiting on you", { skip, timeout: 90_000 }, async t => {
+  const fixture = {
+    teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "ui", name: "UI" }] }],
+    agents: [
+      { cwd: "/workspace/project", id: "rn-overlord", provider: "gemini", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+      { cwd: "/workspace/project", id: "rn-idle-p", provider: "claude", title: "Ui1 · Idle promise", status: "idle", updatedAt: iso(DEMO_NOW - 10 * MIN), lastActivityAt: iso(DEMO_NOW - 10 * MIN), labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", "vs.promise-ref": "proposal:prop-idle" } },
+    ],
+    work: [],
+    laneNext: {},
+    promises: [
+      { project: "vibesquad", lane: "ui", proposalId: "prop-idle", title: "Idle promise feature", state: "in-progress", workIds: [] },
+    ],
+    proposals: [],
+    hits: [],
+    inbox: [],
+    history: null,
+  };
+  await openFixturePage(t, fixture, { width: 1440, height: 900 }, async ({ page }) => {
+    const gantt = page.getByTestId("feature-gantt");
+    const row = gantt.locator('[data-feature="promise:prop-idle"]');
+    assert.equal(await row.count(), 1, "idle in-progress promise must stay visible on the chart");
+    assert.equal(await row.getAttribute("data-idle"), "true");
+    assert.match(await row.innerText(), /Idle promise feature/);
+    assert.match(await row.innerText(), /Idle, no running worker confirmed/);
+    assert.equal((await gantt.getByTestId("fg-kpi-moving").locator(".fg-kpi-num").innerText()).trim(), "0");
+    assert.equal((await gantt.getByTestId("fg-kpi-waiting").locator(".fg-kpi-num").innerText()).trim(), "0", "idle promise must not count as waiting on you");
+    assert.equal((await gantt.getByTestId("fg-kpi-planned").locator(".fg-kpi-num").innerText()).trim(), "0");
+    await row.click();
+    const sel = gantt.getByTestId("fg-selected");
+    assert.equal(await sel.getByRole("button", { name: "Go to Decide" }).count(), 0, "idle promise must not offer Go to Decide");
+    assert.match(await sel.innerText(), /Waits for\s+Nothing/);
+  });
+});
+
 test("B2 final-mock Gantt: sparse real-world data shows stub bar, no guess yet, 0 dep lines, quiet empty sections", { skip, timeout: 90_000 }, async t => {
   const sparse = makeSparseFixture();
   const shot = SHOTS ? path.join(SHOTS, "gantt-sparse.png") : "";
   await openFixturePage(t, sparse, { width: 1920, height: 1040, shot }, async ({ page }) => {
     const gantt = page.getByTestId("feature-gantt");
-    assert.equal(await gantt.locator('[data-stub="true"]').count(), 1, "unknown start draws open-left stub bar");
+    assert.equal(await gantt.locator('[data-stub="true"]').count(), 2, "unlinked running worker and unconfirmed active work row both draw open-left stub bars");
+    assert.match(await gantt.locator('[data-feature="work:w-sparse-1"]').innerText(), /Idle, no running worker confirmed/);
     assert.match(await gantt.innerText(), /no guess yet/i);
     assert.equal(await gantt.locator('[data-testid="fg-deps-svg"] path').count(), 0, "0 dep lines when none recorded");
     assert.match(await gantt.getByTestId("fg-missing").innerText(), /Nothing obvious missing right now\./);

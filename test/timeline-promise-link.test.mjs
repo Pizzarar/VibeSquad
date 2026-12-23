@@ -328,3 +328,103 @@ test("featureTimelineTiming resolves promise id and proposal:id aliases to promi
   assert.deepEqual(timing.rows["work:promise:prop-dep"].dependsOn, ["promise:prop-base"]);
   assert.deepEqual(timing.rows["work:promise:prop-dep2"].dependsOn, ["promise:prop-base"]);
 });
+
+test("H1: scheduler worker and hand-started worker on the same promise share one moving row", () => {
+  const s = status({
+    promises: [promise("p", "Shared promise feature", { state: "in-progress", workIds: ["wrk_a"] })],
+    work: [{
+      workId: "wrk_a",
+      project: P,
+      lane: "ui",
+      state: "active",
+      promiseRef: "proposal:p",
+      authRevision: 2,
+      nextAction: "Shared promise feature",
+      dispatch: { attempts: [{ agentId: "w-sched" }] },
+    }],
+  });
+  const v = view([
+    {
+      lane: L("ui"),
+      members: [
+        member(agent("w-sched", { labels: { profile: "Implement", "vs.promise-ref": "proposal:p" } })),
+        member(agent("w-hand", { labels: { profile: "Implement", "vs.promise-ref": "proposal:p" } })),
+      ],
+    },
+  ]);
+
+  const tl = run(s, [v]);
+  assert.equal(tl.shown.length, 1, `expected one moving row, got ${tl.shown.map(r => r.key).join(", ")}`);
+  assert.equal(tl.shown[0].key, "work:wrk_a");
+  assert.deepEqual([...tl.shown[0].agentIds].sort(), ["w-hand", "w-sched"]);
+  assert.equal(tl.approved.length, 0);
+  assert.equal(tl.counts.now, 1);
+
+  // Also works when promise.workIds is empty but active work row carries revision-matching promiseRef.
+  const sRefOnly = status({
+    promises: [promise("p", "Shared promise feature", { state: "awaiting-start", workIds: [] })],
+    work: [{
+      workId: "wrk_a",
+      project: P,
+      lane: "ui",
+      state: "active",
+      promiseRef: "proposal:p",
+      authRevision: 2,
+      nextAction: "Shared promise feature",
+      dispatch: { attempts: [{ agentId: "w-sched" }] },
+    }],
+  });
+  const tlRefOnly = run(sRefOnly, [v]);
+  assert.equal(tlRefOnly.shown.length, 1);
+  assert.equal(tlRefOnly.shown[0].key, "work:wrk_a");
+  assert.deepEqual([...tlRefOnly.shown[0].agentIds].sort(), ["w-hand", "w-sched"]);
+  assert.equal(tlRefOnly.approved.length, 0);
+});
+
+test("H1: reviewer with explicit vs.promise-ref stays on its own promise despite matching title on another promise", () => {
+  // Case A: p-own and p-other share the exact same title; reviewer explicitly names p-own.
+  const sSameTitle = status({
+    promises: [
+      promise("p-own", "Same title", { state: "in-progress" }),
+      promise("p-other", "Same title", { state: "in-progress" }),
+    ],
+  });
+  const vSameTitle = view([
+    {
+      lane: L("ui"),
+      members: [
+        member(agent("w-other", { labels: { profile: "Implement", feature: "Same title", "vs.promise-ref": "proposal:p-other" } })),
+        member(agent("r-own", { labels: { profile: "Review", feature: "Same title", "vs.promise-ref": "proposal:p-own" } }), { agentType: "review" }),
+      ],
+    },
+  ]);
+  const tlA = run(sSameTitle, [vSameTitle]);
+  assert.equal(tlA.shown.length, 2, `expected 2 separate promise rows, got ${tlA.shown.map(r => r.key).join(", ")}`);
+  const rowOwnA = tlA.shown.find(r => r.key === "promise:p-own");
+  const rowOtherA = tlA.shown.find(r => r.key === "promise:p-other");
+  assert.ok(rowOwnA && rowOtherA);
+  assert.deepEqual(rowOwnA.agentIds, ["r-own"]);
+  assert.deepEqual(rowOtherA.agentIds, ["w-other"]);
+
+  // Case B: p-own has a different title than the reviewer's labels.feature, which matches w-other on p-other.
+  const sDiffTitle = status({
+    promises: [
+      promise("p-own", "Own promise", { state: "in-progress" }),
+      promise("p-other", "Other promise", { state: "in-progress" }),
+    ],
+  });
+  const vDiffTitle = view([
+    {
+      lane: L("ui"),
+      members: [
+        member(agent("w-other", { labels: { profile: "Implement", feature: "Shared feature", "vs.promise-ref": "proposal:p-other" } })),
+        member(agent("r-own", { labels: { profile: "Review", feature: "Shared feature", "vs.promise-ref": "proposal:p-own" } }), { agentType: "review" }),
+      ],
+    },
+  ]);
+  const tlB = run(sDiffTitle, [vDiffTitle]);
+  assert.equal(tlB.shown.length, 2, `expected 2 separate rows, got ${tlB.shown.map(r => r.key).join(", ")}`);
+  const rowOwnB = tlB.shown.find(r => r.key === "promise:p-own");
+  assert.ok(rowOwnB, "reviewer stays on promise:p-own");
+  assert.deepEqual(rowOwnB.agentIds, ["r-own"]);
+});

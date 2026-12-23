@@ -9,7 +9,6 @@ import {
   formatEtHour,
   formatEtTime,
   HOUR_MS,
-  joinProviderNames,
   NO_GUESS_LABEL,
   plainOwnerReason,
   type FeatureAgentBadge,
@@ -18,6 +17,8 @@ import {
   type TimelineGap,
 } from "./featureTimelineTiming";
 import type { ComingRow, FeatureRow } from "./featureTimelineLogic";
+// @ts-expect-error The shared JS module has no declarations.
+import { PROVIDERS, familyLabel } from "../server/provider-registry.mjs";
 import { isInboxLoadedOnce, refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
 import type { InboxCard } from "./types";
 import { openAgent } from "./panes";
@@ -59,6 +60,7 @@ export type GanttRow = {
   estimate: FeatureRowTiming["estimate"];
   awaitingOwnerOk: boolean;
   isReadyToTry: boolean;
+  isIdle: boolean;
   reason: string | null;
   reasonCode: string | null;
   next: string | null;
@@ -87,6 +89,38 @@ function categoryOfFeature(row: FeatureRow, t: FeatureRowTiming | undefined): Ga
   return "waiting";
 }
 
+const FAMILY_BY_PROVIDER_LABEL = new Map<string, string>(
+  Object.values(PROVIDERS as Record<string, { label?: string; routeLabel?: string; family?: string }>)
+    .flatMap(p => [p.label, p.routeLabel]
+      .filter((s): s is string => typeof s === "string" && !!s.trim() && typeof p.family === "string" && !!p.family)
+      .map(s => [s.trim().toLowerCase(), p.family!] as const)),
+);
+
+/** Map recorded provider/display names to model family labels using server/provider-registry.mjs (no second name table). */
+export function ganttProviderName(raw: string): string {
+  const s = raw.trim();
+  if (!s) return "";
+  const k = s.toLowerCase();
+  const fromFamily = familyLabel(k) as string;
+  if (fromFamily && fromFamily.toLowerCase() !== k) return fromFamily;
+  const provFam = FAMILY_BY_PROVIDER_LABEL.get(k);
+  if (provFam) return familyLabel(provFam) as string;
+  return s;
+}
+
+/** Dedupe and join provider family names for Gantt copy ("Claude and Grok", "Claude and GPT"). */
+export function joinGanttProviderNames(names: readonly string[]): string {
+  const shown: string[] = [];
+  for (const raw of names) {
+    const label = ganttProviderName(raw);
+    if (label && !shown.includes(label)) shown.push(label);
+  }
+  if (!shown.length) return "";
+  if (shown.length === 1) return shown[0];
+  if (shown.length === 2) return `${shown[0]} and ${shown[1]}`;
+  return `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
+}
+
 function subLabelFor(cat: GanttCategory, opts: {
   isChecking?: boolean;
   providers: string[];
@@ -94,9 +128,10 @@ function subLabelFor(cat: GanttCategory, opts: {
   liveWord?: "Live since" | "Finished";
   awaitingOwnerOk?: boolean;
   isReadyToTry?: boolean;
+  isIdle?: boolean;
   frozenMs: number | null;
 }): string {
-  const prov = joinProviderNames(opts.providers);
+  const prov = joinGanttProviderNames(opts.providers);
   if (cat === "finished") {
     const word = opts.liveWord ?? "Finished";
     return opts.endedAt !== null ? `${word} ${formatEtTime(opts.endedAt)}` : word;
@@ -109,6 +144,7 @@ function subLabelFor(cat: GanttCategory, opts: {
     return opts.frozenMs !== null ? "Building, frozen" : "Stopped";
   }
   if (cat === "waiting") {
+    if (opts.isIdle) return "Idle, no running worker confirmed";
     return opts.isReadyToTry ? "Ready for you to try" : "Blocked, waiting on you";
   }
   return opts.awaitingOwnerOk ? "Planned, needs your OK" : "Planned";
@@ -139,7 +175,8 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
     const t = tMap[row.key];
     const cat = categoryOfFeature(row, t);
     const providers = t?.providers ?? [];
-    const isReadyToTry = cat === "waiting" && /ready for you to try/i.test(row.ask?.text ?? row.reason ?? "");
+    const isIdle = row.state === "idle" && cat === "waiting";
+    const isReadyToTry = cat === "waiting" && !isIdle && /ready for you to try/i.test(row.ask?.text ?? row.reason ?? "");
     out.push({
       key: row.key,
       name: row.name,
@@ -150,6 +187,7 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
         endedAt: t?.endedAt ?? null,
         awaitingOwnerOk: false,
         isReadyToTry,
+        isIdle,
         frozenMs: t?.frozenMs ?? null,
       }),
       startedAt: t?.startedAt ?? null,
@@ -163,6 +201,7 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
       estimate: t?.estimate ?? { bucket: null, samples: 0, medianMs: null, projectedEndMs: null, placedAfterMs: null, label: NO_GUESS_LABEL },
       awaitingOwnerOk: false,
       isReadyToTry,
+      isIdle,
       reason: row.reason,
       reasonCode: row.reasonCode,
       next: row.next,
@@ -200,6 +239,7 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
       estimate: t?.estimate ?? { bucket: null, samples: 0, medianMs: null, projectedEndMs: null, placedAfterMs: null, label: "" },
       awaitingOwnerOk: false,
       isReadyToTry: false,
+      isIdle: false,
       reason: null,
       reasonCode: null,
       next: null,
@@ -210,10 +250,10 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
     });
   }
 
-  // 2. Active / waiting / errored shown rows + quiet stopped/errored rows.
+  // 2. Active / waiting / errored shown rows + quiet stopped/errored/idle rows (e.g. an in-progress promise whose only linked worker is idle).
   for (const r of timeline.shown) pushFeature(r);
   for (const r of timeline.quiet) {
-    if (r.stopped || r.state === "errored" || r.state === "needs-owner") pushFeature(r);
+    if (r.stopped || r.state === "errored" || r.state === "needs-owner" || r.state === "idle") pushFeature(r);
   }
 
   // 3. Planned rows (coming + approved).
@@ -243,6 +283,7 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
       estimate: t?.estimate ?? { bucket: null, samples: 0, medianMs: null, projectedEndMs: null, placedAfterMs: null, label: NO_GUESS_LABEL },
       awaitingOwnerOk: c.awaitingOwnerOk,
       isReadyToTry: false,
+      isIdle: false,
       reason: null,
       reasonCode: null,
       next: null,
@@ -253,14 +294,17 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
     });
   }
 
-  // Place planned dependents directly below their blocker in the required order:
-  // finished; moving (each followed by its planned dependents); waiting on owner (each followed by its planned dependents);
-  // ready to try; frozen; remaining planned. Stable inside each group. A row appears once.
+  // Group blockers with their planned dependents so connector lines stay short and honest:
+  // finished; moving rows that hold up planned work (with waiting-on-owner/moving co-blockers pulled in right before each
+  // shared planned dependent, and planned dependents that need no owner OK first); remaining waiting-on-owner; ready to try;
+  // independent moving rows; frozen; idle; remaining planned. Stable inside each group. Every row appears once.
   const finishedGroup = out.filter(r => r.category === "finished");
   const movingGroup = out.filter(r => r.category === "moving");
-  const waitingOwnerGroup = out.filter(r => r.category === "waiting" && !r.isReadyToTry);
+  const waitingOwnerGroup = out.filter(r => r.category === "waiting" && !r.isReadyToTry && !r.isIdle);
   const readyToTryGroup = out.filter(r => r.category === "waiting" && r.isReadyToTry);
   const frozenGroup = out.filter(r => r.category === "frozen");
+  const idleGroup = out.filter(r => r.category === "waiting" && r.isIdle);
+  const activeBlockerByKey = new Map([...movingGroup, ...waitingOwnerGroup].map(r => [r.key, r]));
 
   const placed = new Set<string>();
   const ordered: GanttRow[] = [];
@@ -269,27 +313,46 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
     placed.add(row.key);
     ordered.push(row);
   };
-  const pushPlannedDependents = (parent: GanttRow) => {
-    for (const childKey of parent.holdsUp) {
-      const child = plannedMap.get(childKey);
-      if (child && !placed.has(childKey)) {
-        pushOnce(child);
-        pushPlannedDependents(child);
+  const plannedChildrenOf = (parent: GanttRow): GanttRow[] =>
+    parent.holdsUp
+      .map(k => plannedMap.get(k))
+      .filter((c): c is GanttRow => !!c && !placed.has(c.key))
+      .sort((a, b) => Number(a.awaitingOwnerOk) - Number(b.awaitingOwnerOk));
+  const pushPlannedDependents = (parent: GanttRow, pullCoBlockers: boolean) => {
+    for (const child of plannedChildrenOf(parent)) {
+      if (placed.has(child.key)) continue;
+      if (pullCoBlockers) {
+        for (const depKey of child.dependsOn) {
+          if (placed.has(depKey)) continue;
+          const co = activeBlockerByKey.get(depKey);
+          if (co) pushOnce(co);
+        }
       }
+      pushOnce(child);
+      pushPlannedDependents(child, pullCoBlockers);
     }
   };
 
   for (const r of finishedGroup) pushOnce(r);
   for (const r of movingGroup) {
+    if (!r.holdsUp.some(k => plannedMap.has(k))) continue;
     pushOnce(r);
-    pushPlannedDependents(r);
+    pushPlannedDependents(r, true);
   }
   for (const r of waitingOwnerGroup) {
     pushOnce(r);
-    pushPlannedDependents(r);
+    pushPlannedDependents(r, true);
   }
   for (const r of readyToTryGroup) pushOnce(r);
+  for (const r of movingGroup) {
+    pushOnce(r);
+    pushPlannedDependents(r, false);
+  }
   for (const r of frozenGroup) pushOnce(r);
+  for (const r of idleGroup) {
+    pushOnce(r);
+    pushPlannedDependents(r, false);
+  }
   for (const pr of plannedMap.values()) pushOnce(pr);
   return ordered;
 }
@@ -514,7 +577,7 @@ export function FeatureGantt({
     return {
       moving: allRows.filter(r => r.category === "moving").length,
       frozen: allRows.filter(r => r.category === "frozen").length,
-      waiting: allRows.filter(r => r.category === "waiting").length,
+      waiting: allRows.filter(r => r.category === "waiting" && !r.isIdle).length,
       planned: allRows.filter(r => r.category === "planned").length,
       finished: timing.finishedToday,
     };
@@ -642,6 +705,7 @@ export function FeatureGantt({
 
   const renderPrimaryAction = (row: GanttRow): ReactNode => {
     if (row.category === "waiting") {
+      if (row.isIdle) return null;
       if (row.isReadyToTry && onOpenTry) {
         return <button type="button" className="mock-b1" onClick={onOpenTry}>Try it</button>;
       }
@@ -785,7 +849,7 @@ export function FeatureGantt({
             {allRows.map((row, idx) => {
               const bar = barsByKey.get(row.key)!;
               const isSelected = selectedKey === row.key;
-              const isDim = filter !== null && row.category !== filter;
+              const isDim = filter !== null && (row.category !== filter || (filter === "waiting" && row.isIdle));
               const showWorkingPill = row.category === "moving"
                 && row.startedAt !== null
                 && row.estimate.medianMs !== null
@@ -814,6 +878,7 @@ export function FeatureGantt({
                   data-testid="fg-row"
                   data-feature={row.key}
                   data-cat={row.category}
+                  data-idle={row.isIdle || undefined}
                   data-dim={isDim || undefined}
                   aria-pressed={isSelected}
                   onClick={() => onSelect(isSelected ? null : row.key)}
@@ -844,6 +909,7 @@ export function FeatureGantt({
                       <span
                         className={bar.isStub ? "fg-bar-stub" : "fg-bar-solid"}
                         data-cat={row.category}
+                        data-idle={row.isIdle || undefined}
                         data-stub={bar.isStub || undefined}
                         style={{ left: `${bar.solidLeftPct}%`, width: `${bar.solidWidthPct}%` }}
                         aria-hidden="true"
@@ -854,6 +920,7 @@ export function FeatureGantt({
                       <span
                         className="fg-bar-dashed"
                         data-cat={row.category}
+                        data-idle={row.isIdle || undefined}
                         style={{ left: `${bar.dashedLeftPct}%`, width: `${bar.dashedWidthPct}%` }}
                         aria-hidden="true"
                       />
@@ -928,7 +995,7 @@ export function FeatureGantt({
                 <dd>
                   {selected.dependsOn.length > 0
                     ? selected.dependsOn.map(k => rowByKey.get(k)?.name ?? k).join(", ")
-                    : selected.category === "waiting" && !selected.isReadyToTry
+                    : selected.category === "waiting" && !selected.isReadyToTry && !selected.isIdle
                       ? "You"
                       : "Nothing"}
                 </dd>
@@ -966,7 +1033,7 @@ export function FeatureGantt({
                     {selected.providers.length > 0 && (
                       <>
                         <dt>Providers</dt>
-                        <dd>{joinProviderNames(selected.providers)}</dd>
+                        <dd>{joinGanttProviderNames(selected.providers)}</dd>
                       </>
                     )}
                     {selected.next && (

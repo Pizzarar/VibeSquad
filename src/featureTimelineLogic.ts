@@ -267,6 +267,42 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     }
   }
 
+  // Recorded work <-> promise links from p.workIds (server-scoped to revision) and revision-compatible w.promiseRef.
+  type WorkMeta = SchedulerWork & {
+    authRevision?: number | string | null;
+    staleAuthRevision?: number | string | null;
+    supersession?: { type?: string; revision?: number | string | null; ts?: string } | null;
+    supersedes?: string | null;
+    supersededBy?: string | null;
+  };
+  const parseRev = (v: unknown): number | null => {
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string" && /^\d+$/.test(v.trim())) return Number(v.trim());
+    return null;
+  };
+  const promiseIdsOfWork = new Map<string, Set<string>>();
+  for (const p of promiseById.values()) {
+    const pid = low(clean(p.proposalId));
+    for (const wid of p.workIds ?? []) {
+      const k = low(clean(wid));
+      if (!k) continue;
+      const set = promiseIdsOfWork.get(k) ?? new Set<string>();
+      set.add(pid);
+      promiseIdsOfWork.set(k, set);
+    }
+  }
+  const workPromiseIds = (w: SchedulerWork): string[] => {
+    const out = new Set<string>(promiseIdsOfWork.get(low(w.workId)) ?? []);
+    const ref = low(clean(w.promiseRef).replace(/^proposal:/i, ""));
+    if (ref && promiseById.has(ref)) {
+      const p = promiseById.get(ref)!;
+      const wRev = parseRev((w as WorkMeta).authRevision);
+      const pRev = parseRev(p.revision);
+      if (wRev === null || pRev === null || wRev === pRev) out.add(ref);
+    }
+    return [...out];
+  };
+
   const accs = new Map<string, Acc>();
   const acc = (key: string, lane: string): Acc => {
     let a = accs.get(key);
@@ -275,6 +311,12 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     return a;
   };
   const addAgent = (a: Acc, id: string) => { if (!a.agentIds.includes(id)) a.agentIds.push(id); };
+  const workKeysByPromise = new Map<string, string[]>();
+  const recordWorkPromise = (pid: string, key: string) => {
+    const list = workKeysByPromise.get(pid) ?? [];
+    if (!list.includes(key)) list.push(key);
+    workKeysByPromise.set(pid, list);
+  };
 
   // 1. Scheduler work that is running or blocked (finished work is only counted).
   const boardItems: BoardItem[] = board.lanes.filter(l => !l.hidden).flatMap(l => [...l.active, ...l.blocked]);
@@ -285,6 +327,13 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       if (!w) continue;
       const a = acc(`work:${w.workId}`, item.lane === "_nolane" ? "" : item.lane);
       a.ids.add(low(w.workId));
+      // Link non-stopped scheduler work rows to their recorded promise(s) so hand-started workers share one row.
+      if (item.bucket === "active" || item.stopped !== true) {
+        for (const pid of workPromiseIds(w)) {
+          a.ids.add(`promise:${pid}`);
+          recordWorkPromise(pid, a.key);
+        }
+      }
       const own = shortTitle(w.nextAction ?? "") ? featureName(clean(w.nextAction).replace(/[.!?]+$/, "")) : "";
       if (own) a.cands.push({ rank: "work", text: own });
       const pt = promiseTitle(w); if (pt) a.cands.push({ rank: "promise", text: pt });
@@ -349,8 +398,13 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   };
   const promiseKeyOf = (proposalId: string): string => {
     const id = low(clean(proposalId));
-    const existing = accs.get(`work:promise:${id}`) ?? [...accs.values()].find(a => a.ids.has(`promise:${id}`));
-    return existing ? existing.key : `promise:${id}`;
+    const direct = accs.get(`work:promise:${id}`);
+    if (direct) return direct.key;
+    const workMatches = workKeysByPromise.get(id);
+    if (workMatches?.length === 1) return workMatches[0];
+    if (workMatches && workMatches.length > 1) return `promise:${id}`;
+    const byId = [...accs.values()].filter(a => a.ids.has(`promise:${id}`));
+    return byId.length === 1 ? byId[0].key : `promise:${id}`;
   };
   const seedPromise = (a: Acc, p: PromiseEntry) => {
     const pid = `promise:${low(clean(p.proposalId))}`;
@@ -383,9 +437,17 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   };
   // A managed worktree's writers' rows and explicit feature rows. A reviewer or helper joins its writer's row when the feature or worktree
   // writers all name one row; writers on different rows leave it on its own worktree/promise row rather than guess.
+  // Explicit vs.promise-ref on a reviewer beats title matching against a different promise.
   const writerRowsOfWt = new Map<string, Set<string>>();
   const unnamedWritersOfWt = new Map<string, number>();
   const writerRowsByFeature = new Map<string, Set<string>>();
+  const writerRowsByPromiseAndFeature = new Map<string, Set<string>>();
+  const addPromiseFeatureRow = (pid: string, feat: string, key: string) => {
+    const pk = `${pid}\0${feat}`;
+    const set = writerRowsByPromiseAndFeature.get(pk) ?? new Set<string>();
+    set.add(key);
+    writerRowsByPromiseAndFeature.set(pk, set);
+  };
   for (const m of roster) {
     if (!isWriter(m)) continue;
     const key = ownTarget(m);
@@ -394,6 +456,12 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       const fset = writerRowsByFeature.get(feat) ?? new Set<string>();
       fset.add(key);
       writerRowsByFeature.set(feat, fset);
+      const mp = promiseOfAgent(m);
+      if (mp) addPromiseFeatureRow(low(clean(mp.proposalId)), feat, key);
+      if (key.startsWith("work:")) {
+        const w = workById.get(key.slice(5));
+        if (w) for (const pid of workPromiseIds(w)) addPromiseFeatureRow(pid, feat, key);
+      }
     }
     const wt = wtOf(m);
     if (!wt) continue;
@@ -401,12 +469,22 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     else unnamedWritersOfWt.set(wt.unit, (unnamedWritersOfWt.get(wt.unit) ?? 0) + 1);
   }
   const targetOf = (m: Member & { lane: string }): string => {
+    const named = workKeyOfAgent.get(m.agent.id);
+    if (named) return named;
     const feat = featureOf(m);
-    if (!isWriter(m) && feat) {
-      const named = workKeyOfAgent.get(m.agent.id);
-      if (named) return named;
-      const byFeat = writerRowsByFeature.get(feat);
-      if (byFeat?.size === 1) return [...byFeat][0];
+    if (!isWriter(m)) {
+      const p = promiseOfAgent(m);
+      if (p) {
+        if (feat && !featMatchesPromise(feat, p)) {
+          const samePromFeat = writerRowsByPromiseAndFeature.get(`${low(clean(p.proposalId))}\0${feat}`);
+          if (samePromFeat?.size === 1) return [...samePromFeat][0];
+        }
+        return promiseKeyOf(p.proposalId);
+      }
+      if (feat) {
+        const byFeat = writerRowsByFeature.get(feat);
+        if (byFeat?.size === 1) return [...byFeat][0];
+      }
     }
     const own = ownTarget(m);
     if (own) return own;
@@ -533,18 +611,56 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       hasOneTapAction: errors.length > 0, id: a.key,
     } as FeatureRow & { _lane: string });
   }
-  // An old recorded promise-authorization refusal (PROMISE_UNAUTHORIZED / PROMISE_STALE) must not read as frozen once a worker is
-  // running for that feature or promise. Truly stopped features and non-promise refusals stay untouched.
+  // An old recorded promise-authorization refusal (PROMISE_UNAUTHORIZED / PROMISE_STALE) is suppressed ONLY when a recorded
+  // successor supersedes that exact work id or promise revision — never by matching titles.
   const PROMISE_REFUSAL_CODES = new Set(["PROMISE_UNAUTHORIZED", "PROMISE_STALE"]);
-  const runningNames = new Set(rows.filter(r => r.state === "running").map(r => norm(r.name)));
+  const runningWorkRows = rows.filter(r => r.state === "running" && r.key.startsWith("work:"));
+  const runningWorkIdSet = new Set(runningWorkRows.map(r => low(r.key.slice(5))));
+  const runningByPromise = new Map<string, { work: WorkMeta[]; hasRunningPromiseRow: boolean }>();
+  const ensureRunningPromise = (pid: string) => {
+    let entry = runningByPromise.get(pid);
+    if (!entry) { entry = { work: [], hasRunningPromiseRow: false }; runningByPromise.set(pid, entry); }
+    return entry;
+  };
   for (const r of rows) {
-    if (r.state === "running" && r.key.startsWith("promise:")) runningPromiseIds.add(low(r.key.slice(8)));
+    if (r.state !== "running") continue;
+    if (r.key.startsWith("promise:")) {
+      const pid = low(r.key.slice(8));
+      runningPromiseIds.add(pid);
+      ensureRunningPromise(pid).hasRunningPromiseRow = true;
+    } else if (r.key.startsWith("work:")) {
+      const w2 = workById.get(r.key.slice(5)) as WorkMeta | undefined;
+      if (w2) for (const pid of workPromiseIds(w2)) ensureRunningPromise(pid).work.push(w2);
+    }
   }
   const activeRows = rows.filter(r => {
     if (!r.stopped || r.state !== "errored" || !r.reasonCode || !PROMISE_REFUSAL_CODES.has(r.reasonCode)) return true;
-    const wRef = r.key.startsWith("work:") ? low(clean(workById.get(r.key.slice(5))?.promiseRef).replace(/^proposal:/i, "")) : "";
-    if (wRef && runningPromiseIds.has(wRef)) return false;
-    if (runningNames.has(norm(r.name))) return false;
+    if (!r.key.startsWith("work:")) return true;
+    const wRec = workById.get(r.key.slice(5)) as WorkMeta | undefined;
+    if (!wRec) return true;
+    // Direct work-id supersession.
+    const supBy = low(clean(wRec.supersededBy));
+    if (supBy && runningWorkIdSet.has(supBy)) return false;
+    if (runningWorkRows.some(rr => sameStr((workById.get(rr.key.slice(5)) as WorkMeta | undefined)?.supersedes, wRec.workId))) return false;
+    // Promise-ref + revision / authorization supersession (never title matching).
+    const wRef = low(clean(wRec.promiseRef).replace(/^proposal:/i, ""));
+    if (!wRef) return true;
+    const succ = runningByPromise.get(wRef);
+    if (!succ) return true;
+    const p = promiseById.get(wRef);
+    const oldRev = parseRev(wRec.authRevision) ?? parseRev(wRec.staleAuthRevision);
+    if (oldRev !== null) {
+      if (succ.work.some(w2 => { const nr = parseRev(w2.authRevision); return nr !== null && nr > oldRev; })) return false;
+      const pRev = parseRev(p?.revision);
+      if (succ.hasRunningPromiseRow && pRev !== null && pRev > oldRev) return false;
+      return true;
+    }
+    // No old authRevision recorded: suppress only if a recorded newer authorized successor exists.
+    if (wRec.supersession) return false;
+    if (succ.work.some(w2 => parseRev(w2.authRevision) !== null)) return false;
+    const retTs = Date.parse(clean(wRec.retired?.ts));
+    const authTs = Date.parse(clean(p?.authorizedAt));
+    if (Number.isFinite(retTs) && Number.isFinite(authTs) && authTs > retTs) return false;
     return true;
   });
 

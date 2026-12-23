@@ -347,75 +347,117 @@ test("shared vs.promise-ref keeps distinct explicit labels.feature on their own 
   assert.deepEqual([...header.agentIds].sort(), ["b1", "r1", "r2"]);
 });
 
-test("running feature is not frozen by an old recorded promise refusal, while a truly stopped feature still reads frozen", () => {
+test("H2: promise refusal is suppressed only by a recorded successor or newer revision, never by title match", () => {
   const now = etWallTimeToUtcMs(2026, 12, 22, 22, 0, 0);
+  const tOld = new Date(now - 3600_000).toISOString();
+  const tNew = new Date(now - 600_000).toISOString();
   const views = [
     makeView([
       {
-        id: "ui",
-        name: "UI",
+        id: "lane-a",
+        name: "Lane A",
         members: [
-          { kind: "worker", agentType: "implement", agent: { id: "w-run", status: "running", provider: "claude", updatedAt: new Date(now - 60_000).toISOString(), labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", feature: "Feature-based Timeline", "vs.promise-ref": "proposal:prop-live" } } },
-          { kind: "worker", agentType: "implement", agent: { id: "w-other", status: "running", provider: "gemini", updatedAt: new Date(now - 60_000).toISOString(), labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", feature: "Different label", "vs.promise-ref": "proposal:prop-ref" } } },
+          { kind: "worker", agentType: "implement", agent: { id: "w-run", status: "running", provider: "claude", updatedAt: new Date(now - 60_000).toISOString(), labels: { team: "vibesquad", lane: "lane-a", role: "worker", profile: "Implement", feature: "Same title" } } },
+          { kind: "worker", agentType: "implement", agent: { id: "w-rev2", status: "running", provider: "gemini", updatedAt: new Date(now - 60_000).toISOString(), labels: { team: "vibesquad", lane: "lane-a", role: "worker", profile: "Implement", "vs.promise-ref": "proposal:prop-ref" } } },
+          { kind: "worker", agentType: "implement", agent: { id: "w-same-rev", status: "running", provider: "gemini", updatedAt: new Date(now - 60_000).toISOString(), labels: { team: "vibesquad", lane: "lane-a", role: "worker", profile: "Implement", "vs.promise-ref": "proposal:prop-same" } } },
         ],
       },
+      { id: "lane-b", name: "Lane B", members: [] },
     ]),
   ];
   const status = {
     projects: { vibesquad: { waveNumber: 4 } },
     promises: [
-      { project: "vibesquad", lane: "ui", proposalId: "prop-live", title: "Live timeline promise", state: "awaiting-start", workIds: [] },
-      { project: "vibesquad", lane: "ui", proposalId: "prop-ref", title: "Ref-matched promise", state: "awaiting-start", workIds: [] },
+      { project: "vibesquad", lane: "lane-a", proposalId: "prop-ref", title: "Ref-matched promise", revision: 2, state: "in-progress", workIds: [] },
+      { project: "vibesquad", lane: "lane-a", proposalId: "prop-same", title: "Same rev promise", revision: 1, state: "in-progress", workIds: [] },
     ],
     work: [
       {
-        workId: "wrk_old_102de1",
+        workId: "wrk_title_only",
         project: "vibesquad",
-        lane: "ui",
+        lane: "lane-b",
         state: "parked",
         promiseRef: null,
-        nextAction: "Feature-based Timeline (features and work state, lanes as plumbing) per Desk mock: old parked wave unit before promise approval",
-        parkedAt: new Date(now - 3600_000).toISOString(),
-        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: new Date(now - 3600_000).toISOString() },
+        nextAction: "Same title",
+        parkedAt: tOld,
+        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: tOld },
       },
       {
-        workId: "w-old-ref",
+        workId: "w-old-rev",
         project: "vibesquad",
-        lane: "ui",
+        lane: "lane-a",
         state: "parked",
         promiseRef: "proposal:prop-ref",
-        nextAction: "Old unauthorized wave unit",
-        parkedAt: new Date(now - 3600_000).toISOString(),
-        retired: { outcome: "needs-owner", reason: "PROMISE_STALE", ts: new Date(now - 3600_000).toISOString() },
+        authRevision: 1,
+        nextAction: "Old rev 1 wave unit",
+        parkedAt: tOld,
+        retired: { outcome: "needs-owner", reason: "PROMISE_STALE", ts: tOld },
+      },
+      {
+        workId: "w-same-rev-stopped",
+        project: "vibesquad",
+        lane: "lane-a",
+        state: "parked",
+        promiseRef: "proposal:prop-same",
+        authRevision: 1,
+        nextAction: "Same rev 1 stopped unit",
+        parkedAt: tOld,
+        retired: { outcome: "needs-owner", reason: "PROMISE_STALE", ts: tOld },
+      },
+      {
+        workId: "w-sup-old",
+        project: "vibesquad",
+        lane: "lane-b",
+        state: "parked",
+        promiseRef: null,
+        nextAction: "Superseded explicitly",
+        parkedAt: tOld,
+        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: tOld },
+      },
+      {
+        workId: "w-sup-new",
+        project: "vibesquad",
+        lane: "lane-b",
+        state: "active",
+        supersedes: "w-sup-old",
+        nextAction: "Explicit successor",
+        dispatch: { attempts: [{ agentId: "w-run", ts: tNew }] },
       },
       {
         workId: "w-truly-stopped",
         project: "vibesquad",
-        lane: "ui",
+        lane: "lane-b",
         state: "parked",
         promiseRef: null,
         nextAction: "Billing export",
-        parkedAt: new Date(now - 3600_000).toISOString(),
-        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: new Date(now - 3600_000).toISOString() },
+        parkedAt: tOld,
+        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: tOld },
       },
       {
         workId: "w-retry-cap",
         project: "vibesquad",
-        lane: "ui",
+        lane: "lane-b",
         state: "parked",
         promiseRef: null,
-        nextAction: "Feature-based Timeline retry cap",
-        parkedAt: new Date(now - 3600_000).toISOString(),
-        retired: { outcome: "needs-owner", reason: "RETRY_CAP", ts: new Date(now - 3600_000).toISOString() },
+        nextAction: "Same title retry cap",
+        parkedAt: tOld,
+        retired: { outcome: "needs-owner", reason: "RETRY_CAP", ts: tOld },
       },
     ],
   };
 
   const timing = buildFeatureTimelineTiming({ status, projectId: "vibesquad", pending: [], views, now });
   const quietIds = timing.timeline.quiet.map(r => r.key);
-  assert.equal(quietIds.includes("work:wrk_old_102de1"), false, "old name-matched PROMISE_UNAUTHORIZED must not show frozen");
-  assert.equal(quietIds.includes("work:w-old-ref"), false, "old promiseRef-matched PROMISE_STALE must not show frozen");
+  assert.equal(quietIds.includes("work:wrk_title_only"), true, "title-only match in another lane must NOT hide stopped PROMISE_UNAUTHORIZED");
+  assert.equal(quietIds.includes("work:w-same-rev-stopped"), true, "same revision must NOT suppress PROMISE_STALE");
+  assert.equal(quietIds.includes("work:w-old-rev"), false, "newer revision running promise supersedes old rev 1 PROMISE_STALE");
+  assert.equal(quietIds.includes("work:w-sup-old"), false, "explicit supersedes work id hides old PROMISE_UNAUTHORIZED");
   assert.equal(quietIds.includes("work:w-truly-stopped"), true, "truly stopped feature must stay frozen");
   assert.equal(quietIds.includes("work:w-retry-cap"), true, "non-promise refusal must stay frozen");
-  assert.deepEqual(timing.gaps.map(g => g.refId).sort(), ["work:w-retry-cap", "work:w-truly-stopped"]);
+  assert.deepEqual(timing.gaps.map(g => g.refId).sort(), [
+    "work:w-retry-cap",
+    "work:w-same-rev-stopped",
+    "work:w-truly-stopped",
+    "work:wrk_title_only",
+  ]);
 });
