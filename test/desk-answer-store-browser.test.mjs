@@ -317,20 +317,21 @@ test("classic shell (no vs.shell=v2): send, go Home in the countdown, the dock s
 
 const LONG_ASK = "Name the overview tab, the credits line, and the release order for the whole weekend so nothing is misread by anybody who skims the list?";
 for (const width of [1440, 1920]) {
-  test(`a long ask's jump row keeps its Answer button inside the card @${width}`, { skip, timeout: 120_000 }, async t => {
+  test(`a long ask keeps its text, reply box and action button inside the One Decide card @${width}`, { skip, timeout: 120_000 }, async t => {
     await visit(t, [yn("j1", "Ship the desk change tonight?"), ask("j2", LONG_ASK), yn("j3", "Keep the old rail link?")], async page => {
-      await page.getByRole("button", { name: /Direction queue/ }).first().click();
-      const row = page.getByTestId("boring-decision-compact-j2");
-      await row.waitFor({ timeout: 8000 });
-      await row.scrollIntoViewIfNeeded();
-      const m = await row.evaluate(card => {
-        const c = card.getBoundingClientRect(), b = card.querySelector('[data-testid="boring-decision-jump-j2"]').getBoundingClientRect(), a = card.querySelector(".boring-decision-ask");
+      const card = page.getByTestId("boring-decision-card-j2");
+      await card.waitFor({ timeout: 8000 });
+      await card.scrollIntoViewIfNeeded();
+      const m = await card.evaluate(el => {
+        const c = el.getBoundingClientRect();
+        const b = el.querySelector('[data-testid="boring-decision-dismiss-j2"]').getBoundingClientRect();
+        const a = el.querySelector(".boring-decision-ask");
         return { c: c.toJSON(), b: b.toJSON(), askW: a.getBoundingClientRect().width, clipped: a.scrollWidth > a.clientWidth };
       });
-      assert.ok(m.b.left >= m.c.left - 0.5 && m.b.right <= m.c.right + 0.5 && m.b.width > 0, `the jump button ${JSON.stringify(m.b)} stays in the card ${JSON.stringify(m.c)}`);
+      assert.ok(m.b.left >= m.c.left - 0.5 && m.b.right <= m.c.right + 0.5 && m.b.width > 0, `the action button ${JSON.stringify(m.b)} stays in the card ${JSON.stringify(m.c)}`);
       assert.ok(m.askW <= m.c.width + 0.5, `the ask (${m.askW}px) fits the card (${m.c.width}px)`);
-      assert.ok(await page.getByTestId("boring-decision-jump-j2").isVisible());
-      // UX minor 3: the column's reply box for the same ask is wide enough to read (Dismiss wraps under it).
+      assert.ok(await page.getByTestId("boring-decision-dismiss-j2").isVisible());
+      // UX minor 3: the reply box for the same ask is wide enough to read (Dismiss wraps under it if tight).
       const box = page.locator('[data-testid="boring-decision-input-j2"]:visible').first();
       const bw = await box.evaluate(e => ({ w: e.getBoundingClientRect().width, row: e.parentElement.getBoundingClientRect().width }));
       assert.ok(bw.w >= Math.min(150, bw.row - 1), `the reply box is ${bw.w}px in a ${bw.row}px row`);

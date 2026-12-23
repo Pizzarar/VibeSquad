@@ -656,14 +656,19 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
             renderConfirm: (label, onApply, onCancel) => <PhoneActionConfirmation title={`Approve ${label}`} label="Confirm approval"
               disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
           } : null}>
-            <div key="decide" style={{ display: activeTab === "Needs" ? "flex" : "none", flexDirection: "column" }}>
-              {shellV2 ? (!attention.canDecide
-                ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
-                : <BoringDecisionDesk views={views} scope={direction.scope} now={attention.now} slideConfirm={vibe === "boring"} />)
-                : <PhoneOwnerActions slideConfirm={vibe === "boring"} showAllDecisions={false}
-                    views={views} onWaiverAvailability={setHasWaivers}
-                    teamIds={teamIds} nameOf={teamName} />}
-            </div>
+            {shellV2 ? (activeTab === "Needs" && (
+              <div key="decide" style={{ display: "flex", flexDirection: "column" }}>
+                {!attention.canDecide
+                  ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
+                  : <BoringDecisionDesk views={views} scope={direction.scope} now={attention.now} slideConfirm={vibe === "boring"} />}
+              </div>
+            )) : (
+              <div key="decide" style={{ display: activeTab === "Needs" ? "flex" : "none", flexDirection: "column" }}>
+                <PhoneOwnerActions slideConfirm={vibe === "boring"} showAllDecisions={false}
+                  views={views} onWaiverAvailability={setHasWaivers}
+                  teamIds={teamIds} nameOf={teamName} />
+              </div>
+            )}
             {shellV2 && <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>{body}</div>}
             {!shellV2 && shown !== "decide" && body}
           </PhoneProposalApprovalContext.Provider>
