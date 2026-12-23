@@ -950,7 +950,9 @@ function triageInboxCardsWith(update, body, rootDir) {
       card.updatedAt = now;
       // idea-481: an explicit park (triage --park / --set-status parked) is distinguishable from a new card's
       // default "parked": stamp parkedAt so the idle nudger skips it. Re-triaging away from parked clears it.
-      if (patch.status === "parked") card.parkedAt = now;
+      // Unpark is status "parked" with parkedAt null: back to a plain new card, without accepting it.
+      if (patch.status === "parked" && patch.parkedAt === null) delete card.parkedAt;
+      else if (patch.status === "parked") card.parkedAt = now;
       else if (patch.status !== undefined && patch.status !== null) delete card.parkedAt;
       // Like parkedAt: the 14-day usage-review block counts from the hand-off, not from older delivery stamps.
       if (patch.status === "handed-off" && !patch.handedOffAt) card.handedOffAt = now;
