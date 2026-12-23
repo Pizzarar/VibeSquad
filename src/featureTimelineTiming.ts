@@ -9,21 +9,26 @@
 // - "this week": projectedEndMs >= next midnight ET AND projectedEndMs < Monday 00:00:00 ET following `now`'s ET date.
 //   Edge: weeks run Monday 00:00 ET through Sunday 23:59:59.999 ET; on Sunday, "this week" ends at that night's midnight ET.
 // - "longer than usual": row already started and (now - startedAt) > median start-to-landed time of its kind.
-// - null: fewer than MIN_ESTIMATE_SAMPLES (5) finished samples of the same kind, no kind, or projectedEndMs >= next Monday 00:00 ET.
+// - null: fewer than MIN_ESTIMATE_SAMPLES (5) finished samples of the same kind, no kind, row inside a dependency cycle,
+//   planned row waiting on a dependency with no known end/estimate, or projectedEndMs >= next Monday 00:00 ET.
 // - Planned features with no startedAt use the full median, anchored at max(now, latest known dependency projectedEndMs/endedAt).
 //
 // DST note: Spring-forward (2nd Sunday in March, 23h day) and fall-back (1st Sunday in November, 25h day) are handled via
 // Intl.DateTimeFormat("en-US", { timeZone: "America/New_York" }) with two-step UTC offset refinement in etWallTimeToUtcMs().
 
-import { BORING_STALL_SECONDS } from "./boringHeaderStrip.ts";
+import type { PaseoAgent } from "./agentTypes";
+import { stalledReason } from "./attentionItems.ts";
+import { BORING_NEEDS_YOU_STALL_SECONDS } from "./boringHeaderStrip.ts";
 import { buildFeatureTimeline, type FeatureTimeline, type FeatureTimelineInput } from "./featureTimelineLogic.ts";
 import type { SchedulerPromise, SchedulerWork } from "./shellV2Logic.ts";
 import type { TeamView } from "./teams.ts";
 
 export const ET_TIME_ZONE = "America/New_York";
 export const HOUR_MS = 3_600_000;
+export const HISTORY_SAMPLE_WINDOW_MS = 14 * 24 * HOUR_MS;
 export const MIN_ESTIMATE_SAMPLES = 5;
-export const STALL_THRESHOLD_MS = BORING_STALL_SECONDS * 1_000;
+export const STALL_THRESHOLD_MS = BORING_NEEDS_YOU_STALL_SECONDS * 1_000;
+export const NO_GUESS_LABEL = "no guess yet";
 
 export type EstimateBucket = "under an hour" | "tonight" | "this week" | "longer than usual" | null;
 
@@ -36,6 +41,23 @@ export type FeatureEstimate = {
   projectedEndMs: number | null;
   /** Planned rows placed after a dependency expose the anchor timestamp they start from. */
   placedAfterMs: number | null;
+  /** Human-readable estimate label for the row, including "no guess yet" when unknown. */
+  label: string;
+};
+
+export type TimelineHistoryUnit = {
+  unit: string;
+  feature: string | null;
+  kind: string | null;
+  writerStartAt: number | null;
+  lastEventAt: number | null;
+  landedAt: number | null;
+  landedSha: string | null;
+};
+
+export type TimelineHistory = {
+  generatedAt: number;
+  units: TimelineHistoryUnit[];
 };
 
 export type FeatureRowTiming = {
@@ -47,7 +69,7 @@ export type FeatureRowTiming = {
   endedAt: number | null;
   /** Latest recorded sign of life (epoch ms) from work, publish, retired, checkpoint, dispatch, agent activity, or tool start. */
   lastSignAt: number | null;
-  /** Milliseconds since lastSignAt when the row is errored or stalled past STALL_THRESHOLD_MS; otherwise null. */
+  /** Milliseconds since lastSignAt when the row is errored or an agent triggers stalledReason; otherwise null. */
   frozenMs: number | null;
   estimate: FeatureEstimate;
   /** Direct resolved feature keys this row depends on (no self-links, no missing targets, deduped). */
@@ -80,6 +102,8 @@ export type FeatureTimelineTimingInput = FeatureTimelineInput & {
   hits?: readonly TimelineHitLike[];
   /** Optional count of unplaced/parked ideas (from IdeaInbox) for row-12 gap detection. */
   unplacedIdeas?: number;
+  /** Optional unit-level history feed (epoch ms). Missing or empty behaves identically to omitting it. */
+  history?: TimelineHistory | null;
 };
 
 export type FeatureTimelineTiming = {
@@ -102,10 +126,13 @@ const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const low = (v: string): string => v.toLowerCase();
 const sameStr = (a?: string | null, b?: string | null) =>
   typeof a === "string" && typeof b === "string" && low(a) === low(b);
-const norm = (s: string) => low(s).replace(/[^a-z0-9]+/g, " ").trim();
+
+function validEpochMs(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
 
 function parseMs(value: unknown): number | null {
-  if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : null;
+  if (typeof value === "number") return validEpochMs(value);
   if (typeof value !== "string" || !value.trim()) return null;
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : null;
@@ -269,29 +296,61 @@ function depList(value: unknown): string[] {
   return [...new Set(value.filter((d): d is string => typeof d === "string" && !!d.trim()).map(d => d.trim()))];
 }
 
-function hasActiveRetry(w: SchedulerWork | undefined): boolean {
-  const attempts = w?.dispatch?.attempts;
-  if (!Array.isArray(attempts) || !attempts.length) return false;
-  return attempts.some(a => {
-    const outcome = clean(a?.outcome).toLowerCase();
-    return outcome === "" || outcome === "pending" || outcome === "running";
-  });
+function isAgentLive(agent: PaseoAgent | undefined): boolean {
+  if (!agent || agent.archived || agent.archivedAt) return false;
+  return agent.status === "running" || agent.status === "initializing";
 }
 
-function collectAgentTimestamps(views: readonly TeamView[], projectId: string): Map<string, number> {
-  const map = new Map<string, number>();
+/**
+ * In server/studio-scheduler.mjs, attempts have no "pending"/"running" outcome: an attempt starts with
+ * no `outcome` and gains `agentId` after spawn, while `dispatch.status` can become "needs-owner" with
+ * `outcome` still empty. An empty outcome alone is never proof of an active retry.
+ */
+function hasActiveRetry(w: SchedulerWork | undefined, rosterById: Map<string, PaseoAgent>): boolean {
+  if (!w?.dispatch || w.dispatch.status === "needs-owner") return false;
+  const attempts = w.dispatch.attempts;
+  if (!Array.isArray(attempts) || !attempts.length) return false;
+  const last = attempts.at(-1);
+  if (!last || clean(last.outcome) !== "") return false;
+  const agentId = clean(last.agentId);
+  if (!agentId) return false;
+  return isAgentLive(rosterById.get(agentId));
+}
+
+function collectRoster(views: readonly TeamView[], projectId: string): {
+  rosterById: Map<string, PaseoAgent>;
+  agentLastSign: Map<string, number>;
+} {
+  const rosterById = new Map<string, PaseoAgent>();
+  const agentLastSign = new Map<string, number>();
   const view = views.find(v => sameStr(v.team.id, projectId));
-  if (!view) return map;
+  if (!view) return { rosterById, agentLastSign };
   for (const lane of view.lanes ?? []) {
     for (const m of lane.members ?? []) {
-      const a = m.agent as { id?: string; updatedAt?: string; lastActivityAt?: string | null; lastUserMessageAt?: string; openToolSince?: number | null };
+      const a = m.agent as PaseoAgent & { lastActivityAt?: string | null };
       if (!a?.id) continue;
+      rosterById.set(a.id, a);
       const candidates = [parseMs(a.lastActivityAt), parseMs(a.updatedAt), parseMs(a.lastUserMessageAt), parseMs(a.openToolSince)]
         .filter((x): x is number => x !== null);
-      if (candidates.length) map.set(a.id, Math.max(...candidates));
+      if (candidates.length) agentLastSign.set(a.id, Math.max(...candidates));
     }
   }
-  return map;
+  return { rosterById, agentLastSign };
+}
+
+function exactUnitIdsForRow(key: string, work?: SchedulerWork): Set<string> {
+  const ids = new Set<string>();
+  const add = (raw: string | undefined | null) => {
+    const t = clean(raw);
+    if (t) ids.add(low(t));
+  };
+  add(key);
+  if (key.startsWith("work:")) add(key.slice(5));
+  else if (key.startsWith("unit:")) add(key.slice(5));
+  else if (key.startsWith("promise:")) add(key.slice(8));
+  else if (key.startsWith("next:") || key.startsWith("proposal:")) add(key.split(":").slice(2).join(":"));
+  add(work?.workId);
+  return ids;
 }
 
 function promiseDeps(p: SchedulerPromise): string[] {
@@ -309,7 +368,10 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   const projectPromises = (status?.promises ?? []).filter(p => sameStr(p.project, projectId));
   const promiseById = new Map<string, SchedulerPromise>(projectPromises.map(p => [low(p.proposalId), p]));
   const pendingById = new Map(pending.filter(r => sameStr(r.teamId, projectId)).map(r => [low(r.proposal.id), r]));
-  const agentLastSign = collectAgentTimestamps(views, projectId);
+  const { rosterById, agentLastSign } = collectRoster(views, projectId);
+  const historyUnits = Array.isArray(input.history?.units) ? input.history.units : [];
+  const hasHistory = historyUnits.length > 0;
+  const sampleWindowStartMs = now - HISTORY_SAMPLE_WINDOW_MS;
 
   // Collect unit dependsOn from laneNext (keyed "<project>/<lane>").
   const unitDeps = new Map<string, string[]>();
@@ -334,11 +396,6 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const endedAt = workEndedAt(w);
     const lastSignAt = workLastSignAt(w);
     const kind = workKind(w);
-    if (kind && startedAt !== null && endedAt !== null && endedAt >= startedAt) {
-      const list = durationsByKind.get(kind) ?? [];
-      list.push(endedAt - startedAt);
-      durationsByKind.set(kind, list);
-    }
     finishedKeys.push({ key: `work:${w.workId}`, endedAt, startedAt, lastSignAt, kind });
   }
 
@@ -350,6 +407,45 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     finishedKeys.push({ key: `promise:${p.proposalId}`, endedAt, startedAt: null, lastSignAt: endedAt, kind });
   }
 
+  let finishedTodayKeys: string[];
+  if (hasHistory) {
+    // History samples: valid writerStartAt + landedAt, landedAt strictly after writerStartAt,
+    // landed within the last 14 days (and not after now), grouped by normalized kind.
+    for (const u of historyUnits) {
+      const kind = clean(u?.kind).toLowerCase();
+      const start = validEpochMs(u?.writerStartAt);
+      const end = validEpochMs(u?.landedAt);
+      if (!kind || start === null || end === null || end <= start) continue;
+      if (end > now || end < sampleWindowStartMs) continue;
+      const list = durationsByKind.get(kind) ?? [];
+      list.push(end - start);
+      durationsByKind.set(kind, list);
+    }
+
+    // finishedToday counts distinct features landed today in ET (<= now), counting a unit without a feature as itself.
+    const seenToday = new Set<string>();
+    for (const u of historyUnits) {
+      const end = validEpochMs(u?.landedAt);
+      if (end === null || end < todayStartEtMs || end > now) continue;
+      const feature = clean(u?.feature);
+      const unitId = clean(u?.unit);
+      if (feature) seenToday.add(`feature:${low(feature)}`);
+      else if (unitId) seenToday.add(`unit:${low(unitId)}`);
+    }
+    finishedTodayKeys = [...seenToday];
+  } else {
+    for (const f of finishedKeys) {
+      if (f.kind && f.startedAt !== null && f.endedAt !== null && f.endedAt >= f.startedAt) {
+        const list = durationsByKind.get(f.kind) ?? [];
+        list.push(f.endedAt - f.startedAt);
+        durationsByKind.set(f.kind, list);
+      }
+    }
+    finishedTodayKeys = finishedKeys
+      .filter(item => item.endedAt !== null && item.endedAt >= todayStartEtMs && item.endedAt <= now)
+      .map(item => item.key);
+  }
+
   const samplesByKind: Record<string, { count: number; medianMs: number | null }> = {};
   for (const [k, list] of durationsByKind.entries()) {
     samplesByKind[k] = {
@@ -357,10 +453,6 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       medianMs: list.length >= MIN_ESTIMATE_SAMPLES ? median(list) : null,
     };
   }
-
-  const finishedTodayKeys = finishedKeys
-    .filter(item => item.endedAt !== null && item.endedAt >= todayStartEtMs)
-    .map(item => item.key);
 
   // 2. Collect all rows (shown, quiet, coming, approved, finished) and build alias map for dependency resolution.
   type RawRow = {
@@ -371,6 +463,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     startedAt: number | null;
     endedAt: number | null;
     lastSignAt: number | null;
+    anyAgentStalled: boolean;
     rawDeps: string[];
     work?: SchedulerWork;
   };
@@ -396,6 +489,8 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       const ts = agentLastSign.get(id);
       if (ts !== undefined) candidates.push(ts);
     }
+    const rowAgents = row.agentIds.map(id => rosterById.get(id)).filter((a): a is PaseoAgent => !!a);
+    const anyAgentStalled = rowAgents.some(a => stalledReason(a, now) !== null);
     const lastSignAt = candidates.length ? Math.max(...candidates) : null;
     const rawDeps = w ? depList(w.dependencies)
       : row.key.startsWith("unit:") ? (unitDeps.get(low(row.key.slice(5))) ?? []) : [];
@@ -408,6 +503,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       startedAt,
       endedAt,
       lastSignAt,
+      anyAgentStalled,
       rawDeps,
       work: w,
     });
@@ -467,6 +563,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       startedAt: workStartedAt(w),
       endedAt: null,
       lastSignAt: workLastSignAt(w),
+      anyAgentStalled: false,
       rawDeps,
       work: w,
     });
@@ -485,6 +582,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       startedAt: f.startedAt,
       endedAt: f.endedAt,
       lastSignAt: f.lastSignAt,
+      anyAgentStalled: false,
       rawDeps,
       work: w,
     });
@@ -499,6 +597,54 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     if (p) {
       registerAlias(`proposal:${p.proposalId}`, f.key);
       registerAlias(p.proposalId, f.key);
+    }
+  }
+
+  // 2b. Apply history unit matches (exact feature title or exact unit id only, never fuzzy).
+  if (hasHistory) {
+    const byFeature = new Map<string, TimelineHistoryUnit[]>();
+    const byUnit = new Map<string, TimelineHistoryUnit[]>();
+    for (const u of historyUnits) {
+      const f = clean(u?.feature);
+      if (f) {
+        const key = low(f);
+        const list = byFeature.get(key) ?? [];
+        list.push(u);
+        byFeature.set(key, list);
+      }
+      const unitId = clean(u?.unit);
+      if (unitId) {
+        const key = low(unitId);
+        const list = byUnit.get(key) ?? [];
+        list.push(u);
+        byUnit.set(key, list);
+      }
+    }
+
+    for (const r of rawRows) {
+      const matchedSet = new Set<TimelineHistoryUnit>();
+      const featKey = low(clean(r.name));
+      if (featKey) {
+        for (const u of byFeature.get(featKey) ?? []) matchedSet.add(u);
+      }
+      for (const uid of exactUnitIdsForRow(r.key, r.work)) {
+        for (const u of byUnit.get(uid) ?? []) matchedSet.add(u);
+      }
+      if (!matchedSet.size) continue;
+      const matched = [...matchedSet];
+
+      const histStarts = matched.map(u => validEpochMs(u.writerStartAt)).filter((x): x is number => x !== null);
+      if (histStarts.length) r.startedAt = Math.min(...histStarts);
+
+      const landedTimes = matched.map(u => validEpochMs(u.landedAt));
+      if (landedTimes.every((t): t is number => t !== null)) {
+        r.endedAt = Math.max(...landedTimes);
+      }
+
+      if (r.kind === null) {
+        const kinds = [...new Set(matched.map(u => clean(u.kind).toLowerCase()).filter(Boolean))];
+        if (kinds.length === 1) r.kind = kinds[0];
+      }
     }
   }
 
@@ -523,7 +669,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     dependsOnMap.set(r.key, resolved);
   }
 
-  // 4. Compute estimates with symmetric cycle-safe dependency chaining for planned rows.
+  // 4. Compute estimates: rows in a dependency cycle or waiting on an unestimated dependency get no guess.
   const canReach = (from: string, target: string): boolean => {
     const seen = new Set<string>();
     const stack = [from];
@@ -536,6 +682,12 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     }
     return false;
   };
+  const inCycle = new Set<string>();
+  for (const r of rawRows) {
+    if ((dependsOnMap.get(r.key) ?? []).some(dep => canReach(dep, r.key))) {
+      inCycle.add(r.key);
+    }
+  }
   const estimateMemo = new Map<string, FeatureEstimate>();
   const visiting = new Set<string>();
 
@@ -547,8 +699,14 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const samples = r.kind ? (durationsByKind.get(r.kind)?.length ?? 0) : 0;
     const medianMs = sampleInfo?.medianMs ?? null;
 
-    if (r.state === "done" || medianMs === null) {
-      const res: FeatureEstimate = { bucket: null, samples, medianMs, projectedEndMs: r.endedAt, placedAfterMs: null };
+    if (r.state === "done" || r.endedAt !== null) {
+      const res: FeatureEstimate = { bucket: null, samples, medianMs, projectedEndMs: r.endedAt, placedAfterMs: null, label: "" };
+      estimateMemo.set(key, res);
+      return res;
+    }
+
+    if (medianMs === null || inCycle.has(key)) {
+      const res: FeatureEstimate = { bucket: null, samples, medianMs, projectedEndMs: null, placedAfterMs: null, label: NO_GUESS_LABEL };
       estimateMemo.set(key, res);
       return res;
     }
@@ -557,40 +715,56 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       const elapsedMs = Math.max(0, now - r.startedAt);
       const remainingMs = medianMs - elapsedMs;
       const { bucket, projectedEndMs } = classifyEstimateBucket({ now, remainingMs, samples, anchorMs: now });
-      const res: FeatureEstimate = { bucket, samples, medianMs, projectedEndMs, placedAfterMs: null };
+      const res: FeatureEstimate = { bucket, samples, medianMs, projectedEndMs, placedAfterMs: null, label: bucket ?? NO_GUESS_LABEL };
       estimateMemo.set(key, res);
       return res;
     }
 
-    // Planned / unstarted row: use full median, placed after any non-cyclic resolved dependencies.
+    // Planned / unstarted row: use full median, placed after resolved dependencies.
+    // If any dependency has no known end or estimate, this row gets no guess.
     let anchorMs = now;
     let placedAfterMs: number | null = null;
-    if (!visiting.has(key)) {
-      visiting.add(key);
-      for (const depKey of dependsOnMap.get(key) ?? []) {
-        if (visiting.has(depKey) || canReach(depKey, key)) continue; // symmetric cycle guard
-        const depRow = rowMap.get(depKey);
-        if (!depRow) continue;
-        const depEnd = depRow.state === "done" ? depRow.endedAt : computeEstimate(depKey).projectedEndMs;
-        if (depEnd !== null && depEnd > anchorMs) {
-          anchorMs = depEnd;
-          placedAfterMs = depEnd;
-        }
+    let blockedWithoutEta = false;
+    if (visiting.has(key)) {
+      return { bucket: null, samples, medianMs, projectedEndMs: null, placedAfterMs: null, label: NO_GUESS_LABEL };
+    }
+    visiting.add(key);
+    for (const depKey of dependsOnMap.get(key) ?? []) {
+      const depRow = rowMap.get(depKey);
+      if (!depRow) {
+        blockedWithoutEta = true;
+        break;
       }
-      visiting.delete(key);
+      const depEnd = (depRow.state === "done" || depRow.endedAt !== null)
+        ? depRow.endedAt
+        : computeEstimate(depKey).projectedEndMs;
+      if (depEnd === null) {
+        blockedWithoutEta = true;
+        break;
+      }
+      if (depEnd > anchorMs) {
+        anchorMs = depEnd;
+        placedAfterMs = depEnd;
+      }
+    }
+    visiting.delete(key);
+
+    if (blockedWithoutEta) {
+      const res: FeatureEstimate = { bucket: null, samples, medianMs, projectedEndMs: null, placedAfterMs: null, label: NO_GUESS_LABEL };
+      estimateMemo.set(key, res);
+      return res;
     }
 
     const { bucket, projectedEndMs } = classifyEstimateBucket({ now, remainingMs: medianMs, samples, anchorMs });
-    const res: FeatureEstimate = { bucket, samples, medianMs, projectedEndMs, placedAfterMs };
+    const res: FeatureEstimate = { bucket, samples, medianMs, projectedEndMs, placedAfterMs, label: bucket ?? NO_GUESS_LABEL };
     estimateMemo.set(key, res);
     return res;
   };
 
   const rows: Record<string, FeatureRowTiming> = {};
   for (const r of rawRows) {
-    const isErrored = r.state === "errored";
-    const isStalled = r.state === "running" && r.lastSignAt !== null && now - r.lastSignAt >= STALL_THRESHOLD_MS;
-    const frozenMs = (isErrored || isStalled) && r.lastSignAt !== null ? Math.max(0, now - r.lastSignAt) : null;
+    const isFrozen = r.state === "errored" || r.anyAgentStalled;
+    const frozenMs = isFrozen && r.lastSignAt !== null ? Math.max(0, now - r.lastSignAt) : null;
     rows[r.key] = {
       key: r.key,
       kind: r.kind,
@@ -604,56 +778,54 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     };
   }
 
-  // 5. Real "what looks missing" gaps (plan row 12 only).
+  // 5. Real "what looks missing" gaps (plan row 12 only). Report no gaps while status is unknown.
   const gaps: TimelineGap[] = [];
-  const activeRows = rawRows.filter(r => r.state !== "done");
-  const activeKeys = new Set(activeRows.map(r => r.key));
-  const activeWorkIds = new Set(activeRows.map(r => r.work?.workId).filter((id): id is string => !!id).map(low));
-  const activeTitles = activeRows.map(r => norm(r.name)).filter(t => t.length >= 4);
+  if (timeline.known) {
+    const activeRows = rawRows.filter(r => r.state !== "done" && r.endedAt === null);
+    const activeKeys = new Set(activeRows.map(r => r.key));
+    const activeWorkIds = new Set(activeRows.map(r => r.work?.workId).filter((id): id is string => !!id).map(low));
 
-  for (const hit of input.hits ?? []) {
-    if (!hit?.id) continue;
-    const linkedByKey = hit.featureKey && activeKeys.has(hit.featureKey);
-    const linkedByWork = hit.workId && activeWorkIds.has(low(hit.workId));
-    const haystack = norm(`${hit.title} ${hit.buildTag ?? ""}`);
-    const linkedByTitle = activeTitles.some(t => haystack.includes(t))
-      || [...activeWorkIds].some(id => haystack.includes(norm(id)));
-    if (!linkedByKey && !linkedByWork && !linkedByTitle) {
+    for (const hit of input.hits ?? []) {
+      if (!hit?.id) continue;
+      const linkedByKey = !!hit.featureKey && activeKeys.has(hit.featureKey);
+      const linkedByWork = !!hit.workId && activeWorkIds.has(low(hit.workId));
+      if (!linkedByKey && !linkedByWork) {
+        gaps.push({
+          key: `gap:hit:${hit.id}`,
+          kind: "unassigned-hit",
+          title: hit.title,
+          description: "Open hit is not linked to any active or planned feature.",
+          actionLabel: "Plan it",
+          refId: hit.id,
+        });
+      }
+    }
+
+    for (const r of allFeatureRows) {
+      if (r.state !== "errored") continue;
+      const w = r.key.startsWith("work:") ? workById.get(r.key.slice(5)) : undefined;
+      if (hasActiveRetry(w, rosterById)) continue;
       gaps.push({
-        key: `gap:hit:${hit.id}`,
-        kind: "unassigned-hit",
-        title: hit.title,
-        description: "Open hit is not linked to any active or planned feature.",
-        actionLabel: "Plan it",
-        refId: hit.id,
+        key: `gap:errored:${r.key}`,
+        kind: "errored-no-retry",
+        title: `${r.name} stopped`,
+        description: r.reason || "No active retry recorded.",
+        actionLabel: "Ask what happened",
+        refId: r.key,
       });
     }
-  }
 
-  for (const r of allFeatureRows) {
-    if (r.state !== "errored") continue;
-    const w = r.key.startsWith("work:") ? workById.get(r.key.slice(5)) : undefined;
-    if (hasActiveRetry(w)) continue;
-    gaps.push({
-      key: `gap:errored:${r.key}`,
-      kind: "errored-no-retry",
-      title: `${r.name} stopped`,
-      description: r.reason || "No active retry recorded.",
-      actionLabel: "Ask what happened",
-      refId: r.key,
-    });
-  }
-
-  const unplacedIdeas = typeof input.unplacedIdeas === "number" && Number.isFinite(input.unplacedIdeas) && input.unplacedIdeas > 0
-    ? Math.floor(input.unplacedIdeas) : 0;
-  if (timeline.coming.length === 0 && timeline.approved.length === 0 && unplacedIdeas > 0) {
-    gaps.push({
-      key: "gap:empty-planned",
-      kind: "empty-planned-with-ideas",
-      title: "Nothing is planned next",
-      description: `${unplacedIdeas} ${unplacedIdeas === 1 ? "idea is" : "ideas are"} waiting if you want one next.`,
-      actionLabel: "Suggest one",
-    });
+    const unplacedIdeas = typeof input.unplacedIdeas === "number" && Number.isFinite(input.unplacedIdeas) && input.unplacedIdeas > 0
+      ? Math.floor(input.unplacedIdeas) : 0;
+    if (timeline.coming.length === 0 && timeline.approved.length === 0 && unplacedIdeas > 0) {
+      gaps.push({
+        key: "gap:empty-planned",
+        kind: "empty-planned-with-ideas",
+        title: "Nothing is planned next",
+        description: `${unplacedIdeas} ${unplacedIdeas === 1 ? "idea is" : "ideas are"} waiting if you want one next.`,
+        actionLabel: "Suggest one",
+      });
+    }
   }
 
   return {

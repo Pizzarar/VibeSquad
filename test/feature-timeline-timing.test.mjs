@@ -10,9 +10,11 @@ import {
   endOfThisWeekEtMs,
   endOfTonightEtMs,
   etWallTimeToUtcMs,
+  HISTORY_SAMPLE_WINDOW_MS,
   HOUR_MS,
   median,
   MIN_ESTIMATE_SAMPLES,
+  NO_GUESS_LABEL,
   STALL_THRESHOLD_MS,
   startOfTodayEtMs,
 } from "../src/featureTimelineTiming.ts";
@@ -131,10 +133,13 @@ test("startedAt uses earliest of dispatch, checkpoint, publish.startedAt; endedA
   assert.equal(res.finishedToday, 2);
 });
 
-test("lastSignAt and frozenMs reflect errored and stalled rows only", () => {
+test("lastSignAt and frozenMs follow stalledReason rule (open tool not frozen, quiet >= 10m frozen)", () => {
   const now = etWallTimeToUtcMs(2026, 12, 22, 16, 0, 0);
   const freshTs = now - 30_000;
-  const stalledTs = now - (STALL_THRESHOLD_MS + 10_000);
+  const shortQuietTs = now - 100_000;
+  const stalledTs = now - (STALL_THRESHOLD_MS + 2 * MIN);
+  const longToolTs = now - 20 * MIN;
+  const hungToolTs = now - 65 * MIN;
   const erroredTs = now - 12 * MIN;
 
   const res = buildFeatureTimelineTiming({
@@ -144,6 +149,21 @@ test("lastSignAt and frozenMs reflect errored and stalled rows only", () => {
           nextAction: "Fresh worker",
           dispatch: { attempts: [{ ts: iso(now - 20 * MIN), agentId: "a-fresh" }] },
           updatedAt: iso(freshTs),
+        }),
+        work("w-short-quiet", "core", "active", {
+          nextAction: "Short quiet worker",
+          dispatch: { attempts: [{ ts: iso(now - 20 * MIN), agentId: "a-short" }] },
+          updatedAt: iso(shortQuietTs),
+        }),
+        work("w-long-tool", "core", "active", {
+          nextAction: "Long test run",
+          dispatch: { attempts: [{ ts: iso(now - 25 * MIN), agentId: "a-tool" }] },
+          updatedAt: iso(longToolTs),
+        }),
+        work("w-hung-tool", "core", "active", {
+          nextAction: "Hung tool run",
+          dispatch: { attempts: [{ ts: iso(now - 70 * MIN), agentId: "a-hung" }] },
+          updatedAt: iso(hungToolTs),
         }),
         work("w-stalled", "core", "active", {
           nextAction: "Stalled worker",
@@ -164,6 +184,9 @@ test("lastSignAt and frozenMs reflect errored and stalled rows only", () => {
         lane: laneDef("core"),
         members: [
           member(agent("a-fresh", { updatedAt: iso(freshTs) })),
+          member(agent("a-short", { updatedAt: iso(shortQuietTs) })),
+          member(agent("a-tool", { updatedAt: iso(longToolTs), openToolSince: longToolTs, openToolName: "Bash" })),
+          member(agent("a-hung", { updatedAt: iso(hungToolTs), openToolSince: hungToolTs, openToolName: "Bash" })),
           member(agent("a-stalled", { updatedAt: iso(stalledTs) })),
         ],
       }]),
@@ -172,6 +195,9 @@ test("lastSignAt and frozenMs reflect errored and stalled rows only", () => {
   });
 
   assert.equal(res.rows["work:w-fresh"].frozenMs, null);
+  assert.equal(res.rows["work:w-short-quiet"].frozenMs, null, "100s quiet is below stalledReason 10m threshold");
+  assert.equal(res.rows["work:w-long-tool"].frozenMs, null, "open tool running 20m test is not frozen");
+  assert.equal(res.rows["work:w-hung-tool"].frozenMs, now - hungToolTs, "open tool past 60m ceiling is frozen");
   assert.equal(res.rows["work:w-stalled"].lastSignAt, stalledTs);
   assert.equal(res.rows["work:w-stalled"].frozenMs, now - stalledTs);
   assert.equal(res.rows["work:w-err"].lastSignAt, erroredTs);
@@ -209,6 +235,7 @@ test("median and estimate require >= 5 samples of the same kind", () => {
     medianMs: null,
     projectedEndMs: null,
     placedAfterMs: null,
+    label: NO_GUESS_LABEL,
   });
 
   // 5 samples of "deliver" with durations 20m, 40m, 60m, 80m, 100m -> median 60m.
@@ -243,10 +270,13 @@ test("median and estimate require >= 5 samples of the same kind", () => {
   assert.equal(res5.samplesByKind.deliver.count, MIN_ESTIMATE_SAMPLES);
   assert.equal(res5.samplesByKind.deliver.medianMs, 60 * MIN);
   assert.equal(res5.rows["work:w-under"].estimate.bucket, "under an hour");
+  assert.equal(res5.rows["work:w-under"].estimate.label, "under an hour");
   assert.equal(res5.rows["work:w-under"].estimate.projectedEndMs, now + 30 * MIN);
   assert.equal(res5.rows["work:w-long"].estimate.bucket, "longer than usual");
+  assert.equal(res5.rows["work:w-long"].estimate.label, "longer than usual");
   assert.equal(res5.rows["work:w-long"].estimate.projectedEndMs, null);
   assert.equal(res5.rows["work:w-other-kind"].estimate.bucket, null);
+  assert.equal(res5.rows["work:w-other-kind"].estimate.label, NO_GUESS_LABEL);
   assert.equal(res5.rows["work:w-other-kind"].estimate.samples, 0);
 });
 
@@ -360,30 +390,106 @@ test("dependsOn and holdsUp survive cycles, missing targets, self-links, and dup
   assert.deepEqual(res.rows["work:a"].holdsUp, ["work:b"]);
   assert.deepEqual(res.rows["work:b"].dependsOn, ["work:a"]);
   assert.deepEqual(res.rows["work:b"].holdsUp, ["work:a"]);
-  assert.equal(res.rows["work:a"].estimate.bucket, "under an hour");
-  assert.equal(res.rows["work:b"].estimate.bucket, "under an hour");
+  assert.equal(res.rows["work:a"].estimate.bucket, null);
+  assert.equal(res.rows["work:a"].estimate.projectedEndMs, null);
+  assert.equal(res.rows["work:a"].estimate.label, NO_GUESS_LABEL);
+  assert.equal(res.rows["work:b"].estimate.bucket, null);
+  assert.equal(res.rows["work:b"].estimate.projectedEndMs, null);
+  assert.equal(res.rows["work:b"].estimate.label, NO_GUESS_LABEL);
 });
 
-test("gaps emit row-12 real signals only (unassigned hits, errored without retry, empty coming with ideas)", () => {
-  const now = etWallTimeToUtcMs(2026, 12, 22, 15, 0, 0);
+test("row waiting on unestimated dependency or cycle gets no guess (not now + median)", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 14, 0, 0);
+  const samples = [120, 120, 120, 120, 120].map((m, i) =>
+    doneSample(`s${i}`, "deliver", now - (m + 10) * MIN, now - 10 * MIN));
   const res = buildFeatureTimelineTiming({
     status: status({
       work: [
-        work("w-ok", "core", "active", { nextAction: "Drawer layout fix" }),
-        work("w-err-no-retry", "core", "blocked", { nextAction: "Broken task", blockReason: "failed" }),
-        work("w-err-retrying", "core", "blocked", {
-          nextAction: "Retrying task",
-          blockReason: "retrying",
-          dispatch: { attempts: [{ ts: iso(now - MIN), outcome: "" }] },
+        ...samples,
+        work("blocker-no-eta", "core", "active", {
+          kind: "explore",
+          nextAction: "Blocker without estimate",
+          dispatch: { attempts: [{ ts: iso(now - 10 * MIN) }] },
         }),
+        work("waiter", "core", "queued", {
+          kind: "deliver",
+          nextAction: "Waiting on unknown blocker",
+          dependencies: ["blocker-no-eta"],
+        }),
+        work("done-no-end", "core", "done", {
+          kind: "deliver",
+          nextAction: "Done without end time",
+        }),
+        work("waiter-done-no-end", "core", "queued", {
+          kind: "deliver",
+          nextAction: "Waiting on done without end",
+          dependencies: ["done-no-end"],
+        }),
+        work("cyc1", "core", "queued", { kind: "deliver", nextAction: "Cyc 1", dependencies: ["cyc2"] }),
+        work("cyc2", "core", "queued", { kind: "deliver", nextAction: "Cyc 2", dependencies: ["cyc3"] }),
+        work("cyc3", "core", "queued", { kind: "deliver", nextAction: "Cyc 3", dependencies: ["cyc1"] }),
+        work("after-cyc", "core", "queued", { kind: "deliver", nextAction: "After cycle", dependencies: ["cyc1"] }),
       ],
     }),
     projectId: P,
     pending: [],
     views: [view([{ lane: laneDef("core"), members: [] }])],
     now,
+  });
+
+  for (const key of ["work:waiter", "work:waiter-done-no-end", "work:cyc1", "work:cyc2", "work:cyc3", "work:after-cyc"]) {
+    assert.equal(res.rows[key].estimate.bucket, null, `${key} must have null bucket`);
+    assert.equal(res.rows[key].estimate.projectedEndMs, null, `${key} must have null projectedEndMs`);
+    assert.equal(res.rows[key].estimate.label, NO_GUESS_LABEL, `${key} must say "no guess yet"`);
+  }
+  assert.deepEqual(res.rows["work:cyc1"].dependsOn, ["work:cyc2"]);
+  assert.deepEqual(res.rows["work:cyc1"].holdsUp, ["work:cyc3", "work:after-cyc"]);
+});
+
+test("gaps link hits by id only, verify active retries against scheduler shape, and stay empty when status unknown", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 15, 0, 0);
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      work: [
+        work("w-timeline", "core", "active", { nextAction: "Timeline" }),
+        work("w-err-no-retry", "core", "blocked", { nextAction: "Broken task", blockReason: "failed" }),
+        work("w-err-empty-outcome-only", "core", "blocked", {
+          nextAction: "Empty outcome only",
+          blockReason: "stale",
+          dispatch: { attempts: [{ ts: iso(now - MIN), outcome: "" }] },
+        }),
+        work("w-err-needs-owner", "core", "blocked", {
+          nextAction: "Needs owner despite initializing agent",
+          blockReason: "STALE_VERDICT",
+          dispatch: { status: "needs-owner", attempts: [{ ts: iso(now - MIN), agentId: "a-retry-stale" }] },
+        }),
+        work("w-err-idle-agent", "core", "blocked", {
+          nextAction: "Idle agent attempt",
+          blockReason: "idle",
+          dispatch: { attempts: [{ ts: iso(now - MIN), agentId: "a-idle" }] },
+        }),
+        work("w-err-live-retry", "core", "blocked", {
+          nextAction: "Live retry task",
+          blockReason: "retrying",
+          dispatch: { attempts: [{ ts: iso(now - 5 * MIN), outcome: "failed" }, { ts: iso(now - MIN), agentId: "a-init" }] },
+        }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{
+      lane: laneDef("core"),
+      members: [
+        member(agent("a-retry-stale", { status: "initializing" })),
+        member(agent("a-idle", { status: "idle" })),
+        member(agent("a-init", { status: "initializing" })),
+      ],
+    }])],
+    now,
     hits: [
-      { id: "hit-linked", title: "Issue with Drawer layout fix" },
+      { id: "hit-by-key", title: "Linked by key", featureKey: "work:w-timeline" },
+      { id: "hit-by-work", title: "Linked by workId", workId: "w-timeline" },
+      { id: "hit-title-match", title: "Timeline scrollbar broken" },
       { id: "hit-free", title: "Unrelated button crash" },
     ],
     unplacedIdeas: 3,
@@ -391,8 +497,12 @@ test("gaps emit row-12 real signals only (unassigned hits, errored without retry
   assert.deepEqual(
     res.gaps.map(g => ({ kind: g.kind, actionLabel: g.actionLabel, refId: g.refId })),
     [
+      { kind: "unassigned-hit", actionLabel: "Plan it", refId: "hit-title-match" },
       { kind: "unassigned-hit", actionLabel: "Plan it", refId: "hit-free" },
       { kind: "errored-no-retry", actionLabel: "Ask what happened", refId: "work:w-err-no-retry" },
+      { kind: "errored-no-retry", actionLabel: "Ask what happened", refId: "work:w-err-empty-outcome-only" },
+      { kind: "errored-no-retry", actionLabel: "Ask what happened", refId: "work:w-err-needs-owner" },
+      { kind: "errored-no-retry", actionLabel: "Ask what happened", refId: "work:w-err-idle-agent" },
       { kind: "empty-planned-with-ideas", actionLabel: "Suggest one", refId: undefined },
     ],
   );
@@ -407,6 +517,165 @@ test("gaps emit row-12 real signals only (unassigned hits, errored without retry
     unplacedIdeas: 3,
   });
   assert.deepEqual(resWithComing.gaps, []);
+
+  // When timeline.known is false, no gaps are reported even with hits and ideas.
+  const resUnknown = buildFeatureTimelineTiming({
+    status: null,
+    projectId: P,
+    pending: [],
+    views: [view([{ lane: laneDef("core"), members: [] }])],
+    now,
+    hits: [{ id: "hit-1", title: "Some hit" }],
+    unplacedIdeas: 5,
+  });
+  assert.equal(resUnknown.timeline.known, false);
+  assert.deepEqual(resUnknown.gaps, []);
+});
+
+test("finishedToday ignores end times after now", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 15, 0, 0);
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      work: [
+        doneSample("w-now", "deliver", now - HOUR_MS, now),
+        doneSample("w-past", "deliver", now - 2 * HOUR_MS, now - HOUR_MS),
+        doneSample("w-future", "deliver", now - HOUR_MS, now + 5 * MIN),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{ lane: laneDef("core"), members: [] }])],
+    now,
+  });
+  assert.deepEqual(res.finishedTodayKeys, ["work:w-now", "work:w-past"]);
+  assert.equal(res.finishedToday, 2);
+});
+
+test("every row has a label including no guess yet beyond this week, and done rows have empty label", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 15, 0, 0);
+  const samples = [10 * 24 * 60, 10 * 24 * 60, 10 * 24 * 60, 10 * 24 * 60, 10 * 24 * 60].map((m, i) =>
+    doneSample(`s${i}`, "epic", now - (m + 10) * MIN, now - 10 * MIN));
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      work: [
+        ...samples,
+        work("w-far", "core", "queued", { kind: "epic", nextAction: "Far out feature" }),
+        work("w-nokind", "core", "active", { nextAction: "No kind row" }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{ lane: laneDef("core"), members: [] }])],
+    now,
+  });
+  assert.equal(res.rows["work:s0"].estimate.label, "");
+  assert.equal(res.rows["work:w-far"].estimate.bucket, null);
+  assert.equal(res.rows["work:w-far"].estimate.label, NO_GUESS_LABEL);
+  assert.equal(res.rows["work:w-nokind"].estimate.label, NO_GUESS_LABEL);
+  for (const row of Object.values(res.rows)) {
+    assert.equal(typeof row.estimate.label, "string");
+  }
+});
+
+test("history: exact matching, startedAt/endedAt rules, distinct ET finishedToday, 14d window, 4 vs 5 samples, empty fallback", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 15, 0, 0);
+  const baseInput = {
+    status: status({
+      work: [
+        work("w-all", "core", "active", { kind: "deliver", nextAction: "Auth" }),
+        work("w-partial", "core", "active", { kind: "deliver", nextAction: "Search" }),
+        work("w-by-id", "core", "active", { kind: "deliver", nextAction: "Custom label" }),
+        work("w-no-fuzzy", "core", "active", { kind: "deliver", nextAction: "Timeline" }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{ lane: laneDef("core"), members: [] }])],
+    now,
+  };
+
+  // Empty history behaves identically to omitted history.
+  const withoutHist = buildFeatureTimelineTiming(baseInput);
+  const withEmptyHist = buildFeatureTimelineTiming({ ...baseInput, history: { generatedAt: now, units: [] } });
+  assert.deepEqual(withEmptyHist, withoutHist);
+
+  // 4 valid samples -> no guess yet.
+  const fourUnits = [1, 2, 3, 4].map(i => ({
+    unit: `hist-${i}`,
+    feature: "Past feature A",
+    kind: "deliver",
+    writerStartAt: now - (i * 2) * HOUR_MS,
+    lastEventAt: now - (i * 2 - 1) * HOUR_MS,
+    landedAt: now - (i * 2 - 1) * HOUR_MS,
+    landedSha: `sha${i}`,
+  }));
+  const res4 = buildFeatureTimelineTiming({
+    ...baseInput,
+    history: {
+      generatedAt: now,
+      units: [
+        ...fourUnits,
+        // Excluded samples: equal start/end, reversed, older than 14d, landed after now.
+        { unit: "bad-eq", feature: null, kind: "deliver", writerStartAt: now - HOUR_MS, lastEventAt: now - HOUR_MS, landedAt: now - HOUR_MS, landedSha: "eq" },
+        { unit: "bad-rev", feature: null, kind: "deliver", writerStartAt: now - HOUR_MS, lastEventAt: now - HOUR_MS, landedAt: now - 2 * HOUR_MS, landedSha: "rev" },
+        { unit: "bad-old", feature: null, kind: "deliver", writerStartAt: now - HISTORY_SAMPLE_WINDOW_MS - 2 * HOUR_MS, lastEventAt: null, landedAt: now - HISTORY_SAMPLE_WINDOW_MS - 1, landedSha: "old" },
+        { unit: "bad-future", feature: null, kind: "deliver", writerStartAt: now - HOUR_MS, lastEventAt: now, landedAt: now + 60_000, landedSha: "fut" },
+      ],
+    },
+  });
+  assert.equal(res4.samplesByKind.deliver.count, 4);
+  assert.equal(res4.samplesByKind.deliver.medianMs, null);
+  assert.equal(res4.rows["work:w-no-fuzzy"].estimate.bucket, null);
+  assert.equal(res4.rows["work:w-no-fuzzy"].estimate.label, NO_GUESS_LABEL);
+  // finishedToday: 4 units share feature "Past feature A" (1) + "bad-eq" (1) + "bad-rev" (1) = 3; bad-old & bad-future excluded.
+  assert.equal(res4.finishedToday, 3);
+
+  // 5 valid samples + exact matches (all-landed, partial-landed, unit-id, non-fuzzy).
+  const res5 = buildFeatureTimelineTiming({
+    ...baseInput,
+    history: {
+      generatedAt: now,
+      units: [
+        // Auth: 2 units, both landed (2h and 4h ago -> earliest start, latest end)
+        { unit: "auth-1", feature: "Auth", kind: "deliver", writerStartAt: now - 5 * HOUR_MS, lastEventAt: now - 4 * HOUR_MS, landedAt: now - 4 * HOUR_MS, landedSha: "a1" },
+        { unit: "auth-2", feature: "Auth", kind: "deliver", writerStartAt: now - 4 * HOUR_MS, lastEventAt: now - 2 * HOUR_MS, landedAt: now - 2 * HOUR_MS, landedSha: "a2" },
+        // Search: 2 units, only 1 landed -> startedAt set, endedAt MUST stay null
+        { unit: "search-1", feature: "Search", kind: "deliver", writerStartAt: now - 3 * HOUR_MS, lastEventAt: now - 2 * HOUR_MS, landedAt: now - 2 * HOUR_MS, landedSha: "s1" },
+        { unit: "search-2", feature: "Search", kind: "deliver", writerStartAt: now - 2 * HOUR_MS, lastEventAt: now - 30 * MIN, landedAt: null, landedSha: null },
+        // Exact unit id match for w-by-id (feature is null)
+        { unit: "w-by-id", feature: null, kind: "deliver", writerStartAt: now - 90 * MIN, lastEventAt: now - 30 * MIN, landedAt: now - 30 * MIN, landedSha: "id1" },
+        // Fuzzy title must NOT match row named "Timeline"
+        { unit: "tl-fuzzy", feature: "Timeline view", kind: "deliver", writerStartAt: now - 2 * HOUR_MS, lastEventAt: now - HOUR_MS, landedAt: now - HOUR_MS, landedSha: "tl1" },
+      ],
+    },
+  });
+
+  // 5 landed valid samples: auth-1 (1h), auth-2 (2h), search-1 (1h), w-by-id (1h), tl-fuzzy (1h) -> median 1h.
+  assert.equal(res5.samplesByKind.deliver.count, 5);
+  assert.equal(res5.samplesByKind.deliver.medianMs, HOUR_MS);
+
+  // Auth: both landed -> startedAt earliest, endedAt latest, label "".
+  assert.equal(res5.rows["work:w-all"].startedAt, now - 5 * HOUR_MS);
+  assert.equal(res5.rows["work:w-all"].endedAt, now - 2 * HOUR_MS);
+  assert.equal(res5.rows["work:w-all"].estimate.label, "");
+
+  // Search: partial landing -> startedAt earliest, endedAt null.
+  assert.equal(res5.rows["work:w-partial"].startedAt, now - 3 * HOUR_MS);
+  assert.equal(res5.rows["work:w-partial"].endedAt, null);
+
+  // Exact unit id match.
+  assert.equal(res5.rows["work:w-by-id"].startedAt, now - 90 * MIN);
+  assert.equal(res5.rows["work:w-by-id"].endedAt, now - 30 * MIN);
+
+  // Fuzzy feature title must not match "Timeline".
+  assert.equal(res5.rows["work:w-no-fuzzy"].startedAt, null);
+  assert.equal(res5.rows["work:w-no-fuzzy"].endedAt, null);
+  // With 5 samples, unstarted "Timeline" gets a real estimate ("under an hour" for 1h median).
+  assert.equal(res5.rows["work:w-no-fuzzy"].estimate.bucket, "under an hour");
+  assert.equal(res5.rows["work:w-no-fuzzy"].estimate.label, "under an hour");
+
+  // finishedToday: distinct features landed today in ET: Auth, Search, w-by-id (no feature -> itself), Timeline view = 4.
+  assert.equal(res5.finishedToday, 4);
 });
 
 test("schedulerStatus passes through recorded promise dependencies and laneNext dependsOn read-only", () => {
