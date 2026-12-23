@@ -1,5 +1,5 @@
 import { type OpenSuccessor } from "./handoffDraft";
-import { Children, Fragment, isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { Children, Fragment, isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode } from "react";
 import { reportStationSchedulerFresh } from "./WorkingSignal";
 import { BoringLeaveSheet } from "./BoringLeaveSheet";
 import { OPEN_USAGE_EVENT, takeColdUsageFocus } from "./usageHelpers";
@@ -48,7 +48,7 @@ import { BoringStationBar } from "./BoringStationBar";
 import { openShellStation } from "./ShellV2StationStrip";
 import { BoringShellV2, CardResumeControl, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
-import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, spendSummary } from "./shellV2Logic";
+import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, readSkin, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, SKIN_EVENT, spendSummary } from "./shellV2Logic";
 import { liveLaneState } from "./ShellV2PromiseTrack";
 import { blockedWorkNeeds, heldWorkNeeds } from "./ShellV2BuildTimelineStrip";
 import { useLaneStages } from "./LaneStageBadges";
@@ -606,6 +606,19 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const [projectOverview, setProjectOverview] = useState(false);
 
   usePlainAttribute();
+  const skinOn = useSyncExternalStore(
+    (notify) => {
+      window.addEventListener(SKIN_EVENT, notify);
+      window.addEventListener("storage", notify);
+      return () => {
+        window.removeEventListener(SKIN_EVENT, notify);
+        window.removeEventListener("storage", notify);
+      };
+    },
+    readSkin,
+    () => false,
+  );
+  const mockSingleBar = shellV2 && skinOn;
   const schedulerFeed = useSchedulerStatus(shellV2 && owner);
   useEffect(() => { reportStationSchedulerFresh(!!schedulerFeed.status && !schedulerFeed.error); }, [schedulerFeed.status, schedulerFeed.error]);
   const laneStages = useLaneStages(shellV2);
@@ -1595,7 +1608,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   return (
     <div className="boring-app" data-testid="boring-app" data-squad-state={squadState} data-shell={shellV2 ? "v2" : undefined} data-rail-wide={shellV2 ? "1091" : undefined} data-cockpit={cockpit || undefined}>
       {removingPin && <RemoveTeamDialog pin={removingPin.pin} displayName={removingPin.name} noun="lane" returnTo={removingPin.returnTo} onClose={() => setRemovingPin(null)} />}
-      {!cockpit && <BoringStationBar selection={sel} crumbs={crumbs}
+      {!cockpit && !mockSingleBar && <BoringStationBar selection={sel} crumbs={crumbs}
         projectCrumb={!opening && !!selView && (mode === "project" || mode === "chat" || mode === "usage")}
         projects={allViews.map(({ team }) => ({ id: team.id, name: team.name || team.id }))}
         attentionCount={decideCount} attentionError={pendingAttention.some(({ item }) => item.kind === "error")} decisionRefreshError={decisionRefreshError}
@@ -1615,6 +1628,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />}
       {shellV2 && <BoringShellV2 openAttention={openNeedsYou} onStartOverlord={ownerCanEdit ? onSpinUpOverlord : undefined} overlordBusy={overlordBusy} overlordError={overlordError} onDecide={() => openOneDecide()} project={shellProject} projectViews={allViews} projectFolders={folders} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
         onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings} onSuccessor={onSuccessor}
+        onHome={owner ? () => setMode("home") : undefined}
+        onSearch={() => openOverlay("palette")}
+        onLeave={ownerCanLeave ? trigger => openShellDialog("leave", trigger) : undefined}
+        onReturn={owner ? trigger => openShellDialog("return", trigger) : undefined}
+        exposure={cockpit || mockSingleBar ? exposure : undefined}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam
           ? <DeskControllerFlip key={controllerTeam.id} team={controllerTeam} />
@@ -1672,7 +1690,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           <i className="boring-sky-glow" />
           <i className="boring-sky-grain" />
         </div>
-        {banners}
+        {mockSingleBar ? bannerItems.filter(banner => banner !== exposure) : banners}
         <header className="boring-topbar" data-testid="boring-topbar" data-home={homeView || undefined}>
           <div className="boring-topbar-lead">
             {view && mode !== "decisions" && mode !== "usage" && mode !== "return" && mode !== "home" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}

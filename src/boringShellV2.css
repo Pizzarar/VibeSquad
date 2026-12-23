@@ -18,6 +18,7 @@ html[data-vibe="boring"] .shell-v2-header {
   min-height: 48px;
   padding: 4px 12px;
   position: relative;
+  z-index: 4;
 }
 html[data-vibe="boring"] .shell-v2-title { display: grid; flex: 1 1 0; min-width: 8ch; line-height: 1.25; }
 html[data-vibe="boring"] .shell-v2-title > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

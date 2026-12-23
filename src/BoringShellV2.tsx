@@ -7,22 +7,23 @@ import type { NeedsYouRow } from "./BoringInbox";
 // transport header beside the workspace (the Promise track column was removed 12-22; its list is Timeline's Coming).
 // Flipping it reads and writes one localStorage key.
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
-import { ShellV2StationStrip } from "./ShellV2StationStrip";
+import { openShellStation, ShellV2StationStrip, type MockBarChrome } from "./ShellV2StationStrip";
 import { ShellV2CockpitGrid } from "./ShellV2CockpitGrid";
 import { usePendingPromises } from "./ShellV2PromiseTrack";
 import { useShellV2Workspace } from "./shellV2Workspace";
 import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
-import { ShellV2TransportBar } from "./ShellV2TransportBar";
+import { KeepBuilding, ShellV2TransportBar } from "./ShellV2TransportBar";
 import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import { AnswerNoticeDock } from "./BoringDecisionDesk";
 import {
-  applyPlain, applySkin, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
-  revertProjectToClassic, revertState, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SHELL_EVENT, SKIN_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
+  applyPlain, applySkin, cockpitTrack, formatUsd, hasRecordedSpend, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, readSkin, revertConfirmText, revertLabel, revertNote,
+  revertProjectToClassic, revertState, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SHELL_EVENT, SKIN_EVENT, spendSummary, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
 import "./boringShellV2.css";
 import "./shellV2Weird.css";
+import "./shellV2MockSkin.css";
 import { ChromeStrip, PlainToggle } from "./ShellV2Weird";
 import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
@@ -69,6 +70,15 @@ export function useSkinAttribute() {
     };
   }, []);
 }
+
+const subscribeSkin = (notify: () => void) => {
+  window.addEventListener(SKIN_EVENT, notify);
+  window.addEventListener("storage", notify);
+  return () => {
+    window.removeEventListener(SKIN_EVENT, notify);
+    window.removeEventListener("storage", notify);
+  };
+};
 
 export type SchedulerFeed = { status: SchedulerStatus | null; error: boolean; refresh: () => void };
 
@@ -387,7 +397,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
+export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onLeave, onReturn, exposure, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -395,6 +405,11 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   onNewProject?: () => void;
   onSettings: () => void;
   onSuccessor?: OpenSuccessor;
+  onHome?: () => void;
+  onSearch?: () => void;
+  onLeave?: (trigger: HTMLButtonElement) => void;
+  onReturn?: (trigger: HTMLButtonElement) => void;
+  exposure?: ReactNode;
   /** The lane on screen, when it is a real lane (not a Desk slot). */
   laneId: string | null;
   laneName: string | null;
@@ -426,6 +441,30 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   };
 }) {
   useSkinAttribute();
+  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const [projOpen, setProjOpen] = useState(false);
+  const projRef = useRef<HTMLDivElement | null>(null);
+  const projTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const closeMoreRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (!projOpen) return;
+    const onPointerDown = (event: Event) => {
+      if (!projRef.current?.contains(event.target as Node)) setProjOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setProjOpen(false);
+      projTriggerRef.current?.focus();
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [projOpen]);
   const holdPending = useRef(false);
   const [holdBusy, setHoldBusy] = useState(false);
   const holdRequest = { pending: holdPending, busy: holdBusy, setBusy: setHoldBusy };
@@ -467,6 +506,82 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   // Cockpit: the header number is the rail's Needs you number (this project), because that is where the link goes; other projects' rows are linked separately.
   const railNeeds = usePublishedRailNeeds();
   const decideCount: number | null = attention.total;
+  const mockStateText = railProject ? (statusUnknown ? "status unknown" : railProject.state) : undefined;
+  const mockWaveLine = [waveNumber ? `Wave ${waveNumber}` : "", mockStateText ?? ""].filter(Boolean).join(", ");
+  const mockSpendRecorded = owner && hasRecordedSpend(feed.status, project?.id ?? null);
+  const mockSpend = mockSpendRecorded ? spendSummary(feed.status, project?.id ?? null) : null;
+  const resolvedExposure = exposure ?? cockpit?.exposure;
+  const mockBar: MockBarChrome | undefined = skinOn ? {
+    closeMoreRef,
+    wordmark: (
+      <button type="button" className="shell-v2-mock-wordmark mock-px" data-testid="shell-v2-wordmark" aria-label="VibeSquad Home"
+        onClick={() => { openShellStation("__close__"); onHome?.(); }}>
+        VIBESQUAD
+      </button>
+    ),
+    projectSwitcher: (
+      <div className="shell-v2-mock-project-wrap" ref={projRef}>
+        <button type="button" ref={projTriggerRef} className="shell-v2-mock-project-btn" data-testid="shell-v2-project-switcher"
+          aria-expanded={projOpen} aria-controls={projOpen ? "shell-v2-mock-project-list" : undefined}
+          onClick={() => setProjOpen(open => !open)}>
+          <span data-testid="shell-v2-project">{project?.name ?? "All projects"}</span>
+          <span aria-hidden="true">▾</span>
+        </button>
+        {mockWaveLine && <span className="shell-v2-mock-wave" data-testid="shell-v2-mock-wave" title={mockWaveLine}>{mockWaveLine}</span>}
+        {projOpen && (
+          <div id="shell-v2-mock-project-list" className="shell-v2-mock-project-popover" role="group" aria-label="Projects">
+            {onHome && (
+              <button type="button" className={!project ? "on" : undefined} onClick={() => { setProjOpen(false); openShellStation("__close__"); onHome(); }}>
+                All projects
+              </button>
+            )}
+            {projectViews.map(({ team }) => (
+              <button type="button" key={team.id} className={team.id === project?.id ? "on" : undefined}
+                onClick={() => { setProjOpen(false); onProject(team.id); }}>
+                {team.name || team.id}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    ),
+    moreActions: (
+      <>
+        {onLeave && <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-leave" aria-haspopup="dialog"
+          onClick={event => {
+            const trigger = event.currentTarget.closest("details")?.querySelector("summary") as HTMLButtonElement | null ?? event.currentTarget;
+            closeMoreRef.current?.();
+            onLeave(trigger);
+          }}>Before you leave</button>}
+        {onReturn && <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-return" aria-haspopup="dialog"
+          onClick={event => {
+            const trigger = event.currentTarget.closest("details")?.querySelector("summary") as HTMLButtonElement | null ?? event.currentTarget;
+            closeMoreRef.current?.();
+            onReturn(trigger);
+          }}>While you were away</button>}
+        {onSearch && <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-search"
+          aria-keyshortcuts="Control+K" onClick={() => { closeMoreRef.current?.(); onSearch(); }}>
+          <span>Search</span>
+          <kbd className="boring-kbd" aria-hidden="true">Ctrl+K</kbd>
+        </button>}
+      </>
+    ),
+    rightCluster: (
+      <>
+        {resolvedExposure && <div className="shell-v2-exposure shell-v2-mock-exposure">{resolvedExposure}</div>}
+        {attention.canDecide && (
+          <div className="shell-v2-mock-decide">
+            <ShellV2Decide count={decideCount} onDecide={() => (onDecide ? onDecide() : openDecideAt())} />
+          </div>
+        )}
+        {mockSpend && <span className="shell-v2-mock-spend" data-testid="shell-v2-mock-spend" title={`Spend: ${formatUsd(mockSpend.usd)}`}>{formatUsd(mockSpend.usd)}</span>}
+        {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="transport" />}
+        {owner && (project
+          ? <KeepBuilding key={project.id} projectId={project.id} />
+          : <button type="button" className="shell-v2-mock-keep-disabled" disabled title="Open a project first" aria-label="Keep building while I’m away">Keep building<span className="shell-v2-keep-detail"> while I’m away</span><span className="shell-v2-transport-switch" aria-hidden="true" /></button>)}
+      </>
+    ),
+  } : undefined;
   const header = <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
     <div className="shell-v2-title">
       <strong data-testid="shell-v2-project" title={scope}>{project?.name ?? "All projects"}</strong>
@@ -523,9 +638,9 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   );
 
   if (cockpit && project) return <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} renderCockpit={(tabs, station, stationId) => <>
+    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} mockBar={mockBar} renderCockpit={(tabs, station, stationId) => <>
     {attention.observers}
-    {frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
+    {skinOn ? tabs : frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} right={right} station={station} stationId={stationId}
@@ -540,6 +655,9 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
 
   return <>{attention.observers}
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} /></div>}
-    {frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} />)}{right}{navigate}</>;
+    {skinOn
+      ? <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
+          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} mockBar={mockBar} />
+      : frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
+          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} />)}{right}{!skinOn && navigate}</>;
 }

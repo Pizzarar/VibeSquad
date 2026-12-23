@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { bustUrl } from "./boringBusts";
 import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
@@ -48,18 +48,35 @@ const subscribeCompact = (onChange: () => void) => {
 };
 const readCompactOnServer = () => false;
 const catalogOrder = stationTabs.map(item => item.id);
+const MOCK_MORE_ORDER = ["release", "inbox", "squad", "playtest", "phone", "dials", "sound"] as const;
 const stationIconKeys = new Set(["home", "decide", "try", "conference", "search", "projects", "timeline"]);
 const stationIconAliases: Record<string, string> = { direction: "decide" };
 
-function StationArt({ item }: { item: StationTab }) {
+export type MockBarChrome = {
+  wordmark: ReactNode;
+  projectSwitcher: ReactNode;
+  rightCluster: ReactNode;
+  moreActions: ReactNode;
+  closeMoreRef?: MutableRefObject<(() => void) | null>;
+};
+
+function mockDefaultOrder(stationIds: readonly string[]): string[] {
+  const base = cockpitDefaultOrder(stationIds);
+  const live = new Set(base);
+  const primary = splitCockpitOrder(base).primary;
+  const more = [...MOCK_MORE_ORDER.filter(id => live.has(id)), ...base.filter(id => !primary.includes(id) && !(MOCK_MORE_ORDER as readonly string[]).includes(id))];
+  return [...primary, ...more];
+}
+
+function StationArt({ item, size = 20 }: { item: StationTab; size?: number }) {
   const key = stationIconAliases[item.id] ?? item.id;
-  if (!stationIconKeys.has(key)) return <img className="shell-v2-station-fallback" src={bustUrl(item.role)} alt="" width={20} height={20} draggable={false} />;
+  if (!stationIconKeys.has(key)) return <img className="shell-v2-station-fallback" src={bustUrl(item.role)} alt="" width={size} height={size} draggable={false} />;
   const base = `/ui/station-icons/${key}`;
   return <span className="shell-v2-station-art" aria-hidden="true">
     {(["dark", "light"] as const).map(theme => {
       const src = `${base}-${theme}-20.png`;
       return <img key={theme} className={`shell-v2-station-icon-${theme}`} src={src}
-        srcSet={`${src} 1x, ${base}-${theme}-20@2x.png 2x`} alt="" width={20} height={20} draggable={false} />;
+        srcSet={`${src} 1x, ${base}-${theme}-20@2x.png 2x`} alt="" width={size} height={size} draggable={false} />;
     })}
   </span>;
 }
@@ -70,7 +87,7 @@ function stationAccent(id: string): CSSProperties {
   return { "--station-accent": `hsl(${Math.abs(hash) % 360} 82% 58%)` } as CSSProperties;
 }
 
-export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview }: {
+export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, mockBar }: {
   project: { id: string; name: string } | null;
   owner: boolean;
   direction: ReturnType<typeof useDirectionQueue>;
@@ -82,28 +99,92 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   hiddenByDecideState?: [boolean | undefined, (next: boolean) => void];
   /** Navigate → Project overview is on screen: the station panel stays mounted but hidden until a station button is pressed. */
   overview?: boolean;
+  /** Final mock skin: renders a single 50px top bar spanning left chrome, station tabs + More, and right cluster. */
+  mockBar?: MockBarChrome;
 }) {
   const strip = useRef<HTMLElement>(null);
   const disclosure = useRef<HTMLDetailsElement>(null);
+  const mockHeaderRef = useRef<HTMLElement>(null);
+  const mockSlotRef = useRef<HTMLDivElement>(null);
+  const mockMeasureRef = useRef<HTMLDivElement>(null);
   const narrow = useSyncExternalStore(subscribeCompact, readCompact, readCompactOnServer);
   const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const isMock = !!mockBar;
   const cockpit = !!renderCockpit;
   const tryOpensPanel = !cockpit || skinOn;
-  const collapsed = cockpit && narrow;
-  const defaultStationOrder = cockpit ? cockpitDefaultOrder(catalogOrder) : catalogOrder;
+  const collapsed = cockpit && narrow && !isMock;
+  const defaultStationOrder = isMock ? mockDefaultOrder(catalogOrder) : cockpit ? cockpitDefaultOrder(catalogOrder) : catalogOrder;
   const [order, setOrder] = useState<string[]>(() => readStationOrder(defaultStationOrder));
   const [reordering, setReordering] = useState(false);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState("");
-  // Cockpit: the right rail's Needs you is the only place to see or answer asks, so there is no Direction tab or panel.
-  const orderedIds = reconcileStationOrder(order, defaultStationOrder).filter(id => !(cockpit && id === "direction"));
+  // Cockpit and final-mock skin: decisions live only in Decide, so there is no Direction tab or panel.
+  const orderedIds = reconcileStationOrder(order, defaultStationOrder).filter(id => !((cockpit || isMock) && id === "direction"));
   const orderedTabs = orderedIds.map(id => stationTabs.find(item => item.id === id)!).filter(Boolean);
-  const groups = cockpit ? splitCockpitOrder(orderedIds) : { primary: orderedIds, more: [] as string[] };
+  const groups = (cockpit || isMock) ? splitCockpitOrder(orderedIds) : { primary: orderedIds, more: [] as string[] };
   const tabsOf = (ids: string[]) => ids.map(id => orderedTabs.find(item => item.id === id)!).filter(Boolean);
   const primaryTabs = tabsOf(groups.primary);
   const moreTabs = tabsOf(groups.more);
   const moreRef = useRef<HTMLDetailsElement>(null);
+  const [fitCount, setFitCount] = useState<number>(primaryTabs.length);
+
+  if (mockBar?.closeMoreRef) {
+    mockBar.closeMoreRef.current = () => {
+      const more = moreRef.current;
+      if (more?.open) {
+        more.open = false;
+        more.querySelector("summary")?.focus();
+      }
+    };
+  }
+
+  // Close the mock More menu on outside click.
+  useEffect(() => {
+    if (!isMock) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const more = moreRef.current;
+      if (more?.open && !more.contains(event.target as Node)) more.open = false;
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [isMock]);
+
+  // Measure how many primary tabs fit in the single 50px bar without clipping; the rest move into More.
+  useLayoutEffect(() => {
+    if (!isMock) return;
+    const calc = () => {
+      const slot = mockSlotRef.current;
+      const measure = mockMeasureRef.current;
+      const moreEl = moreRef.current;
+      if (!slot || !measure) return;
+      const slotWidth = slot.getBoundingClientRect().width;
+      const moreWidth = (moreEl?.getBoundingClientRect().width ?? 0) || 68;
+      const available = Math.max(0, slotWidth - moreWidth - 4);
+      const widths = [...measure.children].map(el => el.getBoundingClientRect().width);
+      let used = 0;
+      let count = 0;
+      for (let i = 0; i < widths.length; i += 1) {
+        const next = used + widths[i] + (i > 0 ? 2 : 0);
+        if (next > available) break;
+        used = next;
+        count += 1;
+      }
+      setFitCount(prev => (prev === count ? prev : count));
+    };
+    calc();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(calc) : null;
+    if (ro) {
+      if (mockHeaderRef.current) ro.observe(mockHeaderRef.current);
+      if (mockSlotRef.current) ro.observe(mockSlotRef.current);
+    }
+    window.addEventListener("resize", calc);
+    void document.fonts?.ready?.then(calc);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", calc);
+    };
+  }, [isMock, primaryTabs.length, groups.primary.join(","), reordering]);
 
   const [edges, setEdges] = useState({ left: false, right: false });
   const updateEdges = useCallback(() => {
@@ -163,6 +244,10 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     const onOpenStation = (event: Event) => {
       const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
       if (typeof stationId !== "string" || !stationId) return;
+      if (stationId === "__close__") {
+        setSelection(undefined);
+        return;
+      }
       setSelection({ id: stationId, routeId });
       setHiddenByDecide(false);
       setOverviewStation(true);
@@ -250,8 +335,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     setOrderNotice(clearStationOrder() ? "" : "Station order reset for this session only; browser storage is unavailable.");
   };
 
-  const renderTab = (item: StationTab, index: number, group: StationTab[], ids: string[]) => {
-    const next = item.id !== "try" && item.id !== "direction" && !stations.some(entry => entry.id === item.id);
+  const renderTab = (item: StationTab, index: number, group: StationTab[], ids: string[], inMore = false) => {
+    const descriptor = item.id === "try" && tryOpensPanel ? tryStationDescriptor : stations.find(entry => entry.id === item.id);
+    const next = item.id !== "try" && item.id !== "direction" && !descriptor?.Body;
     return <div key={item.id} className="shell-v2-station-tab" style={stationAccent(item.id)} data-station-id={item.id}
       data-drop-target={dropTarget === item.id ? "true" : undefined}
       onDragOver={event => {
@@ -268,7 +354,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         setDropTarget(null);
       }}>
       <button type="button" id={`station-tab-${item.id}`} aria-pressed={!panelHidden && activeTabIdForUi === item.id}
-        aria-label={next ? `${item.label}, Next` : undefined} title={item.forLine} draggable
+        aria-label={next ? (isMock ? `${item.label} (not ready)` : `${item.label}, Next`) : undefined} title={item.forLine} draggable
         onDragStart={event => {
           event.dataTransfer.effectAllowed = "move";
           event.dataTransfer.setData("application/x-vibesquad-station", item.id);
@@ -287,9 +373,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
             details.querySelector("summary")?.focus();
           }
         }}>
-        <StationArt item={item} />
-        {item.label}
-        {next && <i aria-hidden="true" />}
+        <StationArt item={item} size={isMock ? 16 : 20} />
+        <span>{item.label}</span>
+        {next && (isMock && inMore ? <span className="shell-v2-mock-not-ready">Not ready</span> : <i aria-hidden="true" />)}
       </button>
       {reordering && <span className="shell-v2-station-move">
         <button type="button" aria-label={`Move ${item.label} left`} disabled={index === 0}
@@ -299,7 +385,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       </span>}
     </div>;
   };
-  const moreActive = !panelHidden && !!activeTabIdForUi && moreTabs.some(item => item.id === activeTabIdForUi);
+  const visiblePrimary = isMock ? primaryTabs.slice(0, fitCount) : primaryTabs;
+  const overflowPrimary = isMock ? primaryTabs.slice(fitCount) : [];
+  const moreActive = !panelHidden && !!activeTabIdForUi && (moreTabs.some(item => item.id === activeTabIdForUi) || overflowPrimary.some(item => item.id === activeTabIdForUi));
   // Arrow keys walk every visible station button plus the More summary, in DOM order.
   const walkStrip = (event: ReactKeyboardEvent<HTMLElement>) => {
     const root = event.currentTarget.closest<HTMLElement>(".shell-v2-station-scroll");
@@ -317,7 +405,60 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     stops[next].focus();
   };
 
-  const controls = <div className="shell-v2-station-scroll" data-more={cockpit ? "true" : undefined} onKeyDown={walkStrip}>
+  const controls = isMock ? (
+    <header ref={mockHeaderRef} className="shell-v2-frame shell-v2-mock-topbar" data-testid="shell-v2-frame" aria-label="Shell v2">
+      <div className="shell-v2-mock-left">
+        {mockBar.wordmark}
+        {mockBar.projectSwitcher}
+      </div>
+      <div ref={mockSlotRef} className="shell-v2-mock-tabs-slot" onKeyDown={walkStrip}>
+        <nav ref={strip} className="shell-v2-station-strip shell-v2-mock-strip" aria-label="Cockpit stations" data-testid="shell-v2-station-strip">
+          {visiblePrimary.map((item, index) => renderTab(item, index, primaryTabs, groups.primary))}
+        </nav>
+        <details ref={moreRef} className="shell-v2-station-more shell-v2-mock-more" data-active={moreActive || undefined}
+          onKeyDown={event => {
+            if (event.key !== "Escape" || !event.currentTarget.open) return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.currentTarget.open = false;
+            event.currentTarget.querySelector("summary")?.focus();
+          }}>
+          <summary className="shell-v2-station-more-summary shell-v2-mock-more-summary" aria-label="More stations" data-testid="shell-v2-mock-more-trigger">More ▾</summary>
+          <div className="shell-v2-station-more-menu shell-v2-mock-more-menu" role="group" aria-label="More stations" data-testid="shell-v2-mock-more-menu">
+            {overflowPrimary.length > 0 && <div className="shell-v2-mock-more-group" data-testid="shell-v2-mock-overflow-tabs">
+              {overflowPrimary.map((item, index) => renderTab(item, fitCount + index, primaryTabs, groups.primary, true))}
+            </div>}
+            <div className="shell-v2-mock-more-group" data-testid="shell-v2-mock-secondary-tabs">
+              {moreTabs.map((item, index) => renderTab(item, index, moreTabs, groups.more, true))}
+            </div>
+            <div className="shell-v2-mock-more-divider" role="separator" />
+            <div className="shell-v2-mock-more-actions">
+              {mockBar.moreActions}
+              <button type="button" className="shell-v2-mock-more-action shell-v2-station-reorder" aria-pressed={reordering}
+                data-testid="shell-v2-mock-reorder-btn"
+                onClick={() => setReordering(value => !value)}>
+                <span>{reordering ? "Done reordering" : "Reorder"}</span>
+              </button>
+              {reordering && <button type="button" className="shell-v2-mock-more-action" aria-label="Reset station order" onClick={resetOrder}>Reset station order</button>}
+            </div>
+            <span className="shell-v2-sr-only" role="status">{orderNotice}</span>
+          </div>
+        </details>
+        <div ref={mockMeasureRef} className="shell-v2-mock-measure" aria-hidden="true">
+          {primaryTabs.map(item => (
+            <span key={item.id} className="shell-v2-mock-measure-tab">
+              <StationArt item={item} size={16} />
+              <span>{item.label}</span>
+              {reordering && <span className="shell-v2-mock-measure-move" />}
+            </span>
+          ))}
+        </div>
+      </div>
+      <div className="shell-v2-mock-right">
+        {mockBar.rightCluster}
+      </div>
+    </header>
+  ) : <div className="shell-v2-station-scroll" data-more={cockpit ? "true" : undefined} onKeyDown={walkStrip}>
       <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations left"
         disabled={!edges.left} onClick={() => scrollStations(-1)}>‹</button>
       <nav ref={strip} onScroll={updateEdges} className="shell-v2-station-strip" aria-label="Cockpit stations" data-testid="shell-v2-station-strip">
@@ -345,12 +486,16 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const stripContent = collapsed ? <details ref={disclosure} className="shell-v2-cockpit-stations" onToggle={updateEdges}>
     <summary>Stations</summary>{controls}
   </details> : controls;
-  const panel = open ? <ShellV2StationFrame
+  const panel = open ? (tab.id === "try" && tryOpensPanel && !project?.id ? (
+    <section key={`try-no-project:${routeId}`} className="shell-v2-station-panel" data-testid="shell-v2-station-panel" hidden={panelHidden || undefined} aria-labelledby="station-tab-try">
+      <ShellV2TryPanel projectId={null} />
+    </section>
+  ) : <ShellV2StationFrame
     key={JSON.stringify([project?.id, tab.id, routeId])} tab={tab} station={station}
     project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner} hideTitle={cockpit}
     hidden={panelHidden}
     screenId={tab.id === route?.kind ? route?.screenId : undefined}
-    artifactId={tab.id === route?.kind ? route?.artifactId : undefined} /> : null;
+    artifactId={tab.id === route?.kind ? route?.artifactId : undefined} />) : null;
 
   return renderCockpit ? renderCockpit(stripContent, panel, tab.id) : <>
     {stripContent}

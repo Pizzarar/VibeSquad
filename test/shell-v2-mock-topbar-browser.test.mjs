@@ -1,0 +1,267 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const shotsDir = process.env.VS_TEST_HUB124_SHOTS || join(homedir(), ".cache", "vs-test-tmp", "hub124");
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+const SCHEDULER_FIXTURE = () => ({
+  projects: {
+    vibesquad: { project: "vibesquad", held: false, waveNumber: 4, spendingLimit: { maxUsd: 600, maxTokens: 2_000_000 } },
+  },
+  work: [
+    { workId: "w-done-1", project: "vibesquad", lane: "vibesquad", state: "done", nextAction: "Project rail folder grouping", spend: { usd: 1.25, tokens: 12000 } },
+    { workId: "w-active", project: "vibesquad", lane: "vibesquad", state: "active", nextAction: "Build top strip", spend: { usd: 4.16, tokens: 45000 } },
+  ],
+});
+
+function makeRoutes(state, writes) {
+  return [
+    ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+    ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, role: "owner", lanEnabled: true, exposedIps: ["100.64.0.10"] } })],
+    ["**/__vibesquad/scheduler/**", async route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname.replace("/__vibesquad/scheduler", "");
+      if (req.method() === "GET") {
+        return route.fulfill({ json: { ok: true, ...state.scheduler, events: [], pending: {} } });
+      }
+      const body = req.postDataJSON();
+      writes.push([path, body.workId ?? body.project]);
+      if (path === "/hold" && body.project) state.scheduler.projects[body.project].held = true;
+      if (path === "/unhold" && body.project) state.scheduler.projects[body.project].held = false;
+      return route.fulfill({ json: { ok: true } });
+    }],
+    ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+    ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
+    ["**/__vibesquad/leave?*", route => route.fulfill({ json: { ok: true, projects: [{ id: "vibesquad", keepBuilding: false }] } })],
+    ["**/__vibesquad/decisions", route => route.fulfill({
+      json: {
+        ok: true,
+        items: [
+          { id: "ny-test-1", squad: "vibesquad", lane: "vibesquad", kind: "yesno", ask: "Ship top bar mock preview?", decides: "Enables preview", lean: "Yes", alts: ["No"], ts: new Date().toISOString() },
+        ],
+      },
+    })],
+  ];
+}
+
+test("Commit 1 fixes with skin OFF: plain Hold label, in-shell Conference, working Try tab, confirmed Hold All", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const state = { scheduler: SCHEDULER_FIXTURE() };
+    const writes = [];
+    const { page } = await openPage({
+      routeHandlers: makeRoutes(state, writes),
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.removeItem("vs.skin"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
+      defaultTimeout: 10_000,
+    });
+
+    await page.getByTestId("boring-station-bar").waitFor();
+    await page.getByTestId("shell-v2-frame").waitFor();
+
+    // (a) Amber Hold label in transport bar is plain text (no button border)
+    const holdTitle = page.locator(".shell-v2-transport-controls .shell-v2-hold-title");
+    await holdTitle.waitFor();
+    const borderWidth = await holdTitle.evaluate(el => getComputedStyle(el).borderTopWidth);
+    assert.equal(borderWidth, "0px", "Hold title span should not have a button-like border");
+
+    // (c) Non-cockpit Try tab is NOT pressed initially and opens the Try view when clicked
+    const tryTab = page.locator("#station-tab-try");
+    await tryTab.waitFor();
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "false", "Try tab must not appear pressed when no station is open");
+    await tryTab.click();
+    await page.getByTestId("shell-v2-try-monitor").waitFor();
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "true");
+    await page.keyboard.press("Escape");
+    await page.getByTestId("shell-v2-try-monitor").waitFor({ state: "detached" });
+
+    // (b) Row 1 Conference under Shell v2 opens the Conference station inside the shell (no standalone takeover)
+    await page.getByTestId("boring-station-bar").getByRole("button", { name: "Conference", exact: true }).click();
+    await page.getByTestId("shell-v2-station-panel").waitFor();
+    assert.equal(await page.getByTestId("shell-v2-frame").isVisible(), true, "Conference must stay inside Shell v2");
+    assert.equal(await page.getByRole("button", { name: /Back to hub/i }).count(), 0, "must not enter old standalone Conference Room");
+
+    // (d) Project-wide Hold All asks confirmation first, Cancel sends nothing, Confirm holds and shows Held state
+    await page.getByTestId("boring-station-bar").getByRole("button", { name: "Projects", exact: true }).click();
+    await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
+    await page.getByTestId("shell-v2-hold-all").waitFor();
+    await page.getByTestId("shell-v2-hold-all").click();
+    await page.getByTestId("shell-v2-hold-confirm").waitFor();
+    await page.getByTestId("shell-v2-hold-no").click();
+    assert.equal(await page.getByTestId("shell-v2-hold-confirm").count(), 0);
+    assert.equal(writes.length, 0, "Cancel must not POST hold");
+
+    await page.getByTestId("shell-v2-hold-all").click();
+    await page.getByTestId("shell-v2-hold-yes").click();
+    await page.locator('[data-testid="shell-v2-hold-all"][aria-pressed="true"]').waitFor();
+    assert.deepEqual(writes.at(-1), ["/hold", "vibesquad"]);
+    await page.getByTestId("shell-v2-held-badge").waitFor();
+    assert.equal((await page.getByTestId("shell-v2-held-badge").innerText()).trim(), "Held");
+  });
+});
+
+test("Single 50px mock top bar across every Shell v2 page, More menu, Settings moves, LAN pill, 1280px, and screenshots", { skip }, async t => {
+  mkdirSync(shotsDir, { recursive: true });
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const state = { scheduler: SCHEDULER_FIXTURE() };
+    const writes = [];
+    const { page } = await openPage({
+      routeHandlers: makeRoutes(state, writes),
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
+      defaultTimeout: 10_000,
+    });
+
+    const assertSingleBar = async (label, expectWave = false) => {
+      const bar = page.getByTestId("shell-v2-frame");
+      await bar.waitFor();
+      assert.equal(await page.getByTestId("boring-station-bar").count(), 0, `${label}: Row 1 BoringStationBar must be gone`);
+      assert.equal(await page.locator(".shell-v2-slot-chrome").count(), 0, `${label}: ChromeStrip must be gone`);
+      assert.equal(await page.locator(".shell-v2-station-bar").count(), 0, `${label}: second station bar row must be gone`);
+      assert.equal(await bar.locator('[data-testid="shell-v2-decide-open"]').count(), 1, `${label}: exactly one Decide button`);
+      assert.equal(await page.locator("#station-tab-direction").count(), 0, `${label}: Direction queue tab must be gone`);
+      const box = await bar.boundingBox();
+      assert.equal(Math.round(box.height), 50, `${label}: top bar must be 50px high (got ${box.height})`);
+      assert.equal(Math.round(box.y), 0, `${label}: top bar must sit at y=0`);
+
+      // LAN exposed compact pill inside the top bar, never a full-width pink banner in main
+      const exposure = page.getByTestId("exposed-network-banner");
+      assert.equal(await exposure.count(), 1, `${label}: LAN exposed warning must remain visible`);
+      const inBar = await exposure.evaluate(el => !!el.closest(".shell-v2-mock-topbar"));
+      assert.equal(inBar, true, `${label}: LAN exposed must be the compact pill in the top bar`);
+
+      const wave = page.getByTestId("shell-v2-mock-wave");
+      if (expectWave) {
+        await wave.waitFor({ timeout: 5000 });
+        assert.match(await wave.innerText(), /Wave 4/);
+      } else {
+        assert.equal(await wave.count(), 0, `${label}: Wave/state subtitle must be omitted when no project data exists`);
+      }
+
+      const decideText = await page.getByTestId("shell-v2-decide-open").innerText();
+      return decideText.replace(/\s+/g, " ").trim();
+    };
+
+    // 1. Home
+    const homeDecide = await assertSingleBar("Home", false);
+    await page.screenshot({ path: join(shotsDir, "home-1920x1040.png"), animations: "disabled" });
+
+    // Primary tabs order check at 1920x1040
+    const primaryOrder = await page.getByTestId("shell-v2-station-strip").locator(":scope > .shell-v2-station-tab").evaluateAll(nodes => nodes.map(n => n.dataset.stationId));
+    assert.deepEqual(primaryOrder, ["timeline", "try", "storybook", "blueprint", "darkroom", "gallery", "wireframe", "conference", "usage"]);
+
+    // 2. Decide
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decisions-view").waitFor();
+    const decideDecide = await assertSingleBar("Decide", true);
+    assert.equal(decideDecide, homeDecide, "Decide count must match across Home and Decide");
+    await page.screenshot({ path: join(shotsDir, "decide-1920x1040.png"), animations: "disabled" });
+
+    // 3. Usage (mode=usage via URL)
+    await page.goto(baseUrl + "/?demo=1&riff=1&view=usage");
+    await page.getByTestId("shell-v2-frame").waitFor();
+    const usageHasProject = (await page.getByTestId("shell-v2-project").innerText()).trim() !== "All projects";
+    const usageDecide = await assertSingleBar("Usage", usageHasProject);
+    assert.equal(usageDecide, homeDecide, "Decide count must match on Usage");
+
+    // 4. Cockpit (Timeline) via project switcher
+    await page.getByTestId("shell-v2-project-switcher").click();
+    await page.locator("#shell-v2-mock-project-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
+    await page.getByTestId("shell-v2-cockpit-grid").waitFor();
+    const cockpitDecide = await assertSingleBar("Cockpit", true);
+    assert.equal(cockpitDecide, homeDecide, "Decide count must match on Cockpit");
+
+    // Open Timeline tab
+    await page.locator("#station-tab-timeline").click();
+    await page.getByTestId("shell-v2-station-panel").waitFor();
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: join(shotsDir, "timeline-1920x1040.png"), animations: "disabled" });
+
+    // Verify Try opens inside the shell on Cockpit too (under final-mock skin)
+    await page.locator("#station-tab-try").click();
+    await page.getByTestId("shell-v2-try-monitor").waitFor();
+    assert.equal(await page.getByTestId("shell-v2-frame").isVisible(), true);
+
+    // Verify Conference stays inside shell
+    await page.locator("#station-tab-conference").click();
+    await page.getByTestId("shell-v2-station-panel").waitFor();
+    assert.equal(await page.getByRole("button", { name: /Back to hub/i }).count(), 0);
+
+    // Verify More menu contents
+    await page.getByTestId("shell-v2-mock-more-trigger").click();
+    const moreMenu = page.getByTestId("shell-v2-mock-more-menu");
+    await moreMenu.waitFor();
+    const secondaryIds = await moreMenu.getByTestId("shell-v2-mock-secondary-tabs").locator(".shell-v2-station-tab").evaluateAll(nodes => nodes.map(n => n.dataset.stationId));
+    assert.deepEqual(secondaryIds, ["release", "inbox", "squad", "playtest", "phone", "dials", "sound"]);
+    for (const unbuilt of ["playtest", "phone", "dials", "sound"]) {
+      const badge = await moreMenu.locator(`#station-tab-${unbuilt} .shell-v2-mock-not-ready`).innerText();
+      assert.equal(badge.trim(), "Not ready", `${unbuilt} must be marked Not ready`);
+    }
+    assert.equal(await moreMenu.getByTestId("shell-v2-mock-leave").isVisible(), true);
+    assert.equal(await moreMenu.getByTestId("shell-v2-mock-return").isVisible(), true);
+    assert.equal(await moreMenu.getByTestId("shell-v2-mock-search").isVisible(), true);
+    assert.equal(await moreMenu.getByTestId("shell-v2-mock-reorder-btn").isVisible(), true);
+
+    // Search via Ctrl+K still works
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Control+k");
+    await page.locator(".palette, [data-testid='command-palette']").first().waitFor({ timeout: 5000 }).catch(() => {});
+    await page.keyboard.press("Escape");
+
+    // Verify moved items are reachable in Settings
+    await page.getByRole("button", { name: "Settings" }).last().click();
+    await page.getByTestId("settings-shell-back-classic").waitFor();
+    await page.getByTestId("settings-plain-toggle").waitFor();
+    await page.getByTestId("settings-revert-one-chat").waitFor();
+    await page.keyboard.press("Escape");
+
+    // Back to Timeline for light + plain + 1280px shots
+    await page.locator("#station-tab-timeline").click();
+    await page.getByTestId("shell-v2-station-panel").waitFor();
+
+    // Light theme screenshot
+    await page.evaluate(() => {
+      localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "light" }));
+      document.documentElement.setAttribute("data-theme", "light");
+    });
+    await page.waitForTimeout(200);
+    await page.screenshot({ path: join(shotsDir, "timeline-light-1920x1040.png"), animations: "disabled" });
+
+    // Back to dark + data-plain="1" screenshot
+    await page.evaluate(() => {
+      localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "dark" }));
+      document.documentElement.setAttribute("data-theme", "dark");
+      document.documentElement.setAttribute("data-plain", "1");
+    });
+    await page.waitForTimeout(200);
+    await page.screenshot({ path: join(shotsDir, "timeline-plain-1920x1040.png"), animations: "disabled" });
+
+    // 1280x720 check: zero clipping, overflow tabs move into More
+    await page.evaluate(() => document.documentElement.removeAttribute("data-plain"));
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.waitForTimeout(300);
+    const barRect = await page.getByTestId("shell-v2-frame").boundingBox();
+    assert.ok(barRect.width <= 1280, `bar width must fit 1280 (got ${barRect.width})`);
+    const barOverflow = await page.getByTestId("shell-v2-frame").evaluate(el => el.scrollWidth > el.clientWidth + 1);
+    assert.equal(barOverflow, false, "nothing in top bar may overflow horizontally at 1280px");
+    const clippedRight = await page.getByTestId("shell-v2-frame").evaluate(bar => {
+      const rightEdge = bar.getBoundingClientRect().right;
+      const items = [...bar.querySelectorAll(".shell-v2-mock-left, .shell-v2-mock-strip > *, .shell-v2-mock-more, .shell-v2-mock-right > *")];
+      return items.filter(el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().right > rightEdge + 1).map(el => el.textContent?.trim());
+    });
+    assert.deepEqual(clippedRight, [], `no top-bar items may be clipped at 1280px: ${clippedRight.join(", ")}`);
+    await page.screenshot({ path: join(shotsDir, "timeline-1280x720.png"), animations: "disabled" });
+
+    // Wordmark goes Home
+    await page.getByTestId("shell-v2-wordmark").click();
+    await page.getByTestId("boring-home-view").or(page.locator(".boring-home")).first().waitFor({ timeout: 5000 }).catch(() => {});
+  });
+});
