@@ -174,13 +174,24 @@ test("integrated browser: identical asks in two projects, one mirrored & answere
     const betaAskId = await betaChatCard.getAttribute("data-ask-id");
     assert.ok(betaAskId && betaAskId.startsWith("decision-p:beta:"), `expected scoped beta ask id, got ${betaAskId}`);
     assert.equal(await page.locator('[data-testid^="decide-chat-ask-"][data-project-id="alpha"]').count(), 0, "alpha chat mirror suppressed in favor of logged decision");
-    assert.equal(await page.locator('[data-ask-id="ny-alpha-mirror"]').count(), 1, "alpha logged decision visible");
-    assert.equal(await page.locator('[data-ask-id="ny-alpha-unrelated"]').count(), 1, "alpha unrelated logged decision visible");
+    // The new look lists every question on the left and opens one card at a time on the right.
+    const questions = page.getByTestId("decide-mock-questions").locator('[data-testid^="decide-mock-q-"]');
+    const questionRow = (id) => page.getByTestId(`decide-mock-q-${id}`);
+    for (const [id, what] of [["ny-alpha-mirror", "alpha logged decision"], ["ny-alpha-unrelated", "alpha unrelated logged decision"]]) {
+      assert.equal(await questionRow(id).count(), 1, `${what} listed once`);
+      assert.ok(await questionRow(id).isVisible(), `${what} visible`);
+      await questionRow(id).click();
+      await page.locator(`[data-ask-id="${id}"]`).waitFor({ timeout: 10_000 });
+      assert.equal(await page.locator(`[data-ask-id="${id}"]`).count(), 1, `${what} opens its card`);
+    }
 
     // Total = ny-alpha-mirror (1) + ny-alpha-unrelated (1) + beta unlogged worker chat ask (1) = 3.
-    await page.getByTestId("one-decide-count").getByText("3 asks need you").waitFor({ timeout: 10_000 });
-    assert.equal(await page.getByTestId("boring-decision-pill-alpha").locator(".boring-decision-pill-count").innerText(), "2");
-    assert.equal(await page.getByTestId("boring-decision-pill-beta").locator(".boring-decision-pill-count").innerText(), "1");
+    await page.locator(".shell-v2-station-ramp-title").getByText("Decide: 3 waiting", { exact: true }).waitFor({ timeout: 10_000 });
+    assert.equal(await questions.count(), 3);
+    const projectCounts = await page.getByTestId("decide-mock-project-filter").locator("option").allInnerTexts();
+    assert.deepEqual(projectCounts, ["All projects (3)", "Alpha (2)", "Beta (1)"]);
+    assert.equal(await questions.filter({ hasText: "Alpha, main" }).count(), 2);
+    assert.equal(await questions.filter({ hasText: "Beta, @build" }).count(), 1);
 
     // H11: unrelated ask from rn-worker-alpha MUST NOT hide held work w-held-alpha or its Resume control.
     const heldRow = page.getByTestId("decide-held-held:w-held-alpha");
@@ -188,10 +199,14 @@ test("integrated browser: identical asks in two projects, one mirrored & answere
     assert.ok(await heldRow.getByRole("button", { name: /Lift hold: Card/ }).isVisible(), "Resume stays visible");
 
     // H6: Answering alpha's mirrored ask goes through POST /__vibesquad/decisions/answer (claim/close checks apply).
+    await questionRow("ny-alpha-mirror").click();
     await page.getByTestId("boring-decision-alt-ny-alpha-mirror-0").click();
     await page.getByTestId("boring-decision-send-btn").click();
     await page.getByTestId("boring-decision-send-now-btn").click();
-    await page.waitForFunction(() => !document.querySelector('[data-ask-id="ny-alpha-mirror"]'), { timeout: 10_000 });
+    await questionRow("ny-alpha-mirror").waitFor({ state: "detached", timeout: 10_000 });
+    assert.equal(await page.locator('[data-ask-id="ny-alpha-mirror"]').count(), 0, "its card closes too");
+    assert.equal(await questionRow("ny-alpha-unrelated").count(), 1, "answering one question keeps the other listed");
+    assert.equal(await questions.count(), 2, "nothing took its place in the list");
     assert.equal(decisionAnswerCalls.length, 1, "mirrored ask routed through server decisions/answer");
     assert.equal(decisionAnswerCalls[0].answers[0].id, "ny-alpha-mirror");
     assert.equal(runnerInputs.filter((x) => x.agentId === "rn-worker-alpha").length, 0, "runner never received mirrored ask directly");
@@ -199,6 +214,7 @@ test("integrated browser: identical asks in two projects, one mirrored & answere
     assert.equal(await page.locator('[data-testid^="decide-chat-ask-"][data-project-id="alpha"]').count(), 0, "closed mirror stays gone");
 
     // H7: Beta's unlogged chat ask loses its first send response -> Send again reuses the EXACT same clientMsgId.
+    await questionRow(betaAskId).click();
     await betaChatCard.getByTestId(`decide-chat-lean-${betaAskId}`).click();
     const retryBtn = betaChatCard.getByTestId(`decide-chat-retry-${betaAskId}`);
     await retryBtn.waitFor({ timeout: 10_000 });

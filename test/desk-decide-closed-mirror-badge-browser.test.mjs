@@ -69,6 +69,9 @@ const makeAgents = () => [
   { id: "rn-worker-beta", title: "Beta Worker", status: "idle", provider: "codex", cwd: "/workspace/beta", labels: { team: "beta", lane: "build", role: "worker" } },
 ];
 
+// The new look says the count in the page's title bar: "Decide: 1 waiting".
+const decideTitle = (page, count) => page.locator(".shell-v2-station-ramp-title").getByText(`Decide: ${count} waiting`, { exact: true }).waitFor({ timeout: 10_000 });
+
 function badgeCountText(locator) {
   return locator.evaluate((el) => {
     const span = el.querySelector(".shell-v2-decide-count, .shell-v2-rail-badge");
@@ -152,7 +155,7 @@ test("idea-3599: Decide badge drops to 0 when an open logged mirror closes while
     });
 
     await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
-    await page.getByTestId("one-decide-count").getByText("1 ask needs you").waitFor({ timeout: 10_000 });
+    await decideTitle(page, 1);
     const headerBadge = page.getByTestId("shell-v2-decide-open");
     await headerBadge.waitFor({ timeout: 10_000 });
     assert.equal(await badgeCountText(headerBadge), "1", "badge starts at 1 while mirror is open");
@@ -162,7 +165,7 @@ test("idea-3599: Decide badge drops to 0 when an open logged mirror closes while
     await page.getByTestId("boring-decision-send-now-btn").click();
 
     await page.waitForFunction(() => !document.querySelector('[data-ask-id="ny-alpha-mirror"]'), { timeout: 10_000 });
-    await page.getByTestId("one-decide-count").getByText(/0 asks need you|All clear/).waitFor({ timeout: 10_000 });
+    await decideTitle(page, 0);
     assert.equal(await page.locator('[data-testid^="decide-chat-ask-"][data-project-id="alpha"]').count(), 0, "One Decide hides closed mirror");
     assert.equal(await badgeCountText(headerBadge), "0", "Decide header badge matches One Decide (0) after mirror closes");
   });
@@ -188,7 +191,7 @@ test("idea-3599: Decide badge hides a mirror closed before page load via log ent
     });
 
     await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
-    await page.getByTestId("one-decide-count").getByText(/0 asks need you|All clear/).waitFor({ timeout: 10_000 });
+    await decideTitle(page, 0);
     assert.equal(await page.locator('[data-testid^="decide-chat-ask-"][data-project-id="alpha"]').count(), 0, "One Decide hides pre-closed mirror via log");
     const headerBadge = page.getByTestId("shell-v2-decide-open");
     await headerBadge.waitFor({ timeout: 10_000 });
@@ -227,7 +230,7 @@ test("idea-3599: Decide badge hides a mirror closed before page load via log ent
     // Open One Decide and confirm badge and page agree on 2.
     await headerBadge.click();
     await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
-    await page.getByTestId("one-decide-count").getByText("2 asks need you").waitFor({ timeout: 10_000 });
+    await decideTitle(page, 2);
     assert.equal(await badgeCountText(headerBadge), "2");
   });
 });
