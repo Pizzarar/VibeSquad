@@ -16,7 +16,7 @@ import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
 import { demoLog, type FeedEntry } from "./demo";
 import { DEMO } from "./demoFlag";
 import { IdeaInbox, refreshInboxCards, useFocusedInboxCard, useInboxCards } from "./IdeaInbox";
-import { clearRightPane, closeTab, collapseSplit, getPanes, openAgent, openAgentInTab, resolveTabKind, setActivePane, toggleSplit, usePanes } from "./panes";
+import { activeTabId, clearRightPane, closeTab, collapseSplit, getPanes, openAgent, openAgentInTab, resolveTabKind, setActivePane, toggleSplit, usePanes } from "./panes";
 import { sendMessage, usePaseo } from "./paseo";
 import { createQuickBugsPin } from "./pinActions";
 import { setBoringLandedGen, setBoringScreenKeys, setBoringShownAgent, spinUpPin } from "./pinFocus";
@@ -1422,12 +1422,20 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const workspace = shellV2 && workspaceFits && !opening && mode !== "usage" && !returnView;
   const inboxRows = shownDecisionProject ? withoutDecisionAskers(decisionScope.visibleItems) : portfolioAttention;
   const stoppedAgents = attentionRows.filter(({ item }) => item.kind === "error");
+  const openOneDecide = (projectId: string | null = null) => {
+    const active = activeTabId(getPanes());
+    if (active && resolveTabKind(active)) closeTab(active);
+    setDecisionProject(projectId);
+    setProjectOverview(false);
+    setMode("decisions");
+  };
   useEffect(() => {
-    const onOpenDecide = () => {
-      setDecisionProject(null);
-      setProjectOverview(false);
-      setMode("decisions");
-    };
+    if (mode !== "decisions") return;
+    const active = activeTabId(getPanes());
+    if (active && resolveTabKind(active)) closeTab(active);
+  }, [mode]);
+  useEffect(() => {
+    const onOpenDecide = () => openOneDecide();
     window.addEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
     return () => window.removeEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
   }, []);
@@ -1469,7 +1477,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         attentionCount={decideCount} attentionError={pendingAttention.some(({ item }) => item.kind === "error")} decisionRefreshError={decisionRefreshError}
         onHome={owner ? () => setMode("home") : undefined}
         onTry={owner ? () => { setMode("home"); setTryRequest(true); } : undefined}
-        onDecide={() => { setDecisionProject(null); setMode("decisions"); }}
+        onDecide={() => openOneDecide()}
         onConference={onConference} onSearch={() => openOverlay("palette")}
         onLeave={ownerCanLeave ? trigger => openShellDialog("leave", trigger) : undefined}
         onReturn={owner ? trigger => openShellDialog("return", trigger) : undefined}
@@ -1481,7 +1489,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         }}
         spend={shellV2 ? (owner ? (hasRecordedSpend(schedulerFeed.status, shellProject?.id ?? null) ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : undefined) : null) : undefined}
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />}
-      {shellV2 && <BoringShellV2 openAttention={openNeedsYou} onStartOverlord={ownerCanEdit ? onSpinUpOverlord : undefined} overlordBusy={overlordBusy} overlordError={overlordError} onDecide={() => { setDecisionProject(null); setMode("decisions"); }} project={shellProject} projectViews={allViews} projectFolders={folders} projectLogs={projectLogs} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
+      {shellV2 && <BoringShellV2 openAttention={openNeedsYou} onStartOverlord={ownerCanEdit ? onSpinUpOverlord : undefined} overlordBusy={overlordBusy} overlordError={overlordError} onDecide={() => openOneDecide()} project={shellProject} projectViews={allViews} projectFolders={folders} projectLogs={projectLogs} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
         onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings} onSuccessor={onSuccessor}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam
@@ -1528,7 +1536,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           <div className="boring-return-panel">
             <BoringReturnView key={ownerName} owner={ownerName} onClose={closeShellDialog}
               projectIds={allViews.map(item => item.team.id)}
-              onOpenDecide={() => { closeShellDialog(); setDecisionProject(null); setMode("decisions"); }}
+              onOpenDecide={() => { closeShellDialog(); openOneDecide(); }}
               onOpenProject={id => { closeShellDialog(); openProject(id); }} />
           </div>
         </dialog>
@@ -1606,17 +1614,17 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           <div className="boring-dashboard-wrap">
             <BoringHome inWorkspace={workspace} decisions={decisionScope.portfolioItems} decideCount={decideCount} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
               onNewProject={ownerCanEdit ? onNewSquad : undefined} projectModel={boringSidebarModel} onOpenLane={openHomeLane}
-              onOpenAttention={() => { setDecisionProject(null); setMode("decisions"); }}
+              onOpenAttention={() => openOneDecide()}
               onOpenMain={v => pickCore("_riffbot", boringSidebarModel(v, now).core.riffbot.agentId, v.team.id)}
               renderDirection={team => <DirectionChip project={team.name} direction={team.direction} />}
-              onOpenDecide={() => { setDecisionProject(null); setMode("decisions"); }}
+              onOpenDecide={() => openOneDecide()}
               onOpenProject={openProjectOverview} />
           </div>
         )}
         {!opening && returnView && (
           <div className="boring-dashboard-wrap">
             <BoringReturnView key={ownerName} owner={ownerName} titleId="return-mode-title" projectIds={allViews.map(item => item.team.id)}
-              onOpenDecide={(id) => { setDecisionProject(id); setMode("decisions"); }} onOpenProject={openProject} />
+              onOpenDecide={(id) => openOneDecide(id)} onOpenProject={openProject} />
           </div>
         )}
         {!opening && mode === "usage" && (

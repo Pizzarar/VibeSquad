@@ -120,6 +120,28 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
         const askId = await card.getAttribute("data-ask-id");
         const jumpBtn = card.getByTestId(`decision-jump-${askId}`);
         assert.ok(await jumpBtn.isVisible(), `jump button visible at ${width}px/${font}px`);
+        await jumpBtn.scrollIntoViewIfNeeded();
+        await jumpBtn.hover();
+        const hits = await jumpBtn.evaluate(btn => {
+          const r = btn.getBoundingClientRect();
+          const y = r.top + r.height / 2;
+          const dx = Math.min(4, r.width / 4);
+          return [["left", r.left + dx], ["middle", r.left + r.width / 2], ["right", r.right - dx]].map(([name, x]) => {
+            const hit = document.elementFromPoint(x, y);
+            return { name, ok: Boolean(hit && (hit === btn || btn.contains(hit))), tag: hit?.tagName, cls: hit?.className };
+          });
+        });
+        assert.deepEqual(hits.filter(h => !h.ok), [], `jump button covered while hovered at ${width}px/${font}px: ${JSON.stringify(hits)}`);
+        const applyBtn = card.locator("xpath=ancestor::div[contains(concat(' ',normalize-space(@class),' '),' tl-assistant ')][1]").locator(".promise-action");
+        assert.ok(await applyBtn.isVisible(), `Apply to Promise visible while hovered at ${width}px/${font}px`);
+        const applyHit = await applyBtn.evaluate(btn => {
+          const r = btn.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return Boolean(hit && (hit === btn || btn.contains(hit)));
+        });
+        assert.equal(applyHit, true, `Apply to Promise reachable by mouse at ${width}px/${font}px`);
+        await applyBtn.focus();
+        assert.equal(await applyBtn.evaluate(el => document.activeElement === el), true, `Apply to Promise reachable by keyboard at ${width}px/${font}px`);
       }
       await page.getByTestId("shell-v2-right-stack").evaluate(el => {
         el.style.width = ""; el.style.maxWidth = ""; el.style.fontSize = "";
@@ -139,12 +161,13 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
       const card = chat.getByTestId("decision-card-inline").first();
       const askId = await card.getAttribute("data-ask-id");
       const jumpBtn = card.getByTestId(`decision-jump-${askId}`);
-      await jumpBtn.focus();
-      await page.keyboard.press("Enter");
+      await jumpBtn.click();
       await page.getByTestId("boring-decision-desk").waitFor();
       await page.locator(`[data-ask-id="${askId}"][data-targeted="true"]`).waitFor();
       const deskCard = page.getByTestId("boring-decision-card-ny-w4a");
       await deskCard.waitFor();
+      const deferredFold = page.getByTestId("boring-decision-deferred");
+      if (await deferredFold.count()) await deferredFold.locator("summary").click();
       const letterCard = page.getByTestId("boring-decision-card-ny-w4b");
       await letterCard.waitFor();
 

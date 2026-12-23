@@ -53,3 +53,10 @@
   opacity: 0;
   pointer-events: none;
 }
+/* Keep message actions in flow below a decision card so hovering never covers the jump row. */
+.tl-assistant:has(.decision-card) > .tl-actions {
+  position: static;
+  width: fit-content;
+  max-width: 100%;
+  margin: 6px 0 0 auto;
+}
