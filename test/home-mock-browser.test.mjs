@@ -5,11 +5,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  buildProjectFeatureRows,
   computePortfolioSpend,
   computePromisedProgress,
   formatWaitingDuration,
+  HOME_FEATURES_VISIBLE,
   homeLimitsRows,
   recentAwayEntries,
+  resolveProjectStatusLine,
 } from "../src/homePortfolio.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
@@ -136,6 +139,81 @@ test("homeLimitsRows picks tightest active limit bar per provider and skips off/
   );
 });
 
+test("buildProjectFeatureRows orders blocked/needs-you/try-it/checking/building/ready-to-start and never lists bare lanes", () => {
+  const now = Date.parse("2026-12-23T18:00:00.000Z");
+  const scheduler = {
+    projects: { alpha: { project: "alpha", held: false } },
+    work: [
+      { workId: "w-ready", project: "alpha", lane: "core", state: "queued", nextAction: "Queued docs refresh" },
+      { workId: "w-build", project: "alpha", lane: "core", state: "active", nextAction: "Build parser upgrade", dispatch: { attempts: [{ agentId: "a-w1" }] } },
+      { workId: "w-check", project: "alpha", lane: "ui", state: "evidence-ready", nextAction: "Verify drawer focus" },
+      { workId: "w-held", project: "alpha", lane: "core", state: "held", nextAction: "Confirm cache retention", holdReason: "Needs owner call" },
+      { workId: "w-stop", project: "alpha", lane: "core", state: "blocked", nextAction: "Release signing gate", reason: "Blocked on key" },
+    ],
+    promises: [
+      { project: "alpha", lane: "docs", proposalId: "pr-plan", state: "awaiting-start", title: "Export bundle schema" },
+    ],
+  };
+  const view = {
+    team: { id: "alpha", name: "AlphaApp", paths: [], lanes: [{ id: "core", name: "Core engine" }, { id: "ui", name: "Layout pass" }, { id: "docs", name: "Guide draft" }] },
+    lanes: [{
+      lane: { id: "core", name: "Core engine" },
+      members: [{ kind: "worker", agentType: "code", agent: { id: "a-w1", status: "running", title: "Builder", labels: {} } }],
+      lead: null,
+      brainstorm: null,
+    }],
+    members: [{ kind: "worker", agentType: "code", agent: { id: "a-w1", status: "running", title: "Builder", labels: {} } }],
+    running: 1,
+  };
+  const tryRows = [
+    { id: "try-1", projectId: "alpha", projectName: "AlphaApp", label: "Preview build A", href: "about:blank", noteCount: 1 },
+  ];
+  const rows = buildProjectFeatureRows({ projectId: "alpha", scheduler, view, activeTryRows: tryRows, now });
+  assert.deepEqual(
+    rows.map(r => [r.name, r.state]),
+    [
+      ["Release signing gate", "blocked"],
+      ["Confirm cache retention", "needs you"],
+      ["Preview build A", "try it"],
+      ["Verify drawer focus", "checking"],
+      ["Build parser upgrade", "building"],
+      ["Export bundle schema", "ready to start"],
+      ["Queued docs refresh", "ready to start"],
+    ],
+  );
+  // Empty project with only lanes shows zero feature rows (never lists lanes)
+  const emptyView = {
+    team: { id: "gamma", name: "GammaSite", paths: [], lanes: [{ id: "site", name: "Landing page" }] },
+    lanes: [{ lane: { id: "site", name: "Landing page" }, members: [], lead: null, brainstorm: null }],
+    members: [],
+    running: 0,
+  };
+  assert.deepEqual(buildProjectFeatureRows({ projectId: "gamma", scheduler, view: emptyView, activeTryRows: tryRows, now }), []);
+});
+
+test("resolveProjectStatusLine never says Building when 0 agents are working", () => {
+  assert.deepEqual(
+    resolveProjectStatusLine({ projectErr: false, isHeld: false, runningAgents: 0, hasBuildingWork: true, decideCount: 1, asleep: false }),
+    { state: "idle", lead: "Idle", needComma: false, needCount: 1 },
+  );
+  assert.deepEqual(
+    resolveProjectStatusLine({ projectErr: false, isHeld: false, runningAgents: 2, hasBuildingWork: true, decideCount: 3, asleep: false }),
+    { state: "running", lead: "Building", needComma: true, needCount: 3 },
+  );
+  assert.deepEqual(
+    resolveProjectStatusLine({ projectErr: false, isHeld: false, runningAgents: 1, hasBuildingWork: false, decideCount: 0, asleep: false }),
+    { state: "running", lead: "1 agent working", needComma: false, needCount: 0 },
+  );
+  assert.deepEqual(
+    resolveProjectStatusLine({ projectErr: false, isHeld: false, runningAgents: 2, hasBuildingWork: false, decideCount: 1, asleep: false }),
+    { state: "running", lead: "2 agents working", needComma: false, needCount: 1 },
+  );
+  assert.deepEqual(
+    resolveProjectStatusLine({ projectErr: false, isHeld: true, runningAgents: 2, hasBuildingWork: true, decideCount: 0, asleep: false }),
+    { state: "held", lead: "On hold", needComma: false, needCount: 0 },
+  );
+});
+
 // --- Contrast helper ---
 
 async function resolveRgba(locator, prop) {
@@ -243,14 +321,20 @@ function makeRoutes({ empty = false } = {}) {
         },
         work: [
           { workId: "w-1", project: "alpha", lane: "core", state: "done", spend: { usd: 2.4 } },
-          { workId: "w-2", project: "alpha", lane: "ui", state: "active", spend: { usd: 3.15 } },
-          { workId: "w-3", project: "beta", lane: "sync", state: "active", spend: { usd: 1.25 } },
+          { workId: "w-2", project: "alpha", lane: "ui", state: "active", nextAction: "Build card grid layout", spend: { usd: 3.15 } },
+          { workId: "w-a-block", project: "alpha", lane: "core", state: "blocked", nextAction: "Background indexing gate", reason: "Waiting on quota check" },
+          { workId: "w-a-hold", project: "alpha", lane: "core", state: "held", nextAction: "Enable search cache", holdReason: "Owner choice needed" },
+          { workId: "w-a-check", project: "alpha", lane: "ui", state: "evidence-ready", nextAction: "Verify keyboard focus ring" },
+          { workId: "w-a-queue", project: "alpha", lane: "docs", state: "queued", nextAction: "Write quickstart notes" },
+          { workId: "w-3", project: "beta", lane: "sync", state: "active", nextAction: "Offline retry queue", spend: { usd: 1.25 } },
         ],
         promises: [
           { project: "alpha", lane: "core", proposalId: "pr-1", landing: "landed" },
-          { project: "alpha", lane: "ui", proposalId: "pr-2", workIds: ["w-2"] },
-          { project: "beta", lane: "sync", proposalId: "pr-3", workIds: ["w-3"] },
-          { project: "gamma", lane: "site", proposalId: "pr-4", state: "planned" },
+          { project: "alpha", lane: "ui", proposalId: "pr-2", workIds: ["w-2"], title: "Card grid layout" },
+          { project: "alpha", lane: "docs", proposalId: "pr-5", state: "awaiting-start", title: "Export diagnostic bundle" },
+          { project: "alpha", lane: "core", proposalId: "pr-6", state: "awaiting-start", title: "Archive stale snapshots" },
+          { project: "alpha", lane: "ui", proposalId: "pr-7", landing: "landed" },
+          { project: "beta", lane: "sync", proposalId: "pr-3", workIds: ["w-3"], title: "Offline retry queue" },
         ],
       };
   const digest = empty
@@ -333,7 +417,7 @@ for (const theme of ["dark", "light"]) {
       // KPI strip
       assert.equal(await page.getByTestId("home-kpi-decide").locator(".home-mock-kpi-num").innerText(), "2");
       assert.equal(await page.getByTestId("home-kpi-try").locator(".home-mock-kpi-num").innerText(), "2");
-      assert.equal(await page.getByTestId("home-kpi-promised").locator(".home-mock-kpi-num").innerText(), "25%");
+      assert.equal(await page.getByTestId("home-kpi-promised").locator(".home-mock-kpi-num").innerText(), "33%");
       assert.equal(await page.getByTestId("home-mock-spend").innerText(), "$6.80 spent");
 
       // Start here links to Decide only — zero answer buttons on Home
@@ -346,6 +430,41 @@ for (const theme of ["dark", "light"]) {
       const cols = await home.locator(".home-mock-projects-grid").first().evaluate(el => getComputedStyle(el).gridTemplateColumns.split(" ").length);
       assert.equal(cols, 3, "project grid should be 3 columns at 1920x1040");
 
+      // Item 4: outer "Home" header bar is visually hidden when skin is on
+      const outerHeader = page.locator(".shell-v2-center > .shell-v2-column-header");
+      const outerBox = await outerHeader.boundingBox();
+      assert.ok(!outerBox || outerBox.height <= 1, `outer Home header bar should be hidden with skin on (got ${JSON.stringify(outerBox)})`);
+
+      // Item 3: 56px project tiles, DotGothic16 heading font on project names & Start here, dithered KPI strip
+      const tileBox = await home.locator(".home-mock-tile").first().boundingBox();
+      assert.equal(Math.round(tileBox.width), 56, "project tile width should be 56px");
+      assert.equal(Math.round(tileBox.height), 56, "project tile height should be 56px");
+      const startFont = await start.locator(".home-mock-start-eyebrow").evaluate(el => getComputedStyle(el).fontFamily);
+      const projFont = await home.locator(".home-mock-project-name").first().evaluate(el => getComputedStyle(el).fontFamily);
+      assert.match(startFont, /DotGothic16/i, "Start here label should use DotGothic16");
+      assert.match(projFont, /DotGothic16/i, "Project names should use DotGothic16");
+      const kpiBgImg = await home.locator(".home-mock-kpi-strip").evaluate(el => getComputedStyle(el).backgroundImage);
+      assert.notEqual(kpiBgImg, "none", "KPI strip should have dithered background image");
+
+      // Item 1: Project cards list features (capped at 6 with "N more features"), never bare lanes
+      const alphaCard = page.getByTestId("home-project-alpha");
+      assert.equal(await alphaCard.locator(".home-mock-lane-list li").count(), HOME_FEATURES_VISIBLE, "AlphaApp should cap visible features at 6");
+      const alphaStates = await alphaCard.locator(".home-mock-lane-state").allInnerTexts();
+      assert.deepEqual(alphaStates, ["blocked", "needs you", "try it", "checking", "ready to start", "ready to start"]);
+      assert.equal(await alphaCard.getByText("Core engine").count(), 0, "lane name must not appear as a feature");
+      await alphaCard.getByRole("button", { name: "2 more features" }).waitFor();
+
+      const gammaCard = page.getByTestId("home-project-gamma");
+      await gammaCard.getByText("No features tracked yet.").waitFor();
+      assert.equal(await gammaCard.getByText("Landing page").count(), 0, "empty project must not fall back to lane names");
+
+      // Item 2: Status line agrees with 0 agents working (never says "Building")
+      assert.equal(await page.getByTestId("home-kpi-working").locator(".home-mock-kpi-num").innerText(), "0");
+      for (const id of ["alpha", "beta", "gamma"]) {
+        const subText = await page.getByTestId(`home-project-${id}`).locator(".home-mock-project-sub").innerText();
+        assert.doesNotMatch(subText, /\bBuilding\b/, `${id} status line must not say Building when 0 agents are working`);
+      }
+
       // Ready to try, While you were away, Limits populated from real feeds
       assert.equal(await home.getByRole("region", { name: "Ready to try" }).getByRole("link", { name: "Try it" }).count(), 2);
       assert.equal(await home.getByRole("region", { name: "While you were away" }).locator("li").count(), 3);
@@ -357,8 +476,13 @@ for (const theme of ["dark", "light"]) {
         ["kpi try num", page.getByTestId("home-kpi-try").locator(".home-mock-kpi-num")],
         ["kpi working num", page.getByTestId("home-kpi-working").locator(".home-mock-kpi-num")],
         ["kpi promised num", page.getByTestId("home-kpi-promised").locator(".home-mock-kpi-num")],
+        ["start eyebrow", start.locator(".home-mock-start-eyebrow")],
         ["start title", start.locator(".home-mock-start-title")],
         ["start meta", start.locator(".home-mock-start-meta")],
+        ["project name", alphaCard.locator(".home-mock-project-name")],
+        ["project status", alphaCard.locator(".home-mock-project-sub")],
+        ["feature name", alphaCard.locator(".home-mock-lane-name").first()],
+        ["feature state", alphaCard.locator(".home-mock-lane-state").first()],
         ["limit pct pink", page.getByTestId("home-limits-panel").locator('[data-tone="pink"] .home-mock-limit-pct')],
         ["limit pct amber", page.getByTestId("home-limits-panel").locator('[data-tone="amber"] .home-mock-limit-pct')],
         ["limit pct mint", page.getByTestId("home-limits-panel").locator('[data-tone="mint"] .home-mock-limit-pct')],
@@ -386,7 +510,9 @@ for (const theme of ["dark", "light"]) {
         await page.evaluate(() => { document.documentElement.dataset.plain = "1"; });
         await page.waitForTimeout(100);
         const tileClip = await home.locator(".home-mock-tile").first().evaluate(el => getComputedStyle(el).clipPath);
+        const plainKpiBgImg = await home.locator(".home-mock-kpi-strip").evaluate(el => getComputedStyle(el).backgroundImage);
         assert.equal(tileClip, "none", "plain mode should remove pixel clip-path on project tiles");
+        assert.equal(plainKpiBgImg, "none", "plain mode should remove dither background on KPI strip");
         await page.screenshot({ path: join(shotsDir, "home-mock-plain-1920x1040.png"), animations: "disabled" });
         await page.evaluate(() => { delete document.documentElement.dataset.plain; });
       }
@@ -430,6 +556,8 @@ test("Home with skin OFF keeps the original classic Home layout unchanged", { sk
     await home.waitFor();
     assert.equal(await home.locator(".home-mock-kpi-strip").count(), 0, "mock KPI strip must not render when skin is off");
     assert.equal(await home.locator(".home-mock-start").count(), 0, "Start here card must not render when skin is off");
+    const outerBox = await page.locator(".shell-v2-center > .shell-v2-column-header").boundingBox();
+    assert.ok(outerBox && outerBox.height > 10, "outer Home header bar must stay visible when skin is off");
     assert.deepEqual(await home.getByRole("heading", { level: 2 }).allTextContents(), ["Try", "Projects"]);
   });
 });

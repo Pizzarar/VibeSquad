@@ -5,9 +5,9 @@ import { openDecideAt } from "./decideLink";
 import { computeDecideCounts, formatDecideCount } from "./decideCounts";
 import { useProposalCounts } from "./proposalCounts";
 import {
-  buildHomePortfolio, computePortfolioSpend, computePromisedProgress,
-  formatWaitingDuration, homeLimitsRows, readTryHistory, recentAwayEntries,
-  recordTryVisit, rememberUndatedResults, saveTryHistory, type HomeTryRow,
+  buildHomePortfolio, buildProjectFeatureRows, computePortfolioSpend, computePromisedProgress,
+  formatWaitingDuration, HOME_FEATURES_VISIBLE, homeLimitsRows, readTryHistory, recentAwayEntries,
+  recordTryVisit, rememberUndatedResults, resolveProjectStatusLine, saveTryHistory, type HomeTryRow,
 } from "./homePortfolio";
 import { fetchReturnDigest, type ReturnDigest } from "./returnDigest";
 import { refreshTeams, saveTeams, SLEEP_FOLDER_NAME, UNASSIGNED, type FolderDef, type TeamDef, type TeamView } from "./teams";
@@ -437,6 +437,9 @@ function HomeMockView({
           watch={watch}
           mockLayout
           newFolderSignal={newFolderSignal}
+          scheduler={scheduler}
+          activeTryRows={active}
+          onRecordTry={record}
         />
 
         <div className="home-mock-bottom-grid">
@@ -583,9 +586,12 @@ type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "atten
   watch: ReturnType<typeof buildHomePortfolio>["watch"];
   mockLayout?: boolean;
   newFolderSignal?: number;
+  scheduler?: SchedulerStatus | null;
+  activeTryRows?: readonly HomeTryRow[];
+  onRecordTry?: (row: HomeTryRow, action: "openedAt" | "restoredAt") => void;
 };
 
-function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, watch, mockLayout, newFolderSignal }: ProjectsProps) {
+function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, watch, mockLayout, newFolderSignal, scheduler = null, activeTryRows = [], onRecordTry }: ProjectsProps) {
   // Only the Home cards use this roster. Project actions still receive the full view.
   const cardViews = new Map(views.map((view): [TeamView, TeamView] => {
     const lanes = view.lanes.filter(({ lane }) => !lane.id.toLowerCase().startsWith("bk-") && !isThrowawayLane(lane.id));
@@ -775,16 +781,25 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     if (mockLayout) {
       const tileColor = team.color || "#9b72e8";
       const tileInk = inkFor(tileColor);
-      const isRunning = cardView.running > 0 || Boolean(status?.running);
       const isHeld = Boolean(status?.held) || heldByDirection;
-      const subState = projectErr ? "error" : isHeld ? "held" : isRunning ? "running" : "idle";
-      const subLead = projectErr
-        ? "Needs attention"
-        : isHeld
-          ? "On hold"
-          : isRunning
-            ? (cardView.running > 0 ? `${cardView.running} ${cardView.running === 1 ? "agent" : "agents"} working` : "Building")
-            : (folder?.asleep ? "Asleep" : "Idle");
+      const featureRows = buildProjectFeatureRows({
+        projectId: team.id,
+        scheduler,
+        view: cardView,
+        activeTryRows,
+        now,
+      });
+      const hasBuildingWork = featureRows.some(row => row.state === "building" || row.state === "checking");
+      const statusLine = resolveProjectStatusLine({
+        projectErr: Boolean(projectErr),
+        isHeld,
+        runningAgents: cardView.running,
+        hasBuildingWork,
+        decideCount: projectDecideCount,
+        asleep: folder?.asleep,
+      });
+      const moreFeatures = featureRows.length - HOME_FEATURES_VISIBLE;
+      const visibleFeatures = expanded ? featureRows : featureRows.slice(0, HOME_FEATURES_VISIBLE);
       return (
         <article
           className="home-mock-project-card"
@@ -849,18 +864,21 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
                   </button>
                 </span>
               </div>
-              <div className="home-mock-project-sub" data-state={subState}>
-                <span>{subLead}</span>
-                {projectDecideCount > 0 && (
+              <div className="home-mock-project-sub" data-state={statusLine.state}>
+                <span>
+                  {statusLine.lead}
+                  {statusLine.needComma && statusLine.needCount > 0 ? "," : ""}
+                </span>
+                {statusLine.needCount > 0 && (
                   <>
-                    <span aria-hidden="true">·</span>
+                    {!statusLine.needComma && <span aria-hidden="true">·</span>}
                     <button
                       type="button"
                       className="home-mock-need-btn"
-                      aria-label={`${projectDecideCount} need you in ${team.name}`}
+                      aria-label={`${statusLine.needCount} need you in ${team.name}`}
                       onClick={onOpenAttention}
                     >
-                      {projectDecideCount} need you
+                      {statusLine.needCount} need you
                     </button>
                   </>
                 )}
@@ -871,31 +889,48 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
 
           <span className="mock-rule home-mock-project-rule" aria-hidden="true" />
 
-          <ul className="home-mock-lane-list" aria-label={`${team.name} lanes`}>
-            {(expanded ? sortedLanes : sortedLanes.slice(0, laneLimit)).map(lane => {
-              const statusText = lane.err ? "error" : lane.needsYou ? "needs you" : lane.running ? "building"
-                : lane.brainstormStatus === "none" && lane.leadStatus === "none" ? "ready to start" : "idle";
-              const dotTone = lane.err ? "pink" : lane.needsYou ? "amber" : lane.running ? "cyan"
-                : statusText === "ready to start" ? "hollow" : "muted";
-              return (
-                <li className="home-mock-lane-row" key={lane.laneId}>
-                  <button type="button" className="home-mock-lane-btn" onClick={() => onOpenLane(view, lane.laneId, model)}>
-                    <span className="home-mock-dot" data-tone={dotTone} aria-hidden="true" />
-                    <span className="home-mock-lane-name">{lane.name}</span>
-                    <span className="home-mock-lane-state" data-status={statusText}>{statusText}</span>
-                  </button>
+          {featureRows.length > 0 ? (
+            <ul className="home-mock-lane-list" aria-label={`${team.name} features`}>
+              {visibleFeatures.map(feature => (
+                <li className="home-mock-lane-row" key={feature.key}>
+                  {feature.state === "try it" && feature.href && feature.tryRow ? (
+                    <a
+                      className="home-mock-lane-btn"
+                      href={feature.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => onRecordTry?.(feature.tryRow!, "openedAt")}
+                      onAuxClick={event => { if (event.button === 1) onRecordTry?.(feature.tryRow!, "openedAt"); }}
+                    >
+                      <span className="home-mock-dot" data-tone={feature.dotTone} aria-hidden="true" />
+                      <span className="home-mock-lane-name">{feature.name}</span>
+                      <span className="home-mock-lane-state" data-status={feature.state}>{feature.state}</span>
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      className="home-mock-lane-btn"
+                      onClick={() => feature.state === "needs you" ? onOpenAttention() : onOpenProject(team.id)}
+                    >
+                      <span className="home-mock-dot" data-tone={feature.dotTone} aria-hidden="true" />
+                      <span className="home-mock-lane-name">{feature.name}</span>
+                      <span className="home-mock-lane-state" data-status={feature.state}>{feature.state}</span>
+                    </button>
+                  )}
                 </li>
-              );
-            })}
-          </ul>
-          {moreLanes > 0 && (
+              ))}
+            </ul>
+          ) : (
+            <p className="home-mock-empty home-mock-no-features">No features tracked yet.</p>
+          )}
+          {moreFeatures > 0 && (
             <button
               type="button"
               className="mock-t home-mock-lane-more"
               aria-expanded={expanded}
               onClick={() => setExpandedLanes(current => ({ ...current, [team.id]: !expanded }))}
             >
-              {expanded ? "▾ Show fewer" : `▸ ${moreLanes} more`}
+              {expanded ? "Show fewer" : `${moreFeatures} more feature${moreFeatures === 1 ? "" : "s"}`}
             </button>
           )}
           <div className="home-mock-card-actions">

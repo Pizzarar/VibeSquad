@@ -4,6 +4,21 @@
  * .mock-px, and .mock-px-kpi classes from src/shellV2MockSkin.css.
  */
 
+/* Hide the outer "Home" column header bar when final-mock renders its own window title bar.
+ * Visually hidden so aria-labelledby="shell-v2-center-title" and any assistive lookup stay valid.
+ */
+html[data-skin="final-mock"] .shell-v2-center:has(.home-mock-shell) > .shell-v2-column-header {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 html[data-vibe="boring"][data-skin="final-mock"] .boring-dashboard-wrap:has(> .home-mock-shell) {
   max-width: none;
   margin: 0;
@@ -109,16 +124,24 @@ html[data-skin="final-mock"] .home-mock-projects-menu-empty {
   color: var(--muted);
 }
 
-/* KPI strip */
+/* KPI strip with pixel-dithered fade matching the approved mock */
 html[data-skin="final-mock"] .home-mock-kpi-strip {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 12px 34px;
-  padding: 12px 18px 14px;
+  gap: 14px 44px;
+  padding: 18px 22px;
   flex: none;
-  background: var(--bg-future);
-  border-bottom: 1px solid var(--line);
+  background-color: var(--bg-future);
+  background-image:
+    linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--panel) 60%, transparent) 100%),
+    repeating-conic-gradient(
+      color-mix(in srgb, var(--panel-hi) 46%, transparent) 0% 25%,
+      transparent 0% 50%
+    );
+  background-size: 100% 100%, 4px 4px;
+  image-rendering: pixelated;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
 }
 
 html[data-skin="final-mock"] .home-mock-kpi {
@@ -209,9 +232,12 @@ html[data-skin="final-mock"] .home-mock-start-copy {
 
 html[data-skin="final-mock"] .home-mock-start-eyebrow {
   margin: 0;
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--mock-body);
+  font-family: "DotGothic16", monospace;
+  font-size: 16px;
+  line-height: 1.25;
+  font-weight: 400;
+  text-shadow: 0.6px 0 currentColor;
+  color: var(--text);
 }
 
 html[data-skin="final-mock"] .home-mock-start-title {
@@ -288,9 +314,9 @@ html[data-skin="final-mock"] .home-mock-project-head {
 }
 
 html[data-skin="final-mock"] .home-mock-tile {
-  flex: 0 0 44px;
-  width: 44px;
-  height: 44px;
+  flex: 0 0 56px;
+  width: 56px;
+  height: 56px;
   display: grid;
   place-items: center;
   border: 0;
@@ -298,7 +324,7 @@ html[data-skin="final-mock"] .home-mock-tile {
   padding: 0;
   cursor: pointer;
   font-family: "DotGothic16", monospace;
-  font-size: 20px;
+  font-size: 24px;
   line-height: 1;
   font-weight: 400;
   text-shadow: 0.6px 0 currentColor;
@@ -328,9 +354,11 @@ html[data-skin="final-mock"] .home-mock-project-name {
   border: 0;
   padding: 0;
   color: var(--text);
+  font-family: "DotGothic16", monospace;
   font-size: 24px;
   line-height: 1.15;
-  font-weight: 700;
+  font-weight: 400;
+  text-shadow: 0.6px 0 currentColor;
   cursor: pointer;
   text-align: left;
   overflow: hidden;
@@ -433,6 +461,7 @@ html[data-skin="final-mock"] .home-mock-lane-btn {
   padding: 2px 4px;
   margin: 0 -4px;
   text-align: left;
+  text-decoration: none;
   cursor: pointer;
   font-size: 13px;
   line-height: 1.4;
@@ -445,16 +474,20 @@ html[data-skin="final-mock"] .home-mock-lane-btn:focus-visible {
 }
 
 html[data-skin="final-mock"] .home-mock-dot {
-  flex: 0 0 6px;
-  width: 6px;
-  height: 6px;
+  flex: 0 0 8px;
+  width: 8px;
+  height: 8px;
   display: inline-block;
   background: var(--muted);
 }
 
 html[data-skin="final-mock"] .home-mock-dot[data-tone="pink"] {
   background: var(--hot-pink);
-  transform: rotate(45deg);
+  clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+}
+
+html[data-skin="final-mock"] .home-mock-no-features {
+  padding: 2px 0;
 }
 
 html[data-skin="final-mock"] .home-mock-dot[data-tone="amber"] { background: var(--amber); }
@@ -668,12 +701,12 @@ html[data-skin="final-mock"] .home-mock-away-row {
 }
 
 html[data-skin="final-mock"] .home-mock-away-row .home-mock-dot {
-  flex: 0 0 6px;
+  flex: 0 0 8px;
   transform: translateY(-1px);
 }
 
 html[data-skin="final-mock"] .home-mock-away-row .home-mock-dot[data-tone="pink"] {
-  transform: translateY(-1px) rotate(45deg);
+  transform: translateY(-1px);
 }
 
 html[data-skin="final-mock"] .home-mock-away-meta {
@@ -770,9 +803,16 @@ html[data-skin="final-mock"][data-theme="light"] .home-mock-limit-track {
   border: 1px solid var(--line);
 }
 
-/* Plain mode fallback: flat 1px borders, no clipped corners or text shadows */
+/* Plain mode fallback: flat 1px borders, no clipped corners, dither, or text shadows */
+html[data-skin="final-mock"][data-plain="1"] .home-mock-kpi-strip {
+  background-image: none;
+  background-color: var(--bg-future);
+}
+
 html[data-skin="final-mock"][data-plain="1"] .home-mock-ramp-title,
 html[data-skin="final-mock"][data-plain="1"] .home-mock-kpi-num,
+html[data-skin="final-mock"][data-plain="1"] .home-mock-start-eyebrow,
+html[data-skin="final-mock"][data-plain="1"] .home-mock-project-name,
 html[data-skin="final-mock"][data-plain="1"] .home-mock-tile,
 html[data-skin="final-mock"][data-plain="1"] .home-mock-section-title {
   text-shadow: none;
@@ -784,7 +824,7 @@ html[data-skin="final-mock"][data-plain="1"] .home-mock-tile {
 }
 
 html[data-skin="final-mock"][data-plain="1"] .home-mock-dot[data-tone="pink"] {
-  transform: none;
+  clip-path: none;
 }
 html[data-skin="final-mock"][data-plain="1"] .home-mock-away-row .home-mock-dot[data-tone="pink"] {
   transform: translateY(-1px);
