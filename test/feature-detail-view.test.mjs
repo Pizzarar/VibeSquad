@@ -938,3 +938,37 @@ test("Feature page: a device that turns out not to be the owner's stops reading 
     assert.equal(hits.scheduler, before, "no scheduler read after the switch");
   });
 });
+
+for (const [how, openTimeline] of [
+  ["its tab", page => page.locator("#station-tab-timeline").click()],
+  ["the open-station event", page => page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:shell-open-station", { detail: { stationId: "timeline" } })))],
+]) {
+  test(`Back from a Feature page returns to the Timeline when it was opened by ${how}`, { skip, timeout: 60_000 }, async t => {
+    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+      const { page } = await openFixture(session, { search: "/?team=vibesquad&focus=1" });
+      const depth = () => page.evaluate(() => history.length);
+      await page.locator("#station-tab-timeline").waitFor();
+      await page.waitForTimeout(400);
+      const start = await depth();
+      const gantt = page.getByTestId("feature-gantt");
+      await openTimeline(page);
+      await gantt.waitFor();
+      await page.waitForTimeout(200);
+      const atTimeline = await depth();
+      await gantt.locator('[data-feature="work:w-layout"]').click();
+      await gantt.getByTestId("fg-open-feature").click();
+      await page.getByTestId("fd-title").waitFor();
+      await page.waitForTimeout(200);
+      const atFeature = await depth();
+      await page.goBack();
+      await gantt.waitFor({ timeout: 5_000 });
+      assert.equal(await page.getByTestId("feature-detail").count(), 0);
+      assert.deepEqual([atTimeline - start, atFeature - atTimeline], [1, 1], "one history entry per step");
+      // Back once more leaves the Timeline, and Forward returns to it.
+      await page.goBack();
+      await gantt.waitFor({ state: "detached", timeout: 5_000 });
+      await page.goForward();
+      await gantt.waitFor({ timeout: 5_000 });
+    });
+  });
+}
