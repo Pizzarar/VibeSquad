@@ -119,13 +119,16 @@ async function openMockPage(t, { items = [], agents = [], work = [], proposals =
             const item = state.items.find((i) => i.id === a.id);
             state.items = state.items.filter((i) => i.id !== a.id);
             if (item) {
+              const normAns = typeof a.choice === "string" && a.choice.startsWith("alt:")
+                ? { ...a, choice: "alt", altIndex: Number(a.choice.slice(4)) }
+                : a;
               state.log.push({
                 _team: item.squad,
                 ts: new Date().toISOString(),
                 agent: "Aub",
                 lane: item.lane,
                 type: "you",
-                text: deliveryLogSummary(item, a, { deliveredTo: `lead-${item.squad}`, via: "asker" }),
+                text: deliveryLogSummary(item, normAns, { deliveredTo: `lead-${item.squad}`, via: "asker" }),
                 refs: [`${DECISION_REF_PREFIX}${item.id}`],
               });
             }
@@ -208,7 +211,7 @@ test("F2: answered ask appears under Done recently as ask → choice, plain owne
     const done = page.getByTestId("boring-recent-done");
     await done.waitFor({ timeout: 5_000 });
     assert.equal(await page.getByTestId("boring-recent-done-toggle").count(), 0, "Done recently must not sit inside a second closed fold");
-    await done.getByText(/You answered: Ask a1\? → lean(?:, option 1)? "Yes for a1"/).waitFor({ timeout: 10_000 });
+    await done.getByText('You answered: Ask a1? → option 1 "Yes for a1"').waitFor({ timeout: 10_000 });
     assert.equal(await done.getByText("Just a normal owner message").count(), 0, "ordinary owner message excluded");
     assert.equal(await done.getByText("Idea note").count(), 0, "non-decision ref message excluded");
     assert.match(await page.getByTestId("boring-recent-done-head").innerText(), /Done recently · 1/);
