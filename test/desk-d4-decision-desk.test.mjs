@@ -1407,11 +1407,10 @@ test("owning surface changes mid-send: exactly one POST; the other surface's row
   const colTree = column.render();
   assert.equal(M.getAnswerOwners().get("o1")?.kind, "column");
   assert.ok(byId(colTree, "boring-decision-card-o1") || walk(colTree, (n) => n.props?.["data-testid"]?.endsWith?.("-o1")).length, "the column shows the ask");
-  const colSend = byId(colTree, "boring-decision-send-btn");
-  // Pressing the column's Send (whatever its state) must not send the ask a second time.
-  if (colSend) colSend.props.onClick();
-  const colSendNow = byId(column.render(), "boring-decision-send-now-btn");
-  if (colSendNow) colSendNow.props.onClick();
+  assert.equal(byId(colTree, "boring-decision-send-btn"), null, "the column offers no Send while its only ask is locked by the queue");
+  assert.equal(byId(colTree, "boring-decision-send-now-btn"), null, "the column offers no Send now for the queue's undo window");
+  assert.equal(byId(colTree, "boring-decision-input-o1")?.props.disabled, true, "the column disables the locked ask's input");
+  assert.equal(M.lockDecisionAsks(["o1"]), false, "a second surface cannot claim a lock on the ask");
   const qTree = queue.render();
   const jump = walk(qTree, (n) => n.type?.name === "AnswerJumpRow" && n.props.item.id === "o1")[0];
   assert.ok(jump, "the queue shows a jump row to the column's card");
@@ -1420,6 +1419,48 @@ test("owning surface changes mid-send: exactly one POST; the other surface's row
   await new Promise((r) => setTimeout(r, 60));
   column.render(); queue.render();
   assert.equal(st.posts.length, 1, "one POST for one answer");
+});
+
+test("review item 7: a second surface with a live Send button cannot send an ask locked by the queue", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("lk1", "Locked ask?"), ask("lk2", "Free ask?")] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, lk1: { choice: "reply", text: "from queue" } }));
+  const views = [squad("alpha", "Alpha")];
+  const scope = M.useDecisionScope(views, [], null);
+  const queue = mount({ views, now: Date.now(), scope, undoMs: 10_000 });
+  t.after(() => queue.unmount());
+  const qSend = byId(queue.render(), "boring-decision-send-btn");
+  assert.ok(qSend, "queue Send button exists");
+  qSend.props.onClick();
+  assert.equal(M.getDecisionDrafts().locked.has("lk1"), true);
+
+  // Now stage a second unlocked ask and mount the column (rank 0) so its Send button is live and clickable.
+  M.updateDecisionDrafts((cur) => ({ ...cur, lk2: { choice: "reply", text: "from column" } }));
+  const column = mount({ views, now: Date.now(), scope, undoMs: 10_000, cardsOnly: true });
+  t.after(() => column.unmount());
+  column.render();
+  const colTree = column.render();
+  assert.equal(M.getAnswerOwners().get("lk1")?.kind, "column");
+  const colSend = byId(colTree, "boring-decision-send-btn");
+  assert.ok(colSend, "column Send button must actually render");
+  assert.equal(colSend.props.children, "Send 1 answer", "column Send only counts the unlocked ask");
+  colSend.props.onClick();
+  const colSendNow = byId(column.render(), "boring-decision-send-now-btn");
+  assert.ok(colSendNow, "column Send now button must actually render");
+  colSendNow.props.onClick();
+  await settle(() => st.posts.length >= 1, 20);
+  // Queue's send goes out too.
+  byId(queue.render(), "boring-decision-send-now-btn").props.onClick();
+  await settle(() => st.posts.length >= 2 && M.getDecisionDrafts().locked.size === 0, 40);
+  const sentForLk1 = st.posts.flatMap((p) => p.answers).filter((a) => a.id === "lk1");
+  const sentForLk2 = st.posts.flatMap((p) => p.answers).filter((a) => a.id === "lk2");
+  assert.equal(sentForLk1.length, 1, "locked ask lk1 must be sent exactly once");
+  assert.equal(sentForLk1[0].text, "from queue");
+  assert.equal(sentForLk2.length, 1, "free ask lk2 sent by column");
+  assert.equal(sentForLk2[0].text, "from column");
 });
 
 test("Undo then Send again: exactly one POST", async (t) => {
