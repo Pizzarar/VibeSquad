@@ -348,9 +348,17 @@ export function classifyEstimateBucket(opts: {
   return { bucket: null, projectedEndMs };
 }
 
+const ROUTING_STAKES = new Set(["normal", "mechanical", "tiera-invariant", "tiera-security"]);
+const WORKTREE_UNIT_RE = /\/worktrees\/[^/]+\/([^/]+)$/;
+
+function normalizeKind(raw: unknown): string | null {
+  const k = clean(raw).toLowerCase();
+  if (!k || ROUTING_STAKES.has(k)) return null;
+  return k;
+}
+
 function workKind(w: SchedulerWork | undefined): string | null {
-  const k = clean(w?.kind).toLowerCase();
-  return k || null;
+  return normalizeKind(w?.kind);
 }
 
 function isFinishedWork(w: SchedulerWork): boolean {
@@ -494,7 +502,12 @@ function badgeRoleOf(m: Member | undefined): FeatureAgentBadge["role"] {
   return "worker";
 }
 
-function exactUnitIdsForRow(key: string, work?: SchedulerWork): Set<string> {
+function exactUnitIdsForRow(
+  key: string,
+  work?: SchedulerWork,
+  agentIds?: readonly string[],
+  rosterById?: Map<string, PaseoAgent>,
+): Set<string> {
   const ids = new Set<string>();
   const add = (raw: string | undefined | null) => {
     const t = clean(raw);
@@ -505,11 +518,27 @@ function exactUnitIdsForRow(key: string, work?: SchedulerWork): Set<string> {
   else if (key.startsWith("unit:")) add(key.slice(5));
   else if (key.startsWith("promise:")) add(key.slice(8));
   else if (key.startsWith("next:")) add(key.split(":").slice(2).join(":"));
-  else if (key.startsWith("proposal:")) {
+  else if (key.startsWith("wt:")) {
+    const parts = key.slice(3).split("/");
+    if (parts.length >= 2) add(parts.slice(1).join("/"));
+  } else if (key.startsWith("proposal:")) {
     const parts = key.split(":");
     add(parts.length >= 4 ? parts.slice(3).join(":") : parts.slice(2).join(":"));
   }
   add(work?.workId);
+  if (agentIds && rosterById) {
+    for (const id of agentIds) {
+      const a = rosterById.get(id);
+      if (!a) continue;
+      const labels = a.labels as Record<string, string> | undefined;
+      add(labels?.unit);
+      if (typeof a.cwd === "string" && a.cwd) {
+        const norm = a.cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+        const m = WORKTREE_UNIT_RE.exec(norm);
+        if (m) add(m[1]);
+      }
+    }
+  }
   return ids;
 }
 
@@ -530,7 +559,6 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   const pendingById = new Map(pending.filter(r => sameStr(r.teamId, projectId)).map(r => [low(r.proposal.id), r]));
   const { rosterById, memberById, agentLastSign } = collectRoster(views, projectId);
   const historyUnits = Array.isArray(input.history?.units) ? input.history.units : [];
-  const hasHistory = historyUnits.length > 0;
   const sampleWindowStartMs = now - HISTORY_SAMPLE_WINDOW_MS;
 
   // Collect unit dependsOn from laneNext (keyed "<project>/<lane>").
@@ -544,10 +572,18 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     }
   }
 
-  // 1. Historical samples from finished work rows with recorded startedAt AND endedAt.
+  // 1. Combine confirmed completions from scheduler and history, deduplicating by recorded identity (never by title).
   const durationsByKind = new Map<string, number[]>();
   const doneWorkIds = new Set<string>();
-  const finishedKeys: { key: string; endedAt: number | null; startedAt: number | null; lastSignAt: number | null; kind: string | null }[] = [];
+  const finishedKeys: {
+    key: string;
+    endedAt: number | null;
+    startedAt: number | null;
+    lastSignAt: number | null;
+    kind: string | null;
+    unitIds: string[];
+    shas: string[];
+  }[] = [];
 
   for (const w of projectWork) {
     if (!isFinishedWork(w)) continue;
@@ -556,54 +592,95 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const endedAt = workEndedAt(w);
     const lastSignAt = workLastSignAt(w);
     const kind = workKind(w);
-    finishedKeys.push({ key: `work:${w.workId}`, endedAt, startedAt, lastSignAt, kind });
+    const pubSha = clean(w.publish?.sha);
+    finishedKeys.push({
+      key: `work:${w.workId}`,
+      endedAt,
+      startedAt,
+      lastSignAt,
+      kind,
+      unitIds: [low(w.workId)],
+      shas: pubSha ? [low(pubSha)] : [],
+    });
   }
 
   for (const p of projectPromises) {
     if (p.state !== "landed") continue;
     if ((p.workIds ?? []).some(id => doneWorkIds.has(id))) continue;
     const endedAt = parseMs(p.landedAt);
-    const kind = clean(p.kind).toLowerCase() || null;
-    finishedKeys.push({ key: `promise:${p.proposalId}`, endedAt, startedAt: null, lastSignAt: endedAt, kind });
+    const kind = normalizeKind(p.kind);
+    const sha = clean(p.landedSha);
+    finishedKeys.push({
+      key: `promise:${p.proposalId}`,
+      endedAt,
+      startedAt: null,
+      lastSignAt: endedAt,
+      kind,
+      unitIds: [low(p.proposalId), ...(p.workIds ?? []).map(id => low(clean(id))).filter(Boolean)],
+      shas: sha ? [low(sha)] : [],
+    });
   }
 
-  let finishedTodayKeys: string[];
-  if (hasHistory) {
-    // History samples: valid writerStartAt + landedAt, landedAt strictly after writerStartAt,
-    // landed within the last 14 days (and not after now), grouped by normalized kind.
-    for (const u of historyUnits) {
-      const kind = clean(u?.kind).toLowerCase();
-      const start = validEpochMs(u?.writerStartAt);
-      const end = validEpochMs(u?.landedAt);
-      if (!kind || start === null || end === null || end <= start) continue;
-      if (end > now || end < sampleWindowStartMs) continue;
-      const list = durationsByKind.get(kind) ?? [];
-      list.push(end - start);
-      durationsByKind.set(kind, list);
-    }
+  const seenSampleIds = new Set<string>();
+  const seenSampleShas = new Set<string>();
+  const seenTodayIds = new Set<string>();
+  const seenTodayShas = new Set<string>();
+  const seenHistoryTodayFeatures = new Set<string>();
+  const finishedTodayKeys: string[] = [];
 
-    // finishedToday counts distinct features landed today in ET (<= now), counting a unit without a feature as itself.
-    const seenToday = new Set<string>();
-    for (const u of historyUnits) {
-      const end = validEpochMs(u?.landedAt);
-      if (end === null || end < todayStartEtMs || end > now) continue;
-      const feature = clean(u?.feature);
-      const unitId = clean(u?.unit);
-      if (feature) seenToday.add(`feature:${low(feature)}`);
-      else if (unitId) seenToday.add(`unit:${low(unitId)}`);
+  for (const f of finishedKeys) {
+    if (f.kind && f.startedAt !== null && f.endedAt !== null && f.endedAt >= f.startedAt && f.endedAt <= now && f.endedAt >= sampleWindowStartMs) {
+      const list = durationsByKind.get(f.kind) ?? [];
+      list.push(f.endedAt - f.startedAt);
+      durationsByKind.set(f.kind, list);
+      for (const id of f.unitIds) seenSampleIds.add(id);
+      for (const sha of f.shas) seenSampleShas.add(sha);
     }
-    finishedTodayKeys = [...seenToday];
-  } else {
-    for (const f of finishedKeys) {
-      if (f.kind && f.startedAt !== null && f.endedAt !== null && f.endedAt >= f.startedAt) {
-        const list = durationsByKind.get(f.kind) ?? [];
-        list.push(f.endedAt - f.startedAt);
-        durationsByKind.set(f.kind, list);
+    if (f.endedAt !== null && f.endedAt >= todayStartEtMs && f.endedAt <= now) {
+      finishedTodayKeys.push(f.key);
+      for (const id of f.unitIds) seenTodayIds.add(id);
+      for (const sha of f.shas) seenTodayShas.add(sha);
+    }
+  }
+
+  // History samples & completions: only fill entries not already counted by recorded unit id or merge SHA.
+  for (const u of historyUnits) {
+    const unitId = low(clean(u?.unit));
+    const sha = low(clean(u?.landedSha));
+    const kind = normalizeKind(u?.kind);
+    const start = validEpochMs(u?.writerStartAt);
+    const end = validEpochMs(u?.landedAt);
+
+    if (kind && start !== null && end !== null && end > start && end <= now && end >= sampleWindowStartMs) {
+      const dup = (sha && seenSampleShas.has(sha)) || (unitId && seenSampleIds.has(unitId));
+      if (!dup) {
+        const list = durationsByKind.get(kind) ?? [];
+        list.push(end - start);
+        durationsByKind.set(kind, list);
+        if (sha) seenSampleShas.add(sha);
+        if (unitId) seenSampleIds.add(unitId);
       }
     }
-    finishedTodayKeys = finishedKeys
-      .filter(item => item.endedAt !== null && item.endedAt >= todayStartEtMs && item.endedAt <= now)
-      .map(item => item.key);
+
+    if (end !== null && end >= todayStartEtMs && end <= now) {
+      const dup = (sha && seenTodayShas.has(sha)) || (unitId && seenTodayIds.has(unitId));
+      if (!dup) {
+        const feature = clean(u?.feature);
+        if (feature) {
+          const fk = low(feature);
+          if (!seenHistoryTodayFeatures.has(fk)) {
+            seenHistoryTodayFeatures.add(fk);
+            finishedTodayKeys.push(`feature:${fk}`);
+          }
+          if (sha) seenTodayShas.add(sha);
+          if (unitId) seenTodayIds.add(unitId);
+        } else if (unitId) {
+          finishedTodayKeys.push(`unit:${unitId}`);
+          if (sha) seenTodayShas.add(sha);
+          seenTodayIds.add(unitId);
+        }
+      }
+    }
   }
 
   const samplesByKind: Record<string, { count: number; medianMs: number | null }> = {};
@@ -623,7 +700,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     startedAt: number | null;
     endedAt: number | null;
     lastSignAt: number | null;
-    anyAgentStalled: boolean;
+    allCurrentWorkersStalled: boolean;
     rawDeps: string[];
     work?: SchedulerWork;
   };
@@ -651,8 +728,14 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       const ts = agentLastSign.get(id);
       if (ts !== undefined) candidates.push(ts);
     }
-    const rowAgents = row.agentIds.map(id => rosterById.get(id)).filter((a): a is PaseoAgent => !!a);
-    const anyAgentStalled = rowAgents.some(a => stalledReason(a, now) !== null);
+    const currentWorkers = row.agentIds
+      .filter(id => {
+        const role = badgeRoleOf(memberById.get(id));
+        return role === "worker" || role === "reviewer";
+      })
+      .map(id => rosterById.get(id))
+      .filter((a): a is PaseoAgent => isAgentLive(a));
+    const allCurrentWorkersStalled = currentWorkers.length > 0 && currentWorkers.every(a => stalledReason(a, now) !== null);
     const lastSignAt = candidates.length ? Math.max(...candidates) : null;
     const rawDeps = w ? depList(w.dependencies)
       : p ? promiseDeps(p)
@@ -662,11 +745,11 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       key: row.key,
       name: row.name,
       state: row.state,
-      kind: w ? workKind(w) : p ? (clean(p.kind).toLowerCase() || null) : null,
+      kind: w ? workKind(w) : p ? normalizeKind(p.kind) : null,
       startedAt,
       endedAt,
       lastSignAt,
-      anyAgentStalled,
+      allCurrentWorkersStalled,
       rawDeps,
       work: w,
       agentIds: row.agentIds,
@@ -704,7 +787,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     } else if (c.source === "promise") {
       const id = c.key.replace(/^work:/, "").replace(/^promise:/, "");
       const p = promiseById.get(low(id));
-      kind = clean(p?.kind).toLowerCase() || null;
+      kind = normalizeKind(p?.kind);
       rawDeps = p ? promiseDeps(p) : [];
       registerAlias(`promise:${id}`, c.key);
       registerAlias(`proposal:${id}`, c.key);
@@ -714,7 +797,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       const propId = parts.length >= 4 ? parts.slice(3).join(":") : parts.slice(2).join(":");
       const pendingRow = pendingById.get(low(propId));
       const prop = pendingRow?.proposal;
-      kind = clean(prop?.promise?.kind).toLowerCase() || null;
+      kind = normalizeKind(prop?.promise?.kind);
       rawDeps = depList(prop?.promise?.dependencies ?? prop?.promise?.dependsOn ?? prop?.dependsOn);
       registerAlias(`proposal:${propId}`, c.key);
       registerAlias(propId, c.key);
@@ -732,7 +815,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       startedAt: workStartedAt(w),
       endedAt: null,
       lastSignAt: workLastSignAt(w),
-      anyAgentStalled: false,
+      allCurrentWorkersStalled: false,
       rawDeps,
       work: w,
     });
@@ -758,7 +841,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       startedAt: f.startedAt,
       endedAt: f.endedAt,
       lastSignAt: f.lastSignAt,
-      anyAgentStalled: false,
+      allCurrentWorkersStalled: false,
       rawDeps,
       work: w,
     });
@@ -776,18 +859,10 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     }
   }
 
-  // 2b. Apply history unit matches (exact feature title or exact unit id only, never fuzzy).
-  if (hasHistory) {
-    const byFeature = new Map<string, TimelineHistoryUnit[]>();
+  // 2b. Apply history unit matches by exact recorded id only (never by title) and only to fill missing timestamps.
+  if (historyUnits.length > 0) {
     const byUnit = new Map<string, TimelineHistoryUnit[]>();
     for (const u of historyUnits) {
-      const f = clean(u?.feature);
-      if (f) {
-        const key = low(f);
-        const list = byFeature.get(key) ?? [];
-        list.push(u);
-        byFeature.set(key, list);
-      }
       const unitId = clean(u?.unit);
       if (unitId) {
         const key = low(unitId);
@@ -799,26 +874,31 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
 
     for (const r of rawRows) {
       const matchedSet = new Set<TimelineHistoryUnit>();
-      const featKey = low(clean(r.name));
-      if (featKey) {
-        for (const u of byFeature.get(featKey) ?? []) matchedSet.add(u);
-      }
-      for (const uid of exactUnitIdsForRow(r.key, r.work)) {
+      for (const uid of exactUnitIdsForRow(r.key, r.work, r.agentIds, rosterById)) {
         for (const u of byUnit.get(uid) ?? []) matchedSet.add(u);
       }
       if (!matchedSet.size) continue;
-      const matched = [...matchedSet];
+      // Ignore history landings recorded strictly before this row's own start time.
+      const matched = [...matchedSet].filter(u => {
+        const landed = validEpochMs(u.landedAt);
+        return r.startedAt === null || landed === null || landed >= r.startedAt;
+      });
+      if (!matched.length) continue;
 
-      const histStarts = matched.map(u => validEpochMs(u.writerStartAt)).filter((x): x is number => x !== null);
-      if (histStarts.length) r.startedAt = Math.min(...histStarts);
+      if (r.startedAt === null) {
+        const histStarts = matched.map(u => validEpochMs(u.writerStartAt)).filter((x): x is number => x !== null);
+        if (histStarts.length) r.startedAt = Math.min(...histStarts);
+      }
 
-      const landedTimes = matched.map(u => validEpochMs(u.landedAt));
-      if (landedTimes.every((t): t is number => t !== null)) {
-        r.endedAt = Math.max(...landedTimes);
+      if (r.state === "done" && r.endedAt === null) {
+        const landedTimes = matched.map(u => validEpochMs(u.landedAt));
+        if (landedTimes.every((t): t is number => t !== null)) {
+          r.endedAt = Math.max(...landedTimes);
+        }
       }
 
       if (r.kind === null) {
-        const kinds = [...new Set(matched.map(u => clean(u.kind).toLowerCase()).filter(Boolean))];
+        const kinds = [...new Set(matched.map(u => normalizeKind(u.kind)).filter((k): k is string => k !== null))];
         if (kinds.length === 1) r.kind = kinds[0];
       }
     }
@@ -875,7 +955,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const samples = r.kind ? (durationsByKind.get(r.kind)?.length ?? 0) : 0;
     const medianMs = sampleInfo?.medianMs ?? null;
 
-    if (r.state === "done" || r.endedAt !== null) {
+    if (r.state === "done") {
       const res: FeatureEstimate = { bucket: null, samples, medianMs, projectedEndMs: r.endedAt, placedAfterMs: null, label: "" };
       estimateMemo.set(key, res);
       return res;
@@ -911,7 +991,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
         blockedWithoutEta = true;
         break;
       }
-      const depEnd = (depRow.state === "done" || depRow.endedAt !== null)
+      const depEnd = depRow.state === "done"
         ? depRow.endedAt
         : computeEstimate(depKey).projectedEndMs;
       if (depEnd === null) {
@@ -939,13 +1019,13 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
 
   const rows: Record<string, FeatureRowTiming> = {};
   for (const r of rawRows) {
-    const isFrozen = r.state === "errored" || r.anyAgentStalled;
+    const isFrozen = r.state === "errored" || r.allCurrentWorkersStalled;
     const frozenMs = isFrozen && r.lastSignAt !== null ? Math.max(0, now - r.lastSignAt) : null;
     const agentIds = r.agentIds ?? [];
     const agentBadges: FeatureAgentBadge[] = agentIds.map(id => {
       const m = memberById.get(id);
       const a = rosterById.get(id);
-      const frozen = isFrozen || (a ? (a.status === "error" || stalledReason(a, now) !== null) : false);
+      const frozen = a ? (a.status === "error" || stalledReason(a, now) !== null) : r.state === "errored";
       return { id, role: badgeRoleOf(m), frozen };
     });
     const workerBadges = agentBadges.filter(b => b.role === "worker" || b.role === "reviewer");
@@ -974,7 +1054,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   // 5. Real "what looks missing" gaps (plan row 12 only). Report no gaps while status is unknown.
   const gaps: TimelineGap[] = [];
   if (timeline.known) {
-    const activeRows = rawRows.filter(r => r.state !== "done" && r.endedAt === null);
+    const activeRows = rawRows.filter(r => r.state !== "done");
     const activeKeys = new Set(activeRows.map(r => r.key));
     const activeWorkIds = new Set(activeRows.map(r => r.work?.workId).filter((id): id is string => !!id).map(low));
 
