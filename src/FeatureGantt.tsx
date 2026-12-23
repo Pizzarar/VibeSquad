@@ -637,7 +637,13 @@ export function FeatureGantt({
   const barAnchorRefs = useRef(new Map<string, HTMLSpanElement>());
 
   const inboxCards = useInboxCards();
-  useEffect(() => { void refreshInboxCards(); }, []);
+  // refreshInboxCards never rejects: still not loaded once it settles means the request failed.
+  const [ideasFailed, setIdeasFailed] = useState(false);
+  const loadIdeas = () => {
+    setIdeasFailed(false);
+    void refreshInboxCards().then(() => setIdeasFailed(!isInboxLoadedOnce()));
+  };
+  useEffect(loadIdeas, []);
   const inboxLoaded = isInboxLoadedOnce() || inboxCards.length > 0;
   const openIdeas = useMemo(() => {
     const mine = inboxCards.filter(c => c.status === "parked" && ideaInProject(c, projectId));
@@ -1257,7 +1263,11 @@ export function FeatureGantt({
             <h2 className="mock-px">Ideas, not placed yet</h2>
             <span className="mock-rule" aria-hidden="true" />
           </div>
-          {!inboxLoaded ? (
+          {!inboxLoaded && ideasFailed ? (
+            <p className="fg-quiet-line" role="alert">
+              Ideas could not load <button type="button" className="mock-t" onClick={loadIdeas}>Retry</button>
+            </p>
+          ) : !inboxLoaded ? (
             <p className="fg-quiet-line">Loading ideas…</p>
           ) : openIdeas.length === 0 ? (
             <p className="fg-quiet-line">No ideas waiting right now.</p>
