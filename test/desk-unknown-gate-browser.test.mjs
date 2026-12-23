@@ -302,11 +302,16 @@ test("unknown gate: Ready-only project under unknown lists the last-known Ready 
 test("unknown gate: Usage station with the scheduler down shows no Live badge", { skip, timeout: 90_000 }, async t => {
   await visit(t, { sched: "down", link: "connected", width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Ausage", wait: "shell-v2-station-panel" }, async page => {
     assert.equal(await page.locator(".shell-v2-station-badge", { hasText: /^Live$/ }).count(), 0, "no Live badge");
+    const note = page.getByTestId("shell-v2-station-unknown");
+    assert.ok(await note.isVisible(), "the frame says the state is unknown where Live would sit");
+    assert.equal(await note.getAttribute("data-unknown"), "true");
+    assert.match(await note.innerText(), /^Status unknown$/);
   });
 });
 test("unknown gate: Usage station healthy keeps the Live badge", { skip, timeout: 90_000 }, async t => {
   await visit(t, { ...HEALTHY, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Ausage", wait: "shell-v2-station-panel" }, async page => {
     assert.ok(await page.locator(".shell-v2-station-badge", { hasText: /^Live$/ }).count() > 0, "Live badge when healthy");
+    assert.equal(await page.getByTestId("shell-v2-station-unknown").count(), 0, "no unknown line when healthy");
   });
 });
 
