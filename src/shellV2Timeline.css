@@ -486,6 +486,10 @@ html[data-theme="light"] .shell-v2-timeline {
 .fx-title { display: inline-flex; flex: none; align-items: center; gap: 6px; font-size: 15px; font-weight: 800; }
 .fx-title img { width: 22px; height: 22px; image-rendering: pixelated; }
 .fx-tiles { flex: 1 1 320px; }
+/* Tiles grow with their label: never a fixed 40px that slices a wrapped "Done / not tracked", and the row keeps room for
+   "Features need you" (the toolbar wraps instead of clipping it) (Desk197 minor 1). */
+.fx .fx-tiles { min-width: fit-content; }
+.fx .fx-tile { flex: 1 0 auto; height: auto; min-height: 40px; padding: 4px 7px; }
 .fx-tile[data-lens="all"] { --tl-lens-accent: var(--tl-mint); }
 .fx-asof { flex: none; color: var(--text-3); font-size: 11.5px; white-space: nowrap; }
 .fx-body { display: flex; flex: 1 1 auto; gap: 8px; min-height: 0; }
@@ -563,6 +567,8 @@ html[data-vibe="boring"] .fx-state i, html[data-vibe="boring"] .fx .tl-build-pul
   .fx-body { flex-direction: column; }
   .fx-body > .fx-detail { position: relative; flex: none; max-height: 45%; }
   .fx-tile span { white-space: normal; line-height: 1.15; }
+  .fx .fx-tiles { min-width: 0; }
+  .fx .fx-tile { flex: 1 1 0; }
   .fx-qlist { padding-left: 10px; }
 }
 .fx .fx-qcode { flex: none; color: var(--text-2); padding: 0 3px; border: 1px solid var(--border); border-radius: 3px; font-size: 10px; }
@@ -589,6 +595,9 @@ html[data-vibe="boring"] .fx-eg-new { border-radius: 999px; }
 
 /* Desk189 major: one "Coming: a · b · c · +N more" line on the Now view; long names truncate, the line never wraps or widens the list. */
 .fx .fx-coming-line { display: flex; flex: none; align-items: center; min-width: 0; max-width: 100%; padding: 5px 10px; border: 1px dashed var(--border); border-radius: 5px; background: transparent; color: var(--text-2); font-size: 12.5px; text-align: left; cursor: pointer; }
-.fx-coming-line > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.fx-coming-line > .fx-cl-names { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* "+N more" and the ▸ cue never truncate; only the names do (Desk197 minor 2). */
+.fx-coming-line > .fx-cl-tail { display: inline-flex; flex: none; gap: 8px; margin-inline-start: 5px; white-space: nowrap; }
+.fx-coming-line .chev { color: var(--text-3); font-size: 11px; }
 .fx .fx-coming-line:hover { color: var(--text-1); border-color: var(--text-3); }
 .fx-coming-line[data-unknown] { color: var(--text-3); font-style: italic; }

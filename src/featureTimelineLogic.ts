@@ -14,6 +14,11 @@ import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic.ts";
 import { cockpitTrack, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
 import type { WaitingRow } from "./proposalsWaiting.ts";
 import { countsAsNeedsYou, isHiddenLane, type Member, type TeamView } from "./teams.ts";
+import { legacyProfileRole } from "../server/legacy-profile-roles.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { ROLE_KEYS } from "../server/provider-registry.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { REVIEWABLE_ROLES } from "../server/review-rule.mjs";
 
 export type FeatureRow = {
   key: string; name: string;
@@ -158,6 +163,37 @@ type Acc = {
 };
 const STATE_RANK: Record<WorkState, number> = { "needs-owner": 0, running: 1, errored: 2, unknown: 3, idle: 4, done: 5 };
 
+/**
+ * Role key of a spawn profile name, from the shipped tables only: a role key or name ("UX Review" -> ux-review, "Pre-check"), a
+ * role head ("Implement - Gemini"), or an old profile name or alias (server/legacy-profile-roles.mjs: "Check - Haiku" -> pre-check,
+ * "Reviewer" -> review). null when no shipped role claims it (a custom profile) or there is no profile.
+ */
+export function profileRoleKey(profile: string): string | null {
+  const raw = clean(profile);
+  if (!raw) return null;
+  const legacy = legacyProfileRole(raw)?.role;
+  if (legacy) return legacy;
+  const keys = ROLE_KEYS as readonly string[];
+  for (const cand of [raw, raw.split(/\s+-\s+/)[0]]) {
+    const k = cand.toLowerCase().replace(/[\s_]+/g, "-");
+    if (keys.includes(k)) return k;
+  }
+  return null;
+}
+
+/**
+ * Whether a worker writes the feature (its labels.feature may name the row; a reviewer joins its row). The recorded spawn profile decides
+ * through the shipped role table: Implement, Work Order, Art Painter and Planner write (server/review-rule.mjs REVIEWABLE_ROLES); Review,
+ * UX Review, Pre-check and Art Director do not. The title/job word guess (classifyAgent, which reads the profile name too) only decides
+ * for a custom profile or none, and a review or audit guess never writes. A job like "gate answer store" made the guess read "review",
+ * so an Implement writer's labels.feature lost to its worktree name (Desk189 item 6).
+ */
+export function workerWrites(profile: string, agentType: Member["agentType"]): boolean {
+  const role = profileRoleKey(profile);
+  if (role) return (REVIEWABLE_ROLES as Set<string>).has(role);
+  return agentType !== "review" && agentType !== "audit";
+}
+
 export function buildFeatureTimeline({ status, projectId, pending, views, now }: FeatureTimelineInput): FeatureTimeline {
   const view = views.find(v => sameStr(v.team.id, projectId));
   const known = status !== null && !!view;
@@ -277,13 +313,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     return { state: m.agent.status === "running" ? "running" : "idle" };
   };
   const featureOf = (m: Member) => low(clean(labelsOf(m.agent).feature).replace(/\s+/g, " "));
-  // The recorded spawn profile decides; the title/job word guess (classifyAgent) only when there is none. A job like "gate answer store"
-  // made the guess read "review", so an Implement writer's labels.feature lost to its worktree name (Desk189 item 6).
-  const isWriter = (m: Member) => {
-    if (m.kind !== "worker") return false;
-    const profile = low(clean(labelsOf(m.agent).profile));
-    return profile ? !/^review\b/.test(profile) : m.agentType !== "review";
-  };
+  const isWriter = (m: Member) => m.kind === "worker" && workerWrites(clean(labelsOf(m.agent).profile), m.agentType);
   const wtOf = (m: Member) => { const wt = managedWorktree(m.agent.cwd); return wt && sameStr(wt.project, projectId) ? wt : null; };
   /** The row an agent names by itself: a work item that lists it, a recorded unit (labels.unit or its worktree), or labels.feature. */
   const ownTarget = (m: Member & { lane: string }): string | null => {
