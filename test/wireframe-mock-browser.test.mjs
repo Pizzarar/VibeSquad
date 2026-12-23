@@ -38,6 +38,7 @@ function makeApi() {
       return route.fulfill({ json: { ok: true, artifactId: "ma_one", version } });
     }
     if (rest === "/ma_one/versions") {
+      if (!state.versions.length) return route.fulfill({ status: 404, json: { ok: false, error: "MOCK_NOT_FOUND", message: "Unknown mock artifact" } }); // as server/mock-artifacts-routes.mjs does
       return route.fulfill({ json: { ok: true, versions: state.versions.map(({ html: _h, ...v }) => v) } });
     }
     if (rest === "/ma_one") {
@@ -80,13 +81,15 @@ const contextFor = (api, { width = 1920, height = 1040, theme = "dark", plain = 
 
 async function openWireframe(page, baseUrl) {
   await page.goto(`${baseUrl}/?demo=1&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
+  // On a narrow window no tab fits and the strip is empty: every page is then in the More menu beside it.
   const strip = page.getByTestId("shell-v2-station-strip");
-  await strip.waitFor({ timeout: 20_000 });
+  const more = page.locator("summary.shell-v2-station-more-summary");
+  await strip.locator("[data-station-id]").or(more).filter({ visible: true }).first().waitFor({ timeout: 20_000 });
   const tab = strip.locator('[data-station-id="wireframe"]');
   if (await tab.count() && await tab.first().isVisible()) await tab.first().click();
   else {
-    await strip.getByRole("button", { name: /More/ }).click();
-    await page.getByRole("menuitem", { name: "Wireframe" }).or(page.getByRole("button", { name: "Wireframe", exact: true })).first().click();
+    await more.click();
+    await page.locator(".shell-v2-station-more").getByRole("button", { name: /^Wireframe/ }).first().click();
   }
   await page.getByTestId("wireframe-unified").waitFor();
 }
@@ -106,7 +109,7 @@ async function lowContrast(page) {
     const rgba = (c) => { ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1); return [...ctx.getImageData(0, 0, 1, 1).data]; };
     const lum = (c) => c.slice(0, 3).map((v) => v / 255).map((s) => (s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4)).reduce((n, v, i) => n + v * [0.2126, 0.7152, 0.0722][i], 0);
     const bad = [];
-    for (const el of document.querySelectorAll(".wf-steps :is(b, span), .wfl :is(b, span, p, button, select), .wf-mockbar :is(button, span, select)")) {
+    for (const el of document.querySelectorAll(".wf-steps :is(b, span), .wfl :is(b, span, p, button, select), .wf-mockbar :is(button, span, select), .wf-station :is(button, b, span, p, em)")) {
       if (!el.checkVisibility() || !el.textContent.trim() || el.closest(".mock-b1, .mock-b2, .wfl-pic, .mock-rule")) continue; // pixel buttons draw their own fill image
       let at = el; let bg = [0, 0, 0, 0];
       while (at && bg[3] < 255) { bg = rgba(getComputedStyle(at).backgroundColor); at = at.parentElement; }
@@ -146,6 +149,7 @@ test("Wireframe final-mock: Mock, Riff, Make and Implement run end to end withou
     await page.getByTestId("wfl-start-boxes").filter({ visible: true }).click();
     assert.equal(await page.getByTestId("wf-view-boxes").getAttribute("aria-selected"), "true");
     await shot(page, "wireframe-boxes-dark");
+    assert.deepEqual(await lowContrast(page), []);
     await step("mock").click();
     await page.getByTestId("wfl-start-screen").filter({ visible: true }).click();
     await shot(page, "wireframe-mock-dark");
@@ -212,13 +216,24 @@ test("Wireframe final-mock: Mock, Riff, Make and Implement run end to end withou
     await page.getByTestId("wfl-compare").click();
     assert.equal(await page.getByTestId("wf-view-diff").getAttribute("aria-selected"), "true");
     await shot(page, "wireframe-diff-dark");
+    assert.deepEqual(await lowContrast(page), []);
+    // The captured screen sits dimmed under the grid: its own colour (#33255c at the edge) must not come through.
+    const box = await page.getByTestId("wf-capture-bg").filter({ visible: true }).boundingBox();
+    const png = (await page.screenshot({ clip: { x: Math.round(box.x) + 8, y: Math.round(box.y) + 8, width: 1, height: 1 } })).toString("base64");
+    const pixel = await page.evaluate(async (b64) => {
+      const img = new Image(); img.src = `data:image/png;base64,${b64}`; await img.decode();
+      const c = document.createElement("canvas"); c.width = c.height = 1;
+      const g = c.getContext("2d"); g.drawImage(img, 0, 0);
+      return [...g.getImageData(0, 0, 1, 1).data].slice(0, 3);
+    }, png);
+    assert.ok(pixel[2] < 70, `the captured screen is dimmed, got ${pixel}`);
     await step("make").click();
     assert.equal(await page.getByTestId("wfl-pick-3").getAttribute("aria-pressed"), "true");
     assert.deepEqual(pageErrors, []);
   });
 });
 
-test("Wireframe final-mock: light, 320px, a missing mock, and the old look with the skin off", { skip, timeout: 150_000 }, async (t) => {
+test("Wireframe final-mock: light, the narrowest desktop width, a missing mock, and the old look with the skin off", { skip, timeout: 150_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 140_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const start = async (opts, label) => {
       const api = makeApi();
@@ -236,6 +251,10 @@ test("Wireframe final-mock: light, 320px, a missing mock, and the old look with 
     await light.page.getByTestId("wfl-version-2").waitFor();
     assert.deepEqual(await lowContrast(light.page), []);
     await shot(light.page, "wireframe-riff-light");
+    await light.page.getByTestId("wf-view-diff").click();
+    await light.page.getByTestId("wf-capture-bg").filter({ visible: true }).waitFor();
+    await shot(light.page, "wireframe-diff-light");
+    assert.deepEqual(await lowContrast(light.page), []);
 
     // The linked mock is gone on the server: say so, keep later steps off.
     light.api.state.versions = [];
@@ -244,21 +263,25 @@ test("Wireframe final-mock: light, 320px, a missing mock, and the old look with 
     await light.page.getByTestId("wf-screen-picker").selectOption("decide");
     await light.page.getByTestId("wf-view-mock").click();
     await light.page.getByTestId("wfl-mock").filter({ visible: true }).waitFor();
-    assert.equal(await light.page.getByTestId("wf-step-make").isDisabled(), true);
+    await light.page.getByText("The mock for this screen is missing or was removed.", { exact: false }).filter({ visible: true }).waitFor();
+    for (const id of ["riff", "make", "implement"]) assert.equal(await light.page.getByTestId(`wf-step-${id}`).isDisabled(), true, `${id} needs a mock`);
 
-    const narrow = await start({ width: 320, height: 720 }, "wireframe-320");
+    // At 600px and below App mounts PhoneCockpit, which has no Wireframe route, so 320px never shows this page. 601px is the narrowest it gets.
+    const narrow = await start({ width: 601, height: 720 }, "wireframe-601");
     await narrow.page.getByTestId("mock-screen-decide-dark").filter({ visible: true }).click();
     await narrow.page.getByTestId("wfl-riff").waitFor();
+    assert.equal(await narrow.page.locator(".wf-viewpanel").filter({ visible: true }).first().evaluate((el) => el.scrollTop), 0, "Riff opens at its top");
     const over = await narrow.page.getByTestId("wireframe-unified").evaluate((el) => {
       const right = el.getBoundingClientRect().right;
       return [...el.querySelectorAll(".wf-step, .wfl button, .wfl-pic, .mock-frame-stage")].filter((n) => n.checkVisibility() && n.getBoundingClientRect().right > right + 1).map((n) => n.className);
     });
-    assert.deepEqual(over, [], "nothing runs off the right edge at 320px");
-    await shot(narrow.page, "wireframe-riff-320");
+    assert.deepEqual(over, [], "nothing runs off the right edge at 601px");
+    await shot(narrow.page, "wireframe-riff-601");
 
     const off = await start({ skin: "off" }, "wireframe-skin-off");
     await off.page.getByTestId("mock-pane-empty").filter({ visible: true }).waitFor();
     assert.equal(await off.page.locator(".wf-steps, .wfl").count(), 0);
     assert.equal(await off.page.locator(".wf-viewbar").count(), 1);
+    await shot(off.page, "wireframe-skin-off");
   });
 });

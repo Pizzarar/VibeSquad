@@ -141,6 +141,12 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
     onRiff,
   });
   useEffect(() => { setLocalError(null); setDrafted(null); }, [at, currentArtifactId]);
+  // A new step starts at its top, not at the last step's scroll position.
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const panel = active ? root.current?.closest(".wf-viewpanel") : null;
+    if (panel) panel.scrollTop = 0;
+  }, [at]);
 
   const chosen = currentArtifactId ? versions.find((v) => v.version === chosenMap[currentArtifactId]) ?? null : null;
   const newest = [...versions].sort((a, b) => b.version - a.version);
@@ -177,7 +183,7 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
   if (at === "mock") {
     const startWith = (text: string) => { setLocalError(null); onCreate(text); };
     return (
-      <div className="wfl wfl-start" data-testid="wfl-mock">
+      <div ref={root} className="wfl wfl-start" data-testid="wfl-mock">
         <section className="wfl-from" aria-label="Start from">
           <h3 className="wfl-head"><span className="mock-px">Start from</span><span className="mock-rule" aria-hidden="true" /></h3>
           <div className="wfl-from-list">
@@ -237,7 +243,7 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
 
   if (at === "make") {
     return (
-      <div className="wfl wfl-make" data-testid="wfl-make">
+      <div ref={root} className="wfl wfl-make" data-testid="wfl-make">
         <div className="wfl-row">
           <span className="wfl-line">{chosen ? `Version ${chosen.version} is your pick.` : versions.length > 1 ? "Look at them side by side and pick one." : "There is one version so far. Pick it, or go back and riff."}</span>
           <button type="button" className="mock-b2" onClick={() => onStep("riff")}>Back to riffing</button>
@@ -268,7 +274,7 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
     const today = screenPicture(screens, screenId);
     if (!chosen) {
       return (
-        <div className="wfl wfl-make" data-testid="wfl-implement">
+        <div ref={root} className="wfl wfl-make" data-testid="wfl-implement">
           <div className="wfl-row">
             <span className="wfl-line">Pick a version first, then it can be built.</span>
             <button type="button" className="mock-b1" onClick={() => onStep("make")}>Pick one</button>
@@ -277,7 +283,7 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
       );
     }
     return (
-      <div className="wfl wfl-make" data-testid="wfl-implement">
+      <div ref={root} className="wfl wfl-make" data-testid="wfl-implement">
         <ul className="wfl-pair" aria-label="Before and after">
           <li className="wfl-card">
             {today ? <img className="wfl-pic wfl-shot" src={today.pngUrl} alt={`${name} as it looks today`} /> : <div className="wfl-pic"><span className="wfl-pic-note">No picture of this screen has been captured.</span></div>}
@@ -301,7 +307,7 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
   const prev = previousVersion(versions, current.version);
   const fullPage = looksLikeFullPage(current.html, current.createdBy);
   return (
-    <div className="wfl wfl-riff" data-testid="wfl-riff">
+    <div ref={root} className="wfl wfl-riff" data-testid="wfl-riff">
       <section className="wfl-main" aria-label={`${name}, version ${current.version}`}>
         {pendingCapture ? (
           <div className="wfl-banner" role="status" data-testid="mock-existing-capture-banner">
