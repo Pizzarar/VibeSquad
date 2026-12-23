@@ -78,26 +78,19 @@ for (const theme of ["dark", "light"]) {
       assert.equal(previewTitles[2], olderDecision);
       assert.equal(previewTitles.includes(newerDecision), false);
       assert.equal(await badge.innerText(), `· ${homeCount}`);
-      const projectCounts = await home.getByRole("button", { name: /^\d+ need you in / }).allTextContents();
+      assert.equal(homeCount, items.length, "Home Decide badge counts open asks only");
       const decide = station.getByTestId("boring-decisions-nav");
-      await button(homeDecide, `▸ ${homeCount - 5} more in Decide`).click();
-      const queue = page.getByTestId("boring-needs-you");
-      await queue.waitFor();
-      const rows = queue.getByTestId("boring-needs-you-item");
-      const count = await rows.count();
-      assert.ok(count > 5, "fixture exceeds the retired five-row limit");
-      const decisionSummary = await page.getByTestId("boring-decision-summary").innerText();
-      const decisions = parseInt(decisionSummary, 10) || 0;
-      assert.equal(decisions, items.length);
-      assert.equal(await station.getByTestId("boring-decisions-nav-count").innerText(), `· ${count + decisions}`);
-      assert.equal(projectCounts.reduce((sum, badge) => sum + parseInt(badge, 10), 0), count);
-      const dismissible = rows.filter({ has: page.getByTestId("boring-needs-dismiss") }).first();
-      await dismissible.hover();
-      await dismissible.getByRole("button", { name: /More actions/ }).focus();
-      await dismissible.getByTestId("boring-needs-snooze").waitFor();
-      await dismissible.getByTestId("boring-needs-dismiss").waitFor();
-      await station.getByTestId("boring-decisions-nav").focus();
-      await page.mouse.move(0, 0);
+      await homeDecide.getByRole("button", { name: /^▸ \d+ more in Decide$/ }).click();
+      const view = page.getByTestId("boring-decisions-view");
+      await view.waitFor();
+      await view.getByTestId("one-decide-count").getByText(`${items.length} asks need you`, { exact: true }).waitFor();
+      const deferredSummary = view.locator("summary.boring-decision-deferred-summary");
+      if (await deferredSummary.count()) await deferredSummary.click();
+      for (const item of items) {
+        await view.getByTestId(`boring-decision-card-${item.id}`).waitFor();
+      }
+      assert.equal(await station.getByTestId("boring-decisions-nav-count").innerText(), `· ${items.length}`);
+      await view.getByTestId("decide-stopped-agents").waitFor();
 
       const screenshots = process.env.VS_TEST_H4_SCREENSHOTS;
       if (screenshots) {
@@ -121,9 +114,9 @@ for (const theme of ["dark", "light"]) {
       await pill.click();
       assert.equal(await pill.getAttribute("aria-pressed"), "false");
       const assertGlobalAttention = async () => {
-        assert.equal(await rows.count(), count);
         assert.equal(await badge.innerText(), `· ${homeCount}`);
         assert.equal(await badge.getAttribute("data-tone"), "error");
+        assert.equal(await view.getByTestId("one-decide-count").innerText(), `${homeCount} asks need you`);
       };
       await assertGlobalAttention();
       await page.reload();
@@ -138,7 +131,7 @@ for (const theme of ["dark", "light"]) {
       scopedUrl.searchParams.set("view", "decisions");
       scopedUrl.searchParams.set("decisionProject", "vibesquad");
       await page.goto(scopedUrl.href);
-      await page.getByText("0 open in selected projects", { exact: true }).waitFor();
+      await page.getByTestId("boring-decision-empty").filter({ hasText: /2 items hidden by the filter/ }).waitFor();
       await assertGlobalAttention();
       await button(station, "Home").click();
       assert.equal(await homeTotal.innerText(), String(homeCount));
