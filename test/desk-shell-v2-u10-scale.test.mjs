@@ -167,6 +167,7 @@ for (const [label, status, fields, attention, active] of [
     assert.equal(model.projectErr, active);
     assert.equal(result.pending.length, active ? 3 : 0);
     assert.equal(matches(result.home, /data-status="error">Error</g), active ? 3 : 0);
-    assert.equal(matches(result.home, /data-status="error" aria-label="3 need you in Project"/g), active ? 1 : 0);
+    // One Decide R2: Home project card "need you" badge matches Decide counts (0 when no decisions/proposals), not errored agents.
+    assert.equal(matches(result.home, /home-attention/g), 0);
   });
 }

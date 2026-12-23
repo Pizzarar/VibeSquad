@@ -30,7 +30,7 @@ export const useState = (init) => [typeof init === "function" ? init() : init, (
 stub("ContextChip.mjs", "export const ContextChip = () => null;");
 stub("decideLink.mjs", `export const OPEN_DECIDE_EVENT = "vs:open-decide"; export const SHOW_DECIDE_EVENT = "vs:show-decide"; export const openDecideAt = () => {}; export const consumePendingDecideOpen = () => false; export const requestDecideHeadingFocus = () => {}; export const clearDecideTarget = () => {}; export const consumeDecideHeadingFocus = () => false; export const useDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 });`);
 stub("decideCounts.mjs", `export const computeDecideCounts = ({ decisions, decisionsKnown }) => ({ total: decisionsKnown ? decisions.length : null, byProject: new Map(), asleepCount: 0, asleepOldestTs: null, awakeDecisions: decisions, asleepDecisions: [] });`);
-stub("BoringInbox.mjs", `export const InboxChatDecisions = () => null; export const openNeedsYouRow = () => {};`);
+stub("BoringInbox.mjs", `export const InboxChatDecisions = () => null; export const openNeedsYouRow = () => {}; export const needsYouReason = () => "";`);
 stub("DecisionCard.mjs", `export const DecisionCard = () => null;`);
 stub("pinActions.mjs", `export const dismissDecision = () => {}; export const dismissedVersion = () => 0; export const isDecisionDismissed = () => false; export const subscribeDismissed = () => () => {};`);
 stub("paseo.mjs", `export const clearNeedsYou = () => {}; export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => ({});`);

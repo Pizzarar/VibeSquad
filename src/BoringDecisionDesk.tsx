@@ -2663,7 +2663,7 @@ export function BoringDecisionDesk({
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
   // The one empty-state rule (decisionEmptyState); the queue summary and the empty block below both read it.
-  const emptyState = decisionEmptyState({ loaded: store.loaded, error: Boolean(store.error), visible: visibleItems.length + visibleChatAsks.length + visibleWaitingInChat.length + (hasQueueAttention ? 1 : 0),
+  const emptyState = decisionEmptyState({ loaded: store.loaded, error: Boolean(store.error), visible: visibleItems.length + visibleChatAsks.length + (hasQueueAttention ? 1 : 0),
     hidden: Math.max(0, store.items.length - visibleItems.length), lastKnown: store.everOk ? store.items.length : null });
   const summaryText = (() => {
     if (emptyState.kind === "unknown") return `Status unknown${emptyState.lastKnown === null ? "" : ` · last known: ${emptyState.lastKnown}`}`;
@@ -3501,7 +3501,11 @@ export function BoringDecisionDesk({
                   ? blockedWork.length > 0
                     ? `No open decisions · Blocked work unknown (last known ${blockedWork.length}).`
                     : "No open decisions · Blocked work status unknown."
-                  : `No open decisions · ${blockedWork.length} blocked ${blockedWork.length === 1 ? "item" : "items"} below.`}
+                  : `No open decisions${visibleWaitingInChat.length > 0 ? ` · ${visibleWaitingInChat.length} waiting in chat` : ""} · ${blockedWork.length} blocked ${blockedWork.length === 1 ? "item" : "items"} below.`}
+              </span>
+            ) : visibleWaitingInChat.length > 0 ? (
+              <span data-testid="boring-decision-empty-waiting">
+                {`No open decisions · ${visibleWaitingInChat.length} waiting in chat below.`}
               </span>
             ) : (
               "No open decisions right now. Lanes are running on their own."
