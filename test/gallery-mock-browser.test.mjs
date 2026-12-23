@@ -1,6 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
@@ -38,6 +38,8 @@ async function checkContrast(root) {
       ".sg-mock-rule-item",
       ".sg-mock-rule-num",
       ".sg-mock-tiny-name",
+      ".sg-mock-new-copy > *",
+      ".sg-mock-new-actions button",
     ].join(", ");
     for (const target of el.querySelectorAll(selectors)) {
       const style = getComputedStyle(target);
@@ -63,6 +65,11 @@ async function checkContrast(root) {
 test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read preview with no fake lint verdicts", { skip }, async (t) => {
   if (SHOTS_DIR) mkdirSync(SHOTS_DIR, { recursive: true });
   const pageErrors = [];
+  let artItems = [];
+  let failStatus = true;
+  const statusPosts = [];
+  const inputPosts = [];
+  const art = (name, modifiedAt, verdict = "NEEDS_REVIEW") => ({ source: "generated", path: `art/yard/${name}.png`, name: `${name}.png`, ext: "png", size: 900, modifiedAt, unit: "The yard", kind: "sprite", verdict });
   const now = new Date().toISOString();
   const agents = [{
     id: "rn-overlord", title: "Overlord", provider: "gemini", model: null, status: "idle",
@@ -97,6 +104,18 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
         if (url.pathname === "/__vibesquad/proposals/find") return route.fulfill({ json: { ok: true, items: [] } });
         if (url.pathname === "/__vibesquad/proposals/stages") return route.fulfill({ json: { ok: true, stages: {} } });
         if (url.pathname === "/__vibesquad/leave") return route.fulfill({ json: { ok: true, projects: [{ id: "vibesquad", keepBuilding: false }] } });
+        if (url.pathname === "/__vibesquad/files") return route.fulfill({ json: { cwd: "/workspace/VibeSquad", files: [], truncated: false } });
+        if (url.pathname === "/__vibesquad/darkroom/generated") {
+          return route.fulfill({ json: { items: artItems, counts: { generated: artItems.length, scratch: 0, repoScratch: 0 }, truncated: false } });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/asset") {
+          return route.fulfill({ contentType: "image/png", body: readFileSync(new URL("../public/ui/bug-roach-dark@2x.png", import.meta.url)) });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/status") {
+          statusPosts.push(route.request().postDataJSON());
+          return failStatus ? route.fulfill({ status: 500, json: { error: "Disk is full" } }) : route.fulfill({ json: { ok: true } });
+        }
+        if (url.pathname.endsWith("/input")) inputPosts.push(url.pathname);
         if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
         return route.continue();
       }),
@@ -136,10 +155,10 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
       { w: 16, h: 16, r: "pixelated" },
     ]);
 
-    // Honest fallbacks: NO fake lint verdicts, NO rule-violation box, NO unbacked toolbar buttons, NO internal art notes
+    // Honest fallbacks: NO fake lint verdicts, NO new-art box without real art waiting, NO internal art notes
     const panel = page.getByTestId("shell-v2-station-panel");
     const text = await panel.innerText();
-    assert.doesNotMatch(text, /Reads fine|Hard to tell|Mixed up|New art that breaks a rule|Roach walk|Ask for a redraw|Allow it|Add to the cast|Check new art against this/);
+    assert.doesNotMatch(text, /Reads fine|Hard to tell|Mixed up|New art that breaks a rule|Roach walk|Ask for a redraw|New art to check|Allow it|Keep it/);
     assert.doesNotMatch(text, /canon brain-jar TV|CRT head|Hypnospace roach|H0 bust|fx layer hidden|S2 mechanical bust/);
     assert.match(text, /Approved art only/);
 
@@ -161,7 +180,7 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
       [
         ["Overlord", "Runs the squad"],
         ["RiffBot", "Riffs on ideas"],
-        ["Bugs", "Catches what's broken"],
+        ["Bugs", "Catches what’s broken"],
         ["Buddy", "Helps plan the lane"],
         ["Lead", "Runs a feature lane"],
         ["Worker", "Does one job and leaves"],
@@ -177,11 +196,42 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
     // Verify local role default toggle still works
     const firstDefaultBtn = body.locator(".sg-mock-cast-item").first().locator(".sg-mock-default-btn");
     assert.equal(await firstDefaultBtn.getAttribute("aria-pressed"), "false");
+    await body.locator(".sg-mock-cast-item").first().hover(); // The control shows on hover or keyboard focus.
     await firstDefaultBtn.click();
     assert.equal(await firstDefaultBtn.getAttribute("aria-pressed"), "true");
     assert.equal(await firstDefaultBtn.textContent(), "Default (local)");
     await firstDefaultBtn.click();
     assert.equal(await firstDefaultBtn.getAttribute("aria-pressed"), "false");
+
+    const others = body.locator(".sg-mock-cast-item").nth(1).locator(".sg-mock-default-btn");
+    await others.focus();
+    assert.equal(await others.evaluate((el) => getComputedStyle(el).clipPath), "none", "keyboard focus shows the control");
+    await others.blur();
+
+    // Toolbar asks fill the chat draft and never send. Each keeps what was already typed.
+    const draft = page.locator("#shell-v2-overlord-chat .composer textarea");
+    await panel.getByRole("button", { name: "Add to the cast", exact: true }).click();
+    await panel.getByText("Added to the Overlord chat draft. Nothing was sent.", { exact: true }).waitFor();
+    assert.match(await draft.inputValue(), /Add a new mascot to the cast[\s\S]*Already in the cast: Overlord, RiffBot[\s\S]*A face has to read at 16 pixels/);
+    await panel.getByRole("button", { name: "Check new art against this", exact: true }).click();
+    await page.waitForFunction(() => /Add a new mascot[\s\S]*Check new art against the Gallery[\s\S]*Art to check: $/.test(document.querySelector("#shell-v2-overlord-chat .composer textarea").value));
+    await draft.fill("");
+
+    // Real art waiting for a look shows up on the next visit, newest first; approved art does not.
+    artItems = [art("dock_lamp", "2026-12-20T08:00:00Z"), art("roach_walk", "2026-12-21T08:00:00Z"), art("old_crate", "2026-12-22T08:00:00Z", "PASS")];
+    await strip.getByRole("button", { name: "Darkroom", exact: true }).click();
+    await strip.getByRole("button", { name: "Gallery", exact: true }).click();
+    const fresh = body.getByTestId("gallery-new-art");
+    await fresh.locator("img").waitFor();
+    assert.match(await fresh.innerText(), /Roach Walk\s+Made for The yard\. Not looked at yet\.\s+1 more waiting in Darkroom\./);
+    assert.doesNotMatch(await panel.innerText(), /Reads fine|Hard to tell|Mixed up|breaks a rule/);
+    await panel.getByRole("button", { name: "Check new art against this", exact: true }).click();
+    await page.waitForFunction(() => /- Roach Walk \(art\/yard\/roach_walk\.png\)\n- Dock Lamp/.test(document.querySelector("#shell-v2-overlord-chat .composer textarea").value));
+    await draft.fill("");
+    await fresh.getByRole("button", { name: "Ask for a redraw", exact: true }).click();
+    await page.waitForFunction(() => /Ask for a redraw of Roach Walk[\s\S]*What is off: $/.test(document.querySelector("#shell-v2-overlord-chat .composer textarea").value));
+    await draft.fill("");
+    await draft.blur();
 
     // Dark theme contrast + screenshot (explicitly ensure dark theme)
     await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
@@ -213,6 +263,20 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
     if (SHOTS_DIR) {
       await page.screenshot({ path: join(SHOTS_DIR, "gallery-plain-1920x1040.png"), fullPage: false });
     }
+
+    // "Keep it": a failed save says so and keeps the piece; a double click saves once and moves on.
+    const keep = fresh.getByRole("button", { name: "Keep it", exact: true });
+    await keep.click();
+    await fresh.getByRole("alert").getByText("Disk is full", { exact: true }).waitFor();
+    assert.match(await fresh.innerText(), /Roach Walk/);
+    failStatus = false;
+    await keep.evaluate((button) => { button.click(); button.click(); });
+    await fresh.getByText("Dock Lamp", { exact: true }).waitFor();
+    assert.equal(statusPosts.length, 2);
+    assert.deepEqual([statusPosts[1].path, statusPosts[1].source, statusPosts[1].verdict], ["art/yard/roach_walk.png", "generated", "PASS"]);
+    await keep.click();
+    await fresh.waitFor({ state: "detached" });
+    assert.deepEqual(inputPosts, [], "Gallery never sends to an agent by itself");
 
     // Skin OFF restores original Gallery layout cleanly
     await page.evaluate(() => {

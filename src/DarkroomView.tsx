@@ -157,7 +157,7 @@ function useMedia(cwd: string, asset: MediaAsset, enabled = true) {
 
 const dimensions = (size: Size) => `${size.width} × ${size.height}`;
 
-function BoardThumbnail({ cwd, asset }: { cwd: string; asset: MediaAsset }) {
+export function BoardThumbnail({ cwd, asset }: { cwd: string; asset: MediaAsset }) {
   const ref = useRef<HTMLSpanElement>(null);
   const [visible, setVisible] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -441,7 +441,7 @@ const emptyAnnotations: AssetAnnotations = { annotations: [], nextNumber: 1 };
 type DispatchControls = { sendFixes: () => boolean };
 type BuildExport = () => ReturnType<typeof buildDarkroomExportPayload>;
 
-async function fetchBoardAssets(cwd: string, signal: AbortSignal, includeNoise = false): Promise<GeneratedAssetIndex> {
+export async function fetchBoardAssets(cwd: string, signal: AbortSignal, includeNoise = false): Promise<GeneratedAssetIndex> {
   const response = await fetch(generatedMediaUrl(cwd) + (includeNoise ? "&includeNoise=1" : ""), { signal });
   if (!response.ok) throw new Error("Could not load generated media.");
   const result = await response.json();
@@ -452,7 +452,7 @@ async function fetchBoardAssets(cwd: string, signal: AbortSignal, includeNoise =
 type BoardChange = { verdict?: string; pinned?: boolean; pruned?: boolean };
 type BoardAction = "status" | "pin" | "prune";
 
-async function mutateBoardAssets(cwd: string, action: BoardAction, items: BoardAsset[]) {
+export async function mutateBoardAssets(cwd: string, action: BoardAction, items: BoardAsset[]) {
   const target = ({ manifest, path }: BoardAsset) => ({ source: manifest?.source ?? "project", path });
   const change = action === "status" ? { verdict: "PASS" }
     : action === "pin" ? { pinned: !items[0].manifest?.pinned } : { pruned: true };
