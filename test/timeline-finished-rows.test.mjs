@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildFeatureTimelineTiming, etWallTimeToUtcMs } from "../src/featureTimelineTiming.ts";
+import { buildFeatureTimelineTiming, gapsToShow, etWallTimeToUtcMs } from "../src/featureTimelineTiming.ts";
 import { finishedSubLabel } from "../src/featureTimelineLogic.ts";
 
 const now = etWallTimeToUtcMs(2026, 12, 22, 20, 36, 0);
@@ -59,4 +59,13 @@ test("a feature that landed a part today and is still being built stays one movi
     history: { generatedAt: now, units: [{ unit: "search-a", feature: "Search page", writerStartAt: end - 1000, lastEventAt: end, landedAt: end, landedSha: "aaa1111" }] },
   });
   assert.deepEqual([t.timeline.shown.map(r => r.name), t.landedTodayRows.length], [["Search page"], 0]);
+});
+
+test("stopped features come before unlinked reports in What looks missing", () => {
+  const stopped = { workId: "w-stop", project: "vibesquad", lane: "ui", state: "parked", parkedAt: iso(end), nextAction: "Broken importer" };
+  const hits = [1, 2, 3, 4].map(n => ({ id: `idea-${n}`, title: `Report ${n}`, createdAt: iso(end), buildTag: "1.0" }));
+  const t = buildFeatureTimelineTiming({ status: { projects: {}, work: [stopped], promises: [] }, projectId: "vibesquad", pending: [], views, now, hits });
+  assert.equal(t.gaps.filter(g => g.kind === "unassigned-hit").length, 4);
+  const top = gapsToShow(t.gaps);
+  assert.deepEqual([top.length, top[0].kind, top[0].refId, top[1].kind], [3, "errored-no-retry", "work:w-stop", "unassigned-hit"]);
 });

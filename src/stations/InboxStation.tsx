@@ -178,7 +178,8 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
         await triageInbox({
           action: "update",
           cardId: item.id,
-          patch: { parkedAt: nextParked ? new Date().toISOString() : undefined },
+          // The server keeps the parked stamp itself: "parked" sets it, any other status clears it. A parkedAt in the patch is ignored.
+          patch: { status: nextParked ? "parked" : "accepted" },
         });
       } catch (err) {
         rollbackKey(setParkedMap, item.id, prevHad, prevVal);

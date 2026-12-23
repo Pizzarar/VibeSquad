@@ -11,6 +11,7 @@ import {
   formatEtDateTimeShort,
   formatEtHour,
   formatEtTime,
+  gapsToShow,
   HOUR_MS,
   NO_GUESS_LABEL,
   plainOwnerReason,
@@ -188,7 +189,10 @@ function ideaTitle(card: InboxCard): string {
   return firstLine.length > 56 ? `${firstLine.slice(0, 55).trimEnd()}…` : firstLine || "Untitled idea";
 }
 
-function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
+export const ideaInProject = (card: InboxCard, projectId?: string): boolean =>
+  !projectId || !card.teamId || card.teamId.toLowerCase() === projectId.toLowerCase();
+
+export function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
   const { timeline, rows: tMap, finishedRows, landedTodayRows, todayStartEtMs } = timing;
   const out: GanttRow[] = [];
   const seen = new Set<string>();
@@ -588,6 +592,8 @@ export type TimelineDecideTarget = {
 export type FeatureGanttProps = {
   timing: FeatureTimelineTiming;
   projectName: string;
+  /** Only this project's ideas are offered; an idea with no project recorded stays. */
+  projectId?: string;
   live: boolean;
   loading?: boolean;
   now: number;
@@ -606,6 +612,7 @@ export type FeatureGanttProps = {
 export function FeatureGantt({
   timing,
   projectName,
+  projectId,
   live,
   loading = false,
   now,
@@ -635,10 +642,11 @@ export function FeatureGantt({
   useEffect(() => { void refreshInboxCards(); }, []);
   const inboxLoaded = isInboxLoadedOnce() || inboxCards.length > 0;
   const openIdeas = useMemo(() => {
-    const waiting = inboxCards.filter(c => c.status === "parked" && !c.parkedAt);
-    const deferred = inboxCards.filter(c => c.status === "parked" && !!c.parkedAt);
+    const mine = inboxCards.filter(c => c.status === "parked" && ideaInProject(c, projectId));
+    const waiting = mine.filter(c => !c.parkedAt);
+    const deferred = mine.filter(c => !!c.parkedAt);
     return [...waiting, ...deferred];
-  }, [inboxCards]);
+  }, [inboxCards, projectId]);
 
   const known = live && timing.timeline.known;
   const allRows = useMemo(() => buildRows(timing, now), [timing, now]);
@@ -1229,7 +1237,7 @@ export function FeatureGantt({
             <p className="fg-quiet-line">Nothing obvious missing right now.</p>
           ) : (
             <ul className="fg-gap-list">
-              {timing.gaps.slice(0, 3).map(gap => (
+              {gapsToShow(timing.gaps).map(gap => (
                 <li key={gap.key} className="fg-gap-item">
                   <div className="fg-gap-copy">
                     <div className="fg-gap-title">{gap.title}</div>

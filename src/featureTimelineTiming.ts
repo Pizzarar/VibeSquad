@@ -173,6 +173,12 @@ export type TimelineGap = {
   refId?: string;
 };
 
+/** The gaps the page has room for: stopped features first, so unlinked preview reports never push them out. */
+export function gapsToShow(gaps: readonly TimelineGap[], max = 3): TimelineGap[] {
+  const stopped = (g: TimelineGap) => g.kind === "errored-no-retry";
+  return [...gaps.filter(stopped), ...gaps.filter(g => !stopped(g))].slice(0, max);
+}
+
 export type TimelineHitLike = {
   id: string;
   title: string;
