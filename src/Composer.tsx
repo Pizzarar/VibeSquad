@@ -544,7 +544,7 @@ export function Composer({
   const draftEmpty = !draft.trim() && !imgs.images.length && !atts.items.length && !ctx.items.length;
   const interruptTitle = `Interrupt current turn and send (${sendKey === "ctrl-enter" ? "Ctrl+Shift+Enter" : "Ctrl+Enter"})`;
   const stop = () => stopAgent(agent.id).catch((e) => atts.setNotice(`Couldn't stop: ${e instanceof Error ? e.message : String(e)}`));
-  // The One Chat column keeps Send last (right edge); the classic row keeps them after Send.
+  // One Chat puts them before the model so Send always shares the model's line; the classic row keeps them after Send.
   const turnButtons = running && !(compactOverlordChat && switching) && (
     <>
       <button
@@ -566,7 +566,13 @@ export function Composer({
         data-testid="composer-interrupt-btn"
         onClick={onInterrupt}
       >
-        <span className="emoji-glyph">⚡ </span><span className="composer-interrupt-label">Interrupt &amp; send</span>
+        {compactOverlordChat ? (
+          <>
+            {/* Normal mode hides .emoji-glyph, so the icon-only button draws its own bolt. */}
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M9.5 1 3 9h4l-1 6 7-8.5H8.6z" /></svg>
+            <span className="composer-interrupt-label">Interrupt &amp; send</span>
+          </>
+        ) : <><span className="emoji-glyph">⚡ </span>Interrupt &amp; send</>}
       </button>
     </>
   );
@@ -898,11 +904,13 @@ export function Composer({
             <UtilityIcon kind="attach" />
           </button>
         )}
+        {compactOverlordChat && turnButtons}
         {!switching && <ComposerMore
           compact={compactOverlordChat}
           config={compactOverlordChat && boringConfig ? {
             provider: boringConfig.staged ? `→ ${boringConfig.effectiveProv.name}` : boringConfig.effectiveProv.name,
             model: boringConfig.staged?.model || agent.model || "Default",
+            staged: !!boringConfig.staged,
             thinking: boringConfig.thinkingSelect ? boringConfig.stagedThinking || "Default" : undefined,
             fields: (
               <>
@@ -949,7 +957,6 @@ export function Composer({
               : []),
           ]}
         />}
-        {compactOverlordChat && turnButtons}
         <button className={compactOverlordChat ? "btn shell-v2-chat-send" : "btn"} disabled={busy || draftEmpty || sendOff} onClick={send} title={sendBlocked ? sendBlocked : running ? "Queue for after current turn (or click Send this now to steer)" : undefined}>
           {switching ? "Switching…" : running && !compactOverlordChat ? "Queue" : "Send"}
         </button>

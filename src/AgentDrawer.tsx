@@ -763,8 +763,12 @@ ${draft}`);
     <aside
       className={boringChat ? "drawer boring-drawer" : "drawer"}
       style={boringChat ? (boringChatVars(agent) as CSSProperties) : undefined}
+      data-owns-escape={compactOverlordChat && toolsOpen ? "" : undefined /* the station strip leaves Esc to the open Tools panel */}
       onKeyDown={compactOverlordChat && toolsOpen ? (e) => {
         if (e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing) return;
+        // Inside the panel a field (the terminal, the file editor, a rename box) and an open dialog keep their own Esc.
+        if ((e.target as HTMLElement).closest(".chat-tools-panel :is(input, textarea, select, [contenteditable])")) return;
+        if (e.currentTarget.querySelector(".chat-tools-panel .modal-back")) return;
         e.preventDefault();
         e.stopPropagation();
         closeTools();

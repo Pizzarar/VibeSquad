@@ -238,9 +238,8 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .composer-more-tab
 html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .shell-v2-chat-config-toggle {
   display: flex;
   flex: 1 1 0;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 2px 12px;
+  gap: 8px;
   min-width: 0;
   padding-inline: 8px;
   border: 1px solid var(--border);
@@ -257,9 +256,21 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .shell-v2-chat-con
   gap: 8px;
   min-width: 0;
   margin-block-end: 5px;
+}
+html[data-vibe="boring"] .shell-v2-right-chat .shell-v2-chat-status > .btn {
+  flex: none;
+  min-height: 26px;
+  margin-inline-start: auto;
+  padding: 1px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-1);
+  font-size: calc(var(--cockpit-chat-type, 13px) - 1px);
 
-  > .btn { flex: none; min-height: 24px; margin-inline-start: auto; padding: 1px 10px; font-size: calc(var(--cockpit-chat-type, 13px) - 1px); }
-  > .btn[aria-expanded="true"] { background: var(--surface-3); color: var(--text); }
+  &::after { content: "▸" / ""; margin-inline-start: 6px; }
+  &:hover { background: var(--surface-3); }
+  &[aria-expanded="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--surface-1)); }
+  &[aria-expanded="true"]::after { content: "▾" / ""; }
 }
 .shell-v2-chat-context {
   display: flex;
@@ -305,25 +316,43 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .shell-v2-chat-con
 
 html[data-vibe="boring"] .shell-v2-right-chat .composer-row { container: one-chat-row / inline-size; }
 html[data-vibe="boring"] .shell-v2-right-chat .composer-row > :is(.boring-composer-icon, .composer-stop-btn, .composer-interrupt-btn) {
+  display: inline-flex;
   flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   min-width: 34px;
   min-height: 40px;
   padding: 0 8px;
-}
-@container one-chat-row (max-width: 440px) {
-  .composer-interrupt-label { display: none; }
-}
-/* Mid-turn at the narrowest widths the turn buttons take their own line instead of squeezing the model name. */
-@container one-chat-row (max-width: 300px) {
-  html[data-vibe="boring"] .shell-v2-right-chat .composer-row:has(> .composer-stop-btn) > .shell-v2-chat-config-toggle { flex-basis: calc(100% - 39px); }
-  html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .composer-stop-btn { margin-inline-start: auto; }
-  html[data-vibe="boring"] .shell-v2-right-chat .composer .composer-row:has(> .composer-stop-btn) > .btn.shell-v2-chat-send { margin-inline-start: 0; }
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text);
+  font-size: calc(var(--cockpit-chat-type, 13px) - 1px);
+
+  &:hover:not(:disabled) { background: var(--surface-3); }
+  &:disabled { color: var(--muted); }
 }
 
+/* Model and thinking stay on one line; the button's tooltip has the full text. */
 .shell-v2-chat-config-toggle > span {
+  flex: none;
   min-width: 0;
-  white-space: normal;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.shell-v2-chat-config-toggle > .shell-v2-chat-config-model { flex: 0 1 auto; }
+@container one-chat-row (max-width: 520px) {
+  .composer-interrupt-label, .shell-v2-chat-config-think > span { display: none; }
+}
+@container one-chat-row (max-width: 360px) {
+  .shell-v2-chat-config-provider:not([data-staged]) { display: none; }
+}
+/* Mid-turn at the narrowest widths the turn buttons take their own line, with room for the word; model and Send share the next. */
+@container one-chat-row (max-width: 300px) {
+  html[data-vibe="boring"] .shell-v2-right-chat .composer-row:has(> .composer-stop-btn) > .shell-v2-chat-config-toggle { flex-basis: calc(100% - 76px); }
+  .composer-interrupt-label { display: inline; }
 }
 
 .shell-v2-chat-config-fields {
