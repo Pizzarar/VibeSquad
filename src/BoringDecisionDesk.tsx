@@ -2047,11 +2047,23 @@ export function refocusAfterClose(candidates: readonly FocusCandidate[]): void {
     }
   }, 0);
 }
-/** Where focus goes when the last notice or bar message closes: the bar status, else the page's main region (or phone cockpit). */
+const visibleEl = (selector: string): HTMLElement | null => {
+  const el = document.querySelector<HTMLElement>(selector);
+  if (!el || !el.isConnected || el.closest("[hidden]")) return null;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 ? el : null;
+};
+/** Where focus goes when the last notice or bar message closes: the bar status, desktop main, or a labelled phone target (never bare phone-cockpit when one exists, never a text field). */
 const pageFallbackFocus = (from: Element | null): FocusCandidate[] => [
   () => document.querySelector<HTMLElement>('[data-testid="boring-decision-bar-status"]'),
   from?.closest<HTMLElement>("main") ?? null,
   () => document.querySelector<HTMLElement>("main"),
+  () => visibleEl('[data-testid="phone-back-decide"]'),
+  () => visibleEl('[data-testid="phone-back-overlord"]'),
+  () => visibleEl(".boring-one-decide-title"),
+  () => visibleEl('.shell-v2-phone-chat-tabs [role="tab"][aria-selected="true"]'),
+  () => visibleEl('.phone-tabs [role="tab"][aria-selected="true"]'),
+  () => visibleEl('.shell-v2-phone-tabs [role="tab"][aria-selected="true"]'),
   from?.closest<HTMLElement>('[data-testid="phone-cockpit"]') ?? null,
   () => document.querySelector<HTMLElement>('[data-testid="phone-cockpit"]'),
 ];

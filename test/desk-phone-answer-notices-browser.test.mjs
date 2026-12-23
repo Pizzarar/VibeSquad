@@ -119,8 +119,14 @@ for (const vp of [
       const active = await page.evaluate(() => ({
         tag: document.activeElement?.tagName ?? "",
         testId: document.activeElement?.getAttribute("data-testid") ?? "",
+        ariaLabel: document.activeElement?.getAttribute("aria-label") ?? "",
+        text: document.activeElement?.textContent?.trim() ?? "",
+        role: document.activeElement?.getAttribute("role") ?? "",
       }));
       assert.notEqual(active.tag, "BODY", `closing the last notice must not drop focus to BODY (got ${JSON.stringify(active)})`);
+      assert.notEqual(active.testId, "phone-cockpit", `closing the last notice must not focus bare phone-cockpit (got ${JSON.stringify(active)})`);
+      assert.ok(!["INPUT", "TEXTAREA"].includes(active.tag), `closing the last notice must not open keyboard (got ${JSON.stringify(active)})`);
+      assert.ok(active.ariaLabel || active.text, `focus target must be labelled (got ${JSON.stringify(active)})`);
     });
   });
 }

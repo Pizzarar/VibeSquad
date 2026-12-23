@@ -64,6 +64,10 @@ type Props = {
   folders?: FolderDef[];
   /** False while the initial /api/teams registry load has not settled yet. */
   teamsLoaded?: boolean;
+  /** True when the initial /api/teams load failed and no project list has settled yet. */
+  teamsError?: boolean;
+  /** Re-runs the /api/teams load from the Retry button. */
+  onRetryTeams?: () => Promise<boolean> | void;
   /** False while the initial runner roster snapshot has not arrived yet. */
   rosterLoaded?: boolean;
   view: TeamView | undefined;
@@ -192,13 +196,16 @@ function RestartHost({ hostRestart }: { hostRestart?: HostRestartReq }) {
   );
 }
 
-function Empty({ what, action, busy, onAction }: { what: string; action: string; busy?: boolean; onAction?: () => void }) {
+const TEAMS_ERROR_TEXT = "Couldn't load your projects. Check the connection, then Retry.";
+
+function Empty({ what, hint, action, busy, busyLabel = "Starting…", onAction }: { what: string; hint?: string; action: string; busy?: boolean; busyLabel?: string; onAction?: () => void }) {
   return (
     <div className="phone-empty" data-testid="phone-empty">
       <p>{what}</p>
+      {hint && <p className="muted small">{hint}</p>}
       {onAction && (
         <button type="button" className="btn" disabled={busy} onClick={onAction}>
-          {busy ? "Starting…" : action}
+          {busy ? busyLabel : action}
         </button>
       )}
     </div>
@@ -227,7 +234,7 @@ function useHostStatus(open: boolean): HostStatus | null {
 
 const NO_FOLDERS: FolderDef[] = [];
 
-export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, rosterLoaded = true, view, onSquad, ownerCanFlip, runnerConn, navGen = 0, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
+export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, teamsError = false, onRetryTeams, rosterLoaded = true, view, onSquad, ownerCanFlip, runnerConn, navGen = 0, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   useDecisionRefresh();
   const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
@@ -324,6 +331,21 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
 
   const workerAgentIdRef = useRef<string | null>(workerAgentId);
   workerAgentIdRef.current = workerAgentId;
+  const workerTeamParamRef = useRef<string | null>(workerTeamParam);
+  workerTeamParamRef.current = workerTeamParam;
+  const pendingPopFocusRef = useRef<"worker" | "decide" | "chat" | null>(null);
+  const [popFocusSeq, setPopFocusSeq] = useState(0);
+  const [retryingTeams, setRetryingTeams] = useState(false);
+  const retryInFlight = useRef(false);
+  const handleRetryTeams = () => {
+    if (!onRetryTeams || retryInFlight.current) return;
+    retryInFlight.current = true;
+    setRetryingTeams(true);
+    Promise.resolve(onRetryTeams()).finally(() => {
+      retryInFlight.current = false;
+      setRetryingTeams(false);
+    });
+  };
   const navGen0 = useRef(navGen);
   const [landedGen, setLandedGen] = useState(navGen);
 
@@ -352,25 +374,55 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       const nextAgent = params.get("agent")?.trim() || null;
       const nextTeam = params.get("team")?.trim() || null;
       if (nextAgent) {
+        const changed = nextAgent !== workerAgentIdRef.current || nextTeam !== workerTeamParamRef.current;
         setUtilityTab(null);
         setWorkerAgentId(nextAgent);
         setWorkerTeamParam(nextTeam);
         setWorkerFromDecide(Boolean(history.state?.phoneWorkerFromDecide));
         setSurface((cur) => (cur === "decide" ? "overlord" : cur));
+        if (changed) {
+          pendingPopFocusRef.current = "worker";
+          setPopFocusSeq((n) => n + 1);
+        }
       } else if (workerAgentIdRef.current) {
+        const toDecide = workerFromDecideRef.current || params.get("view") === "decisions";
         setWorkerAgentId(null);
         setWorkerTeamParam(null);
         setBoringShownAgent(null);
-        if (workerFromDecideRef.current || params.get("view") === "decisions") {
+        if (toDecide) {
           setWorkerFromDecide(false);
           setUtilityTab(null);
           setSurface("decide");
         }
+        pendingPopFocusRef.current = toDecide ? "decide" : "chat";
+        setPopFocusSeq((n) => n + 1);
       }
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, [shellV2]);
+
+  // Move focus to a labelled non-editable target after browser Back/Forward without stealing composer focus.
+  useEffect(() => {
+    if (!popFocusSeq) return;
+    const target = pendingPopFocusRef.current;
+    pendingPopFocusRef.current = null;
+    if (!target || typeof document === "undefined") return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected && active.matches("input, textarea, select, [contenteditable='true']")) return;
+    const pickVisible = (sel: string) => {
+      const el = document.querySelector<HTMLElement>(sel);
+      if (!el || !el.isConnected || el.closest("[hidden]")) return null;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? el : null;
+    };
+    const el = target === "worker"
+      ? pickVisible('[data-testid="phone-back-decide"]')
+      : target === "decide"
+        ? (pickVisible(".boring-one-decide-title") ?? pickVisible('[data-testid="boring-decision-desk"]'))
+        : (pickVisible('[data-testid="phone-back-overlord"]') ?? pickVisible('.shell-v2-phone-chat-tabs [role="tab"][aria-selected="true"]') ?? pickVisible('.phone-tabs [role="tab"][aria-selected="true"]'));
+    el?.focus({ preventScroll: true });
+  }, [popFocusSeq]);
 
   const requestedTeamKnown = !workerTeamParam || views.some((v) => v.team.id.toLowerCase() === workerTeamParam.toLowerCase());
   const waitingForTeams = Boolean(shellV2 && workerAgentId && !teamsLoaded);
@@ -509,8 +561,14 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   );
   // idea-3109 r12 H1: same Lead default as desktop (Opus -> Sol -> Neon); the Buddy provider preference never steers the Overlord.
   const canStartOverlord = !!view && !!overlordProfile(view, profilesState);
+  const teamsLoadError = Boolean(!teamsLoaded && teamsError);
   const restartState = host?.restartRequest?.state ?? null;
   const health = hostHealthLine(runnerConn, host?.hostLabel, restartState);
+  const dotHealth = teamsLoaded
+    ? health
+    : teamsLoadError
+      ? { text: health.tone === "ok" ? `${host?.hostLabel || "Home PC"} · Can't reach projects` : health.text, tone: "bad" as const }
+      : { text: health.tone === "ok" ? `${host?.hostLabel || "Home PC"} · Loading teams…` : health.text, tone: health.tone === "ok" ? "warn" as const : health.tone };
   const buddy = buddyOf(view, buddyLane);
   const laneRows = phoneLaneRows(view);
   const sbMissing = useStorybookMissing(view?.team.id ?? null);
@@ -574,14 +632,20 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   };
 
   let body: ReactNode;
-  if (shellV2 && workerAgentId) {
+  if (teamsLoadError && (activeTab === "Chat" || (shellV2 && workerAgentId))) {
+    body = <Empty what={TEAMS_ERROR_TEXT} action="Retry" busy={retryingTeams} busyLabel="Retrying…" onAction={onRetryTeams ? handleRetryTeams : undefined} />;
+  } else if (shellV2 && workerAgentId) {
     const m = waitingForTeams ? null : workerMatch?.member;
     body = m ? (
       <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={closeWorker} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : waitingForTeams || waitingForRoster ? (
       <Empty what="Loading…" action="" />
     ) : (
-      <Empty what="That worker isn't running anymore." action="" />
+      <Empty
+        what="That worker isn't running anymore."
+        hint={workerFromDecide ? "Tap Back to Decide to pick another." : "Tap Back to pick another."}
+        action=""
+      />
     );
   } else if (shown === "overlord") {
     const m = zones.overlord.member;
@@ -645,9 +709,9 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           disabled={!teamsLoaded || views.length < 2}
           onClick={() => setSquadMenu((v) => !v)}
         >
-          {!teamsLoaded ? "Loading teams…" : `${view?.team.name ?? "No Squad"}${views.length > 1 ? " ▾" : ""}`}
+          {!teamsLoaded ? (teamsLoadError ? "Can't reach projects" : "Loading teams…") : `${view?.team.name ?? "No Squad"}${views.length > 1 ? " ▾" : ""}`}
         </button>
-        {teamsLoaded && <span className={`phone-health ${health.tone}`} data-testid="phone-health-dot" title={health.text} role="img" aria-label={health.text} />}
+        <span className={`phone-health ${dotHealth.tone}`} data-testid="phone-health-dot" title={dotHealth.text} role="img" aria-label={dotHealth.text} />
         {teamsLoaded && health.tone !== "ok" && <span className={`phone-health-word ${health.tone}`} data-testid="phone-health-word">{health.text.split(" · ").pop()}</span>}
         <span className="phone-bar-spacer" />
         {bugSlot && <span className="phone-bug-slot" data-testid="phone-bug-slot">{bugSlot}</span>}
@@ -771,6 +835,16 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         </aside>
       )}
       <div className="phone-body">
+        {teamsLoadError && activeTab !== "Chat" && (
+          <div className="phone-teams-error" role="alert" data-testid="phone-teams-error">
+            <span>{TEAMS_ERROR_TEXT}</span>
+            {onRetryTeams && (
+              <button type="button" className="btn" disabled={retryingTeams} onClick={handleRetryTeams}>
+                {retryingTeams ? "Retrying…" : "Retry"}
+              </button>
+            )}
+          </div>
+        )}
         {shellV2 && activeTab === "Chat" && workerAgentId && (
           <div className="phone-buddy-head" data-testid="phone-worker-head">
             <button type="button" className="phone-back-pill" data-testid="phone-back-decide" onClick={closeWorker}>

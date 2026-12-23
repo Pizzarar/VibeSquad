@@ -191,6 +191,9 @@ let teamsSettled = (() => {
 })();
 // Remote (APK) pages settle on the connect-time refresh like local ones; no build skips the gate.
 export const teamsSettledNow = (): boolean => teamsSettled || typeof window === "undefined";
+let teamsError = false;
+/** True only when the initial /api/teams load failed and no registry snapshot has settled yet. */
+export const teamsErrorNow = (): boolean => teamsError && !teamsSettled;
 let teamsReadFromServer = false;
 let exampleTeams = false;
 export const isExampleTeams = (): boolean => exampleTeams;
@@ -294,9 +297,11 @@ export async function saveTeams(next: TeamDef[] | TeamsUpdater, opts: { base?: T
           if (typeof data?.revision === "string") teamsRevision = data.revision;
           registryFile = { ...registryFile, teams };
           // The server accepted this registry, so TEAMS is authoritative now.
-          const notify = !teamsSettled || exampleTeams;
+          const notify = !teamsSettled || exampleTeams || teamsError;
           teamsSettled = true;
+          teamsError = false;
           exampleTeams = false;
+          if (settleRetry) { clearTimeout(settleRetry); settleRetry = null; }
           if (notify) notifyTeams();
           return { disk: true };
         }
@@ -376,19 +381,32 @@ export async function saveController(teamId: string, laneId: string | undefined,
 /** Pull the registry from the server; the file wins over the localStorage cache. Returns true if TEAMS changed. */
 export async function refreshTeams(): Promise<boolean> {
   const seq = saveSeq;
-  const settle = () => { if (!teamsSettled) { teamsSettled = true; notifyTeams(); } };
-  // Only a successful registry read settles; a failed first read keeps the loading gate and retries.
-  const unsettled = () => { if (!teamsSettled) scheduleSettleRetry(); return false; };
+  const clearRetry = () => { if (settleRetry) { clearTimeout(settleRetry); settleRetry = null; } };
+  const settle = () => {
+    clearRetry();
+    if (!teamsSettled || teamsError) { teamsSettled = true; teamsError = false; notifyTeams(); }
+  };
+  // Only a successful registry read settles; a failed first read keeps the loading gate, flags error, and retries.
+  // Once settled, a later refresh failure keeps the loaded content and never sets teamsError.
+  const unsettled = (isFailure: boolean) => {
+    if (!teamsSettled) {
+      const changed = isFailure && !teamsError;
+      if (isFailure) teamsError = true;
+      scheduleSettleRetry();
+      if (changed) notifyTeams();
+    }
+    return false;
+  };
   try {
     const r = await fetch("/api/teams", { cache: "no-store" });
     // ?demo may be served with no registry route at all (a static dist answers 404): the bundled teams are its registry.
     // A 5xx / network error still keeps the gate and retries, in ?demo too.
     if (DEMO && r.status === 404) { settle(); return false; }
-    if (!r.ok) return unsettled();
+    if (!r.ok) return unsettled(true);
     const data = await r.json();
-    if (!Array.isArray(data?.teams)) return unsettled();
+    if (!Array.isArray(data?.teams)) return unsettled(true);
     // A local save started meanwhile: its own PUT settles on success; retry the read if it doesn't.
-    if (seq !== saveSeq) return unsettled();
+    if (seq !== saveSeq) return unsettled(false);
     const foldersChanged = JSON.stringify(foldersOf(registryFile as { folders?: unknown })) !== JSON.stringify(foldersOf(data));
     registryFile = data;
     const exampleChanged = exampleTeams !== (data.example === true);
@@ -398,18 +416,20 @@ export async function refreshTeams(): Promise<boolean> {
     if (typeof data.revision === "string") teamsRevision = data.revision;
     if (JSON.stringify(data.teams) === JSON.stringify(TEAMS)) {
       cacheTeams(TEAMS);
-      if (!teamsSettled) settle();
+      if (!teamsSettled || teamsError) settle();
       // A cache hit can still confirm the registry or change its metadata.
       else if (firstServerRead || foldersChanged || exampleChanged) notifyTeams();
       return foldersChanged || exampleChanged;
     }
     TEAMS = data.teams;
     cacheTeams(TEAMS);
+    clearRetry();
     teamsSettled = true;
+    teamsError = false;
     notifyTeams();
     return true;
   } catch {
-    return unsettled();
+    return unsettled(true);
   }
 }
 

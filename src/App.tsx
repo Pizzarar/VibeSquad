@@ -37,6 +37,8 @@ import {
   getTeams,
   hasServerTeamsSnapshot,
   isExampleTeams,
+  refreshTeams,
+  teamsErrorNow,
   teamsSettledNow,
   leadLadderFor,
   matchesSearch,
@@ -2275,6 +2277,8 @@ export function App() {
         views={sidebarViews}
         folders={getFolders()}
         teamsLoaded={teamsSettledNow()}
+        teamsError={teamsErrorNow()}
+        onRetryTeams={refreshTeams}
         rosterLoaded={rosterLoaded}
         view={view}
         onSquad={onTeam}

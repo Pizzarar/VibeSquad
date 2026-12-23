@@ -113,6 +113,7 @@ test("idea-3574 (c): phone worker link while /api/teams is pending shows neutral
       };
     });
 
+    assert.equal(loading.dotExists, true, "health dot must remain visible while teams are loading");
     assert.equal(loading.dotIsOk, false, `must not show green live dot while teams are loading (got dotExists=${loading.dotExists}, dotIsOk=${loading.dotIsOk})`);
     assert.ok(!loading.workerHeadText.includes("rn-w1"), `must not show raw id rn-w1 as title while loading (got ${JSON.stringify(loading.workerHeadText)})`);
     assert.ok(!loading.bodyText.includes("That worker isn't running anymore."), `must not claim worker is gone while loading (got ${JSON.stringify(loading.emptyText)})`);
@@ -138,9 +139,11 @@ test("idea-3574 (c): once teams load, a missing worker shows gone message; when 
     const empty1 = p1.getByTestId("phone-empty");
     await empty1.waitFor({ timeout: 10_000 });
     assert.match(await empty1.innerText(), /That worker isn't running anymore\./);
+    assert.match(await empty1.innerText(), /Tap Back to pick another\./, "gone state must point to existing Back button");
+    assert.match(await p1.getByTestId("phone-worker-head").innerText(), /rn-ghost/, "raw id title left alone");
     await p1.close();
 
-    // Failed /api/teams -> must NOT claim worker is gone.
+    // Failed /api/teams -> must NOT claim worker is gone; shows error + Retry + visible non-green health dot.
     const { page: p2 } = await openPage({
       routeHandlers: baseRoutes((r) => r.fulfill({ status: 500, json: { error: "boom" } })),
       url: `${baseUrl}/?team=vibesquad&agent=rn-w1`,
@@ -150,13 +153,18 @@ test("idea-3574 (c): once teams load, a missing worker shows gone message; when 
     await p2.getByTestId("phone-cockpit").waitFor({ timeout: 10_000 });
     await p2.waitForTimeout(800);
     const failed = await p2.evaluate(() => ({
+      dotExists: !!document.querySelector('[data-testid="phone-health-dot"]'),
       dotIsOk: !!document.querySelector('[data-testid="phone-health-dot"]')?.classList.contains("ok"),
+      pillText: document.querySelector('[data-testid="phone-squad-pill"]')?.textContent?.trim() ?? "",
       workerHeadText: document.querySelector('[data-testid="phone-worker-head"]')?.textContent?.trim() ?? "",
       bodyText: document.body.innerText,
     }));
+    assert.equal(failed.dotExists, true, "health dot must remain visible when /api/teams fails");
     assert.equal(failed.dotIsOk, false, "no live dot when /api/teams fails");
+    assert.equal(failed.pillText, "Can't reach projects", `header pill shows error (got ${JSON.stringify(failed.pillText)})`);
     assert.ok(!failed.workerHeadText.includes("rn-w1"), `no raw id when /api/teams fails (got ${JSON.stringify(failed.workerHeadText)})`);
     assert.ok(!failed.bodyText.includes("That worker isn't running anymore."), "must not claim worker is gone when /api/teams fails");
+    assert.ok(failed.bodyText.includes("Couldn't load your projects. Check the connection, then Retry."), `must show teams error message (got ${JSON.stringify(failed.bodyText)})`);
     await p2.close();
   });
 });
@@ -186,6 +194,15 @@ test("idea-3574 (e): phone Forward returns to worker chat with Back to Decide; B
     await page.goBack();
     await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
     assert.match(page.url(), /view=decisions/);
+    await page.waitForTimeout(100);
+    const focusAfterBack = await page.evaluate(() => {
+      const el = document.activeElement;
+      return { tag: el?.tagName ?? "", testId: el?.getAttribute("data-testid") ?? "", cls: el?.className ?? "", text: el?.textContent?.trim() ?? "" };
+    });
+    assert.notEqual(focusAfterBack.tag, "BODY", `Back to Decide must not leave focus on BODY (got ${JSON.stringify(focusAfterBack)})`);
+    assert.notEqual(focusAfterBack.testId, "phone-cockpit", `Back to Decide must not focus bare phone-cockpit (got ${JSON.stringify(focusAfterBack)})`);
+    assert.ok(!["INPUT", "TEXTAREA"].includes(focusAfterBack.tag), `Back to Decide must not open keyboard (got ${JSON.stringify(focusAfterBack)})`);
+    assert.match(focusAfterBack.cls, /boring-one-decide-title/, `Back to Decide should focus Decide heading (got ${JSON.stringify(focusAfterBack)})`);
 
     // Forward -> worker chat WITH Back to Decide.
     await page.goForward();
@@ -198,11 +215,14 @@ test("idea-3574 (e): phone Forward returns to worker chat with Back to Decide; B
       })(),
       workerHead: document.querySelector('[data-testid="phone-worker-head"]')?.textContent?.trim() ?? null,
       backText: document.querySelector('[data-testid="phone-back-decide"]')?.textContent?.trim() ?? null,
+      focusTag: document.activeElement?.tagName ?? "",
+      focusTestId: document.activeElement?.getAttribute("data-testid") ?? "",
     }));
     assert.match(afterFwd1.url, /agent=rn-w1/, `Forward must keep agent=rn-w1 (got ${afterFwd1.url})`);
     assert.equal(afterFwd1.deskVisible, false, "Forward must leave Decide");
     assert.equal(afterFwd1.backText, "← Back to Decide", `Forward must restore Back to Decide (got ${JSON.stringify(afterFwd1.backText)})`);
     assert.match(afterFwd1.workerHead ?? "", /Desk1 · Worker one/);
+    assert.equal(afterFwd1.focusTestId, "phone-back-decide", `Forward to worker must focus Back button (got ${afterFwd1.focusTag}/${afterFwd1.focusTestId})`);
 
     // Back again -> Decide.
     await page.goBack();
@@ -310,3 +330,124 @@ for (const width of [390, 320]) {
     });
   });
 }
+
+test("M1: failed /api/teams shows Retry (>=44px) on worker link and plain /, recovers via Retry and auto-refresh, and keeps loaded content on later refresh failure", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    // 1. Worker link: fail first, tap Retry (44px+) after server recovers -> shows linked worker chat.
+    let fail = true;
+    let teamsHits = 0;
+    const { page: p1 } = await openPage({
+      routeHandlers: baseRoutes((r) => {
+        teamsHits++;
+        if (fail) return r.fulfill({ status: 500, json: { error: "boom" } });
+        return r.fulfill({ json: TEAMS_REGISTRY });
+      }),
+      url: `${baseUrl}/?team=vibesquad&agent=rn-w1`,
+      contextOptions: { viewport: { width: 390, height: 844 } },
+      initScript: initScript(AGENTS),
+    });
+    const retryBtn1 = p1.getByTestId("phone-empty").getByRole("button", { name: "Retry" });
+    await retryBtn1.waitFor({ timeout: 10_000 });
+    const box1 = await retryBtn1.boundingBox();
+    assert.ok(box1 && box1.height >= 44, `Retry button height ${box1?.height}px < 44px`);
+    assert.match(await p1.getByTestId("phone-empty").innerText(), /Couldn't load your projects\. Check the connection, then Retry\./);
+    assert.equal(await p1.getByTestId("phone-health-dot").isVisible(), true, "health dot visible on failure");
+    assert.equal(await p1.getByTestId("phone-health-dot").evaluate((el) => el.classList.contains("ok")), false, "health dot not green on failure");
+
+    const hitsBeforeRetry = teamsHits;
+    fail = false;
+    await retryBtn1.click();
+    await p1.locator(".drawer-shell").waitFor({ timeout: 10_000 });
+    assert.ok(teamsHits > hitsBeforeRetry, "clicking Retry must fetch /api/teams again");
+    assert.match(await p1.getByTestId("phone-worker-head").innerText(), /Desk1 · Worker one/);
+    assert.equal(await p1.getByTestId("phone-health-dot").evaluate((el) => el.classList.contains("ok")), true, "health dot turns green on recovery");
+
+    // Later refresh failure keeps loaded content visible (never replaced with error).
+    fail = true;
+    await p1.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await p1.waitForTimeout(400);
+    assert.equal(await p1.locator(".drawer-shell").isVisible(), true, "loaded worker chat must remain visible after refresh failure");
+    assert.ok(!(await p1.locator("body").innerText()).includes("Couldn't load your projects."), "must not replace loaded content with error");
+    await p1.close();
+
+    // 2. Plain /: fail shows error + Retry (>=44px) + visible non-green health dot, and auto-refresh recovery clears error.
+    let plainFail = true;
+    const { page: p2 } = await openPage({
+      routeHandlers: baseRoutes((r) => {
+        if (plainFail) return r.fulfill({ status: 500, json: { error: "boom" } });
+        return r.fulfill({ json: TEAMS_REGISTRY });
+      }),
+      url: `${baseUrl}/`,
+      contextOptions: { viewport: { width: 390, height: 844 } },
+      initScript: initScript(AGENTS),
+    });
+    const retryBtn2 = p2.getByTestId("phone-empty").getByRole("button", { name: "Retry" });
+    await retryBtn2.waitFor({ timeout: 10_000 });
+    const box2 = await retryBtn2.boundingBox();
+    assert.ok(box2 && box2.height >= 44, `plain / Retry button height ${box2?.height}px < 44px`);
+    assert.equal(await p2.getByTestId("phone-squad-pill").innerText(), "Can't reach projects");
+    assert.equal(await p2.getByTestId("phone-health-dot").isVisible(), true, "health dot visible on plain / failure");
+    assert.equal(await p2.getByTestId("phone-health-dot").evaluate((el) => el.classList.contains("ok")), false, "health dot not green on plain / failure");
+    // App's own retry / focus refresh recovers without clicking Retry.
+    plainFail = false;
+    await p2.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await p2.waitForFunction(() => document.querySelector('[data-testid="phone-squad-pill"]')?.textContent?.includes("VibeSquad"), null, { timeout: 10_000 });
+    assert.ok(!(await p2.locator("body").innerText()).includes("Couldn't load your projects."), "error clears once app refresh succeeds");
+    assert.equal(await p2.getByRole("button", { name: "Retry" }).count(), 0, "Retry button clears once app refresh succeeds");
+    assert.equal(await p2.getByTestId("phone-health-dot").evaluate((el) => el.classList.contains("ok")), true);
+    await p2.close();
+  });
+});
+
+test("m3: worker gone opened from Decide points to Back to Decide and keeps raw id title", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    let agents = [...AGENTS];
+    const { page } = await openPage({
+      routeHandlers: baseRoutes((r) => r.fulfill({ json: TEAMS_REGISTRY })),
+      url: `${baseUrl}/?team=vibesquad`,
+      contextOptions: { viewport: { width: 390, height: 844 } },
+      initScript: initScript(agents),
+    });
+    await page.getByRole("tab", { name: /Needs you/i }).click();
+    const row = page.getByTestId("decide-waiting-in-chat-rn-w1");
+    await row.waitFor({ timeout: 10_000 });
+    await row.getByRole("button", { name: /Open chat/ }).click();
+    await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
+    assert.equal(await page.getByTestId("phone-back-decide").innerText(), "← Back to Decide");
+
+    // Push a missing agent while preserving phoneWorkerFromDecide state.
+    await page.evaluate(() => {
+      history.replaceState({ phoneWorkerFromDecide: true }, "", "/?team=vibesquad&agent=rn-ghost");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    const empty = page.getByTestId("phone-empty");
+    await empty.waitFor({ timeout: 10_000 });
+    assert.match(await empty.innerText(), /Tap Back to Decide to pick another\./);
+    assert.match(await page.getByTestId("phone-worker-head").innerText(), /rn-ghost/);
+    await page.close();
+  });
+});
+
+test("m2: popstate does not steal focus from the composer while typing", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: baseRoutes((r) => r.fulfill({ json: TEAMS_REGISTRY })),
+      url: `${baseUrl}/?team=vibesquad&agent=rn-w1`,
+      contextOptions: { viewport: { width: 390, height: 844 } },
+      initScript: initScript(AGENTS),
+    });
+    await page.locator(".drawer-shell").waitFor({ timeout: 10_000 });
+    const textarea = page.locator("textarea").first();
+    await textarea.waitFor({ timeout: 10_000 });
+    await textarea.focus();
+    await page.evaluate(() => {
+      // Popstate firing with the same active agent while user types in composer.
+      history.replaceState(null, "", "/?team=vibesquad&agent=rn-w1#stay");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await page.waitForTimeout(150);
+    const activeTag = await page.evaluate(() => document.activeElement?.tagName ?? "");
+    assert.equal(activeTag, "TEXTAREA", `popstate must not steal focus from composer (got ${activeTag})`);
+    await page.close();
+  });
+});
