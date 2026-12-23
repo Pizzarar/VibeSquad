@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { readSkin, SKIN_EVENT, writeSkin } from "./shellV2Logic";
+import {
+  PLAIN_EVENT, readPlain, readShell, readSkin, revertConfirmText, revertLabel, revertNote, revertProjectToClassic,
+  revertState, SHELL_EVENT, SKIN_EVENT, writePlain, writeShell, writeSkin,
+} from "./shellV2Logic";
+import { getCurrentSquadId } from "./currentSquad";
+import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams } from "./teams";
 import { Modal } from "./TeamActions";
 import { TeamSettingsModal, type TeamSettingsPart } from "./TeamSettingsModal";
 import { PushNotificationControls, playAlertChime } from "./notifications";
@@ -164,6 +169,9 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
             {n.id === "app" && (
               <>
                 <FinalMockSkinToggle />
+                <ShellModeToggle />
+                <PlainModeToggle />
+                <RevertOneChatSetting />
                 <div data-setting-id="ui-scale">
                   <TeamSettingsModal embedded parts={["scale"]} onClose={props.onClose} />
                 </div>
@@ -440,6 +448,127 @@ function FinalMockSkinToggle() {
         </button>
         <button type="button" className={`btn small ${on ? "on" : "ghost"}`} aria-pressed={on} data-testid="settings-final-mock-skin-on" onClick={() => writeSkin(true)}>
           On
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ShellModeToggle() {
+  const shell = useSyncExternalStore(
+    (notify) => {
+      window.addEventListener(SHELL_EVENT, notify);
+      window.addEventListener("storage", notify);
+      return () => {
+        window.removeEventListener(SHELL_EVENT, notify);
+        window.removeEventListener("storage", notify);
+      };
+    },
+    readShell,
+    () => "classic" as const,
+  );
+  return (
+    <div className="settings-row" data-setting-id="shell-mode">
+      <div className="settings-row-text">
+        <div className="settings-row-label">Shell frame</div>
+        <div className="muted small">Switch between Shell v2 and Classic. Same data and routes.</div>
+      </div>
+      <div className="settings-row-control" data-testid="settings-shell-toggle" role="group" aria-label="Shell frame" style={{ display: "flex", gap: 6 }}>
+        <button type="button" className={`btn small ${shell === "classic" ? "on" : "ghost"}`} aria-pressed={shell === "classic"} data-testid="settings-shell-back-classic" onClick={() => writeShell("classic")}>
+          Back to Classic
+        </button>
+        <button type="button" className={`btn small ${shell === "v2" ? "on" : "ghost"}`} aria-pressed={shell === "v2"} data-testid="settings-shell-v2" onClick={() => writeShell("v2")}>
+          Shell v2
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function PlainModeToggle() {
+  const plain = useSyncExternalStore(
+    (notify) => {
+      window.addEventListener(PLAIN_EVENT, notify);
+      window.addEventListener("storage", notify);
+      return () => {
+        window.removeEventListener(PLAIN_EVENT, notify);
+        window.removeEventListener("storage", notify);
+      };
+    },
+    readPlain,
+    () => false,
+  );
+  return (
+    <div className="settings-row" data-setting-id="plain-mode">
+      <div className="settings-row-text">
+        <div className="settings-row-label">Plain mode</div>
+        <div className="muted small">Hides decorative pixel chrome and starfield without shifting layout.</div>
+      </div>
+      <div className="settings-row-control" data-testid="settings-plain-toggle" role="group" aria-label="Plain mode" style={{ display: "flex", gap: 6 }}>
+        <button type="button" className={`btn small ${!plain ? "on" : "ghost"}`} aria-pressed={!plain} data-testid="settings-plain-off" onClick={() => writePlain(false)}>
+          Off
+        </button>
+        <button type="button" className={`btn small ${plain ? "on" : "ghost"}`} aria-pressed={plain} data-testid="settings-plain-on" onClick={() => writePlain(true)}>
+          On
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function RevertOneChatSetting() {
+  useTeams();
+  const [selectedId, setSelectedId] = useState(() => {
+    const cur = getCurrentSquadId();
+    if (cur && TEAMS.some(t => t.id.toLowerCase() === cur.toLowerCase())) return cur;
+    return TEAMS[0]?.id ?? "";
+  });
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
+  const team = TEAMS.find(t => t.id.toLowerCase() === selectedId.toLowerCase()) ?? TEAMS[0];
+  if (!team) return null;
+  const projectName = team.name || team.id;
+  const { count, enabled, title } = revertState(team, projectName);
+  const run = async () => {
+    setConfirming(false);
+    setBusy(true);
+    setNote(null);
+    try {
+      const result = await revertProjectToClassic(team.id, { revision: () => snapshotTeams().revision, refresh: refreshTeams });
+      if (result.ok) {
+        if (result.revision) applyControllerRevert(team.id, result.revision);
+        setNote({ text: revertNote(result), error: false });
+      } else {
+        setNote({ text: `Revert failed: ${result.error}`, error: true });
+      }
+      try { await refreshTeams(); } catch { /* keep note */ }
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="settings-row" data-setting-id="revert-one-chat" data-testid="settings-revert-one-chat">
+      <div className="settings-row-text">
+        <div className="settings-row-label">Revert One Chat</div>
+        <div className="muted small">Switch every lane of a project back to the classic lane chat controller.</div>
+        {confirming && (
+          <div className="small" style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }} role="alertdialog" aria-label={`Revert ${projectName} to the classic controller`} data-testid="settings-revert-one-chat-confirm">
+            <span>{revertConfirmText(projectName, count)}</span>
+            <button type="button" className="btn small" data-testid="settings-revert-one-chat-yes" onClick={() => void run()}>Revert to classic</button>
+            <button type="button" className="btn ghost small" data-testid="settings-revert-one-chat-no" onClick={() => setConfirming(false)}>Keep as is</button>
+          </div>
+        )}
+        {note && <div className="muted small" style={{ marginTop: 4 }} role={note.error ? "alert" : "status"}>{note.text}</div>}
+      </div>
+      <div className="settings-row-control" style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+        {TEAMS.length > 1 && (
+          <select aria-label="Project" className="btn ghost small" value={team.id} onChange={e => { setSelectedId(e.target.value); setConfirming(false); setNote(null); }}>
+            {TEAMS.map(t => <option key={t.id} value={t.id}>{t.name || t.id}</option>)}
+          </select>
+        )}
+        <button type="button" className="btn ghost small" data-testid="settings-revert-one-chat-btn" disabled={busy || !enabled} title={title} onClick={() => { setNote(null); setConfirming(v => !v); }}>
+          {busy ? "Reverting…" : revertLabel(count)}
         </button>
       </div>
     </div>

@@ -6,23 +6,24 @@ import type { NeedsYouRow } from "./BoringInbox";
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
 // transport header beside the workspace (the Promise track column was removed 12-22; its list is Timeline's Coming).
 // Flipping it reads and writes one localStorage key.
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
-import { ShellV2StationStrip } from "./ShellV2StationStrip";
+import { Children, cloneElement, isValidElement, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
+import { openShellStation, ShellV2StationStrip, type MockBarChrome } from "./ShellV2StationStrip";
 import { ShellV2CockpitGrid } from "./ShellV2CockpitGrid";
 import { usePendingPromises } from "./ShellV2PromiseTrack";
 import { useShellV2Workspace } from "./shellV2Workspace";
 import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
-import { ShellV2TransportBar } from "./ShellV2TransportBar";
+import { KeepBuilding, ShellV2TransportBar } from "./ShellV2TransportBar";
 import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import { AnswerNoticeDock } from "./BoringDecisionDesk";
 import {
-  applyPlain, applySkin, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
-  revertProjectToClassic, revertState, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SHELL_EVENT, SKIN_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
+  applyPlain, applySkin, cockpitTrack, formatUsd, hasRecordedSpend, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, readSkin, revertConfirmText, revertLabel, revertNote,
+  revertProjectToClassic, revertState, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SHELL_EVENT, SKIN_EVENT, spendSummary, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
 import "./boringShellV2.css";
 import "./shellV2Weird.css";
+import "./shellV2MockSkin.css";
 import { ChromeStrip, PlainToggle } from "./ShellV2Weird";
 import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
@@ -69,6 +70,15 @@ export function useSkinAttribute() {
     };
   }, []);
 }
+
+const subscribeSkin = (notify: () => void) => {
+  window.addEventListener(SKIN_EVENT, notify);
+  window.addEventListener("storage", notify);
+  return () => {
+    window.removeEventListener(SKIN_EVENT, notify);
+    window.removeEventListener("storage", notify);
+  };
+};
 
 export type SchedulerFeed = { status: SchedulerStatus | null; error: boolean; refresh: () => void };
 
@@ -137,8 +147,8 @@ async function readStatusNow(): Promise<SchedulerStatus> {
   return status;
 }
 
-type Lifting = { scope: HoldScope; label: string; requests: HoldRequest[]; sig: string };
-const liftSig = (t: HoldTarget) => JSON.stringify([t.held, t.label, t.lift]);
+type HoldConfirm = { kind: "lift" | "place"; scope: HoldScope; label: string; requests: HoldRequest[]; sig: string };
+const holdSig = (t: HoldTarget) => JSON.stringify([t.held, t.label, t.place, t.lift]);
 const requestTargetKey = (r: HoldRequest) => (r.body.workId ? `w:${r.body.workId}` : `p:${r.body.project ?? ""}`);
 function changedHoldTargets(prev: HoldRequest[], next: HoldRequest[]): HoldRequest[] {
   if (prev.length !== next.length) return [];
@@ -159,14 +169,14 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
   request: { busy: boolean; pending: RefObject<boolean>; setBusy: (busy: boolean) => void };
 }) {
   const { busy, pending, setBusy } = request;
-  const [lifting, setLifting] = useState<Lifting | null>(null);
+  const [confirm, setConfirm] = useState<HoldConfirm | null>(null);
   const [error, setError] = useState<string | null>(null);
   const buttons = useRef<Partial<Record<HoldScope, HTMLButtonElement | null>>>({});
-  const keep = useRef<HTMLButtonElement | null>(null);
+  const cancelBtn = useRef<HTMLButtonElement | null>(null);
   const holdRef = useRef<HTMLDivElement | null>(null);
 
   const refocus = useRef<HoldScope | null>(null);
-  useEffect(() => { if (lifting) keep.current?.focus(); }, [lifting]);
+  useEffect(() => { if (confirm) cancelBtn.current?.focus(); }, [confirm]);
   // The busy state disables the focused button, which drops focus to BODY: once it is enabled again, put focus back on it.
   useEffect(() => {
     if (busy || !refocus.current) return;
@@ -176,11 +186,11 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
   }, [busy]);
   // The confirmation is about the target and hold it opened on. If the selection, project or held state moves, it closes.
   useEffect(() => {
-    if (!lifting) return;
-    const next = targets[lifting.scope];
-    if (liftSig(next) === lifting.sig) return;
-    if (next.held) {
-      const changed = changedHoldTargets(lifting.requests, next.lift);
+    if (!confirm) return;
+    const next = targets[confirm.scope];
+    if (holdSig(next) === confirm.sig) return;
+    if (confirm.kind === "lift" && next.held) {
+      const changed = changedHoldTargets(confirm.requests, next.lift);
       if (changed.length) {
         const reason = changed.map(r => next.holdReasons?.[requestTargetKey(r)]).find(Boolean) || next.holdReason || "";
         setError(reason
@@ -188,14 +198,14 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
           : "The hold changed before you confirmed. Review the new hold before resuming.");
       }
     }
-    setLifting(null);
-    if (document.activeElement && keep.current?.parentElement?.contains(document.activeElement)) {
-      buttons.current[lifting.scope]?.focus();
+    setConfirm(null);
+    if (document.activeElement && cancelBtn.current?.parentElement?.contains(document.activeElement)) {
+      buttons.current[confirm.scope]?.focus();
     }
-  }, [lifting, targets]);
-  const closeLift = () => {
-    const scope = lifting?.scope;
-    setLifting(null);
+  }, [confirm, targets]);
+  const closeConfirm = () => {
+    const scope = confirm?.scope;
+    setConfirm(null);
     if (scope) buttons.current[scope]?.focus();
   };
   const run = async (scope: HoldScope, requests: HoldRequest[], verb: string) => {
@@ -221,34 +231,48 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
   };
   return (
     <div ref={holdRef} className="shell-v2-hold" role="group" aria-label="Hold" data-testid="shell-v2-hold"
-      onKeyDown={event => { if (event.key === "Escape" && lifting) { event.stopPropagation(); closeLift(); } }}>
+      data-project-held={targets.all.held || undefined}
+      onKeyDown={event => { if (event.key === "Escape" && confirm) { event.stopPropagation(); closeConfirm(); } }}>
       {placement !== "transport" && <span className="shell-v2-hold-title" aria-hidden="true">Hold</span>}
+      {placement === "transport" && targets.all.held && <span className="shell-v2-held-badge" data-testid="shell-v2-held-badge" role="status">Held</span>}
       {SCOPES.map(({ scope, noun }) => {
         if ((placement === "transport" && scope !== "all") || (placement === "card" && scope !== "card") || (placement === "menu" && scope === "all")) return null;
         const t = targets[scope];
         const lane = scope === "lane";
         const name = t.held ? `Lift hold: ${noun}` : lane ? "Hold lane cards now" : `Hold ${noun}`;
+        const isConfirming = confirm?.scope === scope;
+        const needsPlaceConfirm = scope === "all" && !t.held;
         return (
           <button type="button" key={scope} ref={node => { buttons.current[scope] = node; }} className={placement === "card" ? "boring-decision-choice shell-v2-hold-button" : "shell-v2-hold-button"}
             data-testid={`shell-v2-hold-${scope}`} data-held={t.held || undefined} aria-pressed={t.held}
-            aria-label={`${name} (${t.label})`} aria-expanded={t.held ? lifting?.scope === scope : undefined}
+            aria-label={`${name} (${t.label})`} aria-expanded={t.held || needsPlaceConfirm ? isConfirming : undefined}
             title={t.disabled ?? (t.held ? `${t.label} is held. Lifting asks first.`
-              : lane ? `Holds the cards in ${t.label} that exist right now. Work queued later is not held.` : `Hold ${t.label} now`)}
+              : lane ? `Holds the cards in ${t.label} that exist right now. Work queued later is not held.`
+                : scope === "all" ? `Hold ${t.label} (asks first)` : `Hold ${t.label} now`)}
             disabled={!!t.disabled || busy}
-            // Placing is instant. Lifting opens the confirmation below, bound to what it shows.
+            // Lifting always asks first. Project-wide Hold ("all") also asks first.
             onClick={() => (t.held
-              ? setLifting(lifting?.scope === scope ? null : { scope, label: t.label, requests: t.lift, sig: liftSig(t) })
-              : void run(scope, t.place, "Hold"))}>
+              ? setConfirm(isConfirming ? null : { kind: "lift", scope, label: t.label, requests: t.lift, sig: holdSig(t) })
+              : needsPlaceConfirm
+                ? setConfirm(isConfirming ? null : { kind: "place", scope, label: t.label, requests: t.place, sig: holdSig(t) })
+                : void run(scope, t.place, "Hold"))}>
             {placement === "transport" || placement === "card" ? <><span aria-hidden="true">{t.held ? "▶" : "❚❚"}</span> {t.held ? "Resume" : "Hold"}</>
               : <>{t.held ? `${noun} held` : noun}{scope === "card" && !t.disabled && <span className="shell-v2-hold-name" data-testid="shell-v2-hold-card-name">: {t.label}</span>}</>}
           </button>
         );
       })}
-      {lifting && (
-        <div className="shell-v2-lift" role="alertdialog" aria-label={`Lift hold on ${lifting.label}`} data-testid="shell-v2-lift-confirm">
-          <span>Lift the hold on {lifting.label}? Work can start again.</span>
-          <button type="button" data-testid="shell-v2-lift-yes" onClick={() => { const l = lifting; closeLift(); void run(l.scope, l.requests, "Lift"); }}>Lift hold</button>
-          <button type="button" ref={keep} data-testid="shell-v2-lift-no" onClick={closeLift}>Keep held</button>
+      {confirm?.kind === "lift" && (
+        <div className="shell-v2-lift" role="alertdialog" aria-label={`Lift hold on ${confirm.label}`} data-testid="shell-v2-lift-confirm">
+          <span>Lift the hold on {confirm.label}? Work can start again.</span>
+          <button type="button" data-testid="shell-v2-lift-yes" onClick={() => { const c = confirm; closeConfirm(); void run(c.scope, c.requests, "Lift"); }}>Lift hold</button>
+          <button type="button" ref={cancelBtn} data-testid="shell-v2-lift-no" onClick={closeConfirm}>Keep held</button>
+        </div>
+      )}
+      {confirm?.kind === "place" && (
+        <div className="shell-v2-lift" role="alertdialog" aria-label={`Hold all work on ${confirm.label}`} data-testid="shell-v2-hold-confirm">
+          <span>Hold all work on {confirm.label}? Active work will pause until you resume.</span>
+          <button type="button" data-testid="shell-v2-hold-yes" onClick={() => { const c = confirm; closeConfirm(); void run(c.scope, c.requests, "Hold"); }}>Hold all</button>
+          <button type="button" ref={cancelBtn} data-testid="shell-v2-hold-no" onClick={closeConfirm}>Cancel</button>
         </div>
       )}
       {error && <span className="shell-v2-hold-error" role="alert">{error}</span>}
@@ -373,7 +397,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
+export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onLeave, onReturn, exposure, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -381,6 +405,11 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   onNewProject?: () => void;
   onSettings: () => void;
   onSuccessor?: OpenSuccessor;
+  onHome?: () => void;
+  onSearch?: () => void;
+  onLeave?: (trigger: HTMLButtonElement) => void;
+  onReturn?: (trigger: HTMLButtonElement) => void;
+  exposure?: ReactNode;
   /** The lane on screen, when it is a real lane (not a Desk slot). */
   laneId: string | null;
   laneName: string | null;
@@ -412,6 +441,30 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   };
 }) {
   useSkinAttribute();
+  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const [projOpen, setProjOpen] = useState(false);
+  const projRef = useRef<HTMLDivElement | null>(null);
+  const projTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const closeMoreRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (!projOpen) return;
+    const onPointerDown = (event: Event) => {
+      if (!projRef.current?.contains(event.target as Node)) setProjOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setProjOpen(false);
+      projTriggerRef.current?.focus();
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [projOpen]);
   const holdPending = useRef(false);
   const [holdBusy, setHoldBusy] = useState(false);
   const holdRequest = { pending: holdPending, busy: holdBusy, setBusy: setHoldBusy };
@@ -453,6 +506,108 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   // Cockpit: the header number is the rail's Needs you number (this project), because that is where the link goes; other projects' rows are linked separately.
   const railNeeds = usePublishedRailNeeds();
   const decideCount: number | null = attention.total;
+  const mockStateText = railProject ? (statusUnknown ? "status unknown" : railProject.state) : undefined;
+  const mockWaveLine = [waveNumber ? `Wave ${waveNumber}` : "", mockStateText ?? ""].filter(Boolean).join(", ");
+  const mockSpendRecorded = owner && hasRecordedSpend(feed.status, project?.id ?? null);
+  const mockSpend = mockSpendRecorded ? spendSummary(feed.status, project?.id ?? null) : null;
+  function decorateMockExposure(node: ReactNode): ReactNode {
+    if (!isValidElement<{ className?: string; children?: ReactNode; title?: string; "aria-label"?: string }>(node)) return node;
+    if (node.props.className !== "exposed-network-banner") return node;
+    const kids = Children.toArray(node.props.children);
+    const spanChild = kids.find(k => isValidElement<{ title?: string; children?: ReactNode }>(k) && k.type === "span");
+    const fullText = isValidElement<{ title?: string; children?: ReactNode }>(spanChild)
+      ? (typeof spanChild.props.children === "string" && spanChild.props.children.trim())
+        || spanChild.props.title
+        || ""
+      : "";
+    const nextKids = kids.map(k => {
+      if (!isValidElement<Record<string, unknown>>(k)) return k;
+      if (k.props["data-testid"] === "dismiss-lan-banner-btn") {
+        return cloneElement(k, { title: "Hide this warning", "aria-label": "Hide this warning" });
+      }
+      if (k.type === "span" && fullText) {
+        return cloneElement(k, { title: fullText, "aria-label": fullText });
+      }
+      return k;
+    });
+    return cloneElement(node, {
+      ...(fullText ? { title: fullText, "aria-label": fullText } : {}),
+    }, ...nextKids);
+  }
+  const resolvedExposure = exposure ?? cockpit?.exposure;
+  const mockBar: MockBarChrome | undefined = skinOn ? {
+    closeMoreRef,
+    wordmark: (
+      <button type="button" className="shell-v2-mock-wordmark mock-px" data-testid="shell-v2-wordmark" aria-label="VibeSquad Home"
+        onClick={() => { openShellStation("__close__"); onHome?.(); }}>
+        VIBESQUAD
+      </button>
+    ),
+    projectSwitcher: (
+      <div className="shell-v2-mock-project-wrap" ref={projRef}>
+        <button type="button" ref={projTriggerRef} className="shell-v2-mock-project-btn" data-testid="shell-v2-project-switcher"
+          aria-expanded={projOpen} aria-controls={projOpen ? "shell-v2-mock-project-list" : undefined}
+          title={mockWaveLine || undefined}
+          aria-label={mockWaveLine ? `${project?.name ?? "All projects"}, ${mockWaveLine}` : undefined}
+          onClick={() => setProjOpen(open => !open)}>
+          <span data-testid="shell-v2-project">{project?.name ?? "All projects"}</span>
+          <span aria-hidden="true">▾</span>
+        </button>
+        {mockWaveLine && <span className="shell-v2-mock-wave" data-testid="shell-v2-mock-wave" title={mockWaveLine}>{mockWaveLine}</span>}
+        {projOpen && (
+          <div id="shell-v2-mock-project-list" className="shell-v2-mock-project-popover" role="group" aria-label="Projects">
+            {onHome && (
+              <button type="button" className={!project ? "on" : undefined} onClick={() => { setProjOpen(false); openShellStation("__close__"); onHome(); }}>
+                All projects
+              </button>
+            )}
+            {projectViews.map(({ team }) => (
+              <button type="button" key={team.id} className={team.id === project?.id ? "on" : undefined}
+                onClick={() => { setProjOpen(false); onProject(team.id); }}>
+                {team.name || team.id}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    ),
+    moreActions: (
+      <>
+        {onLeave && <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-leave" aria-haspopup="dialog"
+          onClick={event => {
+            const trigger = event.currentTarget.closest("details")?.querySelector("summary") as HTMLButtonElement | null ?? event.currentTarget;
+            closeMoreRef.current?.();
+            onLeave(trigger);
+          }}>Before you leave</button>}
+        {onReturn && <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-return" aria-haspopup="dialog"
+          onClick={event => {
+            const trigger = event.currentTarget.closest("details")?.querySelector("summary") as HTMLButtonElement | null ?? event.currentTarget;
+            closeMoreRef.current?.();
+            onReturn(trigger);
+          }}>While you were away</button>}
+        {onSearch && <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-search"
+          aria-keyshortcuts="Control+K" onClick={() => { closeMoreRef.current?.(); onSearch(); }}>
+          <span>Search</span>
+          <kbd className="boring-kbd" aria-hidden="true">Ctrl+K</kbd>
+        </button>}
+      </>
+    ),
+    rightCluster: (
+      <>
+        {resolvedExposure && <div className="shell-v2-exposure shell-v2-mock-exposure">{decorateMockExposure(resolvedExposure)}</div>}
+        {attention.canDecide && (
+          <div className="shell-v2-mock-decide">
+            <ShellV2Decide count={decideCount} onDecide={() => (onDecide ? onDecide() : openDecideAt())} />
+          </div>
+        )}
+        {mockSpend && <span className="shell-v2-mock-spend" data-testid="shell-v2-mock-spend" title={`Spend: ${formatUsd(mockSpend.usd)}`}>{formatUsd(mockSpend.usd)}</span>}
+        {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="transport" />}
+        {owner && (project
+          ? <KeepBuilding key={project.id} projectId={project.id} />
+          : <button type="button" className="shell-v2-mock-keep-disabled" disabled title="Open a project first" aria-label="Keep building while I’m away">Keep building<span className="shell-v2-keep-detail"> while I’m away</span><span className="shell-v2-transport-switch" aria-hidden="true" /></button>)}
+      </>
+    ),
+  } : undefined;
   const header = <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
     <div className="shell-v2-title">
       <strong data-testid="shell-v2-project" title={scope}>{project?.name ?? "All projects"}</strong>
@@ -509,9 +664,9 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   );
 
   if (cockpit && project) return <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} renderCockpit={(tabs, station, stationId) => <>
+    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} mockBar={mockBar} renderCockpit={(tabs, station, stationId) => <>
     {attention.observers}
-    {frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
+    {skinOn ? tabs : frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} right={right} station={station} stationId={stationId}
@@ -526,6 +681,9 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
 
   return <>{attention.observers}
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} /></div>}
-    {frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} />)}{right}{navigate}</>;
+    {skinOn
+      ? <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
+          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} mockBar={mockBar} />
+      : frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
+          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} />)}{right}{!skinOn && navigate}</>;
 }

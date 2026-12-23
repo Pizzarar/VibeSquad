@@ -54,9 +54,8 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-transport-controls .shell-v2-
 }
 
 .shell-v2-transport-controls .shell-v2-hold-title {
-  border: 1px solid var(--st-attn);
-  border-radius: 4px;
-  padding: 3px 5px;
+  color: var(--text-2);
+  padding: 0 4px;
 }
 
 .shell-v2-transport-switch {
