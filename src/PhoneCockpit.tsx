@@ -1,10 +1,10 @@
-import { useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
+import { useCockpitAttention } from "./ShellV2DirectionQueue";
 import { OPEN_DECIDE_EVENT } from "./decideLink";
 import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh } from "./BoringDecisionDesk";
+import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh, useDecisionScope } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
@@ -39,7 +39,7 @@ import { CrunchToggle } from "./CrunchToggle";
 import { PhoneUsageView } from "./PhoneUsageView";
 import { orderViews } from "./projectOrder";
 import { DeskControllerFlip } from "./DeskControllerFlip";
-import { UNASSIGNED, brainstormUsedTokens, type Member, type TeamView } from "./teams";
+import { UNASSIGNED, brainstormUsedTokens, type FolderDef, type Member, type TeamView } from "./teams";
 import { cleanTitle } from "./ui";
 import { Modal } from "./TeamActions";
 import { HandoffModal } from "./HandoffModal";
@@ -212,6 +212,8 @@ function useHostStatus(open: boolean): HostStatus | null {
   return st;
 }
 
+const NO_FOLDERS: FolderDef[] = [];
+
 export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   useDecisionRefresh();
@@ -226,7 +228,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const shellV2 = vibe === "boring" && readShell() === "v2";
   const [utilityTab, setUtilityTab] = useState<"Try" | "Projects" | null>(null);
   const attention = useCockpitAttention(views, shellV2);
-  const direction = useDirectionQueue(view, attention);
+  const decideScope = useDecisionScope(views, NO_FOLDERS, null);
   useEffect(() => {
     const onOpenDecide = () => {
       setUtilityTab(null);
@@ -660,7 +662,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
               <div key="decide" style={{ display: "flex", flexDirection: "column", padding: "10px 10px calc(10px + env(safe-area-inset-bottom, 0px))", boxSizing: "border-box" }}>
                 {!attention.canDecide
                   ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
-                  : <BoringDecisionDesk views={views} scope={direction.scope} now={attention.now} slideConfirm={vibe === "boring"} />}
+                  : <BoringDecisionDesk views={views} scope={decideScope} now={attention.now} slideConfirm={vibe === "boring"} />}
               </div>
             )) : (
               <div key="decide" style={{ display: activeTab === "Needs" ? "flex" : "none", flexDirection: "column" }}>
