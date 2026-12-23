@@ -12,7 +12,7 @@ import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProf
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, rungModels, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, capBlocksModel, isCheapModelCap, providerUsesThinkingSuffixes, splitThinkingSuffix, effortVariantModel } from "./provider-registry.mjs";
+import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, rungModels, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, capBlocksModel, isCheapModelCap, providerUsesThinkingSuffixes, splitThinkingSuffix } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -393,7 +393,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
         })[0];
         const effort = callerModel.effort || (defaultPick && checkEffort(pool, defaultPick.effort, callerModel.model));
         const model = defaultPick && select(pool, callerModel.model, effort);
-        if (model && !modelCapped(model) && routingMode(pool, effortVariantModel(pool, model, effort), routingModes) !== "off" &&
+        if (model && !modelCapped(model) && routingMode(pool, model, routingModes, effort) !== "off" &&
             sharedPoolAllows(pool, t, found?.key, model, rungs) &&
             !writers.includes(familyOfProviderModel(pool, model))) {
           const { row } = resolveRegisteredModel(pool, model, effort);
@@ -593,13 +593,12 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
 
   if (isRegionGated(model)) return regionRefusal(model);
 
-  const launchedModel = provider ? effortVariantModel(provider, model, effort) : model;
-  const mode = provider && routingMode(provider, launchedModel, routingModes);
+  const mode = provider && routingMode(provider, model, routingModes, effort);
   const providerOff = provider && routingMode(provider, "", routingModes) === "off";
   if (provider && !disabledOverride && (exProvider || exModel) && mode === "off") {
     reasons.unshift(providerOff ? "provider-disabled" : "model-disabled");
     provider = model = undefined;
-  } else if (provider && !providerOff && (modeRow(launchedModel)?.status === "off" || mode !== "off") &&
+  } else if (provider && !providerOff && (modeRow(model)?.status === "off" || mode !== "off") &&
       select(provider, model, effort) === null) {
     exclusions[provider] = "model-unavailable";
     reasons.unshift("model-unavailable");

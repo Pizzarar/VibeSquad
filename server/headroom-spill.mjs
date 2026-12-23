@@ -1,4 +1,4 @@
-import { OWNER_ROLE_CHAINS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, TIERS, compareRoleRank, spillCost, routingMode, automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, isRegionGated, registryRow, catalogFallbacks, effortVariantModel } from "./provider-registry.mjs";
+import { OWNER_ROLE_CHAINS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, TIERS, compareRoleRank, spillCost, routingMode, automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, isRegionGated, registryRow, catalogFallbacks } from "./provider-registry.mjs";
 
 function ownerRoleRank(role, pool) {
   const chain = role && OWNER_ROLE_CHAINS[role];
@@ -32,8 +32,8 @@ export function roleRungs(pool, tier, role, rung, {
     const fitModel = fallback ? candidate.model : model;
     const rungRow = fallback ? routingRow(pool, fitModel) : row;
     if (!automaticRung(pool, tier, role, fitModel, requestedTier, rungRow)) continue;
-    const variant = fallback ? model : effortVariantModel(pool, model, modeEffort ? modeEffort(model, candidate.effort) : candidate.effort);
-    const mode = routingMode(pool, variant, routingModes);
+    const effort = fallback ? "" : (modeEffort ? modeEffort(model, candidate.effort) : candidate.effort);
+    const mode = routingMode(pool, model, routingModes, effort);
     if (mode === "off" || (!explicit && mode === "manual-only")) continue;
     if (writers.length && writers.includes(familyOfProviderModel(pool, model))) continue;
     const fit = rungRow && rungFit(rungRow, tier, role, requestedTier);

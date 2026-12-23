@@ -16,7 +16,7 @@ import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { DEFAULT_PACK_PROFILES, TIER_A_PRECHECK_RULE, loadProfiles } from "../server/profiles.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
-import { catalogFallbacks, familyOfProviderModel, routingMode } from "../server/provider-registry.mjs";
+import { catalogFallbacks, effortVariantModel, familyOfProviderModel, routingMode } from "../server/provider-registry.mjs";
 import { roleSpawnConfig } from "../server/spawn-route.mjs";
 import { routingFixture } from "./fixtures/inspect-spawn.mjs";
 import { verifiedIdentity } from "./helpers/agent-token.mjs";
@@ -307,6 +307,62 @@ test("r3 L2 regression: mode check reads the launched effort variant for Helium 
     routingModes: { modelModes: { "gemini-4-hydrogen-high": "off" } },
   });
   assert.deepEqual([hydrogenMediumOk.provider, hydrogenMediumOk.model, hydrogenMediumOk.effort], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium"]);
+});
+
+test("r1 H1/M1/L1 regression: cross-effort pins keep pool/row switches, direct-Claude does not block agy-claude, and -max names stay model-disabled", () => {
+  // H1: turning off agy-claude pool must block cross-effort pins on antigravity-cli (fail closed, never resolve to direct claude pool).
+  for (const [model, effort] of [["claude-opus-5-5-high", "medium"], ["claude-sonnet-5-5-medium", "high"]]) {
+    const poolOff = resolveRoute({
+      role: "review", stakes: "tierA-security", explicit: { provider: "antigravity-cli", model, effort }, ...HERMETIC,
+      routingModes: { modes: { "agy-claude": "off" } },
+    });
+    assert.deepEqual([poolOff.reason, poolOff.provider, poolOff.model], ["model-disabled", undefined, undefined], `agy-claude off blocks ${model}@${effort}`);
+  }
+
+  // M1: turning off effort-bound row claude-opus-5-5-high must block cross-effort pins at medium on both agy-claude and antigravity-cli.
+  for (const provider of ["agy-claude", "antigravity-cli"]) {
+    const rowOff = resolveRoute({
+      role: "review", stakes: "tierA-security", explicit: { provider, model: "claude-opus-5-5-high", effort: "medium" }, ...HERMETIC,
+      routingModes: { modelModes: { "claude-opus-5-5-high": "off" } },
+    });
+    assert.deepEqual([rowOff.reason, rowOff.provider, rowOff.model], ["model-disabled", undefined, undefined], `row off blocks ${provider}/claude-opus-5-5-high@medium`);
+  }
+  // Strictly stricter: turning off the explicit variant id also blocks the cross-effort pin.
+  const variantOff = resolveRoute({
+    role: "review", stakes: "tierA-security", explicit: { provider: "agy-claude", model: "claude-opus-5-5-high", effort: "medium" }, ...HERMETIC,
+    routingModes: { modelModes: { "claude-opus-5-5-medium": "off" } },
+  });
+  assert.deepEqual([variantOff.reason, variantOff.provider, variantOff.model], ["model-disabled", undefined, undefined]);
+
+  // M1 reverse: direct-Claude switch modelModes["claude-opus-5-5"] must NOT block agy-claude variants.
+  for (const [provider, effort] of [["agy-claude", undefined], ["agy-claude", "medium"], ["antigravity-cli", "medium"]]) {
+    const agyOk = resolveRoute({
+      role: "review", stakes: "tierA-security",
+      explicit: { provider, model: "claude-opus-5-5-high", ...(effort ? { effort } : {}) },
+      ...HERMETIC,
+      routingModes: { modelModes: { "claude-opus-5-5": "off" } },
+    });
+    assert.deepEqual(
+      [agyOk.reason, agyOk.provider, agyOk.model, agyOk.effort],
+      ["explicit", provider, "claude-opus-5-5-high", effort ?? "high"],
+      `direct claude switch does not touch ${provider}@${effort ?? "high"}`,
+    );
+  }
+  // Control: direct-Claude switch still blocks direct Claude.
+  const directOff = resolveRoute({
+    role: "review", stakes: "tierA-security", explicit: { provider: "claude", model: "claude-opus-5-5" }, ...HERMETIC,
+    routingModes: { modelModes: { "claude-opus-5-5": "off" } },
+  });
+  assert.deepEqual([directOff.reason, directOff.provider, directOff.model], ["model-disabled", undefined, undefined]);
+
+  // L1: non-effort -max name suffix (opencode-go/qwen3.8-max) is not rewritten as an effort variant and stays model-disabled.
+  assert.equal(effortVariantModel("antigravity-cli", "opencode-go/qwen3.8-max", "medium"), "opencode-go/qwen3.8-max");
+  const qwenMaxOff = resolveRoute({
+    role: "implement", stakes: "normal",
+    explicit: { provider: "antigravity-cli", model: "opencode-go/qwen3.8-max", effort: "medium" },
+    ...HERMETIC,
+  });
+  assert.deepEqual([qwenMaxOff.reason, qwenMaxOff.provider, qwenMaxOff.model], ["model-disabled", undefined, undefined]);
 });
 
 test("r2 L3 regression: Helium cap seen at launch swaps in gemini-4-hydrogen-medium and resets effort to medium", async (t) => {
