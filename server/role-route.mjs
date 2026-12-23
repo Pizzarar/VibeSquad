@@ -12,7 +12,7 @@ import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProf
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
+import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, rungModels, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, capBlocksModel, isCheapModelCap } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -316,6 +316,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   const exModel = migrateProviderModelId(exProvider || modeRow(requestedModel)?.provider, requestedModel);
   const select = (pool, model, effort) => availableSpawnModel(pool, model, effort, advertisedModels);
   const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter(k => caps[k]);
+  const modelCapped = (model) => Boolean(model && capList.some(c => capBlocksModel(c, model)));
   const selectCheap = (pool, model, effort) => availableCheapModel(pool, model, effort, { advertisedModels, caps: capList, routingModes });
   const exEffort = nonEmpty(ex.effort) ?? nonEmpty(ex.thinkingOptionId);
   const exMode = nonEmpty(ex.modeId);
@@ -384,15 +385,15 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
       const t = tierForPool(pool);
       const rung = rungs[pool]?.[t];
       const options = { routingModes, writers, modality, now, lookup, stakes: rs };
-      let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => (t === "cheap" ? selectCheap : select)(pool, model, checkEffort(pool, effort, model)) })[0];
+      let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => t === "cheap" ? selectCheap(pool, model, checkEffort(pool, effort, model)) : modelCapped(model) ? null : select(pool, model, checkEffort(pool, effort, model)) })[0];
       if (!pick && callerModel && pool === callerPool && !exProvider && !exModel) {
         // Keep the pool in the role walk when only its default launch model is missing.
         const defaultPick = roleRungs(pool, t, found?.key, rung, {
           ...options, selectModel: (model, effort) => availableSpawnModel(pool, model, effort, {}),
         })[0];
-        const effort = callerModel.effort || defaultPick?.effort;
+        const effort = callerModel.effort || (defaultPick && checkEffort(pool, defaultPick.effort, callerModel.model));
         const model = defaultPick && select(pool, callerModel.model, effort);
-        if (model && routingMode(pool, model, routingModes) !== "off" &&
+        if (model && !modelCapped(model) && routingMode(pool, model, routingModes) !== "off" &&
             sharedPoolAllows(pool, t, found?.key, model, rungs) &&
             !writers.includes(familyOfProviderModel(pool, model))) {
           const { row } = resolveRegisteredModel(pool, model, effort);
@@ -471,8 +472,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   const interruptible = isInterruptibleWork({ stakes: s, kind, role: found?.key ?? role });
   const softMap = interruptible ? new Map() : softCapMap(softCaps);
   const unknownSet = interruptible ? new Set() : new Set(softCapMap(unknown).keys());
-  const pinnedCheapModel = cheapModelCapKey(exModel);
-  const pinnedModelCapped = pinnedCheapModel && capList.some(c => cheapModelCapKey(c) === pinnedCheapModel);
+  const pinnedModelCapped = modelCapped(exModel);
   const pinRow = !exProvider && exModel ? modeRow(exModel) : null;
   const modelFam = !exProvider && exModel ? pinRow?.pool || pinRow?.provider || routeProviderFamily(exModel) : "";
   let provider;
@@ -558,13 +558,16 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     modeId = hop.modeId;
   } else {
     const fallback = (exProvider || exModel) && !disabledOverride ? rungs[provider]?.[tier] : undefined;
-    const pinned = fallback && roleRungs(provider, tier, found?.key, fallback,
-      { routingModes, explicit: true, writers, modality, now, lookup, stakes: rs, selectModel: (model, effort) => select(provider, model, checkEffort(provider, effort, model)) })[0];
-    const rung = roleDef ? pinned ?? choice(provider) ?? fallback ?? {} : {};
+    const pinnedModel = !disabledOverride && exModel;
+    const matchedRung = pinnedModel && fallback ? rungModels(fallback).find(c => c.model === exModel) : undefined;
+    const pinned = !pinnedModel && fallback && roleRungs(provider, tier, found?.key, fallback,
+      { routingModes, explicit: false, writers, modality, now, lookup, stakes: rs,
+        selectModel: (model, effort) => modelCapped(model) ? null : select(provider, model, checkEffort(provider, effort, model)) })[0];
+    const rung = roleDef ? (matchedRung || pinned || choice(provider) || fallback || {}) : {};
     // agy-claude runs on the antigravity-cli runner: same mode set as Gemini unless a stored role names its own.
     // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
     model = rung.model;
-    effort = launchEffort(provider, rung.effort, rung.model);
+    effort = launchEffort(provider, rung.effort, pinnedModel ? exModel : rung.model);
     modeId = modeOf(provider).modeId;
   }
   if (!disabledOverride) {

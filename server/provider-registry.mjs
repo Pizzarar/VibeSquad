@@ -732,7 +732,7 @@ const providerEntries = {
       { id: "gemini-helium-high", listed: false, fallbackId: "gemini-4-hydrogen-medium", preferredFor: ["implement"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-helium", status: "active", retireDate: null,
         ...webPrior("docs/lanes/usage/MODEL_RESEARCH_1222.md#L21", "2026-12-22", { implement: 71 }),
         bestRoles: roles(["implement", "mid", "high"]),
-        source: "Owner 2026-12-22 ET: main builder for normal Implement on antigravity-cli (AA 2026-12-18: xhigh 55 vs Opus 5.5 max 55, $3.80 vs $11.99/task); falls back to gemini-4-hydrogen-medium" },
+        source: "Owner 2026-12-22 ET: main builder for normal Implement on antigravity-cli (AA 2026-12-18: score 55 is for xhigh, not the high we run, vs Opus 5.5 max 55, $3.80 vs $11.99/task; see MODEL_RESEARCH_1222.md and LEAD_BAKEOFF_1219.md counter-evidence); falls back to gemini-4-hydrogen-medium" },
       { id: "gemini-4-hydrogen-medium", listed: false, preferredFor: ["implement"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null,
         ...webPrior("docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L30", "2026-12-20", { implement: 70 }),
         bestRoles: roles(["implement", "mid", "medium"]),
@@ -1142,17 +1142,36 @@ export function catalogFallbacks(provider, model) {
 }
 
 const geminiCheapRoute = routeId(modelRowByKey("GEMINI_CHEAP_MODEL"));
+const geminiCheapBase = modelRowByKey("GEMINI_CHEAP_MODEL")?.id;
 const geminiCheapModels = [geminiCheapRoute, ...catalogFallbacks(ANTIGRAVITY_PROVIDER_ID, geminiCheapRoute)];
 
-/** Exact cheap-route caps leave the rest of the Gemini pool eligible. */
+/** Exact cheap-route and Helium-family caps leave the rest of the Gemini pool eligible. */
 export function cheapModelCapKey(value) {
   const id = String(value ?? "").trim().toLowerCase();
   if (geminiCheapModels.includes(id)) return id;
   const row = rowsById.get(id);
-  return row?.fallbackId && geminiCheapModels.includes(routeId(row)) ? routeId(row) : "";
+  if (row?.fallbackId && geminiCheapModels.includes(routeId(row))) return routeId(row);
+  if (geminiCheapBase) {
+    const matched = row ?? registryRow(id);
+    if (matched?.pool === ANTIGRAVITY_PROVIDER_ID && id.replace(/-(?:minimal|low|medium|high|xhigh|max)$/, "") === geminiCheapBase) {
+      return matched.id === geminiCheapBase ? routeId(matched) : id;
+    }
+  }
+  return "";
 }
 
 export const isCheapModelCap = value => Boolean(cheapModelCapKey(value));
+
+/** Whether a model cap blocks a candidate model id. All Helium efforts share one cap bucket
+ *  because agy /usage only reports pool-level quotas (no per-effort evidence). */
+export function capBlocksModel(cap, model) {
+  const c = cheapModelCapKey(cap);
+  const m = cheapModelCapKey(model);
+  if (!c || !m) return false;
+  if (c === m) return true;
+  const strip = id => id.replace(/-(?:minimal|low|medium|high|xhigh|max)$/, "");
+  return Boolean(geminiCheapBase) && strip(c) === geminiCheapBase && strip(m) === geminiCheapBase;
+}
 
 /** Exact switches only. Model prefixes must never turn a typo into a provider-wide switch. */
 export function providerModeKey(value) {
@@ -1180,15 +1199,15 @@ export function registryModeCeiling(row) {
   return row?.status === "trial" ? "manual-only" : row && row.status !== "active" ? "off" : "active";
 }
 
-/** Pure, so the browser and server can filter the same ladder. A hosted
- * variant also inherits restrictions on its direct model and family. */
+/** Pure, so the browser and server can filter the same ladder. A hosted or
+ * effort-suffixed variant also inherits restrictions on its base model and family. */
 export function routingMode(provider, model, { modes = {}, modelModes = {} } = {}) {
   const id = normalizeProviderFamily(provider);
   const runner = ROUTE_POOLS[id]?.runner ?? id;
   const row = modeRow(model);
   const pool = poolOfRun(runner, model) || row?.pool || id;
   const direct = ROUTE_POOLS[pool]?.direct;
-  const bare = direct && registryRow(String(row?.id ?? model).replace(/-(?:minimal|low|medium|high|xhigh|max)$/i, ""));
+  const bare = registryRow(String(row?.id ?? model).replace(/-(?:minimal|low|medium|high|xhigh|max)$/i, ""));
   const family = lineageOfModel(model);
   // A dedicated runner switch controls its own account, even if its name is also a model lineage.
   const familyMode = PROVIDERS[family]?.capPool ? undefined : modes[providerModeKey(family) || family];
