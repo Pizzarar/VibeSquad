@@ -11,7 +11,9 @@ import {
   formatProviderName,
   joinProviderNames,
   NO_GUESS_LABEL,
+  plainOwnerReason,
 } from "../src/featureTimelineTiming.ts";
+import { buildFeatureTimeline } from "../src/featureTimelineLogic.ts";
 import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
 
 const makeView = (lanes = []) => ({
@@ -234,4 +236,146 @@ test("history endedAt updates finishedRows timestamp and sparse input stays hone
   assert.equal(timing.rows["work:w-2"].startedAt, null);
   assert.equal(timing.rows["work:w-2"].estimate.bucket, null);
   assert.equal(timing.rows["work:w-2"].estimate.label, NO_GUESS_LABEL);
+});
+
+test("plainOwnerReason turns raw scheduler codes into plain owner words", () => {
+  assert.equal(
+    plainOwnerReason("PROMISE_UNAUTHORIZED · the Promise has no owner authorization yet, so the wave unit could not start"),
+    "Waiting for your OK before it can start",
+  );
+  assert.equal(plainOwnerReason("PROMISE_STALE · anything"), "The plan changed after your OK and needs a fresh OK");
+  assert.equal(plainOwnerReason("RETRY_CAP · failed"), "It failed too many times and was paused");
+  assert.equal(plainOwnerReason("SPAWN_UNCONFIRMED"), "The worker may not have started cleanly");
+  assert.equal(plainOwnerReason("CUSTOM_CODE · custom plain text"), "Custom plain text");
+  assert.equal(plainOwnerReason("TOTALLY_UNKNOWN_CODE"), "Stopped without a plain explanation yet");
+  assert.equal(plainOwnerReason("Worker stopped responding"), "Worker stopped responding");
+  assert.equal(plainOwnerReason(""), "No active retry recorded.");
+  for (const code of [
+    "PROMISE_UNAUTHORIZED",
+    "PROMISE_STALE",
+    "INTEGRATION_FOREIGN",
+    "STALE_BRANCH",
+    "RETRY_CAP",
+    "ORPHANED",
+    "DIRTY_CHECKOUT",
+    "NON_FF",
+    "RECEIPT_MISMATCH",
+    "REVIEW_NOT_INDEPENDENT",
+    "OPEN_FINDINGS",
+    "SPAWN_UNCONFIRMED",
+  ]) {
+    const out = plainOwnerReason(`${code} · raw`);
+    assert.ok(out.length > 0 && !out.includes(code), `raw code ${code} leaked in: ${out}`);
+  }
+});
+
+test("shared vs.promise-ref keeps distinct explicit labels.feature on their own rows and keeps reviewers on their builder's row", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 22, 0, 0);
+  const views = [
+    makeView([
+      { id: "hub", name: "Hub", members: [{ kind: "lead", agentType: "lead", agent: { id: "lead-1", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } } }] },
+      {
+        id: "ui",
+        name: "UI",
+        members: [
+          { kind: "worker", agentType: "implement", agent: { id: "b1", cwd: "/u/.vibesquad/worktrees/vibesquad/wt-1", status: "running", provider: "claude", labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", feature: "Header polish", "vs.promise-ref": "proposal:prop-swarm" } } },
+          { kind: "worker", agentType: "review", agent: { id: "r1", cwd: "/u/.vibesquad/worktrees/vibesquad/wt-1", status: "running", provider: "gemini", labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Review", feature: "Header polish", "vs.promise-ref": "proposal:prop-swarm" } } },
+          { kind: "worker", agentType: "review", agent: { id: "r2", cwd: "/u/.vibesquad/worktrees/vibesquad/wt-2", status: "running", provider: "gemini", labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "UX Review", feature: "Header polish", "vs.promise-ref": "proposal:prop-swarm" } } },
+          { kind: "worker", agentType: "implement", agent: { id: "b2", cwd: "/u/.vibesquad/worktrees/vibesquad/wt-3", status: "running", provider: "claude", labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", feature: "Filter bar", "vs.promise-ref": "proposal:prop-swarm" } } },
+          { kind: "worker", agentType: "implement", agent: { id: "b3", cwd: "/u/.vibesquad/worktrees/vibesquad/wt-4", status: "running", provider: "grok", labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", feature: "Empty state", "vs.promise-ref": "proposal:prop-swarm" } } },
+          { kind: "worker", agentType: "implement", agent: { id: "b4", cwd: "/u/.vibesquad/worktrees/vibesquad/wt-5", status: "running", provider: "openai", labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", feature: "Card spacing", "vs.promise-ref": "proposal:prop-swarm" } } },
+          { kind: "worker", agentType: "implement", agent: { id: "b5", cwd: "/u/.vibesquad/worktrees/vibesquad/wt-6", status: "running", provider: "claude", labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", feature: "Keyboard nav", "vs.promise-ref": "proposal:prop-swarm" } } },
+          { kind: "worker", agentType: "implement", agent: { id: "b6", cwd: "/u/.vibesquad/worktrees/vibesquad/wt-7", status: "running", provider: "gemini", labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", feature: "Footer bar", "vs.promise-ref": "proposal:prop-swarm" } } },
+        ],
+      },
+    ]),
+  ];
+  const status = {
+    projects: { vibesquad: { waveNumber: 4 } },
+    work: [],
+    promises: [
+      { project: "vibesquad", lane: "ui", proposalId: "prop-swarm", title: "Umbrella swarm build", state: "awaiting-start", workIds: [] },
+    ],
+  };
+
+  const tl = buildFeatureTimeline({ status, projectId: "vibesquad", pending: [], views, now });
+  assert.equal(tl.shown.length, 6, `expected 6 feature rows, got ${tl.shown.map(r => r.name).join(", ")}`);
+  assert.equal(tl.counts.now, 6);
+  assert.equal(tl.approved.length, 0, "covered umbrella promise must not also appear in approved");
+  const header = tl.shown.find(r => r.name === "Header polish");
+  assert.ok(header);
+  assert.deepEqual([...header.agentIds].sort(), ["b1", "r1", "r2"]);
+});
+
+test("running feature is not frozen by an old recorded promise refusal, while a truly stopped feature still reads frozen", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 22, 0, 0);
+  const views = [
+    makeView([
+      {
+        id: "ui",
+        name: "UI",
+        members: [
+          { kind: "worker", agentType: "implement", agent: { id: "w-run", status: "running", provider: "claude", updatedAt: new Date(now - 60_000).toISOString(), labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", feature: "Feature-based Timeline", "vs.promise-ref": "proposal:prop-live" } } },
+          { kind: "worker", agentType: "implement", agent: { id: "w-other", status: "running", provider: "gemini", updatedAt: new Date(now - 60_000).toISOString(), labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", feature: "Different label", "vs.promise-ref": "proposal:prop-ref" } } },
+        ],
+      },
+    ]),
+  ];
+  const status = {
+    projects: { vibesquad: { waveNumber: 4 } },
+    promises: [
+      { project: "vibesquad", lane: "ui", proposalId: "prop-live", title: "Live timeline promise", state: "awaiting-start", workIds: [] },
+      { project: "vibesquad", lane: "ui", proposalId: "prop-ref", title: "Ref-matched promise", state: "awaiting-start", workIds: [] },
+    ],
+    work: [
+      {
+        workId: "wrk_old_102de1",
+        project: "vibesquad",
+        lane: "ui",
+        state: "parked",
+        promiseRef: null,
+        nextAction: "Feature-based Timeline (features and work state, lanes as plumbing) per Desk mock: old parked wave unit before promise approval",
+        parkedAt: new Date(now - 3600_000).toISOString(),
+        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: new Date(now - 3600_000).toISOString() },
+      },
+      {
+        workId: "w-old-ref",
+        project: "vibesquad",
+        lane: "ui",
+        state: "parked",
+        promiseRef: "proposal:prop-ref",
+        nextAction: "Old unauthorized wave unit",
+        parkedAt: new Date(now - 3600_000).toISOString(),
+        retired: { outcome: "needs-owner", reason: "PROMISE_STALE", ts: new Date(now - 3600_000).toISOString() },
+      },
+      {
+        workId: "w-truly-stopped",
+        project: "vibesquad",
+        lane: "ui",
+        state: "parked",
+        promiseRef: null,
+        nextAction: "Billing export",
+        parkedAt: new Date(now - 3600_000).toISOString(),
+        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: new Date(now - 3600_000).toISOString() },
+      },
+      {
+        workId: "w-retry-cap",
+        project: "vibesquad",
+        lane: "ui",
+        state: "parked",
+        promiseRef: null,
+        nextAction: "Feature-based Timeline retry cap",
+        parkedAt: new Date(now - 3600_000).toISOString(),
+        retired: { outcome: "needs-owner", reason: "RETRY_CAP", ts: new Date(now - 3600_000).toISOString() },
+      },
+    ],
+  };
+
+  const timing = buildFeatureTimelineTiming({ status, projectId: "vibesquad", pending: [], views, now });
+  const quietIds = timing.timeline.quiet.map(r => r.key);
+  assert.equal(quietIds.includes("work:wrk_old_102de1"), false, "old name-matched PROMISE_UNAUTHORIZED must not show frozen");
+  assert.equal(quietIds.includes("work:w-old-ref"), false, "old promiseRef-matched PROMISE_STALE must not show frozen");
+  assert.equal(quietIds.includes("work:w-truly-stopped"), true, "truly stopped feature must stay frozen");
+  assert.equal(quietIds.includes("work:w-retry-cap"), true, "non-promise refusal must stay frozen");
+  assert.deepEqual(timing.gaps.map(g => g.refId).sort(), ["work:w-retry-cap", "work:w-truly-stopped"]);
 });

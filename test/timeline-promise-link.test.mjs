@@ -73,7 +73,7 @@ test("hand-started workers on an awaiting-start promise give one running row and
   assert.equal(tl.counts.coming, 0);
 });
 
-test("two different labels.feature with one promise give one row", () => {
+test("two different explicit labels.feature with one shared promise keep their own rows and cover the promise", () => {
   const s = status({
     promises: [promise("prop-d56fb784", "Timeline like the picture, features instead of lanes")],
   });
@@ -88,9 +88,8 @@ test("two different labels.feature with one promise give one row", () => {
   ]);
 
   const tl = run(s, [v]);
-  assert.equal(tl.shown.length, 1);
-  assert.equal(tl.shown[0].key, "promise:prop-d56fb784");
-  assert.deepEqual(tl.shown[0].agentIds.sort(), ["w1", "w2"]);
+  assert.equal(tl.shown.length, 2);
+  assert.deepEqual(tl.shown.map(r => r.key).sort(), ["feat:feature alpha", "feat:feature beta"]);
   assert.equal(tl.approved.length, 0);
 });
 

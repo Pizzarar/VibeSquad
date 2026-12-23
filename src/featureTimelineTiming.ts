@@ -30,6 +30,37 @@ export const MIN_ESTIMATE_SAMPLES = 5;
 export const STALL_THRESHOLD_MS = BORING_NEEDS_YOU_STALL_SECONDS * 1_000;
 export const NO_GUESS_LABEL = "no guess yet";
 
+const PLAIN_CODE_REASON: Record<string, string> = {
+  PROMISE_UNAUTHORIZED: "Waiting for your OK before it can start",
+  PROMISE_STALE: "The plan changed after your OK and needs a fresh OK",
+  INTEGRATION_FOREIGN: "The shared branch moved outside this run",
+  STALE_BRANCH: "This branch fell behind and needs updating",
+  RETRY_CAP: "It failed too many times and was paused",
+  ORPHANED: "An older record was left behind and cleared out",
+  DIRTY_CHECKOUT: "There are unsaved changes in its folder",
+  NON_FF: "This branch needs to be brought up to date before merging",
+  RECEIPT_MISMATCH: "The build check does not match the latest code",
+  REVIEW_NOT_INDEPENDENT: "No separate reviewer was available",
+  OPEN_FINDINGS: "Review left items that still need fixing",
+  SPAWN_UNCONFIRMED: "The worker may not have started cleanly",
+};
+
+const RAW_REASON_CODE = /^([A-Z][A-Z0-9_]{2,})(?:\s*·\s*(.*))?$/;
+
+/** Plain owner-facing wording for a scheduler reason string/code (used by FeatureGantt only). */
+export function plainOwnerReason(raw: string | null | undefined, code?: string | null): string {
+  const c = clean(code);
+  if (c && PLAIN_CODE_REASON[c]) return PLAIN_CODE_REASON[c];
+  const text = clean(raw);
+  const m = RAW_REASON_CODE.exec(text);
+  if (m && (PLAIN_CODE_REASON[m[1]] || m[1].includes("_") || m[2] !== undefined)) {
+    if (PLAIN_CODE_REASON[m[1]]) return PLAIN_CODE_REASON[m[1]];
+    const tail = clean(m[2]);
+    return tail ? tail.charAt(0).toUpperCase() + tail.slice(1) : "Stopped without a plain explanation yet";
+  }
+  return text || "No active retry recorded.";
+}
+
 export type EstimateBucket = "under an hour" | "tonight" | "this week" | "longer than usual" | null;
 
 export type FeatureEstimate = {

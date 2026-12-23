@@ -11,6 +11,7 @@ import {
   HOUR_MS,
   joinProviderNames,
   NO_GUESS_LABEL,
+  plainOwnerReason,
   type FeatureAgentBadge,
   type FeatureRowTiming,
   type FeatureTimelineTiming,
@@ -663,8 +664,8 @@ export function FeatureGantt({
     if (plannedBlocked > 0) {
       return `${plannedBlocked} planned ${plannedBlocked === 1 ? "feature" : "features"} can't start until this is live.`;
     }
-    if (selected.ask?.text) return selected.ask.text;
-    if (selected.reason) return selected.reason;
+    if (selected.ask?.text) return plainOwnerReason(selected.ask.text);
+    if (selected.reason) return plainOwnerReason(selected.reason, selected.reasonCode);
     if (selected.next) return selected.next;
     return "";
   })();
@@ -968,12 +969,6 @@ export function FeatureGantt({
                         <dd>{joinProviderNames(selected.providers)}</dd>
                       </>
                     )}
-                    {selected.reasonCode && (
-                      <>
-                        <dt>Code</dt>
-                        <dd><code>{selected.reasonCode}</code></dd>
-                      </>
-                    )}
                     {selected.next && (
                       <>
                         <dt>Next</dt>
@@ -1009,7 +1004,7 @@ export function FeatureGantt({
                 <li key={gap.key} className="fg-gap-item">
                   <div className="fg-gap-copy">
                     <div className="fg-gap-title">{gap.title}</div>
-                    <div className="fg-gap-desc">{gap.description}</div>
+                    <div className="fg-gap-desc">{plainOwnerReason(gap.description)}</div>
                   </div>
                   <button type="button" className="mock-t" onClick={() => askForGap(gap)}>
                     {gap.actionLabel}

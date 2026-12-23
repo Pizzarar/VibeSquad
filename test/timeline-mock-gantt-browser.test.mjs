@@ -13,7 +13,8 @@ const skip = browserSkipReason({ pw, exe });
 
 const SHOTS = process.env.FG_SHOTS || "";
 const REF_IMG = "/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/pdfpages/p02-1920.png";
-const REAL_STATUS_PATH = path.join(process.env.HOME || "", ".cache/vs-test-tmp/tl/status-live-1222.json");
+const REAL_STATUS_PATH = path.join(process.env.HOME || "", ".cache/vs-test-tmp/tl/status-live.json");
+const REAL_ROSTER_PATH = path.join(process.env.HOME || "", ".cache/vs-test-tmp/tl/roster-live.json");
 const DIST_FONTS_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../dist/fonts");
 
 // Fixed demo clock: 2026-12-22 8:36 PM EST (same clock as target mock p02-1920.png).
@@ -269,6 +270,83 @@ function makeEmptyFixture() {
   };
 }
 
+function makeSwarmFixture(useSharedPromiseRef) {
+  const sharedRef = useSharedPromiseRef ? { "vs.promise-ref": "proposal:prop-swarm" } : {};
+  const lab = (lane, role, extra = {}) => ({ team: "vibesquad", lane, role, ...extra });
+  const wt = (u) => `/home/u/.vibesquad/worktrees/vibesquad/${u}`;
+  const teams = [
+    {
+      id: "vibesquad",
+      name: "VibeSquad",
+      lanes: [
+        { id: "hub", name: "Hub", hub: true },
+        { id: "ui", name: "UI" },
+        { id: "data", name: "Data" },
+        { id: "rel", name: "Release" },
+      ],
+    },
+  ];
+  const agents = [
+    { cwd: "/workspace/project", id: "rn-coord", provider: "gemini", title: "Coordinator", status: "idle", updatedAt: iso(DEMO_NOW - MIN), labels: lab("hub", "lead") },
+    // Builder 1 + 2 reviewers sharing the same feature ("Header polish")
+    { cwd: wt("swarm-header"), id: "rn-b1", provider: "claude", title: "Swarm1 · Header polish", status: "running", createdAt: iso(DEMO_NOW - 110 * MIN), updatedAt: iso(DEMO_NOW - MIN), lastActivityAt: iso(DEMO_NOW - MIN), labels: lab("ui", "worker", { profile: "Implement", feature: "Header polish", ...sharedRef }) },
+    { cwd: wt("swarm-header"), id: "rn-r1", provider: "gemini", title: "Rev1 · Header polish", status: "running", createdAt: iso(DEMO_NOW - 45 * MIN), updatedAt: iso(DEMO_NOW - MIN), lastActivityAt: iso(DEMO_NOW - MIN), labels: lab("ui", "worker", { profile: "Review", feature: "Header polish", ...sharedRef }) },
+    { cwd: wt("swarm-header"), id: "rn-r2", provider: "gemini", title: "Ux1 · Header polish", status: "running", createdAt: iso(DEMO_NOW - 30 * MIN), updatedAt: iso(DEMO_NOW - MIN), lastActivityAt: iso(DEMO_NOW - MIN), labels: lab("ui", "worker", { profile: "UX Review", feature: "Header polish", ...sharedRef }) },
+    // 5 more builders with 5 different labels.feature started at different times
+    { cwd: wt("swarm-filter"), id: "rn-b2", provider: "claude", title: "Swarm2 · Filter bar", status: "running", createdAt: iso(DEMO_NOW - 95 * MIN), updatedAt: iso(DEMO_NOW - 2 * MIN), lastActivityAt: iso(DEMO_NOW - 2 * MIN), labels: lab("ui", "worker", { profile: "Implement", feature: "Filter bar", ...sharedRef }) },
+    { cwd: wt("swarm-empty"), id: "rn-b3", provider: "grok", title: "Swarm3 · Empty states", status: "running", createdAt: iso(DEMO_NOW - 78 * MIN), updatedAt: iso(DEMO_NOW - 2 * MIN), lastActivityAt: iso(DEMO_NOW - 2 * MIN), labels: lab("ui", "worker", { profile: "Implement", feature: "Empty states", ...sharedRef }) },
+    { cwd: wt("swarm-cards"), id: "rn-b4", provider: "openai", title: "Swarm4 · Card spacing", status: "running", createdAt: iso(DEMO_NOW - 62 * MIN), updatedAt: iso(DEMO_NOW - 3 * MIN), lastActivityAt: iso(DEMO_NOW - 3 * MIN), labels: lab("data", "worker", { profile: "Implement", feature: "Card spacing", ...sharedRef }) },
+    { cwd: wt("swarm-keys"), id: "rn-b5", provider: "claude", title: "Swarm5 · Keyboard nav", status: "running", createdAt: iso(DEMO_NOW - 48 * MIN), updatedAt: iso(DEMO_NOW - 2 * MIN), lastActivityAt: iso(DEMO_NOW - 2 * MIN), labels: lab("data", "worker", { profile: "Implement", feature: "Keyboard nav", ...sharedRef }) },
+    { cwd: wt("swarm-footer"), id: "rn-b6", provider: "gemini", title: "Swarm6 · Footer actions", status: "running", createdAt: iso(DEMO_NOW - 25 * MIN), updatedAt: iso(DEMO_NOW - MIN), lastActivityAt: iso(DEMO_NOW - MIN), labels: lab("rel", "worker", { profile: "Implement", feature: "Footer actions", ...sharedRef }) },
+  ];
+  const doneEnd = etWallTimeToUtcMs(2026, 12, 22, 19, 10, 0);
+  const doneStart = etWallTimeToUtcMs(2026, 12, 22, 17, 45, 0);
+  const work = [
+    {
+      workId: "w-swarm-done",
+      project: "vibesquad",
+      lane: "ui",
+      state: "done",
+      kind: "ui-quick",
+      nextAction: "Token cleanup",
+      dispatch: { attempts: [{ ts: iso(doneStart) }] },
+      publish: { state: "published", finishedAt: iso(doneEnd) },
+    },
+    {
+      workId: "w-swarm-frozen",
+      project: "vibesquad",
+      lane: "rel",
+      state: "parked",
+      kind: "ui-quick",
+      nextAction: "Release signing pass",
+      parkedAt: iso(DEMO_NOW - 50 * MIN),
+      updatedAt: iso(DEMO_NOW - 50 * MIN),
+      retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: iso(DEMO_NOW - 50 * MIN) },
+    },
+  ];
+  const laneNext = {
+    "vibesquad/ui": [
+      { id: "u-swarm-p1", goal: "Compact mobile layout", status: "todo", dependsOn: ["feat:header polish"] },
+      { id: "u-swarm-p2", goal: "Theme toggle animation", status: "todo", dependsOn: ["feat:header polish"] },
+      { id: "u-swarm-p3", goal: "Export snapshot image", status: "todo", dependsOn: ["feat:header polish"] },
+    ],
+  };
+  const promises = useSharedPromiseRef
+    ? [{ project: "vibesquad", lane: "ui", proposalId: "prop-swarm", title: "Whole swarm build umbrella", state: "awaiting-start", workIds: [] }]
+    : [];
+  // History gives exact writerStartAt for the 6 moving features (matching their staggered starts).
+  const historyUnits = [
+    { unit: "w-swarm-done", feature: "Token cleanup", kind: "ui-quick", writerStartAt: doneStart, lastEventAt: doneEnd, landedAt: doneEnd, landedSha: "swd001" },
+    { unit: "sw-h1", feature: "Header polish", kind: "ui-quick", writerStartAt: DEMO_NOW - 110 * MIN, lastEventAt: DEMO_NOW - MIN, landedAt: null, landedSha: null },
+    { unit: "sw-h2", feature: "Filter bar", kind: "ui-quick", writerStartAt: DEMO_NOW - 95 * MIN, lastEventAt: DEMO_NOW - 2 * MIN, landedAt: null, landedSha: null },
+    { unit: "sw-h3", feature: "Empty states", kind: "ui-quick", writerStartAt: DEMO_NOW - 78 * MIN, lastEventAt: DEMO_NOW - 2 * MIN, landedAt: null, landedSha: null },
+    { unit: "sw-h4", feature: "Card spacing", kind: "ui-quick", writerStartAt: DEMO_NOW - 62 * MIN, lastEventAt: DEMO_NOW - 3 * MIN, landedAt: null, landedSha: null },
+    { unit: "sw-h5", feature: "Keyboard nav", kind: "ui-quick", writerStartAt: DEMO_NOW - 48 * MIN, lastEventAt: DEMO_NOW - 2 * MIN, landedAt: null, landedSha: null },
+    { unit: "sw-h6", feature: "Footer actions", kind: "ui-quick", writerStartAt: DEMO_NOW - 25 * MIN, lastEventAt: DEMO_NOW - MIN, landedAt: null, landedSha: null },
+  ];
+  return { teams, agents, work, laneNext, promises, proposals: [], hits: [], inbox: [], history: { generatedAt: DEMO_NOW, units: historyUnits } };
+}
+
 function writeSideBySidePng(leftPath, rightPath, outPath) {
   const left = PNG.sync.read(fs.readFileSync(leftPath));
   const right = PNG.sync.read(fs.readFileSync(rightPath));
@@ -312,6 +390,7 @@ async function openFixturePage(t, fixture, opts, body) {
     height = 1040,
     reducedMotion = "reduce",
     freezeNow = true,
+    nowMs = DEMO_NOW,
     shot = "",
   } = opts;
 
@@ -320,7 +399,7 @@ async function openFixturePage(t, fixture, opts, body) {
   let inboxState = fixture.inbox.map(c => ({ ...c }));
 
   const clockPatch = freezeNow
-    ? `const __origNow = Date.now.bind(Date); const __OrigDate = Date; const __fixed = ${DEMO_NOW};
+    ? `const __origNow = Date.now.bind(Date); const __OrigDate = Date; const __fixed = ${nowMs};
        class FixedDate extends __OrigDate { constructor(...a) { if (a.length === 0) super(__fixed); else super(...a); } static now() { return __fixed; } }
        window.Date = FixedDate;`
     : "";
@@ -692,17 +771,13 @@ test("B2 final-mock Gantt: Working pill shows ONLY when elapsed > median (never 
   });
 });
 
-test("B2 final-mock Gantt: real status-live-1222.json renders cleanly without overflow", { skip: skip || !fs.existsSync(REAL_STATUS_PATH), timeout: 90_000 }, async t => {
+test("B2 final-mock Gantt: real status-live.json + roster-live.json render cleanly without overflow or raw codes", { skip: skip || !fs.existsSync(REAL_STATUS_PATH) || !fs.existsSync(REAL_ROSTER_PATH), timeout: 90_000 }, async t => {
   const realStatus = JSON.parse(fs.readFileSync(REAL_STATUS_PATH, "utf8"));
-  const laneIds = [...new Set([
-    "hub",
-    ...(realStatus.work ?? []).map(w => w.lane).filter(Boolean),
-    ...(realStatus.promises ?? []).map(p => p.lane).filter(Boolean),
-    ...Object.keys(realStatus.laneNext ?? {}).map(k => k.split("/")[1]).filter(Boolean),
-  ])];
+  const realRoster = JSON.parse(fs.readFileSync(REAL_ROSTER_PATH, "utf8"));
+  const nowMs = Date.parse(realRoster.capturedAt);
   const fixture = {
-    teams: [{ id: "vibesquad", name: "VibeSquad", lanes: laneIds.map(id => ({ id, name: id, hub: id === "hub" })) }],
-    agents: [{ cwd: "/workspace/project", id: "rn-overlord", provider: "gemini", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } }],
+    teams: [realRoster.team],
+    agents: realRoster.agents ?? [],
     work: realStatus.work ?? [],
     laneNext: realStatus.laneNext ?? {},
     promises: realStatus.promises ?? [],
@@ -712,10 +787,14 @@ test("B2 final-mock Gantt: real status-live-1222.json renders cleanly without ov
     history: realStatus.history ?? null,
   };
   const shot = SHOTS ? path.join(SHOTS, "gantt-real-1920.png") : "";
-  await openFixturePage(t, fixture, { width: 1920, height: 1040, freezeNow: false, shot }, async ({ page }) => {
+  await openFixturePage(t, fixture, { width: 1920, height: 1040, freezeNow: true, nowMs, shot }, async ({ page }) => {
     const gantt = page.getByTestId("feature-gantt");
     const rowCount = await gantt.getByTestId("fg-row").count();
     assert.ok(rowCount >= 10, `expected real data rows, got ${rowCount}`);
+    const movingCount = Number((await gantt.getByTestId("fg-kpi-moving").locator(".fg-kpi-num").innerText()).trim());
+    assert.ok(movingCount >= 1, `expected live running workers to show moving rows, got ${movingCount}`);
+    const missingText = await gantt.getByTestId("fg-missing").innerText();
+    assert.doesNotMatch(missingText, /PROMISE_UNAUTHORIZED|PROMISE_STALE/, "What looks missing must not show raw codes");
     const overflow = await page.evaluate(() => {
       const scroll = document.querySelector(".fg-chart-scroll");
       const finishedStubs = [...document.querySelectorAll('.fg-bar-stub[data-cat="finished"]')].map(el => getComputedStyle(el).backgroundImage);
@@ -733,6 +812,52 @@ test("B2 final-mock Gantt: real status-live-1222.json renders cleanly without ov
     assert.deepEqual(labelCheck, [], `real data label overlap issues: ${JSON.stringify(labelCheck)}`);
   });
 });
+
+for (const useSharedPromiseRef of [false, true]) {
+  test(`B2 final-mock Gantt: swarm fixture (${useSharedPromiseRef ? "shared vs.promise-ref" : "no vs.promise-ref"}) keeps one row per feature, counts, mascots, connectors, plain words`, { skip, timeout: 90_000 }, async t => {
+    const swarm = makeSwarmFixture(useSharedPromiseRef);
+    const shot = useSharedPromiseRef && SHOTS ? path.join(SHOTS, "gantt-swarm-1920.png") : "";
+    await openFixturePage(t, swarm, { width: 1920, height: 1040, shot }, async ({ page }) => {
+      const gantt = page.getByTestId("feature-gantt");
+      assert.equal((await gantt.getByTestId("fg-kpi-moving").locator(".fg-kpi-num").innerText()).trim(), "6");
+      assert.equal((await gantt.getByTestId("fg-kpi-frozen").locator(".fg-kpi-num").innerText()).trim(), "1");
+      assert.equal((await gantt.getByTestId("fg-kpi-waiting").locator(".fg-kpi-num").innerText()).trim(), "0");
+      assert.equal((await gantt.getByTestId("fg-kpi-planned").locator(".fg-kpi-num").innerText()).trim(), "3");
+      assert.equal((await gantt.getByTestId("fg-kpi-finished").locator(".fg-kpi-num").innerText()).trim(), "1");
+
+      const rows = gantt.getByTestId("fg-row");
+      assert.equal(await rows.count(), 11, "1 finished + 6 moving + 3 planned + 1 frozen");
+      const headerRow = gantt.locator('[data-feature="feat:header polish"]');
+      assert.equal(await headerRow.count(), 1, "Header polish row exists once");
+      assert.equal(await headerRow.locator(".fg-mascot").count(), 3, "builder + 2 reviewers on same row");
+      assert.equal(await gantt.locator('[data-testid="fg-deps-svg"] path').count(), 3, "3 planned dependency connectors");
+
+      // All moving rows visible without scrolling at 1920x1040
+      const hiddenMoving = await page.evaluate(() => {
+        const scroll = document.querySelector(".fg-chart-scroll");
+        if (!scroll) return ["missing scroll"];
+        const sRect = scroll.getBoundingClientRect();
+        const clipped = [];
+        for (const row of document.querySelectorAll('.fg-row[data-cat="moving"]')) {
+          const r = row.getBoundingClientRect();
+          if (r.top < sRect.top - 1 || r.bottom > sRect.bottom + 1) {
+            clipped.push(row.getAttribute("data-feature"));
+          }
+        }
+        return clipped;
+      });
+      assert.deepEqual(hiddenMoving, [], `moving rows must be visible without scrolling at 1920x1040: ${JSON.stringify(hiddenMoving)}`);
+
+      // Plain words only under What looks missing
+      const missingText = await gantt.getByTestId("fg-missing").innerText();
+      assert.match(missingText, /Waiting for your OK before it can start/);
+      assert.doesNotMatch(missingText, /PROMISE_UNAUTHORIZED/);
+
+      const labelCheck = await checkLabelsAndOverlap(page);
+      assert.deepEqual(labelCheck, [], `swarm label overlap issues: ${JSON.stringify(labelCheck)}`);
+    });
+  });
+}
 
 test("B2 final-mock Gantt: sparse real-world data shows stub bar, no guess yet, 0 dep lines, quiet empty sections", { skip, timeout: 90_000 }, async t => {
   const sparse = makeSparseFixture();

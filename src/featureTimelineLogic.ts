@@ -339,6 +339,14 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   const featureOf = (m: Member) => low(clean(labelsOf(m.agent).feature).replace(/\s+/g, " "));
   const isWriter = (m: Member) => m.kind === "worker" && workerWrites(clean(labelsOf(m.agent).profile), m.agentType);
   const wtOf = (m: Member) => { const wt = managedWorktree(m.agent.cwd); return wt && sameStr(wt.project, projectId) ? wt : null; };
+  /** True when a worker's labels.feature is empty, the promise is untitled, or the feature matches the promise title (or its leading phrase). */
+  const featMatchesPromise = (feat: string, p: PromiseEntry): boolean => {
+    if (!feat) return true;
+    const pt = norm(clean(p.title));
+    if (!pt) return true;
+    const fn = norm(feat);
+    return !fn || fn === pt || pt.startsWith(`${fn} `);
+  };
   const promiseKeyOf = (proposalId: string): string => {
     const id = low(clean(proposalId));
     const existing = accs.get(`work:promise:${id}`) ?? [...accs.values()].find(a => a.ids.has(`promise:${id}`));
@@ -353,12 +361,17 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const pp = proposalTitleById(p.proposalId);
     if (pp) a.cands.push({ rank: "proposal", text: pp });
   };
-  /** The row an agent names by itself: a work item that lists it, vs.promise-ref matching a project promise, a recorded unit, or labels.feature. */
+  /** The row an agent names by itself: a work item that lists it, vs.promise-ref matching a project promise (unless an explicit differing labels.feature claims its own row), a recorded unit, or labels.feature. */
   const ownTarget = (m: Member & { lane: string }): string | null => {
     const named = workKeyOfAgent.get(m.agent.id);
     if (named) return named;
+    const feat = featureOf(m);
     const p = promiseOfAgent(m);
-    if (p) return promiseKeyOf(p.proposalId);
+    if (p) {
+      if (isWriter(m) && !featMatchesPromise(feat, p)) return `feat:${feat}`;
+      if (!isWriter(m) && !featMatchesPromise(feat, p)) return null;
+      return promiseKeyOf(p.proposalId);
+    }
     const wt = wtOf(m);
     for (const unit of [low(clean(labelsOf(m.agent).unit)), wt ? wt.unit : ""]) {
       if (!unit) continue;
@@ -366,26 +379,41 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       if (workId && accs.has(`work:${workId}`)) return `work:${workId}`;
       if (units.has(unit) || [...accs.values()].some(a => a.ids.has(unit))) return [...accs.values()].find(a => a.ids.has(unit))?.key ?? `unit:${unit}`;
     }
-    const feat = featureOf(m);
     return feat ? `feat:${feat}` : null;
   };
-  // A managed worktree's writers' rows. A reviewer or helper with no row of its own joins its writer's row when the worktree's writers
-  // all name one row; writers on different rows (two features in one worktree), or any writer there that names no row, leave it on its
-  // own worktree row rather than guess (Desk188 low: the unnamed writer may be the one it reviews).
+  // A managed worktree's writers' rows and explicit feature rows. A reviewer or helper joins its writer's row when the feature or worktree
+  // writers all name one row; writers on different rows leave it on its own worktree/promise row rather than guess.
   const writerRowsOfWt = new Map<string, Set<string>>();
   const unnamedWritersOfWt = new Map<string, number>();
+  const writerRowsByFeature = new Map<string, Set<string>>();
   for (const m of roster) {
-    const wt = wtOf(m);
-    if (!wt || !isWriter(m)) continue;
+    if (!isWriter(m)) continue;
     const key = ownTarget(m);
+    const feat = featureOf(m);
+    if (key && feat) {
+      const fset = writerRowsByFeature.get(feat) ?? new Set<string>();
+      fset.add(key);
+      writerRowsByFeature.set(feat, fset);
+    }
+    const wt = wtOf(m);
+    if (!wt) continue;
     if (key) { const set = writerRowsOfWt.get(wt.unit) ?? new Set<string>(); set.add(key); writerRowsOfWt.set(wt.unit, set); }
     else unnamedWritersOfWt.set(wt.unit, (unnamedWritersOfWt.get(wt.unit) ?? 0) + 1);
   }
   const targetOf = (m: Member & { lane: string }): string => {
+    const feat = featureOf(m);
+    if (!isWriter(m) && feat) {
+      const named = workKeyOfAgent.get(m.agent.id);
+      if (named) return named;
+      const byFeat = writerRowsByFeature.get(feat);
+      if (byFeat?.size === 1) return [...byFeat][0];
+    }
     const own = ownTarget(m);
     if (own) return own;
     const wt = wtOf(m);
     if (wt) { const rows = writerRowsOfWt.get(wt.unit); return rows?.size === 1 && !unnamedWritersOfWt.get(wt.unit) ? [...rows][0] : `wt:${wt.project}/${wt.unit}`; }
+    const p = promiseOfAgent(m);
+    if (p) return promiseKeyOf(p.proposalId);
     const other = managedWorktree(m.agent.cwd);
     if (other) return `wt:${other.project}/${other.unit}`;
     return `lane:${low(m.lane)}`;
@@ -417,6 +445,8 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   const workers = roster.filter(m => m.kind === "worker");
   const chat = roster.filter(m => m.kind !== "worker");
   const idlePromiseWorkers: { m: Member & { lane: string }; p: PromiseEntry }[] = [];
+  const coveredPromiseIds = new Set<string>();
+  const runningPromiseIds = new Set<string>();
   for (const m of workers) {
     const st = stateOf(m);
     if (st.state === "idle") {
@@ -431,9 +461,12 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const a = accs.get(key) ?? acc(key, m.lane);
     // A freshly created unit/wt/lane row gets its lane; a joined row keeps the first lane plus this one.
     if (m.lane) acc(a.key, m.lane);
-    if (!workKeyOfAgent.get(m.agent.id)) {
-      const p = promiseOfAgent(m);
-      if (p && a.key === promiseKeyOf(p.proposalId)) seedPromise(a, p);
+    const p = !workKeyOfAgent.get(m.agent.id) ? promiseOfAgent(m) : undefined;
+    if (p) {
+      const pid = low(clean(p.proposalId));
+      coveredPromiseIds.add(`promise:${pid}`);
+      if (st.state === "running") runningPromiseIds.add(pid);
+      if (a.key === promiseKeyOf(p.proposalId)) seedPromise(a, p);
     }
     absorb(a, m, st);
   }
@@ -500,7 +533,22 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       hasOneTapAction: errors.length > 0, id: a.key,
     } as FeatureRow & { _lane: string });
   }
-  const folded = foldQuiet(rows as unknown as (FeatureRow & { id: string; state: WorkState; hasOneTapAction: boolean; _lane: string })[]);
+  // An old recorded promise-authorization refusal (PROMISE_UNAUTHORIZED / PROMISE_STALE) must not read as frozen once a worker is
+  // running for that feature or promise. Truly stopped features and non-promise refusals stay untouched.
+  const PROMISE_REFUSAL_CODES = new Set(["PROMISE_UNAUTHORIZED", "PROMISE_STALE"]);
+  const runningNames = new Set(rows.filter(r => r.state === "running").map(r => norm(r.name)));
+  for (const r of rows) {
+    if (r.state === "running" && r.key.startsWith("promise:")) runningPromiseIds.add(low(r.key.slice(8)));
+  }
+  const activeRows = rows.filter(r => {
+    if (!r.stopped || r.state !== "errored" || !r.reasonCode || !PROMISE_REFUSAL_CODES.has(r.reasonCode)) return true;
+    const wRef = r.key.startsWith("work:") ? low(clean(workById.get(r.key.slice(5))?.promiseRef).replace(/^proposal:/i, "")) : "";
+    if (wRef && runningPromiseIds.has(wRef)) return false;
+    if (runningNames.has(norm(r.name))) return false;
+    return true;
+  });
+
+  const folded = foldQuiet(activeRows as unknown as (FeatureRow & { id: string; state: WorkState; hasOneTapAction: boolean; _lane: string })[]);
   const strip = ({ _lane, id: _id, hasOneTapAction: _h, ...row }: any): FeatureRow => row;
   // Shown: needs-owner, running, errored with a dismiss. foldQuiet also shows "unknown"; this feed never produces it.
   // foldQuiet ranks errored-with-action above running; the owner's order is needs-owner, running, errored (stable inside each).
@@ -513,8 +561,8 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   const recorded = [...track.slots.map(s => s.key), ...Object.entries(status?.laneNext ?? {}).flatMap(([k, list]) => (list ?? []).map(u => `next:${low(k.slice(prefix.length))}:${u?.id}`))];
   const order = new Map(recorded.map((k, i) => [k, i]));
   const rank = { promise: 0, work: 1, proposal: 2, laneNext: 3 } as const;
-  const rowNames = new Set(rows.map(r => `${low(r._lane)}|${norm(r.name)}`));
-  const featureIds = new Set([...accs.values()].filter(a => a.states.length > 0).flatMap(a => [...a.ids]));
+  const rowNames = new Set(activeRows.map(r => `${low(r._lane)}|${norm(r.name)}`));
+  const featureIds = new Set([...[...accs.values()].filter(a => a.states.length > 0).flatMap(a => [...a.ids]), ...coveredPromiseIds]);
   const comingItems = board.lanes.filter(l => !l.hidden).flatMap(l => l.coming)
     .filter(i => i.source !== "work" || ["queued", "evidence-ready"].includes(workById.get(i.workId ?? "")?.state ?? ""))
     .sort((a, b) => rank[a.source as keyof typeof rank] - rank[b.source as keyof typeof rank] || (order.get(a.key) ?? 1e9) - (order.get(b.key) ?? 1e9));
