@@ -11,7 +11,7 @@ import { openDarkroom } from "./darkroomNavigation";
 import { clampCtxMenu, rootZoom } from "./pinMenuPlace";
 import { isStorybookMissing, openStorybook, useStorybookProbes } from "./StorybookView";
 import { paletteWindow } from "./paletteWindow";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { LaneStageBadges, useLaneStages } from "./LaneStageBadges";
 import { runnerFetchTimeline } from "./runnerBridge";
 import { DEMO } from "./demoFlag";
@@ -217,6 +217,8 @@ function hoverFocus(btn: HTMLButtonElement, disabled?: boolean) {
   btn.focus({ preventScroll: true });
 }
 
+const CTX_MENU_GAP = 4;
+
 function ContextMenuHost() {
   const s = useSyncExternalStore(
     (l) => (ctxListeners.add(l), () => void ctxListeners.delete(l)),
@@ -390,18 +392,25 @@ function ContextMenuHost() {
       window.removeEventListener("keydown", onKey);
     };
   }, [s]);
-  // The menu's real size in zoomed CSS px. The guess below only places the first, never painted, frame.
+  // The menu's real size in zoomed CSS px, plus a gap to the window edge. The guess below only places the first, never painted, frame.
   const menuRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState<{ w: number; h: number } | null>(null);
   useLayoutEffect(() => {
     const box = menuRef.current?.getBoundingClientRect();
     const zoom = rootZoom();
-    setSize(box ? { w: box.width / zoom, h: box.height / zoom } : null);
+    setSize(box ? { w: box.width / zoom + CTX_MENU_GAP, h: box.height / zoom + CTX_MENU_GAP } : null);
   }, [s]);
   if (!s) return null;
   const pos = clampCtxMenu(s.x, s.y, size ?? { w: 250, h: 40 * s.items.length + 12 }, { w: window.innerWidth, h: window.innerHeight }, rootZoom());
+  // Its natural width even beside the right edge (long folder names would wrap there); it scrolls only when taller than the window.
+  const viewHeight = window.innerHeight / rootZoom();
+  const fit: CSSProperties = {
+    width: "max-content",
+    maxWidth: window.innerWidth / rootZoom() - 2 * CTX_MENU_GAP,
+    ...(size && size.h + CTX_MENU_GAP > viewHeight && { maxHeight: viewHeight - 2 * CTX_MENU_GAP, overflowY: "auto" }),
+  };
   return (
-    <div ref={menuRef} className="ctx-menu" data-testid="custom-context-menu" role="menu" style={pos} onContextMenu={(e) => e.preventDefault()}>
+    <div ref={menuRef} className="ctx-menu" data-testid="custom-context-menu" role="menu" style={{ ...pos, ...fit }} onContextMenu={(e) => e.preventDefault()}>
       {s.items.map((it) => (
         <button
           key={it.label}

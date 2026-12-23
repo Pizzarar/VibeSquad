@@ -627,6 +627,34 @@ test("Home final-mock: a plan waiting for the owner's OK shows on its project an
   });
 });
 
+test("Home final-mock: the project menu stays inside the window from any card, with long folder names and with the page zoomed", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [...makeRoutes(), ["**/api/teams", route => route.fulfill({ json: { ...SYNTHETIC_TEAMS, folders: Array.from({ length: 12 }, (_, i) => ({ name: `Quiet experiments we may still come back to ${i + 1}` })) } })]],
+      url: baseUrl + "/?view=home",
+      contextOptions: { viewport: { width: 760, height: 560 }, colorScheme: "dark" },
+      initScript: skinInit("dark"),
+      defaultTimeout: 10_000,
+    });
+    await page.getByTestId("home-project-alpha").waitFor();
+    for (const zoom of ["1", "1.25"]) {
+      await page.evaluate(z => { document.documentElement.style.zoom = z; }, zoom);
+      for (const id of ["alpha", "beta", "gamma"]) {
+        const trigger = page.getByTestId(`home-project-${id}`).locator('.home-mock-icon-btn[aria-haspopup="menu"]');
+        // Put the button at the bottom of the window, where a menu opening downward has the least room.
+        await trigger.evaluate(el => el.scrollIntoView({ block: "end" }));
+        await trigger.click();
+        const menu = page.getByTestId("custom-context-menu");
+        await menu.waitFor();
+        const box = await menu.evaluate(el => { const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: innerWidth, h: innerHeight }; });
+        assert.ok(box.left >= 0 && box.top >= 0 && box.right <= box.w + 0.5 && box.bottom <= box.h + 0.5, `${id} at zoom ${zoom}: ${JSON.stringify(box)}`);
+        await page.keyboard.press("Escape");
+        await menu.waitFor({ state: "detached" });
+      }
+    }
+  });
+});
+
 test("Home final-mock: a failed plans feed says so, keeps the page, and Retry recovers", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     let failing = true;
