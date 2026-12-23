@@ -52,7 +52,7 @@ const exe = findBrowser();
 async function openChat(t, fn, { viewport = { width: 1280, height: 800 }, readStatus = 200, addDocStatus = 200, rooms = ROOMS, toolRow = false, addDocDelayMs = 0, roomGetDelayMs = 0 } = {}) {
   const unavailable = browserSkipReason({ pw, exe });
   if (unavailable) return t.skip(unavailable);
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const state = { toolRows: toolRow ? (Array.isArray(toolRow) ? [...toolRow] : [DOC_PATH]) : [], reads: [], resolves: [], resolveDone: [], guards: [], addDocs: [], rounds: [], posts: [], listQueries: [], errors: [], other: [], readStatus, addDocStatus, addDocDelayMs, roomGetDelayMs };
     const { page } = await openPage({
       url: null,
@@ -158,7 +158,7 @@ async function attachFromLink(page, menu, link) {
 }
 const hidePane = (page) => page.addStyleTag({ content: ".timeline-col { display: none !important; }", });
 
-test("v2-2: regrouping tool rows keeps the dialog, its error and retry; focus returns to the same pane, not <body>", { timeout: 120_000 }, async (t) => {
+test("v2-2: regrouping tool rows keeps the dialog, its error and retry; focus returns to the same pane, not <body>", async (t) => {
   await openChat(t, async ({ page, timeline, menu, state }) => {
     const link = timeline.getByTestId("tl-tool-row").first().locator(".bt-target .tl-file-link").first();
     await link.waitFor();
@@ -185,7 +185,7 @@ test("v2-2: regrouping tool rows keeps the dialog, its error and retry; focus re
   }, { toolRow: ["docs/tool-only.md"], addDocDelayMs: 800, addDocStatus: 400 });
 });
 
-test("v2-3: focus returns to the invoking link after Escape", { timeout: 120_000 }, async (t) => {
+test("v2-3: focus returns to the invoking link after Escape", async (t) => {
   await openChat(t, async ({ page, menu, docLink }) => {
     await docLink.focus();
     await page.keyboard.press("ContextMenu");
@@ -198,7 +198,7 @@ test("v2-3: focus returns to the invoking link after Escape", { timeout: 120_000
   });
 });
 
-test("v2-4: hiding the pane (CSS, still mounted) closes an open menu and an open dialog; nothing is read or written", { timeout: 120_000 }, async (t) => {
+test("v2-4: hiding the pane (CSS, still mounted) closes an open menu and an open dialog; nothing is read or written", async (t) => {
   await openChat(t, async ({ page, menu, docLink, state }) => {
     await docLink.click({ button: "right" });
     await menu.waitFor();
@@ -218,7 +218,7 @@ test("v2-4: hiding the pane (CSS, still mounted) closes an open menu and an open
   });
 });
 
-test("v2-5: a pending Attach whose pane is hidden during the room GET never posts", { timeout: 120_000 }, async (t) => {
+test("v2-5: a pending Attach whose pane is hidden during the room GET never posts", async (t) => {
   await openChat(t, async ({ page, menu, docLink, state }) => {
     await attachFromLink(page, menu, docLink);
     const dialog = dialogOf(page);
@@ -231,7 +231,7 @@ test("v2-5: a pending Attach whose pane is hidden during the room GET never post
   }, { roomGetDelayMs: 700 });
 });
 
-test("v2-6: a structured tool path with trailing whitespace downloads that exact file name", { timeout: 120_000 }, async (t) => {
+test("v2-6: a structured tool path with trailing whitespace downloads that exact file name", async (t) => {
   await openChat(t, async ({ page, timeline, menu, state }) => {
     const link = timeline.getByTestId("tl-tool-row").first().locator(".bt-target .tl-file-link").first();
     await link.waitFor();
@@ -246,7 +246,7 @@ test("v2-6: a structured tool path with trailing whitespace downloads that exact
   }, { toolRow: [CWD + "/docs/notes.md "] });
 });
 
-test("r2-4: after a collapsed regroup focus lands on THAT row's group control, not a duplicate link elsewhere", { timeout: 120_000 }, async (t) => {
+test("r2-4: after a collapsed regroup focus lands on THAT row's group control, not a duplicate link elsewhere", async (t) => {
   await openChat(t, async ({ page, timeline, menu, state }) => {
     // The tool row and the assistant message both link docs/example.md: a pane-wide path query would pick the assistant link.
     const link = timeline.getByTestId("tl-tool-row").first().locator(".bt-target .tl-file-link").first();
@@ -267,7 +267,7 @@ test("r2-4: after a collapsed regroup focus lands on THAT row's group control, n
   }, { toolRow: [DOC_PATH] });
 });
 
-test("r2-4: after the source pane is torn down focus goes to the active chat navigation control, not <body>", { timeout: 120_000 }, async (t) => {
+test("r2-4: after the source pane is torn down focus goes to the active chat navigation control, not <body>", async (t) => {
   await openChat(t, async ({ page, timeline, menu }) => {
     const link = timeline.getByTestId("tl-tool-row").first().locator(".bt-target .tl-file-link").first();
     await link.waitFor();
@@ -298,7 +298,7 @@ async function settled(page, state, names, sibling) {
 const captureDock = (page) => page.evaluate(() => { window.__dock = []; window.addEventListener("vs:open-right-dock", (e) => window.__dock.push(e.detail)); });
 const dockEvents = (page) => page.evaluate(() => window.__dock);
 
-test("r4-1: a resolved prose bare name whose parent holds a POSIX backslash gets no link (no rewritten file)", { timeout: 120_000 }, async (t) => {
+test("r4-1: a resolved prose bare name whose parent holds a POSIX backslash gets no link (no rewritten file)", async (t) => {
   extraText = "See Guide.md for details, then `Zed.md`.";
   resolveHits = { "Guide.md": "docs\\notes/Guide.md", "Zed.md": "docs/z/Zed.md" };
   try {
@@ -310,7 +310,7 @@ test("r4-1: a resolved prose bare name whose parent holds a POSIX backslash gets
   } finally { extraText = ""; resolveHits = {}; }
 });
 
-test("r4-1b: a resolved prose bare name with a clean path still links, click reads the literal path", { timeout: 120_000 }, async (t) => {
+test("r4-1b: a resolved prose bare name with a clean path still links, click reads the literal path", async (t) => {
   extraText = "See Guide.md for details.";
   resolveHits = { "Guide.md": "docs/notes/Guide.md" };
   try {
@@ -328,7 +328,7 @@ test("r4-1b: a resolved prose bare name with a clean path still links, click rea
   } finally { extraText = ""; resolveHits = {}; }
 });
 
-test("r4-2: an explicit sibling-worktree absolute inline-code path stays click-only (no actions) and dispatches path + line", { timeout: 120_000 }, async (t) => {
+test("r4-2: an explicit sibling-worktree absolute inline-code path stays click-only (no actions) and dispatches path + line", async (t) => {
   extraText = "Sibling: `/workspace/project/worktrees/repo/unit/docs/readme.md:3` here.";
   try {
     await openChat(t, async ({ page, timeline, menu, state }) => {
@@ -357,7 +357,7 @@ test("r4-2: an explicit sibling-worktree absolute inline-code path stays click-o
   } finally { extraText = ""; }
 });
 
-test("r5-1: explicit POSIX `.\\Guide.md` / `./Guide.md` never become a bare-name lookup of a different indexed Guide.md", { timeout: 120_000 }, async (t) => {
+test("r5-1: explicit POSIX `.\\Guide.md` / `./Guide.md` never become a bare-name lookup of a different indexed Guide.md", async (t) => {
   extraText = "Back: `.\\Guide.md` and dot: `./Guide.md` and `Guide.md` end.";
   resolveHits = { "Guide.md": "docs/notes/Guide.md" };
   try {
@@ -382,7 +382,7 @@ test("r5-1: explicit POSIX `.\\Guide.md` / `./Guide.md` never become a bare-name
 });
 
 // r6: every spelling the syntax parser would normalise stays out of the bare-name lookup (see the unit table in literal-path.test.mjs).
-test("r6-1: inline-code tokens the parser would normalise never look up or open the indexed Guide.md; legit bare names do", { timeout: 120_000 }, async (t) => {
+test("r6-1: inline-code tokens the parser would normalise never look up or open the indexed Guide.md; legit bare names do", async (t) => {
   const bad = [" Guide.md ", "Guide.md ", " Guide.md", "Guide .md", "\tGuide.md", "\u00a0Guide.md", "Guide.md.", "Guide.md,", "Guide.md/", "../Guide.md", "docs\\Guide.md", " Guide.md:3 "];
   extraText = bad.map((b) => `\`${b}\``).join(" ") + " ok `guide.md` `Zed.md` `Zed.md:3`.";
   resolveHits = { "Guide.md": "docs/notes/Guide.md", "Zed.md": "docs/z/Zed.md" };
@@ -404,7 +404,7 @@ test("r6-1: inline-code tokens the parser would normalise never look up or open 
 });
 
 // r7: a leading hyphen or dot is part of a single filename: it goes to the index like any other bare name (./ and ../ stay explicit literals).
-test("r7-1: `-Guide.md` and `.hidden.md` are looked up; hit links to the nested file, miss and ambiguous stay plain", { timeout: 120_000 }, async (t) => {
+test("r7-1: `-Guide.md` and `.hidden.md` are looked up; hit links to the nested file, miss and ambiguous stay plain", async (t) => {
   extraText = "Try `-Guide.md` and `.hidden.md` and `-Miss.md` and `-Amb.md` and `Zed.md` end.";
   resolveHits = { "-Guide.md": "docs/notes/-Guide.md", ".hidden.md": "docs/.hidden.md", "Zed.md": "docs/z/Zed.md" }; // -Miss.md: null; -Amb.md: null (server answers null for ambiguity)
   try {

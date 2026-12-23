@@ -7,8 +7,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("with no project selected the rail lists projects, offers New project, and the hub Overlord chat is live", { timeout: 90_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("with no project selected the rail lists projects, offers New project, and the hub Overlord chat is live", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&view=home",
       contextOptions: { viewport: { width: 1600, height: 900 } },
@@ -41,8 +41,8 @@ test("with no project selected the rail lists projects, offers New project, and 
 
 for (const [width, height] of [[1280, 720], [1600, 900]]) {
   for (const view of ["home", "decisions"]) {
-    test(`a composer is visible without opening anything at ${width}x${height} on ${view}`, { timeout: 90_000, skip }, async t => {
-      await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    test(`a composer is visible without opening anything at ${width}x${height} on ${view}`, { skip }, async t => {
+      await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
         const { page } = await openPage({
           url: baseUrl + `/?demo=1&riff=1&view=${view}`,
           contextOptions: { viewport: { width, height } },
@@ -71,8 +71,8 @@ for (const [width, height] of [[1280, 720], [1600, 900]]) {
   }
 }
 
-test("the Lead lane composer is not collapsed at 1600x900", { timeout: 90_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("the Lead lane composer is not collapsed at 1600x900", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs",
       contextOptions: { viewport: { width: 1600, height: 900 } },
@@ -87,8 +87,8 @@ test("the Lead lane composer is not collapsed at 1600x900", { timeout: 90_000, s
 });
 
 for (const [width, height] of [[1280, 720], [1600, 900]]) {
-  test(`every demo project shape keeps a visible composer at ${width}x${height}`, { timeout: 120_000, skip }, async t => {
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  test(`every demo project shape keeps a visible composer at ${width}x${height}`, { skip }, async t => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
       const { page } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&crowd=1&team=vibesquad",
         contextOptions: { viewport: { width, height } },
@@ -121,8 +121,8 @@ for (const [width, height] of [[1280, 720], [1600, 900]]) {
   });
 }
 
-test("rendered Decide surfaces agree: rail badge equals the Decide queue, Direction is a project subset", { timeout: 120_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("rendered Decide surfaces agree: rail badge equals the Decide queue, Direction is a project subset", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&view=decisions",
       contextOptions: { viewport: { width: 1600, height: 900 } },

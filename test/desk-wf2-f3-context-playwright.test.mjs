@@ -10,13 +10,13 @@ const original = "Dispatching Art Painter and Art Director.";
 const absent = "Which retention window should we use?";
 const versionId = "pv_9f2c4e1ab7d04c89a3259f2c4e1ab7d0";
 
-test("Answer in context jumps in demo and keeps Undo and delivers queued replies when leaving the chat", { skip, timeout: 120_000 }, async (t) => {
+test("Answer in context jumps in demo and keeps Undo and delivers queued replies when leaving the chat", { skip }, async (t) => {
   const answers = [];
   let failAnswer = false;
   const asker = { id: agentId, title: "UI Bois Lead", live: true };
   const question = (id, ask) => ({ id, ask, squad: "vibesquad", lane: "ui-bois", kind: "answer", ts: Date.now(), asker });
   let items = [question("ny-demo-original", original), question("ny-demo-missing", absent)];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { context, page } = await openPage({
       label: "context-answer-demo",
       url: baseUrl + "?demo",
@@ -107,7 +107,7 @@ test("Answer in context jumps in demo and keeps Undo and delivers queued replies
   });
 });
 
-test("a chat question has one action and its pin clears after a composer reply", { skip, timeout: 120_000 }, async (t) => {
+test("a chat question has one action and its pin clears after a composer reply", { skip }, async (t) => {
   const id = "rn-retention-lead";
   const timestamp = new Date().toISOString();
   const agent = {
@@ -122,7 +122,7 @@ test("a chat question has one action and its pin clears after a composer reply",
     seqStart: 1, timestamp,
     item: { type: "assistant_message", text: `\`\`\`vs:decision\nkind: answer\nsummary: ${absent}\n\`\`\`` },
   }];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { context, page } = await openPage({
       label: "context-answer-chat",
       url: baseUrl + `?agent=${id}`,

@@ -14,7 +14,7 @@ const ask = (id, squad = "vibesquad") => ({ id, squad, lane: "desk", ask: `Ask $
 const COCKPIT = "/?demo=1&riff=1&calm=1&team=vibesquad";
 
 async function visit(t, { items, width = 1440, height = 900, path = COCKPIT, proposals, routes = [] }, body) {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
@@ -37,7 +37,7 @@ const inViewport = (page, locator) => locator.evaluate(el => {
   return { visible: r.height > 4 && r.top >= 0 && r.bottom <= innerHeight + 1, covered: !(top === el || el.contains(top) || top?.contains(el)), r: { top: r.top, bottom: r.bottom, h: r.height } };
 });
 
-test("Other projects' asks are one line that points to the Decision Desk; the rail count is the Decide total", { skip, timeout: 120_000 }, async t => {
+test("Other projects' asks are one line that points to the Decision Desk; the rail count is the Decide total", { skip }, async t => {
   await visit(t, { items: [ask("a1"), ask("o1", "studio"), ask("o2", "studio")] }, async page => {
     const rail = page.getByTestId("shell-v2-right-stack");
     const needs = rail.getByRole("region", { name: "Needs you" });
@@ -57,7 +57,7 @@ test("Other projects' asks are one line that points to the Decision Desk; the ra
   });
 });
 
-test("0 asks: the chip opens the rail and Done recently is on screen", { skip, timeout: 120_000 }, async t => {
+test("0 asks: the chip opens the rail and Done recently is on screen", { skip }, async t => {
   await visit(t, { items: [] }, async page => {
     await page.getByTestId("shell-v2-needs-chip").first().click();
     const done = page.getByTestId("shell-v2-right-stack").getByText("Done recently").first();
@@ -71,7 +71,7 @@ test("0 asks: the chip opens the rail and Done recently is on screen", { skip, t
   });
 });
 
-test("5 asks with More open: filter pills fully visible, cards still listed", { skip, timeout: 120_000 }, async t => {
+test("5 asks with More open: filter pills fully visible, cards still listed", { skip }, async t => {
   await visit(t, { items: [1, 2, 3, 4, 5].map(n => ask(`a${n}`)) }, async page => {
     const rail = page.getByTestId("shell-v2-right-stack");
     await rail.getByTestId("needs-you-more-toggle").click();
@@ -90,7 +90,7 @@ test("5 asks with More open: filter pills fully visible, cards still listed", { 
   });
 });
 
-test("proposals error copy never says HTTP 200", { skip, timeout: 120_000 }, async t => {
+test("proposals error copy never says HTTP 200", { skip }, async t => {
   // A 200 whose body is not the expected shape: the cause is the body, never the status.
   await visit(t, { items: [], proposals: route => route.fulfill({ status: 200, json: { ok: true } }) }, async page => {
     await page.getByTestId("shell-v2-needs-chip").first().click();
@@ -110,7 +110,7 @@ async function paletteNeverSends(t, { hideStack, noChat = false }) {
   const agent = { id: "rn-overlord", title: "Overlord", status: "idle", provider: "codex", cwd: "/workspace/project", labels: { team: "vibesquad", lane: "hub", role } };
   const beta = { id: "rn-beta", title: "Beta Overlord", status: "idle", provider: "codex", cwd: "/workspace/other", labels: { team: "other", lane: "hub", role } };
   const teams = [{ id: "vibesquad", name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }] }, { id: "other", name: "Other", lanes: [{ id: "hub", name: "Hub", hub: true }] }];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1024, height: 800 } },
       initScript: `
@@ -168,6 +168,6 @@ async function paletteNeverSends(t, { hideStack, noChat = false }) {
   });
 }
 
-test("palette drafts at 1024 with the rail collapsed and never sends", { skip, timeout: 120_000 }, t => paletteNeverSends(t, { hideStack: false }));
-test("palette fold-on guard (CommandPalette staged-draft branch): cockpit grid present, One Chat stripped from the screen, drafts under the recipient and never sends", { skip, timeout: 120_000 }, t => paletteNeverSends(t, { hideStack: true }));
-test("palette no-chat branch: no chat to draft in, the ask stays in the box with the 'Nothing was sent' note", { skip, timeout: 120_000 }, t => paletteNeverSends(t, { hideStack: false, noChat: true }));
+test("palette drafts at 1024 with the rail collapsed and never sends", { skip }, t => paletteNeverSends(t, { hideStack: false }));
+test("palette fold-on guard (CommandPalette staged-draft branch): cockpit grid present, One Chat stripped from the screen, drafts under the recipient and never sends", { skip }, t => paletteNeverSends(t, { hideStack: true }));
+test("palette no-chat branch: no chat to draft in, the ask stays in the box with the 'Nothing was sent' note", { skip }, t => paletteNeverSends(t, { hideStack: false, noChat: true }));

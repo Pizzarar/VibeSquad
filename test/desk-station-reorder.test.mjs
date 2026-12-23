@@ -111,8 +111,8 @@ async function checkComfortableBar(page, theme) {
   return strip;
 }
 
-test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons in dark and light", { timeout: 150_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons in dark and light", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 150_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) {
       const { page, context } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
@@ -181,8 +181,8 @@ test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons
   });
 });
 
-test("1440px station bar fits the Timeline catalog and Reorder", { timeout: 75_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("1440px station bar fits the Timeline catalog and Reorder", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 75_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1440, height: 1080 }, colorScheme: "dark" },
@@ -213,8 +213,8 @@ test("1440px station bar fits the Timeline catalog and Reorder", { timeout: 75_0
   });
 });
 
-test("compact station disclosure supports reorder controls, Reset, keyboard focus, and ordinary selection", { timeout: 75_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("compact station disclosure supports reorder controls, Reset, keyboard focus, and ordinary selection", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 75_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
@@ -247,8 +247,8 @@ test("compact station disclosure supports reorder controls, Reset, keyboard focu
   });
 });
 
-test("More is reachable and operable by keyboard alone, and Escape closes it", { timeout: 75_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("More is reachable and operable by keyboard alone, and Escape closes it", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 75_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 2560, height: 1440 }, colorScheme: "dark" },

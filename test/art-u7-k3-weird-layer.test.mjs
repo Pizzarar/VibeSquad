@@ -67,8 +67,8 @@ const boxes = page => page.evaluate(() => [...document.querySelectorAll(".shell-
   .filter(el => el.getBoundingClientRect().width > 0 && !el.matches('[data-testid="shell-v2-plain-toggle"]'))
   .map(el => { const r = el.getBoundingClientRect(); return [el.getAttribute("data-testid") || el.textContent.trim().slice(0, 24) || el.getAttribute("aria-label"), r.x, r.y, r.width, r.height]; }));
 
-test("plain toggle moves no control (weird ON vs plain)", { skip, timeout: 90_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("plain toggle moves no control (weird ON vs plain)", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const page = await open(openPage, baseUrl);
     await page.getByText("Navigate", { exact: true }).click();
     const toggle = page.getByTestId("shell-v2-plain-toggle");
@@ -88,8 +88,8 @@ test("plain toggle moves no control (weird ON vs plain)", { skip, timeout: 90_00
   });
 });
 
-test("header Plain button (non-cockpit) moves no header control", { skip, timeout: 90_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("header Plain button (non-cockpit) moves no header control", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: `${baseUrl}/?demo=1&riff=1&team=vibesquad`,
       contextOptions: { viewport: { width: 1920, height: 1080 } }, initScript, routeHandlers: routes,
@@ -107,8 +107,8 @@ test("header Plain button (non-cockpit) moves no header control", { skip, timeou
 });
 
 for (const theme of ["dark", "light"]) {
-  test(`read layer keeps contrast with the weird layer ON (${theme})`, { skip, timeout: 90_000 }, async t => {
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  test(`read layer keeps contrast with the weird layer ON (${theme})`, { skip }, async t => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
       const page = await open(openPage, baseUrl, theme);
       assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), theme);
       await page.getByTestId("shell-v2-frame").waitFor();
@@ -135,8 +135,8 @@ for (const theme of ["dark", "light"]) {
   });
 }
 
-test("reduced motion: weird slots do not animate", { skip, timeout: 90_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("reduced motion: weird slots do not animate", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const page = await open(openPage, baseUrl);
     await page.emulateMedia({ reducedMotion: "reduce" });
     const name = await page.evaluate(() => {

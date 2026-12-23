@@ -20,7 +20,7 @@ const crowd = () => [
 
 async function session(t, viewport, work, body, hooks = {}) {
   mkdirSync(screenshots, { recursive: true });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
     const status = { projects: { vibesquad: { project: "vibesquad", held: false } }, work };
     const writes = [];
     const { page } = await openPage({
@@ -58,7 +58,7 @@ async function session(t, viewport, work, body, hooks = {}) {
   });
 }
 
-test("a lift confirmation closes when the selected card changes", { timeout: 90_000, skip }, async t => {
+test("a lift confirmation closes when the selected card changes", { skip }, async t => {
   await session(t, { width: 1440, height: 900 }, crowd().slice(0, 2).concat([card("run", "active", "Running")]), async ({ page, writes, id }) => {
     await page.getByRole("button", { name: /^Held A · .* · Held$/ }).click();
     if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
@@ -76,7 +76,7 @@ test("a lift confirmation closes when the selected card changes", { timeout: 90_
   });
 });
 
-test("at 700px the last of 77 slots can be opened and held", { timeout: 90_000, skip }, async t => {
+test("at 700px the last of 77 slots can be opened and held", { skip }, async t => {
   await session(t, { width: 700, height: 844 }, crowd(), async ({ page, writes, id }) => {
     const slots = id("shell-v2-promise-slot");
     assert.equal(await slots.count(), 77);
@@ -92,7 +92,7 @@ test("at 700px the last of 77 slots can be opened and held", { timeout: 90_000, 
   });
 });
 
-test("Hold Lane carries on past a card that finished, and holds a sibling that appeared before the action read", { timeout: 90_000, skip }, async t => {
+test("Hold Lane carries on past a card that finished, and holds a sibling that appeared before the action read", { skip }, async t => {
   const lane = [card("first", "queued", "First"), card("second", "queued", "Second")];
   const arm = { on: false };
   await session(t, { width: 1440, height: 900 }, lane, async ({ page, writes, id }) => {
@@ -109,7 +109,7 @@ test("Hold Lane carries on past a card that finished, and holds a sibling that a
   });
 });
 
-test("at 700px End and Enter open the last Promise slot by keyboard", { timeout: 90_000, skip }, async t => {
+test("at 700px End and Enter open the last Promise slot by keyboard", { skip }, async t => {
   await session(t, { width: 700, height: 844 }, crowd(), async ({ page, id }) => {
     const slots = id("shell-v2-promise-slot");
     await slots.first().focus();
@@ -124,7 +124,7 @@ test("at 700px End and Enter open the last Promise slot by keyboard", { timeout:
   });
 });
 
-test("on Home the selected-card caption names the project", { timeout: 90_000, skip }, async t => {
+test("on Home the selected-card caption names the project", { skip }, async t => {
   await session(t, { width: 1440, height: 900 }, [card("a", "queued", "Alpha")], async ({ page, id }) => {
     await page.getByText("Navigate", { exact: true }).click();
     await page.locator(".shell-v2-cockpit-menu").getByRole("button", { name: "Home", exact: true }).click();
@@ -133,7 +133,7 @@ test("on Home the selected-card caption names the project", { timeout: 90_000, s
   });
 });
 
-test("a Lift refused with a 409 shows the refusal; Promise slots keep native Space; focus stays on the Hold button", { timeout: 90_000, skip }, async t => {
+test("a Lift refused with a 409 shows the refusal; Promise slots keep native Space; focus stays on the Hold button", { skip }, async t => {
   const lane = [card("a", "held", "Alpha"), card("b", "queued", "Beta")];
   await session(t, { width: 1440, height: 900 }, lane, async ({ page, writes, id }) => {
     await page.getByRole("button", { name: /^Alpha · .* · Held$/ }).click();

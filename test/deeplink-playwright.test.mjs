@@ -80,10 +80,10 @@ async function serveFakeRunner() {
   return { server, baseUrl: `http://127.0.0.1:${server.address().port}` };
 }
 
-test("R6-1: ?agent= for a lead that sorts last in a 520-agent live snapshot opens that agent (fresh context)", { skip, timeout: 120_000 }, async (t) => {
+test("R6-1: ?agent= for a lead that sorts last in a 520-agent live snapshot opens that agent (fresh context)", { skip }, async (t) => {
   await withBrowserSession(
     {
-      signal: t.signal,
+      signal: t.signal, workTimeoutMs: 120_000,
       chromium: pw.chromium,
       exe: executablePath,
       serve: serveFakeRunner,

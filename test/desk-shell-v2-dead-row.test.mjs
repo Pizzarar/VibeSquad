@@ -15,8 +15,8 @@ test("source: dead Ship wave is gone, Hold stays in the Shell v2 header", () => 
   assert.match(shell, /<HoldControls targets=\{targets\}[^>]*placement=\{cockpit \? "transport" : undefined\}/);
 });
 
-test("Home header: only live controls, Hold reachable, dead Ship wave removed", { timeout: 120_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Home header: only live controls, Hold reachable, dead Ship wave removed", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -38,8 +38,8 @@ test("Home header: only live controls, Hold reachable, dead Ship wave removed", 
   });
 });
 
-test("project cockpit transport bar: no Ship wave anywhere, Hold present", { timeout: 120_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("project cockpit transport bar: no Ship wave anywhere, Hold present", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },

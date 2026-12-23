@@ -138,10 +138,10 @@ async function open({ openPage, baseUrl }, { flags = {}, drafts = {}, theme = "d
   await page.getByTestId("pin-idea-box").waitFor();
   return { page, context, chat: page.locator("#shell-v2-overlord-chat"), old: page.getByTestId("pin-idea-text"), hint: page.getByTestId("pin-idea-in-onechat") };
 }
-const guard = (name, fn) => test(name, { timeout: 120_000 }, async (t) => {
+const guard = (name, fn) => test(name, async (t) => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable);
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, fn);
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, fn);
 });
 
 // Psycho (where this box lives) does not mount the One Chat rail, so the fold is shown with a stand-in panel carrying the same hooks the live check reads.

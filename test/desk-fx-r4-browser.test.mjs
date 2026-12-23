@@ -16,10 +16,10 @@ const WORK = [
 const ask = n => ({ id: `ny-00000000000000000${n}`, kind: "yesno", ask: `Ask number ${n}: ship the change?`, squad: "vibesquad", lane: "hub", lean: "Yes", ts: Date.now() - n * 60000, structured: true });
 
 // link: "none" (stream opens, no backend event => unknown), "connected", "disconnected"
-async function visit(t, { link = "none", width = 1440, height = 900, asks = 0, leave = true, shot = "", url = "/?team=vibesquad&focus=1", wait = "shell-v2-build-timeline", theme = "dark", shell = "v2" }, body) {
+async function visit(t, { link = "none", width = 1440, height = 900, asks = 0, leave = true, shot = "", url = "/?team=vibesquad&focus=1", wait = "shell-v2-build-timeline", theme = "dark", shell = "v2", workTimeoutMs = 90_000 }, body) {
   const items = Array.from({ length: asks }, (_, i) => ask(i + 1));
   const events = link === "none" ? [] : [{ kind: link }];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: theme },
       initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","${shell}");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.timeline.view.v2","board");
@@ -49,7 +49,7 @@ async function visit(t, { link = "none", width = 1440, height = 900, asks = 0, l
 const SHOTS = process.env.FX_R4_SHOTS || "";
 
 for (const link of ["none", "disconnected"]) {
-  test(`scheduler up, runner link ${link}: Active / Ready shows a dash, no 0 and no Ready claim`, { skip, timeout: 90_000 }, async t => {
+  test(`scheduler up, runner link ${link}: Active / Ready shows a dash, no 0 and no Ready claim`, { skip }, async t => {
     await visit(t, { link, shot: SHOTS && link === "disconnected" ? `${SHOTS}/1440-dark-up-linkdown.png` : "" }, async page => {
       const count = page.getByTestId("shell-v2-build-slices-count");
       await count.waitFor();
@@ -63,7 +63,7 @@ for (const link of ["none", "disconnected"]) {
   });
 }
 
-test("scheduler up, runner link up: real count and Ready labels", { skip, timeout: 90_000 }, async t => {
+test("scheduler up, runner link up: real count and Ready labels", { skip }, async t => {
   await visit(t, { link: "connected" }, async page => {
     const count = page.getByTestId("shell-v2-build-slices-count");
     assert.equal((await count.innerText()).trim(), "2");
@@ -71,7 +71,7 @@ test("scheduler up, runner link up: real count and Ready labels", { skip, timeou
   });
 });
 
-test("Keep building failure reads as an action: one Retry cue", { skip, timeout: 90_000 }, async t => {
+test("Keep building failure reads as an action: one Retry cue", { skip }, async t => {
   await visit(t, { link: "connected", leave: false }, async page => {
     const retry = page.getByRole("button", { name: /Keep building unavailable · Retry/ });
     assert.equal(await retry.count(), 1);
@@ -79,7 +79,7 @@ test("Keep building failure reads as an action: one Retry cue", { skip, timeout:
   });
 });
 
-test("Build-flow cards carry no 'Gated' tag (gated nodes present)", { skip, timeout: 90_000 }, async t => {
+test("Build-flow cards carry no 'Gated' tag (gated nodes present)", { skip }, async t => {
   await visit(t, { link: "connected", asks: 2 }, async page => {
     const nodes = await page.getByTestId("shell-v2-build-node-gated").all();
     assert.ok(nodes.length > 0, "fixture must render gated nodes");
@@ -87,7 +87,7 @@ test("Build-flow cards carry no 'Gated' tag (gated nodes present)", { skip, time
   });
 });
 
-test("phone 390: health dot carries a label", { skip, timeout: 90_000 }, async t => {
+test("phone 390: health dot carries a label", { skip }, async t => {
   await visit(t, { link: "none", width: 390, height: 844, shot: SHOTS ? `${SHOTS}/390-dark-amber-dot.png` : "" }, async page => {
     const dot = page.getByTestId("phone-health-dot");
     assert.equal(await dot.count(), 1);
@@ -109,7 +109,7 @@ const warm = ([r, g, b]) => r > g && r > b + 40 && r - g < 160 && !(g > r - 10);
 const greenish = ([r, g, b]) => g > r + 10 || b > r + 10;
 
 for (const [theme, link] of [["dark", "none"], ["dark", "disconnected"], ["light", "none"]]) {
-  test(`${theme}, scheduler up, link ${link}: cockpit rows, count and header are amber and never Idle/Ready`, { skip, timeout: 90_000 }, async t => {
+  test(`${theme}, scheduler up, link ${link}: cockpit rows, count and header are amber and never Idle/Ready`, { skip }, async t => {
     await visit(t, { link, theme, shot: SHOTS && theme === "dark" && link === "none" ? `${SHOTS}/1440-dark-linknone.png` : "" }, async page => {
       const rows = page.locator('.shell-v2-build-slices li[data-unknown]');
       assert.ok(await rows.count() >= 1, "rows carry data-unknown");
@@ -131,7 +131,7 @@ for (const [theme, link] of [["dark", "none"], ["dark", "disconnected"], ["light
 }
 
 for (const [width, link] of [[1024, "none"], [1024, "disconnected"], [1440, "none"]]) {
-  test(`timeline ${width}, scheduler up, link ${link}: Active and Coming tiles are amber, dash, no none-queued claim`, { skip, timeout: 90_000 }, async t => {
+  test(`timeline ${width}, scheduler up, link ${link}: Active and Coming tiles are amber, dash, no none-queued claim`, { skip }, async t => {
     await visit(t, { link, width, height: 800, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "timeline-board",
       shot: SHOTS && width === 1024 && link === "none" ? `${SHOTS}/1024-dark-timeline-linknone.png` : "" }, async page => {
       const board = page.getByTestId("timeline-board");
@@ -150,7 +150,7 @@ for (const [width, link] of [[1024, "none"], [1024, "disconnected"], [1440, "non
   });
 }
 
-test("timeline, link up: real Coming note is kept", { skip, timeout: 90_000 }, async t => {
+test("timeline, link up: real Coming note is kept", { skip }, async t => {
   await visit(t, { link: "connected", width: 1024, height: 800, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "timeline-board" }, async page => {
     const tile = page.getByTestId("timeline-board").locator('.tb-tile[data-bucket="coming"]');
     assert.equal(await tile.getAttribute("data-unknown"), null);
@@ -158,7 +158,7 @@ test("timeline, link up: real Coming note is kept", { skip, timeout: 90_000 }, a
   });
 });
 
-test("phone 390, link none: the health dot has a visible word beside it", { skip, timeout: 90_000 }, async t => {
+test("phone 390, link none: the health dot has a visible word beside it", { skip }, async t => {
   await visit(t, { link: "none", width: 390, height: 844, shot: SHOTS ? `${SHOTS}/390-dark-phone-linknone.png` : "" }, async page => {
     const word = page.getByTestId("phone-health-word");
     assert.equal(await word.count(), 1);
@@ -167,14 +167,14 @@ test("phone 390, link none: the health dot has a visible word beside it", { skip
   });
 });
 
-test("phone 390, link up: no extra word (healthy)", { skip, timeout: 90_000 }, async t => {
+test("phone 390, link up: no extra word (healthy)", { skip }, async t => {
   await visit(t, { link: "connected", width: 390, height: 844 }, async page => {
     assert.equal(await page.getByTestId("phone-health-word").count(), 0);
   });
 });
 
-test("Decision Desk: a staged answer hidden by the project filter shows the hidden-answers hint", { skip, timeout: 120_000 }, async t => {
-  await visit(t, { link: "connected", asks: 1, wait: "", shell: "v1", url: "/?team=vibesquad" }, async page => {
+test("Decision Desk: a staged answer hidden by the project filter shows the hidden-answers hint", { skip }, async t => {
+  await visit(t, { link: "connected", asks: 1, wait: "", shell: "v1", url: "/?team=vibesquad", workTimeoutMs: 120_000 }, async page => {
     await page.getByTestId("boring-decisions-nav").click();
     await page.getByTestId("boring-decision-lean-ny-000000000000000001").click();
     assert.equal(await page.getByTestId("boring-decision-send-btn").count(), 1, "answer staged");

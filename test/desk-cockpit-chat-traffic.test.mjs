@@ -39,7 +39,7 @@ test("Council guest cards stay in the thread when their adjacent row is folded",
 });
 
 test("compact Overlord chat folds inputs by sender and structured runtime markers", {
-  skip: browserSkipReason({ pw, exe }), timeout: 120_000,
+  skip: browserSkipReason({ pw, exe }),
 }, async t => {
   const identicalText = "Please review the latest changes.";
   const events = [
@@ -63,7 +63,7 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     { type: "output", text: "```vs:decision\nsummary: Review these changes?\ndo: Approve\n```" },
   ].map((event, seq) => ({ ...event, seq, ts: 1700000000000 + seq }));
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       url: null,
       contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },

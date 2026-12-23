@@ -54,8 +54,8 @@ const measure = page => page.evaluate(() => {
     selected: document.body.innerText.includes("Selected card"), hidden: /hidden by filter|\+\d+ hidden/.test(document.body.innerText), overflow: document.documentElement.scrollWidth > innerWidth };
 });
 
-test("one Needs-you: no middle Needs-you or Selected-card column, rail 1/5-1/4, One Chat fills the rail, count equals Decide", { skip: browserSkipReason({ pw, exe }), timeout: 240_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("one Needs-you: no middle Needs-you or Selected-card column, rail 1/5-1/4, One Chat fills the rail, count equals Decide", { skip: browserSkipReason({ pw, exe }) }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 240_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     for (const [name, url] of [["station", stationUrl], ["build", "/?team=vibesquad&focus=1"]]) {
       for (const [width, height] of [[1440, 900], [3840, 2160]]) {
         await t.test(`${name} ${width}x${height}`, async () => {

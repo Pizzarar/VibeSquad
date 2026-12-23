@@ -72,8 +72,8 @@ const reveal = (page, id) => page.evaluate(i => window.dispatchEvent(new CustomE
 const twelve = () => [longItem, ...mk(11)];
 const optionsAnswer = { ...free, id: "ny-opts", ask: "Which name should the release carry?", kind: "answer", lean: "Aurora", alts: ["Aurora", "Borealis"] };
 
-test("L1 r6: long answers with 12 decisions, reply beside options, Retry keeps the owner's choice, badge, transcript", { skip, timeout: 280_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("L1 r6: long answers with 12 decisions, reply beside options, Retry keeps the owner's choice, badge, transcript", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 280_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     await t.test("4: all answers of the open decision are fully visible with 12 decisions queued (1280x800, Build and Timeline, dark and light)", async () => {
       for (const url of ["/?team=vibesquad&focus=1", "/?team=vibesquad&focus=1&agent=station%3Atimeline"]) {
         for (const scheme of ["dark", "light"]) {

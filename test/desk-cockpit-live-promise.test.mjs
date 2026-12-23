@@ -12,8 +12,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("the Promise track shows live lanes with no scheduled cards on cold focus load", { skip, timeout: 60_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("the Promise track shows live lanes with no scheduled cards on cold focus load", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const lanes = Array.from({ length: 16 }, (_, index) => ({ id: `explore-${index}`, name: `Explore lane ${index}` }));
     const registry = { ...TEAMS_REGISTRY, teams: TEAMS_REGISTRY.teams.map(team => team.id === "vibesquad"
       ? { ...team, lanes: [...team.lanes, ...lanes] } : team) };
@@ -85,8 +85,8 @@ test("the Promise track shows live lanes with no scheduled cards on cold focus l
   });
 });
 
-test("S3 Promise slots and transport readouts fit both themes without horizontal clipping", { skip, timeout: 90_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("S3 Promise slots and transport readouts fit both themes without horizontal clipping", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "vibesquad";
     const work = [
       { workId: "landed", state: "done", nextAction: "Preview port", spend: { usd: 2, tokens: 4000 } },
@@ -620,8 +620,8 @@ test("a selected existing lane keeps its Exploring row (idle) when stages are un
   assert.doesNotMatch(present, /shell-v2-exploring-card/, "a lane the tree does not know gets no row");
 });
 
-test("original fix 2 in the browser: a selected Exploring lane whose stage goes missing keeps its row and its inline inspector", { skip, timeout: 90_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("original fix 2 in the browser: a selected Exploring lane whose stage goes missing keeps its row and its inline inspector", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const lane = { id: "explore-0", name: "Explore lane 0" };
     const registry = { ...TEAMS_REGISTRY, teams: TEAMS_REGISTRY.teams.map(team => team.id === "vibesquad"
       ? { ...team, lanes: [...team.lanes, lane] } : team) };

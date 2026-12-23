@@ -26,7 +26,7 @@ const promise = { kind: "deliver", direction: "Ship the fixture", spendingLimit:
 // The chat fixtures (fake ids prop-a3000001..4) live in demoTimeline behind ?a3fixture.
 
 for (const theme of ["dark", "light"]) {
-  test(`A3 chat Apply: fence, chip, decision option and stale revision (${theme})`, { timeout: 150_000 }, async t => {
+  test(`A3 chat Apply: fence, chip, decision option and stale revision (${theme})`, async t => {
     const { chromium } = resolvePlaywright({ npx: false });
     const shots = process.env.VS_A3_SCREENSHOTS || join(homedir(), ".cache", "vs-test-tmp", "desk-apply-a3");
     mkdirSync(shots, { recursive: true });
@@ -52,7 +52,7 @@ for (const theme of ["dark", "light"]) {
         id, title: s.title, summary: "Fixture", status: "open", revision: s.revision, promise,
         ...(s.auth === "authorized" ? { buildAuthorization: { revision: s.revision } } : {}) } };
     };
-    await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 150_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       const { page } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs&a3fixture=1" + (theme === "dark" ? "&focus=needs-you" : ""),
         routes: null,
@@ -437,11 +437,11 @@ for (const theme of ["dark", "light"]) {
   });
 }
 
-test("A3 Shell v2: the chat fence keeps one Apply card (the waiting row left the workspace for the one Needs you rail)", { timeout: 45_000 }, async t => {
+test("A3 Shell v2: the chat fence keeps one Apply card (the waiting row left the workspace for the one Needs you rail)", async t => {
   const { chromium } = resolvePlaywright({ npx: false });
   const item = { ok: true, laneId: LANE, authorizationState: "none",
     proposal: { id: OK, title: "Fixture promise", status: "open", revision: 2, promise } };
-  await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 45_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
     let releasePending;
     const pending = new Promise(resolve => { releasePending = resolve; });
     const { page } = await openPage({

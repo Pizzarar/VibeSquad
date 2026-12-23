@@ -18,7 +18,7 @@ const row = (text, index, type = "assistant_message") => ({
 });
 
 test("Overlord decisions stay docked, mirror into Needs you, and move into history after a successful reply", {
-  skip: browserSkipReason({ pw, exe }), timeout: 120_000,
+  skip: browserSkipReason({ pw, exe }),
 }, async t => {
   const entries = [
     row(decision("Older choice", "Take the first path", "Hold the first path"), 0),
@@ -35,7 +35,7 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
   let localAccess = "owner";
   const sends = [];
   const deskAnswers = [];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1920, height: 1080 } },
       initScript: `
