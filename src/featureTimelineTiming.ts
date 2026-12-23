@@ -184,6 +184,7 @@ export type FeatureTimelineTiming = {
 
 const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const low = (v: string): string => v.toLowerCase();
+const normFeature = (v: unknown): string => low(clean(v).replace(/\s+/g, " "));
 const sameStr = (a?: string | null, b?: string | null) =>
   typeof a === "string" && typeof b === "string" && low(a) === low(b);
 
@@ -486,18 +487,28 @@ function collectRoster(views: readonly TeamView[], projectId: string): {
   const agentLastSign = new Map<string, number>();
   const view = views.find(v => sameStr(v.team.id, projectId));
   if (!view) return { rosterById, memberById, agentLastSign };
+  const record = (m: Member) => {
+    const a = m.agent as PaseoAgent & { lastActivityAt?: string | null };
+    if (!a?.id || rosterById.has(a.id)) return;
+    rosterById.set(a.id, a);
+    memberById.set(a.id, m);
+    const candidates = [parseMs(a.lastActivityAt), parseMs(a.updatedAt), parseMs(a.lastUserMessageAt), parseMs(a.openToolSince)]
+      .filter((x): x is number => x !== null);
+    if (candidates.length) agentLastSign.set(a.id, Math.max(...candidates));
+  };
   for (const lane of view.lanes ?? []) {
-    for (const m of lane.members ?? []) {
-      const a = m.agent as PaseoAgent & { lastActivityAt?: string | null };
-      if (!a?.id) continue;
-      rosterById.set(a.id, a);
-      memberById.set(a.id, m);
-      const candidates = [parseMs(a.lastActivityAt), parseMs(a.updatedAt), parseMs(a.lastUserMessageAt), parseMs(a.openToolSince)]
-        .filter((x): x is number => x !== null);
-      if (candidates.length) agentLastSign.set(a.id, Math.max(...candidates));
-    }
+    for (const m of lane.members ?? []) record(m);
   }
+  for (const m of view.members ?? []) record(m);
   return { rosterById, memberById, agentLastSign };
+}
+
+function isWorkerMember(m: Member | undefined): boolean {
+  return !!m && m.kind === "worker";
+}
+
+function agentLabels(a: PaseoAgent | undefined): Record<string, string> {
+  return (a?.labels ?? {}) as Record<string, string>;
 }
 
 function recordedProviders(
@@ -999,74 +1010,215 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     registerRowAliases(r);
   }
 
-  // 2b. Match history only by recorded identity:
+  // 2b. Match history and worker createdAt only by recorded identity:
   //     - Done rows: matching SHA or exact work id (never conflicting SHA/revision).
-  //     - Non-done rows: require an explicit attempt/run/agent/revision link; never match by worktree folder
-  //       name or inherit a start time from a prior landing / before agent creation.
-  if (historyUnits.length > 0) {
-    for (const r of rawRows) {
-      const rowWorkIds = new Set(r.works.map(wk => low(clean(wk.workId))).filter(Boolean));
-      const rowAgentIds = new Set((r.agentIds ?? []).map(low));
-      const rowRunIds = new Set(r.works.flatMap(workRunIds));
-      const rowPromiseRevs = new Map<string, number | null>();
-      for (const p of r.promises) {
-        rowPromiseRevs.set(low(clean(p.proposalId)), parseRev(p.revision));
+  //     - Non-done, non-planned, non-stopped rows:
+  //       * Recorded dispatch/checkpoint/publish startedAt always wins when already set.
+  //       * Never inherit from a prior landing, another feature, or a reused worktree (H6).
+  //       * When startedAt is still unknown, use the earliest recorded createdAt among workers
+  //         (builders and reviewers alike, including idle/finished/archived; never leads/buddies)
+  //         recorded on the row by same normalized feature label or run id, strictly after any
+  //         earlier finished landing with that same feature label.
+  const lastLandingAtByFeature = new Map<string, number>();
+  const recordFeatureLanding = (rawFeat: unknown, landedAt: number | null) => {
+    const feat = normFeature(rawFeat);
+    if (!feat || landedAt === null || landedAt > now) return;
+    const prev = lastLandingAtByFeature.get(feat);
+    if (prev === undefined || landedAt > prev) lastLandingAtByFeature.set(feat, landedAt);
+  };
+  for (const u of historyUnits) {
+    recordFeatureLanding(u?.feature, validEpochMs(u?.landedAt));
+  }
+  const rosterWorkers: { id: string; agent: PaseoAgent; createdAt: number | null; feat: string; workId: string; runId: string; attemptId: string }[] = [];
+  for (const [id, agent] of rosterById.entries()) {
+    if (!isWorkerMember(memberById.get(id))) continue;
+    const lbl = agentLabels(agent);
+    rosterWorkers.push({
+      id,
+      agent,
+      createdAt: parseMs(agent.createdAt),
+      feat: normFeature(lbl.feature),
+      workId: low(clean(lbl["vs.work-id"])),
+      runId: low(clean(lbl["vs.controller-run"])),
+      attemptId: low(clean(lbl["vs.scheduler-attempt"])),
+    });
+  }
+  for (const c of completions) {
+    if (c.endedAt === null || c.endedAt > now) continue;
+    const finishedWorkIds = new Set(c.works.map(wk => low(clean(wk.workId))).filter(Boolean));
+    for (const wk of c.works) {
+      for (const att of wk.dispatch?.attempts ?? []) {
+        const aid = clean(att?.agentId);
+        if (aid) recordFeatureLanding(agentLabels(rosterById.get(aid)).feature, c.endedAt);
       }
-      const agentCreatedTimes = (r.agentIds ?? [])
-        .map(id => parseMs(rosterById.get(id)?.createdAt))
-        .filter((t): t is number => t !== null);
-      const createdFloorMs = agentCreatedTimes.length ? Math.min(...agentCreatedTimes) : null;
+    }
+    for (const rw of rosterWorkers) {
+      if (rw.workId && finishedWorkIds.has(rw.workId)) recordFeatureLanding(rw.feat, c.endedAt);
+    }
+    for (const u of historyUnits) {
+      if (!u) continue;
+      const uSha = low(clean(u.landedSha));
+      const uWorkId = low(clean(u.workId));
+      const uUnit = low(clean(u.unit));
+      if ((uSha && shaSetHas(c.shas, uSha)) || (uWorkId && c.unitIds.has(uWorkId)) || (uUnit && c.unitIds.has(uUnit))) {
+        recordFeatureLanding(u.feature, c.endedAt);
+      }
+    }
+  }
 
-      const matched = historyUnits.filter(u => {
-        if (!u) return false;
-        const uSha = low(clean(u.landedSha));
-        const uWorkId = low(clean(u.workId));
-        const uUnit = low(clean(u.unit));
-        const uAgentId = low(clean(u.agentId));
-        const uRunId = low(clean(u.runId));
-        const uAttemptId = low(clean(u.attemptId));
-        const uPromiseId = low(clean(u.promiseId));
-        const uRev = parseRev(u.revision);
-        const uLanded = validEpochMs(u.landedAt);
+  for (const r of rawRows) {
+    const rowWorkIds = new Set(r.works.map(wk => low(clean(wk.workId))).filter(Boolean));
+    const rowAgentIds = new Set((r.agentIds ?? []).map(low));
+    const rowWorkerAgentIds = new Set((r.agentIds ?? []).filter(id => isWorkerMember(memberById.get(id))).map(low));
+    const rowWorkRunIds = new Set(r.works.flatMap(workRunIds));
+    const rowRunIds = new Set(rowWorkRunIds);
+    const rowControllerRunIds = new Set<string>();
+    for (const wk of r.works) {
+      const rId = low(clean((wk as SchedulerWork & { runId?: unknown }).runId));
+      if (rId) rowControllerRunIds.add(rId);
+    }
+    const rowFeatures = new Set<string>();
+    if (r.key.startsWith("feat:")) {
+      const f = normFeature(r.key.slice(5));
+      if (f) rowFeatures.add(f);
+    }
+    for (const id of r.agentIds ?? []) {
+      if (!isWorkerMember(memberById.get(id))) continue;
+      const lbl = agentLabels(rosterById.get(id));
+      const wRun = low(clean(lbl["vs.controller-run"]));
+      if (wRun) {
+        rowRunIds.add(wRun);
+        rowControllerRunIds.add(wRun);
+      }
+      const wWork = low(clean(lbl["vs.work-id"]));
+      const isWorkLinked = (wWork && rowWorkIds.has(wWork))
+        || r.works.some(wk => (wk.dispatch?.attempts ?? []).some(att => sameStr(att?.agentId, id)));
+      if (isWorkLinked) {
+        const f = normFeature(lbl.feature);
+        if (f) rowFeatures.add(f);
+      }
+    }
+    const rowPromiseRevs = new Map<string, number | null>();
+    for (const p of r.promises) {
+      rowPromiseRevs.set(low(clean(p.proposalId)), parseRev(p.revision));
+    }
+    const featureLandingFloor = (feat: string): number | null => {
+      let floor: number | null = null;
+      const consider = (f: string) => {
+        const t = lastLandingAtByFeature.get(f);
+        if (t !== undefined && (floor === null || t > floor)) floor = t;
+      };
+      if (feat) consider(feat);
+      for (const rf of rowFeatures) consider(rf);
+      return floor;
+    };
 
-        if (r.state === "done") {
-          if (uSha && shaSetHas(r.shas, uSha)) return true;
-          const idMatch = (uWorkId && rowWorkIds.has(uWorkId)) || (!uWorkId && uUnit && rowWorkIds.has(uUnit));
-          if (!idMatch) return false;
-          if (uSha && r.shas.size > 0 && !shaSetHas(r.shas, uSha)) return false;
-          if (uRev !== null) {
-            const matchedWork = r.works.find(wk => low(wk.workId) === (uWorkId || uUnit));
-            const wRev = workAuthRevision(matchedWork);
-            if (wRev !== null && wRev !== uRev) return false;
-          }
-          return true;
-        }
+    const matched = historyUnits.length > 0 ? historyUnits.filter(u => {
+      if (!u) return false;
+      const uSha = low(clean(u.landedSha));
+      const uWorkId = low(clean(u.workId));
+      const uUnit = low(clean(u.unit));
+      const uAgentId = low(clean(u.agentId));
+      const uRunId = low(clean(u.runId));
+      const uAttemptId = low(clean(u.attemptId));
+      const uPromiseId = low(clean(u.promiseId));
+      const uRev = parseRev(u.revision);
+      const uFeat = normFeature(u.feature);
+      const uLanded = validEpochMs(u.landedAt);
 
-        // Non-done row: never inherit from a prior landing.
-        if (uLanded !== null) return false;
-        // Require explicit attempt / run / agent / revision link.
-        if (uAgentId && rowAgentIds.has(uAgentId)) return true;
-        if ((uRunId && rowRunIds.has(uRunId)) || (uAttemptId && rowRunIds.has(uAttemptId))) return true;
-        if (uWorkId && rowWorkIds.has(uWorkId)) {
-          const matchedWork = r.works.find(wk => low(wk.workId) === uWorkId);
+      if (r.state === "done") {
+        if (uSha && shaSetHas(r.shas, uSha)) return true;
+        const idMatch = (uWorkId && rowWorkIds.has(uWorkId)) || (!uWorkId && uUnit && rowWorkIds.has(uUnit));
+        if (!idMatch) return false;
+        if (uSha && r.shas.size > 0 && !shaSetHas(r.shas, uSha)) return false;
+        if (uRev !== null) {
+          const matchedWork = r.works.find(wk => low(wk.workId) === (uWorkId || uUnit));
           const wRev = workAuthRevision(matchedWork);
-          if (uRev === null || wRev === null || uRev === wRev) return true;
+          if (wRev !== null && wRev !== uRev) return false;
         }
-        if (uPromiseId && uRev !== null && rowPromiseRevs.has(uPromiseId)) {
-          const pRev = rowPromiseRevs.get(uPromiseId);
-          if (pRev !== null && pRev === uRev) return true;
-        }
-        return false;
-      });
-      if (!matched.length) continue;
-
-      if (r.startedAt === null) {
-        const histStarts = matched
-          .map(u => validEpochMs(u.writerStartAt))
-          .filter((x): x is number => x !== null && (r.state === "done" || createdFloorMs === null || x >= createdFloorMs));
-        if (histStarts.length) r.startedAt = Math.min(...histStarts);
+        return true;
       }
 
+      // Planned or stopped rows never inherit start times from history.
+      if (r.state === "planned" || r.stopped) return false;
+      // Non-done row: never inherit from a prior landing.
+      if (uLanded !== null) return false;
+      // Reject conflicting recorded work/run/attempt identities.
+      if (uWorkId && rowWorkIds.size > 0 && !rowWorkIds.has(uWorkId)) return false;
+      if (uRunId && rowControllerRunIds.size > 0 && !rowControllerRunIds.has(uRunId)) return false;
+      if (uAttemptId && rowWorkRunIds.size > 0 && !rowWorkRunIds.has(uAttemptId)) return false;
+      // Require explicit attempt / run / agent / work / revision / feature link.
+      if (uAgentId && rowAgentIds.has(uAgentId)) return true;
+      if ((uRunId && rowRunIds.has(uRunId)) || (uAttemptId && rowWorkRunIds.has(uAttemptId))) return true;
+      if (uWorkId && rowWorkIds.has(uWorkId)) {
+        const matchedWork = r.works.find(wk => low(wk.workId) === uWorkId);
+        const wRev = workAuthRevision(matchedWork);
+        if (uRev === null || wRev === null || uRev === wRev) return true;
+      }
+      if (uPromiseId && uRev !== null && rowPromiseRevs.has(uPromiseId)) {
+        const pRev = rowPromiseRevs.get(uPromiseId);
+        if (pRev !== null && pRev === uRev) return true;
+      }
+      if (uFeat && rowFeatures.has(uFeat)) return true;
+      return false;
+    }) : [];
+
+    if (r.startedAt === null) {
+      const startCandidates: number[] = [];
+      for (const u of matched) {
+        const x = validEpochMs(u.writerStartAt);
+        if (x === null) continue;
+        if (r.state === "done") {
+          startCandidates.push(x);
+          continue;
+        }
+        if (x > now) continue;
+        const uAgentId = low(clean(u.agentId));
+        const uAgentKey = uAgentId ? [...rosterById.keys()].find(k => low(k) === uAgentId) : undefined;
+        const uAgentCreatedAt = uAgentKey ? parseMs(rosterById.get(uAgentKey)?.createdAt) : null;
+        if (uAgentCreatedAt !== null && x < uAgentCreatedAt) continue;
+        const uFeat = normFeature(u.feature);
+        const landingFloor = featureLandingFloor(uFeat);
+        if (landingFloor !== null && x <= landingFloor) continue;
+        // Require a worker agent (not lead/buddy) when matched solely by uAgentId.
+        const nonAgentMatch = (() => {
+          const uWorkId = low(clean(u.workId));
+          const uRunId = low(clean(u.runId));
+          const uAttemptId = low(clean(u.attemptId));
+          const uPromiseId = low(clean(u.promiseId));
+          const uRev = parseRev(u.revision);
+          return !!(
+            (uRunId && rowRunIds.has(uRunId))
+            || (uAttemptId && rowWorkRunIds.has(uAttemptId))
+            || (uWorkId && rowWorkIds.has(uWorkId))
+            || (uPromiseId && uRev !== null && rowPromiseRevs.has(uPromiseId))
+            || (uFeat && rowFeatures.has(uFeat))
+          );
+        })();
+        if (!nonAgentMatch && uAgentId && !rowWorkerAgentIds.has(uAgentId)) continue;
+        startCandidates.push(x);
+      }
+
+      if (r.state !== "done" && r.state !== "planned" && !r.stopped) {
+        for (const rw of rosterWorkers) {
+          if (rw.createdAt === null || rw.createdAt > now) continue;
+          const byFeature = !!rw.feat && rowFeatures.has(rw.feat);
+          const byRun = !!rw.runId && rowRunIds.has(rw.runId);
+          const byAttempt = !!rw.attemptId && rowWorkRunIds.has(rw.attemptId);
+          if (!byFeature && !byRun && !byAttempt) continue;
+          if (rw.workId && rowWorkIds.size > 0 && !rowWorkIds.has(rw.workId)) continue;
+          if (rw.runId && rowControllerRunIds.size > 0 && !rowControllerRunIds.has(rw.runId)) continue;
+          if (rw.attemptId && rowWorkRunIds.size > 0 && !rowWorkRunIds.has(rw.attemptId)) continue;
+          const landingFloor = featureLandingFloor(rw.feat);
+          if (landingFloor !== null && rw.createdAt <= landingFloor) continue;
+          startCandidates.push(rw.createdAt);
+        }
+      }
+
+      if (startCandidates.length) r.startedAt = Math.min(...startCandidates);
+    }
+
+    if (matched.length) {
       if (r.state === "done" && r.endedAt === null) {
         const landedTimes = matched.map(u => validEpochMs(u.landedAt));
         if (landedTimes.every((t): t is number => t !== null)) {
@@ -1079,8 +1231,10 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
         if (kinds.length === 1) r.kind = kinds[0];
       }
     }
+  }
 
-    // For unstarted planned laneNext units with no timestamps, allow metadata-only kind lookup by exact unit id (never timestamps).
+  // For unstarted planned laneNext units with no timestamps, allow metadata-only kind lookup by exact unit id (never timestamps).
+  if (historyUnits.length > 0) {
     for (const r of rawRows) {
       if (r.state !== "planned" || r.kind !== null || !r.key.startsWith("next:")) continue;
       const unitId = low(clean(r.key.split(":").slice(2).join(":")));

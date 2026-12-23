@@ -1189,3 +1189,228 @@ test("H6: running writer in a reused worktree never inherits start time from pri
   assert.equal(res.rows["work:w-current"].startedAt, null, "reused worktree writer must keep startedAt unknown");
   assert.equal(res.rows["work:w-explicit-ok"].startedAt, now - 8 * MIN, "explicitly linked unlanded attempt fills startedAt");
 });
+
+test("hub118: worker createdAt sets startedAt for directly-run feature rows across builders, reviewers, idle, closed and archived workers; excludes leads/buddies", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 23, 1, 0, 0);
+  const res = buildFeatureTimelineTiming({
+    status: status({ work: [] }),
+    projectId: P,
+    pending: [],
+    views: [view([{
+      lane: laneDef("core"),
+      members: [
+        // Lead created hours earlier must NEVER pull start time back.
+        member(agent("lead-1", {
+          status: "running",
+          createdAt: iso(now - 180 * MIN),
+          labels: { role: "lead", profile: "Lead - Claude" },
+        }), { kind: "lead", agentType: "lead" }),
+        // Buddy created hours earlier must NEVER pull start time back.
+        member(agent("buddy-1", {
+          status: "running",
+          createdAt: iso(now - 150 * MIN),
+          labels: { role: "brainstorm", profile: "Buddy", feature: "Direct Feature" },
+        }), { kind: "brainstorm", agentType: "brainstorm" }),
+        // Archived writer (earliest valid worker) -> wins!
+        member(agent("w-archived", {
+          status: "closed",
+          archived: true,
+          archivedAt: iso(now - 40 * MIN),
+          createdAt: iso(now - 55 * MIN),
+          labels: { role: "worker", profile: "Implement", feature: "  direct   feature " },
+        })),
+        // Idle writer (newer than archived).
+        member(agent("w-idle", {
+          status: "idle",
+          createdAt: iso(now - 45 * MIN),
+          labels: { role: "worker", profile: "Implement", feature: "Direct Feature" },
+        })),
+        // Running reviewer on the same feature.
+        member(agent("rev-live", {
+          status: "running",
+          createdAt: iso(now - 10 * MIN),
+          labels: { role: "worker", profile: "UX Review", feature: "Direct Feature" },
+        }), { agentType: "review" }),
+        // Feature where only a reviewer is live and an earlier builder is archived -> reviewer/builder both count.
+        member(agent("rev-only-feat", {
+          status: "running",
+          createdAt: iso(now - 20 * MIN),
+          labels: { role: "worker", profile: "Review", feature: "Review Only Feature" },
+        }), { agentType: "review" }),
+        // Unlinked running worker in the same lane (no feature label, no run id) -> MUST NOT contribute.
+        member(agent("w-unlinked", {
+          status: "running",
+          createdAt: iso(now - 120 * MIN),
+          cwd: "/home/u/.vibesquad/worktrees/site/direct-feature",
+          labels: { role: "worker", profile: "Implement" },
+        })),
+        // Worker from another feature -> MUST NOT contribute.
+        member(agent("w-other-feat", {
+          status: "idle",
+          createdAt: iso(now - 95 * MIN),
+          labels: { role: "worker", profile: "Implement", feature: "Other Feature" },
+        })),
+      ],
+    }])],
+    now,
+  });
+
+  assert.equal(res.rows["feat:direct feature"].startedAt, now - 55 * MIN, "earliest archived/idle/live worker with same normalized feature wins; lead/buddy/unlinked/other-feature excluded");
+  assert.equal(res.rows["feat:review only feature"].startedAt, now - 20 * MIN, "reviewer createdAt counts when no lead/other worker leaks");
+});
+
+test("hub118: runId links workers across feature rows; dispatch/checkpoint/publish wins; work.createdAt/updatedAt never start time", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 23, 1, 0, 0);
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      work: [
+        // Work with recorded checkpoint -> checkpoint wins over earlier worker createdAt.
+        work("w-has-cp", "core", "active", {
+          nextAction: "Has checkpoint",
+          checkpoints: [{ ts: iso(now - 15 * MIN), summary: "go" }],
+          dispatch: { attempts: [{ agentId: "a-cp" }] },
+        }),
+        // Work with runId and NO dispatch/checkpoint/publish -> linked worker createdAt fills startedAt.
+        work("w-by-run", "core", "active", {
+          nextAction: "Linked by run id",
+          runId: "run-77",
+          createdAt: iso(now - 200 * MIN),
+          updatedAt: iso(now - 5 * MIN),
+          dispatch: { attempts: [{ agentId: "a-run-live" }] },
+        }),
+        // Work with NO runId and NO dispatch/checkpoint/publish, only createdAt/updatedAt -> startedAt MUST stay null.
+        work("w-no-start", "core", "active", {
+          nextAction: "No start recorded",
+          createdAt: iso(now - 120 * MIN),
+          updatedAt: iso(now - 5 * MIN),
+        }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{
+      lane: laneDef("core"),
+      members: [
+        member(agent("a-cp", {
+          status: "running",
+          createdAt: iso(now - 40 * MIN),
+          labels: { role: "worker", profile: "Implement", feature: "Has checkpoint", "vs.work-id": "w-has-cp" },
+        })),
+        member(agent("a-run-old", {
+          status: "closed",
+          createdAt: iso(now - 50 * MIN),
+          labels: { role: "worker", profile: "Implement", "vs.controller-run": "run-77" },
+        })),
+        member(agent("a-run-live", {
+          status: "running",
+          createdAt: iso(now - 12 * MIN),
+          labels: { role: "worker", profile: "Review", "vs.controller-run": "run-77" },
+        }), { agentType: "review" }),
+        member(agent("a-run-other", {
+          status: "idle",
+          createdAt: iso(now - 90 * MIN),
+          labels: { role: "worker", profile: "Implement", "vs.controller-run": "run-88" },
+        })),
+      ],
+    }])],
+    now,
+  });
+
+  assert.equal(res.rows["work:w-has-cp"].startedAt, now - 15 * MIN, "recorded checkpoint wins over worker createdAt");
+  assert.equal(res.rows["work:w-by-run"].startedAt, now - 50 * MIN, "earliest worker with matching runId fills startedAt; other runId and work.createdAt ignored");
+  assert.equal(res.rows["work:w-no-start"].startedAt, null, "work createdAt/updatedAt is never a start time");
+});
+
+test("hub118: after an earlier finished landing for the same feature label, only workers created after that landing count", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 23, 1, 0, 0);
+  const landingAt = now - 60 * MIN;
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      work: [
+        // Earlier finished work whose linked worker had feature "Relanded".
+        work("w-done-feat", "core", "done", {
+          nextAction: "Relanded v1",
+          dispatch: { attempts: [{ agentId: "a-prev-work", ts: iso(now - 180 * MIN) }] },
+          publish: { state: "published", finishedAt: iso(landingAt - 5 * MIN) },
+        }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{
+      lane: laneDef("core"),
+      members: [
+        // Before history landing -> MUST NOT count.
+        member(agent("a-prev-work", {
+          status: "closed",
+          createdAt: iso(now - 180 * MIN),
+          labels: { role: "worker", profile: "Implement", feature: "Relanded" },
+        })),
+        member(agent("a-at-landing", {
+          status: "idle",
+          createdAt: iso(landingAt),
+          labels: { role: "worker", profile: "Implement", feature: "Relanded" },
+        })),
+        // Created after landing -> counts!
+        member(agent("a-after-1", {
+          status: "idle",
+          createdAt: iso(now - 35 * MIN),
+          labels: { role: "worker", profile: "Implement", feature: "Relanded" },
+        })),
+        member(agent("a-after-2", {
+          status: "running",
+          createdAt: iso(now - 10 * MIN),
+          labels: { role: "worker", profile: "Implement", feature: "Relanded" },
+        })),
+      ],
+    }])],
+    now,
+    history: {
+      generatedAt: now,
+      units: [
+        // Earlier finished landing for the same feature label.
+        {
+          unit: "relanded-v1",
+          feature: "Relanded",
+          kind: "deliver",
+          writerStartAt: now - 120 * MIN,
+          lastEventAt: landingAt,
+          landedAt: landingAt,
+          landedSha: "relanded1234",
+        },
+        // Non-landed earlier attempt before landing -> MUST NOT count.
+        {
+          unit: "relanded-pre",
+          feature: "Relanded",
+          kind: "deliver",
+          writerStartAt: now - 90 * MIN,
+          lastEventAt: now - 70 * MIN,
+          landedAt: null,
+          landedSha: null,
+        },
+        // Non-landed attempt created after landing whose worker is no longer in roster -> counts!
+        {
+          unit: "relanded-v2-archived",
+          feature: "Relanded",
+          kind: "deliver",
+          writerStartAt: now - 40 * MIN,
+          lastEventAt: now - 36 * MIN,
+          landedAt: null,
+          landedSha: null,
+        },
+        // Future history entry (> now) -> MUST NOT count.
+        {
+          unit: "relanded-future",
+          feature: "Relanded",
+          kind: "deliver",
+          writerStartAt: now + 10 * MIN,
+          lastEventAt: now + 20 * MIN,
+          landedAt: null,
+          landedSha: null,
+        },
+      ],
+    },
+  });
+
+  assert.equal(res.rows["feat:relanded"].startedAt, now - 40 * MIN, "only workers/history created strictly after landing and <= now count");
+});
