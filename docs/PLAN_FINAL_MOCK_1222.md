@@ -164,6 +164,7 @@ Everything sits behind **one** local switch: `localStorage["vs.skin"] = "final-m
 4. **B1 starts from the merged chat work** (hub58-land-e). One Decide lands before B1 if it is ready, otherwise it rebases onto B1.
 5. **What looks missing:** real signals only, as in row 12. An empty section shows one quiet line.
 6. **Wireframe polish** idea-3547 goes in B7. Chat follow-up idea-3548 goes in B1.
+7. **Chat reloads between screens** (idea-3520, owner 12-22, 8:20 PM ET) goes in B1. The right stack is mounted in two separate trees (`BoringShellV2.tsx:390`) and `useTimeline` keeps no cache, so switching screens remounts the chat. B1 mounts it once, above the screen switch. Done when a browser test moves between Timeline, Decide and Wireframe in one project with the same chat DOM node, scroll position, unsent draft and no second timeline fetch.
 
 ---
 
