@@ -4,15 +4,23 @@ import { etClock } from "./etTime.ts";
 import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic.ts";
 
 export type BoardFilter = BoardBucket | null;
-export type TimelineViewMode = "board" | "waves";
+export type TimelineViewMode = "features" | "board" | "waves";
+/** v1 held "board" | "waves"; "board" was the old default, so it is not treated as a choice. */
 export const VIEW_KEY = "vs.timeline.view.v1";
+/** v2 is written only by an explicit pick in the view toggle (idea-3140: Features is the default). */
+export const VIEW_KEY_V2 = "vs.timeline.view.v2";
 export const QUIET_KEY = "vs.timeline.quiet.v1";
 
 type Store = Pick<Storage, "getItem" | "setItem"> | null;
+/** Features unless the owner picked Board or Waves on the v2 toggle; an old v1 "waves" pick is kept, an old v1 "board" (the old default) is not. */
 export function readViewMode(store: Store): TimelineViewMode {
-  try { return store?.getItem(VIEW_KEY) === "waves" ? "waves" : "board"; } catch { return "board"; }
+  try {
+    const v2 = store?.getItem(VIEW_KEY_V2);
+    if (v2 === "features" || v2 === "board" || v2 === "waves") return v2;
+    return store?.getItem(VIEW_KEY) === "waves" ? "waves" : "features";
+  } catch { return "features"; }
 }
-export function writeViewMode(store: Store, mode: TimelineViewMode) { try { store?.setItem(VIEW_KEY, mode); } catch { /* storage may be unavailable */ } }
+export function writeViewMode(store: Store, mode: TimelineViewMode) { try { store?.setItem(VIEW_KEY_V2, mode); } catch { /* storage may be unavailable */ } }
 export function readQuietOpen(store: Store): boolean {
   try { return store?.getItem(QUIET_KEY) === "1"; } catch { return false; }
 }

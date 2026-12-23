@@ -73,7 +73,9 @@ type AgentSpend = { agent: string; usd: number };
 
 export type SchedulerWork = {
   workId: string; project: string; lane: string; state: string; kind?: string;
-  waveNumber?: number; dispatch?: { attempts?: DispatchAttempt[] };
+  waveNumber?: number; dispatch?: { attempts?: DispatchAttempt[]; status?: string; reason?: string | null };
+  /** Written by retireWork (server/studio-scheduler.mjs): the wave loop's outcome and its reason code (idea-3420). */
+  retired?: { outcome?: string; reason?: string | null; ts?: string } | null;
   writerProvenance?: { sha?: string; family?: string | null }[];
   promiseRef?: string | null; nextAction?: string | null; spend?: Amounts; spendingLimit?: Limit;
   /** Free text, often empty. Set when work is blocked. */

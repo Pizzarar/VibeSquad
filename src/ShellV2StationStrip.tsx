@@ -138,6 +138,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
       if (event.target instanceof Element && event.target.closest(".shell-v2-cockpit-menu[open]")) return;
+      // A station view with an open inner pane (Timeline feature detail) closes that pane on Esc itself; the next Esc comes here.
+      if (event.target instanceof Element && event.target.closest("[data-owns-escape]")) return;
       const more = moreRef.current;
       if (more?.open) {
         event.preventDefault();
