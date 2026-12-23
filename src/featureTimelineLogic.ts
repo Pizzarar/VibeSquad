@@ -705,7 +705,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   const runningWorkList: WorkMeta[] = [];
   const runningWorkIdSet = new Set<string>();
   const runningByPromise = new Map<string, { work: WorkMeta[]; hasRunningPromiseRow: boolean }>();
-  const ensureRunningPromise = (pid: string) => {
+  const promiseEntryFor = (pid: string) => {
     let entry = runningByPromise.get(pid);
     if (!entry) { entry = { work: [], hasRunningPromiseRow: false }; runningByPromise.set(pid, entry); }
     return entry;
@@ -718,16 +718,16 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       const w2 = workById.get(wid) as WorkMeta | undefined;
       if (!w2) continue;
       runningWorkList.push(w2);
-      for (const pid of workPromiseIds(w2)) ensureRunningPromise(pid).work.push(w2);
+      for (const pid of workPromiseIds(w2)) promiseEntryFor(pid).work.push(w2);
     }
     if (r.key.startsWith("promise:")) {
       const pid = low(r.key.slice(8));
       runningPromiseIds.add(pid);
-      ensureRunningPromise(pid).hasRunningPromiseRow = true;
+      promiseEntryFor(pid).hasRunningPromiseRow = true;
     }
     for (const pid of r.promiseIds ?? []) {
       runningPromiseIds.add(pid);
-      const entry = ensureRunningPromise(pid);
+      const entry = promiseEntryFor(pid);
       if (r.key.startsWith("promise:")) entry.hasRunningPromiseRow = true;
     }
   }
