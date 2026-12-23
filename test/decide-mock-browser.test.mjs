@@ -320,10 +320,11 @@ async function measureContrast(page, selectors) {
   }, selectors);
 }
 
-async function openDecideSession(t, { theme = "dark", skin = true, plain = false, width = 1920, height = 1040, logsOverride = null }, body) {
+async function openDecideSession(t, { theme = "dark", skin = true, plain = false, width = 1920, height = 1040, logsOverride = null, mutate = null, decisionsFail = false, phone = false }, body) {
   const now = Date.now();
   const fx = makeFixture(now);
   if (logsOverride) fx.logsProjA = logsOverride(now);
+  mutate?.(fx, now);
   const postedAnswers = [];
   const postedPermissions = [];
 
@@ -338,8 +339,13 @@ async function openDecideSession(t, { theme = "dark", skin = true, plain = false
         [/\/__vibesquad\/inbox(?:\?|$)/, (route) => route.fulfill({ json: { ok: true, cards: [] } })],
         ["**/__vibesquad/bugs/hits*", (route) => route.fulfill({ json: { ok: true, hits: [], more: 0 } })],
         ["**/__vibesquad/leave*", (route) => route.fulfill({ json: { projects: [{ id: "proj-a", keepBuilding: false }] } })],
-        [/\/runner\/agents\/[^/]+\/timeline\?/, (route) => route.fulfill({ json: { entries: [], hasOlder: false } })],
-        ["**/__vibesquad/decisions", (route) => route.fulfill({ json: { items: fx.decisions } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, (route) => {
+          const id = /\/agents\/([^/]+)\/timeline/.exec(route.request().url())?.[1] ?? "";
+          return route.fulfill({ json: { entries: fx.timelines?.[id] ?? [], hasOlder: false } });
+        }],
+        ["**/__vibesquad/decisions", (route) => (decisionsFail
+          ? route.fulfill({ status: 500, json: { ok: false, error: "down" } })
+          : route.fulfill({ json: { items: fx.decisions } }))],
         ["**/__vibesquad/decisions/answer", async (route) => {
           const payload = route.request().postDataJSON();
           postedAnswers.push(payload);
@@ -391,8 +397,12 @@ async function openDecideSession(t, { theme = "dark", skin = true, plain = false
         };
       `,
     });
-    await page.getByTestId("shell-v2-frame").waitFor();
-    await page.getByTestId("shell-v2-decide-open").click();
+    if (phone) {
+      await page.locator("#shell-v2-phone-tab-needs").click();
+    } else {
+      await page.getByTestId("shell-v2-frame").waitFor();
+      await page.getByTestId("shell-v2-decide-open").click();
+    }
     await page.getByTestId("boring-decision-desk").waitFor();
     await body({ page, postedAnswers, postedPermissions, fx });
   });
@@ -702,3 +712,270 @@ test("Decide final-mock: empty Already answered shows plain line while Finished 
     },
   );
 });
+
+const plainAsk = (id, squad, lane, askText, ts, extra = {}) => ({
+  id, squad, squadName: squad === "proj-b" ? "Beta Tools" : "Alpha App", lane, ask: askText, decides: `Decides ${id}.`,
+  lean: "Yes", alts: ["Yes", "No"], kind: "yesno", ts, ...extra,
+});
+
+/** A long queue in every group, plus blocked work. */
+function crowd(fx, now) {
+  for (let i = 0; i < 14; i++) {
+    fx.decisions.push(plainAsk(`ny-more-${i}`, i % 2 ? "proj-b" : "proj-a", i % 2 ? "panel" : "ui", `Crowded question number ${i}?`, now - (60 + i) * 60_000));
+  }
+  fx.schedulerStatus.work.push({
+    workId: "w-stuck", project: "proj-b", lane: "panel", wave: 1, state: "blocked", nextAction: "Panel export", promiseRef: "proposal:p-stuck",
+  });
+}
+
+const filterOptions = (page) => page.getByTestId("decide-mock-project-filter").locator("option").allInnerTexts();
+
+test("Decide final-mock: filter counts match the title, name asleep projects, and say unknown when the list cannot load", { skip, timeout: 120_000 }, async (t) => {
+  const withSleeper = (fx, now) => {
+    fx.teams.folders = [{ name: "Sleep", asleep: true }];
+    fx.teams.teams.push({ id: "proj-c", name: "Gamma Kit", color: "#556677", folder: "Sleep", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }] });
+    fx.decisions.push(
+      { ...plainAsk("ny-sleep-1", "proj-c", "hub", "Sleeping question one?", now - 60_000), squadName: "Gamma Kit" },
+      { ...plainAsk("ny-sleep-2", "proj-c", "hub", "Sleeping question two?", now - 120_000), squadName: "Gamma Kit" },
+    );
+  };
+  await openDecideSession(t, { mutate: withSleeper }, async ({ page }) => {
+    await page.getByTestId("decide-mock-q-ny-att-1").waitFor();
+    await page.getByTestId("decide-mock-proposals-group").waitFor();
+    // Alpha: 4 questions + 1 proposal. Beta: 2 questions. Gamma is asleep, so the title and All projects leave its 2 out.
+    assert.deepEqual((await filterOptions(page)).map((o) => o.trim()), [
+      "All projects (7)", "Alpha App (5)", "Beta Tools (2)", "Gamma Kit (2, asleep)",
+    ]);
+    assert.match(await page.locator(".shell-v2-station-ramp-title").first().innerText(), /Decide: 7 waiting/);
+  });
+
+  await openDecideSession(t, { mutate: withSleeper, decisionsFail: true }, async ({ page }) => {
+    await page.getByTestId("decide-mock-project-filter").waitFor();
+    await page.waitForTimeout(500);
+    const options = (await filterOptions(page)).map((o) => o.trim());
+    assert.equal(options[0], "All projects (—)");
+    for (const o of options) assert.match(o, /\(—(?:, asleep)?\)$/, `no number may be claimed while the list is unknown: ${o}`);
+    assert.match(await page.locator(".shell-v2-station-ramp-title").first().innerText(), /unknown/);
+  });
+});
+
+test("Decide final-mock: every group is reachable at 1920x1040 and no question is listed twice", { skip, timeout: 120_000 }, async (t) => {
+  await openDecideSession(t, {
+    mutate: (fx, now) => {
+      crowd(fx, now);
+      // Real projects never share a lane id; a shared one puts this lead's chat in both projects (teams.ts crossTeamInLane).
+      fx.teams.teams[1].lanes[0].id = "hub-b";
+      // The lead's chat repeats a question that is already logged, linked by the message it came from as the server does.
+      const said = new Date(now - 30_000).toISOString();
+      fx.decisions.push(plainAsk("ny-mirror", "proj-a", "hub", "Keep the mirrored question once?", now - 30_000, { askerId: "ag-overlord", sourceRef: `message:ag-overlord/${said}` }));
+      fx.timelines = {
+        "ag-overlord": [{
+          timestamp: said, seqStart: 1,
+          item: { type: "assistant_message", text: "Need a call.\n\n```vs:decision\nsummary: Keep the mirrored question once?\ndecides: Decides ny-mirror.\ndo: Yes\nalt: No\n```\n\n```vs:decision\nsummary: Only asked in chat?\ndecides: Chat only.\ndo: Yes\nalt: No\n```\n" },
+        }],
+      };
+    },
+  }, async ({ page, fx }) => {
+    await page.getByTestId("decide-mock-q-ny-more-0").waitFor();
+    await page.getByTestId("decide-blocked-work").waitFor();
+    await page.getByTestId("decide-mock-queue").getByText("Only asked in chat?").waitFor();
+    await page.waitForTimeout(300);
+
+    const groups = ["decide-mock-questions", "decide-mock-agents-waiting", "decide-mock-proposals-group", "decide-held-work", "decide-blocked-work"];
+    for (const id of [...groups].reverse().concat(groups)) {
+      const jump = page.getByTestId(`${id}-jump`);
+      await jump.click();
+      const seen = await page.evaluate((testId) => {
+        const queue = document.querySelector('[data-testid="decide-mock-queue"]').getBoundingClientRect();
+        const jumps = document.querySelector('[data-testid="decide-mock-jumps"]').getBoundingClientRect();
+        const heading = document.querySelector(`[data-testid="${testId}"] h2`);
+        const h = heading.getBoundingClientRect();
+        return { focused: document.activeElement === heading, below: h.top >= jumps.bottom - 1, inside: h.bottom <= queue.bottom + 1, pinned: jumps.top >= queue.top - 1 && jumps.bottom <= queue.bottom };
+      }, id);
+      assert.deepEqual(seen, { focused: true, below: true, inside: true, pinned: true }, `${id} must be in view after its jump`);
+    }
+
+    const checkOnce = async (label) => {
+      const titles = await page.locator('[data-testid="decide-mock-queue"] .bdd-mock-q-title').allInnerTexts();
+      const clean = titles.map((x) => x.replace(/^✓/, "").trim());
+      for (const d of fx.decisions) assert.equal(clean.filter((x) => x === d.ask).length, 1, `${label}: "${d.ask}" must be listed exactly once`);
+      // Proves the chat was read, so the mirrored question was merged rather than never loaded.
+      assert.equal(clean.filter((x) => x === "Only asked in chat?").length, 1, `${label}: the chat-only question is listed once`);
+      const ids = await page.locator('[data-testid="decide-mock-queue"] [data-testid^="decide-mock-q-"]').evaluateAll((els) => els.map((e) => e.getAttribute("data-testid")));
+      assert.equal(new Set(ids).size, ids.length, `${label}: row ids must be unique`);
+    };
+    await checkOnce("oldest first");
+    await page.getByTestId("decide-mock-sort").selectOption("newest");
+    await checkOnce("newest first");
+  });
+});
+
+test("Decide final-mock: agent rows keep mark, name and Allow/Deny on one line; Resume confirmation fits", { skip, timeout: 120_000 }, async (t) => {
+  fs.mkdirSync(SHOTS_DIR, { recursive: true });
+  await openDecideSession(t, {}, async ({ page }) => {
+    const row = page.getByTestId("decide-mock-allow-ag-perm").locator("xpath=ancestor::*[@data-row-type='waiting-in-chat']");
+    const geo = await row.evaluate((el) => {
+      const box = (sel) => { const b = el.querySelector(sel).getBoundingClientRect(); return { left: b.left, right: b.right, mid: b.top + b.height / 2 }; };
+      return { h: el.getBoundingClientRect().height, dot: box(".bdd-mock-dot"), body: box(".bdd-mock-q-body"), allow: box(".bdd-mock-q-perm-btn") };
+    });
+    assert.ok(geo.dot.right + 8 <= geo.body.left, `mark sits left of the name with a gap (${JSON.stringify(geo)})`);
+    assert.ok(Math.abs(geo.dot.mid - geo.body.mid) < 6, `mark is level with the name (${JSON.stringify(geo)})`);
+    assert.ok(Math.abs(geo.allow.mid - geo.body.mid) < 6, "Allow is level with the name");
+    assert.ok(geo.body.right <= geo.allow.left + 1, "the reason never runs under Allow");
+    assert.ok(geo.h <= 60, `two-line row, got ${geo.h}px`);
+
+    const held = page.locator('[data-testid="decide-held-work"] [data-row-type="held"]').first();
+    await held.getByTestId("shell-v2-hold-card").click();
+    const confirm = held.getByTestId("shell-v2-lift-confirm");
+    await confirm.waitFor();
+    const fit = await confirm.evaluate((el) => {
+      const q = document.querySelector('[data-testid="decide-mock-queue"]').getBoundingClientRect();
+      const b = el.getBoundingClientRect();
+      return { overflow: el.scrollWidth - el.clientWidth, left: b.left >= q.left, right: b.right <= q.right + 1 };
+    });
+    assert.ok(fit.overflow <= 1 && fit.left && fit.right, `confirmation stays inside the list (${JSON.stringify(fit)})`);
+    assert.equal(await page.getByTestId("shell-v2-lift-no").evaluate((el) => {
+      const b = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(b.left + b.width / 2, b.bottom - 2));
+    }), true, "the whole Keep held button is on screen");
+    await page.screenshot({ path: path.join(SHOTS_DIR, "decide-dark-resume-open.png") });
+    await held.getByTestId("shell-v2-lift-no").click();
+    assert.equal(await confirm.count(), 0, "Keep held closes the confirmation");
+  });
+});
+
+test("Decide final-mock: a feature in the same lane is not linked without a recorded id", { skip, timeout: 120_000 }, async (t) => {
+  await openDecideSession(t, {
+    mutate: (fx, now) => fx.decisions.push(plainAsk("ny-lane-only", "proj-a", "combat", "Same lane, different feature?", now - 60_000)),
+  }, async ({ page }) => {
+    await page.getByTestId("decide-mock-feature").waitFor();
+    await page.getByTestId("decide-mock-q-ny-lane-only").click();
+    await page.getByTestId("boring-decision-card-ny-lane-only").waitFor();
+    await page.waitForTimeout(200);
+    assert.equal(await page.getByTestId("decide-mock-feature").count(), 0, "sharing a lane with Combat Loop is not a link");
+  });
+});
+
+test("Decide final-mock: Go with all N sends exactly those N when N is more than 2", { skip, timeout: 120_000 }, async (t) => {
+  await openDecideSession(t, {
+    mutate: (fx, now) => {
+      for (let i = 1; i <= 3; i++) fx.decisions.push(plainAsk(`ny-go-${i}`, i === 2 ? "proj-b" : "proj-a", i === 2 ? "panel" : "ui", `Extra pick ${i}?`, now - i * 60_000));
+    },
+  }, async ({ page, postedAnswers }) => {
+    await page.getByTestId("decide-mock-q-ny-go-3").waitFor();
+    const go = page.getByTestId("decide-mock-go-all-picks");
+    assert.equal((await go.innerText()).trim(), "Go with all 5 picks");
+    await go.click();
+    await page.getByTestId("boring-decision-send-now-btn").click();
+    await page.waitForTimeout(400);
+    assert.equal(postedAnswers.length, 1, "one request");
+    assert.deepEqual(postedAnswers[0].answers.map((a) => a.id).sort(), ["ny-att-1", "ny-go-1", "ny-go-2", "ny-go-3", "ny-plain-2"]);
+  });
+});
+
+for (const theme of ["dark", "light"]) {
+  test(`Decide final-mock: 320px fits and selected row, jump line and pick box stay readable (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+    fs.mkdirSync(SHOTS_DIR, { recursive: true });
+    const sels = [
+      ".bdd-mock-q-row.is-selected .bdd-mock-q-title", ".bdd-mock-q-row.is-selected .bdd-mock-q-sub", ".bdd-mock-q-row.is-selected .bdd-mock-q-age",
+      ".bdd-mock-jumps .mock-t", ".bdd-mock-jump-n", ".bdd-mock-lean-kicker", ".bdd-mock-lean-title",
+    ];
+    const contrast = async (page, label) => {
+      const got = await measureContrast(page, sels);
+      assert.deepEqual(got.map((c) => c.sel), sels, `${label}: every part must be on screen`);
+      for (const c of got) assert.ok(c.ratio >= 4.5, `${label} ${c.sel} = ${c.ratio}:1 (${c.fg} on ${c.bg})`);
+      // The pick button is a bitmap frame, so its fill comes from the pixels behind its text, not from CSS.
+      const button = page.locator(".bdd-mock-lean-box button.mock-b1");
+      const px = PNG.sync.read(await button.screenshot());
+      const seen = new Map();
+      for (let i = 0; i < px.data.length; i += 4) {
+        const key = `rgb(${px.data[i]}, ${px.data[i + 1]}, ${px.data[i + 2]})`;
+        seen.set(key, (seen.get(key) ?? 0) + 1);
+      }
+      const fill = [...seen].sort((a, b) => b[1] - a[1])[0][0];
+      const ratio = await button.evaluate((el, bg) => {
+        const lum = (c) => c.match(/\d+/g).slice(0, 3).map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+        const [a, b] = [lum(getComputedStyle(el).color), lum(bg)];
+        return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      }, fill);
+      assert.ok(ratio >= 4.5, `${label} pick button = ${ratio.toFixed(2)}:1 on ${fill}`);
+      const jump = page.locator(".bdd-mock-jumps .mock-t").nth(1);
+      await jump.focus();
+      await jump.hover();
+      const [hover] = await measureContrast(page, [".bdd-mock-jumps .mock-t:hover"]);
+      assert.ok(hover.ratio >= 4.5, `${label} jump hover = ${hover.ratio}:1 (${hover.fg} on ${hover.bg})`);
+      await page.mouse.move(0, 0);
+    };
+    await openDecideSession(t, { theme }, async ({ page }) => {
+      await page.getByTestId("decide-mock-lean-box-ny-att-1").waitFor();
+      await contrast(page, `${theme} 1920`);
+    });
+    await openDecideSession(t, { theme, width: 320, height: 720, phone: true }, async ({ page }) => {
+      await page.getByTestId("decide-mock-lean-box-ny-att-1").waitFor();
+      await page.waitForTimeout(200);
+      const spill = await page.evaluate(() => {
+        const desk = document.querySelector('[data-testid="boring-decision-desk"]');
+        return {
+          page: document.documentElement.scrollWidth - window.innerWidth,
+          out: [...desk.querySelectorAll("button, select, input, textarea, h1, h2, h3, p, img, .bdd-mock-q-title, .bdd-mock-q-sub")]
+            .filter((el) => el.checkVisibility() && el.getBoundingClientRect().width > 1)
+            .filter((el) => { const b = el.getBoundingClientRect(); return b.left < -1 || b.right > window.innerWidth + 1; })
+            .map((el) => `${el.tagName}.${el.className}: ${(el.textContent || "").slice(0, 40)}`),
+        };
+      });
+      await page.screenshot({ path: path.join(SHOTS_DIR, `decide-${theme}-320.png`) });
+      assert.ok(spill.page <= 0, `no sideways scroll at 320px (${spill.page}px)`);
+      assert.deepEqual(spill.out, [], "nothing runs off the 320px screen");
+      await contrast(page, `${theme} 320`);
+    });
+  });
+}
+
+for (const theme of ["dark", "light"]) {
+  test(`Decide final-mock: every piece of text on the Plain page reads at 4.5:1 or better (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+    await openDecideSession(t, { theme, plain: true }, async ({ page }) => {
+      await page.getByTestId("decide-mock-lean-box-ny-att-1").waitFor();
+      await page.getByTestId("decide-mock-feature").waitFor();
+      await page.waitForTimeout(200);
+      const got = await page.evaluate(() => {
+        const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+        const rgba = (c) => {
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillStyle = c;
+          ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+          return [r, g, b, a / 255];
+        };
+        const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3]));
+        const lum = (c) => c.map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+        const rows = [];
+        for (const el of document.querySelector(".bdd-mock-frame").querySelectorAll("*")) {
+          const typed = el.matches("input, textarea");
+          const text = typed ? el.value || el.placeholder : [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data).join("").trim();
+          if (!text || !el.checkVisibility() || el.getBoundingClientRect().width <= 1) continue;
+          const chain = [];
+          let dimmed = 1;
+          let image = false;
+          for (let up = el; up; up = up.parentElement) {
+            const style = getComputedStyle(up);
+            dimmed *= Number(style.opacity);
+            const bg = rgba(style.backgroundColor);
+            if (chain.at(-1)?.[3] !== 1) {
+              image ||= style.backgroundImage !== "none";
+              chain.push(bg);
+            }
+          }
+          const bg = chain.reduceRight((under, layer) => over(layer, under), [255, 255, 255]);
+          const fg = over(rgba(getComputedStyle(el, typed && !el.value ? "::placeholder" : null).color), bg);
+          const [a, b] = [lum(fg), lum(bg)];
+          rows.push({ what: `${el.tagName}.${el.className}: ${text.slice(0, 40)}`, ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05), dimmed, image, colours: `${fg.map(Math.round)} on ${bg.map(Math.round)}` });
+        }
+        return rows.sort((x, y) => x.ratio - y.ratio);
+      });
+      t.diagnostic(`${got.length} texts, lowest ${got[0]?.ratio.toFixed(2)}:1 ${got[0]?.what}`);
+      assert.ok(got.length > 30, `only ${got.length} texts measured`);
+      assert.deepEqual(got.filter((r) => r.ratio < 4.5 || r.dimmed < 1 || r.image), [], "Plain text is solid colour on solid colour, 4.5:1 or better");
+      await page.screenshot({ path: path.join(SHOTS_DIR, `decide-plain-${theme}-1920x1040.png`) });
+    });
+  });
+}
