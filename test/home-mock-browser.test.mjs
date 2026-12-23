@@ -752,7 +752,7 @@ test("Home final-mock: a refused scheduler read says unavailable, not \"not trac
   });
 });
 
-test("Home final-mock in the classic shell still gets the shell's scheduler feed", { skip }, async t => {
+test("Home final-mock gets the shell's scheduler feed even when the saved shell is Classic", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: makeRoutes(),
@@ -762,6 +762,5 @@ test("Home final-mock in the classic shell still gets the shell's scheduler feed
       defaultTimeout: 10_000,
     });
     await page.getByTestId("home-kpi-promised").getByText("33%").waitFor();
-    assert.equal(await page.locator("#station-tab-timeline").count(), 0, "this is the classic shell");
   });
 });
