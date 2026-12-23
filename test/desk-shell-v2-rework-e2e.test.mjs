@@ -1,5 +1,5 @@
 // Shell v2 U3 rework checks in the real app: a lift confirmation closes when its target moves, and at 700px every
-// unresolved card (77 here) can be found in the Promise track, opened and held. Screenshots: $VS_TEST_SHELL_V2_SCREENSHOTS.
+// unresolved card (77 here) can be found on the Timeline Board, picked and held (the Promise track column went 12-22, idea-3140). Screenshots: $VS_TEST_SHELL_V2_SCREENSHOTS.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
@@ -43,7 +43,7 @@ async function session(t, viewport, work, body, hooks = {}) {
       ],
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport, colorScheme: "light" },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")`,
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v2", "waves")`,
       defaultTimeout: 8_000,
     });
     await page.getByTestId("boring-station-bar").waitFor();
@@ -52,39 +52,40 @@ async function session(t, viewport, work, body, hooks = {}) {
     await page.getByTestId("shell-v2-build-timeline").waitFor();
     const stationsMenu = page.locator(".shell-v2-cockpit-stations > summary");
     if (await stationsMenu.isVisible()) await stationsMenu.click();
-    await page.locator("#station-tab-usage").click();
-    await page.getByTestId("shell-v2-promise-slot").first().waitFor();
-    await body({ page, writes, id: name => page.getByTestId(name) });
+    await page.locator("#station-tab-timeline").click();
+    await page.locator("[data-timeline-card]").first().waitFor();
+    await body({ page, writes, id: name => page.getByTestId(name), card: workId => page.locator(`[data-timeline-card="work:${workId}"]`).first() });
   });
 }
 
 test("a lift confirmation closes when the selected card changes", { timeout: 90_000, skip }, async t => {
-  await session(t, { width: 1440, height: 900 }, crowd().slice(0, 2).concat([card("run", "active", "Running")]), async ({ page, writes, id }) => {
-    await page.getByRole("button", { name: /^Held A · .* · Held$/ }).click();
+  await session(t, { width: 1440, height: 900 }, crowd().slice(0, 2).concat([card("run", "active", "Running")]), async ({ page, writes, id, card: pick }) => {
+    await pick("held-a").click();
     if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
     await id("shell-v2-hold-card").click();
     assert.match(await id("shell-v2-lift-confirm").innerText(), /Held A/);
-    await page.getByRole("button", { name: /^Held B · .* · Held$/ }).click();
+    if (await id("shell-v2-hold-card").isVisible()) await page.getByText("Navigate", { exact: true }).click();
+    // DOM click: after scrolling, this card can sit under the Board's sticky column head (pointer intercepted; carded separately).
+    await pick("held-b").evaluate(node => node.click());
     await id("shell-v2-lift-confirm").waitFor({ state: "detached" });
     // Reopen on B, then pick a card that is not held (scheduler-only row: "Queued for build", not Building, desk99): closed again, nothing sent.
     if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
     await id("shell-v2-hold-card").click();
     assert.match(await id("shell-v2-lift-confirm").innerText(), /Held B/);
-    await page.getByRole("button", { name: /^Running · .* · Queued for build$/ }).evaluate(node => node.click());
+    await pick("run").evaluate(node => node.click());
     await id("shell-v2-lift-confirm").waitFor({ state: "detached" });
     assert.deepEqual(writes, []);
   });
 });
 
-test("at 700px the last of 77 slots can be opened and held", { timeout: 90_000, skip }, async t => {
-  await session(t, { width: 700, height: 844 }, crowd(), async ({ page, writes, id }) => {
-    const slots = id("shell-v2-promise-slot");
-    assert.equal(await slots.count(), 77);
-    assert.match(await slots.last().innerText(), /Card 74/);
-    await slots.last().click();
-    assert.match(await id("shell-v2-selection").innerText(), /^Card: Card 74/);
-    assert.equal(await slots.last().getAttribute("aria-expanded"), "true");
-    assert.equal(await page.locator('.shell-v2-slot-toggle[aria-expanded="true"]').count(), 1);
+test("at 700px the last of 77 cards can be picked on the Timeline Board and held", { timeout: 90_000, skip }, async t => {
+  await session(t, { width: 700, height: 844 }, crowd(), async ({ page, writes, id, card: pick }) => {
+    const last = pick("c74");
+    await last.scrollIntoViewIfNeeded();
+    assert.match(await last.innerText(), /Card 74/);
+    await last.click();
+    if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
+    await page.waitForFunction(() => /Card 74/.test(document.querySelector('[data-testid="shell-v2-hold-card"]')?.getAttribute("aria-label") ?? ""));
     if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
     await id("shell-v2-hold-card").click();
     await page.getByRole("button", { name: /^Lift hold: Card/ }).waitFor();
@@ -95,8 +96,8 @@ test("at 700px the last of 77 slots can be opened and held", { timeout: 90_000, 
 test("Hold Lane carries on past a card that finished, and holds a sibling that appeared before the action read", { timeout: 90_000, skip }, async t => {
   const lane = [card("first", "queued", "First"), card("second", "queued", "Second")];
   const arm = { on: false };
-  await session(t, { width: 1440, height: 900 }, lane, async ({ page, writes, id }) => {
-    await page.getByRole("button", { name: /^First · .* · Queued$/ }).click();
+  await session(t, { width: 1440, height: 900 }, lane, async ({ page, writes, id, card: pick }) => {
+    await pick("first").click();
     arm.on = true; // the next scheduler read is the Hold Lane action read
     await page.getByText("Navigate", { exact: true }).click();
     await id("shell-v2-hold-lane").click();
@@ -109,43 +110,39 @@ test("Hold Lane carries on past a card that finished, and holds a sibling that a
   });
 });
 
-test("at 700px End and Enter open the last Promise slot by keyboard", { timeout: 90_000, skip }, async t => {
-  await session(t, { width: 700, height: 844 }, crowd(), async ({ page, id }) => {
-    const slots = id("shell-v2-promise-slot");
-    await slots.first().focus();
-    await page.keyboard.press("End");
-    assert.equal(await slots.last().evaluate(node => node === document.activeElement), true);
+test("at 700px the last card is picked by keyboard (focus, Enter) and becomes the Hold card target", { timeout: 90_000, skip }, async t => {
+  await session(t, { width: 700, height: 844 }, crowd(), async ({ page, id, card: pick }) => {
+    await pick("c74").focus();
     await page.keyboard.press("Enter");
-    assert.equal(await slots.last().getAttribute("aria-expanded"), "true");
-    await page.keyboard.press("Home");
-    await page.keyboard.press("Space");
-    assert.equal(await slots.last().getAttribute("aria-expanded"), "false");
-    assert.equal(await slots.first().getAttribute("aria-expanded"), "true");
+    if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
+    await page.waitForFunction(() => /Card 74/.test(document.querySelector('[data-testid="shell-v2-hold-card"]')?.getAttribute("aria-label") ?? ""));
   });
 });
 
 test("on Home the selected-card caption names the project", { timeout: 90_000, skip }, async t => {
-  await session(t, { width: 1440, height: 900 }, [card("a", "queued", "Alpha")], async ({ page, id }) => {
+  await session(t, { width: 1440, height: 900 }, [card("a", "queued", "Alpha")], async ({ page, id, card: pick }) => {
+    await pick("a").click(); // picked on the Timeline; Home keeps it
     await page.getByText("Navigate", { exact: true }).click();
     await page.locator(".shell-v2-cockpit-menu").getByRole("button", { name: "Home", exact: true }).click();
-    await id("shell-v2-track").getByRole("button", { name: "Alpha · VibeSquad · VibeSquad · Queued", exact: true }).click();
+    await page.waitForFunction(() => /^Card: Alpha/.test(document.querySelector('[data-testid="shell-v2-selection"]')?.textContent ?? ""));
     assert.equal(await id("shell-v2-selection").innerText(), "Card: Alpha · VibeSquad · VibeSquad · queued");
   });
 });
 
-test("a Lift refused with a 409 shows the refusal; Promise slots keep native Space; focus stays on the Hold button", { timeout: 90_000, skip }, async t => {
+test("a Lift refused with a 409 shows the refusal; a Board card picks with Space; focus stays on the Hold button", { timeout: 90_000, skip }, async t => {
   const lane = [card("a", "held", "Alpha"), card("b", "queued", "Beta")];
-  await session(t, { width: 1440, height: 900 }, lane, async ({ page, writes, id }) => {
-    await page.getByRole("button", { name: /^Alpha · .* · Held$/ }).click();
+  await session(t, { width: 1440, height: 900 }, lane, async ({ page, writes, id, card: pick }) => {
+    await pick("a").click();
     if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
     await id("shell-v2-hold-card").click();
     await id("shell-v2-lift-yes").click();
     await page.locator(".shell-v2-hold-error").waitFor();
     assert.match(await page.locator(".shell-v2-hold-error").innerText(), /read-only for this lane/);
     assert.deepEqual(writes, [["readonly", "a"]]);
-    await id("shell-v2-promise-slot").filter({ hasText: "Beta" }).focus();
+    await pick("b").focus();
     await page.keyboard.press("Space");
-    assert.match(await id("shell-v2-selection").innerText(), /^Card: Beta/);
+    if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
+    await page.waitForFunction(() => /Beta/.test(document.querySelector('[data-testid="shell-v2-hold-card"]')?.getAttribute("aria-label") ?? ""));
     // Focus returns to the originating control after a successful Hold.
     await id("shell-v2-hold-card").focus();
     await page.keyboard.press("Enter");
