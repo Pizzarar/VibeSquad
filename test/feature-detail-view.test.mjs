@@ -7,6 +7,7 @@ import { PNG } from "pngjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 import { featureTabId, resolveTabKind } from "../src/panes.ts";
 import { buildFeatureDetailModel } from "../src/featureDetailLogic.ts";
+import { parkControl, planFromProposal, sendParkRequests } from "../src/featurePageActions.ts";
 import { etWallTimeToUtcMs } from "../src/featureTimelineTiming.ts";
 
 const pw = resolvePlaywright({ npx: false });
@@ -192,6 +193,9 @@ test("buildFeatureDetailModel: checking feature maps stage, ET events, spend wit
     assert.ok(model.events[i - 1].ts >= model.events[i].ts, "events sorted newest first");
   }
   assert.ok(model.touches?.lanes.includes("UI Layout"));
+  assert.match(model.touchesText, /^Part of UI Layout\./);
+  assert.equal(model.proposalId, "prop-layout");
+  assert.deepEqual(model.workIds, ["w-layout"]);
 });
 
 test("buildFeatureDetailModel: shows distinct nextAction under The plan when a second linked work row adds detail", () => {
@@ -310,6 +314,44 @@ test("buildFeatureDetailModel: stalled/errored feature uses bad stage tone", () 
   assert.equal(stalled.stageTone, "bad");
 });
 
+test("parkControl: holds only this feature's own work, resumes with the hold id, and is absent without scheduler work", () => {
+  const work = (workId, state, extra = {}) => ({ workId, project: "vibesquad", lane: "ui", state, ...extra });
+  const heldAt = iso(DEMO_NOW);
+  const held = work("b", "held", { heldAt, checkpoints: [{ id: "cp-h", ts: heldAt, actor: "scheduler", summary: "Waiting on art" }] });
+  const status = rows => ({ projects: {}, work: rows });
+  const part = parkControl(status([work("a", "active"), held, work("other", "active")]), "vibesquad", ["a", "b"]);
+  assert.equal(part.action, "park");
+  assert.deepEqual(part.requests.map(q => [q.path, q.body.workId, q.body.project]), [["/__vibesquad/scheduler/hold", "a", undefined]]);
+  const lift = parkControl(status([held]), "vibesquad", ["b"]);
+  assert.equal(lift.action, "resume");
+  assert.equal(lift.reason, "Waiting on art");
+  assert.equal(lift.requests[0].path, "/__vibesquad/scheduler/unhold");
+  assert.equal(lift.requests[0].body.holdId, "cp-h");
+  assert.equal(parkControl(status([work("a", "done")]), "vibesquad", ["a"]), null);
+  assert.equal(parkControl(status([]), "vibesquad", []), null);
+  assert.equal(parkControl(null, "vibesquad", ["a"]), null);
+});
+
+test("sendParkRequests: sends all, skips work that moved on, reports real failures", async () => {
+  const reqs = ["a", "b"].map(workId => ({ path: "/__vibesquad/scheduler/hold", body: { workId, reason: "r" } }));
+  const reply = (status, error) => ({ ok: status === 200, status, json: async () => ({ error }) });
+  const sent = [];
+  const by = map => async (_path, init) => { const id = JSON.parse(init.body).workId; sent.push(id); return map[id]; };
+  assert.deepEqual(await sendParkRequests(reqs, by({ a: reply(409, "work cannot be held"), b: reply(200) })), { done: 1, skipped: 1 });
+  await assert.rejects(sendParkRequests(reqs, by({ a: reply(403, "forbidden"), b: reply(200) })), /1 of 2 failed: forbidden/);
+  assert.deepEqual(sent, ["a", "b", "a", "b"], "a failure does not stop the rest");
+  await assert.rejects(sendParkRequests([{ path: "/__vibesquad/scheduler/unhold", body: { workId: "a", reason: "r" } }], by({ a: reply(409, "The hold changed") })), /The hold changed/);
+});
+
+test("planFromProposal: keeps the recorded wording, and is null without a promise", () => {
+  assert.deepEqual(planFromProposal({ promise: { kind: "deliver", direction: "One header.", completionCondition: "- Opens fast\n- Fits 320px", acceptanceScene: "Opens fast." } }),
+    { plan: ["One header."], doneWhen: ["Opens fast", "Fits 320px"] });
+  assert.deepEqual(planFromProposal({ promise: { kind: "explore", curiosity: "Is it calmer?", experiment: "Try it a day." } }),
+    { plan: ["Is it calmer?", "Try it a day."], doneWhen: [] });
+  assert.equal(planFromProposal({ title: "x" }), null);
+  assert.equal(planFromProposal(undefined), null);
+});
+
 test("no mock sample strings shipped in FeatureDetailView or featureDetail.css", () => {
   const tsx = fs.readFileSync(path.resolve("src/FeatureDetailView.tsx"), "utf8");
   const css = fs.readFileSync(path.resolve("src/featureDetail.css"), "utf8");
@@ -402,7 +444,7 @@ test("B3 Feature page browser: open from Timeline, Ask Overlord prefill, no fake
     // Verify real sections & honest omissions
     assert.equal(await detail.getByTestId("fd-stages").getAttribute("data-stage"), "checking");
     assert.equal(await detail.getByTestId("fd-try-btn").count(), 1);
-    assert.equal(await detail.getByRole("button", { name: "Park" }).count(), 0, "Park button must be omitted (no backend endpoint)");
+    assert.equal(await page.getByTestId("fd-park").innerText(), "Park", "a feature with live scheduler work can be parked");
     assert.equal(await detail.getByText("Done when").count(), 0, "Done when section must be omitted (no structured data)");
     assert.doesNotMatch(await detail.innerText(), /Building \$/i, "must not fabricate cost split");
     assert.equal((await detail.getByTestId("fd-cost-val").innerText()).trim(), "$1.35");
@@ -655,5 +697,134 @@ test("B3 Feature page browser: renders The plan on the left when distinct plan d
       fs.mkdirSync(SHOTS, { recursive: true });
       await page.screenshot({ path: path.join(SHOTS, "feature-with-plan-1920-dark.png") });
     }
+  });
+});
+
+test("B3 Feature page browser: recorded plan and Done when show; Park asks, reports a failure, then parks; Resume lifts the same hold", { skip, timeout: 120_000 }, async t => {
+  const fixture = makeFixture();
+  const live = fixture.work.map(w => ({ ...w }));
+  const row = live.find(w => w.workId === "w-layout");
+  const posts = [];
+  const errors = [];
+  let failNext = true;
+  const promise = { kind: "deliver", direction: "One header per project, with every tool one click away.", accountableLead: "lead",
+    completionCondition: "Every tool opens from the header.\nThe header fits a 1440 wide window.", acceptanceScene: "Open any project and reach every tool in one click.", spendingLimit: { maxUsd: 5 } };
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
+      initScript: `
+        localStorage.setItem("vs.vibePicked","1");
+        localStorage.setItem("vs.shell","v2");
+        localStorage.setItem("vs.firstRunDone","1");
+        localStorage.setItem("vs.theme","dark");
+        localStorage.setItem("vs.skin","final-mock");
+        const __OrigDate = Date; const __fixed = ${DEMO_NOW};
+        class FixedDate extends __OrigDate { constructor(...a) { if (a.length === 0) super(__fixed); else super(...a); } static now() { return __fixed; } }
+        window.Date = FixedDate;
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen && this.onopen();
+              this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+              this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(fixture.agents)} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/fonts/*.woff2", r => {
+          const fname = path.basename(new URL(r.request().url()).pathname);
+          const fpath = path.join(DIST_FONTS_DIR, fname);
+          if (fs.existsSync(fpath)) return r.fulfill({ status: 200, contentType: "font/woff2", body: fs.readFileSync(fpath) });
+          return r.continue();
+        }],
+        ["**/api/teams", r => r.fulfill({ json: { teams: fixture.teams, folders: [] } })],
+        [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
+        ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+        ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => r.fulfill({
+          json: {
+            ok: true,
+            projects: { vibesquad: { waveNumber: 4 } },
+            work: live,
+            laneNext: fixture.laneNext,
+            promises: fixture.promises,
+            history: fixture.history,
+          },
+        })],
+        [/\/__vibesquad\/bugs\/hits(?:\?|$)/, r => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+        [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
+        ["**/__vibesquad/proposals/find?*", r => r.fulfill({ json: r.request().url().includes("proposalId=prop-layout")
+          ? { ok: true, laneId: "ui", proposal: { id: "prop-layout", promise } } : { ok: true, items: [] } })],
+        [/\/__vibesquad\/scheduler\/(un)?hold$/, r => {
+          const lift = r.request().url().endsWith("/unhold");
+          posts.push([lift ? "unhold" : "hold", r.request().postDataJSON()]);
+          if (failNext) { failNext = false; return r.fulfill({ status: 500, json: { error: "disk full" } }); }
+          if (lift) row.state = "queued";
+          else {
+            row.heldAt = iso(DEMO_NOW);
+            row.checkpoints = [...row.checkpoints, { id: "cp-hold", ts: row.heldAt, actor: "scheduler", summary: r.request().postDataJSON().reason }];
+            row.state = "held";
+          }
+          return r.fulfill({ json: { ok: true } });
+        }],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
+      ],
+      url: baseUrl + "/?team=vibesquad&focus=1&agent=" + encodeURIComponent("feature:work:w-layout"),
+    });
+
+    page.on("pageerror", err => errors.push(err.message));
+    const detail = page.getByTestId("feature-detail");
+    await detail.getByTestId("fd-done-when").waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    assert.match(await detail.getByTestId("fd-plan").innerText(), /One header per project/);
+    assert.equal(await detail.locator(".fd-done li").count(), 3);
+    assert.doesNotMatch(await detail.getByTestId("fd-done-when").innerText(), /passed|checking/i, "no per-line result is recorded, so none is shown");
+    if (SHOTS) {
+      fs.mkdirSync(SHOTS, { recursive: true });
+      for (const [name, theme, plain] of [["dark", "dark", false], ["light", "light", false], ["plain", "dark", true]]) {
+        await page.evaluate(([th, pl]) => { const d = document.documentElement.dataset; d.theme = th; if (pl) d.plain = "1"; else delete d.plain; }, [theme, plain]);
+        await page.waitForTimeout(300);
+        await page.screenshot({ path: path.join(SHOTS, `feature-full-1920-${name}.png`) });
+      }
+      await page.evaluate(() => { delete document.documentElement.dataset.plain; });
+    }
+
+    const parkBtn = page.getByTestId("fd-park");
+    await parkBtn.click();
+    assert.equal(posts.length, 0, "Park asks before it stops anyone");
+    await page.keyboard.press("Escape");
+    assert.equal(await detail.getByTestId("fd-park-confirm").count(), 0, "Escape cancels");
+
+    await parkBtn.click();
+    await page.waitForFunction(() => document.activeElement?.dataset.testid === "fd-park-yes");
+    if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "feature-park-ask-1920.png") });
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => /disk full/.test(document.querySelector('[data-testid="fd-park-error"]')?.textContent ?? ""));
+    assert.equal(await parkBtn.innerText(), "Park", "a failed Park still offers Park");
+
+    await parkBtn.click();
+    await detail.getByTestId("fd-park-yes").dblclick();
+    await page.waitForFunction(() => document.querySelector('[data-testid="fd-park"]')?.textContent === "Resume");
+    assert.equal(posts.length, 2, "a double click sends one hold");
+    assert.deepEqual([posts[1][0], posts[1][1].workId, posts[1][1].project], ["hold", "w-layout", undefined]);
+    assert.match(await detail.getByTestId("fd-subtitle").innerText(), /Parked\./);
+    assert.equal(await detail.getByTestId("fd-park-error").innerText(), "");
+
+    await parkBtn.click();
+    await detail.getByTestId("fd-park-yes").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="fd-park"]')?.textContent === "Park");
+    assert.equal(posts[2][0], "unhold");
+    assert.equal(posts[2][1].holdId, "cp-hold");
+
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.waitForTimeout(300);
+    assert.ok(await page.evaluate(() => { const b = document.querySelector(".fd-body"); return !b || b.scrollWidth <= b.clientWidth + 1; }), "no sideways scroll at 320px");
+    assert.deepEqual(errors, []);
   });
 });
