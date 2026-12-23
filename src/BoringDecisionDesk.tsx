@@ -3276,8 +3276,8 @@ export function BoringDecisionDesk({
 
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
       {moreOnly ? (!DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />) : <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
-        {!isOneDecide && <div className="boring-decision-section-head">
-          <h2 className="boring-decision-section-title">Decisions</h2>
+        {(!isOneDecide || deferred.length > 0) && <div className="boring-decision-section-head">
+          {!isOneDecide && <h2 className="boring-decision-section-title">Decisions</h2>}
           <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
         </div>}
         {!DEMO && !cardsOnly && !isOneDecide && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}

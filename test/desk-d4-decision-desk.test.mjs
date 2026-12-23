@@ -567,10 +567,12 @@ test("F4 shows one oldest answer per project and six deferred answers with ages"
   const clickSummary = (fold) => fold.props.children[0].props.onClick({ preventDefault() {} });
   const title = walk(deferred, (n) => n.props?.id === "boring-decision-deferred-title")[0];
   const note = walk(deferred, (n) => n.props?.id === "boring-decision-deferred-note")[0];
+  const meta = walk(feed, (n) => n.props?.className === "boring-decision-section-meta")[0];
   assert.equal(deferred.type, "details");
   assert.equal(deferred.props.open, false);
   assert.equal(title.props.children.join(""), "Deferred · 6");
   assert.equal(note.props.children.trim(), "Held back: one creative question per project, 3 projects at a time. They move up as you answer.");
+  assert.equal(meta.props.children.join(""), "Oldest first · 5 shown · 6 deferred");
   assert.equal(deferred.props.children[1].props.className, "boring-decision-deferred-cards");
   for (const { team } of views) {
     const prominent = byId(feed, `boring-decision-squad-${team.id}`);
