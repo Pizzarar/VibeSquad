@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import WireframeCanvas from "./WireframeCanvas";
 import "./wireframeStation.css";
 import {
-  ARCH, STEER, archOf, createScreenSync, exportBrief, exportJSON, freshId, initState, boxesLabel, overlapIds, parseImport, parseStored, pockets, reduce, specErrors as specErrorsOf, storageKey, syncChipText, usedPct,
+  ARCH, STEER, archOf, createScreenSync, exportBrief, exportJSON, freshId, hasScreenSeeded, initState, markScreenSeeded, boxesLabel, overlapIds, parseImport, parseStored, pockets, reduce, specErrors as specErrorsOf, storageKey, syncChipText, usedPct,
   type Box, type Rect, type SyncState,
 } from "./wireframeStationLogic";
 import { getWireframe, putWireframe } from "./wireframeApi";
@@ -92,6 +92,7 @@ function Editor({ project, screenId, screenLabel, artifactId, active = true, dif
 }) {
   const [st, dispatch] = useReducer(reduce, undefined, () => initState(loadDraft(project, screenId)));
   const first = useRef(st.data);
+  const hasEdited = useRef(false);
   const [syncState, setSyncState] = useState<SyncState>("syncing");
   const syncRef = useRef<ReturnType<typeof createScreenSync> | null>(null), skipSave = useRef(false);
   const [syncActivated, setSyncActivated] = useState(active);
@@ -120,20 +121,28 @@ function Editor({ project, screenId, screenLabel, artifactId, active = true, dif
     void sync.start();
     return () => { sync.dispose(); syncRef.current = null; };
   }, [project, screenId, syncActivated]);
-  useEffect(() => { if (skipSave.current) { skipSave.current = false; return; } if (d !== first.current) syncRef.current?.save(d); }, [d]);
+  useEffect(() => {
+    if (skipSave.current) { skipSave.current = false; return; }
+    if (d !== first.current || hasEdited.current) {
+      hasEdited.current = true;
+      syncRef.current?.save(d);
+    }
+  }, [d]);
   useEffect(() => { if (!st.toast) return; const t = setTimeout(() => dispatch({ type: "dismissToast" }), 8000); return () => clearTimeout(t); }, [st.toast]);
 
-  // Item 1: Seed starter boxes once from capture regions when the screen has a capture mock and no saved boxes.
+  // Item 1: Seed starter boxes once from capture regions when the screen has a capture mock and has never been seeded.
   useEffect(() => {
     if (!hasCaptureMock || !captureRegions?.length || seededRef.current) return;
     if (syncState === "syncing") return;
-    if (d.boxes.length > 0 || st.past.length > 0) {
+    if (hasScreenSeeded(project, screenId) || d.boxes.length > 0 || st.past.length > 0) {
       seededRef.current = true;
+      markScreenSeeded(project, screenId);
       return;
     }
     const built = builtLayoutFromRegions(captureRegions, captureViewport, d.cols, d.rows);
     if (!built?.boxes.length) return;
     seededRef.current = true;
+    markScreenSeeded(project, screenId);
     const starter: Box[] = built.boxes.map((b) => ({
       id: b.id,
       title: b.title,
@@ -146,7 +155,7 @@ function Editor({ project, screenId, screenLabel, artifactId, active = true, dif
       steer: [],
     }));
     dispatch({ type: "seed", boxes: starter });
-  }, [hasCaptureMock, captureRegions, captureViewport, syncState, d.boxes.length, d.cols, d.rows, st.past.length]);
+  }, [project, screenId, hasCaptureMock, captureRegions, captureViewport, syncState, d.boxes.length, d.cols, d.rows, st.past.length]);
 
   const riff = view === "yours" ? null : d.riffs.find((r) => r.id === view) ?? null;
   const yours = !riff;

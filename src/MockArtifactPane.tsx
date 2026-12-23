@@ -264,6 +264,7 @@ export default function MockArtifactPane({
             className="mock-select"
             data-testid="mock-history-picker"
             aria-label="Previous mocks"
+            disabled={busy}
             value={currentArtifactId}
             onChange={e => onSelectHistoryMock(e.target.value)}
           >

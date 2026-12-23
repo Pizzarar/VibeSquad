@@ -137,9 +137,8 @@ export default function WireframeBody(props: { project: string; screenId?: strin
       if (meta?.screenName) {
         setCustomScreenNames((prev) => ({ ...prev, [pickedScreen]: meta.screenName! }));
       }
-      if (meta?.createdBy === "snapshot") {
-        setSnapshotScreens((prev) => ({ ...prev, [pickedScreen]: true }));
-      }
+      const isSnap = meta?.createdBy === "snapshot";
+      setSnapshotScreens((prev) => (Boolean(prev[pickedScreen]) === isSnap ? prev : { ...prev, [pickedScreen]: isSnap }));
       setLinkedOverrides((prev) => ({ ...prev, [pickedScreen]: id }));
       setPendingCaptures((prev) => ({ ...prev, [pickedScreen]: null }));
       setUnlinkedArtifactId(undefined);
@@ -150,9 +149,8 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     }
     if (activeScreenId) {
       linkScreenMock(props.project, activeScreenId, id);
-      if (meta?.createdBy === "snapshot") {
-        setSnapshotScreens((prev) => ({ ...prev, [activeScreenId]: true }));
-      }
+      const isSnap = meta?.createdBy === "snapshot";
+      setSnapshotScreens((prev) => (Boolean(prev[activeScreenId]) === isSnap ? prev : { ...prev, [activeScreenId]: isSnap }));
       setLinkedOverrides((prev) => ({ ...prev, [activeScreenId]: id }));
       setPendingCaptures((prev) => ({ ...prev, [activeScreenId]: null }));
       setHistoryVersion((v) => v + 1);
@@ -173,6 +171,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   const handleSelectHistoryMock = (screenId: string, artifactId: string) => {
     linkScreenMock(props.project, screenId, artifactId);
+    setSnapshotScreens((prev) => (prev[screenId] ? { ...prev, [screenId]: false } : prev));
     setLinkedOverrides((prev) => ({ ...prev, [screenId]: artifactId }));
     setPendingCaptures((prev) => ({ ...prev, [screenId]: null }));
     setHistoryVersion((v) => v + 1);
@@ -181,6 +180,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
   const handleClearLink = (screenId?: string) => {
     if (screenId) {
       unlinkScreenMock(props.project, screenId);
+      setSnapshotScreens((prev) => (prev[screenId] ? { ...prev, [screenId]: false } : prev));
       setLinkedOverrides((prev) => ({ ...prev, [screenId]: null }));
       setPendingCaptures((prev) => ({ ...prev, [screenId]: null }));
     } else {
@@ -262,6 +262,16 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     return ids;
   }, [visitedSlots, activeScreenId, view]);
 
+  const screenHistories = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const slot of visitedSlots) {
+      if (slot.kind === "screen" && !map.has(slot.screenId)) {
+        map.set(slot.screenId, loadScreenMockHistory(props.project, slot.screenId));
+      }
+    }
+    return map;
+  }, [props.project, visitedSlots, historyVersion]);
+
   const activeGridScreenId = activeScreenId ?? DEFAULT_SCREEN;
   const selectValue = activeScreenId ?? (unlinkedArtifactId ? UNLINKED_OPTION : "");
 
@@ -327,9 +337,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
           const isCurrent = slot.key === activeSlotKey;
           const slotArtifact = slot.kind === "screen" ? artifactForScreen(slot.screenId) : slot.kind === "unlinked" ? slot.artifactId : undefined;
           const slotScreen = slot.kind === "screen" ? slot.screenId : undefined;
-          const slotHistory = slotScreen ? loadScreenMockHistory(props.project, slotScreen) : [];
-          // Include historyVersion dependency via slotHistory read above
-          void historyVersion;
+          const slotHistory = slotScreen ? (screenHistories.get(slotScreen) ?? []) : [];
           return (
             <div
               key={`${props.project}\u0000${slot.key}`}
@@ -354,9 +362,8 @@ export default function WireframeBody(props: { project: string; screenId?: strin
                 onOpenExistingScreen={handleOpenExistingScreen}
                 onSelectHistoryMock={slotScreen ? (aid) => handleSelectHistoryMock(slotScreen, aid) : undefined}
                 onVersionMeta={slotScreen ? (meta) => {
-                  if (meta.createdBy === "snapshot") {
-                    setSnapshotScreens((prev) => (prev[slotScreen] ? prev : { ...prev, [slotScreen]: true }));
-                  }
+                  const isSnap = meta.hasSnapshot ?? (meta.createdBy === "snapshot");
+                  setSnapshotScreens((prev) => (Boolean(prev[slotScreen]) === isSnap ? prev : { ...prev, [slotScreen]: isSnap }));
                 } : undefined}
                 onArtifactId={handleArtifactId}
                 onClearLink={() => handleClearLink(slotScreen)}

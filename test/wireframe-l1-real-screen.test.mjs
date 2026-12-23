@@ -24,7 +24,7 @@ writeFileSync(join(home, "teams.json"), JSON.stringify({ teams: [{ id: "game", n
 const { createVibesquadMiddleware, isGatedRead } = await import("../server/vibesquad-api.mjs");
 const { getLocalToken } = await import("../server/auth.mjs");
 const { MAX_MOCK_BYTES } = await import("../server/mock-artifacts.mjs");
-const { MAX_MANIFEST_BYTES, MAX_PNG_BYTES, uiPackDir } = await import("../server/ui-pack.mjs");
+const { MAX_MANIFEST_BYTES, MAX_PNG_BYTES, MAX_PNG_DIMENSION, MAX_VIEWPORT_DIMENSION, uiPackDir } = await import("../server/ui-pack.mjs");
 
 const owner = { "x-vibesquad-token": getLocalToken() };
 const agent = { "x-vs-agent-id": "lead1", "x-vs-agent-token": "token-lead1" };
@@ -152,6 +152,55 @@ test("png route refuses non-.png extensions and non-PNG magic bytes", async () =
   assert.equal(r1.status, 400);
   const r2 = await fetch(`${base}/screens/bad-magic/png?project=game`, { headers: owner });
   assert.equal(r2.status, 400);
+});
+
+test("L1: png route validates IHDR dimensions and manifest enforces viewport upper limit", async () => {
+  const makePngHeader = (w, h, len = 13, type = "IHDR") => {
+    const buf = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+    buf.writeUInt32BE(len, 8);
+    buf.write(type, 12, "ascii");
+    buf.writeUInt32BE(w, 16);
+    buf.writeUInt32BE(h, 20);
+    return buf;
+  };
+  cleanPack("game");
+  writePack("game", [
+    { id: "trunc", screenId: "home", name: "Trunc", theme: "dark", capturedAt: "2026-12-23T01:00:00.000Z", htmlFile: "h.html", pngFile: "trunc.png" },
+    { id: "bad-ihdr", screenId: "home", name: "BadIhdr", theme: "dark", capturedAt: "2026-12-23T01:00:00.000Z", htmlFile: "h.html", pngFile: "bad-ihdr.png" },
+    { id: "zero-w", screenId: "home", name: "ZeroW", theme: "dark", capturedAt: "2026-12-23T01:00:00.000Z", htmlFile: "h.html", pngFile: "zero-w.png" },
+    { id: "zero-h", screenId: "home", name: "ZeroH", theme: "dark", capturedAt: "2026-12-23T01:00:00.000Z", htmlFile: "h.html", pngFile: "zero-h.png" },
+    { id: "huge-w", screenId: "home", name: "HugeW", theme: "dark", capturedAt: "2026-12-23T01:00:00.000Z", htmlFile: "h.html", pngFile: "huge-w.png" },
+    { id: "huge-h", screenId: "home", name: "HugeH", theme: "dark", capturedAt: "2026-12-23T01:00:00.000Z", htmlFile: "h.html", pngFile: "huge-h.png" },
+    { id: "ok-edge", screenId: "home", name: "OkEdge", theme: "dark", capturedAt: "2026-12-23T01:00:00.000Z", htmlFile: "h.html", pngFile: "ok-edge.png", viewport: { width: MAX_VIEWPORT_DIMENSION, height: MAX_VIEWPORT_DIMENSION } },
+  ], {
+    "h.html": "<!doctype html><html><body>Hi</body></html>",
+    "trunc.png": Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]),
+    "bad-ihdr.png": makePngHeader(10, 10, 13, "NOPE"),
+    "zero-w.png": makePngHeader(0, 10),
+    "zero-h.png": makePngHeader(10, 0),
+    "huge-w.png": makePngHeader(MAX_PNG_DIMENSION + 1, 10),
+    "huge-h.png": makePngHeader(10, MAX_PNG_DIMENSION + 1),
+    "ok-edge.png": makePngHeader(MAX_PNG_DIMENSION, MAX_PNG_DIMENSION),
+  });
+  for (const id of ["trunc", "bad-ihdr", "zero-w", "zero-h", "huge-w", "huge-h"]) {
+    const r = await fetch(`${base}/screens/${id}/png?project=game`, { headers: owner });
+    assert.equal(r.status, 400, `${id} should be rejected`);
+  }
+  const ok = await fetch(`${base}/screens/ok-edge/png?project=game`, { headers: owner });
+  assert.equal(ok.status, 200, "edge PNG dimension at cap should pass");
+
+  // Manifest viewport above upper limit is refused with 422.
+  for (const badVp of [
+    { width: MAX_VIEWPORT_DIMENSION + 1, height: 900 },
+    { width: 1440, height: MAX_VIEWPORT_DIMENSION + 1 },
+    { width: 1e9, height: 900 },
+  ]) {
+    writePack("game", [
+      { id: "vp-bad", screenId: "home", name: "VpBad", theme: "dark", capturedAt: "2026-12-23T01:00:00.000Z", htmlFile: "h.html", pngFile: "ok-edge.png", viewport: badVp },
+    ], { "h.html": "<!doctype html><html><body>Hi</body></html>", "ok-edge.png": TINY_PNG });
+    assert.equal((await reqJson(owner, "/screens?project=game")).status, 422, `viewport ${JSON.stringify(badVp)} should be rejected`);
+  }
 });
 
 test("bad manifest is refused with 422 INVALID_MANIFEST", async () => {

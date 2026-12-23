@@ -865,3 +865,39 @@ export function unlinkScreenMock(project: string, screenId: string, store: Store
     return false;
   }
 }
+
+const seededStorageKey = (project: string) => `vibesquad.wireframe.seeded.v1:${project}`;
+
+export function loadSeededScreens(project: string, store: Store | null = defaultStore()): Record<string, true> {
+  if (!store || !project) return {};
+  try {
+    const raw = store.getItem(seededStorageKey(project));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isObj(parsed) || parsed.v !== 1 || !isObj(parsed.screens)) return {};
+    const out: Record<string, true> = {};
+    for (const [k, v] of Object.entries(parsed.screens)) {
+      if (SCREEN_ID_RE.test(k) && v === true) out[k] = true;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function hasScreenSeeded(project: string, screenId: string, store: Store | null = defaultStore()): boolean {
+  if (!SCREEN_ID_RE.test(screenId)) return false;
+  return loadSeededScreens(project, store)[screenId] === true;
+}
+
+export function markScreenSeeded(project: string, screenId: string, store: Store | null = defaultStore()): void {
+  if (!store || !project || !SCREEN_ID_RE.test(screenId)) return;
+  try {
+    const screens = loadSeededScreens(project, store);
+    if (screens[screenId]) return;
+    screens[screenId] = true;
+    store.setItem(seededStorageKey(project), JSON.stringify({ v: 1, screens }));
+  } catch {
+    // ignore storage errors
+  }
+}

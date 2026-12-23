@@ -29,7 +29,6 @@ export default function MockFrame({ html, title = "Mock", className, scripts = f
       data-testid="mock-frame"
       data-scripts={scripts ? "on" : "off"}
       tabIndex={scripts ? undefined : -1}
-      inert={!scripts ? true : undefined}
       {...props}
       // CSP Embedded Enforcement (Chromium): same policy as the injected meta, enforced by the parent. React 19 passes
       // unknown lowercase attributes through; @types/react has no `csp`, hence the cast.

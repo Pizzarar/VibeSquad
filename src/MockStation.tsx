@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import MockArtifactPane from "./MockArtifactPane";
 import { resolveSelected, type MockVersion, type UiPackScreen } from "./mockArtifactView";
 import { addMockVersion, createMock, createMockFromScreen, createMockFromSpec, getMock, listMockVersions, listUiPackScreens, pinMock, riffMock } from "./mockApi";
-import { approveRun, looksLikeHtml, mergeLoadedVersion, revokeRun, scriptsAllowed, startMockMountLoad } from "./mockStationLogic";
+import { approveRun, loadMockVersion, looksLikeHtml, revokeRun, scriptsAllowed, startMockMountLoad } from "./mockStationLogic";
 import { pinMockAsSpec } from "./mockPin";
 
 export type MockStationProps = {
@@ -22,7 +22,7 @@ export type MockStationProps = {
   onClearPendingCapture?: () => void;
   onOpenExistingScreen?: (screenId: string, capture: { screenEntryId: string; name: string; theme: "dark" | "light" }) => void;
   onSelectHistoryMock?: (artifactId: string) => void;
-  onVersionMeta?: (meta: { createdBy?: string | null }) => void;
+  onVersionMeta?: (meta: { createdBy?: string | null; hasSnapshot?: boolean }) => void;
   onArtifactId?: (artifactId: string, meta?: { screenId?: string; screenName?: string; createdBy?: string | null }) => void;
   onClearLink?: () => void;
 };
@@ -63,24 +63,43 @@ export default function MockStation({
   // @Dra seat fix H2 + L2: versions the owner chose to run ("Run scripts"). Every version renders script-less until approved here.
   const [approved, setApproved] = useState<ReadonlySet<string>>(() => new Set());
 
-  const run = useCallback(async (fn: () => Promise<void>) => {
+  const activeArtifactRef = useRef<string | null>(initialArtifactId ?? null);
+  const artifactSwitchRef = useRef(0);
+  const prevProjectRef = useRef(project);
+
+  const run = useCallback(async (fn: (isStale: () => boolean) => Promise<void>) => {
+    const startedSwitch = artifactSwitchRef.current;
+    const isStale = () => artifactSwitchRef.current !== startedSwitch;
     setBusy(true); setError(null); setNote(null);
-    try { await fn(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); }
+    try { await fn(isStale); } catch (e) { if (!isStale()) setError(e instanceof Error ? e.message : String(e)); } finally { if (!isStale()) setBusy(false); }
   }, []);
 
   // Refresh the version list and fetch html for the newly added one (list rows carry no html).
-  const load = useCallback(async (id: string, pick: number) => {
-    const [list, full] = await Promise.all([listMockVersions(project, id), getMock(project, id, pick)]);
-    setVersions(mergeLoadedVersion(list, pick, full.html));
-    setArtifactId(id); setSelected(pick); setMissingLink(false);
+  const load = useCallback(async (id: string, pick: number, isStale?: () => boolean) => {
+    const res = await loadMockVersion(
+      project,
+      id,
+      pick,
+      { list: listMockVersions, get: getMock },
+      () => !(isStale?.()),
+    );
+    if (!res) return false;
+    activeArtifactRef.current = res.artifactId;
+    setVersions(res.versions);
+    setArtifactId(res.artifactId); setSelected(res.selectedVersion); setMissingLink(false);
+    return true;
   }, [project]);
 
   const prevInitialArtifact = useRef<string | undefined>(initialArtifactId);
   useEffect(() => {
     const hadArtifact = prevInitialArtifact.current;
+    const hadProject = prevProjectRef.current;
     prevInitialArtifact.current = initialArtifactId;
+    prevProjectRef.current = project;
     if (!initialArtifactId) {
       if (missingLink || hadArtifact) {
+        artifactSwitchRef.current += 1;
+        activeArtifactRef.current = null;
         setArtifactId(null);
         setVersions([]);
         setSelected(null);
@@ -89,16 +108,25 @@ export default function MockStation({
       }
       return;
     }
-    if (initialArtifactId === artifactId && versions.length > 0 && !missingLink) return;
+    if (project === hadProject && initialArtifactId === artifactId && versions.length > 0 && !missingLink) {
+      activeArtifactRef.current = initialArtifactId;
+      return;
+    }
+    if (project !== hadProject || initialArtifactId !== hadArtifact) {
+      artifactSwitchRef.current += 1;
+      activeArtifactRef.current = initialArtifactId;
+    }
     return startMockMountLoad(project, initialArtifactId, { list: listMockVersions, get: getMock }, {
       onStart: () => { setBusy(true); setError(null); setNote(null); setMissingLink(false); },
       onLoaded: (res) => {
+        activeArtifactRef.current = res.artifactId;
         setArtifactId(res.artifactId);
         setVersions(res.versions);
         setSelected(res.selectedVersion);
         setMissingLink(false);
       },
       onError: (id, message) => {
+        activeArtifactRef.current = id;
         setArtifactId(id);
         setVersions([]);
         setSelected(null);
@@ -131,17 +159,19 @@ export default function MockStation({
   const effectiveScreensLoading = uiPackScreens !== undefined ? (uiPackLoading ?? false) : screensLoading;
   const effectiveScreensError = uiPackScreens !== undefined ? (uiPackError ?? null) : screensError;
 
-  const onCreate = (text: string) => run(async () => {
+  const onCreate = (text: string) => run(async (isRunStale) => {
     const pasted = looksLikeHtml(text);
     const made = pasted ? await createMock(project, text) : await createMockFromSpec(project, text);
+    if (isRunStale()) return;
     setSpec(pasted ? "" : text);
-    await load(made.artifactId, made.version);
+    if (!(await load(made.artifactId, made.version, isRunStale))) return;
     onArtifactId?.(made.artifactId);
   });
 
-  const createFromCapture = async (screenEntryId: string) => {
+  const createFromCapture = async (screenEntryId: string, isRunStale: () => boolean) => {
     const matched = effectiveScreens.find(s => s.id === screenEntryId);
     const made = await createMockFromScreen(project, screenEntryId);
+    if (isRunStale()) return;
     const pickedScreenId = made.screenId ?? matched?.screenId;
     const pickedScreenName = matched?.name;
     setSpec("");
@@ -150,50 +180,60 @@ export default function MockStation({
       onArtifactId(made.artifactId, { screenId: pickedScreenId, screenName: pickedScreenName, createdBy: "snapshot" });
       return;
     }
-    await load(made.artifactId, made.version);
+    if (!(await load(made.artifactId, made.version, isRunStale))) return;
     onArtifactId?.(made.artifactId, pickedScreenId ? { screenId: pickedScreenId, screenName: pickedScreenName, createdBy: "snapshot" } : undefined);
   };
 
-  const onPickScreen = (screenEntryId: string) => run(async () => {
+  const onPickScreen = (screenEntryId: string) => run(async (isRunStale) => {
     const matched = effectiveScreens.find(s => s.id === screenEntryId);
     const existingId = matched?.screenId ? existingArtifactForScreen?.(matched.screenId) : undefined;
     if (existingId && matched && onOpenExistingScreen) {
       onOpenExistingScreen(matched.screenId, { screenEntryId, name: matched.name, theme: matched.theme });
       return;
     }
-    await createFromCapture(screenEntryId);
+    await createFromCapture(screenEntryId, isRunStale);
   });
 
-  const onStartFreshCapture = (screenEntryId: string) => run(async () => {
-    await createFromCapture(screenEntryId);
+  const onStartFreshCapture = (screenEntryId: string) => run(async (isRunStale) => {
+    await createFromCapture(screenEntryId, isRunStale);
   });
 
-  const onRiff = (text: string) => run(async () => {
+  const onRiff = (text: string) => run(async (isRunStale) => {
     if (!artifactId) return;
+    const startedId = artifactId;
+    const isStale = () => isRunStale() || activeArtifactRef.current !== startedId;
     const added = looksLikeHtml(text)
-      ? await addMockVersion(project, artifactId, text)
-      : await riffMock(project, artifactId, text, spec || undefined, selected ?? undefined);
-    await load(artifactId, added.version);
+      ? await addMockVersion(project, startedId, text)
+      : await riffMock(project, startedId, text, spec || undefined, selected ?? undefined);
+    if (isStale()) return;
+    await load(startedId, added.version, isStale);
   });
 
-  const onSelect = (version: number) => run(async () => {
+  const onSelect = (version: number) => run(async (isRunStale) => {
     if (!artifactId) return;
+    const startedId = artifactId;
+    const isStale = () => isRunStale() || activeArtifactRef.current !== startedId;
     const have = versions.find(v => v.version === version);
     if (have?.html === undefined) {
-      const full = await getMock(project, artifactId, version);
+      const full = await getMock(project, startedId, version);
+      if (isStale()) return;
       setVersions(vs => vs.map(v => (v.version === version ? { ...v, html: full.html } : v)));
     }
+    if (isStale()) return;
     setSelected(version);
   });
 
-  const onPin = (version: number) => run(async () => {
+  const onPin = (version: number) => run(async (isRunStale) => {
     if (!artifactId) return;
     const v = versions.find(x => x.version === version);
     const r = await pinMock(project, artifactId, version, pinMockAsSpec({ artifactId, version, title: v?.title }));
+    if (isRunStale()) return;
     setNote(`Saved v${version} as layout: ${r.file}`);
   });
 
   const handleClearMissingLink = () => {
+    artifactSwitchRef.current += 1;
+    activeArtifactRef.current = null;
     setMissingLink(false);
     setArtifactId(null);
     setError(null);
@@ -201,9 +241,10 @@ export default function MockStation({
   };
 
   const current = resolveSelected(versions, selected); // the version the pane shows
+  const hasSnapshot = versions.some((v) => v.createdBy === "snapshot");
   useEffect(() => {
-    if (current) onVersionMeta?.({ createdBy: current.createdBy });
-  }, [current?.version, current?.createdBy]);
+    if (current) onVersionMeta?.({ createdBy: current.createdBy, hasSnapshot });
+  }, [artifactId, current?.version, current?.createdBy, hasSnapshot]);
   const allowed = scriptsAllowed(current, artifactId, approved);
   const onRunScripts = (version: number) => { if (artifactId) setApproved(a => approveRun(a, artifactId, version)); };
   const onPauseScripts = (version: number) => { if (artifactId) setApproved(a => revokeRun(a, artifactId, version)); };

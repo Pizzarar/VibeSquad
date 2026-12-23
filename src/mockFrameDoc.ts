@@ -169,10 +169,10 @@ export const SHELL_PROLOGUE =
 
 export function buildMockShell(innerSrcdoc: string, title = "Mock", sandbox: MockSandbox = MOCK_SANDBOX_INERT): string {
   assertSafeSandbox(sandbox);
-  const inertAttr = sandbox === MOCK_SANDBOX_INERT ? ` tabindex="-1" inert` : "";
+  const tabIndexAttr = sandbox === MOCK_SANDBOX_INERT ? ` tabindex="-1"` : "";
   return (
     SHELL_PROLOGUE +
-    `<iframe sandbox="${sandbox}"${inertAttr} csp="${escapeAttr(MOCK_CSP)}" referrerpolicy="no-referrer" title="${escapeAttr(title)}" ` +
+    `<iframe sandbox="${sandbox}"${tabIndexAttr} csp="${escapeAttr(MOCK_CSP)}" referrerpolicy="no-referrer" title="${escapeAttr(title)}" ` +
     `srcdoc="${escapeAttr(innerSrcdoc)}"></iframe></body></html>`
   );
 }

@@ -55,6 +55,7 @@ async function buildBundle() {
           import { createRoot } from "react-dom/client";
           import { flushSync } from "react-dom";
           import WireframeBody from ${JSON.stringify(src("stations/WireframeBody.tsx"))};
+          import MockStation from ${JSON.stringify(src("MockStation.tsx"))};
           import { linkScreenMock, loadMockLinks } from ${JSON.stringify(src("wireframeStationLogic.ts"))};
           import { getOneChatArmed, setOneChatChip } from ${JSON.stringify(src("oneChatPrefill.ts"))};
           const style = document.createElement("style");
@@ -69,6 +70,7 @@ async function buildBundle() {
           host.id = "wf-mount";
           const root = createRoot(host);
           globalThis.__mountBody = (props) => flushSync(() => root.render(React.createElement(WireframeBody, props)));
+          globalThis.__mountMockStation = (props) => flushSync(() => root.render(React.createElement(MockStation, props)));
           globalThis.__linkScreenMock = linkScreenMock;
           globalThis.__loadMockLinks = loadMockLinks;
           globalThis.__getOneChatArmed = getOneChatArmed;
@@ -116,6 +118,9 @@ test("mounted WireframeBody R2 fixes (items 1, 2, 3, 4, 5, 6, 7, 8, 10)", { time
         ],
         mock_home_light: [
           { version: 1, title: "Home (light)", createdBy: "snapshot", html: "<!doctype html><html><body><h1>Home Light</h1></body></html>" },
+        ],
+        mock_home_import: [
+          { version: 1, title: "Home (import)", createdBy: "import", html: "<!doctype html><html><body><h1>Home Imported</h1></body></html>" },
         ],
         mock_a_chat: [
           { version: 1, title: "Screen A", createdBy: "import", html: "<!doctype html><html><body><p>A</p><script>window.__ran=1</script></body></html>" },
@@ -276,6 +281,42 @@ test("mounted WireframeBody R2 fixes (items 1, 2, 3, 4, 5, 6, 7, 8, 10)", { time
     const armedAfter = await page.evaluate(() => globalThis.__getOneChatArmed().chip?.label ?? null);
     assert.equal(armedAfter, null, "Item 7: riff chip is disarmed after leaving screen A");
 
+    // --- L4: switching from capture mock to non-capture mock clears capture bg flag ---
+    await page.evaluate(() => {
+      globalThis.__linkScreenMock("p_l4", "home", "mock_home_import");
+      globalThis.__linkScreenMock("p_l4", "home", "mock_home_old");
+      globalThis.__mountBody({ project: "p_l4", screenId: "home" });
+    });
+    await page.locator('[data-slot="screen:home"] [data-testid="mock-history-picker"]').waitFor();
+    await page.getByTestId("wf-view-boxes").click();
+    assert.equal(await page.locator('[data-grid-slot="home"] [data-testid="wf-capture-bg"]').count(), 1, "L4: capture mock starts with capture bg flag on");
+    await page.getByTestId("wf-view-mock").click();
+    await page.locator('[data-slot="screen:home"] [data-testid="mock-history-picker"]').selectOption("mock_home_import");
+    await page.locator('[data-testid="wireframe-unified"][data-artifact="mock_home_import"]').waitFor();
+    await page.locator('[data-slot="screen:home"] [data-testid="mock-origin-label"]').waitFor();
+    await page.getByTestId("wf-view-boxes").click();
+    assert.equal(await page.locator('[data-grid-slot="home"] [data-testid="wf-capture-bg"]').count(), 0, "L4: non-capture mock clears capture bg flag");
+    // Switch back to capture mock and verify capture bg returns
+    await page.getByTestId("wf-view-mock").click();
+    await page.locator('[data-slot="screen:home"] [data-testid="mock-history-picker"]').selectOption("mock_home_old");
+    await page.locator('[data-testid="wireframe-unified"][data-artifact="mock_home_old"]').waitFor();
+    await page.getByTestId("wf-view-boxes").click();
+    assert.equal(await page.locator('[data-grid-slot="home"] [data-testid="wf-capture-bg"]').count(), 1, "L4: switching back to capture restores capture bg");
+    await page.getByTestId("wf-view-mock").click();
+
+    // --- L2: reload after deleting/undoing seeded boxes does NOT re-seed them ---
+    await page.evaluate(() => {
+      // Unmount then remount fresh WireframeBody keeping localStorage (simulates page reload)
+      globalThis.__mountBody({ project: "p_reload_other" });
+    });
+    await page.waitForTimeout(20);
+    await page.evaluate(() => {
+      globalThis.__mountBody({ project: "p1", screenId: "home" });
+    });
+    await page.getByTestId("wf-view-boxes").click();
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('[data-grid-slot="home"] .wf-box').count(), 0, "L2: deleted/undone seeded boxes stay empty after reload");
+
     // --- Item 8: "Start fresh" on a deleted, unlinked mock does NOT leave a blank panel ---
     await page.evaluate(() => {
       localStorage.clear();
@@ -289,5 +330,67 @@ test("mounted WireframeBody R2 fixes (items 1, 2, 3, 4, 5, 6, 7, 8, 10)", { time
       true,
       "Item 8: Start fresh on deleted unlinked mock shows picker instead of blank panel",
     );
+
+    // --- M2: riff on A -> picker disabled while busy -> switch to B -> A finishes -> screen keeps B ---
+    await page.evaluate(() => {
+      if (!document.getElementById("shell-v2-overlord-chat")) {
+        const chat = document.createElement("div");
+        chat.id = "shell-v2-overlord-chat";
+        chat.innerHTML = '<div class="composer"><textarea></textarea></div>';
+        document.body.appendChild(chat);
+      }
+      let resolveRiffA;
+      const riffAPromise = new Promise((r) => { resolveRiffA = r; });
+      const arts = {
+        mock_race_a: [
+          { version: 1, title: "Race A", createdBy: "seat", html: "<!doctype html><html><body><h1>A_V1</h1></body></html>" },
+        ],
+        mock_race_b: [
+          { version: 1, title: "Race B", createdBy: "seat", html: "<!doctype html><html><body><h1>B_V1</h1></body></html>" },
+        ],
+      };
+      globalThis.__resolveRiffA = () => {
+        arts.mock_race_a.push({ version: 2, title: "Race A v2", createdBy: "seat", html: "<!doctype html><html><body><h1>A_V2_RIFFED</h1></body></html>" });
+        resolveRiffA({ artifactId: "mock_race_a", version: 2 });
+      };
+      globalThis.__wfStub = {
+        ...globalThis.__wfStub,
+        async listMockVersions(_p, id) { return arts[id].map(({ html: _h, ...rest }) => rest); },
+        async getMock(_p, id, version) { return arts[id].find((v) => v.version === version); },
+        async riffMock() { return riffAPromise; },
+      };
+      globalThis.__mountMockStation({
+        project: "p_race",
+        artifactId: "mock_race_a",
+        mockHistory: ["mock_race_a", "mock_race_b"],
+        onSelectHistoryMock: () => {},
+      });
+    });
+    await page.locator('[data-testid="mock-history-picker"]').waitFor();
+    await page.locator('[data-testid="mock-riff-arm"]').click();
+    await page.evaluate(() => {
+      const armed = globalThis.__getOneChatArmed();
+      void armed.chip.payload.send("make it blue");
+    });
+    await page.waitForFunction(() => document.querySelector('[data-testid="mock-history-picker"]')?.disabled === true);
+    // Switch to B while A's riff is still running
+    await page.evaluate(() => {
+      globalThis.__mountMockStation({
+        project: "p_race",
+        artifactId: "mock_race_b",
+        mockHistory: ["mock_race_a", "mock_race_b"],
+        onSelectHistoryMock: () => {},
+      });
+    });
+    await page.waitForFunction(() => {
+      const f = document.querySelector('[data-testid="mock-frame"]');
+      return f && f.getAttribute("srcdoc")?.includes("B_V1");
+    });
+    // Now finish A's riff; screen must keep showing B, not revert to A v2
+    await page.evaluate(() => globalThis.__resolveRiffA());
+    await page.waitForTimeout(150);
+    const frameSrcdoc = await page.locator('[data-testid="mock-frame"]').getAttribute("srcdoc");
+    assert.match(frameSrcdoc ?? "", /B_V1/, "M2: screen must still show B after stale riff on A finishes");
+    assert.doesNotMatch(frameSrcdoc ?? "", /A_V2_RIFFED/, "M2: stale riff result for A must not overwrite B");
   });
 });
