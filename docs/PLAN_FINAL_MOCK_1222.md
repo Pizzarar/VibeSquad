@@ -152,6 +152,21 @@ Everything sits behind **one** local switch: `localStorage["vs.skin"] = "final-m
 
 ---
 
+## Hub decisions (Hub58, 12-22, 9:56 PM ET). These win over every other section
+
+1. **Time guesses and connector lines stay in the Timeline.** The mock says "Times after now are guesses", and the owner wants it kept. Blank labels would gut it, so real data gets built for them: block **B2d**.
+2. **B2d, Timeline data** (parallel with B0; server and logic only, no JSX or CSS):
+   - Start and finish times per feature from recorded dispatch, checkpoint and publish times.
+   - Rough finish guess = median start-to-landed time of recently finished features of the same kind, minus time already spent, shown as a bucket (under an hour / tonight / this week). Fewer than 5 finished samples: no guess, label "no guess yet". Past the median: "longer than usual". Derived on read, never stored.
+   - Depends-on: reuse the existing dependency fields. If the coordinator has no way to record one for a feature, add the smallest one.
+   - Finished today = finished since midnight ET.
+3. **B2 does not wait for B1.** It starts once B0 and desk-promise-track-removal are in, and renders in today's frame until B1 lands.
+4. **B1 starts from the merged chat work** (hub58-land-e). One Decide lands before B1 if it is ready, otherwise it rebases onto B1.
+5. **What looks missing:** real signals only, as in row 12. An empty section shows one quiet line.
+6. **Wireframe polish** idea-3547 goes in B7. Chat follow-up idea-3548 goes in B1.
+
+---
+
 ## 8. Decided (Checked Before Proposing Anything New)
 
 - **Workflows & specs checked:** `docs/WORKFLOWS.md` (R0–R22, Squad Direction `releaseFreeze`, `vs inbox triage`, Release Desk R10), `docs/PLAN_WIREFRAME_LOOP_1223.md` (Wireframe L1–L4), `docs/lanes/art-direction/SPEC.md` (U4 readability, dim-by-color, P0 palettes, 3840x2160@120%), `docs/lanes/playtest-overlay/PLAN_RIFF_RETURN_1219.md` (Riff-and-Return R1–R5, `@sch` hits).
