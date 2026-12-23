@@ -617,48 +617,8 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
         {canDecide && decisionCount > 0 && <span id={toggleCountId} className="shell-v2-right-toggle-count" title={`${decisionCount} waiting`}>
           {decisionCount}<span className="shell-v2-right-toggle-waiting"> waiting</span></span>}
       </button>
-      {(showPanels || compact) && <OpenRowsContext.Provider value={noteRowOpen}><div className="shell-v2-right-panels" data-decision-open={decisionOpen || undefined} data-more-open={(cockpit && !!more && showNeeds && moreOpen) || undefined}>
-        {showPanels && canDecide && !collapsed && <section aria-label="Needs you" data-expanded={needsExpanded || undefined}>
-          <header>
-            <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
-              aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you{decisionCount > 0 && <span className="shell-v2-right-count" title={"The portfolio Decide total: " + listed + " listed here" + extraTip + (moreElsewhere > 0 ? ", plus " + moreElsewhere + " more in other lanes and projects (see the Decision Desk link below)" : "") + "." + (hubFallback ? " This project has no Overlord, so open asks in the hub chat shown here are not counted." : "")}>{decisionCount}</span>}
-            </button></h2>
-            {decisionCount > 0 && <button type="button" className="shell-v2-right-expand" aria-pressed={needsExpanded}
-              onClick={() => setNeedsExpanded(value => !value)}>{needsExpanded ? "Collapse" : "Expand"}</button>}
-            {cockpit && more && showNeeds && <button type="button" className="shell-v2-right-expand" data-testid="needs-you-more-toggle" aria-expanded={moreOpen}
-              aria-controls={`${needsId}-more`} onClick={() => setMoreOpen(value => !value)}>More</button>}
-          </header>
-          {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
-          <div id={needsId} ref={listBody} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
-            {sweepResult && <SweepResultCard result={sweepResult} headingRef={resultHeading} onClose={() => setSweepResult(null)} />}
-            {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={resultHeading} onClose={() => setCatchUpResult(null)} />}
-            {decisionCount > 0 ? <>
-              {listed > 0 && <ul aria-label="Open decisions">
-                {overlord && openChatOffers.map(offer => <RailChatDecision key={offer.id} offer={offer} defaultOpen={listed === 1} reveal={reveal}>
-                  <ChatDecisionContext.Provider value={{ hasHeader: true }}>
-                    <DecisionCard agentId={overlord.id} offer={offer} variant="pin" />
-                  </ChatDecisionContext.Provider>
-                </RailChatDecision>)}
-                {shownDecisions.map(item => <DecisionRow key={item.id} item={item} defaultOpen={listed === 1} reveal={reveal} chatReady={chatReady} onDecide={onDecide} results={ownerResults} />)}
-                {otherCards.map(card => <NeedCard key={card.id} card={card} reveal={reveal}
-                  onOpen={openExtraNeed} onAttention={openAttention} onLane={openNeedLane && projectId ? laneId => openNeedLane(projectId, laneId) : undefined}
-                  onApprove={proposal && card.kind === "proposal" ? () => setApproving(true) : undefined} />)}
-              </ul>}
-              {moreElsewhere > 0 && <p className="shell-v2-right-elsewhere" data-testid="needs-you-elsewhere">
-                <a href="?view=decisions" onClick={decideClick(onDecide)}>{moreElsewhere} more in other lanes/projects → Decision Desk</a></p>}
-              {moreDecisions > 0 && <p><button type="button" className="shell-v2-right-show-more" onClick={() => revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id)}>{moreDecisions} more</button></p>}
-            </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
-          </div>
-          {showNeeds && below > 0 && <button type="button" className="shell-v2-right-more-below" data-testid="needs-you-more-below"
-            onClick={() => {
-              if (moreDecisions > 0) return revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id);
-              listBody.current?.scrollBy({ top: Math.max(40, listBody.current.clientHeight - 24), behavior: "smooth" });
-            }}>
-            +{below} more <span aria-hidden="true">↓</span></button>}
-          {cockpit && more && showNeeds && moreOpen && <div id={`${needsId}-more`} className="shell-v2-right-more-body" data-testid="needs-you-more">{more}</div>}
-        </section>}
-        {showPanels && <BugsHitsPanel key={projectId} projectId={projectId} decisionOpen={decisionOpen} openBugs={bugs && view && (
+      {(showPanels || compact) && <OpenRowsContext.Provider value={noteRowOpen}><div className="shell-v2-right-panels">
+        {showPanels && <BugsHitsPanel key={projectId} projectId={projectId} decisionOpen={false} openBugs={bugs && view && (
           <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>
         )} />}
         <section id="shell-v2-overlord-chat" className="shell-v2-right-chat-panel" aria-label={overlord ? chatLabel : "Chat"}>
