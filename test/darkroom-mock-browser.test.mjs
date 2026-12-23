@@ -99,6 +99,9 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     },
   ];
   let generationPosts = 0;
+  let generatedItems = generatedPayload;
+  let acceptInput = false;
+  const sentTexts = [];
 
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const errors = [];
@@ -120,6 +123,8 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
         }
         if (url.pathname.endsWith("/input")) {
           generationPosts += 1;
+          sentTexts.push({ path: url.pathname, body: route.request().postData() });
+          if (acceptInput) return route.fulfill({ json: { ok: true } });
           return route.fulfill({ status: 500, json: { error: "Test must not trigger real generation" } });
         }
         if (url.pathname === "/__vibesquad/scheduler/status") {
@@ -135,7 +140,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
           return route.fulfill({ json: { cwd: "/fixture/VibeSquad", files: [], truncated: false } });
         }
         if (url.pathname === "/__vibesquad/darkroom/generated") {
-          return route.fulfill({ json: { items: generatedPayload, counts: { generated: generatedPayload.length, scratch: 0, repoScratch: 0 }, truncated: false } });
+          return route.fulfill({ json: { items: generatedItems, counts: { generated: generatedItems.length, scratch: 0, repoScratch: 0 }, truncated: false } });
         }
         if (url.pathname === "/__vibesquad/darkroom/asset") {
           const path = url.searchParams.get("path");
@@ -180,10 +185,13 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     assert.equal(await subbar.getByRole("button", { name: "Ask Overlord" }).isVisible(), true);
     assert.equal(await subbar.getByRole("button", { name: /Send to lane/ }).isVisible(), true);
 
-    // Honest summary: NO "being painted" and NO "Make the N missing" button (no spend confirm path).
+    // Honest summary: no "being painted". "Make the N missing" sends one brief to the live lead (idea-3607).
     const summaryText = await page.getByTestId("dr-mock-summary").textContent();
     assert.equal(summaryText, "8 made, 1 to review, 3 missing");
-    assert.equal(await page.getByRole("button", { name: /Make the .* missing/i }).count(), 0);
+    assert.equal(await page.getByRole("button", { name: "Make the 3 missing", exact: true }).isEnabled(), true);
+    for (const shelf of ["People", "Buildings", "Things"]) {
+      await page.locator(".dr-mock-group-head h3").getByText(shelf, { exact: true }).waitFor();
+    }
     assert.doesNotMatch(await page.locator(".dr-mock-root").textContent(), /being painted|The harbor|Harbor master|Lighthouse/i);
 
     // Select Signal Shed and verify side-by-side take compare (Keeping first, matching the mock).
@@ -233,6 +241,20 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     await page.locator(".dr-mock-lineup-stage").waitFor();
     await page.getByRole("button", { name: "Shapes only", exact: true }).click();
     assert.match(await page.locator(".dr-mock-lineup-stage img").first().evaluate((el) => getComputedStyle(el).filter), /brightness\(0\)/);
+    await page.getByRole("button", { name: "What it needs", exact: true }).click();
+    await page.locator(".dr-mock-groups").waitFor();
+
+    // "All together" puts every piece on one stage and still opens each one.
+    await page.getByRole("button", { name: "All together", exact: true }).click();
+    const together = page.getByTestId("dr-mock-together");
+    await page.waitForFunction(() => {
+      const imgs = [...document.querySelectorAll(".dr-mock-together-item img")];
+      return imgs.length === 9 && imgs.every((img) => img.complete && img.naturalWidth > 0);
+    });
+    assert.equal(await together.getByRole("button").count(), 12);
+    await page.screenshot({ path: join(shotsDir, "darkroom-mock-together-1920x1040.png"), fullPage: false });
+    await together.getByRole("button", { name: "Signal Shed", exact: true }).click();
+    assert.equal(await page.getByRole("group", { name: "Compare takes" }).getByRole("button").count(), 2);
     await page.getByRole("button", { name: "What it needs", exact: true }).click();
     await page.locator(".dr-mock-groups").waitFor();
 
@@ -307,6 +329,34 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     await page.getByRole("searchbox", { name: "Search art" }).fill("");
     await page.getByRole("button", { name: "Filter", exact: true }).click();
 
+    assert.equal(generationPosts, 0, "Nothing is sent until the owner asks");
+
+    // A failed send says so and keeps the button; nothing is marked as asked for.
+    const make = page.getByRole("button", { name: "Make the 3 missing", exact: true });
+    await make.click();
+    await page.locator(".dr-mock-alerts [role='alert']").waitFor();
+    await page.waitForFunction(() => [...document.querySelectorAll("button")].some((b) => b.textContent === "Make the 3 missing" && !b.disabled));
+    assert.equal(await page.locator(".dr-mock-missing-box[data-asked]").count(), 0);
+
+    // Art that landed since the page loaded is left out, and a double click still sends once.
+    acceptInput = true;
+    generatedItems = [...generatedPayload, { ...generatedPayload[0], path: "art/alpha/night_pilot.png", name: "night_pilot.png" }];
+    const before = sentTexts.length;
+    await make.evaluate((button) => { button.click(); button.click(); });
+    await page.getByText("Asked Overlord for 2 pieces.", { exact: true }).waitFor();
+    assert.equal(sentTexts.length, before + 1, "One click, one brief");
+    assert.match(sentTexts.at(-1).path, /rn-lead\/input$/);
+    assert.match(sentTexts.at(-1).body, /North Gate/);
+    assert.match(sentTexts.at(-1).body, /Signal Flag/);
+    assert.match(sentTexts.at(-1).body, /Match the style of: /);
+    assert.doesNotMatch(sentTexts.at(-1).body, /Night Pilot/);
+    assert.equal(await page.locator(".dr-mock-missing-box[data-asked]").count(), 2);
+
+    // Only the piece that has since landed is left: nothing more is sent for it.
+    await page.getByRole("button", { name: "Make the 1 missing", exact: true }).click();
+    await page.getByText("Nothing left to make here. Reload to see the newest art.", { exact: true }).waitFor();
+    assert.equal(sentTexts.length, before + 1);
+
     // Verify skin OFF reverts cleanly to legacy ArtBoard DOM and preserves Missing-only + Add Slot.
     await page.evaluate(() => {
       delete document.documentElement.dataset.plain;
@@ -315,7 +365,8 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     await page.locator(".dr-board-controls").waitFor();
     assert.equal(await page.locator(".dr-mock-body").count(), 0);
     assert.equal(await page.getByRole("button", { name: "+ Add Slot", exact: true }).count(), 0);
-    assert.equal(generationPosts, 0, "Browser test must never trigger generation posts");
+    assert.equal(generationPosts, sentTexts.length);
+    assert.equal(sentTexts.length, before + 1, "Turning the skin off sends nothing");
     assert.deepEqual(errors, []);
   });
 });

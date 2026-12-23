@@ -1,4 +1,4 @@
-import { type PointerEvent as ReactPointerEvent, type ReactNode, type Ref, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type Ref, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { bytesToDataUrl, formatFileSize } from "./FilePreview";
 import { ProjectTabs } from "./ProjectTabs";
 import { useStorybookPresent } from "./StorybookView";
@@ -6,10 +6,10 @@ import {
   annotationLabel, buildDarkroomExportPayload, containsImagePoint, normalizeDragBox, renderAnnotationThumbnail, screenToNatural,
   type Annotation, type Bbox,
 } from "./darkroomAnnotate";
-import { assembleDarkroomSendPayload, assembleMissingSlotBrief, assembleNewTakeBrief, resolveDarkroomTargets } from "./darkroomDispatch";
+import { assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, assembleNewTakeBrief, batchTarget, resolveDarkroomTargets, type DarkroomLook } from "./darkroomDispatch";
 import { DEMO, prepareMessage, sendMessage } from "./paseo";
 import type { TeamView } from "./teams";
-import { useSelectedId } from "./ui";
+import { selectAgent, useSelectedId } from "./ui";
 import { closeDarkroom, useDarkroomTarget } from "./darkroomNavigation";
 import {
   assetKey, centerImage, formatAudioTime, generatedMediaUrl, indexGeneratedMedia, indexMedia, partitionDarkroomAudio,
@@ -18,7 +18,7 @@ import {
 } from "./darkroomLogic";
 import {
   addMissingSlot, assetStatus, boardKind, boardTabs, buildSubjects, cleanupTakeLabel, filterAudioTracks, filterSubjects, isPrunable, loadMissingSlots,
-  mergeMissingSlots, otherPrunableTakes, parseMissingSlots, removeMissingSlot, subjectTitle, switchTake, takeLabels, takeVerdict, unresolvedSlots,
+  loadAskedSlots, markSlotsAsked, mergeMissingSlots, otherPrunableTakes, parseMissingSlots, removeMissingSlot, slotsWithoutArt, subjectTitle, switchTake, takeLabels, takeVerdict, unresolvedSlots,
   type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
 } from "./darkroomBoard";
 import { vsListProjectMedia, vsReadMedia, vsReadFile, VsFilesError } from "./vsFiles";
@@ -56,6 +56,9 @@ const kindOrder = (kind: string) => {
   if (k === "image") return 4;
   return 5;
 };
+const BACKDROP_KIND_RE = /^(?:environment|scene|map|bg|background)s?$/i;
+/** Plain shelf names for the usual kinds; anything else keeps its own name. */
+const shelfTitle = (kind: string) => ["People", "Buildings", "Things"][BACKDROP_KIND_RE.test(kind) ? 3 : kindOrder(kind)] ?? formatKindTitle(kind);
 const formatKindTitle = (kind: string) =>
   kind.replace(/[_-]+/g, " ").replace(/\b[a-z]/g, (c) => c.toUpperCase());
 
@@ -107,7 +110,7 @@ function subjectMatchesUnit(card: SubjectCard, unit: string): boolean {
   return !unit || card.takes.some((a) => assetMatchesUnit(a, unit));
 }
 
-type MockBoardMode = "overview" | "match" | "status";
+type MockBoardMode = "overview" | "match" | "together" | "status";
 type MockSelection = { kind: "subject"; id: string } | { kind: "slot"; id: string };
 
 function MockTakeThumb({ cwd, asset }: { cwd: string; asset: MediaAsset }) {
@@ -154,7 +157,7 @@ function useMedia(cwd: string, asset: MediaAsset, enabled = true) {
 
 const dimensions = (size: Size) => `${size.width} × ${size.height}`;
 
-function BoardThumbnail({ cwd, asset }: { cwd: string; asset: MediaAsset }) {
+export function BoardThumbnail({ cwd, asset }: { cwd: string; asset: MediaAsset }) {
   const ref = useRef<HTMLSpanElement>(null);
   const [visible, setVisible] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -438,7 +441,7 @@ const emptyAnnotations: AssetAnnotations = { annotations: [], nextNumber: 1 };
 type DispatchControls = { sendFixes: () => boolean };
 type BuildExport = () => ReturnType<typeof buildDarkroomExportPayload>;
 
-async function fetchBoardAssets(cwd: string, signal: AbortSignal, includeNoise = false): Promise<GeneratedAssetIndex> {
+export async function fetchBoardAssets(cwd: string, signal: AbortSignal, includeNoise = false): Promise<GeneratedAssetIndex> {
   const response = await fetch(generatedMediaUrl(cwd) + (includeNoise ? "&includeNoise=1" : ""), { signal });
   if (!response.ok) throw new Error("Could not load generated media.");
   const result = await response.json();
@@ -449,7 +452,7 @@ async function fetchBoardAssets(cwd: string, signal: AbortSignal, includeNoise =
 type BoardChange = { verdict?: string; pinned?: boolean; pruned?: boolean };
 type BoardAction = "status" | "pin" | "prune";
 
-async function mutateBoardAssets(cwd: string, action: BoardAction, items: BoardAsset[]) {
+export async function mutateBoardAssets(cwd: string, action: BoardAction, items: BoardAsset[]) {
   const target = ({ manifest, path }: BoardAsset) => ({ source: manifest?.source ?? "project", path });
   const change = action === "status" ? { verdict: "PASS" }
     : action === "pin" ? { pinned: !items[0].manifest?.pinned } : { pruned: true };
@@ -507,7 +510,7 @@ function readTileSize(): TileSize {
   }
 }
 
-function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, hidden, onOpen, planned, artAgent,
+function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, hidden, onOpen, planned, artAgent, batchAgent,
   loading, truncated, error, retry, onChange, mockSkin }: {
   projectId: string;
   projectName: string;
@@ -520,6 +523,8 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   onOpen: (card: SubjectCard, asset: BoardAsset) => void;
   planned: MissingSlot[];
   artAgent?: Agent;
+  /** Who gets "Make the N missing": the Art Agent, else the lead. */
+  batchAgent?: Agent;
   loading: boolean;
   truncated?: boolean;
   error: string;
@@ -540,6 +545,11 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   const [activeUnit, setActiveUnit] = useState("");
   const [mockSelection, setMockSelection] = useState<MockSelection>();
   const [pickedTakeKey, setPickedTakeKey] = useState("");
+  const [asked, setAsked] = useState(() => loadAskedSlots(projectId, localStorage));
+  const [batchSending, setBatchSending] = useState(false);
+  const batchBusy = useRef(false);
+  const failedBatch = useRef<{ agentId: string; text: string; send: () => Promise<void> }>(null);
+  const [togetherScale, setTogetherScale] = useState(1);
   const [matchKind, setMatchKind] = useState("");
   const [shapesOnly, setShapesOnly] = useState(false);
   const [showMockFilters, setShowMockFilters] = useState(false);
@@ -551,6 +561,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   const position = useRef(0);
   const opener = useRef<HTMLButtonElement>(null);
   const addSlot = useRef<HTMLDivElement>(null);
+  const slotPlace = useRef<HTMLInputElement>(null);
   const subjects = useMemo(() => buildSubjects(assets, verdicts), [assets, verdicts]);
   const slots = useMemo(() => mergeMissingSlots(planned, local), [planned, local]);
   const missing = useMemo(() => unresolvedSlots(slots, subjects), [slots, subjects]);
@@ -608,10 +619,11 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     const byKey = new Map<string, Group>();
     const ensure = (rawKind: string) => {
       const clean = rawKind.trim() || "Other";
-      const key = clean.toLowerCase();
+      const title = shelfTitle(clean);
+      const key = title.toLowerCase();
       let group = byKey.get(key);
       if (!group) {
-        group = { key, rawKind: clean, title: formatKindTitle(clean), items: [], goodCount: 0, wide: false };
+        group = { key, rawKind: clean, title, items: [], goodCount: 0, wide: false };
         byKey.set(key, group);
       }
       return group;
@@ -647,6 +659,14 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   }, [scopedSubjects, scopedMissing]);
   const paletteSwatches = useMemo(() => extractPaletteSwatches(scopedAssets), [scopedAssets]);
   const styleAnchor = useMemo(() => findStyleAnchor(scopedAssets), [scopedAssets]);
+  // A look belongs to one place, so the mixed "All" view sends none.
+  const look: DarkroomLook | undefined = !currentUnit && units.length > 1 ? undefined : { anchor: styleAnchor?.asset?.path ?? styleAnchor?.ref, palette: paletteSwatches };
+  // "Make the N missing" covers the whole place, not the current search.
+  const toMake = useMemo(() => slotsWithoutArt(scopedMissing, scopedSubjects).filter((slot) => !asked[slot.id]),
+    [scopedMissing, scopedSubjects, asked]);
+  const backdrop = useMemo(() => overviewSubjects.find(({ kind, asset }) => BACKDROP_KIND_RE.test(kind) && asset.kind === "image"), [overviewSubjects]);
+  const togetherItems = useMemo(() => mockGroups.flatMap((group) => group.items)
+    .filter((item) => item.kind === "slot" || (item.asset.kind === "image" && item.card !== backdrop?.card)), [mockGroups, backdrop]);
   const matchGroups = useMemo(() => mockGroups.filter((group) => group.items.some((item) => item.kind === "subject")), [mockGroups]);
   const activeMatchGroup = matchGroups.find((group) => group.key === matchKind) ?? matchGroups[0];
   const resolvedSelection: MockSelection | undefined = useMemo(() => {
@@ -707,13 +727,55 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     }
   };
 
+  const rememberAsked = (slots: readonly MissingSlot[]) => {
+    const now = Date.now();
+    setAsked((current) => ({ ...current, ...Object.fromEntries(slots.map((slot) => [slot.id, now])) }));
+    try { markSlotsAsked(projectId, localStorage, slots.map((slot) => slot.id), now); } catch { /* This view still remembers. */ }
+  };
+
+  const makeMissing = async () => {
+    if (!batchAgent || !cwd || batchBusy.current || DEMO) return;
+    batchBusy.current = true; // A ref, so a double click cannot slip in before the next render.
+    setBatchSending(true);
+    setNotice("");
+    setActionError("");
+    try {
+      // Look again right before sending: art may have landed, or another window may have asked, since this page loaded.
+      const fresh = await fetchBoardAssets(cwd, new AbortController().signal);
+      const known = new Map(assets.map((asset) => [assetKey(asset), asset]));
+      for (const asset of indexGeneratedMedia(fresh.items)) if (!known.has(assetKey(asset))) known.set(assetKey(asset), asset);
+      const already = loadAskedSlots(projectId, localStorage);
+      const wanted = slotsWithoutArt(toMake, buildSubjects([...known.values()], { ...fresh.verdicts, ...verdicts }))
+        .filter((slot) => !already[slot.id]);
+      if (!wanted.length) {
+        setAsked((current) => ({ ...current, ...already }));
+        setNotice("Nothing left to make here. Reload to see the newest art.");
+        return;
+      }
+      const text = assembleMissingBatchBrief(wanted, look);
+      const previous = failedBatch.current;
+      const send = previous?.agentId === batchAgent.id && previous.text === text ? previous.send : prepareMessage(batchAgent.id, text);
+      failedBatch.current = { agentId: batchAgent.id, text, send };
+      await send();
+      failedBatch.current = null;
+      rememberAsked(wanted);
+      setNotice(`Asked ${batchAgent.title || batchAgent.id} for ${wanted.length} ${wanted.length === 1 ? "piece" : "pieces"}.`);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not send the brief.");
+    } finally {
+      batchBusy.current = false;
+      setBatchSending(false);
+    }
+  };
+
   const generate = async (slot: MissingSlot) => {
     if (!artAgent || sending || DEMO) return;
     setNotice("");
     setActionError("");
     setSending(slot.id);
     try {
-      await sendMessage(artAgent.id, assembleMissingSlotBrief(slot));
+      await sendMessage(artAgent.id, assembleMissingSlotBrief(slot, mockSkin ? look : undefined));
+      if (mockSkin) rememberAsked([slot]);
       setNotice("Sent to " + (artAgent.title || artAgent.id) + ".");
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not send the brief.");
@@ -752,12 +814,17 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
         setActionError("");
         form.reset();
         addSlot.current?.hidePopover();
-        if (mockSkin) setMockSelection({ kind: "slot", id: slot.id });
+        if (mockSkin) {
+          setActiveUnit(slot.unit ?? "");
+          setMockSelection({ kind: "slot", id: slot.id });
+        }
       } catch {
         setActionError("Could not save the art slot.");
       }
     }}>
       <label>Title <input name="title" required maxLength={120} /></label>
+      {mockSkin && <label>Place <input name="unit" ref={slotPlace} list="dr-slot-places" maxLength={64} /></label>}
+      {mockSkin && <datalist id="dr-slot-places">{units.map((value) => <option key={value} value={value} />)}</datalist>}
       <label>Kind <input name="kind" list="dr-slot-kinds" maxLength={64} /></label>
       <datalist id="dr-slot-kinds">{kinds.map((value) => <option key={value} value={value} />)}</datalist>
       <label>Brief / notes <textarea name="brief" rows={4} maxLength={4000} /></label>
@@ -906,9 +973,12 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
           onClick={() => { setActiveUnit(""); setMockSelection(undefined); }}>All</button>
         {units.map((unit) => <button key={unit} type="button" className="mock-t" aria-pressed={currentUnit === unit}
           onClick={() => { setActiveUnit(unit); setMockSelection(undefined); }}>{unit}</button>)}
-        <button type="button" className="mock-t" popoverTarget="dr-add-slot">+ Add slot</button>
+        <button type="button" className="mock-t" popoverTarget="dr-add-slot"
+          onClick={() => { if (slotPlace.current) slotPlace.current.value = ""; }}>Start a new place</button>
+        <button type="button" className="mock-t" popoverTarget="dr-add-slot"
+          onClick={() => { if (slotPlace.current) slotPlace.current.value = currentUnit; }}>+ Add slot</button>
         <span className="dr-mock-subbar-meta">
-          {units.length ? `${units.length} ${units.length === 1 ? "unit" : "units"}` : "Live project media"}
+          {units.length ? `${units.length} ${units.length === 1 ? "place" : "places"}` : "Live project media"}
         </span>
       </div>
     );
@@ -922,16 +992,25 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             onClick={() => setMockMode("overview")}>What it needs</button>
           <button type="button" className="mock-t" aria-pressed={mockMode === "match"}
             onClick={() => setMockMode("match")}>Do they match?</button>
+          <button type="button" className="mock-t" aria-pressed={mockMode === "together"}
+            onClick={() => setMockMode("together")}>All together</button>
         </div>
-        <span className="dr-mock-viewbar-sep" aria-hidden="true" />
-        {statusButtons}
         <div className="dr-mock-viewbar-right">
           <span className="dr-mock-summary" data-testid="dr-mock-summary">{summaryParts.join(", ")}</span>
-          {mockMode === "overview" && <button type="button" className="mock-t" aria-pressed={showMockFilters}
-            onClick={() => setShowMockFilters(!showMockFilters)}>Filter</button>}
+          {(mockMode === "overview" || mockMode === "status") && <button type="button" className="mock-t"
+            aria-pressed={showMockFilters || mockMode === "status"}
+            onClick={() => {
+              setShowMockFilters(mockMode === "overview" && !showMockFilters);
+              setMockMode("overview");
+            }}>Filter</button>}
+          {!loading && !error && !truncated && toMake.length > 0 && <button type="button" className="mock-b1"
+            disabled={!batchAgent || batchSending || DEMO}
+            title={batchAgent ? `Sends one brief to ${batchAgent.title || batchAgent.id}` : "No live Art Agent or lead in this project"}
+            onClick={() => void makeMissing()}>{batchSending ? "Sending…" : `Make the ${toMake.length} missing`}</button>}
         </div>
       </div>
       {(mockMode === "status" || showMockFilters) && <div className="dr-board-controls dr-mock-controls">
+        {statusButtons}
         {filterBar}
         {error && <div className="dr-toolbar"><span role="alert">{error}</span>{retry && <button type="button" className="mock-b2" onClick={retry}>Retry</button>}</div>}
         {actionError && <div role="alert">{actionError}</div>}
@@ -967,7 +1046,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                             setMockTweakOpen(false);
                           }}>
                           <span className="dr-mock-tile-stage">
-                            <span className="dr-mock-missing-box">Missing</span>
+                            <span className="dr-mock-missing-box" data-asked={!!asked[entry.slot.id] || undefined}>{asked[entry.slot.id] ? "Asked for" : "Missing"}</span>
                           </span>
                           <b className="dr-mock-tile-label">{entry.slot.title}</b>
                         </button>;
@@ -1051,6 +1130,41 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                 </div>
               </div>
           )}
+          {!loading && !error && mockMode === "together" && (
+            !togetherItems.length && !backdrop
+              ? <p className="dr-mock-empty">No art to put together yet.</p>
+              : <div className="dr-mock-together-wrap">
+                <div className="dr-mock-together" data-testid="dr-mock-together" data-backdrop={!!backdrop || undefined}
+                  style={{ "--dr-scale": togetherScale } as CSSProperties}
+                  onLoadCapture={(e) => {
+                    // One scale for every piece, so sizes stay true to each other. Whole steps keep pixel art crisp.
+                    const heights = [...e.currentTarget.querySelectorAll<HTMLImageElement>(".dr-mock-together-item img")].map((img) => img.naturalHeight);
+                    const tallest = Math.max(0, ...heights);
+                    if (tallest) setTogetherScale(tallest > 280 ? 280 / tallest : Math.max(1, Math.floor(224 / tallest)));
+                  }}>
+                  {backdrop && cwd && <div className="dr-mock-together-backdrop">
+                    <BoardThumbnail key={assetKey(backdrop.asset)} cwd={cwd} asset={backdrop.asset} />
+                  </div>}
+                  {togetherItems.map((entry) => {
+                    const target: MockSelection = entry.kind === "slot" ? { kind: "slot", id: entry.slot.id } : { kind: "subject", id: entry.card.id };
+                    const title = entry.kind === "slot" ? entry.slot.title : entry.card.title;
+                    return <button key={target.kind + ":" + target.id} type="button" className="dr-mock-together-item" aria-label={title} title={title}
+                      aria-pressed={resolvedSelection?.kind === target.kind && resolvedSelection.id === target.id}
+                      onClick={() => {
+                        setMockSelection(target);
+                        if (entry.kind === "subject") setPickedTakeKey(assetKey(entry.asset));
+                        setMockTweakOpen(false);
+                      }}>
+                      {entry.kind === "slot" ? <span className="dr-mock-missing-box">{title}</span>
+                        : cwd && <BoardThumbnail key={assetKey(entry.asset)} cwd={cwd} asset={entry.asset} />}
+                    </button>;
+                  })}
+                </div>
+                <p className="dr-mock-aside-muted">
+                  Everything at one scale.{togetherItems.some((item) => item.kind === "slot") ? " Dashed boxes are still missing." : ""} Click anything to change it.
+                </p>
+              </div>
+          )}
           {!loading && !error && mockMode === "status" && (
             <>
               {!visible.length && (tab !== "Missing" || !visibleSlots.length) &&
@@ -1075,7 +1189,6 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                     onClick={() => { setPickedTakeKey(key); setMockTweakOpen(false); }}>
                     {cwd && <MockTakeThumb cwd={cwd} asset={take} />}
                     <span className="dr-mock-take-label">
-                      <span className="dr-take-dot" aria-hidden="true" data-verdict={verdict} />
                       {label}
                     </span>
                   </button>;
@@ -1153,7 +1266,9 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
               {paletteSwatches.map((hex) => <span key={hex} className="dr-mock-swatch" style={{ backgroundColor: hex }} title={hex} />)}
             </div>}
             {styleAnchor || paletteSwatches.length > 0
-              ? <p className="dr-mock-aside-muted">Read from asset manifests in this view.</p>
+              ? <p className="dr-mock-aside-muted">{look
+                ? "Sent along when you ask for missing art here, so it starts out matching."
+                : "Open one place to send its look along with new art."}</p>
               : <p className="dr-mock-aside-muted">No style anchor or palette recorded yet.</p>}
           </section>
         </aside>
@@ -1288,9 +1403,10 @@ function AudioDock({ cwd, tracks }: { cwd: string; tracks: readonly MediaAsset[]
   </section>;
 }
 
-export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYou, stageOverlay, inspector, artAgent }: {
+export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYou, stageOverlay, inspector, artAgent, batchAgent }: {
   projectId: string;
   artAgent?: Agent;
+  batchAgent?: Agent;
   name: string;
   onClose: () => void;
   needsYou?: number;
@@ -1549,7 +1665,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             {needsButton}
           </header>)}
       <ArtBoard projectId={projectId} projectName={name} cwd={cwd} assets={boardAssets} verdicts={verdicts} tab={tab} onTab={setTab}
-        hidden={stageOpen} onOpen={openSubject} planned={planned} artAgent={artAgent} mockSkin={mockSkin}
+        hidden={stageOpen} onOpen={openSubject} planned={planned} artAgent={artAgent} batchAgent={batchAgent} mockSkin={mockSkin}
         loading={!index || !generatedIndex || (cleanupOpen && !noise)}
         truncated={index?.truncated || generatedIndex?.truncated || (cleanupOpen && (noise?.project.truncated || noise?.generated.truncated))}
         error={error || generatedError || (cleanupOpen && noiseError) || ((tab === "Missing" || mockSkin) && slotError) || ""}
@@ -1739,4 +1855,19 @@ export function DarkroomHost({ project, needsYou, onNeedsYou, onJump }: {
     onClose={closeDarkroom} needsYou={needsYou} onNeedsYou={onNeedsYou} artAgent={targets.artAgents[0]}
     inspector={(asset, annotationCount, controls, buildExport) => buildExport &&
       <DispatchFooter key={asset && assetKey(asset)} targets={targets} controls={controls} annotationCount={annotationCount} buildExport={buildExport} onJump={onJump} />} />;
+}
+
+/** The Darkroom as a station: in the mock frame it can also send to the project's live agents. */
+export function DarkroomStationView({ projectId, view }: { projectId: string; view?: TeamView }) {
+  const inMockFrame = useStationMockFrame();
+  const selectedAgentId = useSelectedId();
+  const name = view?.team.name ?? projectId;
+  if (!inMockFrame) return <DarkroomView projectId={projectId} name={name} onClose={() => {}} />;
+  const targets = resolveDarkroomTargets(
+    view?.members.map(({ agent, team }) => ({ ...agent, teamId: team.id })) ?? [],
+    { projectId: view?.team.id ?? projectId, selectedAgentId },
+  );
+  return <DarkroomView projectId={projectId} name={name} onClose={() => {}} artAgent={targets.artAgents[0]} batchAgent={batchTarget(targets)}
+    inspector={(asset, annotationCount, controls, buildExport) => buildExport &&
+      <DispatchFooter key={asset && assetKey(asset)} targets={targets} controls={controls} annotationCount={annotationCount} buildExport={buildExport} onJump={selectAgent} />} />;
 }

@@ -236,3 +236,30 @@ export function removeMissingSlot(project: string, storage: SlotStorage, id: str
   saveMissingSlots(project, storage, slots);
   return slots;
 }
+
+/** Slots with no art at all: a slot whose take is waiting for review is not made again. */
+export function slotsWithoutArt(slots: readonly MissingSlot[], subjects: readonly SubjectCard[]): MissingSlot[] {
+  return unresolvedSlots(slots, subjects).filter((slot) => !subjects.some(({ buckets }) => buckets["Needs Review"]?.some((asset) =>
+    !asset.manifest?.pruned && subjectStem(asset.name) === subjectStem(slot.title)
+    && (!slot.unit || !asset.manifest?.unit || asset.manifest.unit === slot.unit)
+    && (!slot.kind || !asset.manifest?.kind || asset.manifest.kind === slot.kind))));
+}
+
+// Slots already asked for, so a reload or a second window does not send the same batch again.
+const askedKey = (project: string) => "vs.darkroom.asked:" + project;
+export const ASKED_TTL_MS = 12 * 60 * 60 * 1000;
+
+export function loadAskedSlots(project: string, storage: SlotStorage, now = Date.now()): Record<string, number> {
+  try {
+    const saved: unknown = JSON.parse(storage.getItem(askedKey(project)) ?? "{}");
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
+    return Object.fromEntries(Object.entries(saved).filter((entry): entry is [string, number] =>
+      typeof entry[1] === "number" && now - entry[1] < ASKED_TTL_MS));
+  } catch { return {}; }
+}
+
+export function markSlotsAsked(project: string, storage: SlotStorage, ids: readonly string[], now = Date.now()) {
+  const asked = { ...loadAskedSlots(project, storage, now), ...Object.fromEntries(ids.map((id) => [id, now])) };
+  storage.setItem(askedKey(project), JSON.stringify(asked));
+  return asked;
+}

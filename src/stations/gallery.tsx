@@ -6,6 +6,7 @@ import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../She
 import { useTheme } from "../useBotFace";
 import { useStationProject } from "./project";
 import "./gallery.css";
+import { GalleryNewArt, useNewArt, type NewArt } from "./GalleryNewArt";
 import { StationConceptCard } from "./StationConceptCard";
 import type { StationDescriptor } from "./types";
 
@@ -64,7 +65,7 @@ const ROLE_META: Record<string, { note: string; color: string }> = {
 const MOCK_ROLE_DESCRIPTIONS: Record<string, string> = {
   overlord: "Runs the squad",
   riffbot: "Riffs on ideas",
-  bugs: "Catches what's broken",
+  bugs: "Catches what’s broken",
   buddy: "Helps plan the lane",
   lead: "Runs a feature lane",
   worker: "Does one job and leaves",
@@ -97,13 +98,13 @@ const MOCK_PALETTES: Record<"dark" | "light", readonly [string, string][]> = {
   dark: [
     ["Night", "#140c26"],
     ["Panel", "#21163d"],
-    ["Plum", "#33255c"],
+    ["Plum", "#54428a"],
     ["Violet", "#9b72e8"],
     ["Teal", "#4fd6cf"],
     ["Mint", "#79dfa8"],
     ["Pink", "#ff68a8"],
     ["Amber", "#ffc46c"],
-    ["Paper", "#f7f0ff"],
+    ["Paper", "#d9cde9"],
   ],
   light: [
     ["Bg", "#e0d1dc"],
@@ -124,6 +125,19 @@ const ART_RULES = [
   "No outlines. The dark pixel only marks eyes and mouths.",
   "A mascot’s colour is its lane’s colour everywhere.",
 ] as const;
+
+const MOCK_ART_RULES = [
+  "A face has to read at 16 pixels.",
+  "No outlines. Dark pixels only mark eyes and mouths.",
+  "A mascot keeps its own colour everywhere.",
+  "Pixels stay square: scale by whole steps only.",
+] as const;
+
+const rulesText = () => [
+  "Gallery rules:",
+  ...MOCK_ART_RULES.map((rule, index) => `${index + 1}. ${rule}`),
+  `Colours: ${MOCK_PALETTES.dark.map(([name, hex]) => `${name} ${hex}`).join(", ")}`,
+].join("\n");
 
 function isValidRole(value: unknown): value is BustManifestRole {
   if (!value || typeof value !== "object") return false;
@@ -195,6 +209,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
   }, []);
 
   const roles = manifest?.roles ?? [];
+  const newArt = useNewArt(project, skinOn);
 
   const toggleDefault = (role: BustManifestRole) => {
     const nextValue = !defaults[role.id];
@@ -208,39 +223,58 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
     saveRoleDefaults(project, next);
   };
 
-  const askOverlord = () => {
+  // Every toolbar ask only fills the chat draft; the owner reads it and presses Send.
+  const draftForOverlord = (text: string) => {
     const id = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId;
     if (!id) {
       setAskNote({ text: "No Overlord chat is open to add this to.", error: true });
       return;
     }
     const label = project ? `Project: ${project}\n` : "";
-    prefillOverlordChat(id, `${label}Station: Gallery\n`);
+    prefillOverlordChat(id, `${label}Station: Gallery\n${text}`);
     setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
   };
+  const askOverlord = () => draftForOverlord("");
+  const addToCast = () => draftForOverlord([
+    "Add a new mascot to the cast. Show me the art before it goes in.",
+    roles.length && `Already in the cast: ${roles.map((role) => role.label).join(", ")}`,
+    manifest?.cell && `Size: ${manifest.cell} pixels, with a dark and a light version`,
+    rulesText(),
+    "Who it is and what it does: ",
+  ].filter(Boolean).join("\n"));
+  const checkNewArt = () => draftForOverlord([
+    "Check new art against the Gallery. For each piece, say which rule it breaks, if any.",
+    rulesText(),
+    newArt.waiting.length
+      ? `Art to check:\n${newArt.waiting.slice(0, 10).map(({ title, path }) => `- ${title} (${path})`).join("\n")}\n`
+      : "Art to check: ",
+  ].join("\n"));
+  const askRedraw = ({ title, path }: NewArt) => draftForOverlord(`Ask for a redraw of ${title} (${path}).\n${rulesText()}\nWhat is off: `);
 
   if (skinOn) {
     const swatches = MOCK_PALETTES[theme];
     const mockToolbar = (
       <div className="sg-toolbar sg-mock-toolbar">
         <div className="sg-mock-toolbar-left">
+          <button type="button" className="mock-t" onClick={addToCast}>Add to the cast</button>
+          <button type="button" className="mock-t" onClick={checkNewArt}>Check new art against this</button>
           <button type="button" className="mock-t" onClick={askOverlord}>Ask Overlord</button>
-          <div className="sg-mock-themes" role="group" aria-label="Gallery bust theme">
-            {(["dark", "light"] as const).map((option) => (
-              <button
-                key={option}
-                type="button"
-                className="mock-t"
-                aria-pressed={theme === option}
-                onClick={() => setOverrideTheme(option)}
-              >
-                {option === "dark" ? "Dark" : "Light"}
-              </button>
-            ))}
-          </div>
           {askNote && (
             <span className="sg-mock-ask-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</span>
           )}
+        </div>
+        <div className="sg-mock-themes" role="group" aria-label="Gallery bust theme">
+          {(["dark", "light"] as const).map((option) => (
+            <button
+              key={option}
+              type="button"
+              className="mock-t"
+              aria-pressed={theme === option}
+              onClick={() => setOverrideTheme(option)}
+            >
+              {option === "dark" ? "Dark" : "Light"}
+            </button>
+          ))}
         </div>
         <span className="sg-mock-toolbar-right">Approved art only</span>
       </div>
@@ -312,7 +346,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                 <span className="mock-rule" aria-hidden="true" />
               </h2>
               <ol className="sg-mock-rules">
-                {ART_RULES.map((rule, index) => (
+                {MOCK_ART_RULES.map((rule, index) => (
                   <li key={index} className="sg-mock-rule-item">
                     <span className="sg-mock-rule-num">{index + 1}</span>
                     <span>{rule}</span>
@@ -321,7 +355,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
               </ol>
             </section>
 
-            <section className="sg-mock-section sg-mock-tiny-section" aria-label="16px tiny-read preview" data-testid="gallery-tiny-read-preview">
+            <section className="sg-mock-section sg-mock-tiny-section" data-wide={!newArt.waiting.length || undefined} aria-label="16px tiny-read preview" data-testid="gallery-tiny-read-preview">
               <h2 className="sg-mock-heading">
                 <span className="mock-px">Does it still read tiny?</span>
                 <span className="mock-rule" aria-hidden="true" />
@@ -348,6 +382,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                 </div>
               )}
             </section>
+            {newArt.cwd && <GalleryNewArt key={project} cwd={newArt.cwd} waiting={newArt.waiting} keep={newArt.keep} onRedraw={askRedraw} />}
           </div>
         </div>
       </div>
