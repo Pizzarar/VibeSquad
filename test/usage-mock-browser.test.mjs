@@ -115,7 +115,7 @@ function makeUsageFixture(nowMs) {
 function makeSchedulerFixture() {
   return {
     projects: {
-      vibesquad: { project: "vibesquad", held: false, waveNumber: 4, spendingLimit: { maxUsd: 500, maxTokens: 1_000_000 } },
+      vibesquad: { project: "vibesquad", held: false, waveNumber: 4, spendingLimit: { maxUsd: 500, maxTokens: 1_000_000, maxTier: "mid" }, spend: { usd: 4.85, tokens: 54_000, units: 4, minutes: 90 } },
       pixelforge: { project: "pixelforge", held: false, waveNumber: 2 },
       starlight: { project: "starlight", held: false, waveNumber: 1 },
     },
@@ -263,8 +263,16 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       const bannerTitle = await page.getByTestId("usage-mock-banner-title").innerText();
       assert.equal(bannerTitle.trim(), "Alpha runs out first");
 
-      // No "Set a cap" button (no existing cap control)
-      assert.equal(await page.getByRole("button", { name: /set a cap/i }).count(), 0);
+      // "Set a cap" is offered, closed, and has sent nothing
+      assert.equal(await page.getByRole("button", { name: /set a cap/i }).count(), 1);
+      assert.equal(await page.getByTestId("usage-mock-cap").count(), 0);
+
+      // Bars fill by what is used (86% of 25 blocks), and say both numbers
+      const alphaBar = page.getByRole("progressbar", { name: "Alpha weekly" });
+      assert.equal(await alphaBar.getAttribute("aria-valuenow"), "86");
+      assert.equal(await alphaBar.getAttribute("aria-valuetext"), "86% used, 14% left");
+      assert.equal(await alphaBar.locator(".usage-mock-seg").count(), 25);
+      assert.equal(await alphaBar.locator(".usage-mock-seg.is-filled").count(), 22);
 
       // Fresh limits sorted tightest-first; "No limit data" rows follow at bottom
       const rowProviders = await page.getByTestId("usage-mock-limit-row").evaluateAll(els =>
@@ -365,5 +373,193 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       await page.getByTestId("usage-tabs").waitFor({ timeout: 15_000 });
       assert.equal(await page.locator('[data-view="usage-mock"]').count(), 0);
     }
+  });
+});
+
+const DARK_INIT = `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`;
+
+/** A scheduler that keeps caps the way setStudioCaps does: the posted spendingLimit replaces the whole saved one. */
+function statefulScheduler(fixture) {
+  const state = { posts: [], reads: 0, failRead: false, mode: "ok", gate: null };
+  const handler = async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (req.method() === "GET") {
+      state.reads += 1;
+      if (state.failRead) return route.fulfill({ status: 503, json: { error: "scheduler is restarting" } });
+      return route.fulfill({ json: { ok: true, ...structuredClone(fixture), events: [], pending: {} } });
+    }
+    if (path.endsWith("/scheduler/caps")) {
+      const body = req.postDataJSON();
+      state.posts.push(body);
+      if (state.gate) await state.gate;
+      if (state.mode === "refuse") return route.fulfill({ status: 403, json: { error: "scheduler requires owner" } });
+      if (state.mode === "drop") return route.abort();
+      fixture.projects[body.project.toLowerCase()].spendingLimit = body.spendingLimit;
+      if (state.mode === "saved-then-error") return route.fulfill({ status: 503, json: { error: "effects are pending" } });
+    }
+    return route.fulfill({ json: { ok: true } });
+  };
+  return { state, handler };
+}
+
+test("Set a cap: explicit confirm, other limits kept, failures shown, removal; This week only covers real weekly figures", { skip }, async t => {
+  await ensureDist();
+  const scheduler = makeSchedulerFixture();
+  const usage = makeUsageFixture(Date.now());
+  const { state, handler } = statefulScheduler(scheduler);
+  const routes = makeRoutes(usage, scheduler, []).map(([glob, h]) => (glob === "**/__vibesquad/scheduler/**" ? [glob, handler] : [glob, h]));
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: routes,
+      url: `${baseUrl}/?demo=1&riff=1&team=vibesquad`,
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+      initScript: DARK_INIT,
+      defaultTimeout: 10_000,
+    });
+    await openMockUsage(page, baseUrl);
+    const id = name => page.getByTestId(`usage-mock-${name}`);
+    const text = async name => (await id(name).innerText()).trim();
+    const limit = () => scheduler.projects.vibesquad.spendingLimit;
+
+    // Current cap, spend and other limits are shown before anything can change
+    await id("set-cap").click();
+    await id("cap-input").waitFor();
+    assert.match(await text("cap-current"), /Current cap: \$500\..*\$4\.85.*1,000,000 tokens, mid model tier/);
+
+    // Bad input never reaches review
+    for (const bad of ["", "abc", "0", "-5", "1e3", "12,34"]) {
+      await id("cap-input").fill(bad);
+      await id("cap-review-btn").click();
+      assert.match(await text("cap-error"), /above zero/, bad);
+      assert.equal(await id("cap-review").count(), 0, bad);
+    }
+
+    // Reviewing and going back sends nothing; a cap at or below spend warns
+    await id("cap-input").fill("4");
+    await id("cap-input").press("Enter");
+    assert.match(await text("cap-review"), /from \$500 to \$4\?.*running work will stop now/s);
+    await id("cap-back").click();
+    assert.equal(state.posts.length, 0);
+
+    // Confirm posts once, and keeps the other limits
+    await id("cap-input").fill("$1,250.50");
+    await id("cap-review-btn").click();
+    assert.match(await text("cap-review"), /from \$500 to \$1,250\.50\?/);
+    assert.equal(state.posts.length, 0, "review alone must not send");
+    const capFails = await checkTextContrast(page, ".usage-mock-cap *");
+    assert.deepEqual(capFails, []);
+    await page.screenshot({ path: join(shotsDir, "usage-cap-review-1920x1040.png"), animations: "disabled" });
+    let open;
+    state.gate = new Promise(res => { open = res; });
+    await id("cap-confirm").evaluate(b => { b.click(); b.click(); });
+    await page.waitForFunction(() => document.querySelector('[data-testid="usage-mock-cap-confirm"]')?.disabled);
+    open();
+    state.gate = null;
+    await page.getByText("VibeSquad is now capped at $1,250.50.").waitFor();
+    assert.equal(state.posts.length, 1, "double click sends once");
+    assert.deepEqual(state.posts[0].spendingLimit, { maxTokens: 1_000_000, maxTier: "mid", maxUsd: 1250.5 });
+    assert.equal(state.posts[0].project, "vibesquad");
+    assert.ok(state.posts[0].idempotencyKey);
+    assert.match(await text("cap-current"), /Current cap: \$1,250\.50\./);
+
+    // Refused, dropped, and saved-but-errored writes are each reported as what they are
+    const attempt = async (amount, mode) => {
+      state.mode = mode;
+      await id("cap-input").fill(amount);
+      await id("cap-review-btn").click();
+      await id("cap-confirm").click();
+      await id("cap-error").waitFor();
+      return text("cap-error");
+    };
+    assert.match(await attempt("600", "refuse"), /not saved: scheduler requires owner\. It is still \$1,250\.50/);
+    await id("cap-back").click();
+    assert.match(await attempt("600", "drop"), /not saved: .*It is still \$1,250\.50/);
+    await id("cap-back").click();
+    assert.equal(limit().maxUsd, 1250.5);
+    assert.match(await attempt("700", "saved-then-error"), /It was saved, but.*effects are pending/);
+    assert.match(await text("cap-current"), /Current cap: \$700\./);
+    state.mode = "ok";
+
+    // An edit made elsewhere, or an unreadable current cap, stops the save before it is sent
+    let sent = state.posts.length;
+    await id("cap-input").fill("800");
+    await id("cap-review-btn").click();
+    scheduler.projects.vibesquad.spendingLimit = { maxUsd: 650, maxTokens: 9, maxTier: "mid" };
+    await id("cap-confirm").click();
+    await id("cap-error").waitFor();
+    assert.match(await text("cap-error"), /Nothing was changed.*now \$650/);
+    await id("cap-input").fill("800");
+    await id("cap-review-btn").click();
+    state.failRead = true;
+    await id("cap-confirm").click();
+    await id("cap-error").waitFor();
+    assert.match(await text("cap-error"), /Nothing was changed.*scheduler is restarting/);
+    state.failRead = false;
+    assert.equal(state.posts.length, sent);
+    await id("cap-back").click();
+
+    // Removing drops only the dollar cap, and also needs the confirm
+    await id("cap-remove").click();
+    assert.match(await text("cap-review"), /Remove the \$650 cap/);
+    assert.equal(state.posts.length, sent);
+    await id("cap-confirm").click();
+    await page.getByText("The dollar cap on VibeSquad is removed.").waitFor();
+    assert.deepEqual(limit(), { maxTokens: 9, maxTier: "mid" });
+    assert.match(await text("cap-current"), /No dollar cap is set/);
+    assert.equal(await id("cap-remove").count(), 0);
+
+    // Escape closes and returns focus to the button
+    await id("cap-input").press("Escape");
+    assert.equal(await id("cap").count(), 0);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "usage-mock-set-cap");
+
+    // A failed first read offers a retry, never a form over an unknown cap
+    state.failRead = true;
+    await id("set-cap").click();
+    await id("cap-retry").waitFor();
+    assert.match(await text("cap-error"), /Could not read the current cap: scheduler is restarting/);
+    assert.equal(await id("cap-input").count(), 0);
+    state.failRead = false;
+    await id("cap-retry").click();
+    await id("cap-input").waitFor();
+    await id("cap-close").click();
+
+    // This week swaps in the provider figures; Cost per feature keeps its all-time total and says so
+    assert.equal(await text("feature-costs-period"), "All time");
+    assert.equal(await text("project-costs-period"), "All time");
+    await id("period").selectOption("week");
+    assert.equal(await text("week-costs-total"), "$19.60");
+    assert.equal(await id("week-costs-row").count(), 4);
+    assert.match(await text("week-costs-period"), /Last 7 days, all projects/);
+    assert.equal(await id("project-costs").count(), 0);
+    assert.equal(await text("feature-costs-period"), "All time");
+    assert.equal(await text("feature-costs-total"), "$4.85");
+    await page.screenshot({ path: join(shotsDir, "usage-week-1920x1040.png"), animations: "disabled" });
+
+    // 320px: nothing on the page is wider than its window
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.waitForTimeout(200);
+    await page.screenshot({ path: join(shotsDir, "usage-320.png"), animations: "disabled" });
+    const wide = await page.locator('[data-view="usage-mock"]').evaluate(el => {
+      const right = el.getBoundingClientRect().right + 1;
+      return [...el.querySelectorAll("*")].filter(c => c.getBoundingClientRect().right > right).map(c => c.className);
+    });
+    assert.deepEqual(wide, []);
+  });
+
+  // No weekly source in the feed: the choice is not offered at all
+  for (const p of usage.providers) delete p.spend7dUsd;
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: routes,
+      url: `${baseUrl}/?demo=1&riff=1&team=vibesquad`,
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+      initScript: DARK_INIT,
+      defaultTimeout: 10_000,
+    });
+    await openMockUsage(page, baseUrl);
+    assert.equal(await page.getByTestId("usage-mock-period").count(), 0);
   });
 });
