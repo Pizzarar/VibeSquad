@@ -2,7 +2,7 @@ import "./release.css";
 import type { FeedEntry } from "../demo";
 import type { BugsHits } from "../shellV2BugsHits";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../ShellV2StationFrame";
-import type { PublishedReleaseRow, ReleaseCheckRow, ReleaseMeta } from "./releaseLogic";
+import type { ChannelAsk, PublishedReleaseRow, ReleaseCheckRow, ReleaseMeta, ReleaseRecord } from "./releaseLogic";
 
 export interface ReleaseMockViewProps {
   name: string;
@@ -10,6 +10,12 @@ export interface ReleaseMockViewProps {
   lines: FeedEntry[];
   published: PublishedReleaseRow[];
   checks: ReleaseCheckRow[];
+  /** The next version's release record, when one is written. */
+  nextRecord: ReleaseRecord | null;
+  recordsLoading: boolean;
+  recordsError: string | null;
+  channelAsk: ChannelAsk;
+  questionsLoading: boolean;
   freezeEtLabel: string | null;
   bugsHits: BugsHits | null;
   bugsLoading: boolean;
@@ -30,7 +36,7 @@ export interface ReleaseMockViewProps {
   onPickChannel: () => void;
   onAskOverlord: () => void;
   onLastReport: () => void;
-  reportsRef?: (el: HTMLElement | null) => void;
+  outRef?: (el: HTMLElement | null) => void;
   formatEtTime: (ts?: string | null) => string | null;
 }
 
@@ -66,17 +72,23 @@ export function ReleaseInfoView({ name, meta, lines, loading = false, error = nu
   );
 }
 
+/** Stable per version, so the toolbar can open the newest release's report. */
+export const releaseRowKey = (row: PublishedReleaseRow) => `pub-${row.version}`;
+
 /** Final-mock Release view (active only under html[data-skin="final-mock"]). Never executes/publishes/tags/signs. */
 export function ReleaseMockView(p: ReleaseMockViewProps) {
   const inMockFrame = useStationMockFrame();
   useStationFrameTitle(inMockFrame ? "Release: ship a version" : null);
   const isFrozen = Boolean(p.meta.commit);
-  const latestPublished = p.published[0] ?? null;
-  const heroVersion = p.meta.release ?? latestPublished?.version ?? null;
-  const heroEyebrow = p.meta.release ? (isFrozen ? "Frozen release" : "Release version") : latestPublished ? "People have" : "Current release";
+  const latest = p.published[0] ?? null;
+  const reading = p.recordsLoading || Boolean(p.loading);
   const bugSrc = p.theme === "light" ? "/ui/busts/bugs-light.png" : "/ui/busts/bugs.png";
-  const reportsHeading = latestPublished ? `Reports since ${latestPublished.version}` : "Open reports";
+  const sinceKnown = Boolean(latest?.etLabel);
+  const reportsHeading = latest && sinceKnown ? `Reports since ${latest.version}` : "Open reports";
   const hits = p.bugsHits?.hits ?? [];
+  const moreHits = p.bugsHits?.more ?? 0;
+  const channelNote = p.channelAsk === "open" ? "Next one is waiting on you to pick its channel."
+    : p.channelAsk === "none" ? "Nothing about a release is waiting on you." : p.questionsLoading ? "Checking your open questions…" : "Couldn't check your open questions.";
 
   const subbar = (
     <div className="sr-mock-sub">
@@ -92,7 +104,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
         >
           {isFrozen ? "Unfreeze releases" : "Hold releases"}
         </button>
-        <button type="button" className="mock-t sr-mock-sub-btn" onClick={p.onLastReport}>
+        <button type="button" className="mock-t sr-mock-sub-btn" disabled={!latest} title={latest ? undefined : "No release on record yet."} onClick={p.onLastReport}>
           Last report
         </button>
         <button type="button" className="mock-t sr-mock-sub-btn" onClick={p.onAskOverlord}>
@@ -184,24 +196,24 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
       <div className="sr-mock-body">
         <div className="sr-mock-hero">
           <div className="sr-mock-hero-left">
-            <div className="sr-mock-eyebrow">{heroEyebrow}</div>
-            <div className={`mock-px sr-mock-version${heroVersion ? "" : " sr-mock-version-empty"}`} data-testid="release-meta">
-              {heroVersion ?? "Not specified"}
+            <div className="sr-mock-eyebrow">People have</div>
+            <div className={`mock-px sr-mock-version${latest ? "" : " sr-mock-version-empty"}`} data-testid="release-meta">
+              {latest?.version ?? (reading ? "Checking…" : "No version on record")}
             </div>
             {p.meta.commit && (
-              <div className="sr-mock-commit">
-                Frozen at <code>{p.meta.commit}</code>
+              <div className="sr-mock-commit" data-testid="release-next-frozen">
+                {p.meta.release ? `Next: ${p.meta.release}, frozen at ` : "Next one frozen at "}<code>{p.meta.commit}</code>
                 {p.freezeEtLabel ? ` · ${p.freezeEtLabel}` : ""}
               </div>
             )}
           </div>
           <div className="sr-mock-hero-right">
-            <div className="sr-mock-hero-note">
-              {isFrozen ? "Scope is frozen. Pick the channel on Decide." : "Next one is waiting on you to pick its channel."}
-            </div>
-            <button type="button" className="mock-b1 sr-mock-cta" data-testid="release-pick-channel" onClick={p.onPickChannel}>
-              Pick the channel
-            </button>
+            <div className="sr-mock-hero-note" data-testid="release-channel-note">{channelNote}</div>
+            {p.channelAsk === "open" && (
+              <button type="button" className="mock-b1 sr-mock-cta" data-testid="release-pick-channel" onClick={p.onPickChannel}>
+                Pick the channel
+              </button>
+            )}
           </div>
         </div>
 
@@ -242,63 +254,43 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
                 ))}
               </ul>
             </section>
-
-            <section className="sr-mock-sec">
-              <div className="sr-mock-sec-head">
-                <h2 className="mock-px sr-mock-h">What people will read</h2>
-                <span className="mock-rule" aria-hidden="true" />
-              </div>
-              <div className="sr-mock-notes-card">
-                {p.meta.items.length > 0 ? (
-                  <>
-                    <div className="sr-mock-notes-lead">Frozen scope items (final notes come from Release Desk):</div>
-                    <ul className="sr-mock-notes-list">
-                      {p.meta.items.map((item) => (
-                        <li key={item}>{item}</li>
-                      ))}
-                    </ul>
-                  </>
-                ) : (
-                  <p className="sr-mock-empty">No release notes drafted yet.</p>
-                )}
-              </div>
-            </section>
           </div>
 
-          <div className="sr-mock-col">
+          <div className="sr-mock-col" ref={p.outRef}>
             <section className="sr-mock-sec">
               <div className="sr-mock-sec-head">
                 <h2 className="mock-px sr-mock-h">Already out</h2>
                 <span className="mock-rule" aria-hidden="true" />
               </div>
-              {p.error ? (
-                <p className="sr-mock-error" role="alert">Could not load the team feed: {p.error}</p>
-              ) : p.loading ? (
-                <p className="sr-mock-empty">Loading release log…</p>
-              ) : p.published.length > 0 ? (
+              {p.published.length > 0 ? (
                 <ul className="sr-mock-out-list">
-                  {p.published.map((row, idx) => {
-                    const key = `pub-${row.ts}-${idx}`;
+                  {p.published.map((row) => {
+                    const key = releaseRowKey(row);
                     const open = p.expandedReportKey === key;
                     return (
                       <li key={key} className="sr-mock-out-row">
                         <div className="sr-mock-out-main">
                           <span className="mock-px sr-mock-out-ver">{row.version}</span>
                           {row.detail && <span className="sr-mock-out-det">{row.detail}</span>}
-                          <button type="button" className="mock-t sr-mock-out-btn" aria-expanded={open} onClick={() => p.onToggleReport(open ? null : key)}>
+                          <button type="button" className="mock-t sr-mock-out-btn" aria-label={`Report for ${row.version}`} aria-expanded={open} onClick={() => p.onToggleReport(open ? null : key)}>
                             Report
                           </button>
                         </div>
                         {open && (
                           <div className="sr-mock-out-expand">
-                            {row.etLabel && <span className="sr-mock-muted">{row.etLabel} · </span>}
-                            {row.rawText}
+                            <p>{row.etLabel ? `Went out ${row.etLabel}.` : "No date on record."}</p>
+                            {row.rawText && <p>{row.rawText}</p>}
+                            {row.recordPath && <p>Full report: <code>{row.recordPath}</code></p>}
                           </div>
                         )}
                       </li>
                     );
                   })}
                 </ul>
+              ) : p.error ? (
+                <p className="sr-mock-error" role="alert">Could not load the team feed: {p.error}</p>
+              ) : reading ? (
+                <p className="sr-mock-empty">Checking what is out…</p>
               ) : p.lines.length > 0 ? (
                 <>
                   <ul className="sr-mock-log-list" data-testid="release-lines">
@@ -329,41 +321,73 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
                 <p className="sr-mock-empty" data-testid="release-lines">No release-related lines in the recent log.</p>
               )}
             </section>
-
-            <section className="sr-mock-sec" ref={p.reportsRef}>
-              <div className="sr-mock-sec-head">
-                <h2 className="mock-px sr-mock-h">{reportsHeading}</h2>
-                <span className="mock-rule" aria-hidden="true" />
-              </div>
-              {p.bugsError ? (
-                <p className="sr-mock-error" role="alert">Could not load preview reports: {p.bugsError}</p>
-              ) : p.bugsLoading ? (
-                <p className="sr-mock-empty">Loading preview reports…</p>
-              ) : hits.length > 0 ? (
-                <ul className="sr-mock-report-list" data-testid="release-reports">
-                  {hits.map((hit) => {
-                    const et = p.formatEtTime(hit.createdAt);
-                    return (
-                      <li key={hit.id} className="sr-mock-report-row">
-                        <img className="sr-mock-report-icon" src={bugSrc} alt="" width={40} height={40} />
-                        <div className="sr-mock-report-copy">
-                          <div className="sr-mock-report-title">{hit.title}</div>
-                          <div className="sr-mock-report-meta">
-                            {hit.buildTag}{et ? ` · ${et}` : ""}
-                          </div>
-                        </div>
-                      </li>
-                    );
-                  })}
-                  {p.bugsHits && p.bugsHits.more > 0 && (
-                    <li className="sr-mock-empty">+{p.bugsHits.more} more open preview {p.bugsHits.more === 1 ? "report" : "reports"}.</li>
-                  )}
-                </ul>
-              ) : (
-                <p className="sr-mock-empty" data-testid="release-reports">No open preview reports recorded.</p>
-              )}
-            </section>
           </div>
+
+          <section className="sr-mock-sec">
+            <div className="sr-mock-sec-head">
+              <h2 className="mock-px sr-mock-h">What people will read</h2>
+              <span className="mock-rule" aria-hidden="true" />
+            </div>
+            {p.recordsError ? (
+              <p className="sr-mock-error" role="alert">Could not read the release notes: {p.recordsError}</p>
+            ) : (
+              <div
+                className="sr-mock-notes-card"
+                data-testid="release-notes"
+                {...(p.nextRecord?.notes.length ? { tabIndex: 0, role: "region", "aria-label": `Notes for ${p.nextRecord.version}` } : {})}
+              >
+                {p.recordsLoading ? (
+                  <p className="sr-mock-empty">Checking for release notes…</p>
+                ) : p.nextRecord?.notes.length ? (
+                  p.nextRecord.notes.map((block, i) => (
+                    <div key={i} className="sr-mock-notes-block">
+                      {block.title && <h3 className="sr-mock-notes-lead">{block.title}</h3>}
+                      {block.lines.map((line, n) => <p key={n} className="sr-mock-notes-line">{line}</p>)}
+                    </div>
+                  ))
+                ) : (
+                  <>
+                    <p className="sr-mock-empty">No release notes drafted yet.</p>
+                    {p.meta.items.length > 0 && <p className="sr-mock-empty">The Release Desk writes them from the list above.</p>}
+                  </>
+                )}
+              </div>
+            )}
+          </section>
+
+          <section className="sr-mock-sec">
+            <div className="sr-mock-sec-head">
+              <h2 className="mock-px sr-mock-h">{reportsHeading}</h2>
+              <span className="mock-rule" aria-hidden="true" />
+            </div>
+            {p.bugsError ? (
+              <p className="sr-mock-error" role="alert">Could not load preview reports: {p.bugsError}</p>
+            ) : p.bugsLoading ? (
+              <p className="sr-mock-empty">Loading preview reports…</p>
+            ) : hits.length > 0 ? (
+              <ul className="sr-mock-report-list" data-testid="release-reports">
+                {hits.map((hit) => {
+                  const et = p.formatEtTime(hit.createdAt);
+                  return (
+                    <li key={hit.id} className="sr-mock-report-row">
+                      <img className="sr-mock-report-icon" src={bugSrc} alt="" width={48} height={48} />
+                      <div className="sr-mock-report-copy">
+                        <div className="sr-mock-report-title">{hit.title}</div>
+                        <div className="sr-mock-report-meta">
+                          {hit.buildTag}{et ? ` · ${et}` : ""}
+                        </div>
+                      </div>
+                    </li>
+                  );
+                })}
+                {moreHits > 0 && (
+                  <li className="sr-mock-empty">+{moreHits} more open {moreHits === 1 ? "report" : "reports"}{sinceKnown ? ", some may be older" : ""}.</li>
+                )}
+              </ul>
+            ) : (
+              <p className="sr-mock-empty" data-testid="release-reports">{latest && sinceKnown ? `No open reports since ${latest.version}.` : "No open preview reports recorded."}</p>
+            )}
+          </section>
         </div>
 
         <div className="sr-mock-footer" data-testid="release-note">
