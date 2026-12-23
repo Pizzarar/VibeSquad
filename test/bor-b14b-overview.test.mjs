@@ -118,6 +118,7 @@ export const parseExploringLaneKey = () => null;
 export const resolveSelectedWork = () => null;
 export const spendSummary = () => null; export const hasRecordedSpend = () => false; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ShellV2PromiseTrack.mjs", `export const explorationStages = {}; export const liveLaneState = () => "Idle";`); // BoringAde reads the track's shared state rule
+stub("ShellV2BuildTimelineStrip.mjs", `export const blockedWorkNeeds = () => [];`); // BoringAde reads blocked work for Decide
 stub("WorkingSignal.mjs", `export const reportStationSchedulerFresh = () => {};`); // BoringAde reports scheduler freshness to the shared liveness gate
 stub("decideLink.mjs", `export const OPEN_DECIDE_EVENT = "vs:open-decide"; export const SHOW_DECIDE_EVENT = "vs:show-decide"; export const requestDecideHeadingFocus = () => {}; export const consumeDecideHeadingFocus = () => false; export const consumePendingDecideOpen = () => false; export const openDecideAt = () => {}; export const clearDecideTarget = () => {}; export const useDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 });`);
 stub("decideCounts.mjs", `export const computeDecideCounts = () => ({ total: 0, byProject: new Map(), asleepCount: 0, asleepOldestTs: null, awakeDecisions: [], asleepDecisions: [] });`);
