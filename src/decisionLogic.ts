@@ -9,7 +9,7 @@
 //   ```
 //
 // `summary` is required. A `kind: answer` question can omit `do`. The optional riff route must be a lane slug.
-import { decodeChatTransfer, messageSourceRef } from "./contextChipLogic.ts";
+import { decodeChatTransfer, messageSource, messageSourceRef } from "./contextChipLogic.ts";
 
 export const DECISION_MARKER = "vs:decision";
 export const DECISION_MAX_ALTS = 6;
@@ -217,6 +217,26 @@ export function decisionFromEntries(
     newest = false;
   }
   return null;
+}
+
+/** Whether a plain composer send to `agentId` may dismiss its pinned `kind: "answer"` card. */
+export function canDismissPinnedAnswer(
+  offer: DecisionOffer | null | undefined,
+  opts: {
+    agentId: string;
+    typedText: string;
+    overrideText?: string;
+    alreadyDismissed?: boolean;
+    canAnswer?: boolean;
+  },
+): offer is DecisionOffer {
+  if (!offer || offer.kind !== "answer") return false;
+  if (opts.canAnswer === false || opts.alreadyDismissed) return false;
+  if (opts.overrideText !== undefined) return false;
+  const typed = opts.typedText.trim();
+  if (!typed || /^\s*\/btw(?:\s+|$)/i.test(typed)) return false;
+  if (offer.sourceRef && messageSource(offer.sourceRef)?.agentId !== opts.agentId) return false;
+  return true;
 }
 
 /** The text sent to the Overlord when the owner taps a button. Plain sentences: the Overlord reads them as the owner's reply. */

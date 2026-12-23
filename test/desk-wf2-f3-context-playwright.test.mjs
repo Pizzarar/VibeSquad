@@ -122,6 +122,7 @@ test("a chat question has one action and its pin clears after a composer reply",
     seqStart: 1, timestamp,
     item: { type: "assistant_message", text: `\`\`\`vs:decision\nkind: answer\nsummary: ${absent}\n\`\`\`` },
   }];
+  let failInput = false;
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { context, page } = await openPage({
       label: "context-answer-chat",
@@ -138,6 +139,7 @@ test("a chat question has one action and its pin clears after a composer reply",
             body: `retry: 60000\ndata: ${JSON.stringify({ kind: "roster", agents: [agent] })}\n\n` });
           if (path.endsWith(`/${id}/timeline`)) return route.fulfill({ json: { entries, hasOlder: false } });
           if (path.endsWith(`/${id}/input`)) {
+            if (failInput) return route.fulfill({ status: 500, json: { error: "Send failed" } });
             entries.push({ seqStart: 2, timestamp, item: { type: "user_message", text: route.request().postDataJSON().text } });
             return route.fulfill({ json: { ok: true } });
           }
@@ -169,6 +171,13 @@ test("a chat question has one action and its pin clears after a composer reply",
       await page.getByRole("form", { name: "Answer in context" }).getByRole("button", { name: "Cancel" }).click();
       const composer = pane.locator(".composer textarea");
       await composer.fill("Keep 14 days.");
+      failInput = true;
+      await Promise.all([
+        page.waitForResponse(response => response.url().endsWith(`/${id}/input`) && response.status() === 500),
+        composer.press("Enter"),
+      ]);
+      assert.equal(await page.getByTestId("decision-card-pin").isVisible(), true);
+      failInput = false;
       await Promise.all([
         page.waitForResponse(response => response.url().endsWith(`/${id}/input`) && response.ok()),
         composer.press("Enter"),

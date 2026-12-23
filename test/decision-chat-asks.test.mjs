@@ -4,6 +4,7 @@ import { encodeChatTransfer, messageSourceRef } from "../src/contextChipLogic.ts
 import {
   alternativeText,
   approvalText,
+  canDismissPinnedAnswer,
   chatDecisionStates,
   decisionFromEntries,
 } from "../src/decisionLogic.ts";
@@ -108,4 +109,34 @@ test("decisionFromEntries: kind answer stays open after unrelated owner message 
   const offer = decisionFromEntries(agentId, [question]);
   assert.ok(offer);
   assert.equal(decisionFromEntries(agentId, [question], (id) => id === offer.id), null);
+});
+
+test("canDismissPinnedAnswer: only a real owner typed reply for this agent's pinned answer dismisses it", () => {
+  const timestamp = "2026-12-22T20:07:00.000Z";
+  const answer = decisionFromEntries(agentId, [askEntry("summary: Keep 14 days?\nkind: answer", timestamp)]);
+  const choice = decisionFromEntries(agentId, [askEntry("summary: Ship now?\ndo: Ship\nalt: Wait", timestamp)]);
+  const otherAgentAnswer = decisionFromEntries("rn-other", [askEntry("summary: Other?\nkind: answer", timestamp)]);
+  assert.ok(answer);
+  assert.ok(choice);
+  assert.ok(otherAgentAnswer);
+
+  const ok = { agentId, typedText: "Keep 14 days." };
+  assert.equal(canDismissPinnedAnswer(answer, ok), true);
+  // Missing sourceRef falls back to this agent (matches DecisionCard).
+  assert.equal(canDismissPinnedAnswer({ ...answer, sourceRef: undefined }, ok), true);
+  // Non-answer or missing offer.
+  assert.equal(canDismissPinnedAnswer(null, ok), false);
+  assert.equal(canDismissPinnedAnswer(choice, ok), false);
+  // Files-only / image-only / context-pill-only sends have no typed draft.
+  assert.equal(canDismissPinnedAnswer(answer, { agentId, typedText: "" }), false);
+  assert.equal(canDismissPinnedAnswer(answer, { agentId, typedText: "   \n  " }), false);
+  // Side-note /btw and programmatic override sends do not answer the question.
+  assert.equal(canDismissPinnedAnswer(answer, { agentId, typedText: "/btw checking logs" }), false);
+  assert.equal(canDismissPinnedAnswer(answer, { agentId, typedText: "Keep 14 days.", overrideText: "" }), false);
+  // Another agent's decision or malformed sourceRef must never be dismissed.
+  assert.equal(canDismissPinnedAnswer(otherAgentAnswer, ok), false);
+  assert.equal(canDismissPinnedAnswer({ ...answer, sourceRef: "not-a-valid-ref" }, ok), false);
+  // Read-only / non-owner or already dismissed.
+  assert.equal(canDismissPinnedAnswer(answer, { ...ok, canAnswer: false }), false);
+  assert.equal(canDismissPinnedAnswer(answer, { ...ok, alreadyDismissed: true }), false);
 });
