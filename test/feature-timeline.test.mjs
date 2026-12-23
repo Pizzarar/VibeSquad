@@ -511,3 +511,26 @@ test("L1: two units with the same goal in one lane are two Coming rows", () => {
   assert.deepEqual(t.coming.map(c => c.name), ["Same goal", "Same goal"]);
   assert.equal(t.counts.coming, 2);
 });
+
+test("H2: running 'Same title' in lane A never hides a stopped PROMISE_UNAUTHORIZED row in lane B", () => {
+  const s = status({
+    work: [
+      w("w-run", "lane-a", "active", { nextAction: "Same title", dispatch: { attempts: [{ agentId: "a1" }] } }),
+      w("w-stop", "lane-b", "parked", {
+        nextAction: "Same title",
+        parkedAt: "2026-12-23T01:00:00Z",
+        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: "2026-12-23T01:00:00Z" },
+      }),
+    ],
+  });
+  const v = view([
+    { lane: L("lane-a"), members: [member(agent("a1", { status: "running", labels: { profile: "Implement" } }))] },
+    { lane: L("lane-b"), members: [] },
+  ]);
+  const t = run(s, [v]);
+  assert.equal(t.shown.some(r => r.key === "work:w-run"), true);
+  const stopped = t.quiet.find(r => r.key === "work:w-stop");
+  assert.ok(stopped, "stopped PROMISE_UNAUTHORIZED in lane B must remain visible in quiet");
+  assert.equal(stopped.stopped, true);
+  assert.equal(stopped.reasonCode, "PROMISE_UNAUTHORIZED");
+});

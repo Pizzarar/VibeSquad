@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { readSkin, SKIN_EVENT, writeSkin } from "./shellV2Logic";
 import { Modal } from "./TeamActions";
 import { TeamSettingsModal, type TeamSettingsPart } from "./TeamSettingsModal";
 import { PushNotificationControls, playAlertChime } from "./notifications";
@@ -161,9 +162,12 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
             {PREF_SECTIONS.has(n.id) && visiblePrefDefs().filter((d) => d.section === n.id).map((d) => <PrefRow key={d.key} k={d.key} />)}
             {n.id === "notifications" && <SoundTest />}
             {n.id === "app" && (
-              <div data-setting-id="ui-scale">
-                <TeamSettingsModal embedded parts={["scale"]} onClose={props.onClose} />
-              </div>
+              <>
+                <FinalMockSkinToggle />
+                <div data-setting-id="ui-scale">
+                  <TeamSettingsModal embedded parts={["scale"]} onClose={props.onClose} />
+                </div>
+              </>
             )}
             {REHOUSED[n.id] && (
               <TeamSettingsModal embedded parts={REHOUSED[n.id]} onClose={props.onClose} onJumpToProfiles={() => go("profiles")} />
@@ -407,6 +411,37 @@ function RestartRunnerButton() {
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function FinalMockSkinToggle() {
+  const on = useSyncExternalStore(
+    (notify) => {
+      window.addEventListener(SKIN_EVENT, notify);
+      window.addEventListener("storage", notify);
+      return () => {
+        window.removeEventListener(SKIN_EVENT, notify);
+        window.removeEventListener("storage", notify);
+      };
+    },
+    readSkin,
+    () => false,
+  );
+  return (
+    <div className="settings-row" data-setting-id="final-mock-skin">
+      <div className="settings-row-text">
+        <div className="settings-row-label">Final mock skin (preview)</div>
+        <div className="muted small">Reversible pixel chrome and theme tokens behind vs.skin. Off by default.</div>
+      </div>
+      <div className="settings-row-control" data-testid="settings-final-mock-skin-toggle" role="group" aria-label="Final mock skin" style={{ display: "flex", gap: 6 }}>
+        <button type="button" className={`btn small ${!on ? "on" : "ghost"}`} aria-pressed={!on} data-testid="settings-final-mock-skin-off" onClick={() => writeSkin(false)}>
+          Off
+        </button>
+        <button type="button" className={`btn small ${on ? "on" : "ghost"}`} aria-pressed={on} data-testid="settings-final-mock-skin-on" onClick={() => writeSkin(true)}>
+          On
+        </button>
+      </div>
     </div>
   );
 }
