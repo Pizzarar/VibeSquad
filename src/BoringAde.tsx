@@ -1426,7 +1426,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     setDecisionProject(projectId);
     setProjectOverview(false);
     setMode("decisions");
-    window.dispatchEvent(new Event(SHOW_DECIDE_EVENT));
+    window.dispatchEvent?.(new Event(SHOW_DECIDE_EVENT));
   };
   useEffect(() => {
     const onOpenDecide = () => openOneDecide();
