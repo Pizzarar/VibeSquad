@@ -11,12 +11,14 @@ let waitingOwnerMounts = 0;
 export const hasWaitingProposalsOwner = () => waitingOwnerMounts > 0;
 
 /** Every open, promised, not-yet-authorized proposal across the Squad's lanes (A1 pending list). Each row is an A2 card. */
-export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidden }: {
+export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidden, targetedAskId }: {
   teamIds: readonly string[];
   visibleIds: ReadonlySet<string>;
   nameOf?: (teamId: string) => string;
   /** One tap to widen the project filter so hidden proposals show. */
   onShowHidden?: () => void;
+  /** Targeted proposal askId (`proposal:<teamId>:<laneId>:<proposalId>`) from Build jump. */
+  targetedAskId?: string | null;
 }) {
   const [rows, setRows] = useState<WaitingRow[]>([]);
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -82,18 +84,25 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
     waitingOwnerMounts += 1;
     return () => { waitingOwnerMounts = Math.max(0, waitingOwnerMounts - 1); };
   }, []);
-  const card = (r: WaitingRow) => (
-    <div key={waitingKey(r)} className="boring-proposals-waiting-row" data-testid={needs(r) ? "boring-proposals-waiting-row" : "boring-proposals-authorized-row"}
-      data-squad={r.teamId} onClickCapture={(event) => {
-        if (event.target instanceof Element && event.target.closest('[data-testid="proposal-apply-card"]')) {
-          touched.current.add(waitingKey(r));
-        }
-      }}>
-      <ChatProposalApplyCard teamId={r.teamId} laneId={r.laneId} proposalId={r.proposal.id}
-        onActionable={(a) => setDone((d) => { const k = waitingKey(r); if (a === !d.has(k)) return d; const n = new Set(d); if (a) n.delete(k); else n.add(k); return n; })}
-        onDismiss={() => setDismissed((d) => new Set(d).add(waitingKey(r)))} />
-    </div>
-  );
+  const card = (r: WaitingRow) => {
+    const askId = `proposal:${r.teamId.toLowerCase()}:${r.laneId}:${r.proposal.id}`;
+    const targeted = targetedAskId === askId;
+    return (
+      <div key={waitingKey(r)} id={`boring-decision-card-${askId}`} tabIndex={-1}
+        className={`boring-proposals-waiting-row${targeted ? " is-flash" : ""}`}
+        data-ask-id={askId} data-targeted={targeted || undefined}
+        data-testid={needs(r) ? "boring-proposals-waiting-row" : "boring-proposals-authorized-row"}
+        data-squad={r.teamId} onClickCapture={(event) => {
+          if (event.target instanceof Element && event.target.closest('[data-testid="proposal-apply-card"]')) {
+            touched.current.add(waitingKey(r));
+          }
+        }}>
+        <ChatProposalApplyCard teamId={r.teamId} laneId={r.laneId} proposalId={r.proposal.id}
+          onActionable={(a) => setDone((d) => { const k = waitingKey(r); if (a === !d.has(k)) return d; const n = new Set(d); if (a) n.delete(k); else n.add(k); return n; })}
+          onDismiss={() => setDismissed((d) => new Set(d).add(waitingKey(r)))} />
+      </div>
+    );
+  };
   const errorTeams = Object.keys(errors).filter((t) => visibleIds.has(t.toLowerCase()));
   const anyError = Object.keys(errors).length > 0;
   if (shown.length === 0 && hidden === 0 && !anyError) return null;

@@ -9,7 +9,7 @@ import { formatAge, matchesChatDecision, withoutChatDecisionMirrors } from "./at
 import { etClock, etDateTime } from "./etTime";
 import { clearDecideTarget, consumeDecideHeadingFocus, useDecideTarget } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
-import { InboxChatDecisions, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
+import { InboxChatDecisions, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
 import { dismissDecision, dismissedVersion, isDecisionDismissed, subscribeDismissed } from "./pinActions";
 import { clearNeedsYou, getPaseoState, sendMessage } from "./paseo";
@@ -2264,6 +2264,7 @@ export function BoringDecisionDesk({
   scope,
   attention,
   doneSlot,
+  waitingInChat = [],
   stoppedAgents = [],
   blockedWork = [],
   blockedWorkUnknown = false,
@@ -2285,6 +2286,7 @@ export function BoringDecisionDesk({
   scope: ReturnType<typeof useDecisionScope>;
   attention?: React.ReactNode;
   doneSlot?: React.ReactNode;
+  waitingInChat?: NeedsYouRow[];
   stoppedAgents?: NeedsYouRow[];
   blockedWork?: BuildNeed[];
   blockedWorkUnknown?: boolean;
@@ -2506,6 +2508,11 @@ export function BoringDecisionDesk({
     [store.items, store.loaded, store.error, views, folders, chatOffersByProject, proposalCounts],
   );
   const [showAsleep, setShowAsleep] = useState(false);
+  const [stoppedOpen, setStoppedOpen] = useState(false);
+  const visibleWaitingInChat = useMemo(
+    () => waitingInChat.filter((r) => visibleIds.has(r.teamId.toLowerCase()) || decideTarget.askId === `attention:${r.item.id}`),
+    [waitingInChat, visibleIds, decideTarget.askId],
+  );
   const visibleChatAsks = useMemo(
     () => chatAsks.filter((c) => !c.projectId || visibleIds.has(c.projectId.toLowerCase()) || c.offer.id === decideTarget.askId),
     [chatAsks, visibleIds, decideTarget.askId],
@@ -2516,6 +2523,7 @@ export function BoringDecisionDesk({
   );
   const allChatsLoaded = overlordIds.every((id) => chatStatuses[id]?.loaded);
   const anyChatError = overlordIds.some((id) => Boolean(chatStatuses[id]?.error));
+  const proposalStatus = useProposalStatus();
   const [targetedAskId, setTargetedAskId] = useState<string | null>(null);
   const [askGoneNotice, setAskGoneNotice] = useState(false);
   const handledTargetSeq = useRef(0);
@@ -2544,6 +2552,11 @@ export function BoringDecisionDesk({
       const deferredFold = el.closest('[data-testid="boring-decision-deferred"]');
       if (deferredFold && !deferredFold.hasAttribute("open")) {
         setDeferredOpen(true);
+        return;
+      }
+      const stoppedFold = el.closest('[data-testid="decide-stopped-agents"]');
+      if (stoppedFold && !stoppedFold.hasAttribute("open")) {
+        setStoppedOpen(true);
         return;
       }
       if (handledTargetSeq.current !== decideTarget.seq) {
@@ -2614,17 +2627,43 @@ export function BoringDecisionDesk({
     }
     const inChats = chatAsks.some((c) => c.offer.id === askId);
     if (inChats) return;
+    if (askId.startsWith("attention:")) {
+      const matchedRow = waitingInChat.find((r) => `attention:${r.item.id}` === askId);
+      if (matchedRow) {
+        const proj = matchedRow.teamId.toLowerCase();
+        if (!visibleIds.has(proj)) {
+          const pill = pills.all.find((p) => p.squadId.toLowerCase() === proj);
+          if (pill?.asleep) setShowAsleep(true);
+          updateOverrides({ ...overrides, [proj]: true });
+        }
+        return;
+      }
+      if (stoppedAgents.some((r) => `attention:${r.item.id}` === askId)) {
+        if (!stoppedOpen) setStoppedOpen(true);
+        return;
+      }
+    }
+    if (askId.startsWith("proposal:")) {
+      const parts = askId.split(":");
+      const proj = parts[1]?.toLowerCase();
+      if (proj && !visibleIds.has(proj)) {
+        const pill = pills.all.find((p) => p.squadId.toLowerCase() === proj);
+        if (pill?.asleep) setShowAsleep(true);
+        updateOverrides({ ...overrides, [proj]: true });
+        return;
+      }
+      if (proposalStatus === "loading") return;
+    }
     if (blockedWork.some((b) => b.id === askId) || (askId.startsWith("blocked:") && blockedWorkUnknown)) return;
     if (!store.loaded || store.error || !allChatsLoaded || anyChatError) return;
     setTargetedAskId(null);
     setAskGoneNotice(true);
-  }, [isOneDecide, decideTarget.askId, decideTarget.seq, store.loaded, store.error, store.items, chatAsks, blockedWork, blockedWorkUnknown, visibleIds, pills.all, overrides, updateOverrides, deferredOpen, allChatsLoaded, anyChatError]);
+  }, [isOneDecide, decideTarget.askId, decideTarget.seq, store.loaded, store.error, store.items, chatAsks, waitingInChat, stoppedAgents, stoppedOpen, proposalStatus, blockedWork, blockedWorkUnknown, visibleIds, pills.all, overrides, updateOverrides, deferredOpen, allChatsLoaded, anyChatError]);
 
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
-  const proposalStatus = useProposalStatus();
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
   // The one empty-state rule (decisionEmptyState); the queue summary and the empty block below both read it.
-  const emptyState = decisionEmptyState({ loaded: store.loaded, error: Boolean(store.error), visible: visibleItems.length + visibleChatAsks.length + (hasQueueAttention ? 1 : 0),
+  const emptyState = decisionEmptyState({ loaded: store.loaded, error: Boolean(store.error), visible: visibleItems.length + visibleChatAsks.length + visibleWaitingInChat.length + (hasQueueAttention ? 1 : 0),
     hidden: Math.max(0, store.items.length - visibleItems.length), lastKnown: store.everOk ? store.items.length : null });
   const summaryText = (() => {
     if (emptyState.kind === "unknown") return `Status unknown${emptyState.lastKnown === null ? "" : ` · last known: ${emptyState.lastKnown}`}`;
@@ -3594,8 +3633,50 @@ export function BoringDecisionDesk({
 
       {/* @desk A4: open, promised, unauthorized proposals across every lane; follows real asks. */}
       {!moreOnly && <BoringProposalsWaiting teamIds={views.map((v) => v.team.id)} visibleIds={visibleIds}
+        targetedAskId={targetedAskId}
         onShowHidden={() => updateOverrides(applyAllPreset(pills.all))}
         nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />}
+
+      {/* Attention rows with no Decide card (pick/permission/label/stalled); outside Decide total, opens worker's chat. */}
+      {!moreOnly && isOneDecide && visibleWaitingInChat.length > 0 && (
+        <section className="boring-decision-offscreen" data-testid="decide-waiting-in-chat" aria-label="Waiting in chat">
+          <div className="boring-decision-section-head">
+            <h2 className="boring-decision-section-title">Waiting in chat</h2>
+            <span className="boring-decision-section-meta" data-testid="decide-waiting-in-chat-count">{visibleWaitingInChat.length}</span>
+          </div>
+          <p className="boring-decision-section-meta" data-testid="decide-waiting-in-chat-note">
+            Not counted above · answer in that worker&apos;s chat.
+          </p>
+          <div className="boring-decision-offscreen-list">
+            {visibleWaitingInChat.map((row) => {
+              const askId = `attention:${row.item.id}`;
+              return (
+                <div key={askId} id={`${DECISION_CARD_ID_PREFIX}${askId}`} tabIndex={-1}
+                  className={`boring-decision-offscreen-row is-neutral${targetedAskId === askId ? " is-flash" : ""}`}
+                  data-ask-id={askId} data-lane-id={row.member.laneId ?? undefined}
+                  data-targeted={targetedAskId === askId || undefined}
+                  data-testid={`decide-waiting-in-chat-${row.item.id}`} data-row-type="waiting-in-chat">
+                  <div className="boring-decision-offscreen-main">
+                    <div className="boring-decision-card-meta">
+                      <span className="boring-decision-offscreen-squad">{row.project}</span>
+                      <span className="boring-decision-lane-pill">{row.lane}</span>
+                      {row.age && <span className="boring-decision-age">{row.age}</span>}
+                    </div>
+                    <div className="boring-decision-ask">{row.who}</div>
+                    <div className="boring-decision-decides">{needsYouReason(row.item)}</div>
+                  </div>
+                  <div className="boring-decision-offscreen-actions">
+                    <button type="button" className="boring-decision-choice"
+                      onClick={() => (onOpenNeedsRow ? openNeedsYouRow(row, onOpenNeedsRow) : onOpenAgent?.(row.view, row.item.agent.id))}>
+                      Open chat
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Blocked scheduler work for the open project; outside Decide total and project pills. */}
       {!moreOnly && isOneDecide && (blockedWork.length > 0 || blockedWorkUnknown) && (
@@ -3652,7 +3733,7 @@ export function BoringDecisionDesk({
       )}
 
       {isOneDecide && stoppedAgents.length > 0 && (
-        <details className="boring-decision-stopped-fold" data-testid="decide-stopped-agents">
+        <details className="boring-decision-stopped-fold" data-testid="decide-stopped-agents" open={stoppedOpen} onToggle={(e) => setStoppedOpen(e.currentTarget.open)}>
           <summary className="boring-decision-stopped-summary">
             <span className="boring-decision-dot st-error" aria-hidden="true" />
             <span>{stoppedAgents.length} {stoppedAgents.length === 1 ? "agent" : "agents"} stopped with an error</span>
@@ -3661,19 +3742,24 @@ export function BoringDecisionDesk({
             </span>
           </summary>
           <ul className="boring-decision-stopped-list">
-            {stoppedAgents.map((row) => (
-              <li key={row.item.id} className="boring-decision-stopped-item">
-                <button
-                  type="button"
-                  className="boring-decision-stopped-link"
-                  onClick={() => (onOpenNeedsRow ? openNeedsYouRow(row, onOpenNeedsRow) : onOpenAgent?.(row.view, row.item.agent.id))}
-                >
-                  <span className="boring-decision-stopped-who">{row.project} › {row.lane} · {row.who}</span>
-                  <span className="boring-decision-stopped-reason">{row.item.reason}</span>
-                  {row.age && <span className="boring-decision-age">{row.age}</span>}
-                </button>
-              </li>
-            ))}
+            {stoppedAgents.map((row) => {
+              const askId = `attention:${row.item.id}`;
+              return (
+                <li key={row.item.id} className="boring-decision-stopped-item">
+                  <button
+                    type="button"
+                    className="boring-decision-stopped-link"
+                    data-ask-id={askId}
+                    data-targeted={targetedAskId === askId || undefined}
+                    onClick={() => (onOpenNeedsRow ? openNeedsYouRow(row, onOpenNeedsRow) : onOpenAgent?.(row.view, row.item.agent.id))}
+                  >
+                    <span className="boring-decision-stopped-who">{row.project} › {row.lane} · {row.who}</span>
+                    <span className="boring-decision-stopped-reason">{row.item.reason}</span>
+                    {row.age && <span className="boring-decision-age">{row.age}</span>}
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         </details>
       )}

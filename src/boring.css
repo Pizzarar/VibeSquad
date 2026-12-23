@@ -2647,6 +2647,10 @@ html[data-vibe="boring"] .boring-decision-offscreen-row.staged {
   border-color: var(--accent);
   border-left-color: var(--accent);
 }
+html[data-vibe="boring"] .boring-decision-offscreen-row.is-neutral {
+  border-left: 1px solid var(--border);
+  background: var(--surface-2);
+}
 html[data-vibe="boring"] .boring-decision-offscreen-main {
   display: flex;
   flex-direction: column;
@@ -3006,7 +3010,9 @@ html[data-vibe="boring"] .boring-decision-card:focus { outline: none; }
 html[data-vibe="boring"] .boring-decision-card:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 html[data-vibe="boring"] .boring-decision-card.is-flash,
 html[data-vibe="boring"] .boring-decision-card[data-targeted="true"],
-html[data-vibe="boring"] .boring-decision-offscreen-row[data-targeted="true"] { border-color: var(--st-attn); box-shadow: 0 0 0 2px var(--st-attn); transition: box-shadow 0.25s ease, border-color 0.25s ease; }
+html[data-vibe="boring"] .boring-decision-offscreen-row[data-targeted="true"],
+html[data-vibe="boring"] .boring-proposals-waiting-row[data-targeted="true"],
+html[data-vibe="boring"] .boring-decision-stopped-link[data-targeted="true"] { border-color: var(--st-attn); box-shadow: 0 0 0 2px var(--st-attn); transition: box-shadow 0.25s ease, border-color 0.25s ease; }
 
 /* One Decide page */
 html[data-vibe="boring"] .boring-one-decide-title-row { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; width: 100%; }

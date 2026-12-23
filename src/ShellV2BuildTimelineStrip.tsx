@@ -218,12 +218,17 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
       });
       activeWorkLanes.add(key);
     }
+    const decisionAskers = new Set(decisions.map(d => d.asker?.id ?? d.askerId).filter((id): id is string => Boolean(id)));
     if (state.gated && !blockedWorkLanes.has(key)) {
+      const laneRow = attention.find(row =>
+        (row.member.laneId ?? "").toLowerCase() === key
+        && !row.chatDecisionId
+        && (row.item.kind !== "label" || !decisionAskers.has(row.item.agent.id)));
       nodes.push({
-        id: `gate:${key}`,
+        id: laneRow ? `attention:${laneRow.item.id}` : `gate:${key}`,
         laneId,
         laneName: laneName(laneId),
-        title: state.reason || "Lane needs an owner decision",
+        title: state.reason || laneRow?.who || "Lane needs an owner decision",
         state: "gated",
         label: "Gated",
       });
@@ -241,7 +246,7 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
   }
   if (proposal) {
     const need: BuildNeed = {
-      id: `proposal:${proposal.key}`,
+      id: proposal.key.startsWith("proposal:") ? proposal.key : `proposal:${proposal.key}`,
       laneId: proposal.row.laneId,
       laneName: laneName(proposal.row.laneId),
       title: proposal.title,
@@ -375,17 +380,20 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
         const gated = node.state === "gated";
         const needId = node.id.startsWith("decision:")
           ? node.id.slice("decision:".length)
-          : node.id.startsWith("blocked:") ? node.id : undefined;
+          : (node.id.startsWith("blocked:") || node.id.startsWith("proposal:") || node.id.startsWith("attention:"))
+            ? node.id
+            : undefined;
+        const hasDecideTarget = Boolean(needId);
         return <li key={node.id} data-state={node.state} data-stale={node.state === "active" && (stale || model.loading) || undefined} data-unknown={!gated && model.unknown || undefined} data-testid={`shell-v2-build-node-${node.state}`}>
-        <button type="button" title={gated ? `${node.laneName} · ${node.title} — Open in Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
-          aria-label={gated ? `${node.laneName} · ${node.title} · Gated — Open in Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
-          onClick={() => gated ? openDecide(needId) : onOpenLane(node.laneId)}>
+        <button type="button" title={hasDecideTarget ? `${node.laneName} · ${node.title} — Open in Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
+          aria-label={hasDecideTarget ? `${node.laneName} · ${node.title} · Gated — Open in Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
+          onClick={() => hasDecideTarget ? openDecide(needId) : onOpenLane(node.laneId)}>
           {gated ? <BuildStationIcon kind="broken-link" /> : <span className="shell-v2-build-node-dot" aria-hidden="true" />}
           <span className="shell-v2-build-node-copy">
             <span className="shell-v2-build-node-lane">{node.laneName}</span>
             <strong title={node.title}>{node.title}</strong>
           </span>
-          <span className="shell-v2-build-node-state">{gated ? "Open in Decide" : node.label}</span>
+          <span className="shell-v2-build-node-state">{hasDecideTarget ? "Open in Decide" : node.label}</span>
         </button>
       </li>;
       })}
