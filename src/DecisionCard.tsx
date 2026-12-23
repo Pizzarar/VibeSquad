@@ -5,7 +5,8 @@ import { dismissDecision, dismissedVersion, isDecisionDismissed, subscribeDismis
 import { clearNeedsYou, getPaseoState, sendMessage } from "./paseo";
 import { AgentContextChip } from "./ContextChip";
 import { openContextAnswer } from "./chatContext";
-import { messageSource } from "./contextChipLogic";
+import { encodeChatTransfer, messageSource } from "./contextChipLogic";
+import { cleanTitle } from "./ui";
 import { openBuddy } from "./phoneCockpitLogic";
 import { ChatProposalApplyCard, focusApplyControl } from "./ChatProposalApplyCard";
 import { applyProposalIn, decisionApplyProposal } from "./proposalChatLogic";
@@ -138,6 +139,8 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   const answerInContext = () => {
     if (!mayAnswer()) return;
     const origin = messageSource(offer.sourceRef)?.agentId ?? agentId;
+    const originAgent = getPaseoState().agents.get(origin) ?? agent;
+    const chatName = originAgent?.title ? cleanTitle(originAgent.title) : undefined;
     openContextAnswer({
       agentId: origin,
       question: offer.summary,
@@ -148,7 +151,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
         }
         pendingDecisions.add(offer.id);
         try {
-          await sendAndClear(origin, text);
+          await sendAndClear(origin, encodeChatTransfer(text, offer.sourceRef, chatName));
           dismissDecision(offer.id);
         } finally {
           pendingDecisions.delete(offer.id);

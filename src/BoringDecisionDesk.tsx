@@ -1,6 +1,6 @@
 import { ContextChip } from "./ContextChip";
 import { openContextAnswer } from "./chatContext";
-import { messageSource } from "./contextChipLogic";
+import { encodeChatTransfer, messageSource } from "./contextChipLogic";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
@@ -2202,7 +2202,7 @@ function OneDecideChatAskCard({
               onKeyDown={(e) => {
                 if (e.key === "Enter" && reply.trim()) {
                   e.preventDefault();
-                  void send(reply.trim());
+                  void send(encodeChatTransfer(reply.trim(), offer.sourceRef, agentTitle));
                 }
               }}
             />
@@ -2212,7 +2212,7 @@ function OneDecideChatAskCard({
                 className="boring-decision-send-btn"
                 data-testid={`decide-chat-send-${offer.id}`}
                 disabled={busy}
-                onClick={() => void send(reply.trim())}
+                onClick={() => void send(encodeChatTransfer(reply.trim(), offer.sourceRef, agentTitle))}
               >
                 Send
               </button>
