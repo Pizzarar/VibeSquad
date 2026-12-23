@@ -29,22 +29,53 @@ const REGISTRY_WITH_ASLEEP = {
   ],
 };
 
-async function visit(t, { items, width = 1440, height = 900, path = "/?demo=1&riff=1&calm=1&team=vibesquad", decisionsStatus = 200, theme = "dark" }, body) {
+const ERRORED_AGENTS = [
+  {
+    id: "ag-err-1",
+    name: "Broken Worker",
+    title: "Broken Worker",
+    status: "error",
+    error: "Process crashed",
+    cwd: "/tmp/vibesquad",
+    updatedAt: new Date(Date.now() - 120_000).toISOString(),
+    labels: { team: "vibesquad", lane: "desk", role: "worker" },
+  },
+];
+
+async function visit(
+  t,
+  {
+    items,
+    width = 1440,
+    height = 900,
+    path = "/?demo=1&riff=1&calm=1&team=vibesquad",
+    decisionsStatus = 200,
+    proposalsStatus = 200,
+    agents = [],
+    theme = "dark",
+    shell = "v2",
+  },
+  body,
+) {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
         ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
         ["**/__vibesquad/health", route => route.fulfill({ json: { localAccess: "owner" } })],
+        ["**/__vibesquad/agents*", route => route.fulfill({ json: { agents } })],
+        ["**/__vibesquad/proposals/find*", route => proposalsStatus === 200
+          ? route.fulfill({ json: { ok: true, items: [] } })
+          : route.fulfill({ status: proposalsStatus, json: { error: "Proposals unavailable" } })],
         ["**/__vibesquad/decisions", route => decisionsStatus === 200
           ? route.fulfill({ json: { items } })
           : route.fulfill({ status: decisionsStatus, json: { error: "Decisions feed unavailable" } })],
       ],
       url: baseUrl + path,
       contextOptions: { viewport: { width, height } },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.theme", ${JSON.stringify(theme)});`,
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)}); localStorage.setItem("vs.theme", ${JSON.stringify(theme)});`,
     });
-    await page.getByTestId("shell-v2-frame").waitFor();
+    if (width > 480 && shell === "v2") await page.getByTestId("shell-v2-frame").waitFor();
     await body(page);
   });
 }
@@ -55,11 +86,11 @@ test("One Decide: openers land on same page, no Direction tab, ask once with lea
     ask("a2", "vibesquad", { kind: "offscreen", ask: "Offscreen ask a2", lean: undefined, alts: undefined }),
     ask("s1", "sleepy", { ask: "Asleep ask s1" }),
   ];
-  await visit(t, { items }, async page => {
+  await visit(t, { items, agents: ERRORED_AGENTS }, async page => {
     // No Direction queue tab in station strip
     assert.equal(await page.locator("#station-tab-direction").count(), 0, "no Direction queue tab");
 
-    // Header Decide button and Rail Decide button both show count 2 (asleep s1 not counted)
+    // Header Decide button and Rail Decide button both show count 2 (asleep s1 and errored agent not counted)
     const headerDecide = page.getByTestId("shell-v2-decide-open");
     const railDecide = page.getByTestId("shell-v2-rail-decide");
     await headerDecide.waitFor();
@@ -79,9 +110,12 @@ test("One Decide: openers land on same page, no Direction tab, ask once with lea
     assert.match(await page.getByTestId("boring-decisions-nav-count").innerText(), /2/);
     assert.match(await page.getByTestId("one-decide-count").innerText(), /^2 asks need you$/);
 
-    // Ask appears once, lean and options visible without a click
+    // Ask appears once, lean appears ONCE (marked as Lean), and options visible without a click
     assert.equal(await page.locator('[data-ask-id="a1"]').count(), 1);
-    assert.ok(await page.getByTestId("boring-decision-lean-a1").isVisible());
+    const cardA1 = page.locator('[data-ask-id="a1"]');
+    assert.equal(await cardA1.getByText("Lean option for a1").count(), 1, "lean option shown once, not duplicated");
+    assert.ok(await page.getByTestId("boring-decision-alt-a1-0").isVisible());
+    assert.match(await page.getByTestId("boring-decision-alt-a1-0").innerText(), /Lean/i);
     assert.ok(await page.getByTestId("boring-decision-alt-a1-1").isVisible());
 
     // Asleep ask is on one line with Show them, uncounted
@@ -92,43 +126,112 @@ test("One Decide: openers land on same page, no Direction tab, ask once with lea
     // Draft survives leaving and returning
     const input = page.getByTestId("boring-decision-input-a1");
     await input.fill("keep this draft");
-    await page.getByRole("button", { name: "Home" }).click();
+    await page.getByRole("button", { name: "Home", exact: true }).click();
     await page.getByTestId("boring-home-view").waitFor();
     // Ctrl+J returns to the same One Decide page
     await page.keyboard.press("Control+j");
     await page.getByTestId("boring-decision-desk").waitFor();
     assert.equal(await page.getByTestId("boring-decision-input-a1").inputValue(), "keep this draft");
+
+    // Rail Decide opener also opens the same page
+    await page.getByRole("button", { name: "Home", exact: true }).click();
+    await page.getByTestId("boring-home-view").waitFor();
+    await page.getByTestId("shell-v2-rail-decide").click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+
+    // Top nav Decide opener also opens the same page
+    await page.getByRole("button", { name: "Home", exact: true }).click();
+    await page.getByTestId("boring-home-view").waitFor();
+    await page.getByTestId("boring-decisions-nav").click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+  });
+});
+
+test("One Decide: phone Needs you tab opens the same One Decide page", { skip, timeout: 120_000 }, async t => {
+  await visit(t, { items: [ask("a1")], width: 390, height: 844 }, async page => {
+    const needsTab = page.locator("#shell-v2-phone-tab-needs");
+    await needsTab.waitFor();
+    assert.match(await needsTab.innerText(), /1/);
+    await needsTab.click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    assert.equal(await page.locator('[data-ask-id="a1"]').count(), 1);
+  });
+});
+
+test("One Decide: real asks come before proposals waiting, and failed proposals show em-dash", { skip, timeout: 120_000 }, async t => {
+  await visit(t, { items: [ask("a1")], proposalsStatus: 503 }, async page => {
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.getByTestId("boring-proposals-waiting").waitFor();
+
+    assert.equal(await page.getByTestId("boring-proposals-waiting-count").innerText(), "—");
+    const order = await page.evaluate(() => {
+      const feed = document.querySelector('[data-testid="boring-decision-feed"]');
+      const props = document.querySelector('[data-testid="boring-proposals-waiting"]');
+      if (!feed || !props) return "missing";
+      return (feed.compareDocumentPosition(props) & Node.DOCUMENT_POSITION_FOLLOWING) ? "feed-first" : "proposals-first";
+    });
+    assert.equal(order, "feed-first", "real asks feed comes before proposals waiting");
   });
 });
 
 test("One Decide: unknown data shows em-dash and Status unknown, never 0 or All clear", { skip, timeout: 120_000 }, async t => {
-  await visit(t, { items: [], decisionsStatus: 503, path: "/?riff=1&calm=1&team=vibesquad" }, async page => {
+  await visit(t, { items: [], decisionsStatus: 503, proposalsStatus: 503, path: "/?riff=1&calm=1&team=vibesquad" }, async page => {
     const headerDecide = page.getByTestId("shell-v2-decide-open");
     await headerDecide.waitFor();
     assert.match(await headerDecide.innerText(), /—/);
     await headerDecide.click();
     await page.getByTestId("boring-decision-desk").waitFor();
     assert.match(await page.getByTestId("one-decide-count").innerText(), /Status unknown/);
+    assert.equal(await page.getByTestId("boring-proposals-waiting-count").innerText(), "—");
+    assert.equal(await page.getByTestId("boring-decision-pill-vibesquad").locator(".boring-decision-pill-count").innerText(), "—");
     assert.equal(await page.getByText(/All clear|No open decisions/).count(), 0);
   });
 });
 
-test("One Decide: openDecideAt highlights present ask and shows gone notice for missing ask", { skip, timeout: 120_000 }, async t => {
-  await visit(t, { items: [ask("a1"), ask("a2")] }, async page => {
-    await page.getByTestId("shell-v2-decide-open").click();
+test("One Decide: errored agents are not counted and fold into one quiet row at the bottom", { skip, timeout: 120_000 }, async t => {
+  await visit(t, { items: [ask("a1")], path: "/?demo=1&riff=1&team=vibesquad" }, async page => {
+    const headerDecide = page.getByTestId("shell-v2-decide-open");
+    await headerDecide.waitFor();
+    assert.match(await headerDecide.innerText(), /1/, "errored demo agent is not counted");
+    await headerDecide.click();
     await page.getByTestId("boring-decision-desk").waitFor();
+    const stoppedLine = page.getByTestId("decide-stopped-agents");
+    await stoppedLine.waitFor();
+    assert.match(await stoppedLine.innerText(), /agent.*stopped with an error/);
+    assert.match(await stoppedLine.innerText(), /not counted/);
+  });
+});
 
-    // Target present ask via custom event (same as openDecideAt)
-    await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:open-decide", { detail: { askId: "a2" } })));
-    // Trigger via Home link or verify present card gets data-ask-id
-    await page.locator('[data-ask-id="a2"]').waitFor();
-
-    // Navigate via Home decision link to test gone ask via store
-    await page.getByRole("button", { name: "Home" }).click();
+test("One Decide: openDecideAt highlights present ask and shows gone notice for missing ask", { skip, timeout: 120_000 }, async t => {
+  let feedItems = [ask("a1"), ask("a2")];
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { localAccess: "owner" } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: feedItems } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1&calm=1",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "classic"); localStorage.setItem("vs.theme", "dark");`,
+    });
+    // Go to Home (Classic mode shows the Home Decide column with ask rows)
+    await page.getByRole("button", { name: "Home", exact: true }).click();
     await page.getByTestId("boring-home-view").waitFor();
-    // Click an ask row on Home to jump to a1
     await page.getByRole("button", { name: "Ask a1" }).click();
     await page.getByTestId("boring-decision-desk").waitFor();
     await page.locator('[data-ask-id="a1"][data-targeted="true"]').waitFor();
+
+    // Go back to Home, remove a2 from backend feed, then click Ask a2 (calls openDecideAt("a2")) and refresh
+    await page.getByRole("button", { name: "Home", exact: true }).click();
+    await page.getByTestId("boring-home-view").waitFor();
+    feedItems = [ask("a1")];
+    await page.getByRole("button", { name: "Ask a2" }).click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.getByTestId("boring-decision-refresh").click();
+    await page.getByTestId("decide-ask-gone-notice").waitFor();
   });
 });
