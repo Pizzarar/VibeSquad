@@ -285,3 +285,56 @@ test("N4 phone: only waiting worker in asleep project shows banner and pill with
     assert.equal(await page.getByTestId("one-decide-count").innerText(), "0 asks need you");
   });
 });
+
+test("N3 phone: unknown ?team= with ?agent= shows not-running message instead of another project chat", { skip, timeout: 120_000 }, async (t) => {
+  const agents = [lead("alpha"), lead("beta"), worker("rn-beta", "beta", "build", "Beta build wait")];
+
+  // Unknown team even when agent exists in another project (beta).
+  await openMockPage(t, { items: [], agents, width: 390, height: 844, path: "/?riff=1&calm=1&team=zzz&agent=rn-beta" }, async (page) => {
+    const empty = page.getByTestId("phone-empty");
+    await empty.waitFor({ timeout: 10_000 });
+    assert.match(await empty.innerText(), /That worker isn't running anymore\./);
+    assert.equal(await page.locator(".drawer-shell").count(), 0);
+  });
+
+  // Unknown team with non-existent agent.
+  await openMockPage(t, { items: [], agents, width: 390, height: 844, path: "/?riff=1&calm=1&team=zzz&agent=ghost" }, async (page) => {
+    const empty = page.getByTestId("phone-empty");
+    await empty.waitFor({ timeout: 10_000 });
+    assert.match(await empty.innerText(), /That worker isn't running anymore\./);
+    assert.equal(await page.locator(".drawer-shell").count(), 0);
+  });
+
+  // Known team and no-team links keep working as before.
+  await openMockPage(t, { items: [], agents, width: 390, height: 844, path: "/?riff=1&calm=1&agent=rn-beta" }, async (page) => {
+    await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
+    assert.match(await page.getByTestId("phone-worker-head").innerText(), /beta · build · rn-beta/i);
+  });
+  await openMockPage(t, { items: [], agents, width: 390, height: 844, path: "/?riff=1&calm=1&team=alpha&agent=rn-beta" }, async (page) => {
+    await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
+    assert.match(await page.getByTestId("phone-worker-head").innerText(), /beta · build · rn-beta/i);
+  });
+});
+
+test("N3 phone: deep link waits for /api/teams before calling a team unknown", { skip, timeout: 120_000 }, async (t) => {
+  const agents = [lead("alpha"), lead("beta"), worker("rn-beta", "beta", "build", "Beta build wait")];
+
+  await openMockPage(t, { items: [], agents, width: 390, height: 844, path: "/?riff=1&calm=1&team=zzz&agent=rn-beta", delayTeamsMs: 5000 }, async (page, { releaseTeams }) => {
+    const empty = page.getByTestId("phone-empty");
+    await empty.waitFor({ timeout: 10_000 });
+    assert.match(await empty.innerText(), /Loading…/);
+    assert.doesNotMatch(await empty.innerText(), /That worker isn't running anymore\./);
+    releaseTeams();
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-empty"]')?.textContent?.includes("That worker isn't running anymore."), { timeout: 10_000 });
+  });
+
+  await openMockPage(t, { items: [], agents, width: 390, height: 844, path: "/?riff=1&calm=1&team=beta&agent=rn-beta", delayTeamsMs: 5000 }, async (page, { releaseTeams }) => {
+    const empty = page.getByTestId("phone-empty");
+    await empty.waitFor({ timeout: 10_000 });
+    assert.match(await empty.innerText(), /Loading…/);
+    releaseTeams();
+    await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
+    await page.locator(".drawer-shell").waitFor({ timeout: 10_000 });
+    assert.match(await page.getByTestId("phone-worker-head").innerText(), /beta · build · rn-beta/i);
+  });
+});

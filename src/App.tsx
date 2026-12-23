@@ -37,6 +37,7 @@ import {
   getTeams,
   hasServerTeamsSnapshot,
   isExampleTeams,
+  teamsSettledNow,
   leadLadderFor,
   matchesSearch,
   resolve,
@@ -2273,6 +2274,7 @@ export function App() {
       <PhoneCockpit
         views={sidebarViews}
         folders={getFolders()}
+        teamsLoaded={teamsSettledNow()}
         view={view}
         onSquad={onTeam}
         ownerCanFlip={ownerConfirmed && deviceRole === "owner" && !localReadOnly}

@@ -61,6 +61,8 @@ type Props = {
   /** Squads the phone can pick between (Unassigned already filtered out). */
   views: TeamView[];
   folders?: FolderDef[];
+  /** False while the initial /api/teams registry load has not settled yet. */
+  teamsLoaded?: boolean;
   view: TeamView | undefined;
   onSquad: (id: string) => void;
   ownerCanFlip?: boolean;
@@ -220,7 +222,7 @@ function useHostStatus(open: boolean): HostStatus | null {
 
 const NO_FOLDERS: FolderDef[] = [];
 
-export function PhoneCockpit({ views, folders = NO_FOLDERS, view, onSquad, ownerCanFlip, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
+export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, view, onSquad, ownerCanFlip, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   useDecisionRefresh();
   const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
@@ -251,6 +253,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, view, onSquad, owner
   const [workerAgentId, setWorkerAgentId] = useState<string | null>(() => {
     if (typeof location === "undefined") return null;
     return new URLSearchParams(location.search).get("agent")?.trim() || null;
+  });
+  const [workerTeamParam, setWorkerTeamParam] = useState<string | null>(() => {
+    if (typeof location === "undefined") return null;
+    return new URLSearchParams(location.search).get("team")?.trim() || null;
   });
   const [workerFromDecide, setWorkerFromDecide] = useState(false);
   const workerFromDecideRef = useRef(false);
@@ -304,15 +310,19 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, view, onSquad, owner
   useEffect(() => {
     if (!shellV2) return;
     const onPop = () => {
-      const nextAgent = new URLSearchParams(location.search).get("agent")?.trim() || null;
+      const params = new URLSearchParams(location.search);
+      const nextAgent = params.get("agent")?.trim() || null;
+      const nextTeam = params.get("team")?.trim() || null;
       if (nextAgent) {
         setUtilityTab(null);
         setWorkerAgentId(nextAgent);
+        setWorkerTeamParam(nextTeam);
         setSurface((cur) => (cur === "decide" ? "overlord" : cur));
       } else if (workerAgentId) {
         setWorkerAgentId(null);
+        setWorkerTeamParam(null);
         setBoringShownAgent(null);
-        if (workerFromDecideRef.current || new URLSearchParams(location.search).get("view") === "decisions") {
+        if (workerFromDecideRef.current || params.get("view") === "decisions") {
           setWorkerFromDecide(false);
           setUtilityTab(null);
           setSurface("decide");
@@ -323,15 +333,19 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, view, onSquad, owner
     return () => window.removeEventListener("popstate", onPop);
   }, [shellV2, workerAgentId]);
 
+  const requestedTeamKnown = !workerTeamParam || views.some((v) => v.team.id.toLowerCase() === workerTeamParam.toLowerCase());
+  const waitingForTeams = Boolean(shellV2 && workerAgentId && workerTeamParam && !requestedTeamKnown && !teamsLoaded);
+
   // Resolve the opened worker (from Waiting in chat or ?agent= deep link) across all loaded squads.
   const workerMatch = useMemo(() => {
     if (!shellV2 || !workerAgentId) return null;
+    if (workerTeamParam && !requestedTeamKnown) return null;
     for (const v of views) {
       const member = v.members.find((m) => m.agent.id === workerAgentId);
       if (member) return { view: v, member };
     }
     return null;
-  }, [shellV2, workerAgentId, views]);
+  }, [shellV2, workerAgentId, workerTeamParam, requestedTeamKnown, views]);
 
   // When a deep-linked worker belongs to a different squad, align the selected squad pill.
   useEffect(() => {
@@ -346,6 +360,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, view, onSquad, owner
     setSquadMenu(false);
     setWorkerFromDecide(fromDecide);
     setWorkerAgentId(agentId);
+    setWorkerTeamParam(teamId);
     setBoringShownAgent(agentId);
     if (typeof history !== "undefined" && typeof location !== "undefined") {
       const params = new URLSearchParams(location.search);
@@ -362,6 +377,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, view, onSquad, owner
   const closeWorker = () => {
     const backToDecide = workerFromDecide;
     setWorkerAgentId(null);
+    setWorkerTeamParam(null);
     setWorkerFromDecide(false);
     setBoringShownAgent(null);
     setUtilityTab(null);
@@ -382,6 +398,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, view, onSquad, owner
     if (!req) return;
     setUtilityTab(null);
     setWorkerAgentId(null);
+    setWorkerTeamParam(null);
     setWorkerFromDecide(false);
     // idea-463: the Bugs lane is a Trinity tab; never open it as a duplicate @<lane> Buddy tab.
     if (isBugsLane(bugs, req.laneId)) {
@@ -499,6 +516,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, view, onSquad, owner
   const pick = (s: PhoneSurface) => {
     setUtilityTab(null);
     setWorkerAgentId(null);
+    setWorkerTeamParam(null);
     setWorkerFromDecide(false);
     setBoringShownAgent(null);
     setSurface(s);
@@ -524,6 +542,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, view, onSquad, owner
     const m = workerMatch?.member;
     body = m ? (
       <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={closeWorker} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+    ) : waitingForTeams ? (
+      <Empty what="Loading…" action="" />
     ) : (
       <Empty what="That worker isn't running anymore." action="" />
     );
