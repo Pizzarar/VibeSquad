@@ -595,3 +595,45 @@ test("L1: promise scope note with empty unpushedBranches gives real mixed-writer
   assert.doesNotMatch(note, /land .* on master first/);
   assert.match(note, /Action: real mixed writers: use a review family that wrote no commit, or review override auth\./);
 });
+
+test("L2: requestedRange strips newlines/control chars and promise scope note caps at 1200 chars", withTempRepo(async ({ runnerHome, repo }) => {
+  const rootSha = git(repo, ["rev-parse", "master"]).trim();
+  git(repo, ["update-ref", "refs/remotes/origin/master", rootSha]);
+  git(repo, ["checkout", "-q", "-b", "l2-unit", rootSha]);
+  commitWithTime(repo, "runner/limits.mjs", "export const X = 1;\n", T0 + 2 * MIN);
+  commitWithTime(repo, "docs/l2.txt", "doc\n", T0 + 5 * MIN);
+  writeLog(runnerHome, "rn-claude1", repo, T0, T0 + 3 * MIN, [T0 + 1 * MIN], "runner/limits.mjs");
+  writeLog(runnerHome, "rn-gemini1", repo, T0 + 4 * MIN, T0 + 6 * MIN, [T0 + 4 * MIN + 30_000], "docs/l2.txt");
+  const agents = [
+    makeRun("rn-claude1", "claude", "claude-opus-5-5", repo, { labels: { branch: "l2-unit" } }),
+    makeRun("rn-gemini1", "antigravity-cli", "gemini-helium-high", repo, { labels: { branch: "l2-unit" } }),
+  ];
+  const dirtyRange = `${rootSha.slice(0, 9)}..HEAD\nInjected:\x1b[31m\x00fake`;
+  const reqLabels = { team: "vibesquad", lane: "vibesquad", role: "worker", profile: "Review", branch: "l2-unit", reviewRange: dirtyRange };
+  const risk = await inspectReview(repo, reqLabels);
+  const ev = await promiseWriterEvidence(repo, reqLabels, risk, agents);
+  assert.ok(!/[\x00-\x1f\x7f]/.test(ev.promiseContext.requestedRange), `control char survived: ${JSON.stringify(ev.promiseContext.requestedRange)}`);
+  assert.ok(ev.promiseContext.requestedRange.includes("..HEAD"));
+
+  // Direct formatter also strips control chars and caps whole note at 1200 chars.
+  const longCtx = {
+    scanBaseRef: "origin/master",
+    scanBaseSha: "87e763029",
+    requestedRange: `aaa..bbb\n\r\t\x1b${"x".repeat(2000)}`,
+    riskClasses: ["persistence"],
+    elevatingPaths: Array.from({ length: 5 }, (_, i) => ({ path: `server/${"p".repeat(120)}-${i}.mjs`, capabilities: ["persistence"] })),
+    unpushedBranches: Array.from({ length: 5 }, (_, i) => `${"b".repeat(80)}-${i}`),
+    unpushedBaseBranch: `${"b".repeat(80)}-0`,
+    contributors: [
+      { id: "rn-c1", branch: "b1", families: ["claude"] },
+      { id: "rn-g1", branch: "b2", families: ["gemini"] },
+    ],
+  };
+  const note = formatPromiseScopeNote(longCtx, ["claude", "gemini"]);
+  assert.ok(note.length <= 1200, `note exceeded 1200 chars: ${note.length}`);
+  assert.ok(!/[\x00-\x09\x0b-\x1f\x7f]/.test(note), "control chars must be stripped from note");
+  const lines = note.split("\n");
+  assert.ok(lines.length <= 4, `injected newline split note into ${lines.length} lines`);
+  const metrics = formatPromiseScopeMetrics(longCtx, ["claude", "gemini"]);
+  for (const m of metrics) assert.ok(!/[\x00-\x1f\x7f]/.test(m.text), `control char in metric: ${JSON.stringify(m.text)}`);
+}));

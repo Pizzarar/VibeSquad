@@ -1698,6 +1698,8 @@ export function splitReviewWaits(families, exclusions = {}, opts = {}) {
 
 const PROMISE_DETAIL_CAP = 5;
 const PROMISE_METRIC_MAX = 240;
+const PROMISE_NOTE_MAX = 1200;
+const stripControl = (v) => String(v ?? "").replace(/[\x00-\x1f\x7f]+/g, "").trim();
 
 function fitMetricList(prefix, items, refsCount = items.length, sep = ",") {
   let shown = items.slice(0, PROMISE_DETAIL_CAP);
@@ -1736,7 +1738,8 @@ export function formatPromiseScopeNote(promiseContext, writer) {
     : "Promise scope elevated by explicit Tier A stakes.";
 
   const baseLabel = `${promiseContext.scanBaseRef || "base"} ${promiseContext.scanBaseSha || "?"}`.trim();
-  const rangeNot = promiseContext.requestedRange ? `, not reviewRange ${promiseContext.requestedRange}` : "";
+  const cleanRange = stripControl(promiseContext.requestedRange);
+  const rangeNot = cleanRange ? `, not reviewRange ${cleanRange}` : "";
   const unpushed = Array.isArray(promiseContext.unpushedBranches) ? promiseContext.unpushedBranches : [];
   const uShown = unpushed.slice(0, PROMISE_DETAIL_CAP);
   const uMore = unpushed.length > PROMISE_DETAIL_CAP ? `, +${unpushed.length - PROMISE_DETAIL_CAP} more (${unpushed.length} total)` : "";
@@ -1757,7 +1760,8 @@ export function formatPromiseScopeNote(promiseContext, writer) {
   const actionLine = unpushed.length
     ? `Action: land ${promiseContext.unpushedBaseBranch || unpushed[0]} on master first, or use review override auth.`
     : "Action: real mixed writers: use a review family that wrote no commit, or review override auth.";
-  return [elevatedLine, baseLine, writersLine, actionLine].filter(Boolean).join("\n");
+  const note = [elevatedLine, baseLine, writersLine, actionLine].filter(Boolean).join("\n");
+  return note.length > PROMISE_NOTE_MAX ? `${note.slice(0, PROMISE_NOTE_MAX - 1)}…` : note;
 }
 
 /**
@@ -1787,7 +1791,8 @@ export function formatPromiseScopeMetrics(promiseContext, writer) {
   });
 
   const unpushed = Array.isArray(promiseContext.unpushedBranches) ? promiseContext.unpushedBranches : [];
-  const basePrefix = `review-writer-promise: base=${promiseContext.scanBaseRef || "base"}@${promiseContext.scanBaseSha || "?"}${promiseContext.requestedRange ? ` not=${promiseContext.requestedRange}` : ""}`;
+  const cleanRange = stripControl(promiseContext.requestedRange);
+  const basePrefix = `review-writer-promise: base=${promiseContext.scanBaseRef || "base"}@${promiseContext.scanBaseSha || "?"}${cleanRange ? ` not=${cleanRange}` : ""}`;
   out.push({
     text: unpushed.length
       ? fitMetricList(`${basePrefix} unpushed=`, unpushed)

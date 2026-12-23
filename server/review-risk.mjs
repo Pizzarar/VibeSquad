@@ -129,6 +129,8 @@ async function scanBaseRefOf(cwd, base) {
   return "";
 }
 
+const cleanText = (v) => String(v ?? "").replace(/[\x00-\x1f\x7f]+/g, "").trim();
+
 // `cwd` is only the git context (linked worktrees share one object store and
 // ref namespace). `unitCwd` is the reviewed unit's own spawn directory: its
 // worktree name is one of the branch names writer runs are looked up by.
@@ -175,13 +177,13 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
   }, describeUnexplained: (unexplained, runs) => describeUnexplained(cwd, unexplained, runs, review.stakes) });
   // idea-3552: capture why Tier A cumulative scope widened so mixed-writer refusals are self-explaining.
   const scanBaseRef = (await scanBaseRefOf(cwd, review.base)) || "base";
-  const rawRange = REVIEW_RANGE_LABEL_KEYS.map(k => String(labels?.[k] ?? "").trim()).find(Boolean) || "";
+  const rawRange = REVIEW_RANGE_LABEL_KEYS.map(k => cleanText(labels?.[k])).find(Boolean) || "";
   const rawRangeBase = reviewRangeBaseOf(labels);
   const requestedBaseSha = rawRangeBase
     ? (await defaultGit(cwd, ["rev-parse", "--verify", "--quiet", `${rawRangeBase}^{commit}`]))?.trim() || ""
     : "";
   const requestedRange = rawRange
-    ? (rawRange.includes("..") ? rawRange : `${rawRange}..${review.tip.slice(0, 9)}`)
+    ? cleanText(rawRange.includes("..") ? rawRange : `${rawRange}..${review.tip.slice(0, 9)}`)
     : "";
   const fpLog = unpushedBranches.length > 1
     ? await defaultGit(cwd, ["log", "--first-parent", "--decorate=full", "--format=%D",
