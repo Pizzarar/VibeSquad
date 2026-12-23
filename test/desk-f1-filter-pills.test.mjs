@@ -220,7 +220,7 @@ test("F1 source contracts: BoringAde passes allViews+folders, CSS scoped to .bor
   assert.match(dd, /data-testid="boring-decision-pills-on-hold"/);
   assert.match(dd, /data-testid="boring-decision-empty-show-all"/);
   assert.match(dd, />Asleep<\/span>/);
-  assert.match(dd, /aria-label=\{hiddenCount > 0 \? `\$\{p\.squadName\}, \$\{p\.openCount\} open, \$\{hiddenCount\} staged hidden` : `\$\{p\.squadName\}, \$\{p\.openCount\} open`\}/);
+  assert.match(dd, /aria-label=\{hiddenCount > 0 \? `\$\{p\.squadName\}, \$\{asleepPillCount\} open, \$\{hiddenCount\} staged hidden` : `\$\{p\.squadName\}, \$\{asleepPillCount\} open`\}/);
   assert.match(dd, /hiddenStagedLabel\.suffix/);
   assert.match(dd, /data-testid=\{`boring-decision-pill-staged-dot-\$\{p\.squadId\}`\}/);
 

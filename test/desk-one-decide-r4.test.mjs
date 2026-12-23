@@ -88,7 +88,7 @@ const lead = (team) => ({
   labels: { team, lane: "hub", role: "lead" },
 });
 
-async function openMockPage(t, { items = [], agents = [], work = [], path = "/?riff=1&calm=1&team=alpha&view=decisions", width = 1440, height = 900, delayTeamsMs = 0 }, body) {
+async function openMockPage(t, { items = [], agents = [], work = [], proposalsByTeam = {}, timelineByAgent = {}, registry = REGISTRY, path = "/?riff=1&calm=1&team=alpha&view=decisions", width = 1440, height = 900, delayTeamsMs = 0 }, body) {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     let releaseTeams;
     const teamsGate = delayTeamsMs > 0 ? new Promise((resolve) => { releaseTeams = resolve; }) : null;
@@ -100,7 +100,7 @@ async function openMockPage(t, { items = [], agents = [], work = [], path = "/?r
       routeHandlers: [
         ["**/api/teams", async (r) => {
           if (teamsGate) await teamsGate;
-          await r.fulfill({ json: REGISTRY });
+          await r.fulfill({ json: registry });
         }],
         ["**/api/auth/status", (r) => r.fulfill({ json: { localAccess: "owner", role: "owner" } })],
         ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
@@ -108,11 +108,18 @@ async function openMockPage(t, { items = [], agents = [], work = [], path = "/?r
         ["**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } })],
         [/\/__vibesquad\/log(?:\?|$)/, (r) => r.fulfill({ json: [] })],
         [/\/__vibesquad\/inbox(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, cards: [] } })],
-        ["**/__vibesquad/scheduler/status*", (r) => r.fulfill({ json: { ok: true, projects: { alpha: { currentWave: 1, kickoffCount: 0, held: false }, beta: { currentWave: 1, kickoffCount: 0, held: false }, sleepy: { currentWave: 1, kickoffCount: 0, held: false } }, work } })],
-        ["**/__vibesquad/proposals/find*", (r) => r.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/scheduler/status*", (r) => r.fulfill({ json: { ok: true, projects: Object.fromEntries(registry.teams.map((tm) => [tm.id, { currentWave: 1, kickoffCount: 0, held: false }])), work } })],
+        ["**/__vibesquad/proposals/find*", (r) => {
+          const teamId = new URL(r.request().url()).searchParams.get("teamId") ?? "";
+          return r.fulfill({ json: { ok: true, items: proposalsByTeam[teamId] ?? [] } });
+        }],
         ["**/__vibesquad/decisions", (r) => r.fulfill({ json: { items } })],
-        [/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: [], hasOlder: false } })],
-        [/\/runner\/agents\/[^/]+\/input$/, (r) => r.fulfill({ json: { ok: true } })],
+        [/\/runner\/agents\/([^/]+)\/timeline\?/, (r) => {
+          const m = /\/runner\/agents\/([^/]+)\/timeline\?/.exec(r.request().url());
+          const entries = timelineByAgent[m?.[1] ?? ""] ?? [];
+          return r.fulfill({ json: { entries, hasOlder: false } });
+        }],
+        [/\/runner\/agents\/([^/]+)\/input$/, (r) => r.fulfill({ json: { ok: true } })],
       ],
     });
     await body(page, { releaseTeams: () => releaseTeams?.() });
@@ -336,5 +343,139 @@ test("N3 phone: deep link waits for /api/teams before calling a team unknown", {
     await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
     await page.locator(".drawer-shell").waitFor({ timeout: 10_000 });
     assert.match(await page.getByTestId("phone-worker-head").innerText(), /beta · build · rn-beta/i);
+  });
+});
+
+const SLEEPY_CHAT_FENCE = "```vs:decision\nsummary: Sleepy chat ask?\ndecides: Whether sleepy should proceed\ndo: Proceed\nalt: Wait\n```";
+const SLEEPY_CHAT_TS = new Date(Date.now() - 120_000).toISOString();
+const SLEEPY_PROPOSAL = {
+  laneId: "nap",
+  authorizationState: "none",
+  proposal: {
+    id: "prop-sleepy-1",
+    title: "Sleepy proposal",
+    status: "open",
+    revision: 1,
+    promise: { kind: "deliver", direction: "Ship sleepy thing" },
+  },
+};
+const chatOnlyWorker = (id, team, lane, extraLabels = {}) => ({
+  id,
+  title: `${team} · ${lane} · ${id}`,
+  status: "idle",
+  provider: "codex",
+  cwd: `/workspace/${team}`,
+  updatedAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+  labels: { team, lane, role: "worker", ...extraLabels },
+});
+
+test("asleep scope banner & pill: unlogged chat ask only", { skip, timeout: 120_000 }, async (t) => {
+  const agents = [
+    lead("alpha"),
+    lead("sleepy"),
+    chatOnlyWorker("rn-sleep-chat", "sleepy", "nap"),
+  ];
+  const timelineByAgent = {
+    "rn-sleep-chat": [{ timestamp: SLEEPY_CHAT_TS, seqStart: 1, item: { type: "assistant_message", text: SLEEPY_CHAT_FENCE } }],
+  };
+  await openMockPage(t, { items: [], agents, timelineByAgent }, async (page) => {
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    const pill = page.getByTestId("boring-decision-pill-sleepy");
+    await pill.waitFor({ timeout: 10_000 });
+    assert.equal(await pill.locator(".boring-decision-pill-count").innerText(), "1");
+    assert.equal(await pill.getAttribute("aria-label"), "Sleepy, 1 open");
+    const scope = page.getByTestId("decide-asleep-scope");
+    await scope.waitFor({ timeout: 10_000 });
+    assert.match(await scope.innerText(), /Awake projects only · 1 ask in asleep projects not shown/);
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "0 asks need you");
+    await page.getByTestId("decide-show-asleep").click();
+    await page.locator('[data-testid^="decide-chat-ask-"][data-project-id="sleepy"]').waitFor({ timeout: 10_000 });
+    assert.equal(await page.getByTestId("decide-asleep-scope").count(), 0);
+  });
+});
+
+test("asleep scope banner & pill: proposal only", { skip, timeout: 120_000 }, async (t) => {
+  const agents = [lead("alpha"), lead("sleepy")];
+  await openMockPage(t, { items: [], agents, proposalsByTeam: { sleepy: [SLEEPY_PROPOSAL] } }, async (page) => {
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    const pill = page.getByTestId("boring-decision-pill-sleepy");
+    await pill.waitFor({ timeout: 10_000 });
+    assert.equal(await pill.locator(".boring-decision-pill-count").innerText(), "1");
+    assert.equal(await pill.getAttribute("aria-label"), "Sleepy, 1 open");
+    const scope = page.getByTestId("decide-asleep-scope");
+    await scope.waitFor({ timeout: 10_000 });
+    assert.match(await scope.innerText(), /Awake projects only · 1 ask in asleep projects not shown/);
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "0 asks need you");
+  });
+});
+
+test("asleep scope banner & pill: logged decision plus unlogged chat ask", { skip, timeout: 120_000 }, async (t) => {
+  const items = [ask("s1", "sleepy")];
+  const agents = [
+    lead("alpha"),
+    lead("sleepy"),
+    chatOnlyWorker("rn-sleep-chat", "sleepy", "nap"),
+  ];
+  const timelineByAgent = {
+    "rn-sleep-chat": [{ timestamp: SLEEPY_CHAT_TS, seqStart: 1, item: { type: "assistant_message", text: SLEEPY_CHAT_FENCE } }],
+  };
+  await openMockPage(t, { items, agents, timelineByAgent }, async (page) => {
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    const pill = page.getByTestId("boring-decision-pill-sleepy");
+    await pill.waitFor({ timeout: 10_000 });
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="boring-decision-pill-sleepy"] .boring-decision-pill-count')?.textContent === "2",
+      { timeout: 10_000 },
+    );
+    assert.equal(await pill.getAttribute("aria-label"), "Sleepy, 2 open");
+    const scope = page.getByTestId("decide-asleep-scope");
+    await scope.waitFor({ timeout: 10_000 });
+    assert.match(await scope.innerText(), /Awake projects only · 2 asks in asleep projects not shown/);
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "0 asks need you");
+  });
+});
+
+test("asleep scope Show them: picks first asleep project with an unlogged chat ask over a waiting-only project", { skip, timeout: 120_000 }, async (t) => {
+  const registry = {
+    folders: [{ name: "Sleep", asleep: true }],
+    teams: [
+      ...REGISTRY.teams,
+      {
+        id: "sleepy2",
+        name: "Sleepy Two",
+        color: "#445566",
+        folder: "Sleep",
+        paths: [],
+        lanes: [
+          { id: "hub", name: "Hub", hub: true },
+          { id: "nap2", name: "Nap2" },
+        ],
+      },
+    ],
+  };
+  const agents = [
+    lead("alpha"),
+    lead("sleepy"),
+    worker("rn-sleep-wait", "sleepy", "nap", "Sleepy waiting only"),
+    lead("sleepy2"),
+    chatOnlyWorker("rn-sleep2-chat", "sleepy2", "nap2"),
+  ];
+  const timelineByAgent = {
+    "rn-sleep2-chat": [{ timestamp: SLEEPY_CHAT_TS, seqStart: 1, item: { type: "assistant_message", text: SLEEPY_CHAT_FENCE } }],
+  };
+  await openMockPage(t, { registry, items: [], agents, timelineByAgent }, async (page) => {
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="boring-decision-pill-sleepy2"] .boring-decision-pill-count')?.textContent === "1",
+      { timeout: 10_000 },
+    );
+    const scope = page.getByTestId("decide-asleep-scope");
+    await scope.waitFor({ timeout: 10_000 });
+    assert.match(await scope.innerText(), /Awake projects only · 1 ask and 1 waiting worker in asleep projects not shown/);
+    await page.getByTestId("decide-show-asleep").click();
+    // Should reveal "sleepy2" (has unlogged chat ask), not fall back to "sleepy" (waiting worker only).
+    const chatCard = page.locator('[data-testid^="decide-chat-ask-"][data-project-id="sleepy2"]');
+    await chatCard.waitFor({ timeout: 10_000 });
+    assert.equal(await chatCard.getAttribute("data-revealed"), "true");
   });
 });
