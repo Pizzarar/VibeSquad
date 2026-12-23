@@ -215,6 +215,10 @@ html[data-skin="final-mock"] .usage-mock-cap {
   border-bottom: 1px solid var(--line);
 }
 
+html[data-skin="final-mock"] .usage-mock-cap:focus {
+  outline: none;
+}
+
 html[data-skin="final-mock"] .usage-mock-cap-head {
   display: flex;
   align-items: center;

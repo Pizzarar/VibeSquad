@@ -431,6 +431,7 @@ function CapPanel({ projectId, projectName, onClose }: { projectId: string; proj
   const inputRef = useRef<HTMLInputElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
 
   const load = async () => {
     setError(null);
@@ -448,6 +449,8 @@ function CapPanel({ projectId, projectName, onClose }: { projectId: string; proj
     return () => { alive.current = false; };
     // The panel is keyed by project, so one load per mount is enough.
   }, []);
+  // Saving disables the pressed button, which would drop focus to the page and send Escape past this panel.
+  useEffect(() => { if (busy) panelRef.current?.focus({ preventScroll: true }); }, [busy]);
   const ready = reading !== null;
   useEffect(() => { if (review) backRef.current?.focus(); else if (ready) inputRef.current?.focus(); }, [review, ready]);
 
@@ -533,7 +536,14 @@ function CapPanel({ projectId, projectName, onClose }: { projectId: string; proj
       aria-busy={busy || (!reading && !error)}
       data-testid="usage-mock-cap"
       data-owns-escape=""
-      onKeyDown={(e) => { if (e.key === "Escape" && !busy) { e.preventDefault(); e.stopPropagation(); onClose(); } }}
+      ref={panelRef}
+      tabIndex={-1}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (!busy) onClose();
+      }}
     >
       <div className="usage-mock-cap-head">
         <h2 id={titleId} className="mock-px usage-mock-sec-title">Spending cap for {projectName}</h2>
