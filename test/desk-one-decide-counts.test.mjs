@@ -177,3 +177,42 @@ test("idea-3596: asleepOldestTs includes unlogged chat ask sourceRef timestamps"
   });
   assert.equal(withNewerLog.asleepOldestTs, chatTs, "older unlogged chat ask beats newer logged decision");
 });
+
+test("item 2: open logged ask A sharing a message sourceRef with unlogged ask B never hides B", () => {
+  const views = [makeView("alpha")];
+  const refShared = "message:rn-worker-alpha/2026-12-23T10:00:00.000Z";
+  const counts = computeDecideCounts({
+    decisions: [
+      { id: "ny-a", squad: "alpha", lane: "main", ask: "Ship A?", kind: "yesno", sourceRef: refShared, ts: 1000 },
+    ],
+    views,
+    folders: [],
+    chatOffersByProject: new Map([
+      ["alpha", [
+        { id: "decision-p:alpha:*:-:askA", summary: "Ship A?", action: "Yes A", alternatives: [], answered: false, riffLane: null, sourceRef: refShared },
+        { id: "decision-p:alpha:*:-:askB", summary: "Ship B?", action: "Yes B", alternatives: [], answered: false, riffLane: null, sourceRef: refShared },
+      ]],
+    ]),
+    decisionsKnown: true,
+  });
+  const unlogged = counts.unloggedChatOffersByProject.get("alpha") ?? [];
+  assert.deepEqual(unlogged.map((o) => o.summary), ["Ship B?"], "only ask A yields to logged A; sibling B stays visible");
+  assert.equal(counts.total, 2, "logged A + unlogged B");
+
+  // Duplicate summary in the same message is ambiguous: keep both chat offers visible rather than hiding B.
+  const dupCounts = computeDecideCounts({
+    decisions: [
+      { id: "ny-dup", squad: "alpha", lane: "main", ask: "Ship?", kind: "yesno", sourceRef: refShared, ts: 1000 },
+    ],
+    views,
+    folders: [],
+    chatOffersByProject: new Map([
+      ["alpha", [
+        { id: "decision-p:alpha:*:-:dupA", summary: "Ship?", action: "Option A", alternatives: [], answered: false, riffLane: null, sourceRef: refShared },
+        { id: "decision-p:alpha:*:-:dupB", summary: "Ship?", action: "Option B", alternatives: [], answered: false, riffLane: null, sourceRef: refShared },
+      ]],
+    ]),
+    decisionsKnown: true,
+  });
+  assert.equal((dupCounts.unloggedChatOffersByProject.get("alpha") ?? []).length, 2, "ambiguous duplicate summaries keep both visible");
+});

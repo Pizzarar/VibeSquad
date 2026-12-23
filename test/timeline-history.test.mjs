@@ -583,3 +583,56 @@ test("M3: open uses O_NOFOLLOW and validates handle (rejects swapped symlink, sw
     }
   }
 });
+
+test("item 4: keeps last good snapshot when git log fails on both refs", async t => {
+  const { root, agentsDir, teamsConfig } = mkSandbox(t);
+  let clock = 1_800_000_000_000;
+  const sha = "f".repeat(40);
+  const mergeSec = Math.floor((clock - 50_000) / 1000);
+  writeAgent(agentsDir, "rn-keep", [
+    createdLine({ ts: clock - 100_000, cwd: "/home/u/.vibesquad/worktrees/VibeSquad/kept-unit", profile: "Implement" }),
+  ], clock - 10_000);
+
+  let failGit = false;
+  const refsTried = [];
+  let releaseFail;
+  const failDone = new Promise(resolve => { releaseFail = resolve; });
+
+  const opts = {
+    homeDir: root,
+    rootDir: root,
+    teamsConfig,
+    project: "vibesquad",
+    nowFn: () => clock,
+    refreshIntervalMs: HISTORY_REFRESH_INTERVAL_MS,
+    gitLogFn: async (_repoDir, ref) => {
+      if (!failGit) return `${sha}\0${mergeSec}\0Merge kept-unit: landed (@vibesquad)\n`;
+      refsTried.push(ref);
+      if (refsTried.length >= 2) releaseFail();
+      throw new Error(`git log failed for ${ref}`);
+    },
+  };
+
+  // Seed good snapshot.
+  assert.equal(getTimelineHistory(opts), null);
+  const first = await waitFor(() => getTimelineHistory(opts));
+  assert.ok(first);
+  assert.equal(first.units.length, 1);
+  assert.equal(first.units[0].landedSha, sha);
+  assert.equal(first.units[0].landedAt, mergeSec * 1000);
+
+  // Trigger refresh where BOTH origin/master and master fail.
+  failGit = true;
+  clock += HISTORY_REFRESH_INTERVAL_MS + 1000;
+  const during = getTimelineHistory(opts);
+  assert.equal(during.units[0].landedSha, sha);
+  await failDone;
+  await new Promise(r => setTimeout(r, 30));
+
+  const after = getTimelineHistory(opts);
+  assert.ok(after, "previous good snapshot must remain");
+  assert.equal(after.generatedAt, first.generatedAt, "failed git log must not replace snapshot");
+  assert.equal(after.units[0].landedSha, sha, "landedSha must not be wiped to null");
+  assert.equal(after.units[0].landedAt, mergeSec * 1000, "landedAt must not be wiped to null");
+  assert.deepEqual(refsTried, ["origin/master", "master"]);
+});

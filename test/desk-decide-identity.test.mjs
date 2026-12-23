@@ -410,3 +410,68 @@ test("H11: decisionCoversHeldWork requires exact work reference and same resume/
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("item 3: failed chat ask keeps input, options, and Not now enabled, and edited retry reuses the same clientMsgId", async () => {
+  // 1. UI check: failed state in OneDecideChatAskCard must not disable input, lean/alt options, or dismiss button.
+  const deskSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
+  const cardStart = deskSrc.indexOf("function OneDecideChatAskCard(");
+  const cardEnd = deskSrc.indexOf("\nexport function BoringDecisionDesk(", cardStart);
+  assert.ok(cardStart >= 0 && cardEnd > cardStart, "found OneDecideChatAskCard");
+  const cardSrc = deskSrc.slice(cardStart, cardEnd);
+  assert.doesNotMatch(cardSrc, /const controlsLocked\s*=\s*sending\s*\|\|\s*failed\s*\|\|\s*delivered/, "failed state must not lock input and choice buttons");
+  assert.doesNotMatch(cardSrc, /if\s*\(!canAnswer\s*\|\|\s*sending\s*\|\|\s*failed\)\s*return/, "dismiss handler must allow dismissing after failure");
+  assert.doesNotMatch(cardSrc, /disabled=\{sending\s*\|\|\s*failed\}/, "Not now button must stay enabled after failure");
+
+  // 2. Send-layer check: retryAskSend with edited text reuses the exact same clientMsgId so runner deduplicates if first arrived.
+  const dir = mkdtempSync(join(tmpdir(), "vs-paseo-item3-"));
+  const reactUrl = import.meta.resolve("react");
+  const stub = (name, body) => writeFileSync(join(dir, name), `import React from ${JSON.stringify(reactUrl)};\n${body}\n`);
+  try {
+    const sent = [];
+    let shouldFail = true;
+    globalThis.__item3RunnerSend = async (agentId, text, opts) => {
+      sent.push({ agentId, text, clientMsgId: opts?.clientMsgId });
+      if (shouldFail) throw new Error("agent is not running");
+    };
+    stub("attentionItems.mjs", "export const applyLabelsOptimistic = async () => {};");
+    stub("attentionLocal.mjs", "export const clearUnreadLocal = () => {}; export const dismissLocal = () => {}; export const markUnreadLocal = () => {}; export const subscribeAttentionLocal = () => () => {};");
+    stub("spawn-env.mjs", "export const runnerSpawnRequest = (r) => r;");
+    stub("runnerBridge.mjs", "export const isRunnerId = (id) => String(id).startsWith('rn-'); export const runnerArchive = async () => ({ archivedAt: '' }); export const runnerCancel = async () => {}; export const runnerListArchived = async () => []; export const runnerSend = (...a) => globalThis.__item3RunnerSend(...a); export const runnerSpawn = async () => ({}); export const runnerUpdate = async () => {}; export const runnerStatusLoaded = Promise.resolve(); export const startRunnerBridge = () => {}; export const onRunnerStatusChange = () => {}; export const noteLocalUpsert = () => {}; export const noteLocalRemove = () => {}; export const setOptimisticConfig = () => {}; export const clearOptimisticConfig = () => {};");
+    stub("teams.mjs", "export const refreshTeams = async () => {}; export const retiredLeadTitle = () => '';");
+    stub("antigravity.mjs", "export const normalizeProviderUsage = (x) => x; export const runnerUsageToQuota = (x) => x;");
+    stub("paseoProviders.mjs", "export const loadRunnerUsage = async () => [];");
+    stub("userName.mjs", "export const LEGACY_NEEDS_LABEL = 'needs-you-legacy'; export const LEGACY_NEEDS_UNTIL = 'needs-you-until-legacy'; export const LEGACY_NEEDS_REASON = 'needs-you-reason-legacy';");
+    stub("token-flag-text.mjs", "export const ownerNeedsYouOf = () => null;");
+    stub("demoFlag.mjs", "export const DEMO = false;");
+    stub("demo.mjs", "export const demoAgents = () => new Map(); export const demoArchived = () => new Map(); export const demoProviderUsage = () => []; export const demoWorkspaces = () => new Map();");
+    stub("perf.mjs", "export const perfRecord = () => {}; export const perfSendBegin = () => {}; export const perfSendResolved = () => {};");
+    writeFileSync(join(dir, "pendingSend.mjs"), transformSync("pendingSend.ts", readFileSync(join(ROOT, "src", "pendingSend.ts"), "utf8"), { lang: "ts" }).code);
+    stub("fileLinks.mjs", "export const invalidateBareNameMisses = () => {};");
+    stub("attachments.mjs", "export const clearAgentCwd = () => {};");
+    const paseoCode = transformSync("paseo.ts", readFileSync(join(ROOT, "src", "paseo.ts"), "utf8"), { lang: "ts" }).code
+      .replace(/from "react"/g, `from ${JSON.stringify(reactUrl)}`)
+      .replace(/from "\.\.\/server\/token-flag-text\.mjs"/g, 'from "./token-flag-text.mjs"')
+      .replace(/from "\.\/([A-Za-z0-9_-]+)"/g, 'from "./$1.mjs"');
+    writeFileSync(join(dir, "paseo.mjs"), paseoCode);
+    const paseo = await import(pathToFileURL(join(dir, "paseo.mjs")).href);
+    const pending = await import(pathToFileURL(join(dir, "pendingSend.mjs")).href);
+
+    paseo.resetAskSendsForTest();
+    pending.resetPending();
+
+    const askId = "decision-p:alpha:*:-:item3";
+    await assert.rejects(paseo.sendAskMessage(askId, "rn-worker", "Original reply"), /not running/);
+    const msgId = paseo.getAskSendState(askId)?.clientMsgId;
+    assert.ok(msgId);
+
+    shouldFail = false;
+    await paseo.retryAskSend(askId, "Edited reply");
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].clientMsgId, msgId, "edited retry must reuse the exact same clientMsgId");
+    assert.equal(sent[1].text, "Edited reply", "edited retry sends the edited text");
+    assert.equal(paseo.getAskSendState(askId)?.status, "delivered");
+  } finally {
+    delete globalThis.__item3RunnerSend;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

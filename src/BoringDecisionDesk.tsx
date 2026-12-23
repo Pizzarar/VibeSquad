@@ -3,7 +3,7 @@ import { encodeChatTransfer, messageSource } from "./contextChipLogic";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
-import { isClosedMirrorRef, resetClosedMirrorsForTest, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
+import { isClosedMirrorRef, offerSourceRefAmbiguity, resetClosedMirrorsForTest, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
 import { cardTypeLabel } from "./inboxCardType";
 import { CardPayloadLine } from "./CardPayloadLine";
 import { formatAge, matchesChatDecision } from "./attentionItems";
@@ -2322,7 +2322,9 @@ function OneDecideChatAskCard({
   const sending = sendState?.status === "sending";
   const failed = sendState?.status === "failed";
   const delivered = sendState?.status === "delivered";
-  const controlsLocked = sending || failed || delivered;
+  const controlsLocked = sending || delivered;
+  const encodedReply = reply.trim() ? encodeChatTransfer(reply.trim(), offer.sourceRef, agentTitle) : "";
+  const editedAfterFail = failed && Boolean(encodedReply && encodedReply !== sendState?.text);
   const [err, setErr] = useState("");
   const canAnswer = getDeviceRole() === "owner" && !getLocalReadOnly();
 
@@ -2342,24 +2344,25 @@ function OneDecideChatAskCard({
     if (!canAnswer || controlsLocked) return;
     setErr("");
     try {
-      await sendAskMessage(sendKey, agentId, text, { onDelivered: finalizeDelivered });
+      if (failed) await retryAskSend(sendKey, text);
+      else await sendAskMessage(sendKey, agentId, text, { onDelivered: finalizeDelivered });
     } catch (e) {
       setErr(`Could not send: ${(e as Error)?.message ?? e}`);
     }
   };
 
-  const retry = async () => {
+  const retry = async (nextText?: string) => {
     if (!canAnswer || !failed) return;
     setErr("");
     try {
-      await retryAskSend(sendKey);
+      await retryAskSend(sendKey, nextText);
     } catch (e) {
       setErr(`Could not send: ${(e as Error)?.message ?? e}`);
     }
   };
 
   const dismiss = () => {
-    if (!canAnswer || sending || failed) return;
+    if (!canAnswer || sending || delivered) return;
     clearChatAskDraft(offer.id);
     forgetRememberedChatAsk(offer.id, offer.sourceRef);
     dismissDecision(dismissKey);
@@ -2430,7 +2433,7 @@ function OneDecideChatAskCard({
               onKeyDown={(e) => {
                 if (e.key === "Enter" && reply.trim()) {
                   e.preventDefault();
-                  void send(encodeChatTransfer(reply.trim(), offer.sourceRef, agentTitle));
+                  void send(encodedReply);
                 }
               }}
             />
@@ -2439,9 +2442,9 @@ function OneDecideChatAskCard({
                 type="button"
                 className="boring-decision-send-btn"
                 data-testid={`decide-chat-retry-${offer.id}`}
-                onClick={() => void retry()}
+                onClick={() => void (editedAfterFail ? retry(encodedReply) : retry())}
               >
-                Send again
+                {editedAfterFail ? "Send" : "Send again"}
               </button>
             ) : reply.trim() && (
               <button
@@ -2449,7 +2452,7 @@ function OneDecideChatAskCard({
                 className="boring-decision-send-btn"
                 data-testid={`decide-chat-send-${offer.id}`}
                 disabled={controlsLocked}
-                onClick={() => void send(encodeChatTransfer(reply.trim(), offer.sourceRef, agentTitle))}
+                onClick={() => void send(encodedReply)}
               >
                 Send
               </button>
@@ -2458,7 +2461,7 @@ function OneDecideChatAskCard({
               type="button"
               className="boring-decision-dismiss"
               data-testid={`decide-chat-dismiss-${offer.id}`}
-              disabled={sending || failed}
+              disabled={sending || delivered}
               onClick={dismiss}
             >
               Not now
@@ -2689,20 +2692,32 @@ export function BoringDecisionDesk({
     // First collect every (scope, baseId) across live and remembered asks so legacy unscoped dismissals never hide
     // two projects' asks when the saved id cannot tell them apart.
     const scopeEntries: { baseId: string; scope: string }[] = [];
+    const rawOffersByProject = new Map<string, { id: string; sourceRef?: string; summary?: string }[]>();
+    const noteRawOffer = (proj: string, id: string, sourceRef: string | undefined, summary: string | undefined) => {
+      const canonicalId = scopedChatAskId(id, proj);
+      scopeEntries.push({ baseId: parseScopedChatAskId(canonicalId).baseId, scope: proj });
+      const list = rawOffersByProject.get(proj) ?? [];
+      list.push({ id: canonicalId, sourceRef, summary });
+      rawOffersByProject.set(proj, list);
+    };
     for (const v of views) {
       const proj = v.team.id.toLowerCase();
       for (const member of chatAskMembersForView(v)) {
         for (const offer of chatSnapshots[member.agent.id] ?? []) {
-          scopeEntries.push({ baseId: parseScopedChatAskId(scopedChatAskId(offer.id, proj)).baseId, scope: proj });
+          noteRawOffer(proj, offer.id, offer.sourceRef, offer.summary);
         }
       }
     }
     for (const saved of rememberedChatAsks.values()) {
       const proj = saved.projectId.toLowerCase();
       if (!proj) continue;
-      scopeEntries.push({ baseId: parseScopedChatAskId(scopedChatAskId(saved.offer.id, proj)).baseId, scope: proj });
+      noteRawOffer(proj, saved.offer.id, saved.offer.sourceRef, saved.offer.summary);
     }
     const ambiguousBaseIds = ambiguousChatAskBases(scopeEntries);
+    const refAmbiguityByProject = new Map<string, ReturnType<typeof offerSourceRefAmbiguity>>();
+    for (const [proj, list] of rawOffersByProject) {
+      refAmbiguityByProject.set(proj, offerSourceRefAmbiguity(list));
+    }
 
     const offersByProject = new Map<string, ChatDecisionState[]>();
     const metaById = new Map<string, { projectId: string; projectName: string; laneLabel?: string; agentId: string; agentTitle: string }>();
@@ -2718,7 +2733,17 @@ export function BoringDecisionDesk({
       const proj = projectId.toLowerCase();
       const canonicalId = scopedChatAskId(rawOffer.id, proj);
       const baseId = parseScopedChatAskId(canonicalId).baseId;
-      const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, proj, rawOffer.sourceRef);
+      const ambig = refAmbiguityByProject.get(proj);
+      const closedMirror = isClosedMirrorRef(
+        closedMirrorRefsByProject,
+        proj,
+        rawOffer.sourceRef,
+        rawOffer.sourceRef ? {
+          summary: rawOffer.summary,
+          ambiguous: Boolean(ambig?.shared.has(rawOffer.sourceRef)),
+          duplicateSummary: Boolean(ambig?.duplicateSummary.has(rawOffer.sourceRef)),
+        } : undefined,
+      );
       const answered = rawOffer.answered || closedMirror || isDecisionDismissed(canonicalId, [], {
         allowLegacyBase: !ambiguousBaseIds.has(baseId),
         sourceRef: rawOffer.sourceRef,
@@ -2776,7 +2801,7 @@ export function BoringDecisionDesk({
       );
     }
 
-    return { offersByProject, metaById, ambiguousBaseIds };
+    return { offersByProject, metaById, ambiguousBaseIds, refAmbiguityByProject };
   }, [views, chatSnapshots, rememberedChatAsks, closedMirrorRefsByProject, dismissedRev]);
   useEffect(() => {
     if (!isOneDecide) return;
@@ -2892,7 +2917,17 @@ export function BoringDecisionDesk({
         const observed = chatOffersByProject.get(proj)?.find((o) =>
           o.id === canonicalId && (!saved.offer.sourceRef || !o.sourceRef || o.sourceRef === saved.offer.sourceRef),
         );
-        const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, proj, saved.offer.sourceRef);
+        const ambig = chatCollection.refAmbiguityByProject.get(proj);
+        const closedMirror = isClosedMirrorRef(
+          closedMirrorRefsByProject,
+          proj,
+          saved.offer.sourceRef,
+          saved.offer.sourceRef ? {
+            summary: saved.offer.summary,
+            ambiguous: Boolean(ambig?.shared.has(saved.offer.sourceRef)),
+            duplicateSummary: Boolean(ambig?.duplicateSummary.has(saved.offer.sourceRef)),
+          } : undefined,
+        );
         const dismissed = isDecisionDismissed(canonicalId, [], {
           allowLegacyBase: !chatCollection.ambiguousBaseIds.has(baseId),
           sourceRef: saved.offer.sourceRef,
@@ -2934,7 +2969,20 @@ export function BoringDecisionDesk({
           forgetAskSend(key);
           continue;
         }
-        if (parsed.scope && isClosedMirrorRef(closedMirrorRefsByProject, parsed.scope, sourceRef)) {
+        const ambig = parsed.scope ? chatCollection.refAmbiguityByProject.get(parsed.scope) : undefined;
+        const matchedOffer = parsed.scope && sourceRef
+          ? chatOffersByProject.get(parsed.scope)?.find((o) => o.id === baseAskId && o.sourceRef === sourceRef)
+          : undefined;
+        if (parsed.scope && isClosedMirrorRef(
+          closedMirrorRefsByProject,
+          parsed.scope,
+          sourceRef,
+          sourceRef ? {
+            summary: matchedOffer?.summary,
+            ambiguous: Boolean(ambig?.shared.has(sourceRef)),
+            duplicateSummary: Boolean(ambig?.duplicateSummary.has(sourceRef)),
+          } : undefined,
+        )) {
           forgetAskSend(key);
           continue;
         }
@@ -2947,7 +2995,7 @@ export function BoringDecisionDesk({
         }
       }
     }
-  }, [isOneDecide, rememberedChatAsks, chatOffersByProject, chatCollection.ambiguousBaseIds, closedMirrorRefsByProject, dismissedRev, store.loaded, store.error, allChatsLoaded, anyChatError]);
+  }, [isOneDecide, rememberedChatAsks, chatOffersByProject, chatCollection.ambiguousBaseIds, chatCollection.refAmbiguityByProject, closedMirrorRefsByProject, dismissedRev, store.loaded, store.error, allChatsLoaded, anyChatError]);
   // Migrate legacy unscoped chat ask drafts when exactly one open ask shares that legacy base id.
   useEffect(() => {
     if (!isOneDecide || chatAsks.length === 0) return;
@@ -3022,10 +3070,20 @@ export function BoringDecisionDesk({
     }
     const askId = decideTarget.askId;
     const chatAskRef = decideTarget.chatAsk;
+    const targetProj = chatAskRef?.projectId?.toLowerCase();
+    const targetAmbig = targetProj ? chatCollection.refAmbiguityByProject.get(targetProj) : undefined;
+    const targetRef = chatAskRef?.offer.sourceRef;
     const matchedItem = store.items.find((i) =>
       i.id === askId ||
       i.sourceIds?.includes(askId) ||
-      Boolean(chatAskRef && matchesChatDecision(i, { id: askId, sourceRef: chatAskRef.offer.sourceRef })),
+      Boolean(chatAskRef && matchesChatDecision(
+        i,
+        { id: askId, sourceRef: targetRef, summary: chatAskRef.offer.summary },
+        targetRef && targetAmbig ? {
+          ambiguousSourceRef: targetAmbig.shared.has(targetRef),
+          duplicateSummary: targetAmbig.duplicateSummary.has(targetRef),
+        } : undefined,
+      )),
     );
     const resolvedId = matchedItem ? matchedItem.id : askId;
     const el = typeof document !== "undefined"

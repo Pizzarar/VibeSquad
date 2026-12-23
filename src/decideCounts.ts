@@ -69,8 +69,10 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
   );
 
   // Build normalized chat offer list per project (lowercase key), scoping ids to their project origin.
+  const normSummary = (s: string | undefined) => (typeof s === "string" ? s.replace(/\s+/g, " ").trim().toLowerCase() : "");
   const normalizedOffersByProject = new Map<string, ChatDecisionState[]>();
   const answeredByProject = new Map<string, ChatDecisionState[]>();
+  const ambiguityByProject = new Map<string, { shared: Set<string>; duplicateSummary: Set<string> }>();
   for (const [rawProjectId, offers] of input.chatOffersByProject) {
     const projectId = rawProjectId.toLowerCase();
     const list = normalizedOffersByProject.get(projectId) ?? [];
@@ -80,14 +82,47 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
       list.push(canonical);
       if (canonical.answered) answered.push(canonical);
     }
-    if (list.length) normalizedOffersByProject.set(projectId, list);
+    if (list.length) {
+      normalizedOffersByProject.set(projectId, list);
+      const summariesByRef = new Map<string, Map<string, string>>();
+      const duplicateSummary = new Set<string>();
+      for (const offer of list) {
+        if (!offer.sourceRef) continue;
+        let byId = summariesByRef.get(offer.sourceRef);
+        if (!byId) {
+          byId = new Map<string, string>();
+          summariesByRef.set(offer.sourceRef, byId);
+        }
+        if (byId.has(offer.id)) continue;
+        const sum = normSummary(offer.summary);
+        if (sum) {
+          for (const other of byId.values()) {
+            if (other === sum) {
+              duplicateSummary.add(offer.sourceRef);
+              break;
+            }
+          }
+        }
+        byId.set(offer.id, sum);
+      }
+      const shared = new Set<string>();
+      for (const [ref, byId] of summariesByRef) {
+        if (byId.size > 1) shared.add(ref);
+      }
+      ambiguityByProject.set(projectId, { shared, duplicateSummary });
+    }
     if (answered.length) answeredByProject.set(projectId, answered);
   }
 
   // Only answered chat offers suppress matching logged decisions; unanswered chat mirrors yield to the logged decision.
   const dedupedDecisions = dedupeDecisions(input.decisions).filter((item) => {
-    const answered = answeredByProject.get(item.squad.toLowerCase());
-    return !answered || !answered.some((offer) => matchesChatDecision(item, offer));
+    const projectId = item.squad.toLowerCase();
+    const answered = answeredByProject.get(projectId);
+    const ambig = ambiguityByProject.get(projectId);
+    return !answered || !answered.some((offer) => matchesChatDecision(item, offer, offer.sourceRef && ambig ? {
+      ambiguousSourceRef: ambig.shared.has(offer.sourceRef),
+      duplicateSummary: ambig.duplicateSummary.has(offer.sourceRef),
+    } : undefined));
   });
 
   const awakeDecisions: DecisionItem[] = [];
@@ -128,10 +163,14 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
 
   for (const [projectId, offers] of normalizedOffersByProject) {
     const openDecisions = openDecisionsByProject.get(projectId) ?? [];
+    const ambig = ambiguityByProject.get(projectId);
     const unlogged: ChatDecisionState[] = [];
     for (const offer of offers) {
       if (offer.answered || seenOffers.has(offer.id)) continue;
-      if (openDecisions.some((item) => matchesChatDecision(item, offer))) continue;
+      if (openDecisions.some((item) => matchesChatDecision(item, offer, offer.sourceRef && ambig ? {
+        ambiguousSourceRef: ambig.shared.has(offer.sourceRef),
+        duplicateSummary: ambig.duplicateSummary.has(offer.sourceRef),
+      } : undefined))) continue;
       seenOffers.add(offer.id);
       unlogged.push(offer);
     }

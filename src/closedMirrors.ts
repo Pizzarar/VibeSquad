@@ -1,8 +1,84 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { FeedEntry } from "./demo";
 
-export type LogLikeEntry = { type?: string; refs?: unknown };
-export type OpenMirrorItem = { squad: string; sourceRef?: string };
+export type LogLikeEntry = { type?: string; refs?: unknown; summary?: string; text?: string };
+export type OpenMirrorItem = { squad: string; sourceRef?: string; ask?: string; rawText?: string };
+export type ClosedMirrorOfferOpts = { summary?: string; ambiguous?: boolean; duplicateSummary?: boolean };
+export type SourceRefAmbiguity = { shared: Set<string>; duplicateSummary: Set<string> };
+
+type ClosedMirrorMeta = { hasUntexted: boolean; texts: Set<string> };
+
+const normAskText = (s: string | undefined): string =>
+  typeof s === "string" ? s.replace(/\s+/g, " ").trim().toLowerCase() : "";
+
+const seenMetaByMap = new WeakMap<Map<string, Set<string>>, Map<string, ClosedMirrorMeta>>();
+const closedMetaByResult = new WeakMap<Map<string, Set<string>>, Map<string, ClosedMirrorMeta>>();
+
+function recordMeta(store: Map<string, ClosedMirrorMeta>, key: string, rawTexts: (string | undefined)[]) {
+  let meta = store.get(key);
+  if (!meta) {
+    meta = { hasUntexted: false, texts: new Set<string>() };
+    store.set(key, meta);
+  }
+  let added = false;
+  for (const raw of rawTexts) {
+    const t = normAskText(raw);
+    if (t) {
+      meta.texts.add(t);
+      added = true;
+    }
+  }
+  if (!added) meta.hasUntexted = true;
+}
+
+function mergeMeta(store: Map<string, ClosedMirrorMeta>, key: string, src: ClosedMirrorMeta | undefined) {
+  if (!src) {
+    recordMeta(store, key, []);
+    return;
+  }
+  let meta = store.get(key);
+  if (!meta) {
+    meta = { hasUntexted: false, texts: new Set<string>() };
+    store.set(key, meta);
+  }
+  if (src.hasUntexted) meta.hasUntexted = true;
+  for (const t of src.texts) meta.texts.add(t);
+}
+
+/**
+ * Identify message sourceRefs shared by 2+ distinct chat offers (and those where 2+ distinct offers share a summary).
+ * When a message holds multiple asks, callers must keep unanswered siblings visible whenever matching is ambiguous.
+ */
+export function offerSourceRefAmbiguity(
+  offers: Iterable<{ id: string; sourceRef?: string; summary?: string }>,
+): SourceRefAmbiguity {
+  const summariesByRef = new Map<string, Map<string, string>>();
+  const duplicateSummary = new Set<string>();
+  for (const offer of offers) {
+    if (!offer.sourceRef) continue;
+    let byId = summariesByRef.get(offer.sourceRef);
+    if (!byId) {
+      byId = new Map<string, string>();
+      summariesByRef.set(offer.sourceRef, byId);
+    }
+    if (byId.has(offer.id)) continue;
+    const sum = normAskText(offer.summary);
+    if (sum) {
+      for (const other of byId.values()) {
+        if (other === sum) {
+          duplicateSummary.add(offer.sourceRef);
+          break;
+        }
+      }
+    }
+    byId.set(offer.id, sum);
+  }
+  const shared = new Set<string>();
+  for (const [ref, byId] of summariesByRef) {
+    if (byId.size > 1) shared.add(ref);
+  }
+  return { shared, duplicateSummary };
+}
 
 /**
  * Pure computation of message sourceRefs belonging to logged `needs-you` entries that are no longer open.
@@ -10,6 +86,7 @@ export type OpenMirrorItem = { squad: string; sourceRef?: string };
  * - Any `sourceRef` currently present in `openItems` is never treated as closed (the open logged decision wins).
  * - Records every currently open `sourceRef` in `seenByProject` so a mirror that closes during this session
  *   stays closed even without refetching the team log.
+ * - Records normalized ask/summary text so multi-ask messages never close an unanswered sibling ask.
  */
 export function computeClosedMirrorRefs(params: {
   decisionsKnown: boolean;
@@ -19,6 +96,12 @@ export function computeClosedMirrorRefs(params: {
 }): Map<string, Set<string>> {
   const { decisionsKnown, openItems, seenByProject, logsByTeam } = params;
   if (!decisionsKnown) return new Map<string, Set<string>>();
+
+  let seenMeta = seenMetaByMap.get(seenByProject);
+  if (!seenMeta) {
+    seenMeta = new Map<string, ClosedMirrorMeta>();
+    seenMetaByMap.set(seenByProject, seenMeta);
+  }
 
   const openByProject = new Map<string, Set<string>>();
   for (const item of openItems) {
@@ -30,18 +113,23 @@ export function computeClosedMirrorRefs(params: {
     const seenSet = seenByProject.get(proj) ?? new Set<string>();
     seenSet.add(item.sourceRef);
     seenByProject.set(proj, seenSet);
+    recordMeta(seenMeta, `${proj}\0${item.sourceRef}`, [item.ask, item.rawText]);
   }
 
   const closed = new Map<string, Set<string>>();
-  const markClosed = (proj: string, ref: string) => {
+  const closedMeta = new Map<string, ClosedMirrorMeta>();
+  const markClosed = (proj: string, ref: string, meta?: ClosedMirrorMeta | (string | undefined)[]) => {
     if (openByProject.get(proj)?.has(ref)) return;
     const set = closed.get(proj) ?? new Set<string>();
     set.add(ref);
     closed.set(proj, set);
+    const key = `${proj}\0${ref}`;
+    if (Array.isArray(meta)) recordMeta(closedMeta, key, meta);
+    else mergeMeta(closedMeta, key, meta);
   };
 
   for (const [proj, refs] of seenByProject) {
-    for (const ref of refs) markClosed(proj, ref);
+    for (const ref of refs) markClosed(proj, ref, seenMeta.get(`${proj}\0${ref}`));
   }
 
   for (const [teamId, entries] of Object.entries(logsByTeam)) {
@@ -50,11 +138,14 @@ export function computeClosedMirrorRefs(params: {
       if (entry?.type !== "needs-you") continue;
       if (!Array.isArray(entry.refs)) continue;
       for (const r of entry.refs) {
-        if (typeof r === "string" && r.startsWith("message:")) markClosed(proj, r);
+        if (typeof r === "string" && r.startsWith("message:")) {
+          markClosed(proj, r, [entry.summary, entry.text]);
+        }
       }
     }
   }
 
+  closedMetaByResult.set(closed, closedMeta);
   return closed;
 }
 
@@ -62,9 +153,18 @@ export function isClosedMirrorRef(
   closedByProject: ReadonlyMap<string, ReadonlySet<string>>,
   projectId: string,
   sourceRef: string | undefined,
+  opts?: ClosedMirrorOfferOpts,
 ): boolean {
   if (!sourceRef) return false;
-  return Boolean(closedByProject.get(projectId.toLowerCase())?.has(sourceRef));
+  const proj = projectId.toLowerCase();
+  if (!closedByProject.get(proj)?.has(sourceRef)) return false;
+  if (!opts?.ambiguous) return true;
+  if (opts.duplicateSummary) return false;
+  const sum = normAskText(opts.summary);
+  if (!sum) return false;
+  const meta = closedMetaByResult.get(closedByProject as Map<string, Set<string>>)?.get(`${proj}\0${sourceRef}`);
+  if (!meta || meta.hasUntexted) return false;
+  return meta.texts.has(sum);
 }
 
 // ---- Shared session state so One Decide and the Decide badge never diverge or duplicate fetches ----
@@ -205,6 +305,7 @@ export function useClosedMirrorRefs(
 export function resetClosedMirrorsForTest(): void {
   cacheEpoch++;
   seenLoggedMirrors.clear();
+  seenMetaByMap.delete(seenLoggedMirrors);
   teamLogsState = {};
   fetchedTeams.clear();
   inFlightTeams.clear();

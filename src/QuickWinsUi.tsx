@@ -25,22 +25,25 @@ import { chromeGlyphStyle } from "./chromeFont";
 let baseIcon: HTMLImageElement | null = null;
 let originalHref: string | null = null;
 let dottedHref: string | null = null;
+let unknownHref: string | null = null;
 
-function paintFavicon(count: number) {
+function paintFavicon(count: number | null) {
   const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
   if (!link) return;
   originalHref ??= link.href;
   const origType = "image/x-icon";
-  if (count <= 0) {
+  if (count !== null && count <= 0) {
     if (link.href !== originalHref) {
       link.href = originalHref;
       link.type = origType;
     }
     return;
   }
-  if (dottedHref) {
+  const unknown = count === null;
+  const cached = unknown ? unknownHref : dottedHref;
+  if (cached) {
     link.type = "image/png";
-    link.href = dottedHref;
+    link.href = cached;
     return;
   }
   const draw = (img: HTMLImageElement) => {
@@ -51,14 +54,16 @@ function paintFavicon(count: number) {
     g.drawImage(img, 0, 0, 64, 64);
     g.beginPath();
     g.arc(46, 18, 16, 0, Math.PI * 2);
-    g.fillStyle = "#ff3d8b";
+    g.fillStyle = unknown ? "#9ca3af" : "#ff3d8b";
     g.fill();
     g.lineWidth = 4;
     g.strokeStyle = "#090714";
     g.stroke();
     link.type = "image/png";
-    dottedHref = c.toDataURL("image/png");
-    link.href = dottedHref;
+    const href = c.toDataURL("image/png");
+    if (unknown) unknownHref = href;
+    else dottedHref = href;
+    link.href = href;
   };
   if (baseIcon?.complete) return draw(baseIcon);
   baseIcon = new Image();
@@ -82,7 +87,7 @@ export function useAttentionTitle(views: readonly TeamView[]) {
     proposalCounts,
     decisionsKnown,
   });
-  const count = published ? (published.total ?? 0) : (local.total ?? 0);
+  const count: number | null = published ? published.total : local.total;
   useEffect(() => {
     document.title = tabTitle(count);
     paintFavicon(count);

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { publishAttention } from "./shellV2AttentionCounts";
 import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems";
 import { cockpitNeeds, cockpitNeedKinds, usePublishedExtras } from "./shellV2CockpitNeeds";
-import { isClosedMirrorRef, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
+import { isClosedMirrorRef, offerSourceRefAmbiguity, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
 import { computeDecideCounts } from "./decideCounts";
 import { DEMO } from "./demoFlag";
 import { demoLog } from "./demo";
@@ -90,23 +90,45 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
     });
   }, []);
 
-  const ambiguousBaseIds = useMemo(() => {
+  const { ambiguousBaseIds, refAmbiguityByProject } = useMemo(() => {
     const entries: { baseId: string; scope: string }[] = [];
+    const offersByProj = new Map<string, { id: string; sourceRef?: string; summary?: string }[]>();
+    const recordOffer = (proj: string, id: string, sourceRef: string | undefined, summary: string | undefined) => {
+      const canonicalId = scopedChatAskId(id, proj);
+      entries.push({ baseId: parseScopedChatAskId(canonicalId).baseId, scope: proj });
+      const list = offersByProj.get(proj) ?? [];
+      list.push({ id: canonicalId, sourceRef, summary });
+      offersByProj.set(proj, list);
+    };
     for (const v of views) {
       const proj = v.team.id.toLowerCase();
       for (const m of chatAskMembersForView(v)) {
         for (const raw of snapshots[m.agent.id] ?? []) {
-          entries.push({ baseId: parseScopedChatAskId(scopedChatAskId(raw.id, proj)).baseId, scope: proj });
+          recordOffer(proj, raw.id, raw.sourceRef, raw.summary);
         }
       }
     }
     for (const saved of rememberedChatAsks.values()) {
       const proj = saved.projectId.toLowerCase();
       if (!proj) continue;
-      entries.push({ baseId: parseScopedChatAskId(scopedChatAskId(saved.offer.id, proj)).baseId, scope: proj });
+      recordOffer(proj, saved.offer.id, saved.offer.sourceRef, saved.offer.summary);
     }
-    return ambiguousChatAskBases(entries);
+    const refAmbiguity = new Map<string, ReturnType<typeof offerSourceRefAmbiguity>>();
+    for (const [proj, list] of offersByProj) {
+      refAmbiguity.set(proj, offerSourceRefAmbiguity(list));
+    }
+    return { ambiguousBaseIds: ambiguousChatAskBases(entries), refAmbiguityByProject: refAmbiguity };
   }, [views, snapshots, rememberedChatAsks]);
+
+  const closedOptsFor = (proj: string, sourceRef: string | undefined, summary: string | undefined) => {
+    if (!sourceRef) return undefined;
+    const ambig = refAmbiguityByProject.get(proj);
+    return {
+      summary,
+      ambiguous: Boolean(ambig?.shared.has(sourceRef)),
+      duplicateSummary: Boolean(ambig?.duplicateSummary.has(sourceRef)),
+    };
+  };
 
   useEffect(() => {
     if (!canDecide) return;
@@ -129,7 +151,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
       for (const raw of snapshots[m.agent.id] ?? []) {
         const canonicalId = scopedChatAskId(raw.id, project);
         const baseId = parseScopedChatAskId(canonicalId).baseId;
-        const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, raw.sourceRef);
+        const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, raw.sourceRef, closedOptsFor(project, raw.sourceRef, raw.summary));
         const answered = raw.answered || closedMirror || isDecisionDismissed(canonicalId, [], {
           allowLegacyBase: !ambiguousBaseIds.has(baseId),
           sourceRef: raw.sourceRef,
@@ -151,7 +173,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
       const existingIdx = offerIndex.get(canonicalId);
       const existing = existingIdx != null ? offers[existingIdx] : undefined;
       const matchingAnswered = existing?.answered && (!saved.offer.sourceRef || !existing.sourceRef || existing.sourceRef === saved.offer.sourceRef);
-      const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, saved.offer.sourceRef);
+      const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, saved.offer.sourceRef, closedOptsFor(project, saved.offer.sourceRef, saved.offer.summary));
       const dismissed = isDecisionDismissed(canonicalId, [], {
         allowLegacyBase: !ambiguousBaseIds.has(baseId),
         sourceRef: saved.offer.sourceRef,
@@ -191,7 +213,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
     if (project && views.some(v => v.team.id.toLowerCase() === project)) continue;
     const canonicalId = scopedChatAskId(saved.offer.id, project);
     const baseId = parseScopedChatAskId(canonicalId).baseId;
-    const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, saved.offer.sourceRef);
+    const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, saved.offer.sourceRef, closedOptsFor(project, saved.offer.sourceRef, saved.offer.summary));
     if (closedMirror || isDecisionDismissed(canonicalId, [], {
       allowLegacyBase: !ambiguousBaseIds.has(baseId),
       sourceRef: saved.offer.sourceRef,

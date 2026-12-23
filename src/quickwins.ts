@@ -9,7 +9,8 @@ export const BASE_TITLE = "VibeSquad";
 export const attentionTotal = (views: ReadonlyArray<{ needsYou: number }>): number =>
   views.reduce((n, v) => n + Math.max(0, v.needsYou || 0), 0);
 
-export const tabTitle = (count: number, base = BASE_TITLE): string => (count > 0 ? `(${count > 99 ? "99+" : count}) ${base}` : base);
+export const tabTitle = (count: number | null, base = BASE_TITLE): string =>
+  count === null ? `(—) ${base}` : count > 0 ? `(${count > 99 ? "99+" : count}) ${base}` : base;
 
 // ---- timestamps ----------------------------------------------------------------------
 // Visible text comes from prefs.formatTimestamp (one source of truth with the Settings home); this is only the tooltip.

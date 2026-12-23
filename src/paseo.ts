@@ -309,7 +309,7 @@ export function prepareAskSend(
       }
       if (entry.attempt) return entry.attempt;
       if (entry.clientMsgId) {
-        retryPending(entry.clientMsgId);
+        retryPending(entry.clientMsgId, entry.text);
       } else {
         entry.clientMsgId = addPending(entry.agentId, entry.text);
         retryableSends.set(entry.clientMsgId, entry.send);
@@ -363,9 +363,12 @@ export async function sendAskMessage(
   return prepareAskSend(askId, agentId, text, opts)();
 }
 
-export async function retryAskSend(askId: string): Promise<void> {
+export async function retryAskSend(askId: string, nextText?: string): Promise<void> {
   const entry = askSends.get(askId);
   if (!entry) return;
+  if (entry.status === "failed" && typeof nextText === "string" && nextText.trim() && nextText !== entry.text) {
+    entry.text = nextText;
+  }
   await entry.send();
 }
 

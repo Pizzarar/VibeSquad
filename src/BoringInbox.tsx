@@ -284,8 +284,37 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
   }) : [];
   const chatRows: NeedsYouRow[] = overlords.flatMap(({ member, view }) => {
     const { agent } = member;
-    return (chat?.offers ?? offersByAgent[agent.id] ?? []).filter(offer => !offer.answered &&
-      !logDecisions?.some(item => item.squad.toLowerCase() === view.team.id.toLowerCase() && matchesChatDecision(item, offer))).map(offer => {
+    const agentOffers = chat?.offers ?? offersByAgent[agent.id] ?? [];
+    const summariesByRef = new Map<string, Map<string, string>>();
+    const duplicateSummaryRefs = new Set<string>();
+    for (const o of agentOffers) {
+      if (!o.sourceRef) continue;
+      let byId = summariesByRef.get(o.sourceRef);
+      if (!byId) {
+        byId = new Map<string, string>();
+        summariesByRef.set(o.sourceRef, byId);
+      }
+      if (byId.has(o.id)) continue;
+      const sum = o.summary.replace(/\s+/g, " ").trim().toLowerCase();
+      if (sum) {
+        for (const other of byId.values()) {
+          if (other === sum) {
+            duplicateSummaryRefs.add(o.sourceRef);
+            break;
+          }
+        }
+      }
+      byId.set(o.id, sum);
+    }
+    return agentOffers.filter(offer => !offer.answered &&
+      !logDecisions?.some(item => item.squad.toLowerCase() === view.team.id.toLowerCase() && matchesChatDecision(
+        item,
+        offer,
+        offer.sourceRef ? {
+          ambiguousSourceRef: (summariesByRef.get(offer.sourceRef)?.size ?? 0) > 1,
+          duplicateSummary: duplicateSummaryRefs.has(offer.sourceRef),
+        } : undefined,
+      ))).map(offer => {
       const ts = Date.parse(messageSource(offer.sourceRef)?.timestamp ?? "");
       const since = Number.isFinite(ts) ? ts : null;
       const item: AttentionItem = { id: agent.id, agent, who: "Overlord", kind: "label", reason: offer.summary };

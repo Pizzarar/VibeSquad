@@ -326,17 +326,61 @@ export async function applyLabelsOptimistic(
 }
 
 
+const normAskText = (s: string | undefined): string =>
+  typeof s === "string" ? s.replace(/\s+/g, " ").trim().toLowerCase() : "";
+
+function sourceRefAmbiguity(offers: readonly { id: string; sourceRef?: string; summary?: string }[]) {
+  const summariesByRef = new Map<string, Map<string, string>>();
+  const duplicateSummary = new Set<string>();
+  for (const offer of offers) {
+    if (!offer.sourceRef) continue;
+    let byId = summariesByRef.get(offer.sourceRef);
+    if (!byId) {
+      byId = new Map<string, string>();
+      summariesByRef.set(offer.sourceRef, byId);
+    }
+    if (byId.has(offer.id)) continue;
+    const sum = normAskText(offer.summary);
+    if (sum) {
+      for (const other of byId.values()) {
+        if (other === sum) {
+          duplicateSummary.add(offer.sourceRef);
+          break;
+        }
+      }
+    }
+    byId.set(offer.id, sum);
+  }
+  const shared = new Set<string>();
+  for (const [ref, byId] of summariesByRef) {
+    if (byId.size > 1) shared.add(ref);
+  }
+  return { shared, duplicateSummary };
+}
+
 /** A chat offer and a Decision Desk row can point to the same ask. */
 export function matchesChatDecision(
-  item: { id: string; decisionId?: string; sourceIds?: readonly string[]; sourceRef?: string; squad?: string },
-  offer: { id: string; sourceRef?: string },
+  item: { id: string; decisionId?: string; sourceIds?: readonly string[]; sourceRef?: string; squad?: string; ask?: string; rawText?: string },
+  offer: { id: string; sourceRef?: string; summary?: string },
+  opts?: { ambiguousSourceRef?: boolean; duplicateSummary?: boolean },
 ): boolean {
   const parsed = parseScopedChatAskId(offer.id);
   if (parsed.scope && item.squad && item.squad.toLowerCase() !== parsed.scope) return false;
   const base = parsed.baseId !== offer.id ? parsed.baseId : null;
-  return item.id === offer.id || item.decisionId === offer.id || Boolean(item.sourceIds?.includes(offer.id)) ||
-    Boolean(base && (item.id === base || item.decisionId === base || item.sourceIds?.includes(base))) ||
-    Boolean(offer.sourceRef && item.sourceRef === offer.sourceRef);
+  if (
+    item.id === offer.id || item.decisionId === offer.id || Boolean(item.sourceIds?.includes(offer.id)) ||
+    Boolean(base && (item.id === base || item.decisionId === base || item.sourceIds?.includes(base)))
+  ) {
+    return true;
+  }
+  if (!offer.sourceRef || item.sourceRef !== offer.sourceRef) return false;
+  if (!opts?.ambiguousSourceRef) return true;
+  if (opts.duplicateSummary) return false;
+  const offerSummary = normAskText(offer.summary);
+  if (!offerSummary) return false;
+  const itemAsk = normAskText(item.ask);
+  const itemRaw = normAskText(item.rawText);
+  return (itemAsk.length > 0 && itemAsk === offerSummary) || (itemRaw.length > 0 && itemRaw === offerSummary);
 }
 
 
@@ -347,5 +391,9 @@ export function withoutChatDecisionMirrors<T extends Parameters<typeof matchesCh
   offers: readonly Parameters<typeof matchesChatDecision>[1][],
 ): T[] {
   const project = projectId?.toLowerCase();
-  return items.filter(item => item.squad.toLowerCase() !== project || !offers.some(offer => matchesChatDecision(item, offer)));
+  const ambig = sourceRefAmbiguity(offers);
+  return items.filter(item => item.squad.toLowerCase() !== project || !offers.some(offer => matchesChatDecision(item, offer, offer.sourceRef ? {
+    ambiguousSourceRef: ambig.shared.has(offer.sourceRef),
+    duplicateSummary: ambig.duplicateSummary.has(offer.sourceRef),
+  } : undefined)));
 }

@@ -165,3 +165,79 @@ test("loadTeamLogs: fetches first even with demoFallback, falls back on initial 
     cleanup();
   }
 });
+
+test("item 2: closing one logged ask in a multi-ask message never hides an unanswered sibling", async () => {
+  const { mod, cleanup } = await loadClosedMirrors();
+  try {
+    const seen = new Map();
+    const refShared = "message:rn-worker-alpha/2026-12-23T10:00:00.000Z";
+
+    // Pre-closed log entry for A only (message also contains unanswered ask B).
+    const closedLog = mod.computeClosedMirrorRefs({
+      decisionsKnown: true,
+      openItems: [],
+      seenByProject: seen,
+      logsByTeam: {
+        alpha: [{ type: "needs-you", refs: [refShared], summary: "Ship A?" }],
+      },
+    });
+    assert.equal(
+      mod.isClosedMirrorRef(closedLog, "alpha", refShared, { summary: "Ship B?", ambiguous: true }),
+      false,
+      "unanswered sibling B must stay visible when only A is logged and closed",
+    );
+    assert.equal(
+      mod.isClosedMirrorRef(closedLog, "alpha", refShared, { summary: "Ship A?", ambiguous: true }),
+      true,
+      "logged ask A with matching unique summary is closed",
+    );
+    assert.equal(
+      mod.isClosedMirrorRef(closedLog, "alpha", refShared, { summary: "Ship A?", ambiguous: true, duplicateSummary: true }),
+      false,
+      "duplicate summaries in the same message are ambiguous and must stay visible",
+    );
+
+    // Log entry with no text at all is ambiguous for a multi-ask message: keep both visible.
+    const seenNoText = new Map();
+    const closedNoText = mod.computeClosedMirrorRefs({
+      decisionsKnown: true,
+      openItems: [],
+      seenByProject: seenNoText,
+      logsByTeam: {
+        alpha: [{ type: "needs-you", refs: [refShared] }],
+      },
+    });
+    assert.equal(
+      mod.isClosedMirrorRef(closedNoText, "alpha", refShared, { summary: "Ship B?", ambiguous: true }),
+      false,
+      "ambiguous closed log without text must not hide B",
+    );
+
+    // Seen-then-closed mirror for A with ask text must not hide B once A closes.
+    const seenSession = new Map();
+    mod.computeClosedMirrorRefs({
+      decisionsKnown: true,
+      openItems: [{ squad: "alpha", sourceRef: refShared, ask: "Ship A?" }],
+      seenByProject: seenSession,
+      logsByTeam: {},
+    });
+    const closedAfterSession = mod.computeClosedMirrorRefs({
+      decisionsKnown: true,
+      openItems: [],
+      seenByProject: seenSession,
+      logsByTeam: {},
+    });
+    assert.equal(
+      mod.isClosedMirrorRef(closedAfterSession, "alpha", refShared, { summary: "Ship B?", ambiguous: true }),
+      false,
+      "seen-then-closed ask A must not hide sibling B",
+    );
+    assert.equal(
+      mod.isClosedMirrorRef(closedAfterSession, "alpha", refShared, { summary: "Ship A?", ambiguous: true }),
+      true,
+      "seen-then-closed ask A itself stays closed",
+    );
+  } finally {
+    cleanup();
+  }
+});

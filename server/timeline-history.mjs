@@ -251,8 +251,9 @@ async function loadMergesByUnit(repoDir, gitLogFn) {
       // Try fallback ref.
     }
   }
+  if (!loaded) return null;
   const byUnit = new Map();
-  if (!loaded || typeof stdout !== "string" || !stdout) return byUnit;
+  if (typeof stdout !== "string" || !stdout) return byUnit;
   for (const rawLine of stdout.split("\n")) {
     if (!rawLine) continue;
     const parts = rawLine.split("\0");
@@ -656,6 +657,7 @@ export async function scanTimelineHistory(opts = {}) {
   const mergesPromise = loadMergesByUnit(scope.repoDir, opts.gitLogFn);
   const records = await getDirRecords(scope.agentsDir, cache, now, maxAgeMs, opts);
   const mergesByUnit = await mergesPromise;
+  if (mergesByUnit === null) return null;
   const units = aggregateUnits(records, scope, mergesByUnit);
   const generatedAt = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
   return { generatedAt, units };
