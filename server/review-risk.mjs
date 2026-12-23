@@ -1,6 +1,6 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, isCleanMerge, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
+import { defaultGit, isCleanMerge, isNoopMerge, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 
@@ -163,8 +163,10 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
   // idea-3392: a clean merge (tree == git's own merge of its parents) adds no hand-written change, so it needs no writer
   // run and names no writer: a lead's batch `merge --no-ff` of reviewed units. Writers still come from the non-merge
   // commits. A resolved, edited or octopus merge, or any git error, stays in the check (fail closed).
+  // idea-3572: a no-op merge (tree == one of its parents, e.g. `merge -s ours`) likewise adds no content of its own;
+  // its content is explained by the parent commits, which remain in the evidence check.
   const commits = [];
-  for (const c of all) if (!c.isMerge || !await isCleanMerge(cwd, c.sha)) commits.push(c);
+  for (const c of all) if (!c.isMerge || !(await isCleanMerge(cwd, c.sha) || await isNoopMerge(cwd, c.sha))) commits.push(c);
   // idea-2840: writer runs are matched by their worktree's git branch and by where the commits were made, not only by the
   // worktree's name (w2-2-a committed to onechat-w2-2-a).
   const worktrees = await loadRunWorktrees(cwd, agents);

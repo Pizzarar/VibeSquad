@@ -724,6 +724,22 @@ export async function isCleanMerge(cwd, sha, git = defaultGit) {
   return !!want && OID_RE.test(want) && got === want;
 }
 
+/**
+ * idea-3572: true only when `sha` is a merge commit whose tree equals one of its parents (e.g. `git merge -s ours` or
+ * a merge that took one parent verbatim): it adds no tree content of its own, so its content is explained by the parent
+ * commits (which remain in the evidence check). Any real resolution, edit, non-merge, bad id or git error returns false
+ * (fail closed).
+ */
+export async function isNoopMerge(cwd, sha, git = defaultGit) {
+  if (!OID_RE.test(String(sha))) return false;
+  const parents = (await git(cwd, ["rev-list", "--parents", "-n", "1", sha]))?.trim().split(/\s+/);
+  if (!parents || parents[0] !== sha || parents.length < 3 || !parents.every(p => OID_RE.test(p))) return false;
+  const rawTrees = await Promise.all(parents.map(p => git(cwd, ["rev-parse", "--verify", "--quiet", `${p}^{tree}`])));
+  const trees = rawTrees.map(t => t?.trim() ?? "");
+  if (!trees.every(t => OID_RE.test(t))) return false;
+  return trees.slice(1).some(parentTree => parentTree === trees[0]);
+}
+
 export async function reviewFork(cwd, tip, git = defaultGit) {
   return (await reviewForkScope(cwd, tip, git)).base;
 }
