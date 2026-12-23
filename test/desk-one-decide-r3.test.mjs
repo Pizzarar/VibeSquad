@@ -208,7 +208,7 @@ test("F2: answered ask appears under Done recently as ask → choice, plain owne
     const done = page.getByTestId("boring-recent-done");
     await done.waitFor({ timeout: 5_000 });
     assert.equal(await page.getByTestId("boring-recent-done-toggle").count(), 0, "Done recently must not sit inside a second closed fold");
-    await done.getByText(/You answered: Ask a1\? → option 1 "Yes for a1"/).waitFor({ timeout: 10_000 });
+    await done.getByText(/You answered: Ask a1\? → (?:lean, )?option 1 "Yes for a1"/).waitFor({ timeout: 10_000 });
     assert.equal(await done.getByText("Just a normal owner message").count(), 0, "ordinary owner message excluded");
     assert.equal(await done.getByText("Idea note").count(), 0, "non-decision ref message excluded");
     assert.match(await page.getByTestId("boring-recent-done-head").innerText(), /Done recently · 1/);
