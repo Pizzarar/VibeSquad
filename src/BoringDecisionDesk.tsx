@@ -4877,6 +4877,14 @@ export function BoringDecisionDesk({
     </section>
   );
 
+  // Mock: the note shares the heading line, so a held row and its open confirmation fit the column.
+  const heldWorkNote = (
+    <p className={useMockLayout ? "bdd-mock-q-note" : "boring-decision-section-meta"} data-testid="decide-held-work-note">
+      {renderHeldResume
+        ? useMockLayout ? "Not counted above" : "Not counted above · resume to let this work run again."
+        : useMockLayout ? "Not counted above · open the lane to resume" : "Not counted above · open the lane to resume this work."}
+    </p>
+  );
   const heldWorkSection = (
     <section ref={heldSectionRef} className={useMockLayout ? "bdd-mock-q-group bdd-mock-work-group" : "boring-decision-offscreen"} data-testid="decide-held-work" aria-label="On hold">
       <div className={useMockLayout ? "bdd-mock-q-heading-row" : "boring-decision-section-head"}>
@@ -4884,12 +4892,9 @@ export function BoringDecisionDesk({
         <span className={useMockLayout ? "bdd-mock-q-num mock-px" : "boring-decision-section-meta"} data-testid="decide-held-work-count">
           {heldWorkUnknown ? (visibleHeldWork.length ? `last known ${visibleHeldWork.length}` : "— unknown") : visibleHeldWork.length}
         </span>
+        {useMockLayout && heldWorkNote}
       </div>
-      <p className={useMockLayout ? "bdd-mock-q-note" : "boring-decision-section-meta"} data-testid="decide-held-work-note">
-        {renderHeldResume
-          ? useMockLayout ? "Not counted above" : "Not counted above · resume to let this work run again."
-          : useMockLayout ? "Not counted above · open the lane to resume" : "Not counted above · open the lane to resume this work."}
-      </p>
+      {!useMockLayout && heldWorkNote}
       {visibleHeldWork.length > 0 ? (
         <>
           <div className={useMockLayout ? "bdd-mock-sublist" : "boring-decision-offscreen-list"}>
@@ -5077,6 +5082,9 @@ export function BoringDecisionDesk({
     const heading = from.closest(".bdd-mock-queue")?.querySelector<HTMLElement>(`[data-testid="${testId}"] h2`);
     if (!heading) return;
     heading.tabIndex = -1;
+    // The pinned line wraps when the column is narrow; the heading must land below all of it.
+    const pinned = from.closest<HTMLElement>(".bdd-mock-jumps")?.offsetHeight;
+    if (pinned) heading.style.scrollMarginTop = `${pinned + 10}px`;
     heading.focus({ preventScroll: true });
     heading.scrollIntoView?.({ block: "start" });
   };

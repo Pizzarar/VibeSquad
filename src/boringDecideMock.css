@@ -317,9 +317,10 @@ html[data-skin="final-mock"] .bdd-mock-work-row.is-flash {
   background: color-mix(in srgb, var(--cyan) 14%, var(--panel));
 }
 
-html[data-skin="final-mock"] .bdd-mock-row-main {
+html[data-skin="final-mock"] .bdd-mock-list-row .bdd-mock-row-main {
   flex: 1 1 0;
   display: flex;
+  flex-direction: row;
   align-items: center;
   gap: 10px;
   min-width: 0;
@@ -377,6 +378,7 @@ html[data-skin="final-mock"] .bdd-mock-work-row > .bdd-mock-work-actions:has(.sh
 
 html[data-skin="final-mock"] .bdd-mock-work-row .boring-decision-offscreen-main,
 html[data-skin="final-mock"] .bdd-mock-list-row .boring-decision-offscreen-main {
+  gap: 0;
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
@@ -384,9 +386,14 @@ html[data-skin="final-mock"] .bdd-mock-list-row .boring-decision-offscreen-main 
 
 html[data-skin="final-mock"] .bdd-mock-work-row .boring-decision-ask,
 html[data-skin="final-mock"] .bdd-mock-work-row .boring-decision-decides {
-  margin: 2px 0 0;
+  margin: 0;
   overflow-wrap: anywhere;
   min-width: 0;
+}
+
+/* These rows are not buttons; only the control inside them is, so no hover stripe. */
+html[data-skin="final-mock"] .bdd-mock-work-row:hover:not(.is-flash) {
+  background: transparent;
 }
 
 html[data-skin="final-mock"] .bdd-mock-work-actions .shell-v2-hold {
@@ -398,6 +405,11 @@ html[data-skin="final-mock"] .bdd-mock-work-actions .shell-v2-hold {
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
+}
+
+/* The group heading already says On hold, and Resume names itself. */
+html[data-skin="final-mock"] .bdd-mock-work-actions .shell-v2-hold-title {
+  display: none;
 }
 
 html[data-skin="final-mock"] .bdd-mock-work-actions .shell-v2-hold-button {
@@ -557,14 +569,15 @@ html[data-skin="final-mock"] .bdd-mock-jumps {
   display: flex;
   flex-wrap: wrap;
   margin: -14px 0 -8px;
-  padding: 4px 6px;
+  padding: 4px 9px;
   background: var(--bg);
 }
 
 html[data-skin="final-mock"] .bdd-mock-jumps .mock-t {
+  gap: 5px;
   height: 26px;
   min-height: 26px;
-  padding: 0 7px;
+  padding: 0 5px;
   font-size: 13px;
   font-weight: 600;
   color: var(--mock-body);
@@ -575,6 +588,10 @@ html[data-skin="final-mock"] .bdd-mock-jumps .mock-t:hover,
 html[data-skin="final-mock"] .bdd-mock-jumps .mock-t:focus-visible {
   background: var(--violet);
   color: var(--mock-ink);
+}
+
+html[data-skin="final-mock"] .bdd-mock-jump-n {
+  font-weight: 400;
 }
 
 html[data-skin="final-mock"] .bdd-mock-q-heading:focus-visible {
