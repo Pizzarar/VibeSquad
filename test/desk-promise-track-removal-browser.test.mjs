@@ -17,10 +17,12 @@ const AGENTS = [
   { ...base, id: "rn-overlord", title: "Overlord", status: "idle", labels: lab("hub", "lead") },
   { ...base, id: "rn-desklead", title: "Desk lead", status: "idle", labels: lab("desk", "lead") },
   { ...base, id: "rn-run1", title: "Desk1 · quiet-fold-rule", status: "running", labels: lab("desk", "worker", { job: "quiet-fold-rule" }) },
+  { ...base, id: "rn-run2", title: "Desk2 · tile-sizing", status: "running", labels: lab("desk", "worker", { job: "tile-sizing" }) },
 ];
 const teams = [{ id: "vibesquad", name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "desk", name: "Desk Redesign" }, { id: "art", name: "Art direction" }] }];
 const WORK = [
   { workId: "w-quiet", project: "vibesquad", lane: "desk", state: "active", nextAction: "quiet-fold-rule", dispatch: { attempts: [{ agentId: "rn-run1" }] } },
+  { workId: "w-tile", project: "vibesquad", lane: "desk", state: "active", nextAction: "tile-sizing", dispatch: { attempts: [{ agentId: "rn-run2" }] } },
   { workId: "w-palette", project: "vibesquad", lane: "art", state: "queued", nextAction: "Palette swap" },
 ];
 const LANE_NEXT = { "vibesquad/desk": [{ id: "unit-a", goal: "Coming tile list with a fairly long goal so the name has to share the row", status: "todo" }] };
@@ -47,6 +49,8 @@ async function visit(t, { width = 1440, height = 900, theme = "dark", url = "/?t
         }],
         ["**/api/teams", r => r.fulfill({ json: { teams, folders: [] } })],
         [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
+        // App-wide startup push-events sync (notifications.tsx), not this feature: stubbed, never reaches a server.
+        ["**/__vibesquad/settings", r => r.request().method() === "POST" ? r.fulfill({ json: { ok: true } }) : r.fallback()],
         ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
         ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
         ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
@@ -84,6 +88,7 @@ const gridLayout = page => page.getByTestId("shell-v2-cockpit-grid").evaluate(gr
   const s = getComputedStyle(grid);
   return {
     template: s.gridTemplateColumns,
+    grid: grid.clientWidth,
     content: grid.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight),
     children: [...grid.children].map(node => ({ name: node.className, ...box(node) })),
     overflow: grid.scrollWidth > grid.clientWidth + 1,
@@ -117,25 +122,28 @@ test("no Promise track column in any v2 layout (Home, Build, a station, Timeline
           assert.equal(l.template.trim().split(/\s+/).length, 2, `${station} ${width}: two columns (${l.template})`);
         } else {
           assert.deepEqual(names, ["shell-v2-rail-slot", "shell-v2-cockpit-center", "shell-v2-splitter shell-v2-chat-splitter", "shell-v2-right-stack"], `${station} ${width}`);
-          const [rail, center, splitter, chat] = l.children;
+          const [, center, , chat] = l.children;
+          // The splitter's box is 24px (12px track, margin-inline -6px over both gaps), so the column sizes come from the template.
+          const [railCol, , splitCol] = l.template.trim().split(/\s+/).map(parseFloat);
           // The workspace takes everything but rail, splitter and chat: the old track's width (plus its splitter and gaps) went to it.
-          const rest = l.content - rail.width - splitter.width - chat.width - 3 * 6;
+          const rest = l.content - railCol - splitCol - chat.width - 3 * 6;
           assert.ok(Math.abs(center.width - rest) <= 2, `${station} ${width}: center ${center.width} vs rest ${rest}`);
           // Before 12-22 a station also held a 218..304px track (16% of the grid), its 12px splitter and two more 6px gaps.
           const oldTrack = Math.min(304, Math.max(218, Math.round(l.content * 0.16)));
           t.diagnostic(`${station} ${width}: center ${Math.round(center.width)}px, chat ${Math.round(chat.width)}px (was a ${oldTrack}px track + 24px)`);
-          assert.ok(center.width >= l.content - rail.width - splitter.width - chat.width - 3 * 6 - 2 && center.width > 0.5 * l.content,
+          assert.ok(center.width > 0.5 * l.content,
             `${station} ${width}: center ${center.width} is the widest column`);
           // Chat about a quarter of the cockpit, never wider than the workspace.
           assert.ok(chat.width <= center.width, `${station} ${width}: chat ${chat.width} <= center ${center.width}`);
-          assert.ok(Math.abs(chat.width - Math.max(260, Math.round(l.content * 0.25))) <= 2, `${station} ${width}: chat ${chat.width} is 25% of ${l.content}`);
+          assert.ok(Math.abs(chat.width - Math.max(260, Math.round(l.grid * 0.25))) <= 2, `${station} ${width}: chat ${chat.width} is 25% of the ${l.grid}px grid`);
           for (let i = 1; i < l.children.length; i++) assert.ok(l.children[i].left - l.children[i - 1].right <= 7, `${station} ${width}: no gap before ${l.children[i].name}`);
         }
       }
       await page.setViewportSize({ width: 1440, height: 900 });
     }
     await page.goto(new URL("/?", page.url()).href);
-    await page.getByTestId("boring-home-view").waitFor();
+    // v2 Home: the workspace holds the station, so boring-home-view is in the DOM at 0x0; the header is what shows.
+    await page.getByTestId("boring-home-view").waitFor({ state: "attached" });
     await noTrack("Home");
     for (const width of [1024, 1440, 1920]) {
       await page.setViewportSize({ width, height: 900 });
@@ -247,5 +255,51 @@ test("a card picked on the Timeline becomes the cockpit's selected card (Hold ca
     const other = page.locator('[data-timeline-card="work:w-quiet"]').first();
     await other.click();
     await page.waitForFunction(() => /quiet-fold-rule/.test(document.querySelector('[data-testid="shell-v2-hold-card"]')?.getAttribute("aria-label") ?? ""));
+  });
+});
+
+test("picking a Features row backed by scheduled work makes it the Hold card target; the Card button shows its name", { skip, timeout: 90_000 }, async t => {
+  await visit(t, {}, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    await fx.waitFor();
+    await fx.locator('.fx-row[data-feature="work:w-tile"]').waitFor();
+    // Hold card lives in the cockpit's Navigate menu. The cockpit picks a card by itself; find which, then pick the other one.
+    const menu = page.locator(".shell-v2-cockpit-menu > summary");
+    const name = page.getByTestId("shell-v2-hold-card-name");
+    await menu.click();
+    await name.waitFor();
+    const before = await name.innerText();
+    const target = /tile-sizing/.test(before) ? { key: "work:w-quiet", label: /quiet-fold-rule/ } : { key: "work:w-tile", label: /tile-sizing/ };
+    assert.doesNotMatch(before, target.label, `before the pick the card is not ${target.key} (${before})`);
+    await menu.click();
+    await fx.locator(`.fx-row[data-feature="${target.key}"] .fx-name`).click();
+    await menu.click();
+    await page.waitForFunction(re => new RegExp(re).test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), target.label.source);
+    const holdCard = page.getByTestId("shell-v2-hold-card");
+    assert.equal(await holdCard.isDisabled(), false);
+    assert.match(await holdCard.getAttribute("aria-label"), target.label);
+  });
+});
+
+test("after a Features pick, Navigate → Home shows the picked card and Open lane opens its lane", { skip, timeout: 90_000 }, async t => {
+  await visit(t, {}, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    await fx.waitFor();
+    const menu = page.locator(".shell-v2-cockpit-menu > summary");
+    await menu.click();
+    await page.getByTestId("shell-v2-hold-card-name").waitFor();
+    const auto = await page.getByTestId("shell-v2-hold-card-name").innerText();
+    const target = /tile-sizing/.test(auto) ? { key: "work:w-quiet", label: "quiet-fold-rule" } : { key: "work:w-tile", label: "tile-sizing" };
+    await menu.click();
+    await fx.locator(`.fx-row[data-feature="${target.key}"] .fx-name`).click();
+    await menu.click();
+    await page.waitForFunction(l => (document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? "").includes(l), target.label);
+    await page.locator(".shell-v2-cockpit-menu").getByRole("button", { name: "Home", exact: true }).click();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "home");
+    // Home keeps the picked card: the header names it and Open lane opens its lane.
+    await page.waitForFunction(l => (document.querySelector('[data-testid="shell-v2-selection"]')?.textContent ?? "").startsWith(`Card: ${l}`), target.label);
+    assert.match(await page.getByTestId("shell-v2-selection").innerText(), /Desk Redesign/);
+    await page.getByTestId("shell-v2-open-card-lane").click();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("agent") === "rn-desklead");
   });
 });
