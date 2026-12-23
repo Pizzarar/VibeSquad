@@ -50,11 +50,16 @@ function nextRoundDocChars(room: Room): number {
     .reduce((total, doc) => total + (doc.pinned || doc.sentInRound == null ? doc.chars : 0), 0);
 }
 
+const filedSlates = new Map<string, { title: string; slate: string; decisionId: string }>();
+
 /**
  * File a safe pointer decision card on Decide via the existing POST /__vibesquad/vs-log route.
  * Never embeds raw untrusted Slate markdown/fences into the decision card; links back to the room.
  */
 async function fileSlateToDecide(squad: string, room: Room): Promise<string | undefined> {
+  // The same unchanged Slate reopens its card instead of filing a second one.
+  const filed = filedSlates.get(room.id);
+  if (filed && filed.slate === room.slate && filed.title === room.title) return filed.decisionId;
   const safeTitle = normSingleLine(room.title || "Conference", 180) || "Conference";
   const summary = normSingleLine(`Review Conference Slate: ${safeTitle}`, 240);
   const decides = "Design direction from this Conference room Slate (no build or team decisions).";
@@ -75,7 +80,9 @@ async function fileSlateToDecide(squad: string, room: Room): Promise<string | un
   });
   const data = await response.json().catch(() => ({})) as { ok?: boolean; error?: string; decisionId?: string };
   if (!response.ok || !data.ok) throw new Error(data.error || `Could not file to Decide (${response.status})`);
-  return typeof data.decisionId === "string" ? data.decisionId : undefined;
+  if (typeof data.decisionId !== "string") return undefined;
+  filedSlates.set(room.id, { title: room.title, slate: room.slate, decisionId: data.decisionId });
+  return data.decisionId;
 }
 
 export function ConferenceRoom({ squad, squads, roomId, onSquad, onExit }: {
@@ -291,7 +298,7 @@ function ReplySummary({ reply, mock }: { reply: Reply; mock?: boolean }) {
   );
 }
 
-function ReplyCard({ reply, open, onToggle, mock }: { reply: Reply; open: boolean; onToggle: () => void; mock?: boolean }) {
+function ReplyCard({ reply, open, onToggle, mock, roundNumber }: { reply: Reply; open: boolean; onToggle: () => void; mock?: boolean; roundNumber?: number }) {
   const id = useId();
   const header = useRef<HTMLButtonElement>(null);
 
@@ -309,7 +316,7 @@ function ReplyCard({ reply, open, onToggle, mock }: { reply: Reply; open: boolea
   if (mock) {
     return (
       <article className="conf-reply conf-mock-reply" data-testid="conf-reply" data-model={reply.seat.model}>
-        <button type="button" className="conf-reply-head mock-row conf-mock-reply-row" ref={header} aria-expanded={open} aria-controls={id} onClick={onToggle} data-relay-card>
+        <button type="button" className="conf-reply-head mock-row conf-mock-reply-row" ref={header} aria-expanded={open} aria-controls={id} onClick={onToggle} data-relay-card data-tag={`${reply.seat.label}, round ${roundNumber} reply`}>
           <ReplySummary reply={reply} mock />
           <span className="conf-mock-reply-act">{open ? "Hide ▾" : "Read ▸"}</span>
         </button>
@@ -366,6 +373,33 @@ function Thinking({ startedAt }: { startedAt: string }) {
   </span>;
 }
 
+const boldParts = (text: string) => text.split(/(\*\*[^*\n]+\*\*)/g).map((part, i) =>
+  /^\*\*[^*\n]+\*\*$/.test(part) ? <strong key={i}>{part.slice(2, -2)}</strong> : part);
+
+/** The owner's pitch as typed: "1." lines become a numbered list, **bold** is bold, everything else stays literal text. */
+function OwnerPitchText({ text }: { text: string }) {
+  const blocks: ({ items: { value: number; text: string }[] } | { lines: string[] })[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const item = /^\s{0,3}(\d{1,4})[.)]\s+(\S.*)$/.exec(line);
+    const last = blocks.at(-1);
+    if (item) {
+      const entry = { value: Number(item[1]), text: item[2] };
+      if (last && "items" in last) last.items.push(entry);
+      else blocks.push({ items: [entry] });
+    } else if (last && "lines" in last) last.lines.push(line);
+    else blocks.push({ lines: [line] });
+  }
+  return (
+    <div className="conf-mock-owner-text">
+      {blocks.map((block, i) => {
+        if ("items" in block) return <ol key={i}>{block.items.map((item, j) => <li key={j} value={item.value}>{boldParts(item.text)}</li>)}</ol>;
+        const body = block.lines.join("\n").replace(/^(?:[ \t]*\n)+|\s+$/g, "");
+        return body.trim() ? <p key={i}>{boldParts(body)}</p> : null;
+      })}
+    </div>
+  );
+}
+
 function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat, mock }: {
   roomId: string; round: Round; number: number; current: boolean; thinking?: Seat;
   openSeat?: number; onSeat: (seatIndex: number | undefined) => void; mock?: boolean;
@@ -384,7 +418,7 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat,
   if (mock) {
     return (
       <section className="conf-mock-round" aria-label={`Round ${number}`} data-testid="conf-round">
-        <button type="button" className="conf-round-head conf-mock-round-head" aria-expanded={open} aria-controls={id}
+        <button type="button" className="conf-round-head conf-mock-round-head" data-tag={`Round ${number}`} aria-expanded={open} aria-controls={id}
           aria-disabled={relaying || undefined} onClick={toggleRound}>
           <span className="mock-px conf-mock-round-title">Round {number}</span>
           <span className="mock-rule" aria-hidden="true" />
@@ -394,13 +428,13 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat,
           {open && (
             <article className="conf-mock-owner-pitch">
               <p className="conf-mock-owner-label"><span className="mock-px">Owner</span></p>
-              <p className="conf-mock-owner-text">{round.owner}</p>
+              <OwnerPitchText text={round.owner} />
               {!!round.images?.length && <ImageStrip roomId={roomId} images={round.images} testId="conf-round-image" />}
             </article>
           )}
           <div className="conf-mock-replies">
             {round.replies.map(reply => open ? (
-              <ReplyCard key={reply.seatIndex} reply={reply} open={openSeat === reply.seatIndex} mock
+              <ReplyCard key={reply.seatIndex} reply={reply} open={openSeat === reply.seatIndex} mock roundNumber={number}
                 onToggle={() => onSeat(openSeat === reply.seatIndex ? undefined : reply.seatIndex)} />
             ) : (
               <div className="conf-reply-preview conf-mock-reply-row" key={reply.seatIndex}><ReplySummary reply={reply} mock /></div>
@@ -610,6 +644,7 @@ export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked
   const [message, setMessage] = useDraft(conferenceDraftKey(roomId));
   const [dragOver, setDragOver] = useState(false);
   const imagePicker = useRef<HTMLInputElement>(null);
+  const pitchBox = useRef<HTMLTextAreaElement>(null);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const latestMessage = useRef(message);
   latestMessage.current = message;
@@ -642,7 +677,7 @@ export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked
   }
 
   const pitchTextarea = (
-    <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={mock ? 2 : 3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
+    <textarea ref={pitchBox} aria-label="Pitch" placeholder="Pitch to the room…" rows={mock ? 2 : 3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
       onChange={e => {
         const next = e.target.value;
         markDraftTouched(conferenceDraftKey(roomId));
@@ -666,7 +701,14 @@ export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked
           {pitchTextarea}
           <div className="conf-mock-composer-btns">
             <button type="button" className="conf-add-image mock-t" disabled={locked || imgBusy || imagesFull || !lineup.length} onClick={() => imagePicker.current?.click()}>Add image</button>
-            <button className="conf-primary mock-b1" disabled={locked || imgBusy || !lineup.length || !message.trim()}>Pitch to Conference</button>
+            {/* With an empty box the button only puts the cursor in it; nothing is sent. */}
+            <button className="conf-primary mock-b1" disabled={locked || imgBusy || !lineup.length}
+              title={!lineup.length ? "Seat a model first" : message.trim() ? undefined : "Write your pitch first"}
+              onClick={event => {
+                if (message.trim()) return;
+                event.preventDefault();
+                pitchBox.current?.focus();
+              }}>Pitch to Conference</button>
           </div>
         </div>
       ) : pitchTextarea}
@@ -1076,7 +1118,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     try {
       const decisionId = await fileSlateToDecide(squad, room);
       openDecideAt(decisionId);
-      setActionNotice({ text: "Filed Slate pointer on Decide." });
+      setActionNotice({ text: "The Slate is on Decide." });
     } catch (err) {
       const msg = errorText(err);
       setSlateError(msg);
@@ -1265,7 +1307,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                       data-testid="conf-lineup-seat" data-model={seat.model} draggable={!locked}
                       onDragOver={acceptDrop} onDrop={event => drop(event, i)}
                       onDragStart={e => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData(lineupDrag, String(i)); }}>
-                      <button type="button" className="conf-mock-seat-card" onClick={() => setSelectedSeat(i)} aria-pressed={isSelected}>
+                      <button type="button" className="conf-mock-seat-card" data-tag={`Seat ${i + 1}, ${seat.label}`} onClick={() => setSelectedSeat(i)} aria-pressed={isSelected}>
                         <span className="conf-mock-sun">
                           <GuestFace family={seat.family} size={128} />
                         </span>
@@ -1294,7 +1336,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
 
             <section className="conf-slate conf-mock-slate" ref={slatePanel} aria-label="Room Slate">
               <div className="conf-mock-slate-bar">
-                <button type="button" className="mock-row conf-mock-slate-head" aria-expanded={slateOpen} aria-controls={slateId}
+                <button type="button" className="mock-row conf-mock-slate-head" aria-expanded={slateOpen} aria-controls={slateId} data-tag={`Slate${slateSummary.title ? `: ${slateSummary.title}` : ""}`}
                   onClick={() => setSlateOpen(o => !o)}>
                   <span className="mock-px">Slate</span>
                   <span className="conf-mock-slate-title">{room.slateFlagged ? "Finalizer warning" : (slateSummary.title || "No Slate yet")}</span>
@@ -1360,7 +1402,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   onAddImages={files => void addImages(files)} onRemoveImage={image => void removeImage(image)} />
               </div>
               <p className="conf-mock-token-note" data-testid="conf-mock-token-note">
-                <span>Next round: about {nextTokEstimate} tokens across {lineup.length} {lineup.length === 1 ? "seat" : "seats"}</span>
+                <span>Next round: {lineup.length} {lineup.length === 1 ? "seat" : "seats"}{nextChars > 0 && lineup.length > 0 ? `, context docs add about ${nextTokEstimate} tokens` : ""}</span>
                 {latestTotals && latestTotals.replies > 0 && (
                   <span className="conf-mock-total-note">
                     {latestTotals.tokens.toLocaleString()} tokens used{roomCostText ? ` · ${roomCostText}` : ""}
