@@ -1604,7 +1604,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         {wrapWorkspace(<>
         {!opening && homeView && (
           <div className="boring-dashboard-wrap">
-            <BoringHome inWorkspace={workspace} decisions={decisionScope.portfolioItems} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
+            <BoringHome inWorkspace={workspace} decisions={decisionScope.portfolioItems} decideCount={decideCount} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
               onNewProject={ownerCanEdit ? onNewSquad : undefined} projectModel={boringSidebarModel} onOpenLane={openHomeLane}
               onOpenAttention={() => { setDecisionProject(null); setMode("decisions"); }}
               onOpenMain={v => pickCore("_riffbot", boringSidebarModel(v, now).core.riffbot.agentId, v.team.id)}

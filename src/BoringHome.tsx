@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "
 import type { DecisionItem } from "./BoringDecisionDesk";
 import { NEEDS_YOU_VISIBLE, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import { openDecideAt } from "./decideLink";
+import { computeDecideCounts, formatDecideCount } from "./decideCounts";
 import {
   buildHomePortfolio, readTryHistory, recordTryVisit,
   rememberUndatedResults, saveTryHistory, type HomeTryRow,
@@ -25,6 +26,7 @@ type Props = {
   owner: string;
   inWorkspace?: boolean;
   decisions: DecisionItem[];
+  decideCount?: number | null;
   attention: NeedsYouRow[];
   onOpenAttentionRow: (row: NeedsYouRow) => void;
   views: TeamView[];
@@ -44,7 +46,7 @@ export const HOME_TRY_VISIBLE = 5;
 export const HOME_PROJECTS_VISIBLE = 6;
 const HOME_DIGEST_TIMEOUT_MS = 15_000;
 
-export function BoringHome({ owner, inWorkspace, decisions, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
+export function BoringHome({ owner, inWorkspace, decisions, decideCount, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
   const [history, setHistory] = useState(() => readTryHistory(owner));
   const [error, setError] = useState(false);
@@ -80,6 +82,9 @@ export function BoringHome({ owner, inWorkspace, decisions, attention, onOpenAtt
     ...decide.map(item => ({ item, since: item.ts, priority: 1 })),
   ].sort((a, b) => a.priority - b.priority || a.since - b.since);
   const moreDecide = decideRows.length - NEEDS_YOU_VISIBLE;
+  const badgeCount = decideCount !== undefined
+    ? decideCount
+    : computeDecideCounts({ decisions, views, folders, chatOffersByProject: new Map(), decisionsKnown: true }).total;
   const moreTry = active.length - HOME_TRY_VISIBLE;
   const record = (row: HomeTryRow, action: "openedAt" | "restoredAt") =>
     setHistory(current => recordTryVisit(current, row.id, action, Date.now()));
@@ -94,7 +99,7 @@ export function BoringHome({ owner, inWorkspace, decisions, attention, onOpenAtt
       </p>}
       <div className="home-columns" data-workspace={inWorkspace || undefined}>
         {!inWorkspace && <section className="home-column" aria-labelledby="home-decide">
-          <div className="home-row-main"><h2 id="home-decide">Decide</h2><span className="home-badge" title="Open items">{decideRows.length}</span></div>
+          <div className="home-row-main"><h2 id="home-decide">Decide</h2><span className="home-badge" title="Open items">{formatDecideCount(badgeCount)}</span></div>
           {decideRows.length > 0 ? <ul className="home-list">
             {decideRows.slice(0, NEEDS_YOU_VISIBLE).map(entry => "row" in entry ? (
               <li className="home-row" key={`attention-${entry.row.item.id}`}>
