@@ -153,6 +153,7 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
   const [error, setError] = useState<string | null>(null);
   const buttons = useRef<Partial<Record<HoldScope, HTMLButtonElement | null>>>({});
   const keep = useRef<HTMLButtonElement | null>(null);
+  const holdRef = useRef<HTMLDivElement | null>(null);
 
   const refocus = useRef<HoldScope | null>(null);
   useEffect(() => { if (lifting) keep.current?.focus(); }, [lifting]);
@@ -184,6 +185,7 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
       await send(list);
     } catch (e) {
       setError(`${verb} failed: ${e instanceof Error ? e.message : String(e)}`);
+      if (verb === "Lift") holdRef.current?.dispatchEvent(new CustomEvent("vs:hold-lift-error", { bubbles: true }));
     } finally {
       pending.current = false;
       refocus.current = scope;
@@ -193,7 +195,7 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
     }
   };
   return (
-    <div className="shell-v2-hold" role="group" aria-label="Hold" data-testid="shell-v2-hold"
+    <div ref={holdRef} className="shell-v2-hold" role="group" aria-label="Hold" data-testid="shell-v2-hold"
       onKeyDown={event => { if (event.key === "Escape" && lifting) { event.stopPropagation(); closeLift(); } }}>
       {placement !== "transport" && <span className="shell-v2-hold-title" aria-hidden="true">Hold</span>}
       {SCOPES.map(({ scope, noun }) => {

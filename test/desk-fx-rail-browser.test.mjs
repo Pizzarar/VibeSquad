@@ -74,6 +74,63 @@ test("0 asks: Decide opens cleanly and More shows Done recently", { skip }, asyn
   });
 });
 
+test("More fold scrolls only on open, not on first render, refresh, or close", { skip }, async t => {
+  let decisionHits = 0;
+  await visit(t, {
+    items: [],
+    routes: [["**/__vibesquad/decisions", route => { decisionHits += 1; return route.fulfill({ json: { items: [] } }); }]],
+  }, async page => {
+    await page.getByTestId("shell-v2-decide-open").click();
+    const view = page.getByTestId("boring-decisions-view");
+    await view.waitFor();
+    await view.getByTestId("one-decide-count").getByText("0 asks need you", { exact: true }).waitFor();
+    const getScroll = () => view.evaluate(el => {
+      let cur = el;
+      while (cur && cur !== document.documentElement) {
+        if (cur.scrollHeight > cur.clientHeight + 2 && /(auto|scroll)/.test(getComputedStyle(cur).overflowY)) {
+          return cur.scrollTop;
+        }
+        cur = cur.parentElement;
+      }
+      return document.scrollingElement?.scrollTop ?? 0;
+    });
+    const setScroll = (val) => view.evaluate((el, top) => {
+      let cur = el;
+      while (cur && cur !== document.documentElement) {
+        if (cur.scrollHeight > cur.clientHeight + 2 && /(auto|scroll)/.test(getComputedStyle(cur).overflowY)) {
+          cur.scrollTop = top;
+          return;
+        }
+        cur = cur.parentElement;
+      }
+      if (document.scrollingElement) document.scrollingElement.scrollTop = top;
+    }, val);
+
+    assert.equal(await getScroll(), 0, "first render does not scroll");
+    const more = view.locator("details").filter({ has: page.locator("summary", { hasText: /^More: Done recently/ }) });
+    await more.locator("summary").click();
+    const done = more.getByRole("region", { name: "Done recently" });
+    await done.waitFor();
+    await page.waitForTimeout(200);
+    const seen = await inViewport(page, done);
+    assert.ok(seen.visible && !seen.covered, `Done recently is in view after opening More: ${JSON.stringify(seen)}`);
+    const afterOpenScroll = await getScroll();
+
+    const hitsBefore = decisionHits;
+    await page.evaluate(() => document.querySelector('[data-testid="boring-decision-refresh"]')?.click());
+    await page.waitForTimeout(300);
+    assert.ok(decisionHits > hitsBefore, "refresh actually fetched decisions");
+    assert.equal(await getScroll(), afterOpenScroll, "data refresh while More is open does not scroll");
+
+    await setScroll(0);
+    assert.equal(await getScroll(), 0);
+    await more.locator("summary").evaluate(el => el.click());
+    await page.waitForTimeout(150);
+    assert.equal(await more.evaluate(el => el.open), false, "More closed");
+    assert.equal(await getScroll(), 0, "closing More does not scroll");
+  });
+});
+
 test("5 asks on Decide: filter pills fully visible, cards still listed", { skip }, async t => {
   await visit(t, { items: [1, 2, 3, 4, 5].map(n => ask(`a${n}`)) }, async page => {
     await page.getByTestId("shell-v2-decide-open").click();

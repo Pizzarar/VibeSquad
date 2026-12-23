@@ -2496,10 +2496,24 @@ export function BoringDecisionDesk({
   }, []);
   const decideTarget = useDecideTarget();
   const decideHeadingRef = useRef<HTMLHeadingElement>(null);
+  const heldSectionRef = useRef<HTMLElement>(null);
+  const heldHeadingRef = useRef<HTMLHeadingElement>(null);
+  const pendingResumeRef = useRef<{ id: string; nextIds: string[]; prevIds: string[] } | null>(null);
+  const moreOpenRef = useRef(false);
   useEffect(() => {
     if (!isOneDecide) return;
     if (consumeDecideHeadingFocus()) decideHeadingRef.current?.focus({ preventScroll: true });
   }, [isOneDecide, decideTarget.focusHeadingSeq]);
+  useEffect(() => {
+    if (!isOneDecide || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+    const onLiftError = (event: Event) => {
+      if (event.target instanceof Node && heldSectionRef.current?.contains(event.target)) {
+        pendingResumeRef.current = null;
+      }
+    };
+    document.addEventListener("vs:hold-lift-error", onLiftError);
+    return () => document.removeEventListener("vs:hold-lift-error", onLiftError);
+  }, [isOneDecide]);
   const chatAsks = useMemo(() => {
     if (!isOneDecide) return [];
     const seen = new Set<string>();
@@ -2581,6 +2595,26 @@ export function BoringDecisionDesk({
     () => dedupedHeldWork.filter((h) => !h.projectId || visibleIds.has(h.projectId.toLowerCase())),
     [dedupedHeldWork, visibleIds],
   );
+  useEffect(() => {
+    const pending = pendingResumeRef.current;
+    if (!pending || typeof document === "undefined") return;
+    if (visibleHeldWork.some((h) => h.id === pending.id)) return;
+    pendingResumeRef.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement) return;
+    const scope = heldSectionRef.current;
+    const focusRow = (id: string) => {
+      const row = scope?.querySelector<HTMLElement>(`[data-testid="decide-held-${CSS.escape(id)}"]`);
+      if (!row) return false;
+      const btn = row.querySelector<HTMLButtonElement>('[data-testid="shell-v2-hold-card"]');
+      (btn ?? row).focus();
+      return true;
+    };
+    for (const id of pending.nextIds) if (focusRow(id)) return;
+    for (const id of pending.prevIds) if (focusRow(id)) return;
+    if (heldHeadingRef.current) { heldHeadingRef.current.focus(); return; }
+    decideHeadingRef.current?.focus();
+  }, [visibleHeldWork, heldWorkUnknown]);
   const visibleWaitingInChat = useMemo(
     () => waitingInChat.filter((r) => visibleIds.has(r.teamId.toLowerCase())),
     [waitingInChat, visibleIds],
@@ -3882,9 +3916,9 @@ export function BoringDecisionDesk({
 
       {/* Held scheduler work waiting for the owner to resume; outside Decide total and project pills. */}
       {!moreOnly && isOneDecide && (visibleHeldWork.length > 0 || heldWorkUnknown) && (
-        <section className="boring-decision-offscreen" data-testid="decide-held-work" aria-label="On hold">
+        <section ref={heldSectionRef} className="boring-decision-offscreen" data-testid="decide-held-work" aria-label="On hold">
           <div className="boring-decision-section-head">
-            <h2 className="boring-decision-section-title">On hold</h2>
+            <h2 ref={heldHeadingRef} tabIndex={-1} className="boring-decision-section-title">On hold</h2>
             <span className="boring-decision-section-meta" data-testid="decide-held-work-count">
               {heldWorkUnknown ? (visibleHeldWork.length ? `last known ${visibleHeldWork.length}` : "— unknown") : visibleHeldWork.length}
             </span>
@@ -3911,7 +3945,16 @@ export function BoringDecisionDesk({
                       <div className="boring-decision-ask">{need.title}</div>
                       {need.reason && <div className="boring-decision-decides">{need.reason}</div>}
                     </div>
-                    <div className="boring-decision-offscreen-actions">
+                    <div className="boring-decision-offscreen-actions" onClickCapture={(e) => {
+                      if (!(e.target instanceof Element) || !e.target.closest('[data-testid="shell-v2-lift-yes"]')) return;
+                      const idx = visibleHeldWork.findIndex((h) => h.id === need.id);
+                      if (idx < 0) return;
+                      pendingResumeRef.current = {
+                        id: need.id,
+                        nextIds: visibleHeldWork.slice(idx + 1).map((h) => h.id),
+                        prevIds: visibleHeldWork.slice(0, idx).reverse().map((h) => h.id),
+                      };
+                    }}>
                       {renderHeldResume && need.workId ? renderHeldResume(need) : (
                         <button type="button" className="boring-decision-choice" onClick={() => onOpenLane?.(need.laneId, need.projectId)}>Open lane</button>
                       )}
@@ -3997,7 +4040,14 @@ export function BoringDecisionDesk({
       {!isOneDecide && (!embedded || moreOnly) && !cardsOnly && liveStatusSection}
 
       {isOneDecide && (
-        <details className="boring-decision-more-fold" data-testid="decide-more-fold">
+        <details className="boring-decision-more-fold" data-testid="decide-more-fold" onToggle={(e) => {
+          const isOpen = e.currentTarget.open;
+          const wasOpen = moreOpenRef.current;
+          moreOpenRef.current = isOpen;
+          if (!wasOpen && isOpen) {
+            e.currentTarget.querySelector<HTMLElement>(".boring-decision-more-content > *")?.scrollIntoView?.({ block: "nearest" });
+          }
+        }}>
           <summary className="boring-decision-more-summary">
             <span>More: Done recently · Standing waivers · Live status · {totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</span>
           </summary>

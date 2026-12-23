@@ -349,3 +349,228 @@ test("M1 phone: On hold section shows row outside Needs you count and Resume wor
     assert.equal(unholdCalls[0].workId, "w-ph-1");
   });
 });
+
+async function assertHeldOverlayFits(page, row, selector, { belowMain }) {
+  const layout = await row.evaluate((el, { sel, expectBelow }) => {
+    const rowRect = el.getBoundingClientRect();
+    const main = el.querySelector(".boring-decision-offscreen-main");
+    const mainRect = main.getBoundingClientRect();
+    const ask = el.querySelector(".boring-decision-ask");
+    const askRect = ask.getBoundingClientRect();
+    const box = el.querySelector(sel);
+    const boxRect = box.getBoundingClientRect();
+    const buttons = [...box.querySelectorAll("button")].map((b) => {
+      const r = b.getBoundingClientRect();
+      return { text: b.textContent?.trim(), left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+    });
+    const span = box.querySelector("span");
+    const spanRect = span ? span.getBoundingClientRect() : null;
+    const hitAsk = document.elementFromPoint(
+      Math.min(Math.max(askRect.left + 8, 1), innerWidth - 1),
+      Math.min(Math.max(askRect.top + 8, 1), innerHeight - 1),
+    );
+    const overlaps = !(boxRect.right <= mainRect.left + 1 || boxRect.left >= mainRect.right - 1 || boxRect.bottom <= mainRect.top + 1 || boxRect.top >= mainRect.bottom - 1);
+    return {
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth,
+      innerHeight,
+      row: { left: rowRect.left, right: rowRect.right, top: rowRect.top, bottom: rowRect.bottom },
+      main: { width: mainRect.width, bottom: mainRect.bottom },
+      box: { left: boxRect.left, right: boxRect.right, top: boxRect.top, bottom: boxRect.bottom },
+      span: spanRect ? { left: spanRect.left, right: spanRect.right, top: spanRect.top, bottom: spanRect.bottom } : null,
+      buttons,
+      overlaps,
+      askCoveredByBox: Boolean(hitAsk && box.contains(hitAsk)),
+      belowOk: !expectBelow || boxRect.top >= mainRect.bottom - 1,
+    };
+  }, { sel: selector, expectBelow: belowMain });
+
+  assert.ok(layout.scrollWidth <= layout.innerWidth + 1, `no horizontal scroll: ${JSON.stringify(layout)}`);
+  assert.ok(layout.main.width >= 100, `card text keeps readable width: ${JSON.stringify(layout)}`);
+  assert.equal(layout.overlaps, false, `overlay does not overlap card text: ${JSON.stringify(layout)}`);
+  assert.equal(layout.askCoveredByBox, false, `card title not covered by overlay: ${JSON.stringify(layout)}`);
+  assert.ok(layout.belowOk, `on phone, overlay drops below card text: ${JSON.stringify(layout)}`);
+  const inside = (r, label) => {
+    assert.ok(r.left >= layout.row.left - 1 && r.right <= layout.row.right + 1, `${label} horizontally inside row: ${JSON.stringify(layout)}`);
+    assert.ok(r.top >= layout.row.top - 1 && r.bottom <= layout.row.bottom + 1, `${label} vertically inside row: ${JSON.stringify(layout)}`);
+    assert.ok(r.left >= -1 && r.right <= layout.innerWidth + 1, `${label} horizontally inside viewport: ${JSON.stringify(layout)}`);
+    assert.ok(r.top >= -1 && r.bottom <= layout.innerHeight + 1, `${label} vertically inside viewport: ${JSON.stringify(layout)}`);
+  };
+  inside(layout.box, selector);
+  if (layout.span) inside(layout.span, `${selector} > span`);
+  for (const btn of layout.buttons) inside(btn, `button ${btn.text}`);
+}
+
+for (const [label, width, height, path] of [
+  ["phone 390x844", 390, 844, "/?riff=1&calm=1&team=alpha"],
+  ["desktop 1440x900", 1440, 900, "/?riff=1&calm=1&team=alpha&view=decisions"],
+]) {
+  test(`F1 ${label}: Resume confirmation and error wrap inside row without covering card text (short and long title)`, { skip, timeout: 120_000 }, async (t) => {
+    const agents = [lead("alpha")];
+    const longTitle = `LongTitle-${"X".repeat(160)}-END`;
+    const work = [
+      heldWork("w-f1-short", "alpha", "main", "Paused export job", "Waiting for owner review", 12),
+      heldWork("w-f1-long", "alpha", "main", longTitle, "Waiting for owner review", 8),
+    ];
+    await openMockPage(t, {
+      items: [],
+      agents,
+      work,
+      onUnhold: async (r) => r.fulfill({ status: 403, json: { error: "scheduler requires owner with a longer explanation for wrapping" } }),
+      path,
+      width,
+      height,
+    }, async (page) => {
+      if (width <= 720) await page.locator("#shell-v2-phone-tab-needs").click();
+
+      const shortRow = page.getByTestId("decide-held-held:w-f1-short");
+      await shortRow.waitFor({ timeout: 10_000 });
+      await shortRow.getByRole("button", { name: /Lift hold: Card/ }).click();
+      await shortRow.getByTestId("shell-v2-lift-confirm").waitFor({ timeout: 5_000 });
+      await shortRow.scrollIntoViewIfNeeded();
+      await assertHeldOverlayFits(page, shortRow, ".shell-v2-lift", { belowMain: width <= 720 });
+
+      await shortRow.getByTestId("shell-v2-lift-yes").click();
+      await shortRow.locator(".shell-v2-hold-error").waitFor({ timeout: 5_000 });
+      await shortRow.scrollIntoViewIfNeeded();
+      await assertHeldOverlayFits(page, shortRow, ".shell-v2-hold-error", { belowMain: width <= 720 });
+
+      const longRow = page.getByTestId("decide-held-held:w-f1-long");
+      await longRow.scrollIntoViewIfNeeded();
+      await longRow.getByRole("button", { name: /Lift hold: Card/ }).click();
+      await longRow.getByTestId("shell-v2-lift-confirm").waitFor({ timeout: 5_000 });
+      await longRow.scrollIntoViewIfNeeded();
+      await assertHeldOverlayFits(page, longRow, ".shell-v2-lift", { belowMain: width <= 720 });
+    });
+  });
+}
+
+test("F2 desktop: successful Resume moves focus to next row, prev row, On hold heading, then Decide heading", { skip, timeout: 120_000 }, async (t) => {
+  const agents = [
+    lead("alpha"),
+    { id: "rn-dup", title: "Dup worker", status: "idle", provider: "codex", cwd: "/workspace/alpha", labels: { team: "alpha", lane: "main", role: "worker" } },
+  ];
+  let currentWork = [
+    heldWork("w-f2-1", "alpha", "main", "Held one", "Reason 1", 12, {
+      dispatch: { attempts: [{ agentId: "rn-dup", ts: iso(NOW - 12 * 60_000) }] },
+    }),
+    heldWork("w-f2-2", "alpha", "main", "Held two", "Reason 2", 10),
+    heldWork("w-f2-3", "alpha", "main", "Held three", "Reason 3", 8),
+  ];
+  let currentItems = [];
+  let statusError = false;
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
+        window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); },0);} close(){} };`,
+      routeHandlers: [
+        ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],
+        ["**/api/auth/status", (r) => r.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, (r) => r.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/bugs/hits*", (r) => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+        ["**/__vibesquad/scheduler/status*", (r) => statusError
+          ? r.fulfill({ status: 500, json: { error: "down" } })
+          : r.fulfill({ json: { ok: true, projects: { alpha: { currentWave: 1, kickoffCount: 0, held: false } }, work: currentWork } })],
+        ["**/__vibesquad/scheduler/unhold", async (r) => {
+          const payload = JSON.parse(r.request().postData() || "{}");
+          if (payload.workId !== "w-f2-1") {
+            currentWork = currentWork.filter((w) => w.workId !== payload.workId);
+          }
+          await r.fulfill({ json: { ok: true, work: { workId: payload.workId, state: "queued" } } });
+        }],
+        ["**/__vibesquad/proposals/find*", (r) => r.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", (r) => r.fulfill({ json: { items: currentItems } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: [], hasOlder: false } })],
+      ],
+    });
+    const activeInfo = () => page.evaluate(() => ({
+      tag: document.activeElement?.tagName,
+      text: document.activeElement?.textContent?.trim(),
+      row: document.activeElement?.closest('[data-row-type="held"]')?.getAttribute("data-testid") ?? null,
+    }));
+
+    // 1. Middle row leaves -> focus moves to next row's Resume button (w-f2-3).
+    const r2 = page.getByTestId("decide-held-held:w-f2-2");
+    await r2.waitFor({ timeout: 10_000 });
+    await r2.getByRole("button", { name: /Lift hold: Card/ }).click();
+    await r2.getByTestId("shell-v2-lift-yes").click();
+    await r2.waitFor({ state: "detached", timeout: 10_000 });
+    assert.deepEqual(await activeInfo(), { tag: "BUTTON", text: "▶ Resume", row: "decide-held-held:w-f2-3" });
+
+    // 2. Last row leaves -> focus moves to previous row's Resume button (w-f2-1).
+    const r3 = page.getByTestId("decide-held-held:w-f2-3");
+    await r3.getByRole("button", { name: /Lift hold: Card/ }).click();
+    await r3.getByTestId("shell-v2-lift-yes").click();
+    await r3.waitFor({ state: "detached", timeout: 10_000 });
+    assert.deepEqual(await activeInfo(), { tag: "BUTTON", text: "▶ Resume", row: "decide-held-held:w-f2-1" });
+
+    // 3. Final row leaves while On hold stays mounted (heldWorkUnknown + deduped away) -> focus moves to On hold heading.
+    statusError = true;
+    const r1 = page.getByTestId("decide-held-held:w-f2-1");
+    await r1.getByRole("button", { name: /Lift hold: Card/ }).click();
+    await r1.getByTestId("shell-v2-lift-yes").click();
+    await page.getByTestId("decide-held-work-count").getByText("last known 1").waitFor({ timeout: 10_000 });
+    currentItems = [ask("a-dup", "alpha", { asker: { id: "rn-dup", title: "Dup worker", live: true } })];
+    await page.evaluate(() => document.querySelector('[data-testid="boring-decision-refresh"]')?.click());
+    await page.getByTestId("decide-held-work-unknown").waitFor({ timeout: 10_000 });
+    assert.deepEqual(await activeInfo(), { tag: "H2", text: "On hold", row: null });
+  });
+
+  // 4. Final row leaves and On hold section unmounts -> focus moves to Decide heading.
+  let singleWork = [heldWork("w-f2-only", "alpha", "main", "Only held", "Last item", 5)];
+  await openMockPage(t, {
+    items: [],
+    agents,
+    getWork: () => singleWork,
+    onUnhold: async (r, payload) => {
+      singleWork = [];
+      await r.fulfill({ json: { ok: true, work: { workId: payload.workId, state: "queued" } } });
+    },
+  }, async (page) => {
+    const only = page.getByTestId("decide-held-held:w-f2-only");
+    await only.waitFor({ timeout: 10_000 });
+    await only.getByRole("button", { name: /Lift hold: Card/ }).click();
+    await only.getByTestId("shell-v2-lift-yes").click();
+    await page.getByTestId("decide-held-work").waitFor({ state: "detached", timeout: 10_000 });
+    const active = await page.evaluate(() => ({ tag: document.activeElement?.tagName, text: document.activeElement?.textContent?.trim() }));
+    assert.deepEqual(active, { tag: "H1", text: "Decide" });
+  });
+});
+
+test("F2 desktop: successful Resume does not steal focus from a text box focused while in flight", { skip, timeout: 120_000 }, async (t) => {
+  const agents = [lead("alpha")];
+  let currentWork = [
+    heldWork("w-f2-tb1", "alpha", "main", "Slow resume", "Wait", 5),
+    heldWork("w-f2-tb2", "alpha", "main", "Other held", "Stays", 4),
+  ];
+  await openMockPage(t, {
+    items: [ask("a1", "alpha")],
+    agents,
+    getWork: () => currentWork,
+    onUnhold: async (r, payload) => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      currentWork = currentWork.filter((w) => w.workId !== payload.workId);
+      await r.fulfill({ json: { ok: true, work: { workId: payload.workId, state: "queued" } } });
+    },
+  }, async (page) => {
+    const row = page.getByTestId("decide-held-held:w-f2-tb1");
+    await row.waitFor({ timeout: 10_000 });
+    await row.getByRole("button", { name: /Lift hold: Card/ }).click();
+    await row.getByTestId("shell-v2-lift-yes").click();
+    const reply = page.getByTestId("boring-decision-input-a1");
+    await reply.click();
+    await reply.fill("keep my focus");
+    await row.waitFor({ state: "detached", timeout: 10_000 });
+    const active = await page.evaluate(() => ({
+      testid: document.activeElement?.getAttribute("data-testid"),
+      value: document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement ? document.activeElement.value : null,
+    }));
+    assert.deepEqual(active, { testid: "boring-decision-input-a1", value: "keep my focus" });
+  });
+});
