@@ -3259,7 +3259,8 @@ export function BoringDecisionDesk({
               <div className="boring-decision-pill-group" data-testid="boring-decision-pills-awake">
                 {pills.awake.map((p) => {
                   const hiddenCount = !p.active ? (hiddenStaged.bySquad[p.squadId.toLowerCase()] ?? 0) : 0;
-                  const pillCount = decideCounts.byProject.get(p.squadId.toLowerCase()) ?? 0;
+                  const pillKey = p.squadId.toLowerCase();
+                  const pillCount = decideCounts.byProject.has(pillKey) ? decideCounts.byProject.get(pillKey)! : p.openCount;
                   return (
                     <button
                       key={p.squadId}
