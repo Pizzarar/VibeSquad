@@ -16,11 +16,11 @@ export const mascotSrcSet = (file: (x2: boolean) => string) => `${file(false)} 1
 /** Mascot role for a lane/agent label; unknown labels get no mascot rather than a wrong one. */
 export function mascotRoleFor(label: string | undefined | null): MascotRole | null {
   const l = (label ?? "").toLowerCase();
-  if (/coordinator|overlord|riffbot/.test(l)) return "coordinator";
-  if (/review|bugs/.test(l)) return "reviewer";
-  if (/chore|mech/.test(l)) return "side-chores";
-  if (/ui|design|buddy/.test(l)) return "ui-designer";
-  if (/art|spatial|lead/.test(l)) return "art-spatial";
-  if (/impl|worker/.test(l)) return "implementer";
+  if (/\b(coordinator|overlord|riffbot)/.test(l)) return "coordinator";
+  if (/\b(review|bugs)/.test(l)) return "reviewer";
+  if (/\b(chore|mech)/.test(l)) return "side-chores";
+  if (/\b(ui|design|buddy)/.test(l)) return "ui-designer";
+  if (/\b(art|spatial|lead)/.test(l)) return "art-spatial";
+  if (/\b(impl|worker)/.test(l)) return "implementer";
   return null;
 }

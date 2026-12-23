@@ -44,14 +44,14 @@ html[data-vibe="boring"] [data-weird-slot="chrome"] {
   background-position: 0 3px;
 }
 html[data-vibe="boring"] [data-weird-slot="chrome"][data-state="needs-you"] { background-color: var(--w-violet); }
-/* Barber pole on active slots: repeat the STATIC 8x3 tile and shift it 4px per step, 4 steps to 16px = 2x the 8px tile (seamless loop). Not the 32px strip. */
+/* Barber pole on active slots: repeat the STATIC 8x3 tile and shift it 1px per step, 4 steps to 4px = one diagonal period (chrome.json loopPx 4, seamless loop). Not the 32px strip. */
 html[data-vibe="boring"] [data-weird-slot="chrome"][data-active] {
   background-image: var(--w-pole);
   background-size: 8px 3px;
   animation: shell-v2-pole 1.33s steps(4) infinite;
 }
 html[data-vibe="boring"] [data-weird-slot="chrome"][data-active][data-state="needs-you"] { background-image: var(--w-pole-ny); }
-@keyframes shell-v2-pole { to { background-position: 16px 3px; } }
+@keyframes shell-v2-pole { to { background-position: 4px 3px; } }
 
 /* Stamps 72x20, 1x only. */
 html[data-vibe="boring"] [data-weird-slot="stamp"] { background-position: center; }
@@ -81,8 +81,12 @@ html[data-vibe="boring"] .shell-v2-slot-mascot-more-text { color: var(--text-2, 
 html[data-vibe="boring"] .shell-v2-plain-toggle[aria-pressed="true"] { background: #f5e6ef; color: #1a1020; border-color: #f5e6ef; }
 html[data-vibe="boring"][data-theme="light"] .shell-v2-plain-toggle[aria-pressed="true"] { background: #3a2a4a; color: #ffffff; border-color: #3a2a4a; }
 
+/* Pressed + hover: boringShellV2's generic button:hover recolours bg/border but not colour, so restate all three. */
+html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-plain-toggle[aria-pressed="true"]:hover:not(:disabled) { background: #f5e6ef; color: #1a1020; border-color: #f5e6ef; }
+html[data-vibe="boring"][data-theme="light"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-plain-toggle[aria-pressed="true"]:hover:not(:disabled) { background: #3a2a4a; color: #ffffff; border-color: #3a2a4a; }
+
 /* Plain: no art at all (backgrounds and children). */
-html[data-plain="1"] [data-weird-slot] { background-image: none !important; animation: none !important; }
+html[data-plain="1"] [data-weird-slot] { background-image: none !important; background-color: transparent !important; animation: none !important; }
 html[data-plain="1"] .shell-v2-statbar, html[data-plain="1"] .shell-v2-statbar > i { background-image: none !important; }
 
 /* Reduced motion: static (pole frame 0). */
