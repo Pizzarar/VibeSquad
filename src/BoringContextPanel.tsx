@@ -178,6 +178,20 @@ export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentActi
   const isOverlay = !!overlay;
   const selectedTab = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (isOverlay) selectedTab.current?.focus({ preventScroll: true }); }, [isOverlay]);
+  // A dialog or rename box that closes takes its focus with it; keep it in the panel so the next Esc closes Tools, not the station.
+  const overlayPanel = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const panel = overlayPanel.current;
+    if (!isOverlay || !panel) return;
+    let last: Node | null = null;
+    const onFocus = (e: FocusEvent) => { last = e.target as Node; };
+    const observer = new MutationObserver(() => {
+      if (last && !last.isConnected && document.activeElement === document.body) panel.focus({ preventScroll: true });
+    });
+    panel.addEventListener("focusin", onFocus);
+    observer.observe(panel, { childList: true, subtree: true });
+    return () => { panel.removeEventListener("focusin", onFocus); observer.disconnect(); };
+  }, [isOverlay]);
   const [tab, setTab] = useState<ContextTab>(() => {
     if (isOverlay) return "Workers";
     const t = (() => { try { return localStorage.getItem(CONTEXT_TAB_KEY); } catch { return null; } })();
@@ -233,7 +247,7 @@ export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentActi
       </aside>
     );
   return (
-    <aside {...(overlay
+    <aside ref={overlayPanel} {...(overlay
       ? { id: overlay.id, className: "chat-tools-panel", "data-testid": "chat-tools-panel", "aria-label": "Chat tools", tabIndex: -1 }
       : { className: "boring-context-panel", "data-testid": "boring-context-panel", "data-open": "true", style: { width: CONTEXT_PANEL_WIDTH } })} data-tab={tab}>
       <div className="boring-ctx-tabs" role="tablist">

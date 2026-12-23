@@ -15,7 +15,7 @@ const entries = Array.from({ length: 30 }, (_, i) => ({ item: { type: "assistant
   timestamp: new Date(1700000000000 + i * 1000).toISOString(), seqStart: i + 1 }));
 
 async function open(openPage, baseUrl, columnWidth) {
-  const posts = [];
+  const posts = [], keys = [];
   const { page } = await openPage({
     contextOptions: { viewport: { width: 1920, height: 1040 } },
     initScript: `
@@ -40,12 +40,20 @@ async function open(openPage, baseUrl, columnWidth) {
         posts.push({ id, verb, body: route.request().postDataJSON() });
         return route.fulfill({ json: { ok: true } });
       }],
+      // One running shell, so Terminal has a live pane to take keys.
+      [/\/__vibesquad\/terminals(?:\?|$)/, route => route.fulfill({ json: { terminals: [{ id: "t1", cwd: overlord.cwd, name: "shell", pty: true, exited: null }] } })],
+      [/\/__vibesquad\/terminals\/t1\//, route => {
+        const verb = route.request().url().split("/").pop().split("?")[0];
+        if (verb === "stream") return route.fulfill({ contentType: "text/event-stream", body: 'data: {"d":"$ ","n":2}\n\n' });
+        if (verb === "input") keys.push(route.request().postDataJSON().data);
+        return route.fulfill({ json: { ok: true, text: "$ " } });
+      }],
     ],
     url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Ausage",
   });
   const chat = page.locator("#shell-v2-overlord-chat");
   await chat.getByRole("textbox", { name: "Message Overlord" }).waitFor();
-  return { page, chat, posts };
+  return { page, chat, posts, keys };
 }
 
 const inside = (inner, outer) => inner.x >= outer.x - 1 && inner.x + inner.width <= outer.x + outer.width + 1
@@ -55,7 +63,7 @@ test("One Chat bars: context meter, Tools panel, Stop and Interrupt", { skip: br
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     for (const width of [0, 260]) {
       await t.test(width ? `${width}px column` : "default column", async () => {
-        const { page, chat, posts } = await open(openPage, baseUrl, width);
+        const { page, chat, posts, keys } = await open(openPage, baseUrl, width);
         const column = await chat.boundingBox();
         if (width) assert.ok(column.width <= width, `column is ${column.width}px`);
 
@@ -90,6 +98,34 @@ test("One Chat bars: context meter, Tools panel, Stop and Interrupt", { skip: br
         assert.ok(await focused(tools), "Escape returns focus to Tools");
         assert.equal(page.url(), url, "Escape leaves the station open");
         assert.equal(await tools.getAttribute("aria-expanded"), "false");
+
+        // A dialog in Files takes its own Escape; the next one closes Tools, not the station.
+        await tools.click();
+        await panel.getByRole("tab", { name: "Files" }).click();
+        await panel.getByTestId("files-new-file-btn").click();
+        const dialog = page.getByTestId("files-dialog");
+        const box = await dialog.boundingBox();
+        assert.ok(box.x >= 0 && box.x + box.width <= 1920 && box.width >= 300, `the dialog is not squeezed into the column: ${JSON.stringify(box)}`);
+        await page.keyboard.press("Escape");
+        await dialog.waitFor({ state: "detached" });
+        assert.equal(await panel.count(), 1, "Escape in the dialog keeps Tools open");
+        await page.keyboard.press("Escape");
+        await panel.waitFor({ state: "detached" });
+        assert.ok(await focused(tools));
+        assert.equal(page.url(), url, "neither Escape closed the station");
+
+        // A running shell gets its Escape (vim, less); Tools and the station stay.
+        await tools.click();
+        await panel.getByRole("tab", { name: "Terminal" }).click();
+        await panel.locator(".xterm-screen").click();
+        const sent = page.waitForResponse(r => r.url().endsWith("/terminals/t1/input"));
+        await page.keyboard.press("Escape");
+        await sent;
+        assert.deepEqual(keys, ["\x1b"]);
+        assert.equal(await panel.count(), 1, "Escape in the terminal keeps Tools open");
+        assert.equal(page.url(), url);
+        await panel.getByRole("button", { name: "Close tools" }).click();
+        await panel.waitFor({ state: "detached" });
 
         const interrupt = chat.getByRole("button", { name: "Interrupt & send" });
         assert.ok(await interrupt.isDisabled(), "nothing to send yet");
