@@ -158,9 +158,16 @@ export function subscribeCommitmentChanges(
   };
 }
 
+/** A 200 can still carry no history: `call` turns a cut-off or non-JSON body into {}. Say so, rather than fail on it or show an empty chat. */
+async function callTimeline(path: string): Promise<TimelineResult> {
+  const page = await call<TimelineResult & { error?: unknown }>(path);
+  if (!page?.error && !Array.isArray(page?.entries)) throw new Error("the server's reply had no chat history in it");
+  return page;
+}
+
 /** The agent handle Timeline.tsx and the pin previews use: refetch over HTTP, subscribe to the runner event stream (no polling). */
 export function runnerHandle(id: string) {
-  const refetch = async (opts: { limit?: number } = {}): Promise<TimelineResult> => call<TimelineResult>(`/agents/${id}/timeline?limit=${opts.limit ?? 60}`);
+  const refetch = async (opts: { limit?: number } = {}): Promise<TimelineResult> => callTimeline(`/agents/${id}/timeline?limit=${opts.limit ?? 60}`);
   return {
     timeline: {
       refetch,
@@ -187,7 +194,7 @@ export const runnerFetchTimeline = (id: string, opts: { limit?: number; cursor?:
     q.set("direction", "before");
     q.set("cursor", String(opts.cursor.seq));
   }
-  return call<TimelineResult>(`/agents/${id}/timeline?${q}`);
+  return callTimeline(`/agents/${id}/timeline?${q}`);
 };
 
 export type RunnerStreamEvent =

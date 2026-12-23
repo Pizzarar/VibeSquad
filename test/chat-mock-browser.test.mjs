@@ -1,0 +1,245 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { toTimeline } from "../server/backend/runner-backend.mjs";
+import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const shotsDir = process.env.VS_TEST_CHAT_MOCK_SHOTS || join(homedir(), ".cache", "vs-test-tmp", "hub-mock2-chat", "shots");
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+const OVERLORD = "rn-overlord";
+const agents = [
+  { id: OVERLORD, title: "Overlord", lane: "vibesquad", role: "lead", status: "running", model: "claude-opus-5-6" },
+  { id: "rn-feature-lead", title: "Feature Lead", lane: "feature", role: "lead", status: "idle" },
+].map(({ id, title, lane, role, status, model }) => ({ id, title, status, model, cwd: "/workspace/VibeSquad", provider: "claude", labels: { team: "vibesquad", lane, role } }));
+const teams = [{ id: "vibesquad", name: "VibeSquad", color: "#9b72e8", paths: ["VibeSquad"], lanes: [
+  { id: "vibesquad", name: "VibeSquad", hub: true, paths: ["VibeSquad"] },
+  { id: "feature", name: "Feature", paths: [] },
+] }];
+
+const START = Date.parse("2026-12-23T23:00:00Z");
+const stamp = events => events.map((event, seq) => ({ ...event, seq, ts: START + seq * 20_000 }));
+const tool = (id, name, input, result) => [
+  { type: "tool", phase: "call", id, name, input },
+  ...(result ? [{ type: "tool", phase: "result", id, ...result }] : []),
+];
+const history = Array.from({ length: 14 }, (_, n) => [
+  { type: "input", owner: true, text: `Question ${n + 1}: how far along is the shared window frame, and what is left before I can try it?` },
+  { type: "output", text: `Answer ${n + 1}. The frame is on every station. The chat bar and the narrow layout are left, and both are being checked in a browser now.` },
+  { type: "turn_done" },
+]).flat();
+const events = stamp([
+  ...history,
+  // Another agent's turn: a failed tool sits between steps that the backstage fold would take.
+  { type: "input", text: "Lane review complete", senderId: "rn-feature-lead" },
+  { type: "thought", text: "Check the review." },
+  ...tool("b1", "Read", { path: "a.md" }, {}),
+  ...tool("b2", "Bash", { command: "npm test" }, { isError: true, content: "exit 1" }),
+  ...tool("b3", "Read", { path: "b.md" }, {}),
+  { type: "output", text: "The review found one failing check." },
+  { type: "turn_done" },
+  { type: "input", text: "Watch complete", owner: true, serverPing: true },
+  { type: "turn_done" },
+  { type: "input", owner: true, text: "Should I pick a channel?" },
+  { type: "output", text: "Rechecking msg:-1 above; idea-729 covers it, not src/idea-12/x.\n\n```vs:decision\nsummary: Release on the beta channel?\ndecides: Who gets the build first\ndo: Apply prop-1a2b3c4d\nalt: Wait\n```" },
+  { type: "turn_done" },
+  { type: "input", owner: true, text: "Run the checks again." },
+  { type: "thought", text: "Start with the types." },
+  ...tool("o1", "Read", { path: "a.md" }, {}),
+  ...tool("o2", "Bash", { command: "npm test" }, { isError: true, content: "exit 1" }),
+  ...tool("o3", "Bash", { command: "npm run build" }),
+]);
+
+const FAKE_SPEECH = `
+  window.recognizers = [];
+  window.SpeechRecognition = class {
+    constructor() { window.recognizers.push(this); this.started = 0; }
+    start() { this.started++; }
+    stop() { this.onend?.(); }
+  };`;
+const NO_SPEECH = "delete window.webkitSpeechRecognition; delete window.SpeechRecognition;";
+
+const options = ({ skin = true, theme = "dark", speech = FAKE_SPEECH, viewport = { width: 1920, height: 1040 }, timeline = () => ({ entries: toTimeline(events), hasOlder: false }) } = {}) => ({
+  url: null,
+  contextOptions: { viewport, colorScheme: theme },
+  initScript: `
+    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.shell", "v2");
+    localStorage.setItem("vs.firstRunDone", "1");
+    ${skin ? 'localStorage.setItem("vs.skin", "final-mock");' : 'localStorage.removeItem("vs.skin");'}
+    localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "${theme}" }));
+    ${speech}
+    window.EventSource = class {
+      constructor() { setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents }))} }); }, 0); }
+      close() {}
+    };`,
+  routeHandlers: [
+    ["**/api/teams", route => route.fulfill({ json: { teams, folders: [] } })],
+    [/\/__vibesquad\//, route => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname.endsWith(`/agents/${OVERLORD}/timeline`)) {
+        const reply = timeline();
+        return route.fulfill(typeof reply === "string" ? { contentType: "text/html", body: reply } : { json: reply });
+      }
+      if (pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
+      if (pathname.endsWith("/health")) return route.fulfill({ json: { ok: true, role: "owner", lanEnabled: false, exposedIps: [] } });
+      if (pathname.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true } });
+      if (pathname.endsWith("/first-run/status")) return route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } });
+      if (pathname.endsWith("/log")) return route.fulfill({ json: [] });
+      if (pathname.endsWith("/decisions") || pathname.endsWith("/proposals/find")) return route.fulfill({ json: { ok: true, items: [] } });
+      if (pathname.endsWith("/proposals/stages")) return route.fulfill({ json: { ok: true, stages: {} } });
+      if (pathname.includes("/scheduler/")) return route.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
+      if (pathname.endsWith("/leave")) return route.fulfill({ json: { ok: true, projects: [] } });
+      if (pathname.includes("/conference/")) return route.fulfill({ json: { ok: true, rooms: [] } });
+      return route.fulfill({ json: { ok: true } });
+    }],
+  ],
+});
+
+const session = (t, fn) => withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, fn);
+async function openChat(openPage, baseUrl, opts) {
+  const { page } = await openPage(options(opts));
+  await page.goto(`${baseUrl}/?team=vibesquad`);
+  await page.locator("#station-tab-timeline").click();
+  const chat = page.locator("#shell-v2-overlord-chat");
+  await chat.locator(".timeline").waitFor();
+  return { page, chat };
+}
+
+test("mock chat: one tool line, teal refs, no answer buttons, screenshots in dark, light and plain", { skip }, async t => {
+  mkdirSync(shotsDir, { recursive: true });
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page, chat } = await openChat(openPage, baseUrl);
+    await chat.getByText("Run the checks again.").waitFor();
+    await page.screenshot({ path: join(shotsDir, "chat-dark-1920.png") });
+
+    const lines = await chat.locator(".timeline button.tl-tool[aria-expanded] .boring-toolgroup-summary").allInnerTexts();
+    assert.deepEqual(lines, ["3 tools, 1 failed", "3 tools, 1 failed, 1 still running"]);
+    assert.equal(await chat.locator(".tl-backstage").count(), 0, "a stretch with a failed tool is not cut up by the backstage fold");
+
+    assert.deepEqual(await chat.locator(".timeline .tl-ref-link").allInnerTexts(), ["msg:-1", "idea-729"]);
+
+    const card = chat.getByTestId("decision-card-inline");
+    assert.deepEqual(await card.getByRole("button").allInnerTexts(), ["Open in Decide ↗"]);
+    assert.equal(await chat.getByTestId("proposal-apply-card").count(), 0);
+    assert.equal(await chat.getByRole("button", { name: /^Apply prop-/ }).count(), 0);
+
+    await page.evaluate(() => document.documentElement.setAttribute("data-theme", "light"));
+    await page.waitForTimeout(150);
+    await page.screenshot({ path: join(shotsDir, "chat-light-1920.png") });
+    await page.evaluate(() => { document.documentElement.setAttribute("data-theme", "dark"); document.documentElement.setAttribute("data-plain", "1"); });
+    await page.waitForTimeout(150);
+    await page.screenshot({ path: join(shotsDir, "chat-plain-1920.png") });
+  });
+});
+
+test("mock chat: Full size and back keeps the draft and the reader's place", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page, chat } = await openChat(openPage, baseUrl);
+    const box = chat.getByRole("textbox", { name: "Message Overlord" });
+    await box.fill("half a thought");
+    const list = chat.locator(".timeline");
+    const mark = chat.locator(".tl-user").filter({ hasText: "Question 6:" });
+    await mark.waitFor();
+    await list.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await list.hover();
+    await page.mouse.wheel(0, -400);
+    await mark.evaluate(el => { const l = el.closest(".timeline"); l.scrollTop += el.getBoundingClientRect().top - l.getBoundingClientRect().top; });
+    await page.waitForTimeout(200);
+    const offset = () => mark.evaluate(el => Math.round(el.getBoundingClientRect().top - el.closest(".timeline").getBoundingClientRect().top));
+    const before = await offset();
+    const toggle = page.getByTestId("shell-v2-chat-full-toggle");
+    await toggle.click();
+    assert.equal(await toggle.innerText(), "Back to side");
+    assert.equal(await box.inputValue(), "half a thought");
+    await page.screenshot({ path: join(shotsDir, "chat-full-1920.png") });
+    await toggle.click();
+    await page.waitForTimeout(200);
+    assert.equal(await box.inputValue(), "half a thought");
+    assert.ok(Math.abs(await offset() - before) <= 2, `place moved from ${before} to ${await offset()}`);
+  });
+});
+
+test("mock chat: Agent traffic opens from the prompt row and brings its rows into view", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page, chat } = await openChat(openPage, baseUrl);
+    const traffic = chat.getByRole("group", { name: "Overlord prompts" }).getByRole("button", { name: "Agent traffic 2", exact: true });
+    await traffic.waitFor();
+    assert.equal(await chat.getByText("Lane review complete").count(), 0);
+    await traffic.press("Enter");
+    assert.equal(await traffic.getAttribute("aria-expanded"), "true");
+    const row = chat.getByText("Lane review complete");
+    await row.waitFor();
+    await page.waitForTimeout(100);
+    assert.ok(await row.evaluate(el => {
+      const r = el.getBoundingClientRect(), l = el.closest(".timeline").getBoundingClientRect();
+      return r.top >= l.top - 1 && r.bottom <= l.bottom + 1;
+    }), "opened rows are on screen");
+    await traffic.press("Enter");
+    assert.equal(await chat.getByText("Lane review complete").count(), 0);
+  });
+});
+
+test("mock chat: Dictate adds words to the draft and never sends; hidden without speech support", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page, chat } = await openChat(openPage, baseUrl);
+    const sent = [];
+    page.on("request", request => { if (request.method() === "POST" && /\/agents\/.*\/(input|send|steer)/.test(request.url())) sent.push(request.url()); });
+    const box = chat.getByRole("textbox", { name: "Message Overlord" });
+    const dictate = chat.getByTestId("one-chat-dictate");
+    await box.fill("Please");
+    await dictate.click();
+    assert.equal(await dictate.innerText(), "Stop");
+    assert.equal(await dictate.getAttribute("aria-pressed"), "true");
+    await page.evaluate(() => window.recognizers[0].onresult({ results: [[{ transcript: "check the build" }]] }));
+    assert.equal(await box.inputValue(), "Please check the build");
+    await dictate.click();
+    assert.equal(await dictate.innerText(), "Dictate");
+    await dictate.click();
+    await page.evaluate(() => window.recognizers[1].onerror({ error: "not-allowed" }));
+    await chat.getByText("Dictation needs permission to use the microphone.").waitFor();
+    assert.equal(await dictate.innerText(), "Dictate");
+    assert.equal(await box.inputValue(), "Please check the build");
+    assert.deepEqual(sent, []);
+
+    const silent = await openChat(openPage, baseUrl, { speech: NO_SPEECH });
+    await silent.chat.getByRole("textbox", { name: "Message Overlord" }).waitFor();
+    assert.equal(await silent.chat.getByTestId("one-chat-dictate").count(), 0);
+  });
+});
+
+test("chat says so when a 200 reply carries no history, instead of a TypeError", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    for (const reply of [{ ok: true }, "<!doctype html><title>VibeSquad</title>"]) {
+      const { chat } = await openChat(openPage, baseUrl, { timeline: () => reply });
+      await chat.getByText("the server's reply had no chat history in it").waitFor();
+      assert.equal(await chat.getByText("is not iterable").count(), 0);
+    }
+  });
+});
+
+test("skin off: the chat has none of the mock's controls", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage(options({ skin: false }));
+    await page.goto(`${baseUrl}/?team=vibesquad&focus=needs-you`);
+    const chat = page.getByRole("region", { name: "Overlord chat" });
+    await chat.getByRole("button", { name: "Agent traffic (2)", exact: true }).waitFor();
+    assert.equal(await chat.getByTestId("one-chat-dictate").count(), 0);
+    assert.equal(await chat.locator(".tl-ref-link").count(), 0);
+  });
+});
+
+test("mock chat fits a 320px screen", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage(options({ viewport: { width: 320, height: 720 } }));
+    await page.goto(`${baseUrl}/?team=vibesquad`);
+    await page.waitForTimeout(1500);
+    await page.screenshot({ path: join(shotsDir, "chat-320.png") });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  });
+});

@@ -106,6 +106,9 @@ export function toggleRunExpanded(
   return next;
 }
 
+/** A step of work rather than a message: thinking, a tool call or a plan update. */
+export const isWorkEntry = (entry: ToolEntry) => entry?.item?.type === "reasoning" || entry?.item?.type === "tool_call" || entry?.item?.type === "todo";
+
 export function groupToolRuns<E extends ToolEntry>(
   entries: E[],
   collapseToolCalls = true,
@@ -118,7 +121,7 @@ export function groupToolRuns<E extends ToolEntry>(
   if (!collapseToolCalls) {
     return entries.map((entry, index) => ({ kind: "entry", entry, index }));
   }
-  const isFoldable = (entry: E) => (includeReasoning && entry?.item?.type === "reasoning") || (foldAll && (entry?.item?.type === "tool_call" || entry?.item?.type === "todo")) || isFoldableToolEntry(entry);
+  const isFoldable = (entry: E) => (includeReasoning && entry?.item?.type === "reasoning") || (foldAll && isWorkEntry(entry)) || isFoldableToolEntry(entry);
   const out: ToolRunGroup<E>[] = [];
   let i = 0;
   while (i < entries.length) {

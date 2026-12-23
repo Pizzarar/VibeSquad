@@ -1,7 +1,7 @@
 // Final-mock Overlord chat: what the skinned right-side chat does differently. The value is null everywhere else,
 // so every other transcript and composer keeps its own look.
 import { createContext } from "react";
-import { isFailedTool, isRunningTool, type ToolEntry } from "./toolRuns";
+import { isFailedTool, isRunningTool, isWorkEntry, type ToolEntry } from "./toolRuns";
 
 /** `trafficSlot` is the place in the composer's prompt row where the transcript puts its "Agent traffic N" button. */
 export type MockChat = { trafficSlot: HTMLElement | null };
@@ -15,6 +15,18 @@ export function toolRunSummary<E extends ToolEntry>(entries: readonly E[], isOpe
   const running = tools.filter(entry => isRunningTool(entry.item) && isOpen(entry)).length;
   return [`${tools.length} ${tools.length === 1 ? "tool" : "tools"}`, failed && `${failed} failed`, running && `${running} still running`]
     .filter(Boolean).join(", ");
+}
+
+/** The backstage fold leaves out a failed or open tool, which would cut the steps around it into several lines.
+    When a stretch of steps is only partly in the fold, take all of it out, so it shows as one tool line with one total. */
+export function unfoldMixedWork<E extends ToolEntry>(entries: readonly E[], folded: Map<E, unknown>) {
+  for (let start = 0; start < entries.length;) {
+    let end = start;
+    while (end < entries.length && isWorkEntry(entries[end])) end++;
+    const steps = entries.slice(start, end);
+    if (steps.some(step => folded.has(step)) && steps.some(step => folded.get(step) !== folded.get(steps[0]))) steps.forEach(step => folded.delete(step));
+    start = end + 1;
+  }
 }
 
 /** One picker label: "gemini-4-neon, medium thinking". */
