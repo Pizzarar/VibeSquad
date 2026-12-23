@@ -173,6 +173,20 @@ test("mock chat: spacing beside the mock, wide and at the narrowest side column"
   });
 });
 
+test("mock chat: mid-turn at 1440 every message box button shares one line, none overlapping", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { chat } = await openChat(openPage, baseUrl, { viewport: { width: 1440, height: 900 } });
+    await chat.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    assert.equal(await chat.getByTestId("one-chat-tools-btn").count(), 1);
+    const row = await chat.locator(".composer-row > button").evaluateAll(els => els.map(el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, mid: (r.top + r.bottom) / 2 }; }));
+    assert.equal(row.length, 6, "Attach, Stop, Interrupt, model, Dictate, Send");
+    row.forEach((b, i) => {
+      assert.ok(Math.abs(b.mid - row[0].mid) <= 2, `button ${i + 1} is on the same line: ${JSON.stringify(row)}`);
+      if (i) assert.ok(b.left >= row[i - 1].right, `button ${i + 1} clears the one before it: ${JSON.stringify(row)}`);
+    });
+  });
+});
+
 test("mock chat: Full size and back keeps the draft and the reader's place", { skip }, async t => {
   await session(t, async ({ openPage, baseUrl }) => {
     const { page, chat } = await openChat(openPage, baseUrl);

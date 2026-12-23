@@ -1091,6 +1091,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock
   font-weight: 600;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .composer-row > :is(.boring-composer-icon, .composer-stop-btn, .composer-interrupt-btn) {
+  width: auto;
   min-width: 28px;
   height: 28px;
   min-height: 28px;
