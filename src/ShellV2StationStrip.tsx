@@ -536,7 +536,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         setDraggedId(null);
         setDropTarget(null);
       }}>
-      <button type="button" id={`station-tab-${item.id}`} aria-pressed={!panelHidden && activeTabIdForUi === item.id}
+      <button type="button" id={`station-tab-${item.id}`} aria-pressed={!hiddenByOverview && !panelHidden && activeTabIdForUi === item.id}
         aria-label={mockNotReadyInMore ? `${item.label} (coming soon) — ${item.forLine}` : next ? (isMock ? `${item.label} (coming soon)` : `${item.label}, Next`) : undefined}
         title={mockNotReadyInMore ? `Coming soon: ${item.forLine}` : item.forLine} draggable={!mockNotReadyInMore} disabled={mockNotReadyInMore}
         onDragStart={event => {
@@ -599,7 +599,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       }
     }
   }, [isMock, visiblePrimaryKey, focusTab]);
-  const moreActive = !panelHidden && !!activeTabIdForUi && (moreTabs.some(item => item.id === activeTabIdForUi) || overflowPrimary.some(item => item.id === activeTabIdForUi));
+  const moreActive = !hiddenByOverview && !panelHidden && !!activeTabIdForUi && (moreTabs.some(item => item.id === activeTabIdForUi) || overflowPrimary.some(item => item.id === activeTabIdForUi));
   // Arrow keys walk every visible station button plus the More summary, in DOM order.
   const walkStrip = (event: ReactKeyboardEvent<HTMLElement>) => {
     const root = event.currentTarget.closest<HTMLElement>(".shell-v2-station-scroll");

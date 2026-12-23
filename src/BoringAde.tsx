@@ -1722,6 +1722,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const showProjectView = !opening && (overviewOpen || (!cockpit && (mode === "project" || ((mode === "return" || mode === "home") && !owner))));
   const projectView = showProjectView ? (
     <div className="boring-dashboard-wrap" data-testid="boring-project-view">
+      {overviewOpen && !mockSingleBar && <div className="boring-project-heading"><h2 data-testid="boring-overview-title">Project overview</h2></div>}
       {mockPage(view ? `Project: ${view.team.name}` : "Project", "project-mock-frame", <>
       <StationSubbar ownActions>
       <div className="boring-overview-bar">

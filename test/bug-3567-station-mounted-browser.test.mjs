@@ -173,3 +173,52 @@ test("idea-3567: Escape while Project overview hides a station keeps selection a
     assert.equal(await tryTab.getAttribute("aria-pressed"), "false");
   });
 });
+
+test("idea-3567: overview shows its title and clears active state on all station tabs (including Build/Try)", { skip, timeout: 90_000 }, async t => {
+  await visit(t, async page => {
+    await page.getByTestId("shell-v2-build-timeline").waitFor();
+    const tryTab = page.locator("#station-tab-try");
+    const usageTab = page.locator("#station-tab-usage");
+    const title = page.getByTestId("boring-overview-title");
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "true", "Build/Try starts pressed");
+
+    const assertNoStationCurrent = async label => {
+      const state = await page.evaluate(() => {
+        const tabs = [...document.querySelectorAll("button[id^='station-tab-']")];
+        return {
+          pressed: tabs.filter(el => el.getAttribute("aria-pressed") === "true").map(el => el.id),
+          current: tabs.filter(el => el.hasAttribute("aria-current")).map(el => el.id),
+          selected: tabs.filter(el => el.hasAttribute("aria-selected")).map(el => el.id),
+          moreActive: document.querySelector(".shell-v2-station-more")?.hasAttribute("data-active") ?? false,
+        };
+      });
+      assert.deepEqual(state, { pressed: [], current: [], selected: [], moreActive: false }, `${label}: no station marked current`);
+    };
+
+    // Case 1: open overview from Build (try).
+    await openOverview(page);
+    await title.waitFor();
+    assert.equal((await title.textContent())?.trim(), "Project overview");
+    await assertOnTop(title, "Project overview title from Build");
+    await assertNoStationCurrent("overview from Build");
+
+    await page.getByRole("button", { name: "Back to Cockpit", exact: true }).click();
+    await page.getByTestId("shell-v2-build-timeline").waitFor();
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "true", "Back to Cockpit restores Build/Try");
+
+    // Case 2: open overview from Usage (non-Build station).
+    await usageTab.click();
+    const panel = page.getByTestId("shell-v2-station-panel");
+    await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage");
+    await openOverview(page);
+    await title.waitFor();
+    await assertOnTop(title, "Project overview title from Usage");
+    await assertNoStationCurrent("overview from Usage");
+
+    await page.getByRole("button", { name: "Back to Cockpit", exact: true }).click();
+    await panel.waitFor();
+    await assertOnTop(panel, "Usage station after Back to Cockpit");
+    assert.equal(await usageTab.getAttribute("aria-pressed"), "true", "Back to Cockpit restores Usage");
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "false");
+  });
+});
