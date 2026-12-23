@@ -725,19 +725,27 @@ export async function isCleanMerge(cwd, sha, git = defaultGit) {
 }
 
 /**
- * idea-3572: returns the parent commit SHAs of a two-parent merge `sha` whose tree equals `sha`'s tree (e.g.
- * `git merge -s ours` or taking one parent verbatim). Returns [] for non-merges, octopus merges, real resolutions,
- * edited merges, bad ids or any git error (fail closed). Callers must verify that `review.base` is an ancestor of a
- * returned parent before skipping `sha`.
+ * idea-3572: returns `{ matched, dropped }` pairs for a two-parent merge `sha` where `tree(sha) === tree(matched)`.
+ * Returns [] for non-merges, octopus merges, real resolutions, edited merges, bad ids or any git error (fail closed).
+ * Callers must check (2) `matched` is not an ancestor of `review.base` and (3) no commit in `dropped ^matched` is
+ * reachable from `review.base` before skipping `sha`.
  */
-export async function noopMergeParents(cwd, sha, git = defaultGit) {
+export async function noopMergePairs(cwd, sha, git = defaultGit) {
   if (!OID_RE.test(String(sha))) return [];
   const parents = (await git(cwd, ["rev-list", "--parents", "-n", "1", sha]))?.trim().split(/\s+/);
   if (!parents || parents[0] !== sha || parents.length !== 3 || !parents.every(p => OID_RE.test(p))) return [];
   const rawTrees = await Promise.all(parents.map(p => git(cwd, ["rev-parse", "--verify", "--quiet", `${p}^{tree}`])));
   const trees = rawTrees.map(t => t?.trim() ?? "");
   if (!trees.every(t => OID_RE.test(t))) return [];
-  return parents.slice(1).filter((_, i) => trees[i + 1] === trees[0]);
+  const [, p1, p2] = parents;
+  const pairs = [];
+  if (trees[1] === trees[0]) pairs.push({ matched: p1, dropped: p2 });
+  if (trees[2] === trees[0]) pairs.push({ matched: p2, dropped: p1 });
+  return pairs;
+}
+
+export async function noopMergeParents(cwd, sha, git = defaultGit) {
+  return (await noopMergePairs(cwd, sha, git)).map(p => p.matched);
 }
 
 export async function isNoopMerge(cwd, sha, git = defaultGit) {

@@ -1,6 +1,6 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, isCleanMerge, noopMergeParents, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
+import { defaultGit, defaultGitResult, isCleanMerge, noopMergePairs, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 
@@ -156,23 +156,31 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
         unpushedBranches.push(name);
       }
     }
-    // Keep merges in the evidence check unless clean (idea-3392) or a two-parent no-op merge whose matched parent
-    // descends from review.base (idea-3572).
+    // Keep merges in the evidence check unless clean (idea-3392) or a skippable two-parent no-op merge (idea-3572).
     return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true,
       isMerge: parents.includes(" ") };
   });
   // idea-3392: a clean merge (tree == git's own merge of its parents) adds no hand-written change, so it needs no writer
   // run and names no writer: a lead's batch `merge --no-ff` of reviewed units. Writers still come from the non-merge
   // commits. A resolved, edited or octopus merge, or any git error, stays in the check (fail closed).
-  // idea-3572: a two-parent no-op merge (tree == one of its parents, e.g. `merge -s ours`) may be skipped only when
-  // `review.base` is an ancestor of a matched parent (`git merge-base --is-ancestor`), so `diff base..M == diff base..P`
-  // and every change relative to `base` comes from in-range commits that each require evidence. Any missing/invalid
-  // base, non-ancestor, or git error fails closed (no skip).
+  // idea-3572: skip a two-parent no-op merge M (tree(M) == tree(A), dropped parent D) only when:
+  //   (1) M has exactly 2 parents (enforced by noopMergePairs);
+  //   (2) A is in range, i.e. A is NOT an ancestor of review.base (`merge-base --is-ancestor` exits 1);
+  //   (3) no commit in `D ^A` is reachable from review.base (`rev-list --count D ^A` == `rev-list --count D ^A ^base`).
+  // Any missing/invalid base or git error fails closed (no skip). A itself remains in `commits` and needs its own evidence.
   const isSkippableNoopMerge = async (sha) => {
     if (!/^[0-9a-f]{40,64}$/.test(String(review.base ?? ""))) return false;
-    const matchedParents = await noopMergeParents(cwd, sha);
-    for (const p of matchedParents) {
-      if ((await defaultGit(cwd, ["merge-base", "--is-ancestor", review.base, p])) === "") return true;
+    const pairs = await noopMergePairs(cwd, sha);
+    for (const { matched: a, dropped: d } of pairs) {
+      const isAnc = await defaultGitResult(cwd, ["merge-base", "--is-ancestor", a, review.base]);
+      if (isAnc.code !== 1) continue;
+      const [total, withoutBase] = await Promise.all([
+        defaultGit(cwd, ["rev-list", "--count", d, `^${a}`]),
+        defaultGit(cwd, ["rev-list", "--count", d, `^${a}`, `^${review.base}`]),
+      ]);
+      const t = total?.trim() ?? "";
+      const w = withoutBase?.trim() ?? "";
+      if (/^\d+$/.test(t) && t === w) return true;
     }
     return false;
   };

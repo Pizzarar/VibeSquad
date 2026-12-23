@@ -298,9 +298,10 @@ test("idea-3572 H1: nested skipped merges bottoming out on an out-of-range paren
     const labels = { branch: UNIT };
     const review = await inspectReview(repo, labels);
     assert.equal(review.elevated, true);
-    // Under the base-ancestor rule, m1 is NOT skipped (review.base r2 is not an ancestor of matched parent r1), so
-    // promiseWriters refuses on m1. m2 IS skipped because review.base r2 IS an ancestor of matched parent m1 (via UNIT)
-    // and diff r2..m2 === diff r2..m1, so m1 remains in the check and accounts for the revert of r2.
+    // Under rule (1)+(2)+(3), m1 is NOT skipped (matched parent r1 is an ancestor of review.base r2, failing (2)), so
+    // promiseWriters refuses on m1. m2 IS skipped because m1 is not an ancestor of r2 and r2 is already an ancestor of
+    // m1 (via UNIT), so no commit in side-nested ^m1 is reachable from r2; m1 stays in the check and accounts for the
+    // revert of r2.
     await assert.rejects(
       promiseWriters(repo, labels, review, agents),
       error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
@@ -450,5 +451,130 @@ test("idea-3572 r3: matched parent has base as ancestor, but matched parent's ow
         error.message.includes(p.slice(0, 8)) &&
         !error.message.includes(m.slice(0, 8)),
     );
+  }),
+);
+
+test("idea-3572 r3 (adversarial): dropped side brings in master via a clean merge -> refuses on M",
+  withRepo(async ({ dir, repo, root }) => {
+    const r1 = root;
+    const r2 = commitFile(repo, "test/token-flag-readers-2821.test.mjs", "HARDENED security check\n", T0 - 5 * MIN);
+    git(repo, ["update-ref", "refs/remotes/origin/master", r2]);
+
+    // A: legit unit commit off old master r1.
+    git(repo, ["checkout", "-q", "-b", UNIT, r1]);
+    commitFile(repo, "shared.txt", "legit claude work\n", T0);
+
+    // D: side branch off r1 that merges master r2 cleanly (no direct parent == r2).
+    const side = join(dir, "worktrees", "side-with-master");
+    git(repo, ["worktree", "add", "-q", "-b", "side-with-master", side, r1]);
+    commitFile(side, "side.txt", "side work\n", T0 + 5 * MIN);
+    git(side, ["merge", "-q", "--no-ff", "--no-edit", r2], T0 + 6 * MIN);
+
+    // Lead runs -s ours on A merging D -> drops r2 indirectly.
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", "side-with-master"], T0 + 3 * 60 * MIN);
+    const m = git(repo, ["rev-parse", "HEAD"]);
+    assert.equal(await isNoopMerge(repo, m), true);
+
+    const agents = [
+      writerRun("rn-claude", "claude", "claude-opus-5-5", repo, T0 - MIN, T0 + 2 * MIN),
+      writerRun("rn-gemini", "antigravity-cli", "gemini-4-neon", side, T0 + 4 * MIN, T0 + 7 * MIN),
+    ];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.elevated, true);
+    assert.equal(review.base, r2);
+    await assert.rejects(
+      promiseWriters(repo, labels, review, agents),
+      error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
+        error.message.includes(m.slice(0, 8)),
+    );
+  }),
+);
+
+test("idea-3572 r3 (adversarial): A based on old master while D carries base indirectly -> refuses on M",
+  withRepo(async ({ dir, repo, root }) => {
+    const r1 = root;
+    const r2 = commitFile(repo, "test/token-flag-readers-2821.test.mjs", "HARDENED security check\n", T0 - 5 * MIN);
+    git(repo, ["update-ref", "refs/remotes/origin/master", r2]);
+
+    // A: legit commit off old master r1.
+    git(repo, ["checkout", "-q", "-b", UNIT, r1]);
+    commitFile(repo, "shared.txt", "legit claude work\n", T0);
+
+    // D: branch forked from r2 with its own commit (so D is strictly ahead of base r2).
+    const side = join(dir, "worktrees", "side-off-base");
+    git(repo, ["worktree", "add", "-q", "-b", "side-off-base", side, r2]);
+    commitFile(side, "side.txt", "work off r2\n", T0 + 5 * MIN);
+
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", "side-off-base"], T0 + 3 * 60 * MIN);
+    const m = git(repo, ["rev-parse", "HEAD"]);
+    assert.equal(await isNoopMerge(repo, m), true);
+
+    const agents = [
+      writerRun("rn-claude", "claude", "claude-opus-5-5", repo, T0 - MIN, T0 + 2 * MIN),
+      writerRun("rn-gemini", "antigravity-cli", "gemini-4-neon", side, T0 + 4 * MIN, T0 + 6 * MIN),
+    ];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.elevated, true);
+    assert.equal(review.base, r2);
+    await assert.rejects(
+      promiseWriters(repo, labels, review, agents),
+      error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
+        error.message.includes(m.slice(0, 8)),
+    );
+  }),
+);
+
+test("idea-3572 r3 (Desk7 shape): A off old master, D off old master (neither reaches base) -> skips M, checks A and D",
+  withRepo(async ({ dir, repo, root }) => {
+    const r1 = root;
+    const r2 = commitFile(repo, "test/token-flag-readers-2821.test.mjs", "HARDENED security check\n", T0 - 5 * MIN);
+    git(repo, ["update-ref", "refs/remotes/origin/master", r2]);
+
+    // A: legit commit off old master r1 (touches Tier A file separately so review is elevated).
+    git(repo, ["checkout", "-q", "-b", UNIT, r1]);
+    commitFile(repo, "test/token-flag-readers-2821.test.mjs", "ours token change\n", T0);
+
+    // D: branch off old master r1 (does NOT contain r2).
+    const side = join(dir, "worktrees", "side-stale");
+    git(repo, ["worktree", "add", "-q", "-b", "side-stale", side, r1]);
+    commitFile(side, "side.txt", "stale side\n", T0 + 5 * MIN);
+
+    // M: -s ours keeping A, dropping D.
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", "side-stale"], T0 + 60 * MIN);
+    const m = git(repo, ["rev-parse", "HEAD"]);
+    assert.equal(await isNoopMerge(repo, m), true);
+
+    // Later merge r2 into UNIT cleanly? No, conflict on token file — resolve with a recorded commit after M
+    // (Wait: base in this test with no r2 in UNIT is r1; we want base == r2, so merge r2 cleanly via another file).
+    // Reset to verify r2 as review.base with non-conflicting A and D:
+    const tip2 = join(dir, "worktrees", "unit-after-r2");
+    git(repo, ["worktree", "add", "-q", "-b", "unit-after-r2", tip2, r1]);
+    commitFile(tip2, "shared.txt", "ours shared\n", T0);
+    const side2 = join(dir, "worktrees", "side-stale-2");
+    git(repo, ["worktree", "add", "-q", "-b", "side-stale-2", side2, r1]);
+    commitFile(side2, "shared.txt", "theirs shared\n", T0 + 5 * MIN);
+    git(tip2, ["merge", "-q", "-s", "ours", "--no-edit", "side-stale-2"], T0 + 60 * MIN);
+    const m2 = git(tip2, ["rev-parse", "HEAD"]);
+    assert.equal(await isCleanMerge(tip2, m2), false);
+    assert.equal(await isNoopMerge(tip2, m2), true);
+    // Cleanly bring r2 into unit-after-r2 AFTER m2 (mirrors desk-one-decide 3d0355389 before merging 57e5bd4cf).
+    git(tip2, ["merge", "-q", "--no-ff", "--no-edit", r2], T0 + 120 * MIN);
+    const afterR2 = git(tip2, ["rev-parse", "HEAD"]);
+    assert.equal(await isCleanMerge(tip2, afterR2), true);
+    // Touch a Tier A file with a recorded run so review is elevated.
+    commitFile(tip2, "test/token-flag-readers-2821.test.mjs", "HARDENED security check\nunit addition\n", T0 + 130 * MIN);
+
+    const agents = [
+      writerRun("rn-claude-a", "claude", "claude-opus-5-5", tip2, T0 - MIN, T0 + 2 * MIN),
+      writerRun("rn-gemini-d", "antigravity-cli", "gemini-4-neon", side2, T0 + 4 * MIN, T0 + 6 * MIN),
+      writerRun("rn-claude-u", "claude", "claude-opus-5-5", tip2, T0 + 129 * MIN, T0 + 131 * MIN),
+    ];
+    const labels = { branch: "unit-after-r2" };
+    const review = await inspectReview(tip2, labels);
+    assert.equal(review.elevated, true);
+    assert.equal(review.base, r2);
+    assert.deepEqual(await promiseWriters(tip2, labels, review, agents), ["claude", "gemini"]);
   }),
 );
