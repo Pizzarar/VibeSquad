@@ -785,7 +785,8 @@ export function FeatureGantt({
     setIdeaNote(null);
     setBusyIdeaId(card.id);
     try {
-      await triageInbox({ action: "update", cardId: card.id, patch: { status: "accepted" } });
+      // Same as the Inbox: clear the park only. "accepted" would also approve the idea.
+      await triageInbox({ action: "update", cardId: card.id, patch: { status: "parked", parkedAt: null } });
     } catch (e) {
       setIdeaNote(e instanceof Error ? e.message : String(e));
     } finally {

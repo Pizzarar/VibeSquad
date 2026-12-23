@@ -1,9 +1,11 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { PNG } from "pngjs";
+import { triageInboxCardsAsync } from "../server/inbox.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 import { etWallTimeToUtcMs } from "../src/featureTimelineTiming.ts";
 
@@ -457,10 +459,16 @@ async function openFixturePage(t, fixture, opts, body) {
         ["**/__vibesquad/inbox/triage", async r => {
           const b = JSON.parse(r.request().postData() || "{}");
           triageBodies.push(b);
-          if (b.action === "update" && b.cardId && b.patch?.status === "accepted") {
-            inboxState = inboxState.map(c => c.id === b.cardId ? { ...c, status: "accepted", parkedAt: undefined } : c);
+          // The real server code answers, so the page shows what would really be saved.
+          const home = fs.mkdtempSync(path.join(tmpdir(), "vs-gantt-inbox-"));
+          try {
+            fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify(inboxState));
+            const out = await triageInboxCardsAsync({ ...b, baseHome: home });
+            inboxState = out.cards;
+            return await r.fulfill({ json: { ok: true, ...out } });
+          } finally {
+            fs.rmSync(home, { recursive: true, force: true });
           }
-          return r.fulfill({ json: { ok: true, cards: inboxState } });
         }],
         [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: inboxState } })],
         ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
@@ -474,7 +482,7 @@ async function openFixturePage(t, fixture, opts, body) {
     await page.getByTestId(skin ? "feature-gantt" : "feature-timeline").waitFor();
     await page.evaluate(() => document.fonts.ready);
     await page.waitForTimeout(800);
-    await body({ page, statusUrls, triageBodies });
+    await body({ page, statusUrls, triageBodies, inboxCards: () => inboxState });
     if (shot) {
       fs.mkdirSync(path.dirname(shot), { recursive: true });
       await page.screenshot({ path: shot });
@@ -773,19 +781,24 @@ test("timeline mock match: real estimate ends, short connectors, axis, tint, pan
   });
 });
 
-test("B2 final-mock Gantt: Unpark calls inbox triage and 1440x900 label check & screenshot", { skip, timeout: 90_000 }, async t => {
+test("B2 final-mock Gantt: Unpark clears the park without approving the idea, and 1440x900 label check & screenshot", { skip, timeout: 90_000 }, async t => {
   const demo = makeDemoFixture();
   const shot1440 = SHOTS ? path.join(SHOTS, "gantt-1440.png") : "";
-  await openFixturePage(t, demo, { width: 1440, height: 900, shot: shot1440 }, async ({ page, triageBodies }) => {
+  await openFixturePage(t, demo, { width: 1440, height: 900, shot: shot1440 }, async ({ page, triageBodies, inboxCards }) => {
     const gantt = page.getByTestId("feature-gantt");
     const labelCheck1440 = await checkLabelsAndOverlap(page);
     assert.deepEqual(labelCheck1440, [], `1440px label overlap issues: ${JSON.stringify(labelCheck1440)}`);
     await gantt.getByTestId("fg-ideas").getByRole("button", { name: "Unpark" }).click();
-    await page.waitForTimeout(200);
+    const idea = gantt.getByTestId("fg-ideas").locator(".fg-idea-item", { hasText: "Auto-clean old agent folders" });
+    await idea.getByRole("button", { name: "Start", exact: true }).waitFor();
+    assert.equal(await gantt.getByTestId("fg-ideas").getByRole("button", { name: "Unpark" }).count(), 0);
     assert.equal(triageBodies.length, 1);
     assert.equal(triageBodies[0].action, "update");
     assert.equal(triageBodies[0].cardId, "i4");
-    assert.equal(triageBodies[0].patch?.status, "accepted");
+    assert.deepEqual(triageBodies[0].patch, { status: "parked", parkedAt: null });
+    const saved = inboxCards().find(c => c.id === "i4");
+    assert.equal(saved.status, "parked", "Unpark must not send \"accepted\", which is what Approve the build sends");
+    assert.equal(saved.parkedAt, undefined, "Unpark clears the park");
   });
 });
 
