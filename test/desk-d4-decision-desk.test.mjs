@@ -80,10 +80,19 @@ writeFileSync(join(dir, "shellV2CockpitNeeds.mjs"), transformSync("shellV2Cockpi
 writeFileSync(join(dir, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(join(ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code.replace("./contextChipLogic.ts", "./contextChipLogic.mjs"));
 writeFileSync(join(dir, "CardPayloadLine.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("CardPayloadLine.tsx", readFileSync(join(ROOT, "src", "CardPayloadLine.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 writeFileSync(join(dir, "inboxCardType.mjs"), transformSync("inboxCardType.ts", readFileSync(join(ROOT, "src", "inboxCardType.ts"), "utf8"), { lang: "ts" }).code);
+stub("decideLink.mjs", `export const OPEN_DECIDE_EVENT = "vs:open-decide"; export const openDecideAt = () => {}; export const clearDecideTarget = () => {}; export const getDecideTarget = () => ({ askId: null, seq: 0 }); export const useDecideTarget = () => ({ askId: null, seq: 0 });`);
+writeFileSync(join(dir, "decideCounts.mjs"), transformSync("decideCounts.ts", readFileSync(join(ROOT, "src", "decideCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/(\w+)\.ts"/g, (_m, n) => `from "./${n}.mjs"`).replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
+stub("BoringInbox.mjs", `export const InboxChatDecisions = () => null; export const openNeedsYouRow = () => {};`);
+stub("DecisionCard.mjs", ``);
+stub("pinActions.mjs", `export const dismissDecision = () => {};`);
+stub("paseo.mjs", `export const clearNeedsYou = async () => {}; export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => {};`);
+stub("token-flag-text.mjs", `export const ownerNeedsYouOf = () => false;`);
+stub("userName.mjs", `export const getDeviceRole = () => "owner"; export const getLocalReadOnly = () => false;`);
 const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
 const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc + "\nexport { NewWaiver, ReviewWaivers, grantStatus, waiverScope };", { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
+  .replace(/from "\.\.\/server\/token-flag-text\.mjs"/, `from "./token-flag-text.mjs"`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
 // Shared answer state (R9) lives in its own module; the desk imports it.
 writeFileSync(join(dir, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(join(ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));

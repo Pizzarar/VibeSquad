@@ -1,0 +1,64 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { computeDecideCounts, formatDecideCount } from "../src/decideCounts.ts";
+import { clearDecideTarget, getDecideTarget, openDecideAt } from "../src/decideLink.ts";
+
+const makeView = (id, folder) => ({
+  team: { id, name: id, folder: folder ?? null, color: "#9b72e8", lanes: [] },
+  lanes: [],
+  members: [],
+  running: 0,
+  needsYou: 0,
+});
+
+test("computeDecideCounts: counts awake decisions (incl offscreen) + unanswered chat asks, deduped", () => {
+  const views = [makeView("vibesquad"), makeView("asleep-proj", "Sleep")];
+  const folders = [{ name: "Sleep", asleep: true }];
+  const decisions = [
+    { id: "d1", squad: "vibesquad", lane: "desk", ask: "D1", kind: "yesno", ts: 1000 },
+    { id: "d1", squad: "vibesquad", lane: "desk", ask: "D1 dup", kind: "yesno", ts: 1000 },
+    { id: "d2", squad: "vibesquad", lane: "desk", ask: "D2 offscreen", kind: "offscreen", ts: 2000 },
+    { id: "mirror1", squad: "vibesquad", lane: "desk", ask: "Mirror", kind: "yesno", sourceRef: "ref-1", ts: 3000 },
+    { id: "d-asleep", squad: "asleep-proj", lane: "desk", ask: "Asleep ask", kind: "yesno", ts: 500 },
+  ];
+  const chatOffersByProject = new Map([
+    ["vibesquad", [
+      { id: "c1", summary: "Chat 1", action: "Do it", alternatives: ["Other"], answered: false, riffLane: null, sourceRef: "ref-1" },
+      { id: "c2", summary: "Chat 2 answered", action: "Done", alternatives: [], answered: true, riffLane: null },
+    ]],
+  ]);
+
+  const counts = computeDecideCounts({ decisions, views, folders, chatOffersByProject, decisionsKnown: true });
+  assert.equal(counts.total, 3, "d1 + d2 + c1 (mirror1 suppressed, c2 answered, d-asleep excluded)");
+  assert.equal(counts.byProject.get("vibesquad"), 3);
+  assert.equal(counts.byProject.has("asleep-proj"), false);
+  assert.equal(counts.asleepCount, 1);
+  assert.equal(counts.asleepOldestTs, 500);
+});
+
+test("computeDecideCounts: unknown data yields null total and formats as em-dash", () => {
+  const counts = computeDecideCounts({
+    decisions: [],
+    views: [makeView("vibesquad")],
+    folders: [],
+    chatOffersByProject: new Map(),
+    decisionsKnown: false,
+  });
+  assert.equal(counts.total, null);
+  assert.equal(formatDecideCount(counts.total), "—");
+  assert.equal(formatDecideCount(0), "0");
+});
+
+test("openDecideAt: sets and clears target askId with monotonic seq", () => {
+  clearDecideTarget();
+  const s0 = getDecideTarget().seq;
+  openDecideAt("ask-42");
+  const t1 = getDecideTarget();
+  assert.equal(t1.askId, "ask-42");
+  assert.equal(t1.seq, s0 + 1);
+  openDecideAt();
+  const t2 = getDecideTarget();
+  assert.equal(t2.askId, null);
+  assert.equal(t2.seq, s0 + 2);
+});
