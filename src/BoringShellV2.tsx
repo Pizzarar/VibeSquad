@@ -32,6 +32,7 @@ import "./shellV2Weird.css";
 import { useSkin } from "./useSkin";
 import "./shellV2MockSkin.css";
 import { ChromeStrip, PlainToggle } from "./ShellV2Weird";
+import { CrunchToggle } from "./CrunchToggle";
 import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
 import { projectRailItems } from "./shellV2ProjectRailLogic";
@@ -998,6 +999,7 @@ export function BoringShellV2({ project, onNeedsProject, projectViews, projectFo
       {cockpit.navigation}
       {controllerFlip}
       {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="menu" />}
+      {project && <CrunchToggle key={project.id} teamId={project.id} variant="boring" />}
       {revert}
       {classic}
       <PlainToggle />

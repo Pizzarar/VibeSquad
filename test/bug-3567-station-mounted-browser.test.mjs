@@ -222,3 +222,55 @@ test("idea-3567: overview shows its title and clears active state on all station
     assert.equal(await tryTab.getAttribute("aria-pressed"), "false");
   });
 });
+
+test("idea-3567: all classic chrome controls are reachable from Project overview", { skip, timeout: 90_000 }, async t => {
+  await visit(t, async page => {
+    await page.getByTestId("shell-v2-build-timeline").waitFor();
+    await openOverview(page);
+    await page.getByTestId("boring-overview-title").waitFor();
+
+    // Always-visible controls from overview: Projects rail, Settings gear, Hold All in transport bar.
+    await assertOnTop(page.locator('.shell-v2-project-rail[data-variant="cockpit"]'), "Projects rail");
+    await assertOnTop(page.locator(".shell-v2-rail-gear"), "Settings gear on rail");
+    await assertOnTop(page.getByTestId("shell-v2-hold-all"), "Hold All in header transport bar");
+
+    // Navigate menu controls: Home, Search, Settings, Back to Classic, Plain, Revert One Chat, Crunch all lanes, Hold Card, Hold Lane cards.
+    const navSummary = page.locator(".shell-v2-cockpit-menu > summary");
+    const navMenu = page.locator(".shell-v2-cockpit-menu > div");
+    await navSummary.click();
+    await assertOnTop(navMenu.getByRole("button", { name: "Home", exact: true }), "Home in Navigate");
+    await assertOnTop(navMenu.getByRole("button", { name: "Search", exact: true }), "Search in Navigate");
+    await assertOnTop(navMenu.locator(".shell-v2-cockpit-menu-settings"), "Settings in Navigate");
+    await assertOnTop(navMenu.getByTestId("shell-v2-back-classic"), "Back to Classic in Navigate");
+    await assertOnTop(navMenu.getByTestId("shell-v2-plain-toggle"), "Plain in Navigate");
+    await assertOnTop(navMenu.getByTestId("shell-v2-revert-classic"), "Revert One Chat in Navigate");
+    await assertOnTop(navMenu.getByTestId("crunch-toggle"), "Crunch all lanes in Navigate");
+    await assertOnTop(navMenu.getByTestId("shell-v2-hold-card"), "Hold Card in Navigate");
+    await assertOnTop(navMenu.getByTestId("shell-v2-hold-lane"), "Hold Lane cards in Navigate");
+
+    // Verify Plain actually toggles from Navigate while overview stays open.
+    const plain = navMenu.getByTestId("shell-v2-plain-toggle");
+    assert.equal(await plain.getAttribute("aria-pressed"), "false");
+    await plain.click();
+    assert.equal(await plain.getAttribute("aria-pressed"), "true");
+    await plain.click();
+    assert.equal(await plain.getAttribute("aria-pressed"), "false");
+    await page.keyboard.press("Escape");
+
+    // Project rail + menu controls: New folder, Sleep, Light/Dark, Phone hint.
+    await page.locator(".shell-v2-rail-plus > summary").click();
+    const plusMenu = page.locator(".shell-v2-rail-plus-menu");
+    await assertOnTop(plusMenu.getByRole("button", { name: "New folder", exact: true }), "New folder in rail + menu");
+    await assertOnTop(plusMenu.getByRole("button", { name: /^Sleep .+…$/ }), "Sleep in rail + menu");
+    await assertOnTop(plusMenu.getByRole("button", { name: /^(Light|Dark)$/, exact: true }), "Light/Dark in rail + menu");
+    await assertOnTop(plusMenu.locator(".shell-v2-rail-plus-foot p"), "Phone hint in rail + menu");
+    assert.match((await plusMenu.locator(".shell-v2-rail-plus-foot p").textContent()) ?? "", /Phone:/);
+    // Toggle Light/Dark and back.
+    const themeBtn = plusMenu.getByRole("button", { name: /^(Light|Dark)$/, exact: true });
+    assert.equal((await themeBtn.textContent())?.trim(), "Light");
+    await themeBtn.click();
+    await page.getByRole("button", { name: "Dark", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Dark", exact: true }).click();
+    await page.getByRole("button", { name: "Light", exact: true }).waitFor();
+  });
+});
