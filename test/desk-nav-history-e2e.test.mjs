@@ -351,7 +351,7 @@ test("B1: urlSyncDecision never pushes while a pop is active; takeStorybookRepla
 // history.length by exactly 1, write no interim URL (no mixed team=<x>&agent=<y> entry), and one Back must return to the chat.
 const B2_ROUTES = {
   "a Ctrl+K agent pick": async (page) => { await page.keyboard.press("Control+k"); await page.waitForTimeout(400); await page.keyboard.type("UI Lab"); await page.waitForTimeout(400); await page.keyboard.press("Enter"); },
-  "b Needs-you row": (page) => page.getByTestId("boring-needs-open-demo-lead-efi").click(),
+  "b Needs-you row": (page) => page.getByTestId("boring-decision-card-ny-00000000000000000005").locator(".boring-decision-asker").click(),
   "c project lane Lead": (page) => page.getByTestId("boring-project-lead-ui-lab").click(),
   "d project row": (page) => projectRow(page, "Main Game Project"),
   "e notification click": (page) => page.evaluate(() => window.postMessage({ type: "vs:select-agent", agentId: "demo-lead-ui" }, "*")),
@@ -361,7 +361,7 @@ const B2_ROUTES = {
   "g notification click with focus=needs-you": (page) => page.evaluate(() => window.postMessage({ type: "vs:select-agent", agentId: "demo-lead-ui", url: "/?focus=needs-you" }, "*")),
 };
 const B2_FROM_OVERVIEW = new Set(["f notification click from the Overview"]);
-const B2_FINAL = { "a Ctrl+K agent pick": "?demo=&team=efi&agent=demo-lead-ui", "b Needs-you row": "?demo=&team=efi&agent=demo-lead-efi", "c project lane Lead": "?demo=&team=efi&agent=demo-lead-ui", "d project row": "?demo=&team=efi", "e notification click": "?demo=&team=efi&agent=demo-lead-ui", "f notification click from the Overview": "?demo=&team=efi&agent=demo-lead-ui", "g notification click with focus=needs-you": "?demo=&team=efi&agent=demo-lead-ui" };
+const B2_FINAL = { "a Ctrl+K agent pick": "?demo=&team=efi&agent=demo-lead-ui", "b Needs-you row": "?demo=&team=efi", "c project lane Lead": "?demo=&team=efi&agent=demo-lead-ui", "d project row": "?demo=&team=efi", "e notification click": "?demo=&team=efi&agent=demo-lead-ui", "f notification click from the Overview": "?demo=&team=efi&agent=demo-lead-ui", "g notification click with focus=needs-you": "?demo=&team=efi&agent=demo-lead-ui" };
 for (const [route, act] of Object.entries(B2_ROUTES)) {
   const fromOv = B2_FROM_OVERVIEW.has(route);
   const fromDecide = route === "b Needs-you row";

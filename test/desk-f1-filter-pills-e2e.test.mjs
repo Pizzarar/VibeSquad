@@ -119,12 +119,12 @@ async function openDesk({ openPage, step, baseUrl }, { theme, width, height, dpr
 }
 
 // Pills render before the decisions fetch resolves, so a fixed sleep raced it under load: wait for the
-// store to be loaded (summary leaves the empty-store text) instead.
+// One Decide heading count to leave the checking/unknown state instead.
 async function waitDeskReady(page) {
   await page.waitForSelector('[data-testid="boring-decision-pills-on-hold"]', { timeout: 20000 });
   await page.waitForFunction(() => {
-    const t = document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? "";
-    return /[1-9]\d* open|selected projects/.test(t);
+    const t = document.querySelector('[data-testid="one-decide-count"]')?.textContent ?? "";
+    return /^\d+ asks? need/.test(t);
   }, null, { timeout: 20000 });
 }
 
@@ -165,8 +165,8 @@ for (const cfg of [
       assert.equal(await page.locator('[data-testid="boring-decision-offscreen-ny-f1-06"]').count(), 0, "forework absent from off-screen strip");
       assert.equal(await page.locator('[data-testid="boring-decision-strip-squad-forework"]').count(), 0, "forework absent from status rail");
       assert.equal(await page.locator('[data-testid="boring-decision-strip-squad-sbb"]').count(), 0, "sbb absent from status rail");
-      assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "4 open · 3 here · 1 off-screen");
-      assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${4 + await page.getByTestId("boring-needs-you-item").count()}`, "Decide badge matches filtered open count");
+      assert.equal(await page.locator('[data-testid="one-decide-count"]').textContent(), "4 asks need you", "One Decide heading counts awake asks");
+      assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "Decide badge matches awake ask count");
 
       // Capture viewport screenshot at the needed size only
       await page.screenshot({ path: path.join(SHOTS_DIR, `${cfg.name}.png`), fullPage: false });
@@ -180,7 +180,7 @@ for (const cfg of [
         assert.equal(await page.locator('[data-testid="boring-decision-squad-forework"]').count(), 1);
         assert.equal(await page.locator('[data-testid="boring-decision-offscreen-ny-f1-06"]').count(), 1);
         assert.equal(await page.locator('[data-testid="boring-decision-strip-squad-sbb"]').count(), 1);
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${6 + await page.getByTestId("boring-needs-you-item").count()}`, "Decide badge updates live on pill toggles");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "Decide badge stays at awake ask count across pill toggles");
         assert.equal(await page.evaluate(() => location.search), "?demo=&view=decisions", "filter is not in the URL");
 
         await page.reload({ waitUntil: "domcontentloaded" });
@@ -192,18 +192,23 @@ for (const cfg of [
         assert.equal(await page.locator('[data-testid="boring-decision-squad-forework"]').count(), 1);
         assert.equal(await page.locator('[data-testid="boring-decision-offscreen-ny-f1-06"]').count(), 1);
         assert.equal(await page.locator('[data-testid="boring-decision-strip-squad-sbb"]').count(), 1);
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${6 + await page.getByTestId("boring-needs-you-item").count()}`, "Decide badge stays synced after reload");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "Decide badge stays synced after reload");
 
         // 3. All & Active presets
         await page.locator('[data-testid="boring-decision-preset-all"]').click();
         assert.equal(await page.locator('[data-testid="boring-decision-pill-site"]').getAttribute("aria-pressed"), "true");
-        assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "7 open · 5 here · 2 off-screen");
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${7 + await page.getByTestId("boring-needs-you-item").count()}`, "Decide badge matches All preset");
+        assert.equal(await page.locator('[data-testid="boring-decision-squad-site"]').count(), 1);
+        assert.equal(await page.locator('[data-testid="boring-decision-squad-forework"]').count(), 1);
+        assert.equal(await page.locator('[data-testid="boring-decision-squad-sbb"]').count(), 1);
+        assert.equal(await page.locator('[data-testid="boring-decision-offscreen-ny-f1-06"]').count(), 1);
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "Decide badge stays at awake ask count on All preset");
         await page.locator('[data-testid="boring-decision-preset-active"]').click();
         assert.equal(await page.locator('[data-testid="boring-decision-pill-forework"]').getAttribute("aria-pressed"), "false");
         assert.equal(await page.locator('[data-testid="boring-decision-pill-sbb"]').getAttribute("aria-pressed"), "false");
-        assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "4 open · 3 here · 1 off-screen");
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${4 + await page.getByTestId("boring-needs-you-item").count()}`, "Decide badge matches Active preset");
+        assert.equal(await page.locator('[data-testid="boring-decision-squad-forework"]').count(), 0);
+        assert.equal(await page.locator('[data-testid="boring-decision-squad-sbb"]').count(), 0);
+        assert.equal(await page.locator('[data-testid="boring-decision-offscreen-ny-f1-06"]').count(), 0);
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "Decide badge stays at awake ask count on Active preset");
 
         // 4. Stage an answer, hide its project -> "+1 hidden (Project)" + pill dot; unhide -> answer intact
         await page.locator('[data-testid="boring-decision-lean-ny-f1-01"]').click();
@@ -215,7 +220,7 @@ for (const cfg of [
         assert.equal(await sendBtn.isDisabled(), true, "0 visible answers keeps Send disabled");
         assert.equal(await page.locator('[data-testid="boring-decision-pill-staged-dot-vibesquad"]').count(), 1, "hidden staged pill shows dot");
         assert.equal(await page.locator('[data-testid="boring-decision-pill-vibesquad"]').getAttribute("title"), "1 staged answer hidden");
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${2 + await page.getByTestId("boring-needs-you-item").count()}`, "Decide badge drops when vibesquad hidden");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "Decide badge stays at awake ask count when vibesquad hidden");
 
         // Stage a visible answer too -> "Send 1 answer · +1 hidden (VibeSquad)"
         await page.locator('[data-testid="boring-decision-lean-ny-f1-03"]').click();
@@ -236,7 +241,7 @@ for (const cfg of [
         assert.equal(await sendBtn.getAttribute("title"), null);
         assert.equal(await page.locator('[data-testid="boring-decision-pill-staged-dot-vibesquad"]').count(), 0);
         assert.equal(await page.locator('[data-testid="boring-decision-pill-staged-dot-efi"]').count(), 0);
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${4 + await page.getByTestId("boring-needs-you-item").count()}`, "Decide badge restores when vibesquad unhidden");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "Decide badge stays at awake ask count when vibesquad unhidden");
       }
 
       assert.deepEqual(errs, [], `no pageerrors: ${errs.join("; ")}`);
@@ -249,16 +254,18 @@ test("F1 Done-check (on-hold only): hidden decisions are excluded and the empty 
   resetBackend();
   state.items = state.items.filter((i) => i.squad === "forework" || i.squad === "sbb");
   await withDesk(t, { name: "on-hold-only", theme: "dark", width: 1920, height: 1080, dpr: 1 }, async (page, errs) => {
-    assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${0 + await page.getByTestId("boring-needs-you-item").count()}`, "Decide badge only counts Needs-you rows when all decisions are asleep");
-    assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "0 open in selected projects");
+    assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 0", "Decide badge is 0 when all decisions are asleep");
+    assert.equal(await page.locator('[data-testid="one-decide-count"]').textContent(), "0 asks need you", "One Decide heading is 0 when all decisions are asleep");
     const emptyText = await page.locator('[data-testid="boring-decision-empty"]').textContent();
     assert.match(emptyText ?? "", /3 items hidden by the filter/, "empty state reports hidden count");
     const showAll = page.locator('[data-testid="boring-decision-empty-show-all"]');
     assert.equal(await showAll.textContent(), "Show all");
 
     await showAll.click();
-    assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${3 + await page.getByTestId("boring-needs-you-item").count()}`, "Show all updates Decide badge live");
-    assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "3 open · 2 here · 1 off-screen");
+    assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 0", "Decide badge stays at awake ask count after Show all");
+    assert.equal(await page.locator('[data-testid="boring-decision-squad-forework"]').count(), 1);
+    assert.equal(await page.locator('[data-testid="boring-decision-squad-sbb"]').count(), 1);
+    assert.equal(await page.locator('[data-testid="boring-decision-offscreen-ny-f1-06"]').count(), 1);
     assert.equal(await page.locator('[data-testid="boring-decision-empty"]').count(), 0);
     assert.deepEqual(errs, [], `no pageerrors: ${errs.join("; ")}`);
   });
