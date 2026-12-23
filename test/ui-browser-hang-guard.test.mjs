@@ -5,8 +5,10 @@
 // instead of holding the event loop until the 900s per-file watchdog.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import { createServer } from "node:http";
 import net from "node:net";
+import os from "node:os";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 import { test } from "node:test";
@@ -348,10 +350,12 @@ test("subprocess exit proof: a timed-out browser test (both step timeout and t.s
     });
   `;
 
+  const slotDir = fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "vs-hang-guard-slots-"));
   const t0 = Date.now();
   const res = await new Promise((resolve, reject) => {
     const proc = spawn(process.execPath, ["--input-type=module", "-e", script], {
       cwd: REPO_ROOT,
+      env: { ...process.env, VS_BROWSER_SLOTS_DIR: slotDir },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
@@ -431,10 +435,12 @@ test("real Playwright + Chromium: a hung renderer evaluate under t.signal timeou
     });
   `;
 
+  const slotDir = fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "vs-hang-guard-slots-"));
   const t0 = Date.now();
   const res = await new Promise((resolve, reject) => {
     const proc = spawn(process.execPath, ["--input-type=module", "-e", script], {
       cwd: REPO_ROOT,
+      env: { ...process.env, VS_BROWSER_SLOTS_DIR: slotDir },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
@@ -462,6 +468,7 @@ test("real Playwright + Chromium: a hung renderer evaluate under t.signal timeou
       assert.equal(await waitPidDead(browserPid), true, `real Chromium pid ${browserPid} must not linger`);
     }
   } finally {
+    fs.rmSync(slotDir, { recursive: true, force: true });
     if (browserPid > 0 && pidAlive(browserPid)) {
       try { process.kill(browserPid, "SIGKILL"); } catch {}
     }

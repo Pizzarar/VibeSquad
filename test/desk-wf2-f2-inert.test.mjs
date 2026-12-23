@@ -49,7 +49,7 @@ test("project status spans lanes, while the pill chooses the view for its own la
   }
 });
 
-test("hub chat keeps promise controls in the header and opens captured proposals in both themes", { timeout: 60_000 }, async (t) => {
+test("hub chat keeps promise controls in the header and opens captured proposals in both themes", async (t) => {
   const { findBrowser, resolvePlaywright, serveDist, withBrowserSession } = await import("../scripts/ui-overlap/env.mjs");
   const { chromium } = resolvePlaywright({ npx: false });
   const lane = { stage: "exploring", hasAuthorizedPromise: false };
@@ -67,7 +67,7 @@ test("hub chat keeps promise controls in the header and opens captured proposals
     if (pathname === "/__vibesquad/brainstorm-summary") return route.fulfill({ json: { ok: true, content: "" } });
     return route.fulfill({ status: 404, json: {} });
   };
-  await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
     for (const [theme, agent] of [["dark", "demo-hub-riff"], ["light", "demo-hub-overlord"]]) {
       const { page, context } = await openPage({
         label: theme, url: `${baseUrl}/?demo&riff=1&agent=${agent}`, routes: null,

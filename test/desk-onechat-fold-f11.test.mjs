@@ -39,10 +39,10 @@ async function open({ openPage, baseUrl }, { flags = {}, theme = "dark", width =
   return { page, context, posts, inbox, chat, box: chat.locator(".composer-row textarea"), oldBox: inbox.locator("textarea.inbox-input"), hint: inbox.getByTestId("inbox-park-in-onechat") };
 }
 
-const run = (name, fn) => test(name, { timeout: 120_000 }, async (t) => {
+const run = (name, fn) => test(name, async (t) => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable);
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, fn);
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, fn);
 });
 
 run("fold ON: the box is a hint; /idea with a dump parks a dump split like the old box through the intake route", async (session) => {

@@ -28,8 +28,8 @@ async function checkSettings(page, entry, width, touch = false) {
   return dialog;
 }
 
-test("desktop Settings opens from the cockpit rail and Home and updates scale live in owner and read-only sessions", { skip, timeout: 90_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("desktop Settings opens from the cockpit rail and Home and updates scale live in owner and read-only sessions", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const localAccess of ["owner", "read-only"]) {
       const { page } = await openPage({
         url: `${baseUrl}/?demo=1&riff=1&team=vibesquad&focus=1`,
@@ -59,8 +59,8 @@ test("desktop Settings opens from the cockpit rail and Home and updates scale li
   });
 });
 
-test("Settings stays reachable across the cockpit rail breakpoint", { skip, timeout: 90_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Settings stays reachable across the cockpit rail breakpoint", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: `${baseUrl}/?demo=1&riff=1&team=vibesquad&focus=1`,
       contextOptions: { viewport: { width: 768, height: 800 } },
@@ -86,8 +86,8 @@ test("Settings stays reachable across the cockpit rail breakpoint", { skip, time
 });
 
 for (const width of [320, 390]) {
-  test(`Android Settings is one tap from the header at ${width}px`, { skip, timeout: 90_000 }, async t => {
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  test(`Android Settings is one tap from the header at ${width}px`, { skip }, async t => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
       const { page } = await openPage({
         url: `${baseUrl}/?demo=1&focus=1`,
         contextOptions: {

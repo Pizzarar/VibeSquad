@@ -7,8 +7,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("Shell v2 opens the live Decide sheet from a cold desktop load and restores trigger focus", { skip, timeout: 120_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Shell v2 opens the live Decide sheet from a cold desktop load and restores trigger focus", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const decisions = [
       { id: "desk-d5-a", squad: "vibesquad", lane: "riffbot", ask: "First project decision" },
       { id: "desk-d5-b", squad: "second", squadName: "Second project", lane: "desk", ask: "Second project decision" },

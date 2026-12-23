@@ -10,11 +10,12 @@ import { readTeamsConfig } from "../server/teams-file.mjs";
 import { directionServer, endpoint, team } from "./helpers/desk-direction.mjs";
 import { lead, seedLeave, seedLeavePromise } from "./helpers/desk-leave.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const keepBuilding = "/__vibesquad/teams/studio/keep-building";
 
 for (const theme of ["dark", "light"]) {
-  test("Before you leave in Normal mode (" + theme + ")", { timeout: 60_000 }, async t => {
+  test("Before you leave in Normal mode (" + theme + ")", { timeout: 60_000 + BROWSER_SLOT_WAIT_MS }, async t => {
     const gardenLead = { ...lead, id: "rn-garden", title: "Garden lead", labels: { ...lead.labels, team: "garden", lane: "landscape" } };
     const { home, base, file } = await directionServer(t, { backend: { listAgents: async () => [lead, gardenLead] } });
     writeFileSync(file, JSON.stringify({ teams: [
@@ -25,7 +26,7 @@ for (const theme of ["dark", "light"]) {
     seedLeave(home);
     seedLeavePromise(home);
     const { chromium } = resolvePlaywright({ npx: false });
-    await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       const writes = [];
       const api = async route => {
         const req = route.request();

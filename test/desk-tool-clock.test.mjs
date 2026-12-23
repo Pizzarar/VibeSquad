@@ -92,8 +92,8 @@ const agents = [
 ].map((a) => ({ ...a, status: "running", cwd: "/workspace/project", provider: "codex" }));
 const secs = (text) => { const m = /(?:(\d+)m )?(\d+)s$/.exec(text.trim()); return Number(m[1] ?? 0) * 60 + Number(m[2]); };
 
-test("Timeline and One Chat rows tick, and the clock goes when the call finishes", { timeout: 240_000, skip }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+test("Timeline and One Chat rows tick, and the clock goes when the call finishes", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 240_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     for (const [name, agent, width, height, row] of [
       ["timeline-1920", "rn-lead", 1920, 1080, '[data-testid="tl-tool-row"]'],
       ["one-chat-320", "rn-overlord", 320, 640, '[data-testid="tl-tool-row"]'],

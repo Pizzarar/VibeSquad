@@ -49,8 +49,8 @@ async function open(openPage, baseUrl, { state, viewport, url = "/?team=vibesqua
   return page;
 }
 
-test("C1 fix r3", { skip, timeout: 280_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("C1 fix r3", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 280_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     await t.test("P1: an ask to another project's Overlord stages a draft for it; Enter never posts in the cockpit", async () => {
       const sends = [];
       const page = await open(openPage, baseUrl, { state: { items: [] }, viewport: { width: 1440, height: 900 }, routes: [

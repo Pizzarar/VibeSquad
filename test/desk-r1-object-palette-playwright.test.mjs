@@ -15,11 +15,11 @@ const teams = { teams: [{ id: squadId, name: "Garden", color: "#2d7562", paths: 
 const now = new Date().toISOString();
 const buddy = { id: buddyId, title: "Catalog Buddy", provider: "claude", status: "idle", labels: { team: squadId, lane: laneId, role: "brainstorm" }, cwd: "/projects/garden", createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false };
 
-test("Normal Ctrl+K binds a lane and sends once in dark and light", { timeout: 120_000 }, async (t) => {
+test("Normal Ctrl+K binds a lane and sends once in dark and light", async (t) => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable);
   mkdirSync(artifacts, { recursive: true });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     for (const theme of ["dark", "light"]) {
       const sends = [];
       const replies = [];

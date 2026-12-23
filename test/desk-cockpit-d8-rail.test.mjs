@@ -28,8 +28,8 @@ test("Normal-mode project creation uses the owner edit guard on both surfaces", 
   assert.equal(normal.match(/onNewProject=\{ownerCanEdit \? onNewSquad : undefined\}/g)?.length, 2);
 });
 
-test("project creation opens from the cockpit rail and Home for owners", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("project creation opens from the cockpit rail and Home for owners", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const openCockpit = localAccess => openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -72,8 +72,8 @@ test("project creation opens from the cockpit rail and Home for owners", { timeo
   });
 });
 
-test("D-8 rail follows project selection, Decide counts, sleep state and the phone breakpoint", { timeout: 90_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("D-8 rail follows project selection, Decide counts, sleep state and the phone breakpoint", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const registry = {
       ...TEAMS_REGISTRY,
       folders: [{ name: "Backlog", asleep: true }],
@@ -295,8 +295,8 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
   });
 });
 
-test("rail marks, badges, sleep treatment and new project action stay legible in both themes", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("rail marks, badges, sleep treatment and new project action stay legible in both themes", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const registry = {
       ...TEAMS_REGISTRY,
       folders: [{ name: "Sleep", asleep: true }],

@@ -25,8 +25,8 @@ async function slide(page, track, fraction) {
   }
 }
 
-test("320px Android Shell v2 approval slides, survives tab switches, undoes and rechecks the reviewed revision", { skip, timeout: 120_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("320px Android Shell v2 approval slides, survives tab switches, undoes and rechecks the reviewed revision", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const proposal = { id: "prop-d5aa1234", title: "Preview build", status: "open", revision: 2, targetSha: "a".repeat(40),
       promise: { kind: "deliver", direction: "Deploy to Preview", spendingLimit: { maxUsd: 12 } } };
     const item = { proposal, laneId: "vibesquad", authorizationState: "none" };

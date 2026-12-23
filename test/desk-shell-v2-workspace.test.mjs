@@ -14,9 +14,9 @@ const work = [
   { workId: "beta", project: "vibesquad", lane: "_desk", state: "blocked", nextAction: "Review the first pass", promiseRef: "proposal:prop-14" },
 ];
 
-test("Shell v2 desktop workspace (Decide, batch box, Chat) fits narrow viewports; no Promise track column (removed 12-22)", { timeout: 120_000, skip }, async t => {
+test("Shell v2 desktop workspace (Decide, batch box, Chat) fits narrow viewports; no Promise track column (removed 12-22)", { skip }, async t => {
   if (screenshots) mkdirSync(screenshots, { recursive: true });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     for (const [width, height, colorScheme] of [
       [1440, 900, "dark"], [1440, 900, "light"], [1280, 720, "dark"], [1280, 720, "light"], [700, 844, "dark"], [600, 844, "dark"],
     ]) {
@@ -83,9 +83,9 @@ test("Shell v2 desktop workspace (Decide, batch box, Chat) fits narrow viewports
   });
 });
 
-test("workspace Chat keeps permission actions and transcript visible at 720p", { timeout: 120_000, skip }, async t => {
+test("workspace Chat keeps permission actions and transcript visible at 720p", { skip }, async t => {
   if (screenshots) mkdirSync(screenshots, { recursive: true });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) {
       for (const [width, height, schedulerError] of [[1280, 720, true], [1280, 720, false], [1440, 900, false]]) {
         const tag = `${width}x${height}-${theme}-${schedulerError ? "error" : "ready"}`;

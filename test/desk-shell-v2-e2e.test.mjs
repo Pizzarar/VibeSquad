@@ -28,9 +28,9 @@ const fixture = () => ({
 for (const theme of ["dark", "light"]) {
   for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900 }, { width: 1920, height: 1080 }, { width: 700, height: 844 }]) {
     const tag = `${viewport.width}x${viewport.height}-${theme}`;
-    test(`Shell v2 frame, Board pick, spend pill and Hold at ${tag}`, { timeout: 120_000, skip }, async t => {
+    test(`Shell v2 frame, Board pick, spend pill and Hold at ${tag}`, { skip }, async t => {
       mkdirSync(screenshots, { recursive: true });
-      await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+      await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
         let status = fixture();
         const writes = [];
         let statusReads = 0;
@@ -258,7 +258,7 @@ for (const theme of ["dark", "light"]) {
 // The removed track column listed project lanes with an Open button. Since 12-22 (idea-3140) a lane opens from
 // Navigate -> Project overview -> Lanes strip (boring-lane-row-<id>); these two keep the track's Open lane guards.
 async function openFromLaneStrip(t, lane, body) {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
     const registry = { ...TEAMS_REGISTRY, teams: TEAMS_REGISTRY.teams.map(team => team.id === "vibesquad"
       ? { ...team, lanes: [...team.lanes, lane] } : team) };
     const { page } = await openPage({
@@ -299,7 +299,7 @@ async function openFromLaneStrip(t, lane, body) {
   });
 }
 
-test("Shell v2 Open lane resolves a completed lane with no live agent", { timeout: 60_000, skip }, async t => {
+test("Shell v2 Open lane resolves a completed lane with no live agent", { skip }, async t => {
   const lane = { id: "completed-lane", name: "Completed Lane", state: "done", doneAt: "2026-12-20T00:00:00.000Z" };
   await openFromLaneStrip(t, lane, async ({ page, baseUrl }) => {
     assert.equal(await page.getByTestId("boring-crumb-lane").innerText(), "Completed Lane");
@@ -311,7 +311,7 @@ test("Shell v2 Open lane resolves a completed lane with no live agent", { timeou
   });
 });
 
-test("Shell v2 Open lane opens a registered feature lane with id 'desk' instead of the hub", { timeout: 60_000, skip }, async t => {
+test("Shell v2 Open lane opens a registered feature lane with id 'desk' instead of the hub", { skip }, async t => {
   const lane = { id: "desk", name: "Desk Feature", state: "done", doneAt: "2026-12-20T00:00:00.000Z" };
   await openFromLaneStrip(t, lane, async ({ page }) => {
     assert.equal(await page.getByTestId("boring-crumb-lane").innerText(), "Desk Feature");
@@ -322,9 +322,9 @@ test("Shell v2 Open lane opens a registered feature lane with id 'desk' instead 
 // Phone widths (600px and under) mount the phone cockpit, not the desktop shell. Shell v2 does not draw there
 // (the phone layout is U6), and a stored vs.shell=v2 must not break it or send a scheduler request.
 for (const theme of ["dark", "light"]) {
-  test(`Shell v2 stays out of the phone cockpit at 390x844-${theme}`, { timeout: 120_000, skip }, async t => {
+  test(`Shell v2 stays out of the phone cockpit at 390x844-${theme}`, { skip }, async t => {
     mkdirSync(screenshots, { recursive: true });
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       let schedulerRequests = 0;
       const { page } = await openPage({
         routeHandlers: [

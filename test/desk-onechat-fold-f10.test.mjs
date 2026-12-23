@@ -69,10 +69,10 @@ async function open({ openPage, baseUrl }, { store = {}, theme = "dark", width =
   return { page, context, feed, chat, posts, sends, hint: feed.getByTestId("feed-log-hint"), old: feed.locator("textarea"), box: chat.locator(".composer-row textarea") };
 }
 
-const run = (name, fn) => test(name, { timeout: 180_000 }, async (t) => {
+const run = (name, fn) => test(name, async (t) => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable);
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, fn);
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe }, fn);
 });
 
 run("fold ON (default): the feed is read-only and /log posts what the old input posted", async (session) => {

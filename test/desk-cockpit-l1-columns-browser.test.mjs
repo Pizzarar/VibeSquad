@@ -53,8 +53,8 @@ const widths = page => page.evaluate(() => {
     overflow: document.documentElement.scrollWidth > innerWidth };
 });
 
-test("L1 cockpit columns: 25% chat default, draggable dividers, saved per device, one decision surface", { skip: browserSkipReason({ pw, exe }), timeout: 240_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("L1 cockpit columns: 25% chat default, draggable dividers, saved per device, one decision surface", { skip: browserSkipReason({ pw, exe }) }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 240_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     for (const [name, url] of [["station", stationUrl], ["build", "/?team=vibesquad&focus=1"]]) {
       await t.test(`default widths on the ${name} page: chat ~25%, center widest, 1440 and 2560`, async () => {
         const page = await open(t, openPage, baseUrl, url, { width: 1440, height: 900 });
@@ -173,8 +173,8 @@ test("L1 cockpit columns: 25% chat default, draggable dividers, saved per device
   });
 });
 
-test("B5: no station has a Promise track or splitter and the center takes the width (Timeline and Usage)", { skip: browserSkipReason({ pw, exe }), timeout: 120_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("B5: no station has a Promise track or splitter and the center takes the width (Timeline and Usage)", { skip: browserSkipReason({ pw, exe }) }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const timeline = await open(t, openPage, baseUrl, "/?team=vibesquad&focus=1&agent=station%3Atimeline", { width: 1440, height: 900 });
     assert.equal(await timeline.getByTestId("shell-v2-track").count(), 0, "no Promise track on Timeline");
     assert.equal(await timeline.getByRole("separator", { name: "Track width" }).count(), 0, "no track splitter on Timeline");

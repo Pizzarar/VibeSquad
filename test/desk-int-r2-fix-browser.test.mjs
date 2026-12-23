@@ -13,7 +13,7 @@ const ask = n => ({ id: `ny-00000000000000000${n}`, kind: "yesno", ask: `Ask num
 
 async function visit(t, { width = 1440, height = 900, asks = 0, down = true, url = "/?team=vibesquad&focus=1&agent=station%3Atimeline" }, body) {
   const items = Array.from({ length: asks }, (_, i) => ask(i + 1));
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: "dark" },
       initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.timeline.view.v2","board");
@@ -37,7 +37,7 @@ async function visit(t, { width = 1440, height = 900, asks = 0, down = true, url
   });
 }
 
-test("Board shows the 'Status unknown' tile with a dash, not a zero count", { skip, timeout: 90_000 }, async t => {
+test("Board shows the 'Status unknown' tile with a dash, not a zero count", { skip }, async t => {
   await visit(t, {}, async page => {
     const unknown = page.getByTestId("tb-active-unknown");
     await unknown.waitFor();
@@ -47,7 +47,7 @@ test("Board shows the 'Status unknown' tile with a dash, not a zero count", { sk
   });
 });
 
-test("Active / Ready shows no number while status is unknown", { skip, timeout: 90_000 }, async t => {
+test("Active / Ready shows no number while status is unknown", { skip }, async t => {
   await visit(t, { url: "/?team=vibesquad&focus=1" }, async page => {
     const count = page.getByTestId("shell-v2-build-slices-count");
     await count.waitFor();
@@ -56,7 +56,7 @@ test("Active / Ready shows no number while status is unknown", { skip, timeout: 
   });
 });
 
-test("1024: Board/Waves toggle and every count tile stay inside the board", { skip, timeout: 90_000 }, async t => {
+test("1024: Board/Waves toggle and every count tile stay inside the board", { skip }, async t => {
   await visit(t, { width: 1024, height: 800, asks: 2 }, async page => {
     const board = await page.getByTestId("timeline-board").boundingBox();
     for (const loc of [page.getByRole("button", { name: "Board", exact: true }), page.getByRole("button", { name: "Waves", exact: true }), ...(await page.locator(".tb-tile").all())]) {
@@ -67,14 +67,14 @@ test("1024: Board/Waves toggle and every count tile stay inside the board", { sk
   });
 });
 
-test("scheduler down: exactly one visible Retry", { skip, timeout: 90_000 }, async t => {
+test("scheduler down: exactly one visible Retry", { skip }, async t => {
   await visit(t, {}, async page => {
     await page.getByRole("button", { name: /^Retry$/ }).first().waitFor();
     assert.equal(await page.getByRole("button", { name: /^Retry$/ }).count(), 1);
   });
 });
 
-test("More body at 5 asks: Live status heading is not under the +N more footer", { skip, timeout: 90_000 }, async t => {
+test("More body at 5 asks: Live status heading is not under the +N more footer", { skip }, async t => {
   await visit(t, { asks: 5, down: false }, async page => {
     const needs = page.getByRole("region", { name: "Needs you" });
     await needs.getByRole("button", { name: /^More/ }).click();

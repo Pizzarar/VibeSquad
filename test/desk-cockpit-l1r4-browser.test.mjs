@@ -68,8 +68,8 @@ const fullyVisible = async (page, loc) => {
 };
 const reveal = (page, id) => page.evaluate(i => window.dispatchEvent(new CustomEvent("vs:rail-reveal-need", { detail: { id: i, n: 900 + Math.floor(Math.random() * 1e6) } })), id);
 
-test("L1 r4: rail reaches every decision, answers stay readable, closed list gives room back", { skip, timeout: 280_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("L1 r4: rail reaches every decision, answers stay readable, closed list gives room back", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 280_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     await t.test("UX major: every answer of an open decision is fully visible at 1280x800 (Build and Timeline) and 1440x900", async () => {
       for (const url of ["/?team=vibesquad&focus=1", "/?team=vibesquad&focus=1&agent=station%3Atimeline"]) {
         for (const [viewport, scheme] of [[{ width: 1280, height: 800 }, "dark"], [{ width: 1280, height: 800 }, "light"], [{ width: 1440, height: 900 }, "dark"]]) {

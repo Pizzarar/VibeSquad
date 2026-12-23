@@ -125,9 +125,9 @@ const skip = browserSkipReason({ pw: chromium, exe });
 const STEP_MS = 30_000;
 const DOM_TEST_MS = 60_000;
 const page = (theme, vibe, width, over = {}) => `<!doctype html><html data-vibe="${vibe}" data-theme="${theme}"><head><meta charset="utf-8"><style>${read("src", "styles.css")}\n${read("src", "boring.css")}</style></head><body style="margin:0;width:${width}px"><footer class="composer"><div class="composer-row boring-composer-row"><textarea placeholder="Message Worker…"></textarea>${renderToStaticMarkup(React.createElement(BoringComposerBar, base({ running: true, isBs: true, ...over })))}</div></footer></body></html>`;
-const launch = (signal, html, fn) =>
+const launch = (signal, html, fn, workTimeoutMs = DOM_TEST_MS) =>
   withBrowserSession(
-    { signal, chromium, exe, ensure: false, serve: false, stepTimeoutMs: STEP_MS },
+    { signal, workTimeoutMs, chromium, exe, ensure: false, serve: false, stepTimeoutMs: STEP_MS },
     async ({ step, openPage }) => {
       const { context, page: p } = await openPage({
         label: "b16-dom",
@@ -143,7 +143,7 @@ const launch = (signal, html, fn) =>
     },
   );
 
-test("DOM: at 560px (context panel open) the bar wraps, nothing overlaps or clips, Send stays inside the card", { skip, timeout: DOM_TEST_MS }, async (t) => {
+test("DOM: at 560px (context panel open) the bar wraps, nothing overlaps or clips, Send stays inside the card", { skip }, async (t) => {
   const r = await launch(t.signal, page("dark", "boring", 560), (p) => p.evaluate(() => {
     const card = document.querySelector(".boring-composer-row").getBoundingClientRect();
     const kids = [...document.querySelectorAll(".boring-composer-bar button, .boring-composer-bar select")].filter((e) => e.getClientRects().length).map((e) => ({ id: e.getAttribute("data-testid") || e.getAttribute("aria-label"), r: e.getBoundingClientRect() }));
@@ -160,7 +160,7 @@ test("DOM: at 560px (context panel open) the bar wraps, nothing overlaps or clip
 const lum = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
 const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
 for (const theme of ["dark", "light"]) {
-  test(`DOM: ${theme} theme, enabled Send / Interrupt / selects / icons meet WCAG 4.5:1`, { skip, timeout: DOM_TEST_MS }, async (t) => {
+  test(`DOM: ${theme} theme, enabled Send / Interrupt / selects / icons meet WCAG 4.5:1`, { skip }, async (t) => {
     const m = await launch(t.signal, page(theme, "boring", 900), (p) => p.evaluate(() => {
       // Resolve any CSS colour (incl. color-mix / color(srgb)) to 0-255 rgb through a 1px canvas.
       const cv = document.createElement("canvas"); cv.width = cv.height = 1; const x = cv.getContext("2d", { willReadFrequently: true });
@@ -174,7 +174,7 @@ for (const theme of ["dark", "light"]) {
   });
 }
 
-test("DOM: Psycho (data-vibe=fun) does not pick up the bar layout rules", { skip, timeout: DOM_TEST_MS }, async (t) => {
+test("DOM: Psycho (data-vibe=fun) does not pick up the bar layout rules", { skip }, async (t) => {
   const d = await launch(t.signal, page("dark", "fun", 900), (p) => p.evaluate(() => getComputedStyle(document.querySelector(".boring-composer-cfg")).flexWrap));
   assert.notEqual(d, "wrap");
 });
@@ -203,10 +203,10 @@ const measureBar = () => {
   return { rowCount: rowLists.length, rows: rowLists, overlaps, outside, thinkRow, modeRow, modeOrphan: modeRow >= 0 && rowLists[modeRow].length === 1 };
 };
 
-test("B18b DOM: at 530px (1280x720 ctx open, 482px card) and 550px split-pane width, <= 2 rows and Mode never orphans alone", { skip, timeout: 90_000 }, async (t) => {
+test("B18b DOM: at 530px (1280x720 ctx open, 482px card) and 550px split-pane width, <= 2 rows and Mode never orphans alone", { skip }, async (t) => {
   const sw = React.createElement("button", { type: "button", className: "btn small", "data-testid": "drawer-switch-provider-btn" }, "⇄ ", React.createElement("span", { className: "drawer-switch-verb" }, "Switch to "), "Claude");
   for (const width of [530, 550]) {
-    const r = await launch(t.signal, page("dark", "boring", width, { isBs: false, running: true, providerSwitchBtn: sw }), (p) => p.evaluate(measureBar));
+    const r = await launch(t.signal, page("dark", "boring", width, { isBs: false, running: true, providerSwitchBtn: sw }), (p) => p.evaluate(measureBar), 90_000);
     assert.deepEqual(r.overlaps, [], `no overlaps at ${width}px`);
     assert.deepEqual(r.outside, [], `no clipping at ${width}px`);
     assert.ok(r.rowCount <= 2, `at most 2 rows at ${width}px, got ${r.rowCount}: ${JSON.stringify(r.rows)}`);
@@ -215,9 +215,9 @@ test("B18b DOM: at 530px (1280x720 ctx open, 482px card) and 550px split-pane wi
   }
 });
 
-test("B18b browser: real app at 1280x720 (ctx panel open) and narrow ~550px split keeps <= 2 composer rows and no orphaned Mode", { skip, timeout: 120000 }, async (t) => {
+test("B18b browser: real app at 1280x720 (ctx panel open) and narrow ~550px split keeps <= 2 composer rows and no orphaned Mode", { skip }, async (t) => {
   await withBrowserSession(
-    { signal: t.signal, chromium, exe, stepTimeoutMs: STEP_MS },
+    { signal: t.signal, workTimeoutMs: 120_000, chromium, exe, stepTimeoutMs: STEP_MS },
     async ({ baseUrl, step, openPage }) => {
       for (const [label, w, h, ctxOpen, split] of [["1280x720 ctx open", 1280, 720, true, false], ["narrow split (~550px pane)", 1100, 800, false, true]]) {
         const { context: ctx, page: p } = await openPage({
@@ -307,15 +307,15 @@ const probeComposer = async (extra) => {
   return { visual, orders: Object.fromEntries(present.map(([k, e]) => [k, getComputedStyle(e).order])), smFont: getComputedStyle(sm).fontSize, modelGrow: getComputedStyle(q('.boring-composer-cfg select[aria-label="Model"], .boring-composer-cfg input[aria-label="Model"]')).flexGrow, cfgBasis: getComputedStyle(q(".boring-composer-cfg")).flexBasis };
 };
 
-test("B18b merge fix 2: wide composer keeps DOM order (actions, cfg, staged, send) with 12px btn.small; narrow (~456px) gets the 2-row order/11px", { skip, timeout: 90_000 }, async (t) => {
+test("B18b merge fix 2: wide composer keeps DOM order (actions, cfg, staged, send) with 12px btn.small; narrow (~456px) gets the 2-row order/11px", { skip }, async (t) => {
   const sw = React.createElement("button", { type: "button", className: "btn small", "data-testid": "drawer-switch-provider-btn" }, "⇄ Switch to Claude");
   const props = { isBs: false, running: true, providerSwitchBtn: sw, stagedHint: "Switching on your next message" };
-  const wide = await launch(t.signal, page("dark", "boring", 1100, props), (p) => p.evaluate(probeComposer));
+  const wide = await launch(t.signal, page("dark", "boring", 1100, props), (p) => p.evaluate(probeComposer), 90_000);
   assert.deepEqual(wide.visual, ["actions", "cfg", "staged", "send"], `wide visual order ${JSON.stringify(wide)}`);
   assert.ok(Object.values(wide.orders).every((o) => o === "0"), `wide order values all 0: ${JSON.stringify(wide.orders)}`);
   assert.equal(wide.smFont, "12px");
   assert.equal(wide.modelGrow, "0");
-  const narrow = await launch(t.signal, page("dark", "boring", 456, props), (p) => p.evaluate(probeComposer));
+  const narrow = await launch(t.signal, page("dark", "boring", 456, props), (p) => p.evaluate(probeComposer), 90_000);
   assert.equal(narrow.orders.cfg, "1");
   assert.equal(narrow.orders.actions, "2");
   assert.equal(narrow.orders.send, "4");
@@ -324,7 +324,7 @@ test("B18b merge fix 2: wide composer keeps DOM order (actions, cfg, staged, sen
   assert.equal(narrow.visual[0], "cfg", `narrow: cfg takes the first row: ${JSON.stringify(narrow.visual)}`);
 });
 
-test("B18b merge fix 2b: rows are clustered by overlap, so a few px of vertical offset inside one row can't reorder it (idea-1201)", { skip, timeout: DOM_TEST_MS }, async (t) => {
+test("B18b merge fix 2b: rows are clustered by overlap, so a few px of vertical offset inside one row can't reorder it (idea-1201)", { skip }, async (t) => {
   const props = { isBs: false, running: true, providerSwitchBtn: React.createElement("button", { type: "button", className: "btn small" }, "⇄ Switch to Claude"), stagedHint: "Switching on your next message" };
   const r = await launch(t.signal, page("dark", "boring", 1100, props), (p) => p.evaluate(probeComposer, ".boring-composer-actions{margin-top:6px}"));
   assert.deepEqual(r.visual, ["actions", "cfg", "staged", "send"], `offset row order ${JSON.stringify(r)}`);

@@ -58,8 +58,8 @@ const skip = browserSkipReason({ pw, exe });
 
 for (const [width, height] of [[840, 720], [1280, 720], [1600, 900]]) {
   for (const view of ["home", "decisions"]) {
-    test(`hub down: ${view} at ${width}x${height} offers a composer with an explicit recipient line`, { timeout: 90_000, skip }, async t => {
-      await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    test(`hub down: ${view} at ${width}x${height} offers a composer with an explicit recipient line`, { skip }, async t => {
+      await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
         const { page } = await openPage({
           url: baseUrl + `/?demo=1&view=${view}`,
           contextOptions: { viewport: { width, height } },
@@ -81,8 +81,8 @@ for (const [width, height] of [[840, 720], [1280, 720], [1600, 900]]) {
   }
 }
 
-test("at 840x720 the project cockpit keeps its composer in view on arrival", { timeout: 90_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("at 840x720 the project cockpit keeps its composer in view on arrival", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad",
       contextOptions: { viewport: { width: 840, height: 720 } },

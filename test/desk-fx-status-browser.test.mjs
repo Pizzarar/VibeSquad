@@ -12,7 +12,7 @@ const WORK = [{ workId: "w1", project: "vibesquad", lane: "desk", state: "active
 const snapshot = { projects: { vibesquad: { waveNumber: 3 } }, work: WORK };
 
 async function visit(t, { theme = "dark", scheduler = "down", lan = false, width = 1440, height = 900 } = {}, body) {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
@@ -31,7 +31,7 @@ async function visit(t, { theme = "dark", scheduler = "down", lan = false, width
   });
 }
 
-test("scheduler snapshot unavailable: no Building anywhere, warning-styled status unknown", { skip, timeout: 90_000 }, async t => {
+test("scheduler snapshot unavailable: no Building anywhere, warning-styled status unknown", { skip }, async t => {
   await visit(t, {}, async page => {
     const header = await page.locator(".shell-v2-header").innerText();
     const strip = await page.getByTestId("shell-v2-build-timeline").innerText();
@@ -47,13 +47,13 @@ test("scheduler snapshot unavailable: no Building anywhere, warning-styled statu
   });
 });
 
-test("healthy snapshot: header and strip do not say status unknown", { skip, timeout: 90_000 }, async t => {
+test("healthy snapshot: header and strip do not say status unknown", { skip }, async t => {
   await visit(t, { scheduler: "up" }, async page => {
     assert.doesNotMatch(await page.getByTestId("shell-v2-build-timeline").innerText(), /Status unknown/, "healthy snapshot is not unknown");
   });
 });
 
-test("no Active / Ready 0 next to running agents", { skip, timeout: 90_000 }, async t => {
+test("no Active / Ready 0 next to running agents", { skip }, async t => {
   await visit(t, { scheduler: "up" }, async page => {
     const overview = await page.getByTestId("shell-v2-build-overview").innerText();
     const header = await page.locator(".shell-v2-header").innerText();
@@ -62,7 +62,7 @@ test("no Active / Ready 0 next to running agents", { skip, timeout: 90_000 }, as
   });
 });
 
-test("exactly one Retry button with the scheduler down", { skip, timeout: 90_000 }, async t => {
+test("exactly one Retry button with the scheduler down", { skip }, async t => {
   await visit(t, {}, async page => {
     assert.ok(await page.getByRole("button", { name: "Retry", exact: true }).count() <= 1, "at most one Retry");
     assert.equal(await page.getByTestId("shell-v2-build-timeline").getByRole("button", { name: "Retry" }).count(), 0, "Build flow has no Retry");
@@ -70,7 +70,7 @@ test("exactly one Retry button with the scheduler down", { skip, timeout: 90_000
 });
 
 for (const theme of ["light", "dark"]) {
-  test(`LAN exposed chip is at least 4.5:1 on painted pixels (${theme})`, { skip, timeout: 90_000 }, async t => {
+  test(`LAN exposed chip is at least 4.5:1 on painted pixels (${theme})`, { skip }, async t => {
     await visit(t, { theme, lan: true }, async page => {
       const chip = page.locator(".shell-v2-exposure .exposed-network-banner").first();
       await chip.waitFor();
