@@ -1,4 +1,5 @@
-import { WorkingSignal, LiveProjectState, StatusUnknownState, useLiveness } from "./WorkingSignal";
+import { WorkingSignal, LiveProjectState, StatusUnknownState, useLiveness, useRunnerLink } from "./WorkingSignal";
+import { liveRunning } from "./workingSignalLogic";
 import { filterAwakeViews } from "./boringFolders";
 import type { FeedEntry } from "./demo";
 import { ShellV2NeedsMore, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
@@ -24,7 +25,7 @@ import {
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
 import "./boringShellV2.css";
 import "./shellV2Weird.css";
-import { PlainToggle } from "./ShellV2Weird";
+import { ChromeStrip, PlainToggle } from "./ShellV2Weird";
 import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
 import { projectRailItems } from "./shellV2ProjectRailLogic";
@@ -366,6 +367,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   // No scheduler snapshot, or the last read failed: the header makes no live "Building" claim (the strip uses the same rule).
   const liveGate = useLiveness(!!feed.status && !feed.error);
   const statusUnknown = owner && !liveGate.known;
+  const link = useRunnerLink();
+  const agentsRunning = projectViews.some(view => (!project || view.team.id === project.id) && liveRunning(view.running, link) > 0);
   const wave = project ? feed.status?.projects[project.id.toLowerCase()]?.waveNumber : undefined;
   const waveNumber = typeof wave === "number" && Number.isSafeInteger(wave) && wave > 0 ? wave : undefined;
   const classic = <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>;
@@ -443,6 +446,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
 
   const frame = (stations: ReactNode) => (
     <section className="shell-v2-frame" data-testid="shell-v2-frame" aria-label="Shell v2">
+      <ChromeStrip active={liveGate.known && agentsRunning} needsYou={decideCount > 0} />
       {header}
       {stations}
     </section>

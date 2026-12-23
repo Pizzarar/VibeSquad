@@ -1,9 +1,10 @@
 import { useSyncExternalStore } from "react";
 import { FOREHEAD_OVERLAYS, MASCOT_FOREHEAD, mascotFile, mascotSrcSet, overlayFile, type MascotRole, type MascotState } from "./shellV2WeirdAssets";
+import { STAMP_TEXT, type Stamp } from "./shellV2Stamp";
 import { PLAIN_EVENT, readPlain, writePlain } from "./shellV2Logic";
 
-/** Mascot slot (40x40 + 24px "+N" box). Art is aria-hidden; "+N" is read-layer text outside the art box. */
-export function MascotBadge({ role, state, more }: { role: MascotRole; state?: MascotState; more?: number }) {
+/** Mascot slot (40x40 + 24px "+N" box). Art is aria-hidden; "+N" is read-layer text outside the art box, and `moreLabel` says what it counts. */
+export function MascotBadge({ role, state, more, moreLabel }: { role: MascotRole; state?: MascotState; more?: number; moreLabel?: string }) {
   const [fx, fy] = state && FOREHEAD_OVERLAYS.includes(state) ? MASCOT_FOREHEAD[role] : [0, 0];
   const img = (mode: "dark" | "light", src: (x2: boolean) => string, cls: string, style?: React.CSSProperties) =>
     <img className={`shell-v2-weird-img ${cls}`} data-mode={mode} srcSet={mascotSrcSet(src)} src={src(false)} alt="" width={40} height={40} style={style} draggable={false} />;
@@ -14,8 +15,23 @@ export function MascotBadge({ role, state, more }: { role: MascotRole; state?: M
         {state && img(mode, x2 => overlayFile(state, mode, x2), "shell-v2-mascot-overlay", { left: fx * 2, top: fy * 2 })}
       </span>)}
     </span>
-    {!!more && more > 0 && <span className="shell-v2-slot-mascot-more-text" data-testid="shell-v2-mascot-more">+{more}</span>}
+    {!!more && more > 0 && <span className="shell-v2-slot-mascot-more-text" data-testid="shell-v2-mascot-more"
+      title={moreLabel} role={moreLabel ? "img" : undefined} aria-label={moreLabel}>+{more}</span>}
   </>;
+}
+
+/** 6px chrome strip. The pole moves only for confirmed running agents; needs-you repeats the Needs you count beside it. */
+export function ChromeStrip({ active, needsYou }: { active: boolean; needsYou: boolean }) {
+  return <span className="shell-v2-slot-chrome" data-weird-slot="chrome" data-active={active || undefined}
+    data-state={needsYou ? "needs-you" : undefined} aria-hidden="true" />;
+}
+
+/** The stamp art beside the words it repeats. `text` replaces the default words when the card already has its own sentence. */
+export function StampRow({ stamp, text = STAMP_TEXT[stamp] }: { stamp: Stamp; text?: string }) {
+  return <div className="shell-v2-stamp-row" data-testid="shell-v2-stamp-row">
+    <span className="shell-v2-stamp-text">{text}</span>
+    <span className="shell-v2-slot-stamp" data-weird-slot="stamp" data-stamp={stamp} aria-hidden="true" />
+  </div>;
 }
 
 function subscribePlain(notify: () => void) {

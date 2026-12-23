@@ -55,8 +55,9 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid > :is(.shell-v2-track, .shell-v2
   max-height: none;
 }
 .shell-v2-cockpit-grid .shell-v2-right-panels { padding-block: 0; }
-html[data-vibe="boring"] .boring-app[data-cockpit] > .shell-v2-frame [data-weird-slot]:empty,
-html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty { display: none; }
+/* Chrome and stamp slots are always empty: their art is a CSS background. Any other empty slot has nothing to show. */
+html[data-vibe="boring"] .boring-app[data-cockpit] > .shell-v2-frame [data-weird-slot]:empty:not([data-weird-slot="chrome"], [data-weird-slot="stamp"]),
+html[data-vibe="boring"] .shell-v2-cockpit-grid [data-weird-slot]:empty:not([data-weird-slot="chrome"], [data-weird-slot="stamp"]) { display: none; }
 .shell-v2-cockpit-center {
   display: flex;
   flex-direction: column;
