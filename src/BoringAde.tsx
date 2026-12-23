@@ -57,7 +57,7 @@ import { BoringHome } from "./BoringHome";
 import * as DecisionDesk from "./BoringDecisionDesk";
 import { applyAllPreset } from "./decisionFilter";
 import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionKnown, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
-import { OPEN_DECIDE_EVENT, SHOW_DECIDE_EVENT, requestDecideHeadingFocus } from "./decideLink";
+import { OPEN_DECIDE_EVENT, SHOW_DECIDE_EVENT, consumePendingDecideOpen, requestDecideHeadingFocus } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
 
 export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirstLaunchVibePicker } from "./FirstRunModal";
@@ -1427,7 +1427,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     window.dispatchEvent?.(new Event(SHOW_DECIDE_EVENT));
   };
   useEffect(() => {
-    const onOpenDecide = () => openOneDecide(null, false);
+    const onOpenDecide = () => {
+      consumePendingDecideOpen();
+      openOneDecide(null, false);
+    };
+    if (consumePendingDecideOpen()) openOneDecide(null, false);
     window.addEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
     return () => window.removeEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
   }, []);

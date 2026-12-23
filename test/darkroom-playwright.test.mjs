@@ -478,6 +478,9 @@ test("Darkroom project and generated media support navigation, annotations, crop
     await card("Frame").click();
     await page.getByRole("button", { name: "1 needs you", exact: true }).click();
     await page.waitForURL(url => !url.searchParams.has("dr") && url.searchParams.get("view") === "decisions");
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.getByRole("button", { name: "Projects", exact: true }).click();
+    await page.locator("#station-projects-list").getByRole("button", { name: project.name, exact: true }).click();
     await tab.click();
     await grid.waitFor();
     assert.equal(await grid.getAttribute("data-size"), "L");

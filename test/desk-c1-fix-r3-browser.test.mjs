@@ -95,11 +95,11 @@ test("C1 fix r3", { skip }, async t => {
       await card.waitFor();
       const choices = card.locator(".boring-decision-choice");
       await choices.first().waitFor();
-      const choice = choices.nth(1);
+      const choice = card.getByTestId("boring-decision-alt-ny-reply-1");
       await choice.focus();
       const full = await choice.evaluate(el => ({ clamp: getComputedStyle(el).webkitLineClamp, text: el.textContent }));
       assert.equal(full.clamp, "none", "no line clamp on focus");
-      assert.ok(full.text?.includes(long[1]), "full option text rendered");
+      assert.ok(full.text?.includes(`${long[1]}. ${long[1]}.`), "full option text rendered");
     });
   });
 });

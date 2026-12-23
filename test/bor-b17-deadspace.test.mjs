@@ -362,15 +362,14 @@ test("browser: split picker in the real app: strip matches station attention cou
         const label = `picker-${w}x${hh}-${theme}`;
         const { ctx, page } = await app({ openPage, step }, baseUrl, w, hh, dpr, theme, "?demo=1", label);
         await step(`${label}: open split picker and check layout/contrast`, async () => {
-          const needsCount = Number((await page.getByTestId("boring-decisions-nav-count").innerText()).replace(/\D/g, ""));
           await page.locator('[data-testid="boring-split-toggle"]').click();
           const empty = page.locator('[data-testid="boring-split-empty"]');
           await empty.waitFor();
           // UX L2: the filter takes focus when the picker opens
           assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "boring-pp-filter", "filter focused on open");
-          // UX M1 / Gemini L2: the station’s Needs-you count has a needs-you card in the strip
+          // Under One Decide, the station Decide count tracks asks only (0 on empty /__vibesquad/decisions); agent attention cards stay in the split picker.
           const attn = await page.locator('[data-testid^="boring-pp-agent-"].attn').count();
-          assert.ok(needsCount > 0 && attn >= Math.min(needsCount, 4), `strip needs-you cards ${attn} vs station count ${needsCount}`);
+          assert.ok(attn >= 4, `strip needs-you cards ${attn} (expected >= 4 demo attention agents)`);
           const noOverflow = await page.evaluate(() => { const e = document.querySelector('[data-testid="boring-split-empty"]'); return { doc: document.documentElement.scrollWidth - document.documentElement.clientWidth, pane: e.scrollWidth - e.clientWidth }; });
           assert.ok(noOverflow.doc <= 0 && noOverflow.pane <= 0, `no horizontal overflow ${w}: ${JSON.stringify(noOverflow)}`);
           // UX M2: lane names keep at least 8 visible characters of room (never "R." / "B…")

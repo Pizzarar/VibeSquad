@@ -933,7 +933,7 @@ export function useDecisionScope(views: TeamView[], folders: FolderDef[], initia
     [items, visibleIds, initialProject, portfolioItems]);
   const waitingProposals = [...visibleIds].reduce((n, id) => n + (proposalCounts[id] ?? 0), 0);
   const totalProposals = Object.values(proposalCounts).reduce((n, count) => n + count, 0);
-  return { overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems, waitingProposals, totalProposals };
+  return { overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems, waitingProposals, totalProposals, proposalCounts };
 }
 
 export function useDecisionRefresh(): void {
@@ -2293,7 +2293,7 @@ export function BoringDecisionDesk({
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
-  const { overrides, updateOverrides, pills, visibleIds, visibleItems: scopeVisibleItems, waitingProposals, totalProposals } = scope;
+  const { overrides, updateOverrides, pills, visibleIds, visibleItems: scopeVisibleItems, waitingProposals, totalProposals, proposalCounts } = scope;
   const [deferredOpen, setDeferredOpen] = useState(false);
   // Drafts are shared with every other surface showing the same ask (R9); `locked` = asks in a send anywhere.
   const { drafts: staged, locked, undoable } = useDecisionDrafts();
@@ -3260,7 +3260,7 @@ export function BoringDecisionDesk({
                 {pills.awake.map((p) => {
                   const hiddenCount = !p.active ? (hiddenStaged.bySquad[p.squadId.toLowerCase()] ?? 0) : 0;
                   const pillKey = p.squadId.toLowerCase();
-                  const pillCount = decideCounts.byProject.get(pillKey) ?? 0;
+                  const pillCount = (decideCounts.byProject.get(pillKey) ?? 0) + (proposalCounts[pillKey] ?? 0);
                   return (
                     <button
                       key={p.squadId}

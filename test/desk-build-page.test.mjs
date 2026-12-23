@@ -104,7 +104,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.doesNotMatch(presenceText, /\b0 building|lanes idle/);
 
     assert.equal(await page.getByTestId("shell-v2-build-needs").count(), 0, "no second gates bar: Decide is the one Needs you");
-    assert.equal(await page.getByTestId("shell-v2-decide-open").innerText(), "Decide\n1");
+    assert.equal(await page.getByTestId("shell-v2-decide-open").innerText(), "Decide1");
     const brokenIcon = gated.locator("img.shell-v2-build-icon-dark");
     assert.equal(await brokenIcon.getAttribute("src"), "/ui/station-icons-b/broken-link-20-dark.png");
     assert.match(await brokenIcon.getAttribute("srcset"), /broken-link-20-dark@2x\.png 2x/);

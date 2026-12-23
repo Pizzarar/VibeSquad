@@ -115,14 +115,16 @@ test("C1 fix r1", { skip }, async t => {
       assert.equal(await page.getByTestId("sweep-result").count(), 0);
     });
 
-    await t.test("r2 M2: a local-only notice the portfolio counts but Decide filters out shows 0 on the Decide button", async () => {
+    await t.test("r2 M2: Decide button equals the ask cards shown (no needs-chip or separate '+N other' link)", async () => {
       const notice = { id: "ny-notice", squad: "vibesquad", lane: "usage", ask: "72% left, resets 5pm", askerId: "plugin", ts: Date.now(), source: "log" };
       const page = await open(openPage, baseUrl, { state: { items: [notice] }, viewport: { width: 1440, height: 900 } });
       await page.getByTestId("shell-v2-decide-open").waitFor();
-      await page.waitForTimeout(400);
-      assert.match((await page.getByTestId("shell-v2-decide-open").innerText()).trim(), /0$/);
+      await page.waitForFunction(() => /1$/.test((document.querySelector('[data-testid="shell-v2-decide-open"]')?.textContent ?? "").trim()));
       assert.equal(await page.getByTestId("shell-v2-needs-chip").count(), 0);
       assert.equal(await page.getByTestId("shell-v2-decide-others").count(), 0);
+      await page.getByTestId("shell-v2-decide-open").click();
+      await page.getByTestId("boring-decision-card-ny-notice").waitFor();
+      assert.equal(await page.locator('[data-testid^="boring-decision-card-"]').count(), 1, "badge matches ask cards shown on Decide");
     });
 
     await t.test("r2 M1: the app host carries data-rail-wide=1091 so the rail uses the 1091px breakpoint", async () => {

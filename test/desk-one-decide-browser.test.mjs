@@ -1239,6 +1239,129 @@ test("One Decide fix 2: awake project pill includes chat asks and matches headin
   });
 });
 
+test("One Decide pills: chat ask + proposal shows 2; suppressed mirror with no proposals shows 0", { skip, timeout: 120_000 }, async t => {
+  const alphaLead = {
+    id: "rn-ov-alpha",
+    title: "Alpha Lead",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/alpha",
+    labels: { team: "alpha", lane: "hub", role: "lead" },
+  };
+  const betaLead = {
+    id: "rn-ov-beta",
+    title: "Beta Lead",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/beta",
+    labels: { team: "beta", lane: "hub", role: "lead" },
+  };
+  const registry = {
+    folders: [],
+    teams: [
+      { id: "alpha", name: "Alpha", color: "#8b5cf6", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "main", name: "Main", code: "mn" }] },
+      { id: "beta", name: "Beta", color: "#3b82f6", lanes: [{ id: "hub", name: "Hub", hub: true }] },
+    ],
+  };
+  const betaOfferTs = "2026-12-22T20:10:00.000Z";
+  const alphaProposal = {
+    laneId: "main",
+    authorizationState: "none",
+    proposal: {
+      id: "prop-alpha-01",
+      title: "Alpha Waiting Proposal",
+      summary: "Proposal for pill count test",
+      status: "open",
+      revision: 1,
+      promise: { kind: "deliver", direction: "Ship alpha", spendingLimit: { maxUnits: 5, maxUsd: 100, maxTokens: 1e6 } },
+    },
+  };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.firstRunDone", "1");
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([alphaLead, betaLead])} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/proposals/find*", route => {
+          const u = new URL(route.request().url());
+          if (u.searchParams.get("pending") === "1") {
+            const items = u.searchParams.get("teamId") === "alpha" ? [alphaProposal] : [];
+            return route.fulfill({ json: { ok: true, items } });
+          }
+          if (u.searchParams.get("teamId") === "alpha" && u.searchParams.get("proposalId") === alphaProposal.proposal.id) {
+            return route.fulfill({ json: { ok: true, ...alphaProposal } });
+          }
+          return route.fulfill({ status: 404, json: { ok: false, error: "not found" } });
+        }],
+        ["**/__vibesquad/decisions", route => route.fulfill({
+          json: {
+            items: [ask("beta-mirror", "beta", { sourceRef: `message:${betaLead.id}/${betaOfferTs}` })],
+          },
+        })],
+        [/\/runner\/agents\/rn-ov-alpha\/timeline\?/, route => route.fulfill({
+          json: {
+            entries: [{
+              item: { type: "assistant_message", text: "```vs:decision\nsummary: Alpha chat ask?\ndecides: Alpha count\ndo: Yes\nalt: No\n```" },
+              timestamp: "2026-12-22T20:15:00.000Z",
+              seqStart: 1,
+            }],
+            hasOlder: false,
+          },
+        })],
+        [/\/runner\/agents\/rn-ov-beta\/timeline\?/, route => route.fulfill({
+          json: {
+            entries: [
+              {
+                item: { type: "assistant_message", text: "```vs:decision\nsummary: Beta answered ask?\ndecides: Mirror suppression\ndo: Yes\nalt: No\n```" },
+                timestamp: betaOfferTs,
+                seqStart: 1,
+              },
+              {
+                item: { type: "user_message", text: "Approved: Yes. Go ahead." },
+                timestamp: "2026-12-22T20:11:00.000Z",
+                seqStart: 2,
+              },
+            ],
+            hasOlder: false,
+          },
+        })],
+      ],
+    });
+    await page.getByTestId("decide-chat-asks").getByText("Alpha chat ask?").waitFor({ timeout: 10_000 });
+    await page.getByTestId("boring-proposals-waiting").waitFor({ timeout: 10_000 });
+    await page.waitForFunction(() => document.querySelector('[data-testid="boring-decision-pill-alpha"] .boring-decision-pill-count')?.textContent === "2", { timeout: 10_000 });
+    await page.waitForFunction(() => document.querySelector('[data-testid="boring-decision-pill-beta"] .boring-decision-pill-count')?.textContent === "0", { timeout: 10_000 });
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "1 ask needs you", "heading counts asks only, not proposals or suppressed mirrors");
+    const alphaPill = page.getByTestId("boring-decision-pill-alpha");
+    const betaPill = page.getByTestId("boring-decision-pill-beta");
+    assert.equal(await alphaPill.locator(".boring-decision-pill-count").innerText(), "2", "chat ask + waiting proposal");
+    assert.equal(await alphaPill.getAttribute("aria-label"), "Alpha, 2 open");
+    assert.equal(await betaPill.locator(".boring-decision-pill-count").innerText(), "0", "suppressed mirror with no proposals");
+    assert.equal(await betaPill.getAttribute("aria-label"), "Beta, 0 open");
+  });
+});
+
 test("One Decide fix 3: phone 390 Decide wrapper keeps 10px top and side padding", { skip, timeout: 120_000 }, async t => {
   await visit(t, { items: [ask("p1")], width: 390, height: 844 }, async page => {
     await page.locator("#shell-v2-phone-tab-needs").click();

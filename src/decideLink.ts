@@ -22,6 +22,7 @@ export type DecideTarget = {
 
 let currentTarget: DecideTarget = { askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 };
 let consumedHeadingSeq = 0;
+let pendingOpen = false;
 const listeners = new Set<() => void>();
 
 function notify() {
@@ -56,6 +57,12 @@ export function consumeDecideHeadingFocus(): boolean {
   return true;
 }
 
+export function consumePendingDecideOpen(): boolean {
+  if (!pendingOpen) return false;
+  pendingOpen = false;
+  return true;
+}
+
 export function useDecideTarget(): DecideTarget {
   return useSyncExternalStore(subscribe, getDecideTarget, getDecideTarget);
 }
@@ -75,6 +82,7 @@ export function openDecideAt(askId?: string, chatAsk?: DecideTargetChatAsk): voi
     chatAsk: chatAsk ?? null,
     focusHeadingSeq: normalized ? currentTarget.focusHeadingSeq : currentTarget.focusHeadingSeq + 1,
   };
+  pendingOpen = true;
   notify();
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(OPEN_DECIDE_EVENT, { detail: { askId: normalized } }));
