@@ -107,7 +107,7 @@ writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.strin
   + transformSync("BoringStationBar.tsx", stationSource, { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/from "react"/, 'from "./react-hooks.mjs"').replace('from "./shellV2Logic"', 'from "./shellV2Logic.mjs"').replace('from "./utilityIcons"', 'from "./utilityIcons.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
-stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
+stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export function CardResumeControl() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 writeFileSync(join(dir, "shellV2AttentionCounts.mjs"), transformSync("shellV2AttentionCounts.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "shellV2AttentionCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("shellV2Logic.mjs", `
@@ -120,7 +120,7 @@ export const parseExploringLaneKey = () => null;
 export const resolveSelectedWork = () => null;
 export const spendSummary = () => null; export const hasRecordedSpend = () => false; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ShellV2PromiseTrack.mjs", `export const explorationStages = {}; export const liveLaneState = () => "Idle";`); // BoringAde reads the track's shared state rule
-stub("ShellV2BuildTimelineStrip.mjs", `export const blockedWorkNeeds = () => [];`); // BoringAde reads blocked work for Decide
+stub("ShellV2BuildTimelineStrip.mjs", `export const blockedWorkNeeds = () => []; export const heldWorkNeeds = () => [];`); // BoringAde reads blocked/held work for Decide
 stub("WorkingSignal.mjs", `export const reportStationSchedulerFresh = () => {};`); // BoringAde reports scheduler freshness to the shared liveness gate
 stub("ContextChip.mjs", "export function ContextChip() { return null; }");
 stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");

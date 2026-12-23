@@ -105,7 +105,7 @@ stub(
 );
 stub("BoringStationBar.mjs", "export function BoringStationBar() { return null; }");
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
-stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
+stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export function CardResumeControl() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 writeFileSync(join(dir, "shellV2AttentionCounts.mjs"), transformSync("shellV2AttentionCounts.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "shellV2AttentionCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("shellV2Logic.mjs", `
@@ -118,7 +118,7 @@ export const parseExploringLaneKey = () => null;
 export const resolveSelectedWork = () => null;
 export const spendSummary = () => null; export const hasRecordedSpend = () => false; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ShellV2PromiseTrack.mjs", `export const explorationStages = {}; export const liveLaneState = () => "Idle";`); // BoringAde reads the track's shared state rule
-stub("ShellV2BuildTimelineStrip.mjs", `export const blockedWorkNeeds = () => [];`); // BoringAde reads blocked work for Decide
+stub("ShellV2BuildTimelineStrip.mjs", `export const blockedWorkNeeds = () => []; export const heldWorkNeeds = () => [];`); // BoringAde reads blocked/held work for Decide
 stub("WorkingSignal.mjs", `export const reportStationSchedulerFresh = () => {};`); // BoringAde reports scheduler freshness to the shared liveness gate
 stub("decideLink.mjs", `export const OPEN_DECIDE_EVENT = "vs:open-decide"; export const SHOW_DECIDE_EVENT = "vs:show-decide"; export const requestDecideHeadingFocus = () => {}; export const consumeDecideHeadingFocus = () => false; export const consumePendingDecideOpen = () => false; export const openDecideAt = () => {}; export const clearDecideTarget = () => {}; export const getDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 }); export const useDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 });`);
 stub("decideCounts.mjs", `export const computeDecideCounts = () => ({ total: 0, byProject: new Map(), asleepCount: 0, asleepOldestTs: null, awakeDecisions: [], asleepDecisions: [] });`);

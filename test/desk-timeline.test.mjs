@@ -248,7 +248,7 @@ test("Timeline Go to Decide routes through openDecideAt and resolves the matchin
   assert.equal(resolveTimelineDecideTarget({ askId: "agent-perm", key: "work:w3", agentIds: ["agent-perm"] }, base), "attention:agent-perm");
   assert.equal(resolveTimelineDecideTarget({ askId: "agent-err", key: "work:w4", agentIds: ["agent-err"] }, base), undefined, "error attention items are not Waiting in chat");
   assert.equal(resolveTimelineDecideTarget({ key: "work:w-blocked" }, base), "blocked:w-blocked");
-  assert.equal(resolveTimelineDecideTarget({ key: "work:w-held" }, base), undefined);
+  assert.equal(resolveTimelineDecideTarget({ key: "work:w-held" }, base), "held:w-held");
   assert.equal(resolveTimelineDecideTarget(undefined, base), undefined);
 });
 
