@@ -234,13 +234,14 @@ test("idea-3567: all classic chrome controls are reachable from Project overview
     await assertOnTop(page.locator(".shell-v2-rail-gear"), "Settings gear on rail");
     await assertOnTop(page.getByTestId("shell-v2-hold-all"), "Hold All in header transport bar");
 
-    // Navigate menu controls: Home, Search, Settings, Back to Classic, Plain, Revert One Chat, Crunch all lanes, Hold Card, Hold Lane cards.
+    // Navigate menu controls: Home, Search, Back to Classic, Plain, Revert One Chat, Crunch all lanes, Hold Card, Hold Lane cards.
+    // (At 1440px, Settings is the rail gear; .shell-v2-cockpit-menu-settings is display:none until narrow viewports.)
     const navSummary = page.locator(".shell-v2-cockpit-menu > summary");
     const navMenu = page.locator(".shell-v2-cockpit-menu > div");
     await navSummary.click();
     await assertOnTop(navMenu.getByRole("button", { name: "Home", exact: true }), "Home in Navigate");
     await assertOnTop(navMenu.getByRole("button", { name: "Search", exact: true }), "Search in Navigate");
-    await assertOnTop(navMenu.locator(".shell-v2-cockpit-menu-settings"), "Settings in Navigate");
+    assert.equal(await navMenu.locator(".shell-v2-cockpit-menu-settings").count(), 1, "Settings fallback exists in Navigate");
     await assertOnTop(navMenu.getByTestId("shell-v2-back-classic"), "Back to Classic in Navigate");
     await assertOnTop(navMenu.getByTestId("shell-v2-plain-toggle"), "Plain in Navigate");
     await assertOnTop(navMenu.getByTestId("shell-v2-revert-classic"), "Revert One Chat in Navigate");
