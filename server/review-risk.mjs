@@ -1,6 +1,6 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, isCleanMerge, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
+import { defaultGit, isCleanMerge, noopMergePairs, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 
@@ -156,15 +156,69 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
         unpushedBranches.push(name);
       }
     }
-    // Keep merges in the evidence check. The parent count is for diagnostics only.
+    // Keep merges in the evidence check unless clean (idea-3392) or a skippable two-parent no-op merge (idea-3572).
     return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true,
       isMerge: parents.includes(" ") };
   });
+  const scannedShas = new Set(all.map(c => c.sha));
+  const OID_RE = /^[0-9a-f]{40,64}$/;
+  const rangeExclusions = (range) => {
+    if (!Array.isArray(range) || !range.length) return null;
+    const neg = [];
+    let negated = false;
+    for (const raw of range) {
+      const tok = String(raw ?? "");
+      if (tok === "--not") {
+        negated = !negated;
+        continue;
+      }
+      if (tok.startsWith("-") || tok.includes("...")) return null;
+      if (tok.includes("..")) {
+        if (negated) return null;
+        const parts = tok.split("..");
+        if (parts.length !== 2 || !OID_RE.test(parts[0]) || !OID_RE.test(parts[1])) return null;
+        neg.push(`^${parts[0]}`);
+      } else if (tok.startsWith("^")) {
+        if (negated) return null;
+        const ref = tok.slice(1);
+        if (!OID_RE.test(ref)) return null;
+        neg.push(`^${ref}`);
+      } else {
+        if (!OID_RE.test(tok)) return null;
+        if (negated) neg.push(`^${tok}`);
+      }
+    }
+    return neg.length ? [...new Set(neg)] : null;
+  };
   // idea-3392: a clean merge (tree == git's own merge of its parents) adds no hand-written change, so it needs no writer
   // run and names no writer: a lead's batch `merge --no-ff` of reviewed units. Writers still come from the non-merge
   // commits. A resolved, edited or octopus merge, or any git error, stays in the check (fail closed).
+  // idea-3572: skip a two-parent no-op merge M (tree(M) == tree(A), dropped parent D) only when:
+  //   (1) M has exactly 2 parents (enforced by noopMergePairs);
+  //   (2') A is in the scanned commit set (`all`, built from `review.range`), covering every excluded base;
+  //   (3') no commit in `D ^A` is reachable from any ref excluded by `review.range` (`rev-list --count D ^A` ==
+  //        `rev-list --count D ^A ...exclusions`).
+  // Any missing/invalid base, unparseable range exclusion list, or git error fails closed (no skip). A itself remains in `commits`.
+  const exclusions = rangeExclusions(review.range);
+  const isSkippableNoopMerge = async (sha) => {
+    if (!OID_RE.test(String(review.base ?? "")) || !exclusions) return false;
+    const pairs = await noopMergePairs(cwd, sha);
+    for (const { matched: a, dropped: d } of pairs) {
+      if (!scannedShas.has(a)) continue;
+      const [total, withoutExcluded] = await Promise.all([
+        defaultGit(cwd, ["rev-list", "--count", d, `^${a}`, "--"]),
+        defaultGit(cwd, ["rev-list", "--count", d, `^${a}`, ...exclusions, "--"]),
+      ]);
+      const t = total?.trim() ?? "";
+      const w = withoutExcluded?.trim() ?? "";
+      if (/^\d+$/.test(t) && t === w) return true;
+    }
+    return false;
+  };
   const commits = [];
-  for (const c of all) if (!c.isMerge || !await isCleanMerge(cwd, c.sha)) commits.push(c);
+  for (const c of all) {
+    if (!c.isMerge || !(await isCleanMerge(cwd, c.sha) || await isSkippableNoopMerge(c.sha))) commits.push(c);
+  }
   // idea-2840: writer runs are matched by their worktree's git branch and by where the commits were made, not only by the
   // worktree's name (w2-2-a committed to onechat-w2-2-a).
   const worktrees = await loadRunWorktrees(cwd, agents);
