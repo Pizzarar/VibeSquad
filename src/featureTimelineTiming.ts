@@ -747,6 +747,17 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
         : incoming);
       return;
     }
+    absorbCompletion(match, incoming);
+    // The new record can tie two earlier ones together (history knows both the work id and the landing SHA
+    // of a promise). Keep folding until no recorded link is left, so one feature never shows twice.
+    for (;;) {
+      const at = completions.findIndex(other => other !== match && sameRecordedIdentity(match, other));
+      if (at < 0) return;
+      const [linked] = completions.splice(at, 1);
+      absorbCompletion(match, linked);
+    }
+  };
+  function absorbCompletion(match: CompletionRec, incoming: CompletionRec): void {
     if (match.startedAt === null && incoming.startedAt !== null) match.startedAt = incoming.startedAt;
     if (incoming.source === "history" && incoming.endedAt !== null) {
       if (!match.endedAtFromHistory || match.endedAt === null) {
@@ -774,7 +785,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     for (const id of incoming.rawUnitIds) match.rawUnitIds.add(id);
     mergePromiseRevs(match.promiseRevs, incoming.promiseRevs);
     for (const sha of incoming.shas) match.shas.add(sha);
-  };
+  }
 
   for (const w of projectWork) {
     if (!isFinishedWork(w)) continue;

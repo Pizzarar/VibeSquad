@@ -17,7 +17,7 @@ import {
   type FeatureTimelineTiming,
   type TimelineGap,
 } from "./featureTimelineTiming";
-import type { ActionableItem, ComingRow, FeatureRow } from "./featureTimelineLogic";
+import { finishedSubLabel, type ActionableItem, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
 // @ts-expect-error The shared JS module has no declarations.
 import { PROVIDERS, familyLabel } from "../server/provider-registry.mjs";
 import { isInboxLoadedOnce, refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
@@ -144,11 +144,10 @@ function subLabelFor(cat: GanttCategory, opts: {
   const prov = joinGanttProviderNames(opts.providers);
   if (cat === "finished") {
     const word = opts.liveWord ?? "Finished";
-    if (opts.endedAt === null) return word;
-    if (opts.endedAt < opts.todayStartEtMs) {
-      return `${word} ${formatEtDateTimeShort(opts.endedAt, opts.todayStartEtMs)} ET`;
-    }
-    return `${word} ${formatEtTime(opts.endedAt)}`;
+    if (opts.endedAt === null) return finishedSubLabel(word, null);
+    return finishedSubLabel(word, opts.endedAt < opts.todayStartEtMs
+      ? `${formatEtDateTimeShort(opts.endedAt, opts.todayStartEtMs)} ET`
+      : formatEtTime(opts.endedAt));
   }
   if (cat === "moving") {
     const verb = opts.isChecking ? "Checking" : "Building";
