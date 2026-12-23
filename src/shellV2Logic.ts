@@ -10,8 +10,11 @@ import type { LaneProposalStage, StudioLaneStages } from "./laneStage";
 export type ShellMode = "classic" | "v2";
 export const SHELL_KEY = "vs.shell";
 export const PLAIN_KEY = "vs.plain";
+export const SKIN_KEY = "vs.skin";
+export const SKIN_VALUE = "final-mock";
 export const SHELL_EVENT = "vs:shell-changed";
 export const PLAIN_EVENT = "vs:plain-changed";
+export const SKIN_EVENT = "vs:skin-changed";
 export const SCHEDULER_STATUS_PATH = "/__vibesquad/scheduler/status";
 
 /** Weird-layer slot contract for @art U7 (docs/PLAN_DESK_SHELL_V2.md). U3 reserves the boxes and leaves them empty. */
@@ -63,6 +66,26 @@ export function writePlain(on: boolean) {
   } catch {}
   applyPlain(on);
   announce(PLAIN_EVENT);
+}
+
+export function readSkin(): boolean {
+  try { return store()?.getItem(SKIN_KEY) === SKIN_VALUE; } catch { return false; }
+}
+
+/** Mirrors vs.skin="final-mock" onto html[data-skin="final-mock"]. Off by default; removes the attribute when off. */
+export function applySkin(on = readSkin()) {
+  if (typeof document === "undefined") return;
+  if (on) document.documentElement.dataset.skin = SKIN_VALUE;
+  else delete document.documentElement.dataset.skin;
+}
+
+export function writeSkin(on: boolean) {
+  try {
+    if (on) store()?.setItem(SKIN_KEY, SKIN_VALUE);
+    else store()?.removeItem(SKIN_KEY);
+  } catch {}
+  applySkin(on);
+  announce(SKIN_EVENT);
 }
 
 type Amounts = { units?: number; tokens?: number; usd?: number; minutes?: number };

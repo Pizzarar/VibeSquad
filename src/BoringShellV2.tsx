@@ -20,8 +20,8 @@ import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import { AnswerNoticeDock } from "./BoringDecisionDesk";
 import {
-  applyPlain, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
-  revertProjectToClassic, revertState, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
+  applyPlain, applySkin, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
+  revertProjectToClassic, revertState, SCHEDULER_STATUS_PATH, SHELL_EVENT, SKIN_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
 import "./boringShellV2.css";
@@ -54,6 +54,20 @@ export function usePlainAttribute() {
     window.addEventListener("storage", sync);
     return () => {
       window.removeEventListener(PLAIN_EVENT, sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+}
+
+/** Keeps html[data-skin] in step with vs.skin (this tab's writes and other tabs'). */
+export function useSkinAttribute() {
+  useEffect(() => {
+    const sync = () => applySkin();
+    sync();
+    window.addEventListener(SKIN_EVENT, sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener(SKIN_EVENT, sync);
       window.removeEventListener("storage", sync);
     };
   }, []);
@@ -346,6 +360,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     exposure: ReactNode;
   };
 }) {
+  useSkinAttribute();
   const holdPending = useRef(false);
   const [holdBusy, setHoldBusy] = useState(false);
   const holdRequest = { pending: holdPending, busy: holdBusy, setBusy: setHoldBusy };
