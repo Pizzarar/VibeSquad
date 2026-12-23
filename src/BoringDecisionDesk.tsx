@@ -1060,6 +1060,19 @@ function isUnknownOrClosedError(err: string | undefined): boolean {
   return Boolean(err && err.trim().toLowerCase() === "unknown or closed decision id");
 }
 
+/** True when a 409 error says the ask was already answered (never matches an in-flight "being sent" conflict). */
+function isAlreadyAnsweredError(err: string | undefined): boolean {
+  return Boolean(err && /\balready answered\b/i.test(err) && !/\bbeing sent\b/i.test(err));
+}
+
+function closeAlreadyAnswered(ids: Iterable<string>): void {
+  const closed = new Set(ids);
+  if (closed.size === 0) return;
+  setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
+  clearDecisionDrafts(closed);
+  invalidateInFlightDecisions(true);
+}
+
 export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = ""): Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }> {
   if (storeState.demoFallback) {
     const closed = new Set(batch.map((b) => b.id));
@@ -1075,7 +1088,29 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
     body: JSON.stringify(buildAnswerRequestBody(batch, note)),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) return { ok: false, results: [], error: body?.error || `Answer request failed (${res.status})` };
+  if (!res.ok) {
+    if (res.status === 409) {
+      if (Array.isArray(body?.results) && body.results.length > 0) {
+        const results = body.results as AnswerResultItem[];
+        const closed = results.filter((r) => r.status === "delivered" || r.status === "dismissed" || r.already).map((r) => r.id);
+        const resolved = results.filter((r) => r.status === "delivered" || r.status === "dismissed").map((r) => r.id);
+        if (closed.length > 0) closeAlreadyAnswered(closed);
+        if (resolved.length > 0) clearAnswerNoticesForAsks(resolved);
+        return { ok: false, results };
+      }
+      if (isAlreadyAnsweredError(body?.error)) {
+        const target = typeof body?.id === "string" ? batch.find((b) => b.id === body.id) : batch.length === 1 ? batch[0] : undefined;
+        if (target) {
+          closeAlreadyAnswered([target.id]);
+          return {
+            ok: false,
+            results: [{ id: target.id, choice: target.choice, status: "rejected", already: true, error: body?.error || "already answered" }],
+          };
+        }
+      }
+    }
+    return { ok: false, results: [], error: body?.error || `Answer request failed (${res.status})` };
+  }
   const results = Array.isArray(body?.results) ? (body.results as AnswerResultItem[]) : [];
   // L4: a 200 that says ok:false and reports no answer took nothing: a request-level failure, so every draft is kept.
   if (!body?.ok && results.length === 0) return { ok: false, results: [], error: body?.error || "The server did not take the answers" };
@@ -1107,7 +1142,12 @@ export async function requestOverrideGrant(item: DecisionItem): Promise<{ ok: bo
     body: JSON.stringify(grantOverrideRequestBody(item)),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) return { ok: false, error: body?.error || `Grant request failed (${res.status})` };
+  if (!res.ok) {
+    if (res.status === 409 && isAlreadyAnsweredError(body?.error)) {
+      closeAlreadyAnswered([item.id]);
+    }
+    return { ok: false, error: body?.error || `Grant request failed (${res.status})` };
+  }
   if (body?.ok) setStore({ items: storeState.items.filter((i) => i.id !== item.id) });
   return {
     ok: Boolean(body?.ok), ref: body?.grant?.ref, expiresAt: body?.grant?.expiresAt,
