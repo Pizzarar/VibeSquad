@@ -10,7 +10,7 @@ import { formatAge, matchesChatDecision } from "./attentionItems";
 import { etClock, etDateTime } from "./etTime";
 import { clearDecideTarget, consumeDecideHeadingFocus, forgetRememberedChatAsk, useDecideTarget, useRememberedChatAsks } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
-import { chatAskMembersForView, formatDecisionAnswerText, InboxChatDecisions, isDecisionAnswerLog, needsYouReason, openNeedsYouRow, recentDone, RECENT_DONE_VISIBLE, type NeedsYouRow } from "./BoringInbox";
+import { chatAskMembersForView, formatDecisionAnswerText, InboxChatDecisions, isDecisionAnswerLog, needsYouReason, openNeedsYouRow, RECENT_DONE_VISIBLE, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
 import { dismissDecision, dismissedVersion, isDecisionDismissed, setAmbiguousChatAskBases, subscribeDismissed } from "./pinActions";
 import { clearNeedsYou, forgetAskSend, getAskSendIds, getAskSendState, getPaseoState, retryAskSend, sendAskMessage, useAskSendState } from "./paseo";
@@ -4682,34 +4682,33 @@ export function BoringDecisionDesk({
     }
   };
 
-  const mockAnsweredRows = useMemo(() => {
-    if (!useMockLayout || !doneSlot) return [];
-    const doneLogs = views
-      .filter((v) => visibleIds.has(v.team.id.toLowerCase()))
-      .map((v) => ({ teamId: v.team.id, project: v.team.name, entries: logsByTeam[v.team.id] ?? [] }));
-    return recentDone(doneLogs, RECENT_DONE_VISIBLE).map((d) => {
-      const ts = Date.parse(d.entry.ts);
-      const time = Number.isFinite(ts) ? etClock(ts) : "";
-      if (isDecisionAnswerLog(d.entry)) {
-        const { question, answer } = parseMockAnsweredDecision(d.entry);
-        return {
-          key: `${d.teamId}|${d.entry.ts}|${d.entry.agent}`,
-          isDecision: true,
-          question,
-          answer,
-          time,
-          title: formatDecisionAnswerText(d.entry.text),
-        };
+  const { mockAnsweredRows, mockFinishedRows } = useMemo(() => {
+    if (!useMockLayout || !doneSlot) return { mockAnsweredRows: [], mockFinishedRows: [] };
+    const answered: Array<{ key: string; question: string; answer: string; time: string; title: string; ts: string }> = [];
+    const finished: Array<{ key: string; text: string; project: string; time: string; title: string; ts: string }> = [];
+    for (const v of views) {
+      if (!visibleIds.has(v.team.id.toLowerCase())) continue;
+      const entries = logsByTeam[v.team.id] ?? [];
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry || typeof entry.ts !== "string" || typeof entry.text !== "string") continue;
+        const tsMs = Date.parse(entry.ts);
+        const time = Number.isFinite(tsMs) ? etClock(tsMs) : "";
+        const key = `${v.team.id}|${entry.ts}|${entry.agent}|${i}`;
+        if (isDecisionAnswerLog(entry)) {
+          const { question, answer } = parseMockAnsweredDecision(entry);
+          answered.push({ key, question, answer, time, title: formatDecisionAnswerText(entry.text), ts: entry.ts });
+        } else if (entry.type === "done") {
+          finished.push({ key, text: entry.text, project: v.team.name, time, title: entry.text, ts: entry.ts });
+        }
       }
-      return {
-        key: `${d.teamId}|${d.entry.ts}|${d.entry.agent}`,
-        isDecision: false,
-        question: d.entry.text,
-        answer: d.project,
-        time,
-        title: d.entry.text,
-      };
-    });
+    }
+    answered.sort((a, b) => b.ts.localeCompare(a.ts));
+    finished.sort((a, b) => b.ts.localeCompare(a.ts));
+    return {
+      mockAnsweredRows: answered.slice(0, RECENT_DONE_VISIBLE),
+      mockFinishedRows: finished.slice(0, RECENT_DONE_VISIBLE),
+    };
   }, [useMockLayout, doneSlot, views, visibleIds, logsByTeam]);
 
   const asleepHiddenScope = (
@@ -5463,24 +5462,36 @@ export function BoringDecisionDesk({
                       <ul className="boring-done-rows bdd-mock-answered-list">
                         {mockAnsweredRows.map((row) => (
                           <li key={row.key} className="boring-done-row bdd-mock-answered-row" data-testid="boring-recent-done-item" title={row.title}>
-                            <span className="bdd-mock-answered-q">{row.question}</span>
-                            {row.answer && (
-                              row.isDecision
-                                ? <strong className="bdd-mock-answered-a">{row.answer}</strong>
-                                : <span className="bdd-mock-answered-meta">{row.answer}</span>
-                            )}
+                            <span className="bdd-mock-answered-q" title={row.question}>{row.question}</span>
+                            {row.answer && <strong className="bdd-mock-answered-a" title={row.answer}>{row.answer}</strong>}
                             {row.time && <span className="bdd-mock-answered-t">{row.time}</span>}
                           </li>
                         ))}
                       </ul>
                     </div>
-                  ) : doneSlot}
+                  ) : (
+                    <p className="bdd-mock-answered-empty" data-testid="decide-mock-answered-empty">No questions answered yet.</p>
+                  )}
                 </section>
               )}
 
               <details className="bdd-mock-more-fold" data-testid="decide-more-fold" onToggle={handleMoreFoldToggle}>
-                <summary>More: Standing waivers · Live status · {totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</summary>
+                <summary>More: {doneSlot && mockFinishedRows.length > 0 ? "Finished work · " : ""}Standing waivers · Live status · {totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</summary>
                 <div className="boring-decision-more-content">
+                  {doneSlot && mockFinishedRows.length > 0 && (
+                    <section className="bdd-mock-finished" data-testid="decide-mock-finished">
+                      <h4 className="bdd-mock-finished-title">Finished work</h4>
+                      <ul className="boring-done-rows bdd-mock-finished-list">
+                        {mockFinishedRows.map((row) => (
+                          <li key={row.key} className="boring-done-row bdd-mock-answered-row" data-testid="decide-mock-finished-item" title={row.title}>
+                            <span className="bdd-mock-answered-q" title={row.text}>{row.text}</span>
+                            {row.project && <span className="bdd-mock-answered-meta">{row.project}</span>}
+                            {row.time && <span className="bdd-mock-answered-t">{row.time}</span>}
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  )}
                   {canAnswer && !DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
                   {liveStatusSection}
                 </div>

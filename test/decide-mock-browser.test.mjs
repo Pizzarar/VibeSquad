@@ -222,12 +222,26 @@ function makeFixture(now) {
 
   const logsProjA = [
     {
+      ts: iso(m(5)),
+      type: "done",
+      agent: "desk",
+      lane: "rel",
+      text: "release 0.4.1 beta 1 published for Windows",
+    },
+    {
+      ts: iso(m(8)),
+      type: "done",
+      agent: "desk",
+      lane: "rel",
+      text: "release 0.4.0 stable published for Windows",
+    },
+    {
       ts: iso(m(12)),
       type: "you",
       agent: "owner",
       lane: "ui",
       refs: ["decision:old-1"],
-      text: 'Decision Desk: Leave it off re "Turn on automatic cleanup?"',
+      text: 'Decision Desk: Leave it off re "Turn on automatic cleanup for stale worktrees and temporary scratch folders after every merged release cycle?"',
     },
     {
       ts: iso(m(34)),
@@ -306,9 +320,10 @@ async function measureContrast(page, selectors) {
   }, selectors);
 }
 
-async function openDecideSession(t, { theme = "dark", skin = true, plain = false, width = 1920, height = 1040 }, body) {
+async function openDecideSession(t, { theme = "dark", skin = true, plain = false, width = 1920, height = 1040, logsOverride = null }, body) {
   const now = Date.now();
   const fx = makeFixture(now);
+  if (logsOverride) fx.logsProjA = logsOverride(now);
   const postedAnswers = [];
   const postedPermissions = [];
 
@@ -436,8 +451,70 @@ test("Decide final-mock: layout, lean box, See it, The feature, Go with all N pi
     await answeredSection.waitFor();
     await answeredSection.getByTestId("boring-recent-done-item").first().waitFor();
     const answeredText = await answeredSection.innerText();
-    assert.match(answeredText, /Turn on automatic cleanup\?/);
+    assert.match(answeredText, /Turn on automatic cleanup/);
     assert.match(answeredText, /Remove the questions block above chat\?/);
+    assert.doesNotMatch(answeredText, /release 0\.4\.1 beta 1 published for Windows/, "finished release must not appear under Already answered");
+    assert.doesNotMatch(answeredText, /release 0\.4\.0 stable published for Windows/, "finished release must not appear under Already answered");
+
+    // Helper verifying single-line geometry for answered rows at wide viewports.
+    const checkSingleLineRows = async (label) => {
+      const info = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll('[data-testid="decide-mock-answered"] [data-testid="boring-recent-done-item"]')];
+        return rows.map((row) => {
+          const q = row.querySelector(".bdd-mock-answered-q");
+          const a = row.querySelector(".bdd-mock-answered-a");
+          const t = row.querySelector(".bdd-mock-answered-t");
+          const rq = q?.getBoundingClientRect();
+          const ra = a?.getBoundingClientRect();
+          const rt = t?.getBoundingClientRect();
+          return {
+            rowH: Math.round(row.getBoundingClientRect().height),
+            qTitle: q?.getAttribute("title") || "",
+            qOverflow: q ? getComputedStyle(q).textOverflow : "",
+            qWhiteSpace: q ? getComputedStyle(q).whiteSpace : "",
+            aTag: a?.tagName || "",
+            aWeight: a ? Number(getComputedStyle(a).fontWeight) : 0,
+            sameLineQA: rq && ra ? Math.abs((rq.top + rq.height / 2) - (ra.top + ra.height / 2)) <= 6 : false,
+            sameLineAT: ra && rt ? Math.abs((ra.top + ra.height / 2) - (rt.top + rt.height / 2)) <= 6 : false,
+            ordered: rq && ra && rt ? rq.right <= ra.left + 2 && ra.right <= rt.left + 2 : false,
+            rowRight: row.getBoundingClientRect().right,
+            tRight: rt?.right ?? 0,
+          };
+        });
+      });
+      assert.equal(info.length, 2, `${label}: expected 2 answered rows`);
+      for (const r of info) {
+        assert.ok(r.rowH <= 32, `${label}: row height ${r.rowH}px should stay single-line`);
+        assert.equal(r.qOverflow, "ellipsis", `${label}: question uses ellipsis`);
+        assert.equal(r.qWhiteSpace, "nowrap", `${label}: question stays nowrap`);
+        assert.equal(r.aTag, "STRONG", `${label}: answer rendered bold`);
+        assert.ok(r.aWeight >= 700, `${label}: answer font-weight ${r.aWeight} >= 700`);
+        assert.ok(r.sameLineQA && r.sameLineAT, `${label}: q, a, t vertically aligned on one line`);
+        assert.ok(r.ordered, `${label}: q left, a middle, t right`);
+        assert.ok(r.tRight <= r.rowRight + 2, `${label}: time stays inside row`);
+      }
+      assert.equal(
+        info[0].qTitle,
+        "Turn on automatic cleanup for stale worktrees and temporary scratch folders after every merged release cycle?",
+        `${label}: full question preserved in title`,
+      );
+    };
+
+    // Single-line check at 1920x1040
+    await checkSingleLineRows("1920x1040");
+
+    // Finished work remains reachable inside More fold
+    const moreFold = page.getByTestId("decide-more-fold");
+    const moreSummary = moreFold.locator(":scope > summary");
+    assert.match(await moreSummary.innerText(), /Finished work/);
+    await moreSummary.click();
+    const finishedSection = page.getByTestId("decide-mock-finished");
+    await finishedSection.waitFor();
+    const finishedText = await finishedSection.innerText();
+    assert.match(finishedText, /Finished work/);
+    assert.match(finishedText, /release 0\.4\.1 beta 1 published for Windows/);
+    assert.match(finishedText, /release 0\.4\.0 stable published for Windows/);
+    await moreSummary.click();
 
     // Already answered follows the question directly (no giant bottom-push gap)
     const cardBox = await page.getByTestId("boring-decision-card-ny-att-1").boundingBox();
@@ -456,6 +533,29 @@ test("Decide final-mock: layout, lean box, See it, The feature, Go with all N pi
     if (fs.existsSync(MOCK_REF)) {
       makeSideBySide(MOCK_REF, darkShot, path.join(SHOTS_DIR, "decide-side-by-side-dark.png"));
     }
+
+    // 5b. Check single-line at 1280x800 and clean wrap at narrow/phone breakpoint (620x844, inside @media max-width: 640px; <=600px switches to PhoneCockpit)
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForTimeout(150);
+    await checkSingleLineRows("1280x800");
+    await page.setViewportSize({ width: 620, height: 844 });
+    await page.waitForTimeout(150);
+    const phoneWrap = await page.evaluate(() => {
+      const row = document.querySelector('[data-testid="decide-mock-answered"] [data-testid="boring-recent-done-item"]');
+      if (!row) return null;
+      const q = row.querySelector(".bdd-mock-answered-q");
+      return {
+        flexWrap: getComputedStyle(row).flexWrap,
+        qWhiteSpace: q ? getComputedStyle(q).whiteSpace : "",
+        overflows: row.scrollWidth > row.clientWidth + 2,
+      };
+    });
+    assert.ok(phoneWrap, "narrow/phone answered row present");
+    assert.equal(phoneWrap.flexWrap, "wrap", "narrow/phone width allows wrapping");
+    assert.equal(phoneWrap.qWhiteSpace, "normal", "narrow/phone width wraps long question");
+    assert.equal(phoneWrap.overflows, false, "narrow/phone row has no horizontal overflow");
+    await page.setViewportSize({ width: 1920, height: 1040 });
+    await page.waitForTimeout(150);
 
     // 6. Dark theme WCAG >= 4.5:1 contrast check
     const darkContrast = await measureContrast(page, [
@@ -563,4 +663,42 @@ test("Decide final-mock: light theme contrast & screenshot, plain fallback, skin
     assert.equal(await page.getByTestId("decide-mock-win").count(), 0, "mock window absent when skin is off");
     assert.equal(await page.getByTestId("boring-decision-feed").count(), 1, "classic decision feed renders when skin is off");
   });
+});
+
+test("Decide final-mock: empty Already answered shows plain line while Finished work stays in More", { skip, timeout: 120_000 }, async (t) => {
+  await openDecideSession(
+    t,
+    {
+      theme: "dark",
+      skin: true,
+      width: 1920,
+      height: 1040,
+      logsOverride: (now) => [
+        {
+          ts: new Date(now - 5 * 60_000).toISOString(),
+          type: "done",
+          agent: "desk",
+          lane: "rel",
+          text: "release 0.4.1 beta 1 published for Windows",
+        },
+      ],
+    },
+    async ({ page }) => {
+      await page.getByTestId("decide-mock-win").waitFor();
+      const answeredSection = page.getByTestId("decide-mock-answered");
+      await answeredSection.waitFor();
+      const emptyLine = answeredSection.getByTestId("decide-mock-answered-empty");
+      await emptyLine.waitFor();
+      assert.equal((await emptyLine.innerText()).trim(), "No questions answered yet.");
+      assert.equal(await answeredSection.getByTestId("boring-recent-done-item").count(), 0, "no empty list or release rows under Already answered");
+
+      const moreFold = page.getByTestId("decide-more-fold");
+      const moreSummary = moreFold.locator(":scope > summary");
+      assert.match(await moreSummary.innerText(), /Finished work/);
+      await moreSummary.click();
+      const finishedSection = page.getByTestId("decide-mock-finished");
+      await finishedSection.waitFor();
+      assert.match(await finishedSection.innerText(), /release 0\.4\.1 beta 1 published for Windows/);
+    },
+  );
 });
