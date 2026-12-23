@@ -3,6 +3,7 @@ import type { DecisionItem } from "./BoringDecisionDesk";
 import { NEEDS_YOU_VISIBLE, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import { openDecideAt } from "./decideLink";
 import { computeDecideCounts, formatDecideCount } from "./decideCounts";
+import { useProposalCounts } from "./proposalCounts";
 import {
   buildHomePortfolio, readTryHistory, recordTryVisit,
   rememberUndatedResults, saveTryHistory, type HomeTryRow,
@@ -27,6 +28,7 @@ type Props = {
   inWorkspace?: boolean;
   decisions: DecisionItem[];
   decideCount?: number | null;
+  decideCountsByProject?: ReadonlyMap<string, number>;
   attention: NeedsYouRow[];
   onOpenAttentionRow: (row: NeedsYouRow) => void;
   views: TeamView[];
@@ -46,7 +48,7 @@ export const HOME_TRY_VISIBLE = 5;
 export const HOME_PROJECTS_VISIBLE = 6;
 const HOME_DIGEST_TIMEOUT_MS = 15_000;
 
-export function BoringHome({ owner, inWorkspace, decisions, decideCount, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
+export function BoringHome({ owner, inWorkspace, decisions, decideCount, decideCountsByProject, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
   const [history, setHistory] = useState(() => readTryHistory(owner));
   const [error, setError] = useState(false);
@@ -82,9 +84,10 @@ export function BoringHome({ owner, inWorkspace, decisions, decideCount, attenti
     ...decide.map(item => ({ item, since: item.ts, priority: 1 })),
   ].sort((a, b) => a.priority - b.priority || a.since - b.since);
   const moreDecide = decideRows.length - NEEDS_YOU_VISIBLE;
-  const badgeCount = decideCount !== undefined
-    ? decideCount
-    : computeDecideCounts({ decisions, views, folders, chatOffersByProject: new Map(), decisionsKnown: true }).total;
+  const proposalCounts = useProposalCounts();
+  const fallbackCounts = computeDecideCounts({ decisions, views, folders, chatOffersByProject: new Map(), proposalCounts, decisionsKnown: true });
+  const badgeCount = decideCount !== undefined ? decideCount : fallbackCounts.total;
+  const countsByProject = decideCountsByProject ?? fallbackCounts.byProject;
   const moreTry = active.length - HOME_TRY_VISIBLE;
   const record = (row: HomeTryRow, action: "openedAt" | "restoredAt") =>
     setHistory(current => recordTryVisit(current, row.id, action, Date.now()));
@@ -156,16 +159,17 @@ export function BoringHome({ owner, inWorkspace, decisions, decideCount, attenti
         </section>
       </div>
       <HomeProjects {...{ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }}
-        watch={watch} />
+        decideCountsByProject={countsByProject} watch={watch} />
     </div>
   );
 }
 
-type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "attention" | "onOpenAttentionRow"> & {
+type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "attention" | "onOpenAttentionRow" | "decideCount"> & {
+  decideCountsByProject: ReadonlyMap<string, number>;
   watch: ReturnType<typeof buildHomePortfolio>["watch"];
 };
 
-function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, watch }: ProjectsProps) {
+function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, watch }: ProjectsProps) {
   // Only the Home cards use this roster. Project actions still receive the full view.
   const cardViews = new Map(views.map((view): [TeamView, TeamView] => {
     const lanes = view.lanes.filter(({ lane }) => !lane.id.toLowerCase().startsWith("bk-") && !isThrowawayLane(lane.id));
@@ -180,7 +184,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
   const { activeViews: allActive, folderGroups } = partitionViews(projects.filter(view => view !== main), folders,
     view => {
       const model = projectModel(cardViews.get(view), now, folders.some(folder => folder.asleep && folder.name === view.team.folder));
-      return { needsYou: model.totalNeedsYou, err: model.projectErr };
+      return { needsYou: decideCountsByProject.get(view.team.id.toLowerCase()) ?? 0, err: model.projectErr };
     });
   const [showAllProjects, setShowAllProjects] = useState(false);
   const mainCount = main ? 1 : 0;
@@ -320,7 +324,8 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     const { team } = view;
     const cardView = cardViews.get(view) ?? view;
     const model = projectModel(cardView, now, folder?.asleep);
-    const { conversations, totalNeedsYou, projectErr, core, hubNeedsYou, deskErr } = model;
+    const { conversations, projectErr, core, hubNeedsYou, deskErr } = model;
+    const projectDecideCount = decideCountsByProject.get(team.id.toLowerCase()) ?? 0;
     const status = watch.find(project => project.projectId === team.id);
     const heldByDirection = Boolean(team.direction?.hold);
     const lanes = core.bugs.pin ? [...conversations, {
@@ -374,9 +379,9 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
           {renderDirection(team)}
           {(cardView.running > 0 || status?.running) && <span className="home-badge" data-status="running">Running</span>}
           {status?.held && !heldByDirection && <span className="home-badge" data-status="held">Held</span>}
-          {totalNeedsYou > 0 && <button type="button" className="home-badge home-attention"
-            data-status={projectErr ? "error" : "needs you"} aria-label={`${totalNeedsYou} need you in ${team.name}`}
-            onClick={onOpenAttention}>{totalNeedsYou} need you</button>}
+          {projectDecideCount > 0 && <button type="button" className="home-badge home-attention"
+            data-status={projectErr ? "error" : "needs you"} aria-label={`${projectDecideCount} need you in ${team.name}`}
+            onClick={onOpenAttention}>{projectDecideCount} need you</button>}
         </div>
         <ul className="home-list" aria-label={`${team.name} lanes`}>
           {(expanded ? sortedLanes : sortedLanes.slice(0, laneLimit)).map(lane => {

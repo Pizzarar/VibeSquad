@@ -99,3 +99,31 @@ test("computeDecideCounts: orphan project whose sole decision is suppressed by a
   assert.equal(counts.byProject.has("orphan-proj"), false, "absent from byProject -> awake pill must render 0, not p.openCount");
   assert.equal(counts.byProject.get("orphan-proj") ?? 0, 0);
 });
+
+test("computeDecideCounts: waiting proposals join awake total and byProject; asleep proposals stay in asleepCount", () => {
+  const views = [makeView("vibesquad"), makeView("sleepy", "Sleep")];
+  const folders = [{ name: "Sleep", asleep: true }];
+  const decisions = [
+    { id: "d1", squad: "vibesquad", lane: "desk", ask: "D1", kind: "yesno", ts: 1000 },
+    { id: "d-sleep", squad: "sleepy", lane: "desk", ask: "Sleep ask", kind: "yesno", ts: 500 },
+  ];
+  const chatOffersByProject = new Map([
+    ["vibesquad", [
+      { id: "c1", summary: "Chat 1", action: "Do it", alternatives: [], answered: false, riffLane: null },
+    ]],
+  ]);
+  const proposalCounts = { VibeSquad: 2, sleepy: 3 };
+
+  const counts = computeDecideCounts({
+    decisions,
+    views,
+    folders,
+    chatOffersByProject,
+    proposalCounts,
+    decisionsKnown: true,
+  });
+  assert.equal(counts.total, 4, "1 awake decision + 1 chat ask + 2 awake proposals");
+  assert.equal(counts.byProject.get("vibesquad"), 4);
+  assert.equal(counts.byProject.has("sleepy"), false, "asleep project excluded from byProject");
+  assert.equal(counts.asleepCount, 4, "1 asleep decision + 3 asleep proposals");
+});

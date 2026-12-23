@@ -13,16 +13,18 @@ export type DecideCountInput = {
   folders: readonly FolderDef[];
   /** Unanswered chat asks per project (keyed by lowercase projectId). */
   chatOffersByProject: ReadonlyMap<string, readonly ChatDecisionState[]>;
+  /** Waiting proposals per project (keyed by projectId, case-insensitive). */
+  proposalCounts?: Readonly<Record<string, number>>;
   /** False while the decisions feed is still loading or has an error. */
   decisionsKnown: boolean;
 };
 
 export type DecideCounts = {
-  /** Total open asks in awake projects (logged decisions + unanswered chat asks, deduped), or null when unknown. */
+  /** Total open asks + waiting proposals in awake projects (deduped), or null when unknown. */
   total: number | null;
-  /** Per-project count for awake projects (lowercase projectId -> count). */
+  /** Per-project count for awake projects (lowercase projectId -> count, includes waiting proposals). */
   byProject: ReadonlyMap<string, number>;
-  /** Uncounted asks in asleep projects (logged decisions + unanswered chat asks, deduped). */
+  /** Uncounted asks + waiting proposals in asleep projects (deduped). */
   asleepCount: number;
   /** Oldest asleep ask timestamp (ms), or null if none. */
   asleepOldestTs: number | null;
@@ -117,8 +119,22 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
     }
   }
 
-  const total = input.decisionsKnown ? awakeDecisions.length + awakeOfferCount : null;
-  const asleepCount = asleepDecisions.length + asleepOfferCount;
+  let awakeProposalCount = 0;
+  let asleepProposalCount = 0;
+  for (const [rawProjectId, rawCount] of Object.entries(input.proposalCounts ?? {})) {
+    const count = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+    if (count === 0) continue;
+    const projectId = rawProjectId.toLowerCase();
+    if (asleepProjects.has(projectId)) {
+      asleepProposalCount += count;
+    } else {
+      awakeProposalCount += count;
+      byProject.set(projectId, (byProject.get(projectId) ?? 0) + count);
+    }
+  }
+
+  const total = input.decisionsKnown ? awakeDecisions.length + awakeOfferCount + awakeProposalCount : null;
+  const asleepCount = asleepDecisions.length + asleepOfferCount + asleepProposalCount;
 
   return {
     total,

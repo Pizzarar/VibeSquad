@@ -60,6 +60,7 @@ import { applyAllPreset } from "./decisionFilter";
 import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionKnown, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
 import { OPEN_DECIDE_EVENT, SHOW_DECIDE_EVENT, consumePendingDecideOpen, requestDecideHeadingFocus } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
+import { useProposalCounts } from "./proposalCounts";
 
 export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirstLaunchVibePicker } from "./FirstRunModal";
 
@@ -1348,14 +1349,17 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const decisionsKnown = useDecisionKnown();
   const allOpenDecisions = useOpenDecisions();
   const publishedAttention = usePublishedAttention();
+  const proposalCounts = useProposalCounts();
   const localDecideCounts = computeDecideCounts({
     decisions: allOpenDecisions,
     views: allViews,
     folders,
     chatOffersByProject: new Map(),
+    proposalCounts,
     decisionsKnown,
   });
   const decideCount = shellV2 ? decideBadgeCount(publishedAttention, shellProject?.id ?? null, localDecideCounts.total) : localDecideCounts.total;
+  const decideCountsByProject = publishedAttention?.counts ?? localDecideCounts.byProject;
   // B13b: the living sky reacts to Squad state; an asleep project is always idle.
   // Shell v2 (U3): a frame over the same state. Flipping it only changes what is drawn around the workspace.
   const shellLaneId = mode === "chat" && sel.laneId && !sel.laneId.startsWith("_") ? sel.laneId : null;
@@ -1672,7 +1676,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         {wrapWorkspace(<>
         {!opening && homeView && (
           <div className="boring-dashboard-wrap">
-            <BoringHome inWorkspace={workspace} decisions={decisionScope.portfolioItems} decideCount={decideCount} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
+            <BoringHome inWorkspace={workspace} decisions={decisionScope.portfolioItems} decideCount={decideCount} decideCountsByProject={decideCountsByProject} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
               onNewProject={ownerCanEdit ? onNewSquad : undefined} projectModel={boringSidebarModel} onOpenLane={openHomeLane}
               onOpenAttention={() => openOneDecide()}
               onOpenMain={v => pickCore("_riffbot", boringSidebarModel(v, now).core.riffbot.agentId, v.team.id)}

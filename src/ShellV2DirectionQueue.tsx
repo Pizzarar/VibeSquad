@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { publishAttention } from "./shellV2AttentionCounts";
 import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems";
 import { cockpitNeeds, cockpitNeedKinds, usePublishedExtras } from "./shellV2CockpitNeeds";
@@ -6,7 +6,10 @@ import { computeDecideCounts } from "./decideCounts";
 import { BoringDecisionDesk, useDecisionKnown, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { BoringInbox, InboxChatDecisions, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import { DecisionCard, type ChatDecisionState } from "./DecisionCard";
-import { useProposalCounts } from "./proposalCounts";
+import { hasWaitingProposalsOwner } from "./BoringProposalsWaiting";
+import { isWaiting } from "./proposalsWaiting";
+import type { ApplyItem } from "./proposalApplyLogic";
+import { setProposalCounts, useProposalCounts } from "./proposalCounts";
 import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
@@ -21,6 +24,48 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
   const open = useOpenDecisions();
   const decisionsKnown = useDecisionKnown();
   const proposals = useProposalCounts();
+  const proposalsRef = useRef(proposals);
+  proposalsRef.current = proposals;
+  const teamIdsKey = views.map(view => view.team.id).join("|");
+  useEffect(() => {
+    if (!canDecide || !teamIdsKey || typeof fetch !== "function") return;
+    let alive = true;
+    let ac: AbortController | null = null;
+    const ids = teamIdsKey.split("|");
+    const load = async () => {
+      if (hasWaitingProposalsOwner()) return;
+      ac?.abort();
+      const controller = new AbortController();
+      ac = controller;
+      const settled = await Promise.all(ids.map(async (teamId) => {
+        try {
+          const res = await fetch(`/__vibesquad/proposals/find?${new URLSearchParams({ teamId, pending: "1" })}`, { signal: controller.signal });
+          const body = await res.json().catch(() => null) as { ok?: boolean; items?: unknown } | null;
+          if (!res.ok || !body?.ok || !Array.isArray(body.items)) return null;
+          return { key: teamId.toLowerCase(), count: (body.items as ApplyItem[]).filter(isWaiting).length };
+        } catch {
+          return null;
+        }
+      }));
+      if (!alive || controller.signal.aborted || hasWaitingProposalsOwner()) return;
+      const next: Record<string, number> = { ...proposalsRef.current };
+      let changed = false;
+      for (const entry of settled) {
+        if (!entry) continue;
+        if (entry.count > 0) next[entry.key] = entry.count;
+        else delete next[entry.key];
+        changed = true;
+      }
+      if (changed) setProposalCounts(next);
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 15_000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      ac?.abort();
+    };
+  }, [canDecide, teamIdsKey]);
   const published = usePublishedExtras();
   const [snapshots, setSnapshots] = useState<Record<string, ChatDecisionState[]>>({});
   const noteOffers = useCallback((id: string, offers: ChatDecisionState[]) => {
@@ -58,7 +103,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
     projects.set(project, { offers, rows });
     return member && <InboxChatDecisions key={member.agent.id} member={member} onChange={noteOffers} />;
   }) : [];
-  const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, decisionsKnown });
+  const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, proposalCounts: proposals, decisionsKnown });
   const counts = decideCounts.byProject;
   const total = canDecide ? decideCounts.total : 0;
   useEffect(() => {

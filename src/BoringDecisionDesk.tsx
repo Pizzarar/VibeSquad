@@ -2500,9 +2500,10 @@ export function BoringDecisionDesk({
       views,
       folders,
       chatOffersByProject,
+      proposalCounts,
       decisionsKnown: store.loaded && !store.error,
     }),
-    [store.items, store.loaded, store.error, views, folders, chatOffersByProject],
+    [store.items, store.loaded, store.error, views, folders, chatOffersByProject, proposalCounts],
   );
   const [showAsleep, setShowAsleep] = useState(false);
   const visibleChatAsks = useMemo(
@@ -2933,7 +2934,7 @@ export function BoringDecisionDesk({
     <div key={grp.squad} className="boring-decision-squad-group" data-testid={`${testId}-${grp.squad}`}>
       <div className="boring-decision-squad-label">
         <span>{views.find(view => view.team.id.toLowerCase() === grp.squad.toLowerCase())?.team.name?.trim() || grp.squadName}</span>
-        <span className="boring-decision-squad-count">{grp.items.length}</span>
+        <span className="boring-decision-squad-count">{grp.items.length} {grp.items.length === 1 ? "decision" : "decisions"}</span>
       </div>
       <div className="boring-decision-cards">
         {grp.items.map((item) => {
@@ -3275,7 +3276,7 @@ export function BoringDecisionDesk({
                 {pills.awake.map((p) => {
                   const hiddenCount = !p.active ? (hiddenStaged.bySquad[p.squadId.toLowerCase()] ?? 0) : 0;
                   const pillKey = p.squadId.toLowerCase();
-                  const pillCount = (decideCounts.byProject.get(pillKey) ?? 0) + (proposalCounts[pillKey] ?? 0);
+                  const pillCount = decideCounts.byProject.get(pillKey) ?? 0;
                   return (
                     <button
                       key={p.squadId}

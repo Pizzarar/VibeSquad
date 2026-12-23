@@ -5,6 +5,10 @@ import { setProposalCounts, setProposalStatus } from "./proposalCounts";
 import type { ApplyItem } from "./proposalApplyLogic";
 
 const POLL_MS = 15_000;
+let waitingOwnerMounts = 0;
+
+/** True while a BoringProposalsWaiting section is mounted and owns polling/local done/dismiss state. */
+export const hasWaitingProposalsOwner = () => waitingOwnerMounts > 0;
 
 /** Every open, promised, not-yet-authorized proposal across the Squad's lanes (A1 pending list). Each row is an A2 card. */
 export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidden }: {
@@ -74,7 +78,10 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
     return out;
   }, [rows, dismissed, done]);
   useEffect(() => { setProposalCounts(byTeam); }, [byTeam]);
-  useEffect(() => () => { setProposalCounts({}); setProposalStatus("loading"); }, []);
+  useEffect(() => {
+    waitingOwnerMounts += 1;
+    return () => { waitingOwnerMounts = Math.max(0, waitingOwnerMounts - 1); };
+  }, []);
   const card = (r: WaitingRow) => (
     <div key={waitingKey(r)} className="boring-proposals-waiting-row" data-testid={needs(r) ? "boring-proposals-waiting-row" : "boring-proposals-authorized-row"}
       data-squad={r.teamId} onClickCapture={(event) => {
@@ -116,12 +123,15 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
       )}
       {/* One flat keyed list under one parent: a card moving from waiting to "Just authorized" is reordered, never remounted (no lost Undo state). */}
       {[
-        ...groups.filter((g) => g.rows.some(needs)).flatMap((g) => [
-          <h3 key={`h:${g.teamId}`} className="boring-proposals-waiting-squad" data-testid={`boring-proposals-waiting-group-${g.teamId}`}>
-            {nameOf?.(g.teamId) ?? g.teamId} · <span data-testid={`boring-proposals-waiting-group-count-${g.teamId}`}>{g.rows.filter(needs).length}</span>
-          </h3>,
-          ...g.rows.filter(needs).map(card),
-        ]),
+        ...groups.filter((g) => g.rows.some(needs)).flatMap((g) => {
+          const n = g.rows.filter(needs).length;
+          return [
+            <h3 key={`h:${g.teamId}`} className="boring-proposals-waiting-squad" data-testid={`boring-proposals-waiting-group-${g.teamId}`}>
+              {nameOf?.(g.teamId) ?? g.teamId} · <span data-testid={`boring-proposals-waiting-group-count-${g.teamId}`}>{n}</span> {n === 1 ? "proposal" : "proposals"}
+            </h3>,
+            ...g.rows.filter(needs).map(card),
+          ];
+        }),
         ...(doneRows.length > 0 ? [
           <h3 key="h:done" className="boring-proposals-waiting-squad" data-testid="boring-proposals-authorized-heading">
             Just authorized · <span data-testid="boring-proposals-authorized-count">{doneRows.length}</span>
