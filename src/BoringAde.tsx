@@ -58,7 +58,7 @@ import { BoringHome } from "./BoringHome";
 import * as DecisionDesk from "./BoringDecisionDesk";
 import { applyAllPreset } from "./decisionFilter";
 import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionKnown, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
-import { OPEN_DECIDE_EVENT, SHOW_DECIDE_EVENT, consumePendingDecideOpen, requestDecideHeadingFocus } from "./decideLink";
+import { OPEN_DECIDE_EVENT, SHOW_DECIDE_EVENT, consumePendingDecideOpen, getDecideTarget, requestDecideHeadingFocus } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
 import { useProposalCounts } from "./proposalCounts";
 
@@ -873,6 +873,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     } else if (land.mode === "decisions") {
       setDecisionProject(land.decisionProject ?? null);
       setMode("decisions");
+      if (!getDecideTarget().askId) requestDecideHeadingFocus();
     } else if (land.mode === "slot" || land.mode === "lane") {
       enterSlotLane(land.mode === "slot" ? SLOT_LANE[land.slot] : land.laneId); // P3: a lane's empty card enters like a Desk slot (idea-1075)
       setSelectedRole(land.role === "lead" ? "lead" : "brainstorm");

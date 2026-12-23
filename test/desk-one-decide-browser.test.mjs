@@ -1354,7 +1354,7 @@ test("One Decide pills: chat ask + proposal shows 2; suppressed mirror with no p
     await page.getByTestId("boring-proposals-waiting").waitFor({ timeout: 10_000 });
     await page.waitForFunction(() => document.querySelector('[data-testid="boring-decision-pill-alpha"] .boring-decision-pill-count')?.textContent === "2", { timeout: 10_000 });
     await page.waitForFunction(() => document.querySelector('[data-testid="boring-decision-pill-beta"] .boring-decision-pill-count')?.textContent === "0", { timeout: 10_000 });
-    assert.equal(await page.getByTestId("one-decide-count").innerText(), "1 ask needs you", "heading counts asks only, not proposals or suppressed mirrors");
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "2 asks need you", "heading matches pills: chat ask + waiting proposal, excluding suppressed mirrors");
     const alphaPill = page.getByTestId("boring-decision-pill-alpha");
     const betaPill = page.getByTestId("boring-decision-pill-beta");
     assert.equal(await alphaPill.locator(".boring-decision-pill-count").innerText(), "2", "chat ask + waiting proposal");
@@ -1521,5 +1521,426 @@ test("One Decide 1a: leaving Decide after clicking Wireframe keeps Wireframe ope
     assert.equal(await wfTab.getAttribute("aria-pressed"), "true", "leaving Decide keeps Wireframe selected, not Try");
     assert.equal(await tryTab.getAttribute("aria-pressed"), "false");
     assert.equal(await wf.locator('input[aria-label="Box title"]').inputValue(), "Keep across return", "draft stays intact");
+  });
+});
+
+// Round 2 UX findings (desk234)
+
+test("One Decide R2 fix 1: page total, top tab, rail badge, Home badge, Home project card, and pills match with proposals", { skip, timeout: 120_000 }, async t => {
+  const alphaLead = {
+    id: "rn-r2-alpha",
+    title: "Alpha Lead",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/alpha",
+    labels: { team: "alpha", lane: "hub", role: "lead" },
+  };
+  const alphaWorker = {
+    id: "rn-r2-worker",
+    title: "Alpha Worker",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/alpha",
+    labels: { team: "alpha", lane: "main", role: "worker", "needs-you": "pick", "needs-you-reason": "Pick A or B" },
+  };
+  const registry = {
+    folders: [{ name: "Sleep", asleep: true }],
+    teams: [
+      { id: "alpha", name: "Alpha", color: "#8b5cf6", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "main", name: "Main", code: "mn" }] },
+      { id: "sleepy", name: "Sleepy", color: "#556677", folder: "Sleep", paths: [], lanes: [] },
+    ],
+  };
+  const alphaProposal = {
+    laneId: "main",
+    authorizationState: "none",
+    proposal: {
+      id: "prop-r2-01",
+      title: "Alpha R2 Proposal",
+      summary: "Waiting proposal",
+      status: "open",
+      revision: 1,
+      promise: { kind: "deliver", direction: "Ship alpha", spendingLimit: { maxUnits: 5, maxUsd: 100, maxTokens: 1e6 } },
+    },
+  };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.firstRunDone", "1");
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([alphaLead, alphaWorker])} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/proposals/find*", route => {
+          const u = new URL(route.request().url());
+          if (u.searchParams.get("pending") === "1") {
+            return route.fulfill({ json: { ok: true, items: u.searchParams.get("teamId") === "alpha" ? [alphaProposal] : [] } });
+          }
+          if (u.searchParams.get("teamId") === "alpha" && u.searchParams.get("proposalId") === alphaProposal.proposal.id) {
+            return route.fulfill({ json: { ok: true, ...alphaProposal } });
+          }
+          return route.fulfill({ status: 404, json: { ok: false, error: "not found" } });
+        }],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [ask("r2-a1", "alpha"), ask("r2-s1", "sleepy")] } })],
+        [/\/runner\/agents\/rn-r2-alpha\/timeline\?/, route => route.fulfill({ json: { entries: [], hasOlder: false } })],
+      ],
+    });
+    await page.getByTestId("boring-proposals-waiting").waitFor({ timeout: 10_000 });
+    await page.waitForFunction(() => document.querySelector('[data-testid="boring-decision-pill-alpha"] .boring-decision-pill-count')?.textContent === "2", { timeout: 10_000 });
+
+    // 1 ask + 1 waiting proposal = 2 everywhere (worker attention row without card is outside total)
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "2 asks need you", "page total includes waiting proposal");
+    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /\b2\b/, "top tab badge includes waiting proposal");
+    assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /\b2\b/, "sidebar badge includes waiting proposal");
+    assert.equal(await page.getByTestId("boring-decision-pill-alpha").locator(".boring-decision-pill-count").innerText(), "2", "pill does not double-count proposal");
+    assert.match(await page.getByTestId("boring-decision-squad-alpha").locator(".boring-decision-squad-count").innerText(), /decision/i, "group header count label makes scope clear");
+
+    // Navigate to Home: counts stay 2 on top tab, rail, and Home project card (not raw agent attention count)
+    await page.getByRole("button", { name: "Home", exact: true }).click();
+    await page.getByTestId("boring-home-view").waitFor();
+    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /\b2\b/, "top tab stays 2 on Home");
+    assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /\b2\b/, "rail stays 2 on Home");
+    const alphaCard = page.getByTestId("home-project-alpha");
+    await alphaCard.getByRole("button", { name: "2 need you in Alpha" }).waitFor({ timeout: 5_000 });
+    assert.equal(await alphaCard.locator(".home-attention").innerText(), "2 need you", "Home project card uses unified Decide count");
+  });
+});
+
+for (const vp of [{ width: 1440, height: 900 }, { width: 1280, height: 800 }]) {
+  test(`One Decide R2 fix 2: blocked Build tile jump lands fully in view and focused at ${vp.width}x${vp.height}`, { skip, timeout: 120_000 }, async t => {
+    const registry = {
+      folders: [],
+      teams: [{ id: "vibesquad", name: "VibeSquad", color: "#8b5cf6", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "main", name: "Main", code: "mn" }] }],
+    };
+    const manyAsks = Array.from({ length: 12 }, (_, i) => ask(`b2-${i + 1}`, "vibesquad", { lane: "main" }));
+    const scheduler = {
+      ok: true,
+      projects: { vibesquad: { currentWave: 1, kickoffCount: 0, held: false } },
+      work: [{
+        workId: "w-blocked-1",
+        project: "vibesquad",
+        lane: "main",
+        wave: 1,
+        state: "blocked",
+        nextAction: "Unblock release gate",
+        promiseRef: "proposal:prop-block-1",
+      }],
+    };
+    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+      const { page } = await openPage({
+        url: baseUrl + "/?riff=1&calm=1&team=vibesquad",
+        contextOptions: { viewport: vp },
+        initScript: `
+          localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.shell", "v2");
+          localStorage.setItem("vs.theme", "dark");
+          localStorage.setItem("vs.firstRunDone", "1");
+          window.EventSource = class {
+            constructor() {
+              setTimeout(() => {
+                this.onopen?.();
+                this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: [] }) });
+              }, 0);
+            }
+            close() {}
+          };
+        `,
+        routeHandlers: [
+          ["**/api/teams", route => route.fulfill({ json: registry })],
+          ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+          ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+          ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+          ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+          [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+          [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+          ["**/__vibesquad/scheduler/status*", route => route.fulfill({ json: scheduler })],
+          ["**/__vibesquad/proposals/find*", async route => {
+            const u = new URL(route.request().url());
+            const lateProp = {
+              laneId: "main",
+              authorizationState: "none",
+              proposal: {
+                id: "prop-late-1",
+                title: "Late Proposal Pushing Layout",
+                summary: "Triggers async shift above Blocked work",
+                status: "open",
+                revision: 1,
+                promise: { kind: "deliver", direction: "Push layout down", spendingLimit: { maxUnits: 1, maxUsd: 10, maxTokens: 1e5 } },
+              },
+            };
+            // Delay proposals slightly so layout shifts after initial mount.
+            await new Promise(r => setTimeout(r, 250));
+            if (u.searchParams.get("pending") === "1") {
+              await route.fulfill({ json: { ok: true, items: u.searchParams.get("teamId") === "vibesquad" ? [lateProp] : [] } });
+              return;
+            }
+            if (u.searchParams.get("proposalId") === lateProp.proposal.id) {
+              await route.fulfill({ json: { ok: true, ...lateProp } });
+              return;
+            }
+            await route.fulfill({ status: 404, json: { ok: false, error: "not found" } });
+          }],
+          ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: manyAsks } })],
+        ],
+      });
+      const blockedTile = page.getByTestId("shell-v2-build-node-gated").filter({ hasText: "Unblock release gate" }).locator("button");
+      await blockedTile.waitFor({ timeout: 10_000 });
+      await blockedTile.click();
+      const row = page.getByTestId("decide-blocked-blocked:w-blocked-1");
+      await row.waitFor({ timeout: 10_000 });
+      await page.getByTestId("boring-proposals-waiting").waitFor({ timeout: 10_000 });
+      await page.waitForTimeout(700);
+      const result = await row.evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        let scroller = el.parentElement;
+        while (scroller && scroller !== document.documentElement) {
+          const cs = getComputedStyle(scroller);
+          if (/(auto|scroll)/.test(cs.overflowY) && scroller.scrollHeight > scroller.clientHeight + 2) break;
+          scroller = scroller.parentElement;
+        }
+        const sRect = scroller && scroller !== document.documentElement
+          ? scroller.getBoundingClientRect()
+          : { top: 0, bottom: window.innerHeight };
+        return {
+          focused: document.activeElement === el,
+          targeted: el.getAttribute("data-targeted"),
+          top: Math.round(rect.top),
+          bottom: Math.round(rect.bottom),
+          sTop: Math.round(sRect.top),
+          sBottom: Math.round(sRect.bottom),
+        };
+      });
+      assert.equal(result.targeted, "true", "blocked row is targeted");
+      assert.equal(result.focused, true, "blocked row is focused");
+      assert.ok(
+        result.top >= result.sTop - 1 && result.bottom <= result.sBottom + 1,
+        `blocked row must be fully in view at ${vp.width}x${vp.height}: row=${result.top}..${result.bottom}, scroller=${result.sTop}..${result.sBottom}`,
+      );
+    });
+  });
+}
+
+for (const vp of [{ width: 390, height: 844 }, { width: 360, height: 800 }]) {
+  for (const theme of ["dark", "light"]) {
+    test(`One Decide R2 fix 3: phone Send button fully visible at ${vp.width}px ${theme}`, { skip, timeout: 120_000 }, async t => {
+      await visit(t, { items: [ask("ph-send-1")], width: vp.width, height: vp.height, theme }, async page => {
+        await page.locator("#shell-v2-phone-tab-needs").click();
+        await page.getByTestId("boring-decision-desk").waitFor();
+        await page.getByTestId("boring-decision-lean-ph-send-1").or(page.getByTestId("boring-decision-alt-ph-send-1-0")).first().click();
+        const sendBtn = page.getByTestId("boring-decision-send-btn");
+        await sendBtn.waitFor({ timeout: 5_000 });
+        const box = await sendBtn.evaluate(el => {
+          const r = el.getBoundingClientRect();
+          const bar = el.closest(".boring-decision-bar")?.getBoundingClientRect();
+          return {
+            left: Math.round(r.left),
+            right: Math.round(r.right),
+            vw: window.innerWidth,
+            barRight: bar ? Math.round(bar.right) : window.innerWidth,
+            overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          };
+        });
+        assert.ok(box.left >= 0 && box.right <= box.vw, `Send button clipped at ${vp.width}px ${theme}: ${JSON.stringify(box)}`);
+        assert.ok(box.right <= box.barRight + 1, `Send button overflows bar at ${vp.width}px ${theme}: ${JSON.stringify(box)}`);
+        assert.ok(box.overflowX <= 1, `Horizontal overflow at ${vp.width}px ${theme}: ${box.overflowX}`);
+      });
+    });
+  }
+}
+
+test("One Decide R2 fix 4+5: Waiting in chat section, Build tile jumps, Blocked work neutral/scoped/phone", { skip, timeout: 120_000 }, async t => {
+  const pickWorker = {
+    id: "rn-r2-pick",
+    title: "Review · drawer",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/alpha",
+    labels: { team: "alpha", lane: "review", role: "worker", "needs-you": "pick", "needs-you-reason": "pick option A or B" },
+  };
+  const registry = {
+    folders: [{ name: "Sleep", asleep: true }],
+    teams: [
+      { id: "alpha", name: "Alpha", color: "#8b5cf6", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "main", name: "Main" }, { id: "review", name: "Review" }] },
+      { id: "beta", name: "Beta", color: "#3b82f6", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "build", name: "Build" }] },
+      { id: "sleepy", name: "Sleepy", color: "#556677", folder: "Sleep", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "nap", name: "Nap" }] },
+    ],
+  };
+  const proposal = {
+    laneId: "main",
+    authorizationState: "none",
+    proposal: {
+      id: "prop-jump-1",
+      title: "Jumpable Proposal",
+      summary: "Proposal tile target check",
+      status: "open",
+      revision: 1,
+      promise: { kind: "deliver", direction: "Ship jump", spendingLimit: { maxUnits: 1, maxUsd: 10, maxTokens: 1e5 } },
+    },
+  };
+  const scheduler = {
+    ok: true,
+    projects: {
+      alpha: { currentWave: 1, kickoffCount: 0, held: false },
+      beta: { currentWave: 1, kickoffCount: 0, held: false },
+    },
+    work: [
+      { workId: "w-alpha", project: "alpha", lane: "main", wave: 1, state: "blocked", nextAction: "Alpha blocked item", promiseRef: "proposal:p1" },
+      { workId: "w-beta", project: "beta", lane: "build", wave: 1, state: "blocked", nextAction: "Beta blocked item", promiseRef: "proposal:p2" },
+      { workId: "w-sleepy", project: "sleepy", lane: "nap", wave: 1, state: "blocked", nextAction: "Sleepy blocked item", promiseRef: "proposal:p3" },
+    ],
+  };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?riff=1&calm=1&team=alpha",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.firstRunDone", "1");
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([pickWorker])} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/scheduler/status*", route => route.fulfill({ json: scheduler })],
+        ["**/__vibesquad/proposals/find*", route => {
+          const u = new URL(route.request().url());
+          if (u.searchParams.get("pending") === "1") {
+            return route.fulfill({ json: { ok: true, items: u.searchParams.get("teamId") === "alpha" ? [proposal] : [] } });
+          }
+          if (u.searchParams.get("teamId") === "alpha" && u.searchParams.get("proposalId") === proposal.proposal.id) {
+            return route.fulfill({ json: { ok: true, ...proposal } });
+          }
+          return route.fulfill({ status: 404, json: { ok: false, error: "not found" } });
+        }],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [ask("f4-a1", "alpha")] } })],
+      ],
+    });
+
+    // Click gated worker tile on Build -> lands on its row in "Waiting in chat".
+    const workerTile = page.getByTestId("shell-v2-build-node-gated").filter({ hasText: "pick option A or B" }).locator("button");
+    await workerTile.waitFor({ timeout: 10_000 });
+    await workerTile.click();
+    const waitSection = page.getByTestId("decide-waiting-in-chat");
+    await waitSection.waitFor({ timeout: 10_000 });
+    assert.equal(await page.getByTestId("decide-waiting-in-chat-count").innerText(), "1");
+    const waitRow = page.getByTestId("decide-waiting-in-chat-rn-r2-pick");
+    await waitRow.waitFor({ timeout: 5_000 });
+    assert.equal(await waitRow.getAttribute("data-targeted"), "true", "worker tile targets Waiting in chat row");
+    assert.equal(await waitRow.evaluate(el => document.activeElement === el), true, "Waiting in chat row receives focus");
+
+    // Verify order: proposals -> Waiting in chat -> Blocked work.
+    const order = await page.evaluate(() => {
+      const props = document.querySelector('[data-testid="boring-proposals-waiting"]');
+      const wait = document.querySelector('[data-testid="decide-waiting-in-chat"]');
+      const blk = document.querySelector('[data-testid="decide-blocked-work"]');
+      return Boolean(
+        props && wait && blk
+        && (props.compareDocumentPosition(wait) & Node.DOCUMENT_POSITION_FOLLOWING)
+        && (wait.compareDocumentPosition(blk) & Node.DOCUMENT_POSITION_FOLLOWING),
+      );
+    });
+    assert.equal(order, true, "order is proposals -> Waiting in chat -> Blocked work");
+
+    // Blocked work: caption, neutral row style, scoped to all awake projects (alpha + beta, not sleepy).
+    const blocked = page.getByTestId("decide-blocked-work");
+    assert.match(await page.getByTestId("decide-blocked-work-note").innerText(), /nothing to answer/i);
+    assert.equal(await blocked.getByText("Alpha blocked item").count(), 1);
+    assert.equal(await blocked.getByText("Beta blocked item").count(), 1);
+    assert.equal(await blocked.getByText("Sleepy blocked item").count(), 0);
+    const blockedRowClass = await page.getByTestId("decide-blocked-blocked:w-alpha").getAttribute("class");
+    assert.match(blockedRowClass ?? "", /is-neutral/, "blocked row uses neutral styling");
+
+    // Filter to Alpha only -> Beta blocked item disappears.
+    await page.getByTestId("boring-decision-pill-beta").click();
+    assert.equal(await blocked.getByText("Alpha blocked item").count(), 1);
+    assert.equal(await blocked.getByText("Beta blocked item").count(), 0);
+
+    // Go back to Build and click proposal tile -> lands on the proposal card on Decide.
+    await page.goBack();
+    const propTile = page.getByTestId("shell-v2-build-node-gated").filter({ hasText: "Jumpable Proposal" }).locator("button");
+    await propTile.waitFor({ timeout: 10_000 });
+    await propTile.click();
+    const propRow = page.locator('[data-ask-id="proposal:alpha:main:prop-jump-1"]');
+    await propRow.waitFor({ timeout: 10_000 });
+    assert.equal(await propRow.getAttribute("data-targeted"), "true", "proposal tile targets proposal card");
+  });
+});
+
+test("One Decide R2 fix 5b: phone shows Blocked work section with nothing-to-answer caption", { skip, timeout: 120_000 }, async t => {
+  const scheduler = {
+    ok: true,
+    projects: { vibesquad: { currentWave: 1, kickoffCount: 0, held: false } },
+    work: [{ workId: "w-ph-1", project: "vibesquad", lane: "desk", wave: 1, state: "blocked", nextAction: "Phone blocked item", promiseRef: "proposal:p-ph" }],
+  };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&calm=1&team=vibesquad",
+      contextOptions: { viewport: { width: 390, height: 844 } },
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.theme", "dark");`,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { localAccess: "owner" } })],
+        ["**/__vibesquad/scheduler/status*", route => route.fulfill({ json: scheduler })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [ask("ph-blk-1")] } })],
+      ],
+    });
+    await page.locator("#shell-v2-phone-tab-needs").click();
+    await page.getByTestId("decide-blocked-work").waitFor({ timeout: 10_000 });
+    assert.match(await page.getByTestId("decide-blocked-work-note").innerText(), /nothing to answer/i);
+    assert.match(await page.getByTestId("decide-blocked-work").innerText(), /Phone blocked item/);
+  });
+});
+
+test("One Decide R2 fix 6: browser Back and Forward focus Decide heading instead of BODY", { skip, timeout: 120_000 }, async t => {
+  await visit(t, { items: [ask("bf-1")], path: "/?demo=1&riff=1&calm=1&team=vibesquad" }, async page => {
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.getByRole("button", { name: "Home", exact: true }).click();
+    await page.getByTestId("boring-home-view").waitFor();
+    await page.evaluate(() => document.activeElement?.blur?.());
+    await page.goBack();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.waitForFunction(() => document.activeElement?.matches("h1.boring-one-decide-title"), { timeout: 5_000 });
+    await page.goForward();
+    await page.getByTestId("boring-home-view").waitFor();
+    await page.evaluate(() => document.activeElement?.blur?.());
+    await page.goBack();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.waitForFunction(() => document.activeElement?.matches("h1.boring-one-decide-title"), { timeout: 5_000 });
   });
 });
