@@ -2280,7 +2280,7 @@ export function BoringDecisionDesk({
   now: number;
   onOpenAgent?: (view: TeamView, agentId: string) => void;
   onOpenProject?: (teamId: string) => void;
-  onOpenLane?: (laneId: string) => void;
+  onOpenLane?: (laneId: string, projectId?: string) => void;
   onOpenNeedsRow?: (row: NeedsYouRow) => void;
   undoMs?: number;
   scope: ReturnType<typeof useDecisionScope>;
@@ -3678,7 +3678,7 @@ export function BoringDecisionDesk({
         </section>
       )}
 
-      {/* Blocked scheduler work for the open project; outside Decide total and project pills. */}
+      {/* Blocked scheduler work for visible projects; outside Decide total and project pills. */}
       {!moreOnly && isOneDecide && (blockedWork.length > 0 || blockedWorkUnknown) && (
         <section className="boring-decision-offscreen" data-testid="decide-blocked-work" aria-label="Blocked work">
           <div className="boring-decision-section-head">
@@ -3687,23 +3687,26 @@ export function BoringDecisionDesk({
               {blockedWorkUnknown ? (blockedWork.length ? `last known ${blockedWork.length}` : "— unknown") : blockedWork.length}
             </span>
           </div>
+          <p className="boring-decision-section-meta" data-testid="decide-blocked-work-note">
+            Nothing to answer here — waiting on work or a lane to unblock.
+          </p>
           {blockedWork.length > 0 ? (
             <div className="boring-decision-offscreen-list">
               {blockedWork.map((need) => (
                 <div key={need.id} id={`${DECISION_CARD_ID_PREFIX}${need.id}`} tabIndex={-1}
-                  className={`boring-decision-offscreen-row${targetedAskId === need.id ? " is-flash" : ""}`}
+                  className={`boring-decision-offscreen-row is-neutral${targetedAskId === need.id ? " is-flash" : ""}`}
                   data-ask-id={need.id} data-need-id={need.id} data-targeted={targetedAskId === need.id || undefined}
                   data-testid={`decide-blocked-${need.id}`} data-row-type="blocked">
                   <div className="boring-decision-offscreen-main">
                     <div className="boring-decision-card-meta">
-                      <span className="boring-decision-offscreen-squad">Blocked</span>
+                      <span className="boring-decision-offscreen-squad">{need.projectName || "Blocked"}</span>
                       <span className="boring-decision-lane-pill">{need.laneName}</span>
                     </div>
                     <div className="boring-decision-ask">{need.title}</div>
                     {need.reason && <div className="boring-decision-decides">{need.reason}</div>}
                   </div>
                   <div className="boring-decision-offscreen-actions">
-                    <button type="button" className="boring-decision-choice is-lean suggested" onClick={() => onOpenLane?.(need.laneId)}>Open lane</button>
+                    <button type="button" className="boring-decision-choice" onClick={() => onOpenLane?.(need.laneId, need.projectId)}>Open lane</button>
                   </div>
                 </div>
               ))}

@@ -1,4 +1,8 @@
 import { useCockpitAttention } from "./ShellV2DirectionQueue";
+import { useSchedulerStatus } from "./BoringShellV2";
+import { blockedWorkNeeds } from "./ShellV2BuildTimelineStrip";
+import { needsYouRows } from "./BoringInbox";
+import { isCountedAttention } from "./attentionItems";
 import { OPEN_DECIDE_EVENT } from "./decideLink";
 import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
@@ -229,6 +233,19 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const [utilityTab, setUtilityTab] = useState<"Try" | "Projects" | null>(null);
   const attention = useCockpitAttention(views, shellV2);
   const decideScope = useDecisionScope(views, NO_FOLDERS, null);
+  const schedulerFeed = useSchedulerStatus(shellV2 && attention.canDecide);
+  const phoneBlockedViews = shellV2 && attention.canDecide
+    ? views.filter(v => decideScope.visibleIds.has(v.team.id.toLowerCase()))
+    : [];
+  const phoneBlockedWork = phoneBlockedViews.flatMap(v => blockedWorkNeeds(v.team.id, schedulerFeed.status, v));
+  const phoneBlockedUnknown = shellV2 && attention.canDecide && phoneBlockedViews.length > 0 && (!schedulerFeed.status || schedulerFeed.error);
+  const phoneWaitingInChat = useMemo(() => {
+    if (!shellV2 || !attention.canDecide) return [];
+    const askers = new Set(attention.items.map(d => d.asker?.id ?? d.askerId).filter((id): id is string => Boolean(id)));
+    return needsYouRows(views, attention.now).filter(({ item, chatDecisionId }) =>
+      isCountedAttention(item) && !chatDecisionId && item.kind !== "error"
+      && (item.kind !== "label" || !askers.has(item.agent.id)));
+  }, [shellV2, attention.canDecide, attention.items, views, attention.now]);
   useEffect(() => {
     const onOpenDecide = () => {
       setUtilityTab(null);
@@ -662,7 +679,12 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
               <div key="decide" style={{ display: "flex", flexDirection: "column", padding: "10px 10px calc(10px + env(safe-area-inset-bottom, 0px))", boxSizing: "border-box" }}>
                 {!attention.canDecide
                   ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
-                  : <BoringDecisionDesk views={views} scope={decideScope} now={attention.now} slideConfirm={vibe === "boring"} />}
+                  : <BoringDecisionDesk views={views} scope={decideScope} now={attention.now} slideConfirm={vibe === "boring"}
+                      waitingInChat={phoneWaitingInChat}
+                      blockedWork={phoneBlockedWork}
+                      blockedWorkUnknown={phoneBlockedUnknown}
+                      onOpenLane={(_laneId, projectId) => { if (projectId) onSquad(projectId); pick("overlord"); }}
+                      onOpenNeedsRow={(row) => { onSquad(row.teamId); pick("overlord"); }} />}
               </div>
             )) : (
               <div key="decide" style={{ display: activeTab === "Needs" ? "flex" : "none", flexDirection: "column" }}>

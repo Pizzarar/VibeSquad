@@ -1441,10 +1441,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     window.addEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
     return () => window.removeEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
   }, []);
-  const blockedProjectId = shownDecisionProject ?? shellProject?.id ?? null;
-  const blockedProjectView = blockedProjectId ? allViews.find(v => v.team.id.toLowerCase() === blockedProjectId.toLowerCase()) : undefined;
-  const blockedWork = shellV2 && owner && blockedProjectView ? blockedWorkNeeds(blockedProjectView.team.id, schedulerFeed.status, blockedProjectView) : [];
-  const blockedWorkUnknown = shellV2 && owner && Boolean(blockedProjectView) && (!schedulerFeed.status || schedulerFeed.error);
+  const blockedViews = shellV2 && owner
+    ? allViews.filter(v => decisionScope.visibleIds.has(v.team.id.toLowerCase()))
+    : [];
+  const blockedWork = blockedViews.flatMap(v => blockedWorkNeeds(v.team.id, schedulerFeed.status, v));
+  const blockedWorkUnknown = shellV2 && owner && blockedViews.length > 0 && (!schedulerFeed.status || schedulerFeed.error);
   const decisionDesk = (
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
       <BoringDecisionDesk views={allViews} folders={folders} scope={decisionScope} key={decisionProject ?? ""}
@@ -1453,7 +1454,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         stoppedAgents={stoppedAgents}
         blockedWork={blockedWork}
         blockedWorkUnknown={blockedWorkUnknown}
-        onOpenLane={blockedProjectView ? laneId => openShellLane(blockedProjectView.team.id, laneId) : undefined}
+        onOpenLane={(laneId, projectId) => {
+          const targetProject = projectId ?? blockedViews[0]?.team.id;
+          if (targetProject) openShellLane(targetProject, laneId);
+        }}
         onOpenNeedsRow={openNeedsYou}
         inWorkspace={workspace} now={now} onOpenAgent={openAgentIn} onOpenProject={id => { onSelectSquad(id); setMode("project"); }} />
     </div>

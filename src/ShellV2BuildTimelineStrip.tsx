@@ -23,6 +23,8 @@ export type BuildFlowNode = {
 };
 export type BuildNeed = {
   id: string;
+  projectId?: string;
+  projectName?: string;
   laneId: string;
   laneName: string;
   title: string;
@@ -135,6 +137,8 @@ export function blockedWorkNeeds(
     const node = makeNode(item, laneName(item.lane));
     out.push({
       id: `blocked:${item.workId}`,
+      projectId: view?.team.id ?? projectId,
+      projectName: view?.team.name || view?.team.id || projectId,
       laneId: item.lane,
       laneName: node.laneName,
       title: node.title,
