@@ -1096,6 +1096,7 @@ test("Capture T2b board shots (set T2B_SHOTS_DIR)", { skip: browserSkip || (!sho
         const s = await openBoard(openPage, baseUrl, { routes: flaky, viewport, theme });
         await s.board.getByText("Dock rework").waitFor();
         fail = true;
+        await s.page.waitForTimeout(1300);
         await s.page.evaluate(() => window.dispatchEvent(new Event("focus")));
         await s.board.locator(".tb-notice").waitFor();
         await shot("stale-refresh", s.page);
@@ -1143,10 +1144,10 @@ test("Capture T2b round 3 shots (set T2B_SHOTS_DIR)", { skip: browserSkip || (!s
     await com.board.locator(".tb-lane").first().waitFor();
     await com.board.locator('.tb-tile[data-bucket="coming"]').click();
     await com.page.screenshot({ path: out("coming-filter-840-light.png"), animations: "disabled" });
-    const ex = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
-      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" }, initScript: boardInit(), routeHandlers: expRoutes, defaultTimeout: 8000 });
-    await ex.page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^Exploring · \d+/ }).click();
-    await ex.page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^\+\d+ more$/ }).waitFor();
+    const ex = await openBoard(openPage, baseUrl, { routes: expRoutes, viewport: { width: 1440, height: 900 }, theme: "dark" });
+    await ex.board.locator(".tb-quiet > button").click();
+    await ex.board.locator(".tb-quiet-list").waitFor();
+    await ex.board.locator(".tb-quiet-list li", { hasText: "Passive exploration 0" }).waitFor();
     await ex.page.screenshot({ path: out("exploring-overflow-1440-dark.png"), animations: "disabled" });
     const f = await openBoard(openPage, baseUrl, { routes: down, viewport: { width: 1440, height: 900 }, theme: "dark" });
     await f.board.locator(".tb-notice").waitFor();

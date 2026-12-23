@@ -678,10 +678,44 @@ export function ShellV2Timeline({ project }: { project: string }) {
 
   const selectedCard = selection.kind === "card" ? model.cards.find(card => card.id === selection.id) : undefined;
   // The picked scheduled card becomes the shell's selected card (Hold card / Lift target), the route the removed track column was.
-  const featureWorkId = viewMode === "features" && featurePick?.startsWith("work:") ? featurePick.slice(5) : null;
-  const selectedWorkId = selectedCard && selectedCard.slot.state !== "proposed" ? selectedCard.slot.work.workId
-    : featureWorkId && scheduler.status?.work.some(w => w.workId === featureWorkId) ? featureWorkId : null;
-  useEffect(() => { if (selectedWorkId) publishShellCard(selectedWorkId); }, [selectedWorkId]);
+  // Resolve strictly from the view currently on screen (final-mock Gantt overrides any saved viewMode).
+  const ganttActive = finalMock && !!timing;
+  const featureWorkId = (ganttActive || viewMode === "features") && featurePick?.startsWith("work:") ? featurePick.slice(5) : null;
+  const boardPickWorkId = !ganttActive && viewMode === "board" && boardPick
+    ? board.lanes.flatMap(l => [...l.active, ...l.blocked, ...l.coming]).find(item => item.key === boardPick)?.workId ?? null
+    : null;
+  const wavesWorkId = !ganttActive && viewMode === "waves" && selectedCard && selectedCard.slot.state !== "proposed"
+    ? selectedCard.slot.work.workId
+    : null;
+  const candidateWorkId = featureWorkId ?? boardPickWorkId ?? wavesWorkId;
+  const selectedWorkId = candidateWorkId && scheduler.status?.work.some(w => w.workId === candidateWorkId && (!project || same(w.project, project)))
+    ? candidateWorkId : null;
+  const hasActivePick = (ganttActive || viewMode === "features") ? featurePick !== null
+    : viewMode === "board" ? boardPick !== null
+    : selection.kind !== "project";
+  const lastPublishedWorkId = useRef<string | null | undefined>(undefined);
+  const lastProjectRef = useRef(project);
+  useEffect(() => {
+    if (lastProjectRef.current !== project) {
+      lastProjectRef.current = project;
+      lastPublishedWorkId.current = undefined;
+      setFeaturePick(null);
+      setBoardPick(null);
+      setSelection({ kind: "project" });
+      return;
+    }
+    if (selectedWorkId) {
+      if (lastPublishedWorkId.current !== selectedWorkId) {
+        lastPublishedWorkId.current = selectedWorkId;
+        publishShellCard(selectedWorkId);
+      }
+      return;
+    }
+    if (lastPublishedWorkId.current !== null && (lastPublishedWorkId.current !== undefined || hasActivePick)) {
+      lastPublishedWorkId.current = null;
+      publishShellCard("");
+    }
+  }, [project, selectedWorkId, hasActivePick]);
   const selectedSpace = selection.kind === "space" ? model.spaces.find(space => same(space.id, selection.id))
     : selectedCard ? model.spaces.find(space => same(space.id, selectedCard.spaceId)) : undefined;
   const effectiveSelection: TimelineSelection = selection.kind === "card" && !selectedCard || selection.kind === "space" && !selectedSpace
