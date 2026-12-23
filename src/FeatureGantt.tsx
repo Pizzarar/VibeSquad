@@ -574,6 +574,8 @@ function pastHourTicks(now: number): Array<{ leftPct: number; label: string }> {
 
 type DepEdge = { key: string; d: string; active: boolean };
 
+export type TimelineDecideTarget = { askId?: string | null; key?: string; agentIds?: string[] };
+
 export type FeatureGanttProps = {
   timing: FeatureTimelineTiming;
   projectName: string;
@@ -584,7 +586,7 @@ export type FeatureGanttProps = {
   selectedKey: string | null;
   onSelect: (key: string | null) => void;
   onAskOverlord: (text?: string) => void;
-  onOpenDecide?: () => void;
+  onOpenDecide?: (target?: TimelineDecideTarget) => void;
   onOpenTry?: () => void;
   onOpenAgent?: (agentId: string) => void;
   problems?: readonly string[];
@@ -843,14 +845,14 @@ export function FeatureGantt({
         return <button type="button" className="mock-b1" onClick={onOpenTry}>Try it</button>;
       }
       if (onOpenDecide) {
-        return <button type="button" className="mock-b1" onClick={onOpenDecide}>Go to Decide</button>;
+        return <button type="button" className="mock-b1" onClick={() => onOpenDecide({ askId: row.ask?.id ?? null, key: row.key, agentIds: row.agentIds })}>Go to Decide</button>;
       }
     }
     if (row.category === "frozen") {
       return <button type="button" className="mock-b1" onClick={() => onAskOverlord(`What happened with "${row.name}"? ${row.reason ?? ""}`.trim())}>Ask what happened</button>;
     }
     if (row.category === "planned" && row.awaitingOwnerOk && onOpenDecide) {
-      return <button type="button" className="mock-b1" onClick={onOpenDecide}>Go to Decide</button>;
+      return <button type="button" className="mock-b1" onClick={() => onOpenDecide({ askId: row.ask?.id ?? null, key: row.key, agentIds: row.agentIds })}>Go to Decide</button>;
     }
     return null;
   };
