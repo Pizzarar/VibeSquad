@@ -56,7 +56,7 @@ import { applyFromConversation } from "./ApplyToPromiseSheet";
 import { BoringHome } from "./BoringHome";
 import * as DecisionDesk from "./BoringDecisionDesk";
 import { applyAllPreset } from "./decisionFilter";
-import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionKnown, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, type DecisionItem } from "./BoringDecisionDesk";
+import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionKnown, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
 import { OPEN_DECIDE_EVENT } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
 
@@ -1332,9 +1332,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const portfolioAttention = withoutDecisionAskers(decisionScope.portfolioItems);
   const pendingAttention = portfolioAttention.filter(({ item }) => isCountedAttention(item));
   const decisionsKnown = useDecisionKnown();
+  const allOpenDecisions = useOpenDecisions();
   const publishedAttention = usePublishedAttention();
   const localDecideCounts = computeDecideCounts({
-    decisions: decisionScope.portfolioItems,
+    decisions: allOpenDecisions,
     views: allViews,
     folders,
     chatOffersByProject: new Map(),

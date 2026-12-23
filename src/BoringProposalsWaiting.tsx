@@ -88,7 +88,7 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   return (
     <section className="boring-proposals-waiting" data-testid="boring-proposals-waiting" aria-label="Proposals waiting for you">
       <div className="boring-decision-section-head">
-        <h2 className="boring-decision-section-title">Proposals waiting for you · <span data-testid="boring-proposals-waiting-count">{shownNeeding.length}</span></h2>
+        <h2 className="boring-decision-section-title">Proposals waiting for you · <span data-testid="boring-proposals-waiting-count">{anyError ? "—" : shownNeeding.length}</span></h2>
         <button type="button" className="boring-decision-refresh" data-testid="boring-proposals-waiting-refresh" onClick={() => void load(true)}>{anyError ? "Retry" : "Refresh proposals"}</button>
       </div>
       {hidden > 0 && (

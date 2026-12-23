@@ -209,13 +209,18 @@ export function hasDecisionOptions(item: Pick<DecisionItem, "kind" | "lean" | "a
  * Returns that option's index, or -1 when the lean is not a bare letter or no option carries the letter.
  */
 export function resolveLeanAlt(item: Pick<DecisionItem, "lean" | "alts">): number {
-  const m = /^\s*(?:option\s+)?\(?([A-Za-z])\)?[.:]?\s*$/i.exec(item.lean ?? "");
-  if (!m) return -1;
-  const letter = m[1].toUpperCase();
-  return (item.alts ?? []).findIndex((a) => {
-    const am = /^\s*(?:option\s+([A-Za-z])(?![A-Za-z0-9])|\(([A-Za-z])\)|([A-Za-z])(?:[.:)]|\s+[-–—]|\s*$))/i.exec(a);
-    return Boolean(am) && (am![1] ?? am![2] ?? am![3]).toUpperCase() === letter;
-  });
+  const leanRaw = (item.lean ?? "").trim();
+  if (!leanRaw) return -1;
+  const m = /^\s*(?:option\s+)?\(?([A-Za-z])\)?[.:]?\s*$/i.exec(leanRaw);
+  if (m) {
+    const letter = m[1].toUpperCase();
+    return (item.alts ?? []).findIndex((a) => {
+      const am = /^\s*(?:option\s+([A-Za-z])(?![A-Za-z0-9])|\(([A-Za-z])\)|([A-Za-z])(?:[.:)]|\s+[-–—]|\s*$))/i.exec(a);
+      return Boolean(am) && (am![1] ?? am![2] ?? am![3]).toUpperCase() === letter;
+    });
+  }
+  const normLean = leanRaw.replace(/\s+/g, " ").toLowerCase();
+  return (item.alts ?? []).findIndex((a) => a.trim().replace(/\s+/g, " ").toLowerCase() === normLean);
 }
 
 /** Staged choice for "go with the lean": the lettered option it names when it resolves (C2b G1), else the lean. */
@@ -3200,7 +3205,7 @@ export function BoringDecisionDesk({
                         <span className="boring-decision-pill-staged-dot" data-testid={`boring-decision-pill-staged-dot-${p.squadId}`} aria-hidden="true" />
                       )}
                       <span className="boring-decision-pill-name">{p.squadName}</span>
-                      <span className="boring-decision-pill-count">{p.openCount}</span>
+                      <span className="boring-decision-pill-count">{decideCounts.total === null ? "—" : p.openCount}</span>
                     </button>
                   );
                 })}
@@ -3231,7 +3236,7 @@ export function BoringDecisionDesk({
                         <span className="boring-decision-pill-staged-dot" data-testid={`boring-decision-pill-staged-dot-${p.squadId}`} aria-hidden="true" />
                       )}
                       <span className="boring-decision-pill-name">{p.squadName}</span>
-                      <span className="boring-decision-pill-count">{p.openCount}</span>
+                      <span className="boring-decision-pill-count">{decideCounts.total === null ? "—" : p.openCount}</span>
                     </button>
                   );
                 })}
@@ -3268,11 +3273,6 @@ export function BoringDecisionDesk({
           <button type="button" className="boring-decision-pill-preset" data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
         </div>
       )}
-
-      {/* 0. @desk A4: open, promised, unauthorized proposals across every lane; follows the project tabs. */}
-      <BoringProposalsWaiting teamIds={views.map((v) => v.team.id)} visibleIds={visibleIds}
-        onShowHidden={() => updateOverrides(applyAllPreset(pills.all))}
-        nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />
 
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
       {moreOnly ? (!DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />) : <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
@@ -3437,6 +3437,11 @@ export function BoringDecisionDesk({
           </div>
         </section>
       )}
+
+      {/* @desk A4: open, promised, unauthorized proposals across every lane; follows real asks. */}
+      {!moreOnly && <BoringProposalsWaiting teamIds={views.map((v) => v.team.id)} visibleIds={visibleIds}
+        onShowHidden={() => updateOverrides(applyAllPreset(pills.all))}
+        nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />}
 
       {/* 3. Live Status Strip: folded under More on One Decide; inline for moreOnly/embedded */}
       {!isOneDecide && (!embedded || moreOnly) && !cardsOnly && liveStatusSection}
