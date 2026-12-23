@@ -108,6 +108,17 @@ export function goneDraftText(ask: string, answer: string, typed: boolean): stri
     : `No longer open, your pick was dropped: ${ask} · ${answer}`;
 }
 /**
+ * Mark a draft whose send was rejected as "unknown or closed decision id" and is absent from the refreshed feed.
+ * Keeps the draft in memory as an orphan and emits a single readable "no longer open" notice right away.
+ */
+export function markDraftGone(id: string, ask: string, answer: string): void {
+  if (!(id in draftState.drafts)) return;
+  orphaned.add(id);
+  const stale = notices.find((n) => n.id === id);
+  if (stale) dismissAnswerNotice(stale.key);
+  pushAnswerNotice(goneNoticeId(id), goneDraftText(ask, answer, true));
+}
+/**
  * After a good load: drafts for asks that left the feed. Never silent (H1): a draft holding typed text stays in the store
  * (so it is back if the ask returns) and a notice shows the text with a Close; a pick with no text is dropped, and a
  * notice says so. A lean the app staged by itself (never touched by the owner) is dropped without a notice. An ask in a send is left alone (its send clears it). `describe` gives the ask and the answer wording.

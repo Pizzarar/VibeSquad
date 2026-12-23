@@ -1497,6 +1497,58 @@ test("review item 1: stale poll started before dispatchAnswerBatch cannot put an
   assert.equal(M.useDecisionRefreshError(), true, "failed fresh read after send leaves status unknown");
 });
 
+test("review item 2: rejected 'unknown or closed decision id' gone from refreshed list raises one readable notice right away, keeps draft, never says kept open below", async (t) => {
+  for (const unmountMidSend of [false, true]) {
+    M.resetDecisionStoreForTest();
+    const item = ask("cl1", "Pick a color?", { kind: "yesno", alts: ["Red", "Blue"] });
+    const st = { open: [item], lockedDuringPost: false, doubleLockRefused: false };
+    const release = holdPost(st);
+    st.reply = (body) => {
+      st.lockedDuringPost = M.getDecisionDrafts().locked.has("cl1");
+      st.doubleLockRefused = !M.lockDecisionAsks(["cl1"]);
+      st.open = []; // closed elsewhere
+      return { ok: false, results: body.answers.map((a) => ({ id: a.id, choice: a.choice, status: "rejected", error: "unknown or closed decision id" })) };
+    };
+    stubFeed(t, st);
+    await M.refreshDecisions();
+    M.updateDecisionDrafts((cur) => ({ ...cur, cl1: { choice: "alt:1" } }));
+    const views = [squad("alpha", "Alpha")];
+    const d = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: unmountMidSend ? 10_000 : 10_000 });
+    t.after(() => d.unmount());
+    byId(d.render(), "boring-decision-send-btn").props.onClick();
+    if (unmountMidSend) d.unmount();
+    else byId(d.render(), "boring-decision-send-now-btn").props.onClick();
+    await settle(() => st.posts.length > 0, 20);
+    assert.equal(M.getDecisionDrafts().locked.has("cl1"), true, "ask stays locked during POST");
+    assert.equal(M.lockDecisionAsks(["cl1"]), false, "cannot claim lock twice during POST");
+    release();
+    await settle(() => M.getDecisionDrafts().locked.size === 0, 40);
+    assert.equal(st.lockedDuringPost, true, "lock held until POST finished");
+    assert.equal(st.doubleLockRefused, true, "nobody else can lock during POST");
+    // Straight away (before any subsequent poll):
+    const notices = M.getAnswerNotices();
+    assert.equal(notices.length, 1, `expected exactly one notice (unmount=${unmountMidSend}), got ${JSON.stringify(notices)}`);
+    assert.equal(notices[0].id, "gone:cl1");
+    assert.match(notices[0].text, /No longer open, your draft is saved/);
+    assert.match(notices[0].text, /Pick a color\?/);
+    assert.match(notices[0].text, /option 2 "Blue"/);
+    assert.doesNotMatch(notices[0].text, /\balt:1\b/);
+    assert.doesNotMatch(notices[0].text, /\bcl1\b/);
+    assert.deepEqual(M.getDecisionDrafts().drafts.cl1, { choice: "alt:1" }, "draft is kept");
+    if (!unmountMidSend) {
+      const bannerJson = JSON.stringify(byId(d.render(), "boring-decision-banner"));
+      assert.doesNotMatch(bannerJson, /kept open below/i, "banner must not say kept open below for a gone card");
+      assert.match(bannerJson, /no longer open/i);
+    }
+    // Subsequent poll must not replace it with a raw-id / raw-choice notice or add a second one.
+    await M.refreshDecisions();
+    assert.equal(M.getAnswerNotices().length, 1);
+    assert.equal(M.getAnswerNotices()[0].text, notices[0].text);
+    d.unmount();
+  }
+  M.resetDecisionStoreForTest();
+});
+
 test("L1: a throw after the locks are claimed still releases them and ends sending", async (t) => {
   M.resetDecisionStoreForTest();
   t.after(() => M.resetDecisionStoreForTest());

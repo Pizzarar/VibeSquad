@@ -26,14 +26,14 @@ import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
-  answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, isLockedBy, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, takeUnshownNotices,
+  answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, isLockedBy, lockDecisionAsks, markDraftGone, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, takeUnshownNotices,
   unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerSurfaceKind, type StagedChoice,
 } from "./decisionDrafts";
 // Shared answer state lives in ./decisionDrafts (no UI imports); re-exported so existing importers and test stubs keep working.
 export {
   ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getDecisionDrafts,
-  draftTypedText, endUndoWindow, goneDraftText, isAutoDraft, isLockedBy, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, takeUnshownNotices, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
+  draftTypedText, endUndoWindow, goneDraftText, isAutoDraft, isLockedBy, lockDecisionAsks, markDraftGone, notSentText, pruneDecisionDrafts, pushAnswerNotice, takeUnshownNotices, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
   useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerOwners, type AnswerSurfaceKind, type DraftState,
 } from "./decisionDrafts";
@@ -1023,6 +1023,11 @@ export function sendingStatusText(progress: { sent: number; total: number } | nu
   return progress && progress.total > ANSWER_CHUNK_SIZE ? `Sending ${progress.sent} of ${progress.total} answers…` : "Sending answers…";
 }
 
+/** True when the server rejected an answer because the ask is no longer open. */
+function isUnknownOrClosedError(err: string | undefined): boolean {
+  return Boolean(err && err.trim().toLowerCase() === "unknown or closed decision id");
+}
+
 export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = ""): Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }> {
   if (storeState.demoFallback) {
     const closed = new Set(batch.map((b) => b.id));
@@ -1042,11 +1047,12 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
   // L4: a 200 that says ok:false and reports no answer took nothing: a request-level failure, so every draft is kept.
   if (!body?.ok && results.length === 0) return { ok: false, results: [], error: body?.error || "The server did not take the answers" };
   const closed = new Set(results.filter((r) => r.status === "delivered" || r.status === "dismissed" || r.already).map((r) => r.id));
+  const hasClosedErr = results.some((r) => r.status === "rejected" && !r.already && isUnknownOrClosedError(r.error));
   if (closed.size > 0) {
     setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
     clearDecisionDrafts(closed);
-    invalidateInFlightDecisions(true);
   }
+  if (closed.size > 0 || hasClosedErr) invalidateInFlightDecisions(true);
   return { ok: Boolean(body?.ok), results };
 }
 
@@ -3009,13 +3015,17 @@ export function BoringDecisionDesk({
         return;
       }
       const nextErrs: Record<string, string> = {};
+      const closedErrIds = new Set<string>();
       const succeeded = new Set<string>();
       const sentDetails: SentAnswerSummary[] = [];
       const notSent: string[] = [];
       let deliveredCount = 0;
       for (const r of res.results) {
         if (r.status === "delivered" || r.status === "dismissed" || r.already) succeeded.add(r.id);
-        else nextErrs[r.id] = r.error || "Delivery failed";
+        else {
+          nextErrs[r.id] = r.error || "Delivery failed";
+          if (r.status === "rejected" && isUnknownOrClosedError(r.error)) closedErrIds.add(r.id);
+        }
         // Someone answered first: the ask closes, but what the owner picked or typed is shown, never dropped silently.
         if (r.already && r.status !== "delivered" && r.status !== "dismissed") {
           const it = itemsById.get(r.id);
@@ -3042,25 +3052,46 @@ export function BoringDecisionDesk({
       // it stays a draft with a row note saying so.
       const reported = new Set(res.results.map((r) => r.id));
       const unconfirmed = toSend.filter((b) => !reported.has(b.id) && !res.unsent.some((u) => u.id === b.id));
-      setRowErrors({ ...nextErrs, ...Object.fromEntries(unconfirmed.map((b) => [b.id, UNCONFIRMED_ROW_TEXT])) });
       clearDecisionDrafts(succeeded);
+      const goneIds = new Set<string>();
+      if (closedErrIds.size > 0) {
+        await refreshDecisions();
+        if (!storeState.error) {
+          const openAfter = new Set(storeState.items.map((i) => i.id));
+          for (const id of closedErrIds) {
+            if (openAfter.has(id)) continue;
+            goneIds.add(id);
+            delete nextErrs[id];
+            const it = itemsById.get(id);
+            const pay = payloadById.get(id);
+            const answerText = it && pay ? formatSentChoiceSummary(it, pay, Infinity) : pay?.text ?? pay?.choice ?? id;
+            markDraftGone(id, it?.ask ?? id, answerText);
+          }
+        }
+      }
+      setRowErrors({ ...nextErrs, ...Object.fromEntries(unconfirmed.map((b) => [b.id, UNCONFIRMED_ROW_TEXT])) });
       if (!mountedRef.current) {
         for (const [id, err] of Object.entries(nextErrs)) { const b = payloadById.get(id); if (b) pushAnswerNotice(id, notSentFailedText(itemsById.get(id), b, err)); }
         for (const b of unconfirmed) pushAnswerNotice(b.id, unconfirmedText(itemsById.get(b.id), b));
-        for (const b of res.unsent) if (!nextErrs[b.id]) pushAnswerNotice(b.id, notSentFailedText(itemsById.get(b.id), b, res.error ?? "Not sent"));
+        for (const b of res.unsent) if (!nextErrs[b.id] && !goneIds.has(b.id)) pushAnswerNotice(b.id, notSentFailedText(itemsById.get(b.id), b, res.error ?? "Not sent"));
         // M3: the bar that would say "Sent" is gone; the shared notices confirm what the server delivered.
         if (sentDetails.length > 0) pushAnswerNotice(`sent:${sentDetails[0].id}`, sentNoticeText(sentDetails), "ok");
       }
       const okCount = sentDetails.length;
       const failCount = Object.keys(nextErrs).length;
+      const goneCount = goneIds.size;
       setLastSent(okCount > 0 ? sentDetails : null);
+      const goneLine = goneCount > 0
+        ? [{ tone: "err" as const, text: `${goneCount} no longer open (kept as ${goneCount === 1 ? "a draft" : "drafts"} in the notice).` }]
+        : [];
       const unconfirmedLine = unconfirmed.length > 0
         ? [{ tone: "err" as const, text: `${unconfirmed.length} not confirmed: no reply from the server, ${unconfirmed.length === 1 ? "it" : "they"} may have gone out (kept as ${unconfirmed.length === 1 ? "a draft" : "drafts"} below).` }]
         : [];
-      if (notSent.length > 0 || unconfirmed.length > 0) {
+      if (notSent.length > 0 || unconfirmed.length > 0 || goneCount > 0) {
         setBanner(bannerOf("err", [
           ...(okCount > 0 ? [{ tone: "ok" as const, text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}.` }] : []),
           ...notSent.map((text) => ({ tone: "err" as const, text })),
+          ...goneLine,
           ...unconfirmedLine,
           ...(res.error ? [{ tone: "err" as const, text: res.error }] : failCount > 0 ? [{ tone: "err" as const, text: `${failCount} failed (kept open below).` }] : []),
         ]));
@@ -3071,7 +3102,7 @@ export function BoringDecisionDesk({
         if (deliveredCount > 0) setNote("");
         setBanner({ tone: "ok", text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}${noteToSend && deliveredCount > 0 ? " + note" : ""}.` });
       }
-      await refreshDecisions();
+      if (closedErrIds.size === 0) await refreshDecisions();
       setLogRev((n) => n + 1);
     } catch (e) {
       // Drafts are cleared only for answers the server confirmed, so whatever did not go out is still a draft.
