@@ -741,11 +741,13 @@ export class Runner {
   // registry rule when no lane is flagged hub (server/lane-pure.mjs isHubLane); the real server reads teams.json.
   // drainFile: where the restart drain is mirrored for the claude PreToolUse hook (runner/drain-hook.mjs); the real server
   // passes <runner home>/drain.json. Null (tests): the drain lives in memory only and no hook is installed.
-  constructor({ dir, worktreeRunLockDir = dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, codexUsage = null, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, teamLog = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null }) {
+  constructor({ dir, worktreeRunLockDir = dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, codexUsage = null, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, teamLog = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null, bgWakeRetryMs = 10_000 }) {
     // The runner may be launched with --home independent of VIBESQUAD_HOME.
     this.budgetHome = path.basename(path.dirname(dir)) === 'runner' ? path.dirname(path.dirname(dir)) : undefined;
     this.store = new LogStore(dir);
     this.worktreeRunLockDir = worktreeRunLockDir;
+    this.bgWakeRetryMs = bgWakeRetryMs; // a forced park's wake retries a busy worktree-run lock this long (_forcedWake)
+    this._bgWakeTimers = new Set();
     this._tokenAt = new Map(); // id -> when its token was minted: nothing older can carry it (the reap's lower bound)
     this._startGen = new Map(); // id -> how many processes this runner started for it (idea-1140 review L2: a reap armed before a restart of the agent never fires)
     this.tokensById = new Map(); // id -> per-agent token, memory only (see agentEnv / verifyAgent); minted once per id per runner lifetime
@@ -1596,13 +1598,33 @@ export class Runner {
     this.store.append(id, 'park-forced', { heldMs, work, reason });
     entry.heldWork = null;
     this.park(id);
-    setImmediate(() => {
-      if (this._shutDown || this.live.has(id) || this.queue.some((j) => j.id === id)) return; // a send resumed it meanwhile: that turn sees its work's state itself
+    setImmediate(() => this._forcedWake(id, work, heldMs, reason, null));
+  }
+
+  // idea-3525 (Bug176 M2): the forced park's wake. A send refused 409 WORKTREE_CLEANUP_BUSY (the sweep holds the worktree-run
+  // lock; nothing was written) is retried every 250ms for bgWakeRetryMs, as the server retries its own wakes. A swept tree
+  // (410), an exhausted retry or any other refusal logs why the notice was not delivered, never drops it silently.
+  _forcedWake(id, work, heldMs, reason, deadline) {
+    if (this._shutDown || this.live.has(id) || this.queue.some((j) => j.id === id)) return; // a send resumed it meanwhile: that turn sees its work's state itself
+    if (deadline === null) {
       this.store.append(id, 'bg-wake', { work, forced: reason });
-      try { this.send(id, bgForcedText(work, heldMs, reason), { origin: 'bg-wake', yieldHolds: false }); } catch (err) {
-        try { this.store.append(id, 'error', { message: `bg-wake: ${err.message}` }); } catch { /* log gone */ }
+      deadline = Date.now() + this.bgWakeRetryMs;
+    }
+    const fail = (message, extra = {}) => { try { this.store.append(id, 'error', { message: `bg-wake: ${message}`, ...extra }); } catch { /* log gone */ } };
+    try { this.send(id, bgForcedText(work, heldMs, reason), { origin: 'bg-wake', yieldHolds: false }); } catch (err) {
+      if (err?.status === 409 && err.message === WORKTREE_CLEANUP_BUSY) {
+        const remaining = deadline - Date.now();
+        if (remaining > 0) {
+          const t = setTimeout(() => { this._bgWakeTimers.delete(t); this._forcedWake(id, work, heldMs, reason, deadline); }, Math.min(250, remaining));
+          t.unref?.();
+          this._bgWakeTimers.add(t);
+          return;
+        }
+        return fail(`not delivered: ${err.message} (gave up after ${this.bgWakeRetryMs}ms)`, { status: 409, dropped: true });
       }
-    });
+      if (err?.status === 410) return fail(`not delivered: ${err.message}`, { status: 410, dropped: true });
+      fail(err?.message ?? String(err));
+    }
   }
 
   // Running turns of one provider family (agents holding a turn slot), not live processes. A quiet turn (see _sweepQuiet)
@@ -3585,6 +3607,8 @@ export class Runner {
   shutdown({ keepResumable = false, keepDrainFile = false } = {}) {
     if (this._shutDown) return;
     this._shutDown = true;
+    for (const t of this._bgWakeTimers ?? []) clearTimeout(t);
+    this._bgWakeTimers?.clear();
     clearTimeout(this._resaveTimer);
     this._resaveTimer = null;
     this._coldAbort?.abort(); // a boot's prefold still folding: its worker threads are terminated

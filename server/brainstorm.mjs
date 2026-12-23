@@ -16,7 +16,7 @@ import { briefRootFor, laneWorkingDir } from "./brief-path.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { detachLiveChildrenViaClient, listDaemonAgents } from "./detach-children.mjs";
 import { getBackend, isRunnerId, readRunnerAgentSync, sharedRunnerBackend } from "./backend/index.mjs";
-import { SPAWN_TIMING } from "./backend/runner-backend.mjs";
+import { SPAWN_TIMING, isWorktreeCleanupBusy } from "./backend/runner-backend.mjs";
 import { BRIEF_HISTORY_KEEP, BRIEF_SHRINK_FROM, BRIEF_SHRINK_TO, backupBrief, writeBriefFile } from "./brief-write.mjs";
 import { liveInFlightBlock } from "./in-flight.mjs";
 import { BOOT_CONTEXT_BUDGET, MORE_WORKERS_HINT, bootRoster, fitRows } from "./boot-roster.mjs";
@@ -838,7 +838,8 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
           const refreshed = await backend.refreshAgent(existing.id).catch((e) => {
             // 409 (not resumable): replace. Any other runner failure (agent cap, runner down, IPC) leaves a resumable Buddy
             // alone: report the error rather than spawn a second one. (X1c dropped the Paseo-id "any throw → replace" branch.)
-            if (e?.status === 409) {
+            // idea-3525 (Bug176 M1): a 409 WORKTREE_CLEANUP_BUSY (a backend that passes the busy lock through) is retryable.
+            if (e?.status === 409 && !isWorktreeCleanupBusy(e)) {
               reopenFailed = true;
               console.warn(`[vibesquad] reopen ${existing.id} not resumable: ${e?.message ?? e}; spawning a replacement`);
             } else refreshFailure = e;

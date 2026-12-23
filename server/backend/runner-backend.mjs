@@ -86,16 +86,21 @@ export const isAutoArchivedWorker = (agent) =>
   Boolean(agent?.archivedAt && agent.labels?.role === "worker" && agent.labels?.["vs.auto-archived"] === "1");
 
 // The runner returns this specific 409 before mutating the agent log. Retrying other failures could duplicate a spawn.
-async function retryWorktreeCleanup(request) {
-  const deadline = performance.now() + 10_000;
+// idea-3525 (Bug176 M1): a busy 409 still standing when the budget runs out is tagged code WORKTREE_CLEANUP_BUSY, so no
+// caller reads it as the runner's other 409s ("agent cannot be resumed": replace it).
+export const isWorktreeCleanupBusy = (err) => err?.code === "WORKTREE_CLEANUP_BUSY" || (err?.status === 409 && err?.message === WORKTREE_CLEANUP_BUSY);
+async function retryWorktreeCleanup(request, budgetMs = 10_000) {
+  const deadline = performance.now() + budgetMs;
+  const exhausted = (err) => { try { err.code ??= "WORKTREE_CLEANUP_BUSY"; } catch { /* frozen */ } return err; };
   for (;;) {
     try {
       return await request();
     } catch (err) {
+      if (err?.status !== 409 || err.message !== WORKTREE_CLEANUP_BUSY) throw err;
       const remaining = deadline - performance.now();
-      if (err?.status !== 409 || err.message !== WORKTREE_CLEANUP_BUSY || remaining <= 0) throw err;
+      if (remaining <= 0) throw exhausted(err);
       await delay(Math.min(250, remaining));
-      if (performance.now() >= deadline) throw err;
+      if (performance.now() >= deadline) throw exhausted(err);
     }
   }
 }
@@ -1868,8 +1873,11 @@ export class RunnerBackend {
     const agent = (await this.fetchAgent(id)).agent;
     if (agent.status !== "closed" || agent.archivedAt) return agent;
     try {
-      await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/resume`, {}, asCaller(opts))); // idea-3484b
+      await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/resume`, {}, asCaller(opts)), this.busyRetryMs); // idea-3484b
     } catch (err) {
+      // idea-3525 (Bug176 M1): the worktree sweep still holding the lock after the retry budget is retryable (503), never
+      // "not resumable": the agent may well be resumable, and a caller reading 409 would replace a resumable Buddy.
+      if (isWorktreeCleanupBusy(err)) throw Object.assign(new RunnerHttpError(503, WORKTREE_CLEANUP_BUSY), { code: "WORKTREE_CLEANUP_BUSY" });
       if (err?.status === 409) return agent; // not resumable (exited, no session): the caller replaces it
       throw err; // runner down / agent cap / IPC failure: surface it, don't replace a resumable Buddy
     }
