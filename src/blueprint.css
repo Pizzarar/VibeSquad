@@ -434,13 +434,13 @@ html[data-skin="final-mock"] .bp-root .bp-node {
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding: 8px 14px;
+  padding: 6px 10px;
 }
 
 html[data-skin="final-mock"] .bp-root .bp-node strong {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 700;
-  line-height: 1.25;
+  line-height: 1.2;
   color: inherit;
 }
 

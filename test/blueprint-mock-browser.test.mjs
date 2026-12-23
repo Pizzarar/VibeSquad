@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { buildGraph } from "../server/blueprint/schema.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { layoutBlueprintFlow } from "../src/blueprintLogic.ts";
 
 const SHOTS_DIR = process.env.B8_SHOTS || "";
 const pw = resolvePlaywright({ npx: false });
@@ -109,6 +110,128 @@ async function checkContrast(root) {
   assert.deepEqual(failures, []);
 }
 
+function makeFortyScreenFixture() {
+  const n = (id, label, status = "ok", file = "src/App.tsx", line = 10, route) => ({
+    id, kind: "screen", label, status, adapter: "react", file, line, ...(route ? { route } : {}),
+  });
+  const nodes = [n("entry-hub", "Dashboard", "ok", "src/Dashboard.tsx", 1, "/")];
+  const edges = [];
+  const issues = [];
+  const sections = ["Projects", "Agents", "Timeline", "Review", "Settings", "Reports"];
+  // 1 root + 6 sections + 18 sub-screens + 9 leaf screens + 6 dead/unconnected = 40 screens
+  let line = 10;
+  for (let s = 0; s < sections.length; s++) {
+    const sid = `sec-${s}`;
+    nodes.push(n(sid, sections[s], "ok", `src/${sections[s]}.tsx`, line++));
+    edges.push({ id: `e-root-${sid}`, from: "entry-hub", to: sid, kind: "nav", file: "src/Dashboard.tsx", line: line++ });
+    for (let c = 0; c < 3; c++) {
+      const cid = `sub-${s}-${c}`;
+      nodes.push(n(cid, `${sections[s]} ${["List", "Detail", "Edit"][c]}`, "ok", `src/${sections[s]}${c}.tsx`, line++));
+      edges.push({ id: `e-${sid}-${cid}`, from: sid, to: cid, kind: "nav", file: `src/${sections[s]}.tsx`, line: line++ });
+      if (c === 1) {
+        const lid = `leaf-${s}-${c}`;
+        nodes.push(n(lid, `${sections[s]} History`, "ok", `src/${sections[s]}History.tsx`, line++));
+        edges.push({ id: `e-${cid}-${lid}`, from: cid, to: lid, kind: "nav", file: `src/${sections[s]}${c}.tsx`, line: line++ });
+      }
+    }
+    const extraId = `extra-${s}`;
+    if (s < 3) {
+      nodes.push(n(extraId, `${sections[s]} Export`, "ok", `src/${sections[s]}Export.tsx`, line++));
+      edges.push({ id: `e-leaf-${extraId}`, from: `leaf-${s}-1`, to: extraId, kind: "nav", file: `src/${sections[s]}History.tsx`, line: line++ });
+    }
+  }
+  const deadNames = ["Legacy Sync", "Old Billing", "Beta Flags", "Unused Modal", "Scratch Pad", "Archive View"];
+  deadNames.forEach((label, i) => {
+    const id = `dead-${i}`;
+    const f = `src/Dead${i}.tsx`;
+    nodes.push(n(id, label, "dead", f, 10 + i));
+    issues.push({
+      id: `issue-dead-${i}`, nodeId: id, kind: "dead-screen", label,
+      message: "No incoming screen references found in scan.", severity: "warn", suggestedAction: "remove-dead",
+      file: f, line: 10 + i,
+    });
+  });
+  return { nodes, edges, issues };
+}
+
+function assertNoOverlaps(layout, label) {
+  const boxes = [...layout.placements.values()];
+  for (let i = 0; i < boxes.length; i++) {
+    const a = boxes[i];
+    assert.ok(
+      a.x > 0 && a.y > 0 && a.x + a.width < layout.width && a.y + a.height < layout.height,
+      `${label}: box ${a.node.id} out of bounds`,
+    );
+    for (let j = i + 1; j < boxes.length; j++) {
+      const b = boxes[j];
+      assert.ok(
+        a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y,
+        `${label}: boxes ${a.node.id} and ${b.node.id} overlap`,
+      );
+    }
+  }
+}
+
+test("layoutBlueprintFlow places start screen leftmost, dead ends along bottom, stays disjoint and deterministic", () => {
+  const fixture = makeBlueprintFixture();
+  const screens = fixture.nodes.filter((node) => node.kind === "screen");
+  const forward = layoutBlueprintFlow(screens, fixture.edges);
+  const reversed = layoutBlueprintFlow([...screens].reverse(), [...fixture.edges].reverse());
+  assert.deepEqual(forward, reversed);
+  assertNoOverlaps(forward, "10-screen");
+
+  // Smaller boxes than legacy 272x100
+  const sampleBox = forward.placements.get("home");
+  assert.ok(sampleBox.width <= 170 && sampleBox.height <= 64);
+
+  // Start screen picked from real links (in-degree 0, max reach) is strictly leftmost among connected screens
+  assert.equal(forward.startId, "home");
+  const homeBox = forward.placements.get("home");
+  const connected = ["decide", "timeline", "conference", "feature", "try", "darkroom"].map((id) => forward.placements.get(id));
+  for (const box of connected) {
+    assert.ok(homeBox.x < box.x, `expected home left of ${box.node.id}`);
+  }
+  // Distance layering: home < {decide, timeline, conference} < feature < {try, darkroom}
+  assert.ok(forward.placements.get("decide").x < forward.placements.get("feature").x);
+  assert.ok(forward.placements.get("timeline").x < forward.placements.get("feature").x);
+  assert.ok(forward.placements.get("feature").x < forward.placements.get("try").x);
+  assert.ok(forward.placements.get("feature").x < forward.placements.get("darkroom").x);
+
+  // Dead ends / unconnected grouped strictly below all connected screens
+  const maxConnectedBottom = Math.max(...[homeBox, ...connected].map((box) => box.y + box.height));
+  for (const id of ["playtest", "dials", "sound"]) {
+    assert.ok(forward.placements.get(id).y > maxConnectedBottom, `expected ${id} below connected screens`);
+  }
+
+  // Never depends on a hard-coded name: rename "home" -> "start-alpha" / "Zzz Entry"
+  const renamedNodes = screens.map((node) => node.id === "home" ? { ...node, id: "z-entry", label: "Zzz Entry" } : node);
+  const renamedEdges = fixture.edges.map((edge) => ({
+    ...edge,
+    from: edge.from === "home" ? "z-entry" : edge.from,
+    to: edge.to === "home" ? "z-entry" : edge.to,
+  }));
+  const renamedLayout = layoutBlueprintFlow(renamedNodes, renamedEdges);
+  assert.equal(renamedLayout.startId, "z-entry");
+  assert.ok(renamedLayout.placements.get("z-entry").x < renamedLayout.placements.get("decide").x);
+
+  // 40-screen fixture: disjoint, deterministic, start screen leftmost, dead screens at bottom
+  const forty = makeFortyScreenFixture();
+  assert.equal(forty.nodes.length, 40);
+  const fortyLayout = layoutBlueprintFlow(forty.nodes, forty.edges);
+  assert.deepEqual(fortyLayout, layoutBlueprintFlow([...forty.nodes].reverse(), [...forty.edges].reverse()));
+  assertNoOverlaps(fortyLayout, "40-screen");
+  assert.equal(fortyLayout.startId, "entry-hub");
+  const entryBox = fortyLayout.placements.get("entry-hub");
+  const fortyConnected = forty.nodes.filter((n) => n.status === "ok" && n.id !== "entry-hub").map((n) => fortyLayout.placements.get(n.id));
+  for (const box of fortyConnected) {
+    assert.ok(entryBox.x < box.x, `40-screen: expected root left of ${box.node.id}`);
+  }
+  const fortyMaxBottom = Math.max(...[entryBox, ...fortyConnected].map((b) => b.y + b.height));
+  for (const dead of forty.nodes.filter((n) => n.status === "dead")) {
+    assert.ok(fortyLayout.placements.get(dead.id).y > fortyMaxBottom, `40-screen: expected ${dead.id} at bottom`);
+  }
+});
+
 test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/light/plain, and leaves skin-off untouched", { skip }, async (t) => {
   const tmpBase = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp", "hub-mock-blueprint-gallery");
   mkdirSync(tmpBase, { recursive: true });
@@ -194,6 +317,31 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     const dotBg = await root.locator(".bp-stage").evaluate((el) => getComputedStyle(el).backgroundImage);
     assert.match(dotBg, /radial-gradient/);
 
+    // Verify flow layout positions inside the rendered DOM: Home leftmost, dead ends below connected screens, smaller boxes
+    const domLayout = await root.evaluate(() => {
+      const box = (text) => {
+        const el = [...document.querySelectorAll(".bp-node")].find((node) => node.querySelector("strong")?.textContent === text);
+        if (!el) return null;
+        return { x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight };
+      };
+      return {
+        home: box("Home"),
+        timeline: box("Timeline"),
+        feature: box("Feature"),
+        tryScreen: box("Try"),
+        playtest: box("Playtest"),
+        dials: box("Dial Room"),
+        sound: box("Soundboard"),
+      };
+    });
+    assert.ok(domLayout.home.w <= 170 && domLayout.home.h <= 64);
+    assert.ok(domLayout.home.x < domLayout.timeline.x);
+    assert.ok(domLayout.timeline.x < domLayout.feature.x);
+    assert.ok(domLayout.feature.x < domLayout.tryScreen.x);
+    assert.ok(domLayout.playtest.y > domLayout.feature.y + domLayout.feature.h);
+    assert.ok(domLayout.dials.y > domLayout.feature.y + domLayout.feature.h);
+    assert.ok(domLayout.sound.y > domLayout.feature.y + domLayout.feature.h);
+
     // Force dark theme right before contrast check & shot (in case app init reset dataset.theme)
     await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
     await page.waitForTimeout(100);
@@ -243,7 +391,7 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
       await page.screenshot({ path: join(SHOTS_DIR, "blueprint-plain-1920x1040.png"), fullPage: false });
     }
 
-    // Verify skin OFF falls back to original Blueprint toolbar (no mock inspector/toolbar)
+    // Skin OFF falls back to original Blueprint toolbar & legacy 272x100 card layout
     await page.evaluate(() => {
       delete document.documentElement.dataset.plain;
       delete document.documentElement.dataset.skin;
@@ -253,7 +401,81 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     await root.locator(".bp-toolbar:not(.bp-mock-toolbar)").waitFor();
     assert.equal(await root.locator(".bp-mock-toolbar").count(), 0);
     assert.equal(await root.locator(".bp-mock-inspector").count(), 0);
+    const legacySize = await root.locator(".bp-node").first().evaluate((el) => ({ w: el.offsetWidth, h: el.offsetHeight }));
+    assert.deepEqual(legacySize, { w: 272, h: 100 });
 
+    assert.deepEqual(pageErrors, []);
+  });
+});
+
+test("Blueprint final-mock skin renders a 40-screen graph cleanly", { skip }, async (t) => {
+  const tmpBase = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp", "hub-mock-blueprint-gallery");
+  mkdirSync(tmpBase, { recursive: true });
+  const cwd = mkdtempSync(join(tmpBase, "bp-mock-40-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  if (SHOTS_DIR) mkdirSync(SHOTS_DIR, { recursive: true });
+
+  const fixture = makeFortyScreenFixture();
+  const graph = buildGraph({ root: cwd, scannedAt: now, limits: {}, truncated: false, results: [{ adapter: "react", ...fixture }] });
+  const agents = [{
+    id: "rn-bp-lead", title: "Blueprint Lead", provider: "gemini", model: null, status: "idle",
+    labels: { team: project.id, lane: project.id, role: "lead", profile: "Lead" },
+    cwd, createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false,
+  }];
+  const pageErrors = [];
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      label: "bp-mock-40",
+      initScript: `localStorage.setItem("vs.vibeMigratedNormal", "1");
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.skin", "final-mock");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+      routes: (context) => context.route("**/*", async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+        if (url.pathname === "/__vibesquad/runner/events") {
+          return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n` });
+        }
+        if (url.pathname === "/api/teams") return route.fulfill({ json: { teams: [project], revision: "bp-mock-40" } });
+        if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+        if (url.pathname === "/__vibesquad/scheduler/status") {
+          return route.fulfill({ json: { ok: true, projects: { [project.id]: { project: project.id, held: false, waveNumber: 4 } }, work: [], events: [], pending: {} } });
+        }
+        if (url.pathname === "/__vibesquad/first-run/status") return route.fulfill({ status: 404 });
+        if (url.pathname === "/__vibesquad/log") return route.fulfill({ json: [] });
+        if (url.pathname === "/__vibesquad/decisions") return route.fulfill({ json: { ok: true, items: [] } });
+        if (url.pathname === "/__vibesquad/proposals/find") return route.fulfill({ json: { ok: true, items: [] } });
+        if (url.pathname === "/__vibesquad/proposals/stages") return route.fulfill({ json: { ok: true, stages: {} } });
+        if (url.pathname === "/__vibesquad/leave") return route.fulfill({ json: { ok: true, projects: [{ id: project.id, keepBuilding: false }] } });
+        if (url.pathname.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
+        if (url.pathname === "/__vibesquad/files") return route.fulfill({ json: { cwd, files: [], truncated: false } });
+        if (url.pathname === "/__vibesquad/blueprint/graph") return route.fulfill({ json: graph });
+        if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+        return route.continue();
+      }),
+      url: null,
+      defaultTimeout: 10_000,
+    });
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+
+    await page.goto(`${baseUrl}/?team=${project.id}`);
+    const strip = page.getByTestId("shell-v2-station-strip");
+    await strip.waitFor();
+    await strip.getByRole("button", { name: "Blueprint", exact: true }).click();
+    const root = page.getByTestId("blueprint-view");
+    await root.locator(".bp-node").filter({ hasText: "Dashboard" }).waitFor();
+    assert.equal(await root.locator(".bp-node").count(), 40);
+    assert.equal(await root.getByTestId("bp-mock-summary").textContent(), "6 dead ends, 34 working screens");
+
+    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+    await page.waitForTimeout(100);
+    if (SHOTS_DIR) {
+      await page.screenshot({ path: join(SHOTS_DIR, "blueprint-40-dark-1920x1040.png"), fullPage: false });
+    }
     assert.deepEqual(pageErrors, []);
   });
 });

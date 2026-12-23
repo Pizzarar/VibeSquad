@@ -59,6 +59,17 @@ const ROLE_META: Record<string, { note: string; color: string }> = {
   "guest-other": { note: "Council guest", color: "#b9a2ff" },
 };
 
+const MOCK_ROLE_DESCRIPTIONS: Record<string, string> = {
+  overlord: "Runs the squad",
+  riffbot: "Riffs on ideas",
+  bugs: "Catches what's broken",
+  buddy: "Helps plan the lane",
+  lead: "Runs a feature lane",
+  worker: "Does one job and leaves",
+  "guest-claude": "Sits in Conference",
+  "guest-other": "Sits in Conference",
+};
+
 const PALETTES: Record<"Dark" | "Light", readonly [string, string][]> = {
   Dark: [
     ["bg", "#0e0f1d"],
@@ -239,7 +250,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
             <div className="sg-mock-cast-grid" role="list" aria-label="Agent mascot cast">
               {roles.map((role) => {
                 const meta = ROLE_META[role.id];
-                const subtitle = role.note ?? meta?.note ?? role.id;
+                const subtitle = MOCK_ROLE_DESCRIPTIONS[role.id] ?? meta?.note ?? role.id;
                 const isDefault = Boolean(defaults[role.id]);
                 const imgSrc = theme === "light"
                   ? (role.light ?? bustUrl(role.id as BustRole, "light"))

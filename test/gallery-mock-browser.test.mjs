@@ -136,10 +136,42 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
       { w: 16, h: 16, r: "pixelated" },
     ]);
 
-    // Honest fallbacks: NO fake lint verdicts, NO rule-violation box, NO unbacked toolbar buttons
+    // Honest fallbacks: NO fake lint verdicts, NO rule-violation box, NO unbacked toolbar buttons, NO internal art notes
     const text = await body.innerText();
     assert.doesNotMatch(text, /Reads fine|Hard to tell|Mixed up|New art that breaks a rule|Roach walk|Ask for a redraw|Allow it|Add to the cast|Check new art against this/);
+    assert.doesNotMatch(text, /canon brain-jar TV|CRT head|Hypnospace roach|H0 bust|fx layer hidden|S2 mechanical bust/);
     assert.match(text, /Approved art only/);
+
+    // Plain role lines and current role names + DotGothic16 pixel font on cast names
+    const castEntries = await body.locator(".sg-mock-cast-item").evaluateAll((items) =>
+      items.map((item) => {
+        const nameEl = item.querySelector(".sg-mock-cast-name");
+        const noteEl = item.querySelector(".sg-mock-cast-note");
+        return {
+          name: nameEl?.textContent?.trim(),
+          note: noteEl?.textContent?.trim(),
+          font: nameEl ? getComputedStyle(nameEl).fontFamily : "",
+          weight: nameEl ? getComputedStyle(nameEl).fontWeight : "",
+        };
+      }),
+    );
+    assert.deepEqual(
+      castEntries.map(({ name, note }) => [name, note]),
+      [
+        ["Overlord", "Runs the squad"],
+        ["RiffBot", "Riffs on ideas"],
+        ["Bugs", "Catches what's broken"],
+        ["Buddy", "Helps plan the lane"],
+        ["Lead", "Runs a feature lane"],
+        ["Worker", "Does one job and leaves"],
+        ["Claude guest", "Sits in Conference"],
+        ["Other guest", "Sits in Conference"],
+      ],
+    );
+    for (const entry of castEntries) {
+      assert.match(entry.font, /DotGothic16/);
+      assert.equal(entry.weight, "400");
+    }
 
     // Verify local role default toggle still works
     const firstDefaultBtn = body.locator(".sg-mock-cast-item").first().locator(".sg-mock-default-btn");

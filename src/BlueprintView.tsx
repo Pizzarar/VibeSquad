@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type
 import { closeBlueprint, useBlueprintTarget } from "./blueprintNavigation";
 import {
   blueprintMap, centerViewport, clampViewport, edgePath, filterBlueprint, fitViewport, healthLabels, indexBlueprint, issueLabel, nodeBadges,
-  layoutBlueprint, summarizeHealth, zoomViewport,
+  layoutBlueprint, layoutBlueprintFlow, summarizeHealth, zoomViewport,
   type BlueprintEdge, type BlueprintGraph, type BlueprintNode, type HealthFilter, type Viewport,
 } from "./blueprintLogic";
 import { dispatchBlueprintRewire, resolveBlueprintTargets } from "./blueprintDispatch";
@@ -39,10 +39,13 @@ function useFinalMockSkin(): boolean {
   return on;
 }
 
+type PlacedBox = { node: BlueprintNode; x: number; y: number; width: number; height: number };
+
 function orthogonalEdgePath(
-  from: { x: number; y: number; width: number; height: number },
-  to: { x: number; y: number; width: number; height: number },
+  from: PlacedBox,
+  to: PlacedBox,
   ordinal = 0,
+  allPlacements?: readonly PlacedBox[],
 ) {
   const sy = from.y + from.height / 2;
   const ty = to.y + to.height / 2;
@@ -51,20 +54,49 @@ function orthogonalEdgePath(
     return `M ${sx} ${sy - 12} H ${sx + 28} V ${sy + 12} H ${sx}`;
   }
   if (Math.abs(from.x - to.x) < 4) {
-    const gap = Math.abs((to.y > from.y ? to.y - (from.y + from.height) : from.y - (to.y + to.height)));
-    if (gap <= 60) {
+    const upper = from.y < to.y ? from : to;
+    const lower = from.y < to.y ? to : from;
+    const blocked = allPlacements?.some((box) =>
+      box !== from && box !== to &&
+      Math.abs(box.x - from.x) < 4 &&
+      box.y >= upper.y + upper.height - 1 &&
+      box.y + box.height <= lower.y + 1,
+    );
+    if (!blocked) {
       const x = from.x + from.width / 2;
       return to.y >= from.y
         ? `M ${x} ${from.y + from.height} V ${to.y}`
         : `M ${x} ${from.y} V ${to.y + to.height}`;
     }
-    const gutter = 24 + ((ordinal % 4) * 10);
+    const gutter = 18 + ((ordinal % 4) * 8);
     const edgeX = from.x - gutter;
     return `M ${from.x} ${sy} H ${edgeX} V ${ty} H ${to.x}`;
   }
   const dir = to.x > from.x ? 1 : -1;
   const sx = dir === 1 ? from.x + from.width : from.x;
   const tx = dir === 1 ? to.x : to.x + to.width;
+  const spanX = Math.abs(to.x - from.x);
+  if (spanX <= 260) {
+    const midX = (sx + tx) / 2;
+    return Math.abs(sy - ty) < 1
+      ? `M ${sx} ${sy} H ${tx}`
+      : `M ${sx} ${sy} H ${midX} V ${ty} H ${tx}`;
+  }
+  // Skip-column edge: route through a horizontal corridor if any node blocks the direct line.
+  const minX = Math.min(sx, tx);
+  const maxX = Math.max(sx, tx);
+  const hitsNode = allPlacements?.some((box) =>
+    box !== from && box !== to &&
+    box.x + box.width > minX + 4 && box.x < maxX - 4 &&
+    box.y < Math.max(sy, ty) && box.y + box.height > Math.min(sy, ty),
+  );
+  if (hitsNode) {
+    const laneOffset = 14 + (ordinal % 4) * 7;
+    const corridorY = Math.max(10, Math.min(from.y, to.y) - laneOffset);
+    const bendX = sx + dir * (16 + (ordinal % 3) * 6);
+    const approachX = tx - dir * (16 + (ordinal % 3) * 6);
+    return `M ${sx} ${sy} H ${bendX} V ${corridorY} H ${approachX} V ${ty} H ${tx}`;
+  }
   const midX = (sx + tx) / 2 + ((ordinal % 5) - 2) * 8;
   return `M ${sx} ${sy} H ${midX} V ${ty} H ${tx}`;
 }
@@ -492,14 +524,33 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       : blueprintMap(data.nodes, index, chosenTarget ? "all" : health, chosenTarget ? "" : search, showControls),
     [data, eligibleNodes, index, health, search, showControls, pickingTarget, chosenTarget],
   );
-  const layout = useMemo(() => layoutBlueprint(map.nodes), [map]);
-  const edges = useMemo(() => pickingTarget ? [] : data.edges.flatMap((edge, ordinal) => {
-    const from = layout.placements.get(map.endpoints.get(edge.from) ?? "");
-    const to = layout.placements.get(map.endpoints.get(edge.to) ?? "");
-    if (!from || !to || (from === to && (edge.from !== from.node.id || edge.to !== to.node.id))) return [];
-    const path = skinOn ? orthogonalEdgePath(from, to, ordinal) : edgePath(from, to, ordinal);
-    return [{ edge, from: from.node.id, to: to.node.id, path }];
-  }), [data, layout, map, pickingTarget, skinOn]);
+  const layout = useMemo(() => {
+    if (!skinOn) return layoutBlueprint(map.nodes);
+    const mappedEdges: { from: string; to: string }[] = [];
+    for (const edge of data.edges) {
+      const from = map.endpoints.get(edge.from);
+      const to = map.endpoints.get(edge.to);
+      if (from && to) mappedEdges.push({ from, to });
+    }
+    const deadIds = new Set<string>();
+    for (const node of map.nodes) {
+      if (nodeBadges(node, index.issues.get(node.id) ?? []).includes(healthLabels.dead)) {
+        deadIds.add(node.id);
+      }
+    }
+    return layoutBlueprintFlow(map.nodes, mappedEdges, deadIds);
+  }, [data.edges, index.issues, map, skinOn]);
+  const edges = useMemo(() => {
+    if (pickingTarget) return [];
+    const allPlacements = skinOn ? [...layout.placements.values()] : undefined;
+    return data.edges.flatMap((edge, ordinal) => {
+      const from = layout.placements.get(map.endpoints.get(edge.from) ?? "");
+      const to = layout.placements.get(map.endpoints.get(edge.to) ?? "");
+      if (!from || !to || (from === to && (edge.from !== from.node.id || edge.to !== to.node.id))) return [];
+      const path = skinOn ? orthogonalEdgePath(from, to, ordinal, allPlacements) : edgePath(from, to, ordinal);
+      return [{ edge, from: from.node.id, to: to.node.id, path }];
+    });
+  }, [data, layout, map, pickingTarget, skinOn]);
   const screenSummary = useMemo(() => {
     const screens = data.nodes.filter((node) => node.kind === "screen");
     let deadEnds = 0;
@@ -534,7 +585,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     }
   }, [pickingTarget, selectionVisible]);
   const centered = center ? layout.placements.get(center) : undefined;
-  const baseView = camera ?? fitViewport(stage, layout, 1);
+  const baseView = camera ?? (skinOn ? fitViewport(stage, layout) : fitViewport(stage, layout, 1));
   const view = centered ? centerViewport(baseView, centered, stage) : clampViewport(baseView, stage, layout);
   const viewRef = useRef(view);
   viewRef.current = view;

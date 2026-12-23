@@ -549,9 +549,11 @@ html[data-skin="final-mock"] .sg-mock-sprite {
 }
 
 html[data-skin="final-mock"] .sg-mock-cast-name {
+  font-family: "DotGothic16", monospace;
   font-size: 18px;
-  font-weight: 700;
+  font-weight: 400;
   line-height: 1.25;
+  text-shadow: 0.6px 0 currentColor;
   color: var(--text, #f7f0ff);
 }
 
