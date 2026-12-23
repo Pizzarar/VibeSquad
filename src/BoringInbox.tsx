@@ -14,7 +14,7 @@ import { messageSource } from "./contextChipLogic";
 import { useChatDecisions, type ChatDecisionState } from "./DecisionCard";
 import type { DecisionItem } from "./BoringDecisionDesk";
 import { skyZonesFor } from "./skyZonesLogic";
-import { useTimeline } from "./Timeline";
+import { useSharedChatAskTimeline } from "./Timeline";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { isReasonClipped, showReasonToggle } from "./reasonClip";
 import { UtilityIcon } from "./utilityIcons";
@@ -240,7 +240,7 @@ export function InboxChatDecisions({ member, onChange, onStatus }: {
   const restartedFrom = labels?.["vs.restarted-from"];
   const predecessorId = restartedFrom && restartedFrom !== "start-brainstorm" ? restartedFrom : undefined;
   const projectScope = member.team?.id ?? labels?.team ?? "";
-  const { entries, loaded, error } = useTimeline(id, status, true, predecessorId);
+  const { entries, loaded, error } = useSharedChatAskTimeline(id, status, predecessorId);
   const offers = useChatDecisions(id, entries, true, projectScope);
   useEffect(() => onChange(id, offers), [id, offers, onChange]);
   useEffect(() => onStatus?.(id, { loaded, error }), [id, loaded, error, onStatus]);

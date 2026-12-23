@@ -1487,8 +1487,17 @@ export function useTimeline(agentId: string, status: string, active = true, pred
     };
   }, [agentId]);
 
+  const statusRefetchedFor = useRef<{ agentId: string; status: string } | null>(null);
   useEffect(() => {
     if (DEMO) return;
+    // The [agentId] effect already performs the initial fetch; only refetch when status actually transitions.
+    const prev = statusRefetchedFor.current;
+    if (!prev || prev.agentId !== agentId) {
+      statusRefetchedFor.current = { agentId, status };
+      return;
+    }
+    if (prev.status === status) return;
+    statusRefetchedFor.current = { agentId, status };
     if (!activeRef.current) {
       stale.current = true;
       return;
@@ -1557,6 +1566,261 @@ export function useTimeline(agentId: string, status: string, active = true, pred
   }, [agentId, hasMore, loadingMore]);
 
   return { entries: combinedEntries, error, hasMore, loadingMore, loadMore, loaded };
+}
+
+// ─── Shared ref-counted timeline feed for background chat-ask observers ──────
+// Both `useCockpitAttention` (always mounted) and `BoringDecisionDesk` (mounted when Decide opens) watch live
+// agent chats for unlogged `vs:decision` asks. Sharing one entry per agentId keeps opening Decide at 0 extra
+// subscriptions and 0 extra HTTP fetches, with bounded concurrency on cold start and zero polling.
+type SharedChatAskSnapshot = { entries: Entry[]; loaded: boolean; error: string | null };
+type SharedChatAskEntry = {
+  agentId: string;
+  predecessorId?: string;
+  status: string;
+  refCount: number;
+  baseEntries: Entry[];
+  predEntries: Entry[];
+  snapshot: SharedChatAskSnapshot;
+  lastSeq: number | null;
+  subs: Set<() => void>;
+  timer: ReturnType<typeof setTimeout> | null;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  runnerRefresh: ReturnType<typeof createRefreshScheduler> | null;
+  unsub: (() => void) | null;
+  disposed: boolean;
+  hasFetched: boolean;
+};
+
+const EMPTY_SHARED_SNAPSHOT: SharedChatAskSnapshot = { entries: [], loaded: false, error: null };
+const sharedChatAsks = new Map<string, SharedChatAskEntry>();
+const MAX_CONCURRENT_SHARED_FETCHES = 6;
+// Keep unreferenced entries alive briefly across React branch switches (e.g. ShellV2 cockpit <-> Decide)
+// so remounting observers reuses the existing subscription & cached snapshot with 0 extra fetches.
+const SHARED_IDLE_TTL_MS = 10_000;
+let sharedInFlight = 0;
+const sharedFetchQueue: Array<() => Promise<void>> = [];
+
+function enqueueSharedFetch(task: () => Promise<void>): void {
+  sharedFetchQueue.push(task);
+  drainSharedFetchQueue();
+}
+
+function drainSharedFetchQueue(): void {
+  while (sharedInFlight < MAX_CONCURRENT_SHARED_FETCHES && sharedFetchQueue.length > 0) {
+    const next = sharedFetchQueue.shift()!;
+    sharedInFlight++;
+    void next().finally(() => {
+      sharedInFlight--;
+      drainSharedFetchQueue();
+    });
+  }
+}
+
+function rebuildSharedSnapshot(entry: SharedChatAskEntry): void {
+  const entries = entry.predEntries.length
+    ? [...entry.predEntries, { item: { type: "provider_switch", label: "new provider" }, seqStart: -1 } as Entry, ...entry.baseEntries]
+    : entry.baseEntries;
+  entry.snapshot = { entries, loaded: entry.snapshot.loaded, error: entry.snapshot.error };
+  for (const cb of entry.subs) cb();
+}
+
+function loadSharedChatAsk(entry: SharedChatAskEntry): Promise<void> {
+  if (entry.disposed) return Promise.resolve();
+  if (DEMO) {
+    entry.baseEntries = demoTimeline(entry.agentId) as Entry[];
+    entry.snapshot = { entries: entry.baseEntries, loaded: true, error: null };
+    entry.hasFetched = true;
+    rebuildSharedSnapshot(entry);
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    enqueueSharedFetch(async () => {
+      if (entry.disposed) { resolve(); return; }
+      try {
+        const t = await agentRef(entry.agentId).timeline.refetch({ direction: "tail", limit: 60, projection: "projected" });
+        if (entry.disposed) { resolve(); return; }
+        if (t.error) {
+          entry.snapshot = { ...entry.snapshot, error: String(t.error), loaded: true };
+          for (const cb of entry.subs) cb();
+        } else {
+          const newEntries = coalesceReplies(t.entries as Entry[]);
+          entry.baseEntries = newEntries;
+          entry.lastSeq = maxEntrySeq(newEntries);
+          entry.hasFetched = true;
+          if (newEntries.length) {
+            noteTimelineOffers(entry.agentId, newEntries);
+            noteAgentSeq(entry.agentId, entry.lastSeq);
+          }
+          entry.snapshot = { ...entry.snapshot, error: null, loaded: true };
+          rebuildSharedSnapshot(entry);
+        }
+      } catch (e) {
+        if (!entry.disposed) {
+          entry.snapshot = { ...entry.snapshot, error: String(e), loaded: true };
+          for (const cb of entry.subs) cb();
+        }
+      }
+      resolve();
+    });
+  });
+}
+
+function acquireSharedChatAsk(agentId: string, status: string, predecessorId?: string): SharedChatAskEntry {
+  const existing = sharedChatAsks.get(agentId);
+  if (existing && !existing.disposed) {
+    if (existing.idleTimer) {
+      clearTimeout(existing.idleTimer);
+      existing.idleTimer = null;
+    }
+    existing.refCount++;
+    if (existing.status !== status) {
+      existing.status = status;
+      if (existing.hasFetched) void loadSharedChatAsk(existing);
+    }
+    if (predecessorId && predecessorId !== existing.predecessorId && !DEMO) {
+      existing.predecessorId = predecessorId;
+      enqueueSharedFetch(async () => {
+        if (existing.disposed || existing.predecessorId !== predecessorId) return;
+        try {
+          const t = await agentRef(predecessorId).timeline.refetch({ direction: "tail", limit: 40, projection: "projected" });
+          if (existing.disposed || existing.predecessorId !== predecessorId) return;
+          existing.predEntries = coalesceReplies((t.entries ?? []) as Entry[]).map((e) => ({ ...e, sourceAgentId: predecessorId }));
+          rebuildSharedSnapshot(existing);
+        } catch {
+          // ignore predecessor fetch failure
+        }
+      });
+    }
+    return existing;
+  }
+  const entry: SharedChatAskEntry = {
+    agentId,
+    predecessorId,
+    status,
+    refCount: 1,
+    baseEntries: [],
+    predEntries: [],
+    snapshot: EMPTY_SHARED_SNAPSHOT,
+    lastSeq: null,
+    subs: new Set(),
+    timer: null,
+    idleTimer: null,
+    runnerRefresh: null,
+    unsub: null,
+    disposed: false,
+    hasFetched: false,
+  };
+  sharedChatAsks.set(agentId, entry);
+  void refreshDismissedCards();
+  if (predecessorId && !DEMO) {
+    enqueueSharedFetch(async () => {
+      if (entry.disposed) return;
+      try {
+        const t = await agentRef(predecessorId).timeline.refetch({ direction: "tail", limit: 40, projection: "projected" });
+        if (entry.disposed) return;
+        entry.predEntries = coalesceReplies((t.entries ?? []) as Entry[]).map((e) => ({ ...e, sourceAgentId: predecessorId }));
+        rebuildSharedSnapshot(entry);
+      } catch {
+        // ignore predecessor fetch failure
+      }
+    });
+  }
+  void loadSharedChatAsk(entry);
+  if (!DEMO) {
+    const handle = agentRef(agentId);
+    const soon = (delay: number, debounce: boolean) => {
+      if (entry.timer) {
+        if (!debounce) return;
+        clearTimeout(entry.timer);
+      }
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        void loadSharedChatAsk(entry);
+      }, delay);
+    };
+    const runnerRefresh = isRunnerId(agentId) ? createRefreshScheduler({ load: () => void loadSharedChatAsk(entry), isActive: () => !entry.disposed }) : null;
+    entry.runnerRefresh = runnerRefresh;
+    const sub = handle.timeline.subscribe((ev: PaseoAgentTimelineEvent) => {
+      if (entry.disposed) return;
+      if (ev.event.type === "timeline") {
+        const item = ev.event.item;
+        const seq = "seq" in ev ? ev.seq : undefined;
+        const ts = "timestamp" in ev ? ev.timestamp : undefined;
+        entry.baseEntries = mergeLiveItem(entry.baseEntries, item, ts, seq, (ev.event as any).turnId);
+        const need = syncNeeded(entry.lastSeq, seq);
+        if (seq != null && (entry.lastSeq == null || seq > entry.lastSeq)) entry.lastSeq = seq;
+        rebuildSharedSnapshot(entry);
+        if (need === "gap") soon(600, false);
+        else if (need === "unverified") soon(2500, true);
+      } else {
+        if (/^turn_(started|completed|failed|canceled)$/.test(String(ev.event.type))) {
+          entry.baseEntries = markTurnBoundary(entry.baseEntries);
+          rebuildSharedSnapshot(entry);
+        }
+        if (runnerRefresh) {
+          if (String(ev.event.type) === "runner-catchup") runnerRefresh.catchUp();
+          else runnerRefresh.request();
+        } else soon(2500, true);
+      }
+    });
+    entry.unsub = () => {
+      if (typeof sub === "function") sub();
+      else if (sub && typeof (sub as any).unsubscribe === "function") (sub as any).unsubscribe();
+    };
+  }
+  return entry;
+}
+
+function releaseSharedChatAsk(entry: SharedChatAskEntry): void {
+  entry.refCount--;
+  if (entry.refCount > 0 || entry.disposed) return;
+  if (entry.idleTimer) clearTimeout(entry.idleTimer);
+  entry.idleTimer = setTimeout(() => {
+    entry.idleTimer = null;
+    if (entry.refCount > 0 || entry.disposed) return;
+    entry.disposed = true;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.runnerRefresh?.dispose();
+    entry.unsub?.();
+    if (sharedChatAsks.get(entry.agentId) === entry) sharedChatAsks.delete(entry.agentId);
+  }, SHARED_IDLE_TTL_MS);
+  (entry.idleTimer as { unref?: () => void }).unref?.();
+}
+
+/**
+ * Shared ref-counted timeline hook for `InboxChatDecisions` observers.
+ * Guarantees at most one subscription and one initial tail fetch per agentId across the whole app.
+ */
+export function useSharedChatAskTimeline(agentId: string, status: string, predecessorId?: string): SharedChatAskSnapshot {
+  const entryRef = useRef<SharedChatAskEntry | null>(null);
+  const [snap, setSnap] = useState<SharedChatAskSnapshot>(() => {
+    const existing = sharedChatAsks.get(agentId);
+    return existing && !existing.disposed ? existing.snapshot : EMPTY_SHARED_SNAPSHOT;
+  });
+
+  useEffect(() => {
+    const entry = acquireSharedChatAsk(agentId, status, predecessorId);
+    entryRef.current = entry;
+    const onUpdate = () => setSnap(entry.snapshot);
+    entry.subs.add(onUpdate);
+    setSnap(entry.snapshot);
+    return () => {
+      entry.subs.delete(onUpdate);
+      releaseSharedChatAsk(entry);
+      if (entryRef.current === entry) entryRef.current = null;
+    };
+  }, [agentId, predecessorId]);
+
+  useEffect(() => {
+    const entry = entryRef.current;
+    if (!entry || entry.agentId !== agentId || entry.disposed) return;
+    if (entry.status !== status) {
+      entry.status = status;
+      if (entry.hasFetched) void loadSharedChatAsk(entry);
+    }
+  }, [agentId, status]);
+
+  return snap;
 }
 
 // ─── PinnedTodo ───────────────────────────────────────────────────────────────
