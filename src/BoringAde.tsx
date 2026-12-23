@@ -1649,6 +1649,75 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       </article>
     );
   };
+  // Chat's switches: a row of its own in Classic and Shell v2; inside the chat window's title bar in the new look.
+  const topbarItems = (
+    <>
+      <div className="boring-topbar-lead">
+        {!mockSingleBar && view && mode !== "decisions" && mode !== "usage" && mode !== "return" && mode !== "home" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
+        {view && (mode === "chat" || mode === "project") && (
+          <DirectionChip project={view.team.name} direction={view.team.direction} onOpenOverview={mode === "chat" ? () => {
+            setOverviewTab("overview");
+            openProject(view.team.id);
+          } : undefined} />
+        )}
+      </div>
+      {mode === "chat" && inLane && (
+        <div className="boring-topbar-switcher">
+          <button type="button" className={`boring-switch-pill ${!onWorker && topRole === "brainstorm" ? "on" : ""}`} data-testid="boring-top-brainstorm" onClick={() => currentPin && selectedLaneId && pickRole(currentPin, selectedLaneId, "brainstorm")}>
+            <span className={`boring-dot ${currentPin?.brainstorm?.agent.status ?? "none"} ${glyphCls(currentPin?.brainstorm?.agent.status, currentPin?.brainstorm?.attention?.tone)}`} />
+            <span className="boring-tab-label">Brainstorm</span>
+          </button>
+          <button type="button" className={`boring-switch-pill ${!onWorker && topRole === "lead" ? "on" : ""}`} data-testid="boring-top-lead" onClick={() => currentPin && selectedLaneId && pickRole(currentPin, selectedLaneId, "lead")}>
+            <span className={`boring-dot ${leadStatus} ${glyphCls(leadStatus, currentPin?.lead?.attention?.tone)}`} />
+            <span className="boring-tab-label">Lead<span className="boring-topbar-lead-status"> · {leadStatus}</span></span>
+          </button>
+          <button type="button" className="boring-checkin-btn" data-testid="boring-checkin-btn" disabled={!currentPin?.lead} onClick={() => currentPin && void runCheckin(currentPin, { open: openAgent, send: sendMessage })}>
+            Check in
+          </button>
+        </div>
+      )}
+      <div className="boring-topbar-actions">
+        {!shellV2 && laneFlip}
+        {!mockSingleBar && (
+          <>
+            <button type="button" className="boring-switch-pill" data-testid="boring-global-search-btn" title="Search all chats" aria-label="Search chats" onClick={() => openOverlay("search")}>
+              <UtilityIcon kind="search-chats" className="boring-action-icon" /><span className="boring-action-label">Search chats</span>
+            </button>
+            <button type="button" className="boring-switch-pill" data-testid="boring-shortcuts-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => openOverlay("shortcuts")}>
+              <span className="boring-action-label">Shortcuts</span> <kbd className="boring-kbd">?</kbd>
+            </button>
+          </>
+        )}
+        {mode === "chat" && (agent || panes.split) && (
+          dormantSlot && panes.split ? (
+            <button type="button" className="boring-switch-pill" data-testid="boring-split-toggle" aria-pressed={false} title="Return to your parked split panes" onClick={() => {
+              const backId = (panes.activePane === "left" ? panes.leftActiveId : panes.rightActiveId) ?? panes.leftActiveId ?? panes.rightActiveId;
+              if (backId) { const v = allViews.find((x) => boringSelectionForAgent(x, backId)); if (v) return openAgentIn(v, backId); }
+              setSelectedLaneId(null);
+            }}>
+              <span className="boring-split-text"><UtilityIcon kind="split" /><span className="boring-split-space">{" "}</span><span className="boring-action-label">Back to split</span></span>
+            </button>
+          ) : (
+            <button type="button" className={`boring-switch-pill ${panes.split ? "on" : ""}`} data-testid="boring-split-toggle" aria-label={panes.split ? "Unsplit" : "Split"} aria-pressed={panes.split} title="Split the chat into two panes (Shift+click an agent to open it on the right)" onClick={() => { if (!panes.split && !panes.leftActiveId && agent) openAgent(agent.id); if (panes.split) collapseSplit("active"); else toggleSplit(); }}>
+              <span className="boring-split-text"><UtilityIcon kind="split" /><span className="boring-split-space">{" "}</span><span className="boring-action-label">{panes.split ? "Unsplit" : "Split"}</span></span>
+            </button>
+          )
+        )}
+        {mode === "chat" && agent && (
+          <button type="button" className={`boring-switch-pill ${detailsOpen ? "on" : ""}`} data-testid="boring-details-toggle" aria-label="Details" title="Details" aria-expanded={detailsOpen} onClick={() => setDetailsOpen((v) => !v)}>
+            <span aria-hidden="true">{detailsOpen ? "▾" : "⋯"}</span><span className="boring-action-label">Details</span>
+          </button>
+        )}
+        {/* Last, so it stays put when Split/Details appear with an open agent (UX R26 n1). */}
+        {!mockSingleBar && view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="boring" showSquad={mode === "decisions" || mode === "usage"} />}
+      </div>
+    </>
+  );
+  const topbar = <header className="boring-topbar" data-testid="boring-topbar" data-home={homeView || undefined}>{topbarItems}</header>;
+  const chatControls = <div className="shell-v2-chat-controls" data-testid="boring-topbar">{topbarItems}</div>;
+  const mockPage = (title: string, className: string, content: ReactNode, actions?: ReactNode) => mockSingleBar
+    ? <MockWindowFrame title={title} className={`page-mock-frame ${className}`} actions={actions}>{content}</MockWindowFrame>
+    : content;
   return (
     <div className="boring-app" data-testid="boring-app" data-squad-state={squadState} data-shell={shellV2 ? "v2" : undefined} data-rail-wide={shellV2 ? "1091" : undefined} data-cockpit={cockpit || undefined}>
       {removingPin && <RemoveTeamDialog pin={removingPin.pin} displayName={removingPin.name} noun="lane" returnTo={removingPin.returnTo} onClose={() => setRemovingPin(null)} />}
@@ -1680,6 +1749,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         onLeave={ownerCanLeave ? trigger => openShellDialog("leave", trigger) : undefined}
         onReturn={owner ? trigger => openShellDialog("return", trigger) : undefined}
         exposure={cockpit || mockSingleBar ? exposure : undefined}
+        notices={mockSingleBar ? <>{bannerItems.filter(banner => banner !== exposure)}{asleepBar}</> : undefined}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam
           ? <DeskControllerFlip key={controllerTeam.id} team={controllerTeam} />
@@ -1689,7 +1759,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         decideMode={mode === "decisions"}
         setSelected={setShellCardId}
         cockpit={cockpit ? {
-          mainRef, banners: <>{bannerItems.filter(banner => banner !== exposure)}{asleepBar}</>,
+          mainRef, banners: <>{!mockSingleBar && bannerItems.filter(banner => banner !== exposure)}{!mockSingleBar && asleepBar}</>,
           exposure,
           lanes: selView?.team.lanes?.map(lane => ({ id: lane.id, name: lane.name || lane.id })) ?? [],
           onOverview: () => setProjectOverview(true),
@@ -1741,71 +1811,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           <i className="boring-sky-glow" />
           <i className="boring-sky-grain" />
         </div>
-        {mockSingleBar ? bannerItems.filter(banner => banner !== exposure) : banners}
-        {(!mockSingleBar || mode === "chat") && (
-        <header className="boring-topbar" data-testid="boring-topbar" data-home={homeView || undefined}>
-          <div className="boring-topbar-lead">
-            {view && mode !== "decisions" && mode !== "usage" && mode !== "return" && mode !== "home" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
-            {view && (mode === "chat" || mode === "project") && (
-              <DirectionChip project={view.team.name} direction={view.team.direction} onOpenOverview={mode === "chat" ? () => {
-                setOverviewTab("overview");
-                openProject(view.team.id);
-              } : undefined} />
-            )}
-          </div>
-          {mode === "chat" && inLane && (
-            <div className="boring-topbar-switcher">
-              <button type="button" className={`boring-switch-pill ${!onWorker && topRole === "brainstorm" ? "on" : ""}`} data-testid="boring-top-brainstorm" onClick={() => currentPin && selectedLaneId && pickRole(currentPin, selectedLaneId, "brainstorm")}>
-                <span className={`boring-dot ${currentPin?.brainstorm?.agent.status ?? "none"} ${glyphCls(currentPin?.brainstorm?.agent.status, currentPin?.brainstorm?.attention?.tone)}`} />
-                <span className="boring-tab-label">Brainstorm</span>
-              </button>
-              <button type="button" className={`boring-switch-pill ${!onWorker && topRole === "lead" ? "on" : ""}`} data-testid="boring-top-lead" onClick={() => currentPin && selectedLaneId && pickRole(currentPin, selectedLaneId, "lead")}>
-                <span className={`boring-dot ${leadStatus} ${glyphCls(leadStatus, currentPin?.lead?.attention?.tone)}`} />
-                <span className="boring-tab-label">Lead<span className="boring-topbar-lead-status"> · {leadStatus}</span></span>
-              </button>
-              <button type="button" className="boring-checkin-btn" data-testid="boring-checkin-btn" disabled={!currentPin?.lead} onClick={() => currentPin && void runCheckin(currentPin, { open: openAgent, send: sendMessage })}>
-                Check in
-              </button>
-            </div>
-          )}
-          <div className="boring-topbar-actions">
-            {!shellV2 && laneFlip}
-            {!mockSingleBar && (
-              <>
-                <button type="button" className="boring-switch-pill" data-testid="boring-global-search-btn" title="Search all chats" aria-label="Search chats" onClick={() => openOverlay("search")}>
-                  <UtilityIcon kind="search-chats" className="boring-action-icon" /><span className="boring-action-label">Search chats</span>
-                </button>
-                <button type="button" className="boring-switch-pill" data-testid="boring-shortcuts-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => openOverlay("shortcuts")}>
-                  <span className="boring-action-label">Shortcuts</span> <kbd className="boring-kbd">?</kbd>
-                </button>
-              </>
-            )}
-            {mode === "chat" && (agent || panes.split) && (
-              dormantSlot && panes.split ? (
-                <button type="button" className="boring-switch-pill" data-testid="boring-split-toggle" aria-pressed={false} title="Return to your parked split panes" onClick={() => {
-                  const backId = (panes.activePane === "left" ? panes.leftActiveId : panes.rightActiveId) ?? panes.leftActiveId ?? panes.rightActiveId;
-                  if (backId) { const v = allViews.find((x) => boringSelectionForAgent(x, backId)); if (v) return openAgentIn(v, backId); }
-                  setSelectedLaneId(null);
-                }}>
-                  <span className="boring-split-text"><UtilityIcon kind="split" /><span className="boring-split-space">{" "}</span><span className="boring-action-label">Back to split</span></span>
-                </button>
-              ) : (
-                <button type="button" className={`boring-switch-pill ${panes.split ? "on" : ""}`} data-testid="boring-split-toggle" aria-label={panes.split ? "Unsplit" : "Split"} aria-pressed={panes.split} title="Split the chat into two panes (Shift+click an agent to open it on the right)" onClick={() => { if (!panes.split && !panes.leftActiveId && agent) openAgent(agent.id); if (panes.split) collapseSplit("active"); else toggleSplit(); }}>
-                  <span className="boring-split-text"><UtilityIcon kind="split" /><span className="boring-split-space">{" "}</span><span className="boring-action-label">{panes.split ? "Unsplit" : "Split"}</span></span>
-                </button>
-              )
-            )}
-            {mode === "chat" && agent && (
-              <button type="button" className={`boring-switch-pill ${detailsOpen ? "on" : ""}`} data-testid="boring-details-toggle" aria-label="Details" title="Details" aria-expanded={detailsOpen} onClick={() => setDetailsOpen((v) => !v)}>
-                <span aria-hidden="true">{detailsOpen ? "▾" : "⋯"}</span><span className="boring-action-label">Details</span>
-              </button>
-            )}
-            {/* Last, so it stays put when Split/Details appear with an open agent (UX R26 n1). */}
-            {!mockSingleBar && view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="boring" showSquad={mode === "decisions" || mode === "usage"} />}
-          </div>
-        </header>
-        )}
-        {asleepBar}
+        {!mockSingleBar && banners}
+        {!mockSingleBar && topbar}
+        {!mockSingleBar && asleepBar}
         {opening && (
           <div className="boring-opening" data-testid="boring-opening" role="status">Opening agent…</div>
         )}
@@ -1832,17 +1840,19 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         })()}
         {!opening && returnView && (
           <div className="boring-dashboard-wrap">
-            <BoringReturnView key={ownerName} owner={ownerName} titleId="return-mode-title" projectIds={allViews.map(item => item.team.id)}
-              onOpenDecide={(id) => openOneDecide(id)} onOpenProject={openProject} />
+            {mockPage("While you were away", "return-mock-frame", <BoringReturnView key={ownerName} owner={ownerName} titleId="return-mode-title" projectIds={allViews.map(item => item.team.id)}
+              onOpenDecide={(id) => openOneDecide(id)} onOpenProject={openProject} />)}
           </div>
         )}
         {!opening && mode === "usage" && (
           <div className="boring-dashboard-wrap boring-usage-wrap" data-testid="boring-usage-view">
-            <UsageDashboard perfection={{ pin: perfectionPin(views), onOpen: (p) => { setMode("chat"); setSelectedLaneId(p.lane.id); return onOpenPin(p); } }} />
+            {mockPage("Usage", "usage-mock-frame", <UsageDashboard perfection={{ pin: perfectionPin(views), onOpen: (p) => { setMode("chat"); setSelectedLaneId(p.lane.id); return onOpenPin(p); } }} />)}
           </div>
         )}
         {!opening && (mode === "project" || ((mode === "return" || mode === "home") && !owner)) && (
           <div className="boring-dashboard-wrap" data-testid="boring-project-view">
+            {mockPage(view ? `Project: ${view.team.name}` : "Project", "project-mock-frame", <>
+            <StationSubbar ownActions>
             <div className="boring-overview-bar">
               <div className="boring-overview-tabs" data-testid="boring-overview-tabs">
                 <button type="button" className={`boring-switch-pill ${overviewTab === "overview" ? "on" : ""}`} data-testid="boring-tab-overview" onClick={() => setOverviewTab("overview")}>Overview</button>
@@ -1859,6 +1869,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
                 <button type="button" className="boring-lane-add boring-overview-add" data-testid="boring-overview-new-lane-btn" onClick={onAddBuddy}>+ New lane</button>
               </div>
             </div>
+            </StationSubbar>
             {view && overviewTab === "overview" && (
               <>
                 <section className="boring-project-desk" aria-labelledby="boring-project-desk-heading" data-testid="boring-project-trinity">
@@ -1945,15 +1956,16 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
             )}
             {overviewTab === "inbox" && view && <IdeaInbox team={view.team} view={view} onOpenLane={onOpenPin} />}
             {overviewTab === "feed" && view && <TeamFeed team={view.team} />}
+            </>)}
           </div>
         )}
         {!opening && mode === "chat" && (
           <div className={`boring-chat-column${detailsOpen ? " boring-details-open" : ""}`} data-testid="boring-chat-column">
-            {panes.split && !dormantSlot ? splitPanes : agent ? <AgentDrawer key={agent.id} agent={agent} onClose={() => setMode("project")} onSuccessor={(profileName, draft) => onSuccessor(agent.id, profileName, draft)} active pinDecisions /> : panelPin ? (
+            {mockPage(`Chat: ${laneLabel ?? view?.team.name ?? "agent"}`, "chat-mock-frame", panes.split && !dormantSlot ? splitPanes : agent ? <AgentDrawer key={agent.id} agent={agent} onClose={() => setMode("project")} onSuccessor={(profileName, draft) => onSuccessor(agent.id, profileName, draft)} active pinDecisions /> : panelPin ? (
               // idea-468: a lane (or the Desk) with only workers has no agent to host the drawer, but its Workers fold must still open the panel.
               // The panel matches workers/feed by the REAL lane id (Bugs and the hub use sentinel selection ids), hence panelPin.lane.id.
               <div data-testid="boring-lane-no-agent" style={{ flex: "1 1 0", minHeight: 0, display: "flex", flexDirection: "column" }}><div className="boring-agent-header" data-testid="boring-lane-no-agent-head"><span><strong>{laneLabel ?? "Lane"}</strong><span className="muted"> · {emptyKind === "overlord" || emptyKind === "riffbot" ? "no Overlord or RiffBot running" : currentPin && isLive(currentPin.lead) ? `Lead ${leadStatus === "running" ? "working" : "idle"} · no Brainstorm` : currentPin && isLive(currentPin.brainstorm) ? "Brainstorm ready · no Lead" : "no Lead or Brainstorm running"}</span></span></div><div className="drawer-shell"><div style={{ flex: "1 1 0", minWidth: 0, display: "flex" }}>{emptyCard()}</div><TimelineErrorBoundary fallbackLabel="context panel"><BoringContextPanel key={panelPin.lane.id} entries={[]} teamId={activeTeamId} laneId={panelPin.lane.id} noAgentAction={noAgentAction()} /></TimelineErrorBoundary></div></div>
-            ) : emptyCard()}
+            ) : emptyCard(), chatControls)}
           </div>
         )}
         </>)}

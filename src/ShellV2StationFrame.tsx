@@ -102,7 +102,7 @@ function useStationFrameState() {
 /** Shared final-mock window chrome (.mock-win + .mock-ramp + optional 34px .shell-v2-station-subbar)
  *  for top-level views outside ShellV2StationFrame (such as Home). Children use useStationMockFrame,
  *  useStationFrameTitle, and StationSubbar just like stations. */
-export function MockWindowFrame({ title, testId, className, heading, headingTestId, headingTabIndex, headingRef, children }: {
+export function MockWindowFrame({ title, testId, className, heading, headingTestId, headingTabIndex, headingRef, actions, children }: {
   title: string;
   testId?: string;
   className?: string;
@@ -110,6 +110,8 @@ export function MockWindowFrame({ title, testId, className, heading, headingTest
   headingTestId?: string;
   headingTabIndex?: number;
   headingRef?: Ref<HTMLHeadingElement>;
+  /** Page controls drawn inside the title bar (Chat), so the page needs no second row for them. */
+  actions?: ReactNode;
   children: ReactNode;
 }) {
   const { titleOverrides, setSubbarSlot, subbarCount, frameApi } = useStationFrameState();
@@ -124,6 +126,7 @@ export function MockWindowFrame({ title, testId, className, heading, headingTest
         {heading
           ? <h1 ref={headingRef} tabIndex={headingTabIndex} data-testid={headingTestId} className="mock-px shell-v2-station-ramp-title">{activeRampTitle}</h1>
           : <span className="mock-px shell-v2-station-ramp-title">{activeRampTitle}</span>}
+        {actions}
         <span className="mock-win-btns" aria-hidden="true">
           <span className="mock-win-btn-min" />
           <span className="mock-win-btn-max" />

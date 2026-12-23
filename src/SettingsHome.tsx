@@ -471,7 +471,7 @@ function ShellModeToggle() {
     <div className="settings-row" data-setting-id="shell-mode">
       <div className="settings-row-text">
         <div className="settings-row-label">Shell frame</div>
-        <div className="muted small">Switch between Shell v2 and Classic. Same data and routes.</div>
+        <div className="muted small">Switch the old look between Shell v2 and Classic. The new look has its own single top bar, so this has no effect there.</div>
       </div>
       <div className="settings-row-control" data-testid="settings-shell-toggle" role="group" aria-label="Shell frame" style={{ display: "flex", gap: 6 }}>
         <button type="button" className={`btn small ${shell === "classic" ? "on" : "ghost"}`} aria-pressed={shell === "classic"} data-testid="settings-shell-back-classic" onClick={() => writeShell("classic")}>

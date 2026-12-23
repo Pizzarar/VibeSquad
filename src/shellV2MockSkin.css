@@ -641,11 +641,6 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel[data-mo
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-win > .shell-v2-station-body {
   background: transparent;
 }
-/* Even if chat mode is active underneath, never show the chat header above an open station panel. */
-html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"] > .boring-main:has(> .shell-v2-workspace > .shell-v2-station-panel:not([hidden])) > .boring-topbar {
-  display: none;
-}
-
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar {
   box-sizing: border-box;
   display: flex;
@@ -1407,4 +1402,236 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-exposure .expose
   html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2-keep-detail {
     display: none;
   }
+}
+
+/* One bar everywhere: Project, Usage, Return and Chat share the station window frame; Chat's switches sit in its title bar. */
+html[data-vibe="boring"][data-skin="final-mock"] .boring-dashboard-wrap:has(> .page-mock-frame) {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  background: transparent;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .boring-chat-column:has(> .page-mock-frame) {
+  max-width: none;
+  margin: 0;
+  background: transparent;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-win.page-mock-frame {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .page-mock-frame > .shell-v2-station-body {
+  --wrap-pt: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+  padding: 16px;
+  overflow: auto;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .page-mock-frame:is(.chat-mock-frame, .usage-mock-frame) > .shell-v2-station-body {
+  --wrap-pt: 0px;
+  gap: 0;
+  padding: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .chat-mock-frame > .shell-v2-station-body {
+  overflow: hidden;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .project-mock-frame .boring-overview-bar {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  flex-wrap: nowrap;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .project-mock-frame .boring-overview-tabs {
+  align-self: center;
+  padding: 0;
+  gap: 2px;
+  border-radius: 0;
+  background: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .project-mock-frame .boring-overview-actions {
+  flex-wrap: nowrap;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .project-mock-frame .boring-overview-bar button {
+  min-height: 26px;
+  padding: 2px 8px;
+  border-radius: 0;
+  font-size: 13px;
+  white-space: nowrap;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-chat-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-inline-start: auto;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-chat-controls + .mock-win-btns {
+  margin-inline-start: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-chat-controls :is(.boring-topbar-lead, .boring-topbar-switcher, .boring-topbar-actions) {
+  display: flex;
+  align-items: center;
+  align-self: center;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  overflow: visible;
+  border-radius: 0;
+  background: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-chat-controls .boring-topbar-lead {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-chat-controls button {
+  min-height: 22px;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 0;
+  background: var(--panel) !important;
+  color: var(--text) !important;
+  box-shadow: none;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 22px;
+  white-space: nowrap;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-chat-controls button:is(.on, [aria-pressed="true"], [aria-expanded="true"]) {
+  background: var(--mock-ink) !important;
+  color: var(--text) !important;
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-theme="light"] .shell-v2-chat-controls button:is(.on, [aria-pressed="true"], [aria-expanded="true"]) {
+  color: #fff !important;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-chat-controls button:hover:not(:disabled) {
+  background: var(--panel-hi) !important;
+  color: var(--text) !important;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-chat-controls button:disabled {
+  color: var(--muted) !important;
+  opacity: 1;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-chat-controls button:focus-visible {
+  outline: 2px solid var(--mock-ink);
+  outline-offset: 1px;
+}
+
+/* Warnings are chips in the top bar; their full text and buttons open in a panel under it. */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-notice-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-frame .shell-v2-mock-exposure button.shell-v2-exposure-open {
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar button.shell-v2-notice-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  min-height: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 0;
+  background: var(--amber);
+  color: var(--mock-ink);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+}
+html[data-vibe="boring"][data-skin="final-mock"] :is(button.shell-v2-notice-chip, .shell-v2-exposure-open, .shell-v2-notice-panel button):focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-notice-panel {
+  position: fixed;
+  inset: 54px 8px auto auto;
+  box-sizing: border-box;
+  width: min(440px, calc(100vw - 16px));
+  max-height: calc(100vh - 70px);
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.45;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-notice-list,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-notice-list .quota-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-notice-list :is(.daemon-status-pill, .read-only-banner, .config-warning-banner, .quota-alert, .stale-build-banner, .update-available-banner, .boring-asleep-bar) {
+  position: static;
+  transform: none;
+  display: flex !important;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start !important;
+  gap: 8px !important;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 8px 10px !important;
+  border: 0;
+  border-inline-start: 4px solid var(--amber);
+  border-radius: 0;
+  background: var(--panel-hi) !important;
+  color: var(--text) !important;
+  font-size: 14px;
+  font-weight: 500 !important;
+  text-align: start !important;
+  text-shadow: none;
+  white-space: normal;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-notice-list :is(.quota-alert, .stale-build-banner, .update-available-banner, .boring-asleep-bar) > span {
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow: visible;
+  white-space: normal;
+}
+html[data-vibe="boring"][data-skin="final-mock"] :is(.shell-v2-notice-list :is(.quota-alert, .stale-build-banner, .update-available-banner, .boring-asleep-bar) button, .shell-v2-notice-panel button.shell-v2-notice-close) {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px 10px !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 0;
+  background: var(--panel) !important;
+  color: var(--text) !important;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-notice-panel button.shell-v2-notice-close {
+  display: block;
+  height: auto;
+  margin: 10px 0 0 auto;
+  line-height: 1.4;
 }
