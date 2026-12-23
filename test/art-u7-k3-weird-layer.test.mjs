@@ -9,7 +9,7 @@ const dir = "public/ui/shell-v2/";
 const mascots = JSON.parse(read(`${dir}mascots.json`));
 const chrome = JSON.parse(read(`${dir}chrome.json`));
 const css = read("src/shellV2Weird.css");
-const logic = read("src/shellV2Weird.ts");
+const logic = read("src/shellV2WeirdAssets.ts");
 
 const leafFiles = o => o && typeof o === "object" ? Object.entries(o).flatMap(([k, v]) => (k === "file" || k === "file2x") && typeof v === "string" ? [v] : leafFiles(v)) : [];
 
@@ -19,7 +19,7 @@ test("every asset named by mascots.json and chrome.json exists", () => {
   for (const f of files) assert.ok(existsSync(new URL(`../${dir}${f}`, import.meta.url)), f);
 });
 
-test("mascot roles, states and forehead offsets in shellV2Weird.ts match mascots.json", () => {
+test("mascot roles, states and forehead offsets in shellV2WeirdAssets.ts match mascots.json", () => {
   for (const r of mascots.roles) {
     assert.match(logic, new RegExp(`"${r.id}"`), r.id);
     const [x, y] = r.forehead;
