@@ -93,7 +93,8 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await restored.evaluate(el => el === document.activeElement), true);
 
       await home.getByRole("button", { name: "Approve the checkpoint layout?" }).click();
-      await page.waitForURL("**/?view=decisions&decisionProject=studio");
+      // One Decide routes individual ask clicks through openDecideAt(id) to the unified Decide page.
+      await page.waitForURL("**/?view=decisions");
       await desk.getByText("Approve the checkpoint layout?", { exact: true }).waitFor();
       await page.goBack();
       await tryColumn.getByRole("link", { name: "Controller preview" }).waitFor();
@@ -179,7 +180,7 @@ for (const theme of ["dark", "light"]) {
       const attention = vibe.getByRole("button", { name: /need you in VibeSquad/ });
       await attention.click();
       await page.waitForURL(url => url.searchParams.get("view") === "decisions");
-      await desk.getByTestId("boring-needs-you-item").first().waitFor();
+      await desk.locator('[data-testid="boring-decision-feed"] article.boring-decision-card').first().waitFor();
       await page.goBack();
       await deskLane.click();
       await page.waitForURL(url => url.searchParams.get("agent")?.startsWith("demo-"));
