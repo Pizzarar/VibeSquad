@@ -537,7 +537,7 @@ function CapPanel({ projectId, projectName, onClose }: { projectId: string; proj
     >
       <div className="usage-mock-cap-head">
         <h2 id={titleId} className="mock-px usage-mock-sec-title">Spending cap for {projectName}</h2>
-        <button ref={closeRef} type="button" className="mock-t usage-mock-cap-close" data-testid="usage-mock-cap-close" disabled={busy} onClick={onClose}>Close</button>
+        <button ref={closeRef} type="button" className="mock-t" data-testid="usage-mock-cap-close" disabled={busy} onClick={onClose}>Close</button>
       </div>
       {reading ? (
         <p className="usage-mock-cap-line" data-testid="usage-mock-cap-current">
@@ -619,7 +619,7 @@ function CostBarsSection({ title, note, footnote, totalUsd, rows, emptyText, tes
 }) {
   const maxUsd = rows.reduce((m, r) => Math.max(m, r.usd), 0);
   return (
-    <section className="usage-mock-cost-section" data-testid={testId}>
+    <section data-testid={testId}>
       <div className="usage-mock-sec-head">
         <h2 className="mock-px usage-mock-sec-title">{title}</h2>
         <span className="usage-mock-sec-note" data-testid={`${testId}-period`}>{note}</span>
@@ -880,7 +880,7 @@ export function UsageMockView({
           </div>
 
           <div className="usage-mock-grid">
-            <section className="usage-mock-limits" data-testid="usage-mock-limits">
+            <section data-testid="usage-mock-limits">
               <div className="usage-mock-sec-head">
                 <h2 className="mock-px usage-mock-sec-title">Limits</h2>
                 <span className="mock-rule" aria-hidden="true" />
