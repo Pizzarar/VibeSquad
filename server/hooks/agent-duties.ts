@@ -4970,7 +4970,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             waived = verdict.mode === "waived";
             if (needsIndependent && !(waived && waiver)) throw new Error("Tier A requires an independent reviewer");
-            const scope = reviewWriter.scope?.includes("range") ? "range" : reviewWriter.scope || "branch";
+            const scopeParts = String(reviewWriter.scope ?? "").split("+").filter(Boolean);
+            const scope = scopeParts.length && scopeParts.every((p) => p === "range") ? "range" : reviewWriter.scope || "branch";
             const info = {
               family: finalFam,
               reviewer: verdict.reviewer,

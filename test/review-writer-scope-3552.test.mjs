@@ -637,3 +637,64 @@ test("L2: requestedRange strips newlines/control chars and promise scope note ca
   const metrics = formatPromiseScopeMetrics(longCtx, ["claude", "gemini"]);
   for (const m of metrics) assert.ok(!/[\x00-\x1f\x7f]/.test(m.text), `control char in metric: ${JSON.stringify(m.text)}`);
 }));
+
+test("L3: cross-line scope maps range-failed as scope=range-failed, not scope=range", withTempRepo(async ({ vsHome, runnerHome, repo }) => {
+  commitWithTime(repo, "a.txt", "1\n", T0 + 2 * MIN);
+  writeLog(runnerHome, "rn-claude1", repo, T0, T0 + 5 * MIN, [T0 + 1 * MIN]);
+  const agents = [makeRun("rn-claude1", "claude", "claude-opus-5-5", repo)];
+
+  const before = new Map();
+  const on = new Map();
+  const server = {
+    before: (name, fn) => { before.set(name, fn); return () => before.delete(name); },
+    on: (name, fn) => { on.set(name, fn); return () => on.delete(name); },
+  };
+  const stop = createPlugin({
+    usageProviders: () => [
+      { id: "antigravity-cli", status: "exhausted", usedPct: 100 },
+      { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 },
+      { id: "codex", status: "exhausted", usedPct: 100 },
+      { id: "grok-sub", status: "exhausted", usedPct: 100 },
+    ],
+    cappedProviders: {
+      "antigravity-cli": { capped: true, reason: "cli cap" },
+      [OPENCODE_GO_POOL]: { capped: true, reason: "cli cap" },
+      codex: { capped: true, reason: "cli cap", resetsAt: "2026-12-26T21:57:00.000Z" },
+      "grok-sub": { capped: true, reason: "cli cap" },
+    },
+    log: () => {},
+  })(server);
+  try {
+    const paseo = {
+      agents: {
+        list: async () => ({ entries: agents.map((agent) => ({ agent })) }),
+        ref: () => ({ send: async () => {}, setLabels: async () => {}, archive: async () => {} }),
+        get: async () => null,
+        setLabels: async () => {},
+      },
+    };
+    try {
+      await on.get("agent.created")?.({ agent: { id: "rn-attach", labels: {}, cwd: "/tmp/none" } }, { paseo });
+    } catch {
+      // Attach client only.
+    }
+    const req = {
+      config: { title: "RevSelf", cwd: repo, provider: "claude", model: "claude-sonnet-5-5" },
+      prompt: "review",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker", profile: "Review", "review-base": "no-such-ref-3552" },
+    };
+    const out = await inspectSpawn(routingFixture(before.get("agent.create")), req);
+    const crossLabel = String(out.labels?.["vs.claude-cross"] ?? "");
+    assert.ok(crossLabel.includes("scope=range-failed"), `expected scope=range-failed in label: ${crossLabel}`);
+    assert.ok(!/scope=range(?:\s|$)/.test(crossLabel), `must not collapse range-failed to scope=range: ${crossLabel}`);
+
+    const logFile = join(vsHome, "teams", "vibesquad", "log.jsonl");
+    const metrics = readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).text);
+    assert.ok(
+      metrics.some((m) => m.includes("review-writer: claude-cross") && m.includes("scope=range-failed")),
+      `expected scope=range-failed in claude-cross metric:\n${metrics.join("\n")}`,
+    );
+  } finally {
+    stop?.();
+  }
+}));
