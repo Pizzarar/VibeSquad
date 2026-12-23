@@ -820,7 +820,9 @@ test("B6: dock parity, project stations, and removed Cards and Map modes", () =>
   assert.match(ade, /boring-global-search-btn[\s\S]*openOverlay\("search"\)/);
   assert.match(ade, /boring-shortcuts-btn[\s\S]*openOverlay\("shortcuts"\)/);
   assert.match(ade, /active pinDecisions \/>/);
-  assert.match(ade, /\{mockSingleBar \? bannerItems\.filter\(banner => banner !== exposure\) : banners\}/);
+  // New look: banners go to the top bar's notices chip and nowhere else; every other look keeps the full banner rows.
+  assert.match(ade, /notices=\{mockSingleBar \? <>\{bannerItems\.filter\(banner => banner !== exposure\)\}\{asleepBar\}<\/> : undefined\}/);
+  assert.match(ade, /\{!mockSingleBar && banners\}/);
   assert.match(app, /banners=\{topBanners\}/);
   assert.match(app, /\{topBanners\}/);
   // B6b

@@ -200,6 +200,52 @@ test("dismissing the last notice closes the panel and keeps keyboard focus on th
   });
 });
 
+test("menus and scrolling still work inside the new page windows", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: routes(), url: baseUrl + "/?demo=1&riff=1&team=vibesquad", initScript: init({ shell: "v2" }), defaultTimeout: 10_000,
+      contextOptions: { viewport: { width: 1280, height: 720 }, colorScheme: "dark" },
+    });
+    await page.getByTestId("shell-v2-mock-more-trigger").click();
+    await page.getByTestId("shell-v2-mock-overview").click();
+    const project = page.locator(".project-mock-frame");
+    await project.getByRole("button", { name: /^Direction/ }).or(project.locator("summary", { hasText: "Direction" })).first().click();
+    await page.waitForTimeout(150);
+    // Every visible control of whatever opened must be the thing a click there would hit, not cut off by the window.
+    const menu = await page.evaluate(() => {
+      const items = [...document.querySelectorAll(".project-mock-frame .shell-v2-station-subbar :is([role='menu'], [role='dialog'], [popover], details[open] > :not(summary), .boring-direction-menu, .boring-direction-popover) :is(button, textarea, input)")].filter(el => el.checkVisibility());
+      return { count: items.length, cut: items.filter(el => {
+        const box = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        return !hit || !(el === hit || el.contains(hit));
+      }).map(el => el.textContent) };
+    });
+    assert.ok(menu.count > 0, "the Direction menu opened");
+    assert.deepEqual(menu.cut, [], "no Direction control is cut off or covered");
+    await page.keyboard.press("Escape");
+
+    const scrolls = async (selector, label) => {
+      const moved = await page.locator(selector).first().evaluate(root => [root, ...root.querySelectorAll("*")].some(el => {
+        if (el.scrollHeight - el.clientHeight < 40 || !/auto|scroll/.test(getComputedStyle(el).overflowY)) return false;
+        const before = el.scrollTop;
+        el.scrollTop = before > 20 ? 0 : 9999;
+        return el.scrollTop !== before;
+      }));
+      assert.equal(moved, true, `${label} scrolls inside its window`);
+    };
+    await scrolls(".project-mock-frame", "Project");
+    await page.goto(baseUrl + LANE_CHAT);
+    await page.locator(".chat-mock-frame").waitFor();
+    await page.waitForTimeout(300);
+    await scrolls(".chat-mock-frame", "Chat");
+    await page.setViewportSize({ width: 1280, height: 360 });
+    await page.goto(baseUrl + "/?demo=1&riff=1&focus=usage");
+    await page.locator(".usage-mock-frame").waitFor();
+    await page.waitForTimeout(300);
+    await scrolls(".usage-mock-frame", "Usage");
+  });
+});
+
 test("screenshots: every banner on, dark, light, plain and narrow", { skip: skip || (process.env.VS_TEST_BAR_SHOTS ? false : "set VS_TEST_BAR_SHOTS to save pictures") }, async t => {
   mkdirSync(shotsDir, { recursive: true });
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 240_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
