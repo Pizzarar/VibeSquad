@@ -129,8 +129,138 @@ export function FeatureDetailView({
     prefillOverlordChat(overlord.id, model.askContext);
   };
 
-  const hasLeft = !!model.planText;
-  const hasRight = model.workers.length > 0 || model.events.length > 0 || !!model.spend || !!model.touches;
+  const planSection = model.planText ? (
+    <section key="plan" className="fd-section" aria-labelledby="fd-sec-plan" data-testid="fd-plan">
+      <div className="fd-sec-head">
+        <h2 id="fd-sec-plan" className="mock-px">The plan</h2>
+        <span className="mock-rule" aria-hidden="true" />
+      </div>
+      <p className="fd-prose">{model.planText}</p>
+    </section>
+  ) : null;
+
+  const onItSection = model.workers.length > 0 ? (
+    <section key="on-it" className="fd-section" aria-labelledby="fd-sec-onit" data-testid="fd-on-it">
+      <div className="fd-sec-head">
+        <h2 id="fd-sec-onit" className="mock-px">On it now</h2>
+        <span className="mock-rule" aria-hidden="true" />
+      </div>
+      <ul className="fd-workers">
+        {model.workers.map(w => (
+          <li key={w.id} className="fd-worker">
+            <img
+              className="fd-mascot"
+              data-frozen={w.frozen || undefined}
+              src={mascotSrcFor(w.role, light)}
+              alt=""
+              width={48}
+              height={48}
+            />
+            <div className="fd-worker-meta">
+              {onOpenAgent ? (
+                <button type="button" className="fd-worker-name" onClick={() => onOpenAgent(w.id)}>
+                  {w.label}
+                </button>
+              ) : (
+                <strong className="fd-worker-name">{w.label}</strong>
+              )}
+              <span className="fd-worker-activity">{w.activity}</span>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </section>
+  ) : null;
+
+  const soFarSection = model.events.length > 0 ? (
+    <section key="so-far" className="fd-section" aria-labelledby="fd-sec-sofar" data-testid="fd-so-far">
+      <div className="fd-sec-head">
+        <h2 id="fd-sec-sofar" className="mock-px">So far</h2>
+        <span className="mock-rule" aria-hidden="true" />
+      </div>
+      <ol className="fd-events">
+        {model.events.map((ev, i) => (
+          <li key={`${ev.ts}-${i}`} className="fd-event">
+            <time dateTime={new Date(ev.ts).toISOString()}>{ev.timeLabel}</time>
+            <span>{ev.text}</span>
+          </li>
+        ))}
+      </ol>
+    </section>
+  ) : null;
+
+  const costSection = model.spend ? (
+    <section key="cost" className="fd-section" aria-labelledby="fd-sec-cost" data-testid="fd-cost">
+      <div className="fd-sec-head">
+        <h2 id="fd-sec-cost" className="mock-px">Cost so far</h2>
+        <span className="mock-rule" aria-hidden="true" />
+        <strong className="fd-cost-val" data-testid="fd-cost-val">
+          {model.spend.usdLabel ?? model.spend.tokensLabel}
+        </strong>
+      </div>
+      {model.spend.usdLabel && model.spend.tokensLabel && (
+        <p className="fd-cost-note">{model.spend.tokensLabel} tokens</p>
+      )}
+    </section>
+  ) : null;
+
+  const touchesSection = model.touches ? (
+    <section key="touches" className="fd-section" aria-labelledby="fd-sec-touches" data-testid="fd-touches">
+      <div className="fd-sec-head">
+        <h2 id="fd-sec-touches" className="mock-px">What it touches</h2>
+        <span className="mock-rule" aria-hidden="true" />
+      </div>
+      <dl className="fd-touches-dl">
+        {model.touches.lanes.length > 0 && (
+          <>
+            <dt>Lanes</dt>
+            <dd>{model.touches.lanes.join(", ")}</dd>
+          </>
+        )}
+        {model.touches.waitsFor.length > 0 && (
+          <>
+            <dt>Waits for</dt>
+            <dd>{model.touches.waitsFor.join(", ")}</dd>
+          </>
+        )}
+        {model.touches.holdsUp.length > 0 && (
+          <>
+            <dt>Holds up</dt>
+            <dd>{model.touches.holdsUp.join(", ")}</dd>
+          </>
+        )}
+      </dl>
+    </section>
+  ) : null;
+
+  const leftSections = [];
+  const rightSections = [];
+  if (planSection) {
+    leftSections.push(planSection);
+    if (onItSection) rightSections.push(onItSection);
+    if (soFarSection) rightSections.push(soFarSection);
+    if (costSection) rightSections.push(costSection);
+    if (touchesSection) rightSections.push(touchesSection);
+  } else {
+    const rest = [onItSection, soFarSection, costSection, touchesSection].filter((s) => s !== null);
+    if (rest.length <= 1) {
+      leftSections.push(...rest);
+    } else if (soFarSection) {
+      leftSections.push(soFarSection);
+      if (onItSection) rightSections.push(onItSection);
+      if (costSection) rightSections.push(costSection);
+      if (touchesSection) rightSections.push(touchesSection);
+      if (rightSections.length === 3 && touchesSection) {
+        leftSections.push(rightSections.pop()!);
+      }
+    } else {
+      const mid = Math.ceil(rest.length / 2);
+      leftSections.push(...rest.slice(0, mid));
+      rightSections.push(...rest.slice(mid));
+    }
+  }
+  const hasLeft = leftSections.length > 0;
+  const hasRight = rightSections.length > 0;
   const loading = scheduler.loading && !scheduler.status;
   const rampTitle = model.found ? `Feature: ${model.title}` : `Feature${projectName ? `: ${projectName}` : ""}`;
 
@@ -225,116 +355,16 @@ export function FeatureDetailView({
             </div>
 
             {(hasLeft || hasRight) && (
-              <div className={`fd-grid${hasLeft && hasRight ? "" : " fd-grid-single"}`}>
+              <div className={`fd-grid${hasLeft && hasRight ? "" : " fd-grid-single"}`} data-testid="fd-grid">
                 {hasLeft && (
-                  <div className="fd-col-left">
-                    {model.planText && (
-                      <section className="fd-section" aria-labelledby="fd-sec-plan" data-testid="fd-plan">
-                        <div className="fd-sec-head">
-                          <h2 id="fd-sec-plan" className="mock-px">The plan</h2>
-                          <span className="mock-rule" aria-hidden="true" />
-                        </div>
-                        <p className="fd-prose">{model.planText}</p>
-                      </section>
-                    )}
+                  <div className="fd-col-left" data-testid="fd-col-left">
+                    {leftSections}
                   </div>
                 )}
 
                 {hasRight && (
-                  <div className="fd-col-right">
-                    {model.workers.length > 0 && (
-                      <section className="fd-section" aria-labelledby="fd-sec-onit" data-testid="fd-on-it">
-                        <div className="fd-sec-head">
-                          <h2 id="fd-sec-onit" className="mock-px">On it now</h2>
-                          <span className="mock-rule" aria-hidden="true" />
-                        </div>
-                        <ul className="fd-workers">
-                          {model.workers.map(w => (
-                            <li key={w.id} className="fd-worker">
-                              <img
-                                className="fd-mascot"
-                                data-frozen={w.frozen || undefined}
-                                src={mascotSrcFor(w.role, light)}
-                                alt=""
-                                width={48}
-                                height={48}
-                              />
-                              <div className="fd-worker-meta">
-                                {onOpenAgent ? (
-                                  <button type="button" className="fd-worker-name" onClick={() => onOpenAgent(w.id)}>
-                                    {w.label}
-                                  </button>
-                                ) : (
-                                  <strong className="fd-worker-name">{w.label}</strong>
-                                )}
-                                <span className="fd-worker-activity">{w.activity}</span>
-                              </div>
-                            </li>
-                          ))}
-                        </ul>
-                      </section>
-                    )}
-
-                    {model.events.length > 0 && (
-                      <section className="fd-section" aria-labelledby="fd-sec-sofar" data-testid="fd-so-far">
-                        <div className="fd-sec-head">
-                          <h2 id="fd-sec-sofar" className="mock-px">So far</h2>
-                          <span className="mock-rule" aria-hidden="true" />
-                        </div>
-                        <ol className="fd-events">
-                          {model.events.map((ev, i) => (
-                            <li key={`${ev.ts}-${i}`} className="fd-event">
-                              <time dateTime={new Date(ev.ts).toISOString()}>{ev.timeLabel}</time>
-                              <span>{ev.text}</span>
-                            </li>
-                          ))}
-                        </ol>
-                      </section>
-                    )}
-
-                    {model.spend && (
-                      <section className="fd-section" aria-labelledby="fd-sec-cost" data-testid="fd-cost">
-                        <div className="fd-sec-head">
-                          <h2 id="fd-sec-cost" className="mock-px">Cost so far</h2>
-                          <span className="mock-rule" aria-hidden="true" />
-                          <strong className="fd-cost-val" data-testid="fd-cost-val">
-                            {model.spend.usdLabel ?? model.spend.tokensLabel}
-                          </strong>
-                        </div>
-                        {model.spend.usdLabel && model.spend.tokensLabel && (
-                          <p className="fd-cost-note">{model.spend.tokensLabel} tokens</p>
-                        )}
-                      </section>
-                    )}
-
-                    {model.touches && (
-                      <section className="fd-section" aria-labelledby="fd-sec-touches" data-testid="fd-touches">
-                        <div className="fd-sec-head">
-                          <h2 id="fd-sec-touches" className="mock-px">What it touches</h2>
-                          <span className="mock-rule" aria-hidden="true" />
-                        </div>
-                        <dl className="fd-touches-dl">
-                          {model.touches.lanes.length > 0 && (
-                            <>
-                              <dt>Lanes</dt>
-                              <dd>{model.touches.lanes.join(", ")}</dd>
-                            </>
-                          )}
-                          {model.touches.waitsFor.length > 0 && (
-                            <>
-                              <dt>Waits for</dt>
-                              <dd>{model.touches.waitsFor.join(", ")}</dd>
-                            </>
-                          )}
-                          {model.touches.holdsUp.length > 0 && (
-                            <>
-                              <dt>Holds up</dt>
-                              <dd>{model.touches.holdsUp.join(", ")}</dd>
-                            </>
-                          )}
-                        </dl>
-                      </section>
-                    )}
+                  <div className="fd-col-right" data-testid="fd-col-right">
+                    {rightSections}
                   </div>
                 )}
               </div>

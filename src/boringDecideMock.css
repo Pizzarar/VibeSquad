@@ -661,6 +661,13 @@ html[data-skin="final-mock"] .bdd-mock-feature-link:hover {
   color: var(--cyan);
 }
 
+html[data-skin="final-mock"] .bdd-mock-feature-name {
+  align-self: flex-start;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+}
+
 html[data-skin="final-mock"] .bdd-mock-stage-bar {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -690,7 +697,7 @@ html[data-skin="final-mock"] .bdd-mock-stage-label {
 
 /* Already answered + More */
 html[data-skin="final-mock"] .bdd-mock-answered {
-  margin-top: auto;
+  margin-top: 0;
   padding-top: 8px;
   display: flex;
   flex-direction: column;

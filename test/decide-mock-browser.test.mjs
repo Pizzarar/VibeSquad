@@ -155,13 +155,10 @@ function makeFixture(now) {
       pendingPermissions: [
         {
           id: "perm-1",
-          tool: "Bash",
+          name: "Bash",
+          title: "Bash",
           input: { command: "rg --stats" },
-          description: "wants to run rg --stats",
-          options: [
-            { id: "allow", label: "Allow", behavior: "allow" },
-            { id: "deny", label: "Deny", behavior: "deny" },
-          ],
+          timestamp: iso(m(5)),
         },
       ],
       labels: { team: "proj-a", lane: "ui", role: "worker" },
@@ -170,7 +167,8 @@ function makeFixture(now) {
       id: "ag-err",
       title: "Review: retry",
       status: "error",
-      lastError: "Connection reset during review",
+      lastError: "error: EOF, Post cloudcode-pa.googleapis.com",
+      attentionTimestamp: iso(m(2)),
       cwd: "/workspace/beta",
       updatedAt: iso(m(2)),
       labels: { team: "proj-b", lane: "panel", role: "worker" },
@@ -205,21 +203,40 @@ function makeFixture(now) {
       {
         teamId: "proj-a",
         laneId: "ui",
+        authorizationState: "none",
         proposal: {
           id: "prop-1",
           title: "Compact Timeline Cards",
           summary: "Smaller feature cards on Timeline.",
-          estimatedUsd: 4,
-          state: "open",
-          promised: true,
+          status: "open",
+          revision: 1,
+          promise: {
+            kind: "explore",
+            curiosity: "Smaller feature cards on Timeline.",
+            spendingLimit: { maxUsd: 4 },
+          },
         },
       },
     ],
   };
 
   const logsProjA = [
-    { id: "log-1", ts: m(12), kind: "decision", text: "Turn on automatic cleanup? -> Leave it off", lane: "ui" },
-    { id: "log-2", ts: m(34), kind: "decision", text: "Show compact badge count? -> Yes, show count", lane: "ui" },
+    {
+      ts: iso(m(12)),
+      type: "you",
+      agent: "owner",
+      lane: "ui",
+      refs: ["decision:old-1"],
+      text: 'Decision Desk: Leave it off re "Turn on automatic cleanup?"',
+    },
+    {
+      ts: iso(m(34)),
+      type: "you",
+      agent: "owner",
+      lane: "ui",
+      refs: ["decision:old-2"],
+      text: 'Decision Desk: Yes, show a count re "Remove the questions block above chat?"',
+    },
   ];
 
   return { teams, decisions, agents, schedulerStatus, proposals, logsProjA };
@@ -300,8 +317,13 @@ async function openDecideSession(t, { theme = "dark", skin = true, plain = false
       routeHandlers: [
         ["**/api/teams", (route) => route.fulfill({ json: fx.teams })],
         ["**/api/auth/status", (route) => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
-        ["**/__vibesquad/health", (route) => route.fulfill({ json: { localAccess: "owner" } })],
-        ["**/__vibesquad/agents*", (route) => route.fulfill({ json: { agents: fx.agents } })],
+        ["**/__vibesquad/health", (route) => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", (route) => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", (route) => route.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, (route) => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/bugs/hits*", (route) => route.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+        ["**/__vibesquad/leave*", (route) => route.fulfill({ json: { projects: [{ id: "proj-a", keepBuilding: false }] } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, (route) => route.fulfill({ json: { entries: [], hasOlder: false } })],
         ["**/__vibesquad/decisions", (route) => route.fulfill({ json: { items: fx.decisions } })],
         ["**/__vibesquad/decisions/answer", async (route) => {
           const payload = route.request().postDataJSON();
@@ -312,14 +334,20 @@ async function openDecideSession(t, { theme = "dark", skin = true, plain = false
         ["**/__vibesquad/proposals/find*", (route) => {
           const u = new URL(route.request().url());
           const tid = u.searchParams.get("teamId");
+          const pid = u.searchParams.get("proposalId");
+          if (pid) {
+            const match = fx.proposals.items.find((it) => it.teamId === tid && it.proposal.id === pid);
+            if (!match) return route.fulfill({ status: 404, json: { ok: false, error: "not found" } });
+            return route.fulfill({ json: { ok: true, ...match } });
+          }
           const items = tid === "proj-a" ? fx.proposals.items : [];
           return route.fulfill({ json: { ok: true, items } });
         }],
         ["**/__vibesquad/scheduler/status*", (route) => route.fulfill({ json: fx.schedulerStatus })],
-        ["**/__vibesquad/log*", (route) => {
+        [/\/__vibesquad\/log(?:\?|$)/, (route) => {
           const u = new URL(route.request().url());
           const tid = u.searchParams.get("team") || u.searchParams.get("teamId");
-          return route.fulfill({ json: { ok: true, entries: tid === "proj-a" ? fx.logsProjA : [] } });
+          return route.fulfill({ json: tid === "proj-a" ? fx.logsProjA : [] });
         }],
         ["**/api/agents/*/permissions/*", async (route) => {
           postedPermissions.push({ url: route.request().url(), body: route.request().postDataJSON() });
@@ -336,6 +364,16 @@ async function openDecideSession(t, { theme = "dark", skin = true, plain = false
         localStorage.setItem("vs.prefs", JSON.stringify({ "app.theme": ${JSON.stringify(theme)} }));
         ${skin ? 'localStorage.setItem("vs.skin", "final-mock");' : 'localStorage.removeItem("vs.skin");'}
         ${plain ? 'localStorage.setItem("vs.plain", "1");' : 'localStorage.removeItem("vs.plain");'}
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen && this.onopen();
+              this.onmessage && this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+              this.onmessage && this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(fx.agents)} }) });
+            }, 0);
+          }
+          close() {}
+        };
       `,
     });
     await page.getByTestId("shell-v2-frame").waitFor();
@@ -371,11 +409,42 @@ test("Decide final-mock: layout, lean box, See it, The feature, Go with all N pi
     await page.getByTestId("decide-mock-q-ny-plain-2").click();
     await page.waitForTimeout(100);
     assert.equal(await page.getByTestId("decide-mock-see-it").count(), 0, "See it hidden when no attachment");
+    await page.getByTestId("decide-mock-q-ny-override-4").click();
+    await page.waitForTimeout(100);
+    assert.equal(await page.getByTestId("decide-mock-see-it").count(), 0, "See it hidden when no attachment");
     assert.equal(await page.getByTestId("decide-mock-feature").count(), 0, "The feature hidden when no scheduler match");
 
     // Back to primary attached card for screenshot
     await page.getByTestId("decide-mock-q-ny-att-1").click();
     await page.waitForTimeout(200);
+
+    // 3b. All three sections populated from real shapes (Agents waiting, Proposals, Already answered)
+    const agentsGroup = page.getByTestId("decide-mock-agents-waiting");
+    await agentsGroup.waitFor();
+    const agentsText = await agentsGroup.innerText();
+    assert.match(agentsText, /Audit: token scout/);
+    assert.match(agentsText, /Bash: rg --stats/);
+    assert.match(agentsText, /Review: retry/);
+    assert.equal(await page.getByTestId("decide-mock-allow-ag-perm").count(), 1, "inline Allow button visible");
+    assert.equal(await page.getByTestId("decide-mock-deny-ag-perm").count(), 1, "inline Deny button visible");
+
+    const proposalsGroup = page.getByTestId("decide-mock-proposals-group");
+    await proposalsGroup.waitFor();
+    assert.match(await proposalsGroup.innerText(), /Proposals\s*1/);
+
+    const answeredSection = page.getByTestId("decide-mock-answered");
+    await answeredSection.waitFor();
+    await answeredSection.getByTestId("boring-recent-done-item").first().waitFor();
+    const answeredText = await answeredSection.innerText();
+    assert.match(answeredText, /Turn on automatic cleanup\?/);
+    assert.match(answeredText, /Remove the questions block above chat\?/);
+
+    // Already answered follows the question directly (no giant bottom-push gap)
+    const cardBox = await page.getByTestId("boring-decision-card-ny-att-1").boundingBox();
+    const answeredBox = await answeredSection.boundingBox();
+    assert.ok(cardBox && answeredBox, "focus card and answered section must have layout boxes");
+    const verticalGap = answeredBox.y - (cardBox.y + cardBox.height);
+    assert.ok(verticalGap >= 0 && verticalGap < 64, `expected compact gap above Already answered, got ${verticalGap}px`);
 
     // 4. "Go with all N picks" covers ONLY eligible lean questions (ny-att-1 and ny-plain-2; NOT bare-letter ny-bare-3, NOT override ny-override-4, NOT action ny-action-5, NOT offscreen ny-offscreen-6, NOT permissions)
     const goAllBtn = page.getByTestId("decide-mock-go-all-picks");
@@ -414,13 +483,27 @@ test("Decide final-mock: layout, lean box, See it, The feature, Go with all N pi
     const sentIds = postedAnswers[0].answers.map((a) => a.id).sort();
     assert.deepEqual(sentIds, ["ny-att-1", "ny-plain-2"], "only eligible lean questions sent");
 
-    // 8. Inline permission Allow calls mocked permission endpoint
+    // 8. Inline permission Allow/Deny wired through answerPermissionRow -> respondToPermission.
+    // In non-DEMO runner-only backend, PermissionCard.respondToPermission rejects honestly (no server /permissions POST endpoint).
     const allowBtn = page.getByTestId("decide-mock-allow-ag-perm");
-    if (await allowBtn.count()) {
-      await allowBtn.click();
-      await page.waitForTimeout(200);
-      assert.ok(postedPermissions.length >= 1, "permission endpoint invoked on Allow");
-    }
+    assert.equal(await allowBtn.count(), 1, "inline Allow must be rendered");
+    await allowBtn.click();
+    const permErr = page.getByTestId("decide-mock-perm-error");
+    await permErr.waitFor({ timeout: 5_000 });
+    assert.match(await permErr.innerText(), /no permission prompt to answer for ag-perm/);
+
+    // 9. Proposals row opens Proposals waiting card
+    await page.getByTestId("decide-mock-proposals-btn").click();
+    const propWaiting = page.getByTestId("boring-proposals-waiting");
+    await propWaiting.waitFor();
+    assert.match(await propWaiting.innerText(), /Compact Timeline Cards/);
+
+    // 10. "The feature" link opens the Feature page via openAgent(featureTabId(key))
+    await page.getByTestId("decide-mock-q-ny-att-1").click();
+    await page.getByTestId("decide-mock-feature-link").click();
+    const featureDetail = page.getByTestId("feature-detail");
+    await featureDetail.waitFor({ timeout: 10_000 });
+    assert.equal(await featureDetail.getAttribute("data-feature-key"), "work:w-combat-loop");
   });
 });
 

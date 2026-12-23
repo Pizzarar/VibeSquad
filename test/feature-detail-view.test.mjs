@@ -487,3 +487,169 @@ test("B3 Feature page browser: open from Timeline, Ask Overlord prefill, no fake
     fs.writeFileSync(path.join(SHOTS, "side-by-side-1920.png"), PNG.sync.write(out));
   }
 });
+
+test("B3 Feature page browser: spreads sections across two columns when no plan data", { skip, timeout: 120_000 }, async t => {
+  const fixture = makeFixture();
+  const noPlanWork = fixture.work.map(w => w.workId === "w-layout" ? { ...w, nextAction: "" } : w);
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
+      initScript: `
+        localStorage.setItem("vs.vibePicked","1");
+        localStorage.setItem("vs.shell","v2");
+        localStorage.setItem("vs.firstRunDone","1");
+        localStorage.setItem("vs.theme","dark");
+        localStorage.setItem("vs.skin","final-mock");
+        const __OrigDate = Date; const __fixed = ${DEMO_NOW};
+        class FixedDate extends __OrigDate { constructor(...a) { if (a.length === 0) super(__fixed); else super(...a); } static now() { return __fixed; } }
+        window.Date = FixedDate;
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen && this.onopen();
+              this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+              this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(fixture.agents)} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/fonts/*.woff2", r => {
+          const fname = path.basename(new URL(r.request().url()).pathname);
+          const fpath = path.join(DIST_FONTS_DIR, fname);
+          if (fs.existsSync(fpath)) return r.fulfill({ status: 200, contentType: "font/woff2", body: fs.readFileSync(fpath) });
+          return r.continue();
+        }],
+        ["**/api/teams", r => r.fulfill({ json: { teams: fixture.teams, folders: [] } })],
+        [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
+        ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+        ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => r.fulfill({
+          json: {
+            ok: true,
+            projects: { vibesquad: { waveNumber: 4 } },
+            work: noPlanWork,
+            laneNext: fixture.laneNext,
+            promises: fixture.promises,
+            history: fixture.history,
+          },
+        })],
+        [/\/__vibesquad\/bugs\/hits(?:\?|$)/, r => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+        [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
+        ["**/__vibesquad/proposals/find?*", r => r.fulfill({ json: { ok: true, items: [] } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
+      ],
+      url: baseUrl + "/?team=vibesquad&focus=1&agent=" + encodeURIComponent("feature:work:w-layout"),
+    });
+
+    const detail = page.getByTestId("feature-detail");
+    await detail.waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForTimeout(300);
+
+    assert.equal(await detail.getByTestId("fd-plan").count(), 0, "The plan must be omitted when empty");
+    const gridCls = await detail.getByTestId("fd-grid").getAttribute("class");
+    assert.doesNotMatch(gridCls || "", /fd-grid-single/, "remaining sections must spread over two columns");
+    const leftBox = await detail.getByTestId("fd-col-left").boundingBox();
+    const rightBox = await detail.getByTestId("fd-col-right").boundingBox();
+    assert.ok(leftBox && rightBox, "both columns must render");
+    assert.ok(leftBox.x + leftBox.width <= rightBox.x + 2, "left column sits left of right column");
+
+    if (SHOTS) {
+      fs.mkdirSync(SHOTS, { recursive: true });
+      await page.screenshot({ path: path.join(SHOTS, "feature-no-plan-1920-dark.png") });
+    }
+  });
+});
+
+test("B3 Feature page browser: renders The plan on the left when distinct plan data exists", { skip, timeout: 120_000 }, async t => {
+  const fixture = makeFixture();
+  const withPlanWork = [
+    ...fixture.work.map(w => w.workId === "w-layout" ? { ...w, promiseRef: "prop-layout" } : w),
+    {
+      workId: "w-layout-2",
+      project: "vibesquad",
+      lane: "ui",
+      state: "active",
+      promiseRef: "prop-layout",
+      nextAction: "Follow-up pass to tighten mobile station overflow.",
+      createdAt: iso(DEMO_NOW - 30 * MIN),
+    },
+  ];
+  const withPlanPromises = [{ project: "vibesquad", lane: "ui", proposalId: "prop-layout", title: "Project shell header", workIds: ["w-layout", "w-layout-2"] }];
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
+      initScript: `
+        localStorage.setItem("vs.vibePicked","1");
+        localStorage.setItem("vs.shell","v2");
+        localStorage.setItem("vs.firstRunDone","1");
+        localStorage.setItem("vs.theme","dark");
+        localStorage.setItem("vs.skin","final-mock");
+        const __OrigDate = Date; const __fixed = ${DEMO_NOW};
+        class FixedDate extends __OrigDate { constructor(...a) { if (a.length === 0) super(__fixed); else super(...a); } static now() { return __fixed; } }
+        window.Date = FixedDate;
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen && this.onopen();
+              this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+              this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(fixture.agents)} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/fonts/*.woff2", r => {
+          const fname = path.basename(new URL(r.request().url()).pathname);
+          const fpath = path.join(DIST_FONTS_DIR, fname);
+          if (fs.existsSync(fpath)) return r.fulfill({ status: 200, contentType: "font/woff2", body: fs.readFileSync(fpath) });
+          return r.continue();
+        }],
+        ["**/api/teams", r => r.fulfill({ json: { teams: fixture.teams, folders: [] } })],
+        [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
+        ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+        ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => r.fulfill({
+          json: {
+            ok: true,
+            projects: { vibesquad: { waveNumber: 4 } },
+            work: withPlanWork,
+            laneNext: fixture.laneNext,
+            promises: withPlanPromises,
+            history: fixture.history,
+          },
+        })],
+        [/\/__vibesquad\/bugs\/hits(?:\?|$)/, r => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+        [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
+        ["**/__vibesquad/proposals/find?*", r => r.fulfill({ json: { ok: true, items: [] } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
+      ],
+      url: baseUrl + "/?team=vibesquad&focus=1&agent=" + encodeURIComponent("feature:work:w-layout"),
+    });
+
+    const detail = page.getByTestId("feature-detail");
+    await detail.waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForTimeout(300);
+
+    assert.equal(await detail.getByTestId("fd-plan").count(), 1, "The plan must render when distinct plan text exists");
+    const gridCls = await detail.getByTestId("fd-grid").getAttribute("class");
+    assert.doesNotMatch(gridCls || "", /fd-grid-single/, "plan + right sections use two columns");
+
+    if (SHOTS) {
+      fs.mkdirSync(SHOTS, { recursive: true });
+      await page.screenshot({ path: path.join(SHOTS, "feature-with-plan-1920-dark.png") });
+    }
+  });
+});

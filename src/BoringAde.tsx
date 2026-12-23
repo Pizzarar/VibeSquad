@@ -16,7 +16,7 @@ import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
 import { demoLog, type FeedEntry } from "./demo";
 import { DEMO } from "./demoFlag";
 import { IdeaInbox, refreshInboxCards, useFocusedInboxCard, useInboxCards } from "./IdeaInbox";
-import { clearRightPane, closeTab, collapseSplit, getPanes, openAgent, openAgentInTab, resolveTabKind, setActivePane, toggleSplit, usePanes } from "./panes";
+import { clearRightPane, closeTab, collapseSplit, featureTabId, getPanes, openAgent, openAgentInTab, resolveTabKind, setActivePane, toggleSplit, usePanes } from "./panes";
 import { sendMessage, usePaseo } from "./paseo";
 import { createQuickBugsPin } from "./pinActions";
 import { setBoringLandedGen, setBoringScreenKeys, setBoringShownAgent, spinUpPin } from "./pinFocus";
@@ -1532,6 +1532,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         onOpenLane={(laneId, projectId) => {
           const targetProject = projectId ?? blockedViews[0]?.team.id;
           if (targetProject) openShellLane(targetProject, laneId);
+        }}
+        onOpenFeature={(featureKey, projectId) => {
+          openProjectOverview(projectId);
+          openAgent(featureTabId(featureKey));
         }}
         onOpenNeedsRow={openNeedsYou}
         inWorkspace={workspace} now={now} onOpenAgent={openAgentIn} onOpenProject={id => { onSelectSquad(id); setMode("project"); }} />

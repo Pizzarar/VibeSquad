@@ -2700,6 +2700,7 @@ export function BoringDecisionDesk({
   onOpenAgent,
   onOpenProject,
   onOpenLane,
+  onOpenFeature,
   onOpenNeedsRow,
   undoMs = DECISION_UNDO_MS,
   scope,
@@ -2726,6 +2727,7 @@ export function BoringDecisionDesk({
   onOpenAgent?: (view: TeamView, agentId: string) => void;
   onOpenProject?: (teamId: string) => void;
   onOpenLane?: (laneId: string, projectId?: string) => void;
+  onOpenFeature?: (featureKey: string, projectId: string) => void;
   onOpenNeedsRow?: (row: NeedsYouRow) => void;
   undoMs?: number;
   scope: ReturnType<typeof useDecisionScope>;
@@ -4614,17 +4616,20 @@ export function BoringDecisionDesk({
                     <h3 className="bdd-mock-section-title">The feature</h3>
                     <div className="mock-rule" aria-hidden="true" />
                   </div>
-                  <button
-                    type="button"
-                    className="bdd-mock-feature-link"
-                    onClick={() => {
-                      const targetLane = linkedFeature.laneIds[0];
-                      if (targetLane && onOpenLane) onOpenLane(targetLane, item.squad);
-                      else onOpenProject?.(item.squad);
-                    }}
-                  >
-                    {linkedFeature.name}
-                  </button>
+                  {linkedFeature.key && onOpenFeature ? (
+                    <button
+                      type="button"
+                      className="bdd-mock-feature-link"
+                      data-testid="decide-mock-feature-link"
+                      onClick={() => onOpenFeature(linkedFeature.key, item.squad)}
+                    >
+                      {linkedFeature.name}
+                    </button>
+                  ) : (
+                    <span className="bdd-mock-feature-name" data-testid="decide-mock-feature-name">
+                      {linkedFeature.name}
+                    </span>
+                  )}
                   <div className="bdd-mock-stage-bar" role="progressbar" aria-valuemin={1} aria-valuemax={MOCK_FEATURE_STAGES.length} aria-valuenow={linkedFeature.stageIndex + 1} aria-valuetext={linkedFeature.stageLabel}>
                     {MOCK_FEATURE_STAGES.map((label, idx) => (
                       <span
