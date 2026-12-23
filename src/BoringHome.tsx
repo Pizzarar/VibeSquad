@@ -277,6 +277,7 @@ function HomeMockView({
   }, [projectsMenuOpen]);
 
   const scheduler: SchedulerStatus | null = schedulerFeed.status;
+  const feedUnavailable = schedulerFeed.error && !scheduler;
   const promised = useMemo(() => computePromisedProgress(scheduler), [scheduler]);
   const totalSpend = useMemo(() => computePortfolioSpend(scheduler), [scheduler]);
   const awayEntries = useMemo(() => recentAwayEntries(digest, 5), [digest]);
@@ -360,6 +361,9 @@ function HomeMockView({
           {formatUsd(totalSpend)} spent
         </span>
       )}
+      {feedUnavailable && (
+        <span className="home-mock-toolbar-spend" data-testid="home-mock-spend">Spend unavailable</span>
+      )}
     </div>
   );
 
@@ -401,11 +405,11 @@ function HomeMockView({
           className="home-mock-kpi"
           data-tone="muted"
           data-testid="home-kpi-promised"
-          title={promised.pct !== null ? `${promised.done} of ${promised.total} promised items built` : "No promised work tracked yet"}
+          title={promised.pct !== null ? `${promised.done} of ${promised.total} promised items built` : feedUnavailable ? "Couldn't load promised work" : "No promised work tracked yet"}
         >
           <span className="home-mock-kpi-num">{promised.pct !== null ? `${promised.pct}%` : "—"}</span>
           <span className="home-mock-kpi-label">
-            {promised.pct !== null ? "of promised work built" : "promised work not tracked"}
+            {promised.pct !== null ? "of promised work built" : feedUnavailable ? "promised work unavailable" : "promised work not tracked"}
           </span>
         </div>
       </section>

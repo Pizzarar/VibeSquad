@@ -915,3 +915,26 @@ test("Feature page: a failed load says so and Retry loads it at once", { skip, t
     assert.equal(await page.getByTestId("fd-load-error").count(), 0);
   });
 });
+
+test("Feature page: a device that turns out not to be the owner's stops reading and says unavailable", { skip, timeout: 60_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+    let answerHealth;
+    const role = new Promise(resolve => { answerHealth = resolve; });
+    const { page, hits } = await openFixture(session, {
+      search: FEATURE_SEARCH,
+      health: () => role,
+    });
+    // Until health answers, the page takes this for the owner's device.
+    await page.getByTestId("fd-title").waitFor();
+    answerHealth("read-only");
+    await page.getByTestId("fd-unavailable").waitFor();
+    assert.equal(await page.getByTestId("fd-title").count(), 0);
+    assert.equal(await page.getByTestId("fd-park").count(), 0);
+    await page.waitForTimeout(300);
+    const before = hits.scheduler;
+    assert.ok(before > 0);
+    await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+    await page.waitForTimeout(300);
+    assert.equal(hits.scheduler, before, "no scheduler read after the switch");
+  });
+});
