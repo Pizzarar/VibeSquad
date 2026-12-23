@@ -616,7 +616,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   );
 
   return (
-    <div className="phone-cockpit" ref={cockpitRef} data-testid="phone-cockpit" data-surface={shown} data-vibe={vibe} data-android={isAndroidUserAgent() ? "true" : undefined}>
+    <div className="phone-cockpit" ref={cockpitRef} tabIndex={-1} data-testid="phone-cockpit" data-surface={shown} data-vibe={vibe} data-android={isAndroidUserAgent() ? "true" : undefined}>
       <PhoneUsageView />
       {attention.observers}
       <header className="phone-bar" ref={barRef}>

@@ -2047,11 +2047,13 @@ export function refocusAfterClose(candidates: readonly FocusCandidate[]): void {
     }
   }, 0);
 }
-/** Where focus goes when the last notice or bar message closes: the bar status, else the page's main region. */
+/** Where focus goes when the last notice or bar message closes: the bar status, else the page's main region (or phone cockpit). */
 const pageFallbackFocus = (from: Element | null): FocusCandidate[] => [
   () => document.querySelector<HTMLElement>('[data-testid="boring-decision-bar-status"]'),
   from?.closest<HTMLElement>("main") ?? null,
   () => document.querySelector<HTMLElement>("main"),
+  from?.closest<HTMLElement>('[data-testid="phone-cockpit"]') ?? null,
+  () => document.querySelector<HTMLElement>('[data-testid="phone-cockpit"]'),
 ];
 /**
  * UX Major 2: a new warning (an ask closed while the owner typed in it, or rejected as closed after Send left focus on
@@ -2116,9 +2118,38 @@ export function AnswerNoticeList({ token, className = "boring-decision-notices" 
 export function AnswerNoticeDock() {
   const notices = useAnswerNotices();
   const hosted = useHasNoticeHost();
+  const dockRef = useRef<HTMLElement | null>(null);
+  const [overflows, setOverflows] = useState(false);
+  useEffect(() => {
+    const el = dockRef.current;
+    if (hosted || !el || notices.length <= 1) {
+      setOverflows(false);
+      return;
+    }
+    const measure = () => setOverflows(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+    ro?.observe(el);
+    for (const child of el.children) ro?.observe(child);
+    window.addEventListener("resize", measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [hosted, notices.length]);
   if (hosted || notices.length === 0) return null;
   return (
-    <section className="boring-decision-notice-dock" data-testid="answer-notice-dock" aria-label="Answer notices">
+    <section
+      ref={dockRef}
+      className={`boring-decision-notice-dock${overflows ? " is-scrollable" : ""}`}
+      data-testid="answer-notice-dock"
+      aria-label="Answer notices"
+    >
+      {notices.length > 1 && (
+        <div className="boring-decision-notice-head" data-testid="answer-notice-count">
+          {notices.length} notices{overflows ? " · Scroll for more" : ""}
+        </div>
+      )}
       <AnswerNoticeItems notices={notices} className="boring-decision-notices" testId="answer-notices" />
     </section>
   );
