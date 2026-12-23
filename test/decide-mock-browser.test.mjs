@@ -450,8 +450,8 @@ test("Decide final-mock: layout, lean box, See it, The feature, Go with all N pi
     assert.match(agentsText, /Audit: token scout/);
     assert.match(agentsText, /Bash: rg --stats/);
     assert.match(agentsText, /Review: retry/);
-    assert.equal(await page.getByTestId("decide-mock-allow-ag-perm").count(), 1, "inline Allow button visible");
-    assert.equal(await page.getByTestId("decide-mock-deny-ag-perm").count(), 1, "inline Deny button visible");
+    assert.equal(await page.getByTestId("decide-mock-allow-ag-perm").count(), 0, "no Allow outside demo mode: it could only fail");
+    assert.equal(await page.getByTestId("decide-mock-deny-ag-perm").count(), 0, "no Deny outside demo mode");
 
     const proposalsGroup = page.getByTestId("decide-mock-proposals-group");
     await proposalsGroup.waitFor();
@@ -593,14 +593,11 @@ test("Decide final-mock: layout, lean box, See it, The feature, Go with all N pi
     const sentIds = postedAnswers[0].answers.map((a) => a.id).sort();
     assert.deepEqual(sentIds, ["ny-att-1", "ny-plain-2"], "only eligible lean questions sent");
 
-    // 8. Inline permission Allow/Deny wired through answerPermissionRow -> respondToPermission.
-    // In non-DEMO runner-only backend, PermissionCard.respondToPermission rejects honestly (no server /permissions POST endpoint).
-    const allowBtn = page.getByTestId("decide-mock-allow-ag-perm");
-    assert.equal(await allowBtn.count(), 1, "inline Allow must be rendered");
-    await allowBtn.click();
-    const permErr = page.getByTestId("decide-mock-perm-error");
-    await permErr.waitFor({ timeout: 5_000 });
-    assert.match(await permErr.innerText(), /no permission prompt to answer for ag-perm/);
+    // 8. Outside demo mode nothing can answer a permission prompt from here, so its card offers Open chat only.
+    await page.getByTestId("decide-waiting-in-chat-ag-perm").locator(".bdd-mock-row-main").click();
+    const permCard = page.getByTestId("decide-mock-agent-focus-ag-perm");
+    await permCard.waitFor();
+    assert.deepEqual((await permCard.getByRole("button").allInnerTexts()).map((x) => x.trim()), ["Open chat"]);
 
     // 9. Proposals row opens Proposals waiting card
     await page.getByTestId("decide-mock-proposals-btn").click();
@@ -810,18 +807,16 @@ test("Decide final-mock: every group is reachable at 1920x1040 and no question i
   });
 });
 
-test("Decide final-mock: agent rows keep mark, name and Allow/Deny on one line; Resume confirmation fits", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: agent rows keep mark and name on one line; Resume confirmation fits", { skip, timeout: 120_000 }, async (t) => {
   fs.mkdirSync(SHOTS_DIR, { recursive: true });
   await openDecideSession(t, {}, async ({ page }) => {
-    const row = page.getByTestId("decide-mock-allow-ag-perm").locator("xpath=ancestor::*[@data-row-type='waiting-in-chat']");
+    const row = page.getByTestId("decide-waiting-in-chat-ag-perm");
     const geo = await row.evaluate((el) => {
       const box = (sel) => { const b = el.querySelector(sel).getBoundingClientRect(); return { left: b.left, right: b.right, mid: b.top + b.height / 2 }; };
-      return { h: el.getBoundingClientRect().height, dot: box(".bdd-mock-dot"), body: box(".bdd-mock-q-body"), allow: box(".bdd-mock-q-perm-btn") };
+      return { h: el.getBoundingClientRect().height, dot: box(".bdd-mock-dot"), body: box(".bdd-mock-q-body") };
     });
     assert.ok(geo.dot.right + 8 <= geo.body.left, `mark sits left of the name with a gap (${JSON.stringify(geo)})`);
     assert.ok(Math.abs(geo.dot.mid - geo.body.mid) < 6, `mark is level with the name (${JSON.stringify(geo)})`);
-    assert.ok(Math.abs(geo.allow.mid - geo.body.mid) < 6, "Allow is level with the name");
-    assert.ok(geo.body.right <= geo.allow.left + 1, "the reason never runs under Allow");
     assert.ok(geo.h <= 60, `two-line row, got ${geo.h}px`);
 
     const held = page.locator('[data-testid="decide-held-work"] [data-row-type="held"]').first();

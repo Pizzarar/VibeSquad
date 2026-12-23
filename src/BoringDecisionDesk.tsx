@@ -3724,6 +3724,10 @@ export function BoringDecisionDesk({
     startBatchSend(buildAnswerBatch(eligibleItems, leanDrafts), "", () => setStaged((cur) => ({ ...cur, ...leanDrafts })));
   };
 
+  // Demo only: outside it respondToPermission always refuses (runner agents raise no prompt it could answer), so the row
+  // and its card offer Open chat instead.
+  const canQuickPermit = (row: NeedsYouRow) => DEMO && row.item.kind === "permission" && Boolean(row.item.quickPermission);
+
   const answerPermissionRow = (row: NeedsYouRow, behavior: "allow" | "deny") => {
     if (!canAnswer || permBusyId) return;
     setPermBusyId(row.item.id);
@@ -4745,7 +4749,7 @@ export function BoringDecisionDesk({
           const askId = `attention:${row.item.id}`;
           const mockKey = `agent:${row.item.id}`;
           const mockSelected = useMockLayout && resolvedMockKey === mockKey;
-          const quick = row.item.kind === "permission" && Boolean(row.item.quickPermission);
+          const quick = canQuickPermit(row);
           const busyPerm = permBusyId === row.item.id;
           return (
             <div key={askId} id={`${DECISION_CARD_ID_PREFIX}${askId}`} tabIndex={-1}
@@ -5358,13 +5362,13 @@ export function BoringDecisionDesk({
                   <p className="bdd-mock-decides">{needsYouReason(selectedMockAgent.item)}</p>
                   <div className="mock-rule" aria-hidden="true" />
                   <div className="bdd-mock-lean-actions">
-                    {canAnswer && selectedMockAgent.item.kind === "permission" && selectedMockAgent.item.quickPermission && (
+                    {canAnswer && canQuickPermit(selectedMockAgent) && (
                       <>
                         <button type="button" className="mock-b1" disabled={permBusyId === selectedMockAgent.item.id} onClick={() => answerPermissionRow(selectedMockAgent, "allow")}>Allow</button>
                         <button type="button" className="mock-b2" disabled={permBusyId === selectedMockAgent.item.id} onClick={() => answerPermissionRow(selectedMockAgent, "deny")}>Deny</button>
                       </>
                     )}
-                    <button type="button" className={selectedMockAgent.item.kind === "permission" && selectedMockAgent.item.quickPermission ? "mock-t" : "mock-b1"} onClick={() => (onOpenNeedsRow ? openNeedsYouRow(selectedMockAgent, onOpenNeedsRow) : onOpenAgent?.(selectedMockAgent.view, selectedMockAgent.item.agent.id))}>
+                    <button type="button" className={canAnswer && canQuickPermit(selectedMockAgent) ? "mock-t" : "mock-b1"} onClick={() => (onOpenNeedsRow ? openNeedsYouRow(selectedMockAgent, onOpenNeedsRow) : onOpenAgent?.(selectedMockAgent.view, selectedMockAgent.item.agent.id))}>
                       Open chat
                     </button>
                   </div>
