@@ -1,9 +1,32 @@
 import { useEffect, useState } from "react";
 import { bustUrl, type BustRole } from "../boringBusts";
+import { prefillOverlordChat } from "../prefillOverlordChat";
+import { SKIN_EVENT, SKIN_VALUE } from "../shellV2Logic";
 import { useTheme } from "../useBotFace";
 import "./gallery.css";
 import { StationConceptCard } from "./StationConceptCard";
 import type { StationDescriptor } from "./types";
+
+function isFinalMockActive(): boolean {
+  if (typeof document === "undefined") return false;
+  return document.documentElement?.dataset?.skin === SKIN_VALUE;
+}
+
+function useFinalMockSkin(): boolean {
+  const [on, setOn] = useState(isFinalMockActive);
+  useEffect(() => {
+    const sync = () => setOn(isFinalMockActive());
+    sync();
+    window.addEventListener(SKIN_EVENT, sync);
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
+    return () => {
+      window.removeEventListener(SKIN_EVENT, sync);
+      observer.disconnect();
+    };
+  }, []);
+  return on;
+}
 
 type BustManifestRole = {
   id: string;
@@ -57,6 +80,31 @@ const PALETTES: Record<"Dark" | "Light", readonly [string, string][]> = {
   ],
 };
 
+const MOCK_PALETTES: Record<"dark" | "light", readonly [string, string][]> = {
+  dark: [
+    ["Night", "#140c26"],
+    ["Panel", "#21163d"],
+    ["Plum", "#33255c"],
+    ["Violet", "#9b72e8"],
+    ["Teal", "#4fd6cf"],
+    ["Mint", "#79dfa8"],
+    ["Pink", "#ff68a8"],
+    ["Amber", "#ffc46c"],
+    ["Paper", "#f7f0ff"],
+  ],
+  light: [
+    ["Bg", "#e0d1dc"],
+    ["Panel", "#ebe0e8"],
+    ["Plum", "#d6c2d0"],
+    ["Violet", "#9a7fe0"],
+    ["Teal", "#3fa3a6"],
+    ["Mint", "#2e9462"],
+    ["Pink", "#d63f88"],
+    ["Amber", "#f7bf5c"],
+    ["Ink", "#2b1840"],
+  ],
+};
+
 const ART_RULES = [
   "8 × 8 grid, one agent colour, white and dark for eyes.",
   "The face must read at 16 px on the dark and light themes.",
@@ -97,8 +145,10 @@ function saveRoleDefaults(project: string, defaults: Record<string, boolean>): v
 }
 
 export function GalleryStationBody({ project }: { project: string; screenId?: string; artifactId?: string }) {
+  const skinOn = useFinalMockSkin();
   const [manifest, setManifest] = useState<BustManifest | null>(null);
   const [loadError, setLoadError] = useState(false);
+  const [askNote, setAskNote] = useState<{ text: string; error?: boolean } | null>(null);
   const appTheme = useTheme();
   const [overrideTheme, setOverrideTheme] = useState<"dark" | "light" | null>(null);
   const theme = overrideTheme ?? appTheme;
@@ -140,6 +190,149 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
     setDefaults(next);
     saveRoleDefaults(project, next);
   };
+
+  const askOverlord = () => {
+    const id = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId;
+    if (!id) {
+      setAskNote({ text: "No Overlord chat is open to add this to.", error: true });
+      return;
+    }
+    const label = project ? `Project: ${project}\n` : "";
+    prefillOverlordChat(id, `${label}Station: Gallery\n`);
+    setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
+  };
+
+  if (skinOn) {
+    const swatches = MOCK_PALETTES[theme];
+    return (
+      <div className="sg-root sg-mock-root" data-testid="station-gallery-body">
+        <div className="sg-toolbar sg-mock-toolbar">
+          <div className="sg-mock-toolbar-left">
+            <button type="button" className="mock-t" onClick={askOverlord}>Ask Overlord</button>
+            <div className="sg-mock-themes" role="group" aria-label="Gallery bust theme">
+              {(["dark", "light"] as const).map((option) => (
+                <button
+                  key={option}
+                  type="button"
+                  className="mock-t"
+                  aria-pressed={theme === option}
+                  onClick={() => setOverrideTheme(option)}
+                >
+                  {option === "dark" ? "Dark" : "Light"}
+                </button>
+              ))}
+            </div>
+            {askNote && (
+              <span className="sg-mock-ask-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</span>
+            )}
+          </div>
+          <span className="sg-mock-toolbar-right">Approved art only</span>
+        </div>
+
+        <div className="sg-mock-scroll">
+          <section className="sg-mock-cast-wrap" aria-label="Agent mascot cast">
+            {roles.length === 0 && (
+              <p className="sg-empty sg-mock-empty" role="status">
+                {loadError ? "Could not load the mascot cast." : manifest ? "No mascots in the cast yet." : "Loading mascots…"}
+              </p>
+            )}
+            <div className="sg-mock-cast-grid" role="list" aria-label="Agent mascot cast">
+              {roles.map((role) => {
+                const meta = ROLE_META[role.id];
+                const subtitle = role.note ?? meta?.note ?? role.id;
+                const isDefault = Boolean(defaults[role.id]);
+                const imgSrc = theme === "light"
+                  ? (role.light ?? bustUrl(role.id as BustRole, "light"))
+                  : (role.src ?? bustUrl(role.id as BustRole, "dark"));
+                return (
+                  <article
+                    key={role.id}
+                    className="sg-mock-cast-item"
+                    role="listitem"
+                    data-tag={`Mascot: ${role.label}`}
+                  >
+                    <div className="sg-mock-sprite-box" data-preview-theme={theme}>
+                      <img className="sg-img sg-mock-sprite" src={imgSrc} alt={role.label} width={128} height={128} />
+                    </div>
+                    <strong className="sg-mock-cast-name">{role.label}</strong>
+                    <span className="sg-mock-cast-note">{subtitle}</span>
+                    <button
+                      type="button"
+                      className={`sg-mock-default-btn${isDefault ? " is-default" : ""}`}
+                      aria-pressed={isDefault}
+                      onClick={() => toggleDefault(role)}
+                    >
+                      {isDefault ? "Default (local)" : "Set as role default"}
+                    </button>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+
+          <div className="sg-mock-lower">
+            <section className="sg-mock-section" aria-label="Colours">
+              <h2 className="sg-mock-heading">
+                <span className="mock-px">Colours</span>
+                <span className="mock-rule" aria-hidden="true" />
+              </h2>
+              <div className="sg-mock-swatches" role="list" aria-label={`${theme === "dark" ? "Dark" : "Light"} theme colours`}>
+                {swatches.map(([name, hex]) => (
+                  <div key={`${theme}-${name}`} className="sg-mock-swatch" role="listitem" title={`${name} ${hex}`}>
+                    <span className="sg-mock-swatch-chip" style={{ backgroundColor: hex }} />
+                    <span className="sg-mock-swatch-label">{name}</span>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <section className="sg-mock-section" aria-label="Art rules">
+              <h2 className="sg-mock-heading">
+                <span className="mock-px">Rules</span>
+                <span className="mock-rule" aria-hidden="true" />
+              </h2>
+              <ol className="sg-mock-rules">
+                {ART_RULES.map((rule, index) => (
+                  <li key={index} className="sg-mock-rule-item">
+                    <span className="sg-mock-rule-num">{index + 1}</span>
+                    <span>{rule}</span>
+                  </li>
+                ))}
+              </ol>
+            </section>
+
+            <section className="sg-mock-section sg-mock-tiny-section" aria-label="16px tiny-read preview" data-testid="gallery-tiny-read-preview">
+              <h2 className="sg-mock-heading">
+                <span className="mock-px">Does it still read tiny?</span>
+                <span className="mock-rule" aria-hidden="true" />
+                <span className="sg-mock-tiny-meta">32 px / 16 px preview</span>
+              </h2>
+              {roles.length === 0 ? (
+                <p className="sg-empty sg-mock-empty">No mascots loaded to preview.</p>
+              ) : (
+                <div className="sg-mock-tiny-grid">
+                  {roles.map((role) => {
+                    const imgSrc = theme === "light"
+                      ? (role.light ?? bustUrl(role.id as BustRole, "light"))
+                      : (role.src ?? bustUrl(role.id as BustRole, "dark"));
+                    return (
+                      <div key={role.id} className="sg-mock-tiny-item" data-preview-theme={theme}>
+                        <span className="sg-mock-tiny-pair">
+                          <img className="sg-img" src={imgSrc} alt={`${role.label} at 32 pixels`} width={32} height={32} />
+                          <img className="sg-img" src={imgSrc} alt={`${role.label} at 16 pixels`} width={16} height={16} />
+                        </span>
+                        <span className="sg-mock-tiny-name">{role.label}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="sg-root" data-testid="station-gallery-body">

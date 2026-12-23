@@ -12,10 +12,62 @@ import {
 } from "./blueprintRewire";
 import { DEMO } from "./demoFlag";
 import { ProjectTabs } from "./ProjectTabs";
+import { SKIN_EVENT, SKIN_VALUE } from "./shellV2Logic";
 import { useStorybookPresent } from "./StorybookView";
 import { vsListProjectMedia } from "./vsFiles";
 import type { TeamView } from "./teams";
 import "./blueprint.css";
+
+function isFinalMockActive(): boolean {
+  if (typeof document === "undefined") return false;
+  return document.documentElement?.dataset?.skin === SKIN_VALUE;
+}
+
+function useFinalMockSkin(): boolean {
+  const [on, setOn] = useState(isFinalMockActive);
+  useEffect(() => {
+    const sync = () => setOn(isFinalMockActive());
+    sync();
+    window.addEventListener(SKIN_EVENT, sync);
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
+    return () => {
+      window.removeEventListener(SKIN_EVENT, sync);
+      observer.disconnect();
+    };
+  }, []);
+  return on;
+}
+
+function orthogonalEdgePath(
+  from: { x: number; y: number; width: number; height: number },
+  to: { x: number; y: number; width: number; height: number },
+  ordinal = 0,
+) {
+  const sy = from.y + from.height / 2;
+  const ty = to.y + to.height / 2;
+  if (from === to) {
+    const sx = from.x + from.width;
+    return `M ${sx} ${sy - 12} H ${sx + 28} V ${sy + 12} H ${sx}`;
+  }
+  if (Math.abs(from.x - to.x) < 4) {
+    const gap = Math.abs((to.y > from.y ? to.y - (from.y + from.height) : from.y - (to.y + to.height)));
+    if (gap <= 60) {
+      const x = from.x + from.width / 2;
+      return to.y >= from.y
+        ? `M ${x} ${from.y + from.height} V ${to.y}`
+        : `M ${x} ${from.y} V ${to.y + to.height}`;
+    }
+    const gutter = 24 + ((ordinal % 4) * 10);
+    const edgeX = from.x - gutter;
+    return `M ${from.x} ${sy} H ${edgeX} V ${ty} H ${to.x}`;
+  }
+  const dir = to.x > from.x ? 1 : -1;
+  const sx = dir === 1 ? from.x + from.width : from.x;
+  const tx = dir === 1 ? to.x : to.x + to.width;
+  const midX = (sx + tx) / 2 + ((ordinal % 5) - 2) * 8;
+  return `M ${sx} ${sy} H ${midX} V ${ty} H ${tx}`;
+}
 
 const emptyGraph: BlueprintGraph = { nodes: [], edges: [], issues: [], truncated: false };
 const layers = { control: "Controls", screen: "Screens", system: "Systems" };
@@ -27,7 +79,7 @@ function locationLabel(source: { file: string; line: number }) {
 
 type Selection = { kind: "node" | "edge"; id: string };
 
-function BlueprintInspector({ node, edge, index, select, close, actions, composer, wireControl }: {
+function BlueprintInspector({ node, edge, index, select, close, actions, composer, wireControl, mockMode, summaryText, showDetails, onToggleDetails, onChangeThis, canChange }: {
   node?: BlueprintNode;
   edge?: BlueprintEdge;
   index: ReturnType<typeof indexBlueprint>;
@@ -36,6 +88,12 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
   actions: ReactNode;
   composer: ReactNode;
   wireControl?: (control: BlueprintNode) => void;
+  mockMode?: boolean;
+  summaryText?: string;
+  showDetails?: boolean;
+  onToggleDetails?: () => void;
+  onChangeThis?: () => void;
+  canChange?: boolean;
 }) {
   const controls = (node ? index.controls.get(node.id) ?? [] : []).map((control) => {
     const issues = index.issues.get(control.id) ?? [];
@@ -52,6 +110,104 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
       ))}</ul>
     : <p>None</p>;
   const issues = node ? index.issues.get(node.id) ?? [] : [];
+
+  if (mockMode) {
+    const badges = node ? nodeBadges(node, issues) : [];
+    const statusKind = !node ? (edge ? "edge" : "idle")
+      : badges.includes(healthLabels.dead) || badges.includes(healthLabels.duplicate) ? "dead"
+      : badges.includes(healthLabels.unwired) || problemControls.length > 0 ? "warn"
+      : "ok";
+    const statusText = edge
+      ? `${edge.kind}${edge.label ? ` · ${edge.label}` : ""}`
+      : !node ? ""
+      : badges.includes(healthLabels.dead) ? "Dead end"
+      : [
+          ...badges,
+          ...(problemControls.length ? [`${problemControls.length} ${problemControls.length === 1 ? "control with issues" : "controls with issues"}`] : []),
+        ].join(" · ") || "Working";
+    const description = edge
+      ? `${index.nodes.get(edge.from)?.label ?? edge.from} to ${index.nodes.get(edge.to)?.label ?? edge.to}`
+      : node
+        ? (issues[0]?.message ?? problemControls[0]?.issues[0]?.message ?? node.route ?? locationLabel(node))
+        : "Select a screen or connection to inspect it.";
+
+    return (
+      <aside className="bp-inspector bp-mock-inspector" id="bp-inspector" aria-label="Inspector" tabIndex={-1}>
+        <div className="bp-mock-inspector-main">
+          <header className="bp-mock-inspector-head">
+            <h2>{node?.label ?? (edge ? "Connection" : "Blueprint")}</h2>
+            {(node || edge) && <button type="button" className="mock-t bp-mock-close" aria-label="Close inspector" onClick={close}>×</button>}
+          </header>
+          <p className="bp-mock-desc">{description}</p>
+          {statusText && <p className="bp-mock-status" data-kind={statusKind}>{statusText}</p>}
+          {composer ? composer : (node || edge) && (
+            <div className="bp-mock-actions">
+              {canChange && onChangeThis && (
+                <button type="button" className="mock-b1" onClick={onChangeThis}>Change this</button>
+              )}
+              <button type="button" className="mock-t" aria-expanded={Boolean(showDetails)} onClick={onToggleDetails}>
+                {showDetails ? "Hide details" : "Details"}
+              </button>
+            </div>
+          )}
+          {!composer && showDetails && (edge ? (
+            <div className="bp-mock-details">
+              <code>{locationLabel(edge)}</code>
+              <dl>
+                <dt>Kind</dt><dd>{edge.kind}{edge.label && ` · ${edge.label}`}</dd>
+                <dt>Source</dt><dd><button type="button" className="mock-t" onClick={() => select(edge.from)}>{index.nodes.get(edge.from)?.label}</button></dd>
+                <dt>Target</dt><dd><button type="button" className="mock-t" onClick={() => select(edge.to)}>{index.nodes.get(edge.to)?.label}</button></dd>
+              </dl>
+            </div>
+          ) : node ? (
+            <div className="bp-mock-details">
+              {actions}
+              <code>{locationLabel(node)}</code>
+              <dl>
+                <dt>Adapter</dt><dd>{node.adapter}</dd>
+                <dt>Kind</dt><dd>{node.kind}</dd>
+              </dl>
+              <section aria-labelledby="bp-inspector-issues">
+                <h3 id="bp-inspector-issues">Issues</h3>
+                {issues.length || problemControls.length ? <ul>
+                  {issues.map((issue) => (
+                    <li key={issue.id}><strong>{issueLabel(issue.kind)}</strong><div>{issue.message}</div><code>{locationLabel(issue)}</code></li>
+                  ))}
+                  {problemControls.map(({ control, issues, badges }) => (
+                    <li key={control.id}>
+                      <button type="button" onClick={() => select(control.id)}>{control.label}</button>
+                      <strong> {badges.join(" · ")}</strong>
+                      {wireControl && badges.includes(healthLabels.unwired) && <>
+                        {" "}<button type="button" onClick={() => wireControl(control)}>Wire to target…</button>
+                      </>}
+                      {issues.length ? issues.map((issue) => (
+                        <div key={issue.id}><div>{issue.message}</div><code>{locationLabel(issue)}</code></div>
+                      )) : <code>{locationLabel(control)}</code>}
+                    </li>
+                  ))}
+                </ul> : <p>None</p>}
+              </section>
+              {!!controls.length && <section aria-labelledby="bp-inspector-controls">
+                <h3 id="bp-inspector-controls">Controls ({controls.length})</h3>
+                <ul>{controls.map(({ control, badges }) => (
+                  <li key={control.id}>
+                    <button type="button" onClick={() => select(control.id)}>{control.label}</button>
+                    {badges.map((label) => <span className="bp-badge" key={label}>{label}</span>)}
+                    <code>{locationLabel(control)}</code>
+                  </li>
+                ))}</ul>
+              </section>}
+              <h3>Incoming</h3>
+              {connections(index.incoming.get(node.id) ?? [], "from")}
+              <h3>Outgoing</h3>
+              {connections(index.outgoing.get(node.id) ?? [], "to")}
+            </div>
+          ) : null)}
+        </div>
+        {summaryText && <p className="bp-mock-summary" data-testid="bp-mock-summary">{summaryText}</p>}
+      </aside>
+    );
+  }
 
   return (
     <aside className="bp-inspector" id="bp-inspector" aria-label="Inspector" tabIndex={-1}>
@@ -204,6 +360,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   onClose: () => void;
   targets: RewireTargets;
 }) {
+  const skinOn = useFinalMockSkin();
   const storybookPresent = useStorybookPresent(projectId);
   const [graph, setGraph] = useState<BlueprintGraph>();
   const [attempt, setAttempt] = useState(0);
@@ -218,6 +375,9 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const [center, setCenter] = useState<string>();
   const searchRef = useRef<HTMLInputElement>(null);
   const [inspector, setInspector] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const autoSelectedFor = useRef<string | undefined>(undefined);
   const [rewire, changeRewire] = useReducer(transitionRewire, { step: "off" });
   const [note, setNote] = useState("");
   const [targetSearch, setTargetSearch] = useState("");
@@ -278,27 +438,36 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     function escape(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
           document.querySelector(".modal-back, [role='dialog']")) return;
-      event.preventDefault();
       if (pickingTarget && (targetSearch || document.activeElement === targetSearchRef.current)) {
+        event.preventDefault();
         setTargetSearch("");
         targetSearchRef.current?.blur();
+      } else if (toolsOpen) {
+        event.preventDefault();
+        setToolsOpen(false);
       } else if (rewire.step !== "off") {
+        event.preventDefault();
         cancelRewire();
       } else if (search || document.activeElement === searchRef.current) {
+        event.preventDefault();
         if (search) {
           setSearch("");
           setCenter(undefined);
           setCamera(undefined);
         }
         searchRef.current?.blur();
-      } else if (inspector || selected) {
+      } else if (!skinOn && (inspector || selected)) {
+        event.preventDefault();
         setSelected(undefined);
         setInspector(false);
-      } else onClose();
+      } else if (!skinOn) {
+        event.preventDefault();
+        onClose();
+      }
     }
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [inspector, onClose, pickingTarget, rewire.step, search, selected, targetSearch]);
+  }, [inspector, onClose, pickingTarget, rewire.step, search, selected, skinOn, targetSearch, toolsOpen]);
 
   useLayoutEffect(() => {
     const element = stageRef.current;
@@ -328,8 +497,33 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     const from = layout.placements.get(map.endpoints.get(edge.from) ?? "");
     const to = layout.placements.get(map.endpoints.get(edge.to) ?? "");
     if (!from || !to || (from === to && (edge.from !== from.node.id || edge.to !== to.node.id))) return [];
-    return [{ edge, from: from.node.id, to: to.node.id, path: edgePath(from, to, ordinal) }];
-  }), [data, layout, map, pickingTarget]);
+    const path = skinOn ? orthogonalEdgePath(from, to, ordinal) : edgePath(from, to, ordinal);
+    return [{ edge, from: from.node.id, to: to.node.id, path }];
+  }), [data, layout, map, pickingTarget, skinOn]);
+  const screenSummary = useMemo(() => {
+    const screens = data.nodes.filter((node) => node.kind === "screen");
+    let deadEnds = 0;
+    let working = 0;
+    for (const screen of screens) {
+      const badges = nodeBadges(screen, index.issues.get(screen.id) ?? []);
+      const hasIssue = badges.length > 0;
+      if (hasIssue) deadEnds++;
+      else working++;
+    }
+    const deadLabel = `${deadEnds} ${deadEnds === 1 ? "dead end" : "dead ends"}`;
+    const workingLabel = `${working} working ${working === 1 ? "screen" : "screens"}`;
+    return `${deadLabel}, ${workingLabel}`;
+  }, [data.nodes, index]);
+  useLayoutEffect(() => {
+    if (!skinOn || !graph || pickingTarget || autoSelectedFor.current === projectId) return;
+    const screens = [...layout.placements.values()].map((p) => p.node);
+    const firstIssue = screens.find((node) => nodeBadges(node, index.issues.get(node.id) ?? []).length > 0)
+      ?? screens[0];
+    if (firstIssue) {
+      autoSelectedFor.current = projectId;
+      setSelected({ kind: "node", id: firstIssue.id });
+    }
+  }, [skinOn, graph, pickingTarget, projectId, layout, index]);
   const selectionVisible = !selected || (selected.kind === "node"
     ? layout.placements.has(selected.id)
     : edges.some(({ edge }) => edge.id === selected.id));
@@ -451,6 +645,19 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     setBusy(true);
     setAttempt((previous) => previous + 1);
   }
+  const selectedNodeActions = actionsFor(selectedNode, selectedEdge);
+  const selectedUnwiredControl = selectedNode && !selectedNodeActions.length
+    ? (index.controls.get(selectedNode.id) ?? []).find((ctrl) =>
+        nodeBadges(ctrl, index.issues.get(ctrl.id) ?? []).includes(healthLabels.unwired))
+    : undefined;
+  const canChangeSelected = selectedNodeActions.length > 0 || Boolean(selectedUnwiredControl);
+  function handleChangeThis() {
+    if (selectedNodeActions.length > 0) {
+      startRewire(selectedNodeActions[0], selectedNode, selectedEdge);
+    } else if (selectedUnwiredControl) {
+      startRewire("wire", selectedUnwiredControl);
+    }
+  }
   const active = hovered ?? (selectionVisible ? selected : undefined);
   const edgeState = (edge: BlueprintEdge, from: string, to: string) => {
     if (!active) return "idle";
@@ -474,47 +681,101 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   }
 
   return (
-    <main className="bp-root" data-testid="blueprint-view">
+    <main className="bp-root" data-testid="blueprint-view"
+      data-owns-escape={(rewire.step !== "off" || toolsOpen || Boolean(search)) || undefined}>
       <header className="bp-header">
         <button type="button" onClick={onClose}>← Back</button>
         <h1><span>Blueprint</span> · {name}</h1>
         <ProjectTabs projectId={projectId} name={name} active="blueprint" storybookPresent={storybookPresent} />
       </header>
-      <div className="bp-toolbar">
-        <div className="bp-tools" role="group" aria-label="Health filters">
-          {filters.map((filter) => (
-            <button key={filter} type="button" disabled={pickingTarget} aria-pressed={health === filter} onClick={() => {
-              setHealth(filter);
-              setHovered(undefined);
-              moveCamera();
-            }}>{healthLabels[filter]} <span>{counts[filter]}</span></button>
-          ))}
+      {skinOn ? (
+        <div className="bp-toolbar bp-mock-toolbar">
+          <button type="button" className="mock-t" disabled={pickingTarget} aria-pressed={health === "dead"}
+            onClick={() => { setHealth(health === "dead" ? "all" : "dead"); setHovered(undefined); moveCamera(); }}>
+            {health === "dead" ? "Show all screens" : "Show dead ends"}
+          </button>
+          <button type="button" className="mock-t" onClick={() => moveCamera(fitViewport(stage, layout))}>Fit</button>
+          <button type="button" className="mock-t" aria-busy={busy} disabled={busy} onClick={refresh}>Rebuild map</button>
+          <details className="bp-mock-tools" open={toolsOpen} onToggle={(event) => setToolsOpen(event.currentTarget.open)}>
+            <summary className="mock-t">Filters ▾</summary>
+            <div className="bp-mock-tools-menu" role="group" aria-label="Blueprint filters and tools">
+              <div className="bp-tools" role="group" aria-label="Health filters">
+                {filters.map((filter) => (
+                  <button key={filter} type="button" disabled={pickingTarget} aria-pressed={health === filter} onClick={() => {
+                    setHealth(filter);
+                    setHovered(undefined);
+                    moveCamera();
+                  }}>{healthLabels[filter]} <span>{counts[filter]}</span></button>
+                ))}
+              </div>
+              <input ref={searchRef} disabled={pickingTarget} type="search" aria-label="Search Blueprint" placeholder="Search nodes" value={search}
+                onChange={(event) => { setSearch(event.target.value); setHovered(undefined); moveCamera(); }} />
+              <div className="bp-tools">
+                <button className="bp-controls" type="button" aria-pressed={showControls} disabled={pickingTarget || !controlCount}
+                  onClick={() => { setShowControls(!showControls); setHovered(undefined); moveCamera(); }}>
+                  {showControls ? `Controls (${controlCount})` : "Show controls"}
+                </button>
+                <div className="bp-tools bp-zoom" role="group" aria-label="Canvas zoom">
+                  <button type="button" aria-label="Zoom out" onClick={() => zoom(1 / 1.25)}>−</button>
+                  <output aria-label="Zoom level">{Math.round(view.scale * 100)}%</output>
+                  <button type="button" aria-label="Zoom in" onClick={() => zoom(1.25)}>+</button>
+                </div>
+                <button type="button" ref={rewireToggle} aria-pressed={rewire.step !== "off"} disabled={!graph}
+                  onClick={() => {
+                    setToolsOpen(false);
+                    if (rewire.step === "off") {
+                      setSourceFeedback("");
+                      setHovered(undefined);
+                      moveCamera();
+                      changeRewire({ type: "toggle" });
+                    } else cancelRewire();
+                  }}>Rewire</button>
+                <button type="button" aria-expanded={inspector} aria-controls={inspector ? "bp-inspector" : undefined}
+                  onClick={() => { setToolsOpen(false); if (inspector) closeInspector(); else setInspector(true); }}>Inspector</button>
+              </div>
+            </div>
+          </details>
+          <span className="bp-mock-map-note">
+            {busy ? (graph ? "Refreshing map…" : "Loading map…") : graph?.truncated ? `Partial map of ${name}` : `Live map of ${name}`}
+          </span>
         </div>
-        <input ref={searchRef} disabled={pickingTarget} type="search" aria-label="Search Blueprint" placeholder="Search nodes" value={search}
-          onChange={(event) => { setSearch(event.target.value); setHovered(undefined); moveCamera(); }} />
-        <button className="bp-controls" type="button" aria-pressed={showControls} disabled={pickingTarget || !controlCount}
-          onClick={() => { setShowControls(!showControls); setHovered(undefined); moveCamera(); }}>
-          {showControls ? `Controls (${controlCount})` : "Show controls"}
-        </button>
-        <div className="bp-tools bp-zoom" role="group" aria-label="Canvas zoom">
-          <button type="button" aria-label="Zoom out" onClick={() => zoom(1 / 1.25)}>−</button>
-          <output aria-label="Zoom level">{Math.round(view.scale * 100)}%</output>
-          <button type="button" aria-label="Zoom in" onClick={() => zoom(1.25)}>+</button>
-          <button type="button" onClick={() => moveCamera(fitViewport(stage, layout))}>Fit</button>
+      ) : (
+        <div className="bp-toolbar">
+          <div className="bp-tools" role="group" aria-label="Health filters">
+            {filters.map((filter) => (
+              <button key={filter} type="button" disabled={pickingTarget} aria-pressed={health === filter} onClick={() => {
+                setHealth(filter);
+                setHovered(undefined);
+                moveCamera();
+              }}>{healthLabels[filter]} <span>{counts[filter]}</span></button>
+            ))}
+          </div>
+          <input ref={searchRef} disabled={pickingTarget} type="search" aria-label="Search Blueprint" placeholder="Search nodes" value={search}
+            onChange={(event) => { setSearch(event.target.value); setHovered(undefined); moveCamera(); }} />
+          <button className="bp-controls" type="button" aria-pressed={showControls} disabled={pickingTarget || !controlCount}
+            onClick={() => { setShowControls(!showControls); setHovered(undefined); moveCamera(); }}>
+            {showControls ? `Controls (${controlCount})` : "Show controls"}
+          </button>
+          <div className="bp-tools bp-zoom" role="group" aria-label="Canvas zoom">
+            <button type="button" aria-label="Zoom out" onClick={() => zoom(1 / 1.25)}>−</button>
+            <output aria-label="Zoom level">{Math.round(view.scale * 100)}%</output>
+            <button type="button" aria-label="Zoom in" onClick={() => zoom(1.25)}>+</button>
+            <button type="button" onClick={() => moveCamera(fitViewport(stage, layout))}>Fit</button>
+          </div>
+          <button type="button" ref={rewireToggle} aria-pressed={rewire.step !== "off"} disabled={!graph}
+            onClick={() => {
+              if (rewire.step === "off") {
+                setSourceFeedback("");
+                setHovered(undefined);
+                moveCamera();
+                changeRewire({ type: "toggle" });
+              } else cancelRewire();
+            }}>Rewire</button>
+          <button type="button" aria-busy={busy} disabled={busy} onClick={refresh}>Refresh</button>
+          <button type="button" aria-expanded={inspector} aria-controls={inspector ? "bp-inspector" : undefined}
+            onClick={() => inspector ? closeInspector() : setInspector(true)}>Inspector</button>
         </div>
-        <button type="button" ref={rewireToggle} aria-pressed={rewire.step !== "off"} disabled={!graph}
-          onClick={() => {
-            if (rewire.step === "off") {
-              setSourceFeedback("");
-              setHovered(undefined);
-              moveCamera();
-              changeRewire({ type: "toggle" });
-            } else cancelRewire();
-          }}>Rewire</button>
-        <button type="button" aria-busy={busy} disabled={busy} onClick={refresh}>Refresh</button>
-        <button type="button" aria-expanded={inspector} aria-controls={inspector ? "bp-inspector" : undefined}
-          onClick={() => inspector ? closeInspector() : setInspector(true)}>Inspector</button>
-      </div>
+      )}
       {error && <p className="bp-notice" role="alert">Couldn’t load Blueprint. {error}</p>}
       {graph?.truncated && <p className="bp-notice" role="status">Scan limit reached. This map shows partial results.
         {!!graph.truncationReasons?.length && ` ${graph.truncationReasons.join(" · ")}`}
@@ -535,7 +796,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
           </li>)}
         </ul>
       </section>}
-      <div className="bp-layout">
+      <div className={`bp-layout${skinOn ? " bp-mock-layout" : ""}`}>
         <div className="bp-stage" ref={stageRef} role="region" aria-label="Blueprint canvas" tabIndex={0}
           onPointerDownCapture={() => { pointerFocus.current = true; }}
           onPointerUpCapture={() => { pointerFocus.current = false; }}
@@ -558,12 +819,21 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
             width: layout.width, height: layout.height,
             transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
           }}>
-            {layout.groups.map(({ kind, x }) => <span key={kind} className="bp-layer" style={{ left: x }}>{layers[kind]}</span>)}
+            {layout.groups.map(({ kind, x }) => (
+              <span key={kind} className={`bp-layer${skinOn && layout.groups.length === 1 ? " bp-mock-layer-hidden" : ""}`} style={{ left: x }}>{layers[kind]}</span>
+            ))}
             {[...layout.placements.values()].map(({ node, x, y, width, height }) => {
               const controls = index.controls.get(node.id) ?? [];
+              const badges = nodeBadges(node, index.issues.get(node.id) ?? []);
               const unwired = controls.filter((control) => nodeBadges(control, index.issues.get(control.id) ?? []).includes(healthLabels.unwired)).length;
+              const bpHealth = badges.includes(healthLabels.dead) || badges.includes(healthLabels.duplicate)
+                ? "dead"
+                : badges.includes(healthLabels.unwired) || unwired > 0
+                  ? "issue"
+                  : "ok";
               return (
                 <button key={node.id} type="button" className="bp-node" aria-pressed={selected?.kind === "node" && selected.id === node.id}
+                  data-bp-health={bpHealth}
                   data-rewire-source={sourceId === node.id || undefined}
                   data-rewire-target={chosenTarget === node.id || undefined}
                   aria-disabled={composing || undefined} tabIndex={composing ? -1 : undefined}
@@ -626,14 +896,20 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
                     activate({ kind: "edge", id: edge.id }, true, undefined, edge);
                   }}>
                   <path d={path} fill="none" stroke="transparent" strokeWidth={14} pointerEvents="stroke" />
-                  <path className="bp-edge" d={path} markerEnd="url(#bp-arrow)" />
+                  <path className="bp-edge" d={path} markerEnd={skinOn ? undefined : "url(#bp-arrow)"} />
                 </g>
               ))}
             </svg>
           </div>
         </div>
-        {!pickingTarget && (draft || (inspector && selectionVisible)) && <BlueprintInspector
+        {!pickingTarget && (skinOn || draft || (inspector && selectionVisible)) && <BlueprintInspector
           node={selectedNode} edge={selectedEdge} index={index} select={jumpToNode}
+          mockMode={skinOn}
+          summaryText={skinOn ? screenSummary : undefined}
+          showDetails={showDetails}
+          onToggleDetails={() => setShowDetails((prev) => !prev)}
+          onChangeThis={handleChangeThis}
+          canChange={canChangeSelected}
           wireControl={rewire.step === "source" ? (control) => startRewire("wire", control) : undefined}
           close={() => { if (draft) cancelRewire(); else closeInspector(); }}
           actions={<div className="bp-tools bp-inspector-actions">{actionsFor(selectedNode, selectedEdge).map((action) => (
