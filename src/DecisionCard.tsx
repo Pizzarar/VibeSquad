@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { chatDecisionStates, decisionFromEntries, scopedChatAskId, type DecisionOffer } from "./decisionLogic";
+import { chatAskDismissKey, chatDecisionStates, decisionFromEntries, scopedChatAskId, type DecisionOffer } from "./decisionLogic";
 import { dismissedVersion, isDecisionDismissed, subscribeDismissed } from "./pinActions";
 import { getPaseoState } from "./paseo";
 import { AgentContextChip } from "./ContextChip";
@@ -61,7 +61,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   const canAnswer = role === "owner" && !readOnly;
   const applySlot = canAnswer && applyId && applyTeam && !notNow &&
     <div className="decision-apply-slot" data-testid="decision-apply-slot" data-proposal-id={applyId}><ChatProposalApplyCard key={applyId} teamId={applyTeam} proposalId={applyId} onDismiss={() => setNotNow(true)} /></div>;
-  if (variant === "inline" && sticky && decisionStates?.has(offer.id)) {
+  if (variant === "inline" && sticky && decisionStates?.has(chatAskDismissKey(offer.id, offer.sourceRef))) {
     if (answered || hidden) {
       return <div className="dc-question-source" data-testid="decision-card-history">
         <p className="dc-summary">{offer.summary}</p>

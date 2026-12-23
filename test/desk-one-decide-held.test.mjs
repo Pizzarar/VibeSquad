@@ -8,6 +8,7 @@ const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
 const NOW = Date.now();
+const FIXED_CLOCK_INIT = `(()=>{const R=Date,N=${NOW};class D extends R{constructor(...a){super(...(a.length?a:[N]));}static now(){return N;}}globalThis.Date=D;})();`;
 const iso = (ms) => new Date(ms).toISOString();
 
 const REGISTRY = {
@@ -122,7 +123,7 @@ async function openMockPage(t, {
     const { page } = await openPage({
       url: baseUrl + path,
       contextOptions: { viewport: { width, height } },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");${initExtra}
+      initScript: `${FIXED_CLOCK_INIT}localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");${initExtra}
         window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); },0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],
@@ -470,7 +471,7 @@ test("F2 desktop: successful Resume moves focus to next row, prev row, On hold h
     const { page } = await openPage({
       url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
+      initScript: `${FIXED_CLOCK_INIT}localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
         window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); },0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],

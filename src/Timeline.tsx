@@ -52,7 +52,7 @@ import { LooksDoneCard } from "./PinDone";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard, focusApplyControl, useProposalOwners } from "./ChatProposalApplyCard";
 import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parsePromiseFence, proposalIdsIn, type PromiseRef } from "./proposalChatLogic";
-import { decisionCardId, parseDecision } from "./decisionLogic";
+import { chatAskDismissKey, decisionCardId, parseDecision, scopedChatAskId } from "./decisionLogic";
 import { cardId, hasLooksDone, isHubPin, parseSendTo, parseSpinOff, sendToCardId, sendToLegacyId, spinOffCardId } from "./pins";
 import { etClock, etDateTime } from "./etTime";
 import { extractEntryOneChatAck, formatRevisionLabel, isCommitmentReadyToTry, ONE_CHAT_KIND_LABEL, ONE_CHAT_STATE_LABEL, parseOneChatAckFence, resolveSupersededBy, type OneChatAck, type OneChatCommitment } from "./oneChatAck";
@@ -562,7 +562,7 @@ const ProposalTimelineContext = createContext<{
   setChip: (message: string, id?: string) => void;
 } | null>(null);
 
-function proposalSlots(tokens: Token[], agentId: string, entry?: Entry) {
+function proposalSlots(tokens: Token[], agentId: string, entry?: Entry, projectScope?: string) {
   const slots: [string, ProposalSlot][] = [];
   tokens.forEach((tok, index) => {
     if (tok.type !== "code_block") return;
@@ -573,7 +573,8 @@ function proposalSlots(tokens: Token[], agentId: string, entry?: Entry) {
     } else if (lang === "vs:decision") {
       const decision = parseDecision(tok.code);
       const id = decision && decision.kind !== "answer" ? decisionApplyProposal(decision) : null;
-      if (decision && id && !isDecisionDismissed(decisionCardId(agentId, decision, messageSourceRef(agentId, entry)))) {
+      const sourceRef = messageSourceRef(agentId, entry);
+      if (decision && id && !isDecisionDismissed(scopedChatAskId(decisionCardId(agentId, decision, sourceRef), projectScope), [], { sourceRef })) {
         slots.push([id, { entry, index, fence: false }]);
       }
     }
@@ -648,7 +649,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
   const timeline = useContext(ProposalTimelineContext);
   const teamId = !doc && agentId ? findPinForAgent(agentId)?.squad.id : undefined;
   const { decisionStates } = useContext(ChatDecisionContext);
-  const localSlots = teamId && agentId ? proposalSlots(tokens, agentId, citing) : [];
+  const localSlots = teamId && agentId ? proposalSlots(tokens, agentId, citing, teamId) : [];
   const slots = timeline && citing ? timeline.slots : indexProposalSlots(localSlots);
   const ownsSlot = (id: string, index: number) => {
     const slot = slots.get(id);
@@ -752,7 +753,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
             const legacyAnswered = d.kind === "answer" && after >= 0 &&
               entries?.some((entry, index) => index > after && entry.item?.type === "user_message" &&
                 (entry.sourceAgentId ?? agentId) === (citing?.sourceAgentId ?? agentId));
-            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id, sourceRef }} variant="inline" answered={decisionStates?.get(id) ?? legacyAnswered} applyCard={ownsSlot(decisionApplyProposal(d) ?? "", i)} />;
+            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id, sourceRef }} variant="inline" answered={decisionStates?.get(chatAskDismissKey(id, sourceRef)) ?? legacyAnswered} applyCard={ownsSlot(decisionApplyProposal(d) ?? "", i)} />;
           }
         }
         if (lang.startsWith("vs:send-to") || /^\s*vs:send-to\s+[A-Za-z0-9_-]+/m.test(tok.code)) {
@@ -2106,7 +2107,7 @@ export function Timeline({
     if (run && !expandedBackstage.has(run.key)) return [];
     const { text } = row.entry.item;
     if (!text.includes("prop-")) return [];
-    return proposalSlots(tokenizeMarkdown(text), agentId, row.entry);
+    return proposalSlots(tokenizeMarkdown(text), agentId, row.entry, proposalTeam);
   }) : []), [proposalTeam, shown, backstage, expandedBackstage, agentId, dismissed]);
   const [openChips, setOpenChips] = useState<ReadonlyMap<string, string>>(() => new Map());
   const setChip = (message: string, id?: string) => setOpenChips(previous => {
