@@ -15,11 +15,15 @@ const AGENTS = [
   { provider: "claude", cwd: "/workspace/project", id: "rn-run1", title: "Desk1 · quiet-fold-rule", status: "running", labels: { team: "vibesquad", lane: "desk", role: "worker", job: "quiet-fold-rule" } },
   { provider: "claude", cwd: "/workspace/project", id: "rn-run2", title: "Desk2 · tile-sizing", status: "running", labels: { team: "vibesquad", lane: "desk", role: "worker", job: "tile-sizing" } },
 ];
+const PROMISE_IDLE_AGENT = { provider: "claude", cwd: "/workspace/project", id: "rn-idle-p", title: "Art1 · Idle promise", status: "idle", labels: { team: "vibesquad", lane: "art", role: "worker", profile: "Implement", "vs.promise-ref": "proposal:prop-idle" } };
 const teams = [{ id: "vibesquad", name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "desk", name: "Desk Redesign" }, { id: "art", name: "Art direction" }] }];
 const WORK = [
   { workId: "w-quiet", project: "vibesquad", lane: "desk", state: "active", nextAction: "quiet-fold-rule", dispatch: { attempts: [{ agentId: "rn-run1" }] } },
   { workId: "w-tile", project: "vibesquad", lane: "desk", state: "active", nextAction: "tile-sizing", dispatch: { attempts: [{ agentId: "rn-run2" }] } },
   { workId: "w-palette", project: "vibesquad", lane: "art", state: "queued", nextAction: "Palette swap" },
+];
+const PROMISES = [
+  { project: "vibesquad", lane: "art", proposalId: "prop-idle", title: "Idle promise", state: "in-progress", workIds: [] },
 ];
 
 async function waitForHold(holds, count, timeoutMs = 5000) {
@@ -27,15 +31,15 @@ async function waitForHold(holds, count, timeoutMs = 5000) {
   while (holds.length < count && Date.now() - start < timeoutMs) await new Promise(r => setTimeout(r, 25));
 }
 
-async function visit(t, { init = "" }, body) {
+async function visit(t, { init = "", work = WORK, promises = [], agents = AGENTS }, body) {
   const holds = [];
-  const status = { projects: { vibesquad: { waveNumber: 1 } }, work: WORK, laneNext: {}, promises: [] };
+  const state = { status: { projects: { vibesquad: { waveNumber: 1 } }, work, laneNext: {}, promises } };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       defaultTimeout: 8000,
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
       initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","dark");${init}
-        window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); this.onmessage({data:JSON.stringify({kind:"connected"})}); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(AGENTS)}})});},50);} close(){} addEventListener(){} };`,
+        window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); this.onmessage({data:JSON.stringify({kind:"connected"})}); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})});},50);} close(){} addEventListener(){} };`,
       routeHandlers: [
         [url => new URL(url).pathname.startsWith("/api/") || new URL(url).pathname.startsWith("/__vibesquad/"), r => {
           const u = new URL(r.request().url());
@@ -48,7 +52,7 @@ async function visit(t, { init = "" }, body) {
           if (u.pathname.endsWith("/__vibesquad/first-run/status")) return r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } });
           if (u.pathname.endsWith("/__vibesquad/health")) return r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } });
           if (u.pathname.endsWith("/__vibesquad/runner/status")) return r.fulfill({ json: { enabled: true } });
-          if (u.pathname.endsWith("/scheduler/status")) return r.fulfill({ json: status });
+          if (u.pathname.endsWith("/scheduler/status")) return r.fulfill({ json: state.status });
           if (u.pathname.endsWith("/proposals/stages")) return r.fulfill({ json: { ok: true, stages: {} } });
           if (u.pathname.endsWith("/proposals/find")) return r.fulfill({ json: { ok: true, items: [] } });
           if (u.pathname.endsWith("/inbox")) return r.fulfill({ json: { ok: true, cards: [] } });
@@ -63,7 +67,7 @@ async function visit(t, { init = "" }, body) {
       ],
       url: `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`,
     });
-    await body(page, holds);
+    await body(page, holds, state);
   });
 }
 
@@ -142,5 +146,116 @@ test("H1 (skin off): Waves pick does not override a later Board pick", { skip, t
     await waitForHold(holds, 1);
     assert.equal(holds.length, 1);
     assert.equal(holds[0].workId, "w-palette", `expected Hold card to hold w-palette after switching Waves -> Board, got ${JSON.stringify(holds[0])}`);
+  });
+});
+
+test("hub114 (final-mock): picking a row with no scheduled card clears Hold target and shows Timeline chart hint", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");', promises: PROMISES, agents: [...AGENTS, PROMISE_IDLE_AGENT] }, async (page, holds) => {
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor();
+    const tileRow = gantt.locator('.fg-row[data-feature="work:w-tile"]');
+    const idleRow = gantt.locator('.fg-row[data-feature="promise:prop-idle"]');
+    await tileRow.waitFor();
+    await idleRow.waitFor();
+
+    // Pick a scheduled card first.
+    await tileRow.click();
+    const menu = page.locator(".shell-v2-cockpit-menu > summary");
+    const holdCard = page.getByTestId("shell-v2-hold-card");
+    await menu.click();
+    await page.waitForFunction(() => /tile-sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
+    assert.equal(await holdCard.isDisabled(), false);
+    await menu.click();
+
+    // Now pick a row with NO scheduled card: Hold card must clear and disable (not target w-tile).
+    await idleRow.click();
+    await menu.click();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="shell-v2-hold-card"]');
+      return btn instanceof HTMLButtonElement && btn.disabled;
+    }, null, { timeout: 5000 });
+    assert.equal(await holdCard.isDisabled(), true, "Hold card must be disabled after picking a row with no scheduled card");
+    const hint = (await holdCard.getAttribute("title")) ?? "";
+    assert.match(hint, /Timeline chart/, `expected disabled Hold hint to name Timeline chart, got: ${hint}`);
+    assert.doesNotMatch((await holdCard.getAttribute("aria-label")) ?? "", /tile-sizing/);
+    assert.equal(holds.length, 0, "must not POST w-tile or any other card");
+  });
+});
+
+test("hub114 (final-mock): deselecting a picked card clears Hold target", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");' }, async (page, holds) => {
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor();
+    const tileRow = gantt.locator('.fg-row[data-feature="work:w-tile"]');
+    await tileRow.waitFor();
+
+    await tileRow.click();
+    const menu = page.locator(".shell-v2-cockpit-menu > summary");
+    const holdCard = page.getByTestId("shell-v2-hold-card");
+    await menu.click();
+    await page.waitForFunction(() => /tile-sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
+    assert.equal(await holdCard.isDisabled(), false);
+    await menu.click();
+
+    // Click the same row again to deselect.
+    await tileRow.click();
+    await menu.click();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="shell-v2-hold-card"]');
+      return btn instanceof HTMLButtonElement && btn.disabled;
+    }, null, { timeout: 5000 });
+    assert.equal(await holdCard.isDisabled(), true, "Hold card must be disabled after deselecting");
+    assert.equal(holds.length, 0);
+  });
+});
+
+test("hub114 (final-mock): background refresh keeps selected card target when still present", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");' }, async (page, holds) => {
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor();
+    await gantt.locator('.fg-row[data-feature="work:w-tile"]').click();
+
+    const menu = page.locator(".shell-v2-cockpit-menu > summary");
+    await menu.click();
+    await page.waitForFunction(() => /tile-sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
+    await menu.click();
+
+    // Trigger a scheduler refresh where w-tile is still present.
+    await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+    await new Promise(r => setTimeout(r, 200));
+
+    await menu.click();
+    const holdCard = page.getByTestId("shell-v2-hold-card");
+    assert.equal(await holdCard.isDisabled(), false, "background refresh must not clear a valid selected card");
+    assert.match((await holdCard.getAttribute("aria-label")) ?? "", /tile-sizing/);
+    await holdCard.click();
+    await waitForHold(holds, 1);
+    assert.equal(holds.length, 1);
+    assert.equal(holds[0].workId, "w-tile");
+  });
+});
+
+test("hub114 (skin off): switching from Waves with a picked card to Board clears Hold target", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");' }, async (page, holds) => {
+    const quietCard = page.locator('[data-timeline-card="work:w-quiet"]').first();
+    await quietCard.waitFor();
+    await quietCard.click();
+
+    const menu = page.locator(".shell-v2-cockpit-menu > summary");
+    const holdCard = page.getByTestId("shell-v2-hold-card");
+    await menu.click();
+    await page.waitForFunction(() => /quiet-fold-rule/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""));
+    await menu.click();
+
+    await page.getByRole("group", { name: "Timeline view" }).getByRole("button", { name: "Board" }).click();
+    await page.getByTestId("timeline-board").waitFor();
+
+    await menu.click();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="shell-v2-hold-card"]');
+      return btn instanceof HTMLButtonElement && btn.disabled;
+    }, null, { timeout: 5000 });
+    assert.equal(await holdCard.isDisabled(), true, "Hold card must clear when switching to a view with no pick");
+    assert.equal(holds.length, 0);
   });
 });

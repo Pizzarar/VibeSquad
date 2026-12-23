@@ -688,8 +688,34 @@ export function ShellV2Timeline({ project }: { project: string }) {
     ? selectedCard.slot.work.workId
     : null;
   const candidateWorkId = featureWorkId ?? boardPickWorkId ?? wavesWorkId;
-  const selectedWorkId = candidateWorkId && scheduler.status?.work.some(w => w.workId === candidateWorkId) ? candidateWorkId : null;
-  useEffect(() => { if (selectedWorkId) publishShellCard(selectedWorkId); }, [selectedWorkId]);
+  const selectedWorkId = candidateWorkId && scheduler.status?.work.some(w => w.workId === candidateWorkId && (!project || same(w.project, project)))
+    ? candidateWorkId : null;
+  const hasActivePick = (ganttActive || viewMode === "features") ? featurePick !== null
+    : viewMode === "board" ? boardPick !== null
+    : selection.kind !== "project";
+  const lastPublishedWorkId = useRef<string | null | undefined>(undefined);
+  const lastProjectRef = useRef(project);
+  useEffect(() => {
+    if (lastProjectRef.current !== project) {
+      lastProjectRef.current = project;
+      lastPublishedWorkId.current = undefined;
+      setFeaturePick(null);
+      setBoardPick(null);
+      setSelection({ kind: "project" });
+      return;
+    }
+    if (selectedWorkId) {
+      if (lastPublishedWorkId.current !== selectedWorkId) {
+        lastPublishedWorkId.current = selectedWorkId;
+        publishShellCard(selectedWorkId);
+      }
+      return;
+    }
+    if (lastPublishedWorkId.current !== null && (lastPublishedWorkId.current !== undefined || hasActivePick)) {
+      lastPublishedWorkId.current = null;
+      publishShellCard("");
+    }
+  }, [project, selectedWorkId, hasActivePick]);
   const selectedSpace = selection.kind === "space" ? model.spaces.find(space => same(space.id, selection.id))
     : selectedCard ? model.spaces.find(space => same(space.id, selectedCard.spaceId)) : undefined;
   const effectiveSelection: TimelineSelection = selection.kind === "card" && !selectedCard || selection.kind === "space" && !selectedSpace

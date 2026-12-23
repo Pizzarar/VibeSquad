@@ -8,7 +8,6 @@ import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { resolveProjectPath } from "./brief-path.mjs";
 import { resolveTeam } from "./registry-resolve.mjs";
-import { STAKES_VALUES } from "./risk-classifier.mjs";
 import { isWriterRole } from "./role-route.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
 
@@ -31,7 +30,7 @@ const OPEN_FLAGS =
   fsConstants.O_RDONLY |
   (fsConstants.O_NOFOLLOW ?? 0) |
   (fsConstants.O_NONBLOCK ?? 0);
-const STAKES_LOWER = new Set(STAKES_VALUES.map(s => s.toLowerCase()));
+const WORK_KINDS = new Set(["deliver", "explore"]);
 
 const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const nonEmpty = v => (typeof v === "string" && v.trim() ? v.trim() : null);
@@ -41,7 +40,7 @@ function readWorkKind(raw) {
   const k = nonEmpty(raw);
   if (!k) return null;
   const lk = k.toLowerCase();
-  return STAKES_LOWER.has(lk) ? null : lk;
+  return WORK_KINDS.has(lk) ? lk : null;
 }
 
 function defaultCache() {
@@ -179,14 +178,21 @@ async function readAgentRecord(fullPath, expectedStat, cutoff, onFileRead, openF
       const createdAt = finiteNum(obj.ts);
       const lastEventAt = first.eof ? createdAt : await readTailLastEventTs(fh, fst.size);
 
+      const workId = nonEmpty(labels["vs.work-id"]);
+      const rawWorkKind = nonEmpty(labels["vs.work-kind"]);
+      const kindExplicit = rawWorkKind !== null;
+      const kind = kindExplicit ? readWorkKind(rawWorkKind) : readWorkKind(labels.kind);
+
       return {
         ...base,
         record: {
           projectDir: wt.projectDir,
           team: nonEmpty(meta.team),
           unit: wt.unit,
+          workId,
           feature: nonEmpty(labels.feature),
-          kind: readWorkKind(labels.kind),
+          kind,
+          kindExplicit,
           isWriter: role === "worker" && isWriterRole(profile),
           createdAt,
           lastEventAt,
@@ -313,10 +319,9 @@ function aggregateUnits(records, scope, mergesByUnit) {
         writerFeatureAt: Infinity,
         anyFeature: null,
         anyFeatureAt: Infinity,
-        writerKind: null,
-        writerKindAt: Infinity,
-        anyKind: null,
-        anyKindAt: Infinity,
+        writerWorkIds: new Map(),
+        writerExplicitKinds: new Set(),
+        writerFallbackKinds: new Set(),
       };
       byUnit.set(r.unit, agg);
     }
@@ -338,15 +343,13 @@ function aggregateUnits(records, scope, mergesByUnit) {
         agg.anyFeatureAt = orderAt;
       }
     }
-    if (r.kind !== null) {
-      if (r.isWriter && orderAt < agg.writerKindAt) {
-        agg.writerKind = r.kind;
-        agg.writerKindAt = orderAt;
-      }
-      if (orderAt < agg.anyKindAt) {
-        agg.anyKind = r.kind;
-        agg.anyKindAt = orderAt;
-      }
+    if (r.isWriter && r.workId !== null) {
+      const wk = r.workId.toLowerCase();
+      if (!agg.writerWorkIds.has(wk)) agg.writerWorkIds.set(wk, r.workId);
+    }
+    if (r.isWriter && r.kind !== null) {
+      if (r.kindExplicit) agg.writerExplicitKinds.add(r.kind);
+      else agg.writerFallbackKinds.add(r.kind);
     }
   }
 
@@ -365,10 +368,16 @@ function aggregateUnits(records, scope, mergesByUnit) {
         }
       }
     }
+    const workId = agg.writerWorkIds.size === 1 ? [...agg.writerWorkIds.values()][0] : null;
+    const kind = agg.writerExplicitKinds.size === 1 ? [...agg.writerExplicitKinds][0]
+      : agg.writerExplicitKinds.size > 1 ? null
+      : agg.writerFallbackKinds.size === 1 ? [...agg.writerFallbackKinds][0]
+      : null;
     units.push({
       unit: agg.unit,
+      ...(workId ? { workId } : {}),
       feature: agg.writerFeature ?? agg.anyFeature ?? null,
-      kind: agg.writerKind ?? null,
+      kind,
       writerStartAt: agg.writerStartAt,
       lastEventAt: agg.lastEventAt,
       landedAt,
