@@ -81,13 +81,22 @@ test("L1 r6 (One Decide): answers visible with 12 decisions, reply beside option
         await page.getByTestId("shell-v2-decide-open").click();
         const desk = page.getByTestId("boring-decision-desk");
         await desk.waitFor();
+        assert.match(await page.getByTestId("one-decide-count").innerText(), /^12 asks need you$/);
+        assert.equal(await desk.locator("[data-ask-id]").count(), 12, `${scheme}: Decide card count matches 12`);
         const card = desk.locator('[data-ask-id="ny-long"]');
         await card.scrollIntoViewIfNeeded();
         const buttons = card.locator(".boring-decision-choice");
         await buttons.first().waitFor();
         assert.ok(await buttons.count() >= 4, `${scheme}: all options shown on Decide`);
+        const vp = page.viewportSize();
         for (let i = 0; i < await buttons.count(); i++) {
-          assert.ok(await buttons.nth(i).isVisible(), `${scheme}: answer ${i} visible`);
+          const b = await buttons.nth(i).boundingBox();
+          assert.ok(b && b.y >= 0 && b.y + b.height <= vp.height && b.x >= 0 && b.x + b.width <= vp.width, `${scheme}: answer ${i} fully visible (${JSON.stringify(b)})`);
+        }
+        const none = card.locator(".boring-decision-choice.is-not");
+        for (let i = 0; i < await none.count(); i++) {
+          const b = await none.nth(i).boundingBox();
+          assert.ok(b && b.y >= 0 && b.y + b.height <= vp.height, `${scheme}: None of these fully visible`);
         }
         await page.close();
       }
@@ -103,11 +112,16 @@ test("L1 r6 (One Decide): answers visible with 12 decisions, reply beside option
       assert.equal((await badge.innerText()).trim(), "12");
       const b = await badge.boundingBox();
       assert.ok(b.height < 26 && b.width > b.height * 0.8, `badge ${b.width}x${b.height} is one line`);
+      assert.equal(await badge.evaluate(e => getComputedStyle(e).whiteSpace), "nowrap");
+      const railOverflow = await page.getByTestId("shell-v2-right-stack").evaluate(el => el.scrollWidth > el.clientWidth + 1);
+      assert.equal(railOverflow, false, "right rail does not overflow horizontally at 260px");
     });
 
-    await t.test("1: transcript keeps its 180px floor at 1440x900 with 3 decisions on Decide", async () => {
+    await t.test("1: transcript keeps its 180px floor at 1440x900 with 3 decisions and 1 chat ask on Decide", async () => {
       for (const url of ["/?team=vibesquad&focus=1", "/?team=vibesquad&focus=1&agent=station%3Atimeline"]) {
         const page = await open(openPage, baseUrl, { items: mk(3), withChat: true, viewport: { width: 1440, height: 900 }, url });
+        // 3 logged decisions + 1 unanswered chat decision in the timeline = 4 on Decide.
+        await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-decide-open"]')?.textContent?.includes("4"));
         await page.locator(".shell-v2-right-stack .timeline .tl-assistant").first().waitFor();
         await page.waitForTimeout(200);
         const m = await page.evaluate(() => ({ rail: document.querySelector(".shell-v2-right-stack").getBoundingClientRect().height,
@@ -124,6 +138,9 @@ test("L1 r6 (One Decide): answers visible with 12 decisions, reply beside option
       assert.equal((await badge.innerText()).trim(), "12");
       const b = await badge.boundingBox();
       assert.ok(b.height < 26 && b.width > b.height * 0.8, `badge ${b.width}x${b.height} is one line`);
+      assert.equal(await badge.evaluate(e => getComputedStyle(e).whiteSpace), "nowrap");
+      const railOverflow = await page.getByTestId("shell-v2-right-stack").evaluate(el => el.scrollWidth > el.clientWidth + 1);
+      assert.equal(railOverflow, false, "right rail does not overflow horizontally at 260px");
       assert.equal(await badge.evaluate(e => getComputedStyle(e).whiteSpace), "nowrap");
     });
 
@@ -149,7 +166,7 @@ test("L1 r6 (One Decide): answers visible with 12 decisions, reply beside option
       assert.equal(sent.text, "Cinder", JSON.stringify(bodies[0]));
     });
 
-    await t.test("C1: an owner-action row on Decide carries its own controls, not a link out", async () => {
+    await t.test("C1: a yes/no without a lean has no textarea; an owner-action row on Decide carries its own controls, not a link out", async () => {
       const yn = { ...deskItem("ny-yn2", "Ship it without a lean?"), lean: "", alts: [] };
       const action = { ...deskItem("ny-act", "Delete the stale scratch directories"), kind: "action", lean: "", alts: [],
         action: { verb: "sweep-apply", args: { project: "vibesquad" } } };
@@ -157,13 +174,14 @@ test("L1 r6 (One Decide): answers visible with 12 decisions, reply beside option
       await page.getByTestId("shell-v2-decide-open").click();
       const desk = page.getByTestId("boring-decision-desk");
       await desk.waitFor();
+      assert.equal(await desk.locator('[data-ask-id="ny-yn2"] textarea').count(), 0, "no textarea for a yes/no without a lean");
       const actCard = desk.locator('[data-ask-id="ny-act"]');
       await actCard.waitFor();
       assert.equal(await actCard.locator('a[href="?view=decisions"]').count(), 0, "no link out for an action row");
       assert.ok(await actCard.locator("button").count() > 0, "action row carries its own controls");
     });
 
-    await t.test("3: Bugs hits Retry in the rail keeps working with decisions open on Decide", async () => {
+    await t.test("3: Bugs hits Retry in the rail keeps working without overwriting the owner's open choice", async () => {
       const page = await open(openPage, baseUrl, { items: mk(2), viewport: { width: 1440, height: 900 }, bugs: "error", url: "/?team=vibesquad&focus=1&agent=station%3Atimeline" });
       const hits = page.locator('section[aria-label="Bugs hits"] .shell-v2-right-disclosure');
       await page.locator('section[aria-label="Bugs hits"] p[role="alert"]').waitFor();
@@ -171,6 +189,9 @@ test("L1 r6 (One Decide): answers visible with 12 decisions, reply beside option
       assert.equal(await hits.getAttribute("aria-expanded"), "false");
       await hits.click();
       assert.equal(await hits.getAttribute("aria-expanded"), "true");
+      await page.locator('section[aria-label="Bugs hits"] p[role="alert"] button').click();
+      await page.waitForTimeout(300);
+      assert.equal(await hits.getAttribute("aria-expanded"), "true", "Bugs hits stays open after Retry");
     });
   });
 });
