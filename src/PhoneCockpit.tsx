@@ -17,6 +17,7 @@ import { getLastBrainstormProfile, setLastBrainstormProfile } from "./pinActions
 import { providerSpec } from "./pixel";
 import { drawerSpawnWhy, spawnReasonLabel } from "./roleSpawn";
 import { setPref, usePref } from "./prefs";
+import { setBoringShownAgent } from "./pinFocus";
 import { isAndroidUserAgent } from "./remoteSession";
 import {
   defaultSurface,
@@ -246,6 +247,13 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const [undoHost, setUndoHost] = useState<HTMLDivElement | null>(null);
   const [surface, setSurface] = useState<PhoneSurface>(() => defaultSurface(needsYou));
   const [buddyLane, setBuddyLane] = useState<string | null>(null);
+  const [workerAgentId, setWorkerAgentId] = useState<string | null>(() => {
+    if (typeof location === "undefined") return null;
+    return new URLSearchParams(location.search).get("agent")?.trim() || null;
+  });
+  const [workerFromDecide, setWorkerFromDecide] = useState(false);
+  const workerFromDecideRef = useRef(false);
+  workerFromDecideRef.current = workerFromDecide;
   const [menu, setMenu] = useState(false);
   const cockpitRef = useRef<HTMLDivElement>(null);
   const barRef = useRef<HTMLElement>(null);
@@ -282,12 +290,98 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const brainstormProfile = (lane: string) =>
     selectCoordinator(coordinatorSwitchChoices(profilesState, "brainstorm", lane), undefined, defaultProv)?.name;
 
+  // Mirror the opened worker chat to App's URL sync so ?team=&agent= stays intact and Back works.
+  useEffect(() => {
+    if (!shellV2) return;
+    setBoringShownAgent(workerAgentId);
+  }, [shellV2, workerAgentId]);
+  useEffect(() => () => {
+    setBoringShownAgent(undefined);
+  }, []);
+
+  // Keep phone worker chat in sync with browser Back/Forward.
+  useEffect(() => {
+    if (!shellV2) return;
+    const onPop = () => {
+      const nextAgent = new URLSearchParams(location.search).get("agent")?.trim() || null;
+      if (nextAgent) {
+        setUtilityTab(null);
+        setWorkerAgentId(nextAgent);
+        setSurface((cur) => (cur === "decide" ? "overlord" : cur));
+      } else if (workerAgentId) {
+        setWorkerAgentId(null);
+        setBoringShownAgent(null);
+        if (workerFromDecideRef.current || new URLSearchParams(location.search).get("view") === "decisions") {
+          setWorkerFromDecide(false);
+          setUtilityTab(null);
+          setSurface("decide");
+        }
+      }
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [shellV2, workerAgentId]);
+
+  // Resolve the opened worker (from Waiting in chat or ?agent= deep link) across all loaded squads.
+  const workerMatch = useMemo(() => {
+    if (!shellV2 || !workerAgentId) return null;
+    for (const v of views) {
+      const member = v.members.find((m) => m.agent.id === workerAgentId);
+      if (member) return { view: v, member };
+    }
+    return null;
+  }, [shellV2, workerAgentId, views]);
+
+  // When a deep-linked worker belongs to a different squad, align the selected squad pill.
+  useEffect(() => {
+    if (workerMatch && view?.team.id !== workerMatch.view.team.id) {
+      onSquad(workerMatch.view.team.id);
+    }
+  }, [workerMatch, view?.team.id, onSquad]);
+
+  const openWorker = (agentId: string, teamId: string, fromDecide = false) => {
+    setUtilityTab(null);
+    setMenu(false);
+    setSquadMenu(false);
+    setWorkerFromDecide(fromDecide);
+    setWorkerAgentId(agentId);
+    setBoringShownAgent(agentId);
+    if (typeof history !== "undefined" && typeof location !== "undefined") {
+      const params = new URLSearchParams(location.search);
+      params.set("team", teamId);
+      params.set("agent", agentId);
+      params.delete("view");
+      const next = `${location.pathname}?${params.toString()}${location.hash}`;
+      history.pushState(null, "", next);
+    }
+    if (view?.team.id !== teamId) onSquad(teamId);
+    setSurface((cur) => (cur === "decide" ? "overlord" : cur));
+  };
+
+  const closeWorker = () => {
+    const backToDecide = workerFromDecide;
+    setWorkerAgentId(null);
+    setWorkerFromDecide(false);
+    setBoringShownAgent(null);
+    setUtilityTab(null);
+    if (typeof history !== "undefined" && typeof location !== "undefined") {
+      const params = new URLSearchParams(location.search);
+      params.delete("agent");
+      if (backToDecide) params.set("view", "decisions");
+      const qs = params.toString();
+      history.replaceState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+    }
+    setSurface(backToDecide ? "decide" : "overlord");
+  };
+
   // E2's contract: openBuddy(laneId) (phoneCockpitLogic.ts) lands here.
   const req = useSyncExternalStore(subscribeBuddyRequest, getBuddyRequest);
   const bugs = phoneBugsSurface(view);
   useEffect(() => {
     if (!req) return;
     setUtilityTab(null);
+    setWorkerAgentId(null);
+    setWorkerFromDecide(false);
     // idea-463: the Bugs lane is a Trinity tab; never open it as a duplicate @<lane> Buddy tab.
     if (isBugsLane(bugs, req.laneId)) {
       setSurface("bugs");
@@ -316,7 +410,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
     : shown === "overlord" || shown === "riffbot" ? zones.hub?.lane.id : null;
   const controllerLane = view?.team.lanes?.find(lane => lane.id === controllerLaneId && !lane.dynamic);
   // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
-  const activeTab = (shellV2 && utilityTab) || (shown === "decide" ? "Needs" : "Chat");
+  const activeTab = (shellV2 && utilityTab) || (workerAgentId && shellV2 ? "Chat" : shown === "decide" ? "Needs" : "Chat");
   const tabKey = activeTab.toLowerCase();
   const needsTabActive = shellV2 && attention.canDecide && activeTab === "Needs";
   const schedulerFeed = useSchedulerStatus(needsTabActive);
@@ -339,8 +433,9 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const buddy = buddyOf(view, buddyLane);
   const laneRows = phoneLaneRows(view);
   const sbMissing = useStorybookMissing(view?.team.id ?? null);
-  const activeMember =
-    shown === "overlord" ? zones.overlord.member : shown === "riffbot" ? zones.riffbot.member : shown === "bugs" ? bugs.member : shown === "buddy" ? buddy : undefined;
+  const activeMember = workerAgentId && shellV2
+    ? workerMatch?.member
+    : shown === "overlord" ? zones.overlord.member : shown === "riffbot" ? zones.riffbot.member : shown === "bugs" ? bugs.member : shown === "buddy" ? buddy : undefined;
   const activeProv = activeMember ? providerSpec(activeMember.agent.provider) : null;
   const phoneWhy = activeMember ? drawerSpawnWhy((activeMember.agent.labels ?? {}) as Record<string, string>, activeMember.agent.model, false) : "";
   const activeRole = activeMember?.kind;
@@ -385,6 +480,9 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
 
   const pick = (s: PhoneSurface) => {
     setUtilityTab(null);
+    setWorkerAgentId(null);
+    setWorkerFromDecide(false);
+    setBoringShownAgent(null);
     setSurface(s);
     setMenu(false);
     setSquadMenu(false);
@@ -394,6 +492,9 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
     if (next === "Needs") pick("decide");
     else if (next === "Chat") pick(shown === "decide" ? "overlord" : shown);
     else {
+      setWorkerAgentId(null);
+      setWorkerFromDecide(false);
+      setBoringShownAgent(null);
       setUtilityTab(next as "Try" | "Projects");
       setMenu(false);
       setSquadMenu(false);
@@ -401,7 +502,14 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   };
 
   let body: ReactNode;
-  if (shown === "overlord") {
+  if (shellV2 && workerAgentId) {
+    const m = workerMatch?.member;
+    body = m ? (
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={closeWorker} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+    ) : (
+      <Empty what="That worker isn't running anymore." action="" />
+    );
+  } else if (shown === "overlord") {
     const m = zones.overlord.member;
     body = m ? (
       <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
@@ -589,7 +697,15 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
         </aside>
       )}
       <div className="phone-body">
-        {activeTab === "Chat" && shown === "buddy" && (
+        {shellV2 && activeTab === "Chat" && workerAgentId && (
+          <div className="phone-buddy-head" data-testid="phone-worker-head">
+            <button type="button" className="phone-back-pill" data-testid="phone-back-decide" onClick={closeWorker}>
+              {workerFromDecide ? "← Back to Decide" : "← Back"}
+            </button>
+            <span className="phone-buddy-name">{workerMatch ? cleanTitle(workerMatch.member.agent.title) : workerAgentId}</span>
+          </div>
+        )}
+        {activeTab === "Chat" && !workerAgentId && shown === "buddy" && (
           <div className="phone-buddy-head">
             <button type="button" className="phone-back-pill" data-testid="phone-back-overlord" onClick={() => pick("overlord")}>
               ← Back to Overlord
@@ -663,7 +779,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
             {switchError && <p role="alert" className="stat-alert small">{switchError}</p>}
           </Modal>
         )}
-        {shellV2 && activeTab === "Chat" && <nav className="phone-tabs shell-v2-phone-chat-tabs" role="tablist" aria-label="Chats">
+        {shellV2 && activeTab === "Chat" && !workerAgentId && <nav className="phone-tabs shell-v2-phone-chat-tabs" role="tablist" aria-label="Chats">
           {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
           {tab("riffbot", SURFACE_LABEL.riffbot)}
           {tab("bugs", SURFACE_LABEL.bugs, bugs.needsYou)}
@@ -685,7 +801,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
                       blockedWork={phoneBlockedWork}
                       blockedWorkUnknown={phoneBlockedUnknown}
                       onOpenLane={(_laneId, projectId) => { if (projectId) onSquad(projectId); pick("overlord"); }}
-                      onOpenNeedsRow={(row) => { onSquad(row.teamId); pick("overlord"); }} />}
+                      onOpenNeedsRow={(row) => openWorker(row.item.id, row.teamId, true)} />}
               </div>
             )) : (
               <div key="decide" style={{ display: activeTab === "Needs" ? "flex" : "none", flexDirection: "column" }}>

@@ -1,0 +1,190 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+const REGISTRY = {
+  folders: [{ name: "Sleep", asleep: true }],
+  teams: [
+    {
+      id: "alpha",
+      name: "Alpha",
+      color: "#8b5cf6",
+      paths: [],
+      lanes: [
+        { id: "hub", name: "Hub", hub: true },
+        { id: "main", name: "Main", code: "mn" },
+        { id: "review", name: "Review" },
+      ],
+    },
+    {
+      id: "beta",
+      name: "Beta",
+      color: "#3b82f6",
+      paths: [],
+      lanes: [
+        { id: "hub", name: "Hub", hub: true },
+        { id: "build", name: "Build" },
+      ],
+    },
+    {
+      id: "sleepy",
+      name: "Sleepy",
+      color: "#556677",
+      folder: "Sleep",
+      paths: [],
+      lanes: [
+        { id: "hub", name: "Hub", hub: true },
+        { id: "nap", name: "Nap" },
+      ],
+    },
+  ],
+};
+
+const ask = (id, squad, extra = {}) => ({
+  id,
+  squad,
+  lane: "main",
+  ask: `Ask ${id}?`,
+  kind: "yesno",
+  decides: `What ${id} decides`,
+  lean: `Yes for ${id}`,
+  alts: [`Yes for ${id}`, `No for ${id}`],
+  ts: Date.now() - 60_000,
+  ...extra,
+});
+
+const worker = (id, team, lane, reason, extra = {}) => ({
+  id,
+  title: `${lane} · ${reason.slice(0, 12)}`,
+  status: "idle",
+  provider: "codex",
+  cwd: `/workspace/${team}`,
+  updatedAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+  labels: { team, lane, role: "worker", "needs-you": "pick", "needs-you-reason": reason },
+  ...extra,
+});
+
+const lead = (team) => ({
+  id: `lead-${team}`,
+  title: `${team} Lead`,
+  status: "idle",
+  provider: "codex",
+  cwd: `/workspace/${team}`,
+  labels: { team, lane: "hub", role: "lead" },
+});
+
+async function openMockPage(t, { items = [], agents = [], work = [], proposals = [], log = [], offers = {}, path = "/?riff=1&calm=1&team=alpha&view=decisions", width = 1440, height = 900, theme = "dark", extraRoutes = [] }, body) {
+  const state = { items: [...items], log: [...log], posts: [], permissions: [] };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + path,
+      contextOptions: { viewport: { width, height } },
+      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"${theme}"}));localStorage.setItem("vs.firstRunDone","1");
+        window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); },0);} close(){} };`,
+      routeHandlers: [
+        ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],
+        ["**/api/auth/status", (r) => r.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, (r) => r.fulfill({ json: state.log })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/scheduler/status*", (r) => r.fulfill({ json: { ok: true, projects: { alpha: { currentWave: 1, kickoffCount: 0, held: false }, beta: { currentWave: 1, kickoffCount: 0, held: false } }, work } })],
+        ["**/__vibesquad/proposals/find*", (r) => {
+          const u = new URL(r.request().url());
+          if (u.searchParams.get("pending") === "1") {
+            const teamId = u.searchParams.get("teamId");
+            return r.fulfill({ json: { ok: true, items: proposals.filter((p) => p.teamId === teamId).map((p) => p.item) } });
+          }
+          const pid = u.searchParams.get("proposalId");
+          const match = proposals.find((p) => p.item.proposal.id === pid);
+          if (match) return r.fulfill({ json: { ok: true, ...match.item } });
+          return r.fulfill({ status: 404, json: { ok: false } });
+        }],
+        ["**/__vibesquad/decisions/answer*", async (r) => {
+          const bodyText = r.request().postData() || "{}";
+          state.posts.push(bodyText);
+          const b = JSON.parse(bodyText);
+          const answers = Array.isArray(b.answers) ? b.answers : [];
+          for (const a of answers) {
+            const item = state.items.find((i) => i.id === a.id);
+            state.items = state.items.filter((i) => i.id !== a.id);
+            if (item) {
+              state.log.push({
+                ts: new Date().toISOString(),
+                agent: "Aub",
+                lane: item.lane,
+                type: "you",
+                text: `Decision Desk: option ${(a.altIndex ?? 0) + 1} ${JSON.stringify(item.alts?.[a.altIndex ?? 0] ?? "ok")} → lead-${item.squad} re ${JSON.stringify(item.ask)}`,
+                refs: [`decision:${item.id}`],
+              });
+            }
+          }
+          await r.fulfill({ json: { ok: true, results: answers.map((a) => ({ id: a.id, status: "delivered" })) } });
+        }],
+        ["**/__vibesquad/decisions", (r) => r.fulfill({ json: { items: state.items } })],
+        [/\/runner\/agents\/[^/]+\/permissions\/[^/]+$/, async (r) => {
+          state.permissions.push({ url: r.request().url(), body: r.request().postData() });
+          await r.fulfill({ json: { ok: true } });
+        }],
+        ...Object.entries(offers).map(([id, text]) => [new RegExp(`/runner/agents/${id}/timeline\\?`), (r) => r.fulfill({ json: { entries: [{ item: { type: "assistant_message", text }, timestamp: new Date(Date.now() - 60_000).toISOString(), seqStart: 1 }], hasOlder: false } })]),
+        [/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: [], hasOlder: false } })],
+        [/\/runner\/agents\/[^/]+\/input$/, (r) => r.fulfill({ json: { ok: true } })],
+        ...extraRoutes,
+      ],
+    });
+    await body(page, state);
+  });
+}
+
+test("F1: phone Open chat opens the worker chat with permission prompt, deep link works, Back returns to Decide", { skip, timeout: 120_000 }, async (t) => {
+  const permWorker = worker("rn-beta", "beta", "build", "approve branch push", {
+    title: "Build · branch",
+    pendingPermissions: [
+      {
+        requestId: "req-1",
+        toolName: "Bash",
+        description: "git push origin feature",
+        input: { command: "git push origin feature" },
+        timestamp: new Date(Date.now() - 30_000).toISOString(),
+      },
+    ],
+  });
+  const agents = [lead("beta"), permWorker];
+
+  await openMockPage(t, { items: [ask("b1", "beta")], agents, width: 390, height: 844, path: "/?riff=1&calm=1&team=beta" }, async (page) => {
+    await page.locator("#shell-v2-phone-tab-needs").click();
+    await page.getByTestId("decide-waiting-in-chat-rn-beta").waitFor({ timeout: 10_000 });
+    await page.getByTestId("decide-waiting-in-chat-rn-beta").getByRole("button", { name: /Open chat/ }).click();
+
+    await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
+    assert.match(await page.getByTestId("phone-worker-head").innerText(), /Build · branch/);
+    await page.waitForFunction(() => {
+      const p = new URLSearchParams(location.search);
+      return p.get("team") === "beta" && p.get("agent") === "rn-beta";
+    }, { timeout: 5_000 });
+    await page.locator(".perm-card").waitFor({ timeout: 10_000 });
+
+    await page.getByTestId("phone-back-decide").click();
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    await page.waitForFunction(() => !new URLSearchParams(location.search).get("agent"), { timeout: 5_000 });
+
+    // Reopen and verify browser Back returns to Decide too.
+    await page.getByTestId("decide-waiting-in-chat-rn-beta").getByRole("button", { name: /Open chat/ }).click();
+    await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
+    await page.goBack();
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+  });
+
+  // Cold deep link ?team=beta&agent=rn-beta opens that worker's chat directly.
+  await openMockPage(t, { items: [ask("b1", "beta")], agents, width: 390, height: 844, path: "/?riff=1&calm=1&team=beta&agent=rn-beta" }, async (page) => {
+    await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
+    assert.match(await page.getByTestId("phone-worker-head").innerText(), /Build · branch/);
+    await page.locator(".perm-card").waitFor({ timeout: 10_000 });
+  });
+});
