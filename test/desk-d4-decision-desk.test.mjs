@@ -1549,6 +1549,49 @@ test("review item 2: rejected 'unknown or closed decision id' gone from refreshe
   M.resetDecisionStoreForTest();
 });
 
+test("review item 3: delivering or dismissing an ask clears its Not sent / not confirmed warning, keeping other asks and multi-ask Send stopped notices", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("wA", "A?"), ask("wB", "B?"), ask("wC", "C?"), ask("wD", "D?")] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  // Seed warnings directly (and via a real stopped batch for ["wA", "wD"] by mocking setBanner throw on unmount).
+  M.pushAnswerNotice("wA", 'Not sent (500), kept as a draft: A? · reply "a"');
+  M.pushAnswerNotice("wB", 'Not confirmed (no reply from the server, it may have gone out), kept as a draft: B? · reply "b"');
+  M.pushAnswerNotice("wC", 'Not sent (500), kept as a draft: C? · reply "c"');
+  M.pushAnswerNotice("sent:prev", 'Sent 1 answer: Prev? · reply "ok"', "ok");
+  M.pushAnswerNotice("stopped:wA", "Send stopped (boom). Answers not confirmed are kept as drafts.", "warn", ["wA", "wD"]);
+
+  // An `already` result must not clear a warning.
+  st.reply = () => ({ ok: true, results: [{ id: "wA", choice: "reply", status: "rejected", already: true, error: "already answered" }] });
+  await M.dispatchAnswerBatch([{ id: "wA", choice: "reply", text: "a" }]);
+  assert.ok(M.getAnswerNotices().some((n) => n.id === "wA"), "already does not clear a Not sent warning");
+
+  // Delivering wA clears wA's own warning, keeps wB, wC, ok notice, and the Send stopped notice (wD still unresolved).
+  st.reply = () => ({ ok: true, results: [{ id: "wA", choice: "reply", status: "delivered" }] });
+  await M.dispatchAnswerBatch([{ id: "wA", choice: "reply", text: "a" }]);
+  assert.deepEqual(
+    M.getAnswerNotices().map((n) => n.id).sort(),
+    ["sent:prev", "stopped:wA", "wB", "wC"],
+  );
+
+  // Dismissing wB clears wB's not confirmed warning.
+  st.reply = () => ({ ok: true, results: [{ id: "wB", choice: "dismiss", status: "dismissed" }] });
+  await M.dispatchAnswerBatch([{ id: "wB", choice: "dismiss" }]);
+  assert.deepEqual(
+    M.getAnswerNotices().map((n) => n.id).sort(),
+    ["sent:prev", "stopped:wA", "wC"],
+  );
+
+  // Delivering wD finishes the stopped:wA notice's asks, so it clears too; wC and ok notice stay.
+  st.reply = () => ({ ok: true, results: [{ id: "wD", choice: "reply", status: "delivered" }] });
+  await M.dispatchAnswerBatch([{ id: "wD", choice: "reply", text: "d" }]);
+  assert.deepEqual(
+    M.getAnswerNotices().map((n) => n.id).sort(),
+    ["sent:prev", "wC"],
+  );
+});
+
 test("L1: a throw after the locks are claimed still releases them and ends sending", async (t) => {
   M.resetDecisionStoreForTest();
   t.after(() => M.resetDecisionStoreForTest());

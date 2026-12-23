@@ -26,13 +26,13 @@ import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
-  answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, isLockedBy, lockDecisionAsks, markDraftGone, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, takeUnshownNotices,
+  answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, isLockedBy, lockDecisionAsks, markDraftGone, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, takeUnshownNotices,
   unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerSurfaceKind, type StagedChoice,
 } from "./decisionDrafts";
 // Shared answer state lives in ./decisionDrafts (no UI imports); re-exported so existing importers and test stubs keep working.
 export {
-  ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getDecisionDrafts,
+  ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getDecisionDrafts,
   draftTypedText, endUndoWindow, goneDraftText, isAutoDraft, isLockedBy, lockDecisionAsks, markDraftGone, notSentText, pruneDecisionDrafts, pushAnswerNotice, takeUnshownNotices, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
   useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerOwners, type AnswerSurfaceKind, type DraftState,
@@ -1033,6 +1033,7 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
     const closed = new Set(batch.map((b) => b.id));
     setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
     clearDecisionDrafts(closed);
+    clearAnswerNoticesForAsks(closed);
     invalidateInFlightDecisions(false);
     return { ok: true, results: batch.map((b) => ({ id: b.id, choice: b.choice, status: b.choice === "dismiss" ? "dismissed" : "delivered" })) };
   }
@@ -1046,12 +1047,14 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
   const results = Array.isArray(body?.results) ? (body.results as AnswerResultItem[]) : [];
   // L4: a 200 that says ok:false and reports no answer took nothing: a request-level failure, so every draft is kept.
   if (!body?.ok && results.length === 0) return { ok: false, results: [], error: body?.error || "The server did not take the answers" };
+  const resolved = results.filter((r) => r.status === "delivered" || r.status === "dismissed").map((r) => r.id);
   const closed = new Set(results.filter((r) => r.status === "delivered" || r.status === "dismissed" || r.already).map((r) => r.id));
   const hasClosedErr = results.some((r) => r.status === "rejected" && !r.already && isUnknownOrClosedError(r.error));
   if (closed.size > 0) {
     setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
     clearDecisionDrafts(closed);
   }
+  if (resolved.length > 0) clearAnswerNoticesForAsks(resolved);
   if (closed.size > 0 || hasClosedErr) invalidateInFlightDecisions(true);
   return { ok: Boolean(body?.ok), results };
 }
@@ -2991,7 +2994,7 @@ export function BoringDecisionDesk({
       unlockDecisionAsks(ids, lockOwner);
       heldRef.current = [];
       if (mountedRef.current) setBanner({ tone: "err", text: NOT_SENT_ELSEWHERE_TEXT });
-      else pushAnswerNotice(`elsewhere:${ids[0] ?? ""}`, NOT_SENT_ELSEWHERE_TEXT); // the bar is gone: the dock says why
+      else pushAnswerNotice(`elsewhere:${ids[0] ?? ""}`, NOT_SENT_ELSEWHERE_TEXT, "warn", ids); // the bar is gone: the dock says why
       return;
     }
     endUndoWindow(ids);
@@ -3108,7 +3111,7 @@ export function BoringDecisionDesk({
       // Drafts are cleared only for answers the server confirmed, so whatever did not go out is still a draft.
       const msg = e instanceof Error ? e.message : String(e);
       setBanner({ tone: "err", text: `Send stopped (${msg}). Answers not confirmed are kept as drafts.` });
-      if (!mountedRef.current) pushAnswerNotice(`stopped:${ids[0] ?? ""}`, `Send stopped (${msg}). Answers not confirmed are kept as drafts.`);
+      if (!mountedRef.current) pushAnswerNotice(`stopped:${ids[0] ?? ""}`, `Send stopped (${msg}). Answers not confirmed are kept as drafts.`, "warn", ids);
     } finally {
       unlockDecisionAsks(ids, lockOwner);
       heldRef.current = [];

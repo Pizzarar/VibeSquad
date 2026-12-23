@@ -215,14 +215,48 @@ export function notSentText(ask: string, answer: string, reason?: string): strin
   return `Not sent, ${reason && reason !== "already answered" ? `already answered (${reason})` : "already answered"}: ${ask} · ${answer}`;
 }
 /** `ok`: a confirmation ("Sent 1 answer: …"); `warn`: something the owner must see (not sent, no longer open). */
-export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" | "warn" };
+export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" | "warn"; askIds?: readonly string[] };
 let notices: readonly AnswerNotice[] = [];
 let noticeSeq = 0;
 const noticeSubs = new Set<() => void>();
 const setNotices = (next: readonly AnswerNotice[]) => { notices = next; noticeSubs.forEach((f) => f()); };
 /** Keep a notice about an ask's answer on screen after its row is gone, until the owner closes it. One per id. */
-export function pushAnswerNotice(id: string, text: string, tone: "ok" | "warn" = "warn"): void {
-  setNotices([...notices.filter((n) => n.id !== id), { key: ++noticeSeq, id, text, tone }]);
+export function pushAnswerNotice(id: string, text: string, tone: "ok" | "warn" = "warn", askIds?: readonly string[]): void {
+  const entry: AnswerNotice = askIds && askIds.length > 0
+    ? { key: ++noticeSeq, id, text, tone, askIds: [...new Set(askIds)] }
+    : { key: ++noticeSeq, id, text, tone };
+  setNotices([...notices.filter((n) => n.id !== id), entry]);
+}
+/** Remove warning notices for asks that have since been delivered or dismissed; multi-ask notices stay until all are resolved. */
+export function clearAnswerNoticesForAsks(ids: Iterable<string>): void {
+  const resolved = new Set(ids);
+  if (resolved.size === 0 || notices.length === 0) return;
+  let changed = false;
+  const next: AnswerNotice[] = [];
+  for (const n of notices) {
+    if (n.tone !== "warn") { next.push(n); continue; }
+    const goneId = n.id.startsWith("gone:") ? n.id.slice(5) : null;
+    if (resolved.has(n.id) || (goneId !== null && resolved.has(goneId))) {
+      shownNotices.delete(n.key);
+      changed = true;
+      continue;
+    }
+    if (n.askIds && n.askIds.length > 0) {
+      const remaining = n.askIds.filter((id) => !resolved.has(id));
+      if (remaining.length === 0) {
+        shownNotices.delete(n.key);
+        changed = true;
+        continue;
+      }
+      if (remaining.length !== n.askIds.length) {
+        next.push({ ...n, askIds: remaining });
+        changed = true;
+        continue;
+      }
+    }
+    next.push(n);
+  }
+  if (changed) setNotices(next);
 }
 export function dismissAnswerNotice(key: number): void {
   shownNotices.delete(key);
