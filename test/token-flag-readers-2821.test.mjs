@@ -124,10 +124,14 @@ test("every needs-you label reader routes through the shared predicate (no raw n
   const read = (p) => readFileSync(join(ROOT, p), "utf8");
   const raw = /\[\s*["'](?:needs-you|needs-you-reason|needs-you-until)["']\s*\]|\[LEGACY_NEEDS_(?:LABEL|REASON|UNTIL)\]/;
   // Readers that must be raw-free: each reads the owner-hold state and now calls ownerNeedsYouOf / needsYouLabelOf.
-  for (const p of ["server/idle-lane-kick.mjs", "src/teams.ts", "src/DrawerHeader.tsx", "src/BoringAgentHeader.tsx", "src/DecisionCard.tsx", "cli/vs.mjs"]) {
+  for (const p of ["server/idle-lane-kick.mjs", "src/teams.ts", "src/DrawerHeader.tsx", "src/BoringAgentHeader.tsx", "cli/vs.mjs"]) {
     assert.doesNotMatch(read(p), raw, p);
     assert.match(read(p), /ownerNeedsYouOf\(/, p);
   }
+  // One Decide (9b62b69b3): DecisionCard no longer clears needs-you or answers inline; it only jumps to Decide.
+  const decisionCard = read("src/DecisionCard.tsx");
+  assert.doesNotMatch(decisionCard, raw, "src/DecisionCard.tsx");
+  assert.doesNotMatch(decisionCard, /\b(clearNeedsYou|sendMessage)\b/, "src/DecisionCard.tsx");
   // push.mjs keeps LEGACY_NEEDS_LABEL only as a pref-kind map key; decisions.mjs only in the answer-path clear write; paseo.ts
   // only in its label writers (set/clear/snooze).
   assert.match(read("server/push.mjs"), /ownerNeedsYouOf\(labels\)/);
