@@ -17,9 +17,11 @@ export type DecideTarget = {
   askId: string | null;
   seq: number;
   chatAsk?: DecideTargetChatAsk | null;
+  focusHeadingSeq: number;
 };
 
-let currentTarget: DecideTarget = { askId: null, seq: 0, chatAsk: null };
+let currentTarget: DecideTarget = { askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 };
+let consumedHeadingSeq = 0;
 const listeners = new Set<() => void>();
 
 function notify() {
@@ -39,8 +41,19 @@ export function getDecideTarget(): DecideTarget {
 
 export function clearDecideTarget(): void {
   if (currentTarget.askId === null && !currentTarget.chatAsk) return;
-  currentTarget = { askId: null, seq: currentTarget.seq, chatAsk: null };
+  currentTarget = { ...currentTarget, askId: null, chatAsk: null };
   notify();
+}
+
+export function requestDecideHeadingFocus(): void {
+  currentTarget = { ...currentTarget, askId: null, chatAsk: null, focusHeadingSeq: currentTarget.focusHeadingSeq + 1 };
+  notify();
+}
+
+export function consumeDecideHeadingFocus(): boolean {
+  if (currentTarget.focusHeadingSeq <= consumedHeadingSeq) return false;
+  consumedHeadingSeq = currentTarget.focusHeadingSeq;
+  return true;
 }
 
 export function useDecideTarget(): DecideTarget {
@@ -56,7 +69,12 @@ export function useDecideTarget(): DecideTarget {
  */
 export function openDecideAt(askId?: string, chatAsk?: DecideTargetChatAsk): void {
   const normalized = askId?.trim() || null;
-  currentTarget = { askId: normalized, seq: currentTarget.seq + 1, chatAsk: chatAsk ?? null };
+  currentTarget = {
+    askId: normalized,
+    seq: currentTarget.seq + 1,
+    chatAsk: chatAsk ?? null,
+    focusHeadingSeq: normalized ? currentTarget.focusHeadingSeq : currentTarget.focusHeadingSeq + 1,
+  };
   notify();
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(OPEN_DECIDE_EVENT, { detail: { askId: normalized } }));

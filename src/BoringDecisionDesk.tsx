@@ -7,7 +7,7 @@ import { cardTypeLabel } from "./inboxCardType";
 import { CardPayloadLine } from "./CardPayloadLine";
 import { formatAge, matchesChatDecision, withoutChatDecisionMirrors } from "./attentionItems";
 import { etClock, etDateTime } from "./etTime";
-import { clearDecideTarget, useDecideTarget } from "./decideLink";
+import { clearDecideTarget, consumeDecideHeadingFocus, useDecideTarget } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
 import { InboxChatDecisions, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
@@ -2421,6 +2421,11 @@ export function BoringDecisionDesk({
     });
   }, []);
   const decideTarget = useDecideTarget();
+  const decideHeadingRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (!isOneDecide) return;
+    if (consumeDecideHeadingFocus()) decideHeadingRef.current?.focus({ preventScroll: true });
+  }, [isOneDecide, decideTarget.focusHeadingSeq]);
   const chatAsks = useMemo(() => {
     if (!isOneDecide) return [];
     const seen = new Set<string>();
@@ -3189,7 +3194,7 @@ export function BoringDecisionDesk({
       {!cardsOnly && <header className="boring-decision-head">
         {isOneDecide ? (
           <div className="boring-one-decide-title-row">
-            <h1 className="boring-one-decide-title">Decide</h1>
+            <h1 className="boring-one-decide-title" ref={decideHeadingRef} tabIndex={-1}>Decide</h1>
             <span className="boring-one-decide-count" data-testid="one-decide-count">
               {decideCounts.total === null ? "Status unknown" : `${decideCounts.total} ${decideCounts.total === 1 ? "ask needs" : "asks need"} you`}
             </span>

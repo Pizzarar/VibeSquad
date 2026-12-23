@@ -57,7 +57,7 @@ import { BoringHome } from "./BoringHome";
 import * as DecisionDesk from "./BoringDecisionDesk";
 import { applyAllPreset } from "./decisionFilter";
 import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionKnown, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
-import { OPEN_DECIDE_EVENT, SHOW_DECIDE_EVENT } from "./decideLink";
+import { OPEN_DECIDE_EVENT, SHOW_DECIDE_EVENT, requestDecideHeadingFocus } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
 
 export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirstLaunchVibePicker } from "./FirstRunModal";
@@ -1422,14 +1422,15 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const workspace = shellV2 && workspaceFits && !opening && mode !== "usage" && !returnView;
   const inboxRows = shownDecisionProject ? withoutDecisionAskers(decisionScope.visibleItems) : portfolioAttention;
   const stoppedAgents = attentionRows.filter(({ item }) => item.kind === "error");
-  const openOneDecide = (projectId: string | null = null) => {
+  const openOneDecide = (projectId: string | null = null, focusHeading = true) => {
     setDecisionProject(projectId);
     setProjectOverview(false);
     setMode("decisions");
+    if (focusHeading) requestDecideHeadingFocus();
     window.dispatchEvent?.(new Event(SHOW_DECIDE_EVENT));
   };
   useEffect(() => {
-    const onOpenDecide = () => openOneDecide();
+    const onOpenDecide = () => openOneDecide(null, false);
     window.addEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
     return () => window.removeEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
   }, []);
