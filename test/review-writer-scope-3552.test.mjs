@@ -287,6 +287,104 @@ test("agent-duties hook logs review-writer-scope: range-failed instead of silent
   }
 }));
 
+test("M1: formerly fatal range-truncated does not refuse non-Tier-A Review; logs range-failed and keeps all candidates", withTempRepo(async ({ vsHome, runnerHome, repo }) => {
+  // Build 1005 commits on master so fork..tip on UNIT has 1 commit while root..tip hits range-truncated.
+  git(repo, ["checkout", "-q", "master"]);
+  const rootSha = git(repo, ["rev-parse", "HEAD"]).trim();
+  const baseSec = Math.floor((T0 - 2000 * 60_000) / 1000);
+  const stream = [];
+  for (let i = 1; i <= MAX_BRANCH_COMMITS + 2; i++) {
+    const msg = `c${i}\n`;
+    stream.push(
+      `commit refs/heads/master`,
+      `author Dev <dev@example.com> ${baseSec + i} +0000`,
+      `committer Dev <dev@example.com> ${baseSec + i} +0000`,
+      `data ${msg.length}`,
+      `${msg.trim()}`,
+      i === 1 ? `from ${rootSha}` : ``,
+      ``,
+    );
+  }
+  execFileSync("git", ["fast-import", "--quiet"], {
+    cwd: repo,
+    input: stream.filter((l, idx) => !(l === "" && stream[idx - 1]?.startsWith("data "))).join("\n") + "\n",
+  });
+  const masterTip = git(repo, ["rev-parse", "master"]).trim();
+  git(repo, ["checkout", "-q", "-B", UNIT, masterTip]);
+  commitWithTime(repo, "u.txt", "unit work\n", T0 + 2 * MIN);
+  writeLog(runnerHome, "rn-gemini1", repo, T0, T0 + 5 * MIN, [T0 + 1 * MIN], "u.txt");
+  const agents = [
+    makeRun("rn-gemini1", "antigravity-cli", "gemini-helium-high", repo),
+  ];
+
+  const before = new Map();
+  const on = new Map();
+  const server = {
+    before: (name, fn) => { before.set(name, fn); return () => before.delete(name); },
+    on: (name, fn) => { on.set(name, fn); return () => on.delete(name); },
+  };
+  const stop = createPlugin({
+    usageProviders: () => [
+      { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 },
+      { id: "codex", status: "exhausted", usedPct: 100 },
+      { id: "grok-sub", status: "exhausted", usedPct: 100 },
+    ],
+    cappedProviders: {
+      [OPENCODE_GO_POOL]: { capped: true, reason: "cli cap" },
+      codex: { capped: true, reason: "cli cap", resetsAt: "2026-12-26T21:57:00.000Z" },
+      "grok-sub": { capped: true, reason: "cli cap" },
+    },
+    log: () => {},
+  })(server);
+  try {
+    const paseo = {
+      agents: {
+        list: async () => ({ entries: agents.map((agent) => ({ agent })) }),
+        ref: () => ({ send: async () => {}, setLabels: async () => {}, archive: async () => {} }),
+        get: async () => null,
+        setLabels: async () => {},
+      },
+    };
+    try {
+      await on.get("agent.created")?.({ agent: { id: "rn-attach", labels: {}, cwd: "/tmp/none" } }, { paseo });
+    } catch {
+      // Attach client only.
+    }
+    const req = {
+      config: { title: "Rev", cwd: repo, provider: "claude" },
+      prompt: "review",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker", profile: "Review", "review-base": rootSha },
+    };
+    // Independent Claude reviewer MUST be allowed (no range-failed refusal).
+    await inspectSpawn(routingFixture(before.get("agent.create")), req);
+
+    // Candidate family (gemini) MUST still be kept (normal family logic routes away from gemini).
+    const gemReq = {
+      config: { title: "RevG", cwd: repo, provider: "antigravity-cli", model: "gemini-helium-high" },
+      prompt: "review",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker", profile: "Review", "review-base": rootSha },
+    };
+    const gemOut = await inspectSpawn(routingFixture(before.get("agent.create")), gemReq);
+    assert.ok(
+      gemOut.config.model !== "gemini-helium-high",
+      `expected normal family routing to avoid writer family gemini, got ${gemOut.config.provider}/${gemOut.config.model}`,
+    );
+
+    const logFile = join(vsHome, "teams", "vibesquad", "log.jsonl");
+    const metrics = readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).text);
+    assert.ok(
+      metrics.some((m) => m === `review-writer-scope: range-failed branch=${UNIT} reason=range-truncated`),
+      `expected range-truncated metric in:\n${metrics.join("\n")}`,
+    );
+    assert.ok(
+      !metrics.some((m) => m.includes("refused Review range-failed")),
+      `must not refuse on range-failed:\n${metrics.join("\n")}`,
+    );
+  } finally {
+    stop?.();
+  }
+}));
+
 test("stacked-on-unpushed-batch promise refusal is self-explaining and still refuses as claude+gemini", withTempRepo(async ({ vsHome, runnerHome, repo }) => {
   const prevRunner = process.env.VIBESQUAD_RUNNER_HOME;
   process.env.VIBESQUAD_RUNNER_HOME = runnerHome;

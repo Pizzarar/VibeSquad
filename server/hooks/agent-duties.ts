@@ -3536,21 +3536,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ...(got.promiseContext ? { promiseContext: got.promiseContext } : {}),
           };
           if (got.rangeFailures?.length) {
-            const RANGE_FATAL_REASONS = new Set([
-              "base-timeout", "merge-base-timeout", "rev-list-timeout",
-              "merge-base-failed", "rev-list-failed", "range-truncated",
-            ]);
             for (const rf of got.rangeFailures) {
               logProfileMetric(reqLabels, cwd, `review-writer-scope: range-failed branch=${rf.branch} reason=${rf.reason}`, []);
-            }
-            const fatal = got.rangeFailures.find((rf: { branch: string; reason: string }) => RANGE_FATAL_REASONS.has(rf.reason));
-            if (fatal) {
-              const name = requestedProfileName || matchedProfile?.name || "Review";
-              logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} range-failed branch=${fatal.branch} reason=${fatal.reason}`, []);
-              throw Object.assign(
-                new Error(`refused ${name} spawn: review range scoping failed on ${fatal.branch} (${fatal.reason}). Retry once git responds; not falling back to branch scope.`),
-                { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" },
-              );
             }
           } else if (got.scope) {
             logProfileMetric(reqLabels, cwd, `review-writer-scope: ${got.scope} branch=${got.branch} writer=${got.families.join("+") || "unknown"}`, []);
