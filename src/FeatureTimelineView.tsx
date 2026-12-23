@@ -292,7 +292,9 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     return <>
       <div className="fx-sec">Shown · {shown.length}</div>
       {!shown.length && <p className="fx-empty" role="status">{known ? "Nothing is running and nothing needs you right now." : <UnknownNote text="Status unknown: nothing confirmed running." />}</p>}
-      {shown.map(row => <FeatureRowView key={row.key} {...rowProps(row)} />)}
+      {groupErrors(shown).map(part => "rows" in part
+        ? <ErrorGroup key={part.key} group={part} render={row => <FeatureRowView key={row.key} {...rowProps(row)} />} />
+        : <FeatureRowView key={part.key} {...rowProps(part)} />)}
       {quiet.length > 0 && <>
         <div className="fx-quiet" data-testid="fx-quiet" data-open={quietOpen || undefined} ref={quietRef}>
           <button type="button" aria-expanded={quietOpen} aria-controls="fx-quiet-list" onClick={() => setQuietOpen(v => !v)}>
@@ -357,6 +359,63 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     <IdeasFooter />
   </section>;
 }
+
+/** Errored rows that read the same (desk175 Major 2): rows with the same shown reason fold into one expandable row, in place of the first one,
+ *  so they sit below running work. A single errored row, a stopped row and any row with a running agent are never grouped. */
+export type ErrorGroupPart = { key: string; text: string; rows: FeatureRow[] };
+export function errorGroupText(row: FeatureRow): string | null {
+  if (row.state !== "errored" || row.stopped) return null;
+  if (row.reasonCode) return row.reasonCode;
+  if (row.reason) return row.reason;
+  const errs = liveErrors(row);
+  return errs.length ? [...new Set(errs.map(e => errorText(e.reason)))].sort().join(" · ") : null;
+}
+export function groupErrors(rows: readonly FeatureRow[]): (FeatureRow | ErrorGroupPart)[] {
+  const by = new Map<string, FeatureRow[]>();
+  for (const row of rows) { const t = errorGroupText(row); if (t !== null) by.set(t, [...(by.get(t) ?? []), row]); }
+  const out: (FeatureRow | ErrorGroupPart)[] = [];
+  const placed = new Set<string>();
+  for (const row of rows) {
+    const t = errorGroupText(row);
+    const members = t === null ? undefined : by.get(t);
+    if (!members || members.length < 2) { out.push(row); continue; }
+    if (placed.has(t!)) continue;
+    placed.add(t!);
+    out.push({ key: `errgroup:${t}`, text: t!, rows: members });
+  }
+  return out;
+}
+const SEEN_KEY = "vs.timeline.errgroup.seen.v1";
+function readSeen(): Record<string, string[]> {
+  try { return JSON.parse(sessionStorage.getItem(SEEN_KEY) ?? "{}") ?? {}; } catch { return {}; }
+}
+function ErrorGroup({ group, render }: { group: ErrorGroupPart; render: (row: FeatureRow) => ReactNode }) {
+  const [open, setOpen] = useState(false);
+  // Rows the owner saw the last time they opened this group. A row not in that list is new: the closed header says so.
+  const [seen, setSeen] = useState<string[] | undefined>(() => readSeen()[group.text]);
+  const keys = group.rows.map(r => r.key);
+  const fresh = seen ? keys.filter(k => !seen.includes(k)).length : 0;
+  const markSeen = () => {
+    try { sessionStorage.setItem(SEEN_KEY, JSON.stringify({ ...readSeen(), [group.text]: keys })); } catch { /* storage may be unavailable */ }
+    setSeen(keys);
+  };
+  const toggle = () => { if (!open) markSeen(); setOpen(v => !v); };
+  // While open, a row that joins the group is on screen, so it counts as seen.
+  useEffect(() => { if (open && fresh > 0) markSeen(); }, [open, fresh]); // eslint-disable-line react-hooks/exhaustive-deps
+  const n = group.rows.length;
+  const why = group.text === "no error text was recorded" || group.text === NO_REASON_TEXT ? ", no reason recorded" : `: ${group.text}`;
+  const id = `fx-eg-${group.text.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 40)}`;
+  return <div className="fx-errgroup" data-testid="fx-error-group" data-open={open || undefined} data-new={fresh > 0 || undefined}>
+    <button type="button" className="fx-eg-head" aria-expanded={open} aria-controls={id} onClick={toggle}>
+      <span className="fx-state"><i aria-hidden="true" />Errored</span>
+      <span className="fx-eg-title"><b data-testid="fx-error-group-count">{n}</b> stopped with an error{why}</span>
+      {fresh > 0 && <span className="fx-eg-new" data-testid="fx-error-group-new">{fresh} new</span>}
+      <span className="chev" aria-hidden="true">{open ? "▾ Hide" : "▸ Show"}</span>
+    </button>
+    {open && <div className="fx-eg-list" id={id} role="group" aria-label={`${n} stopped with an error`}>{group.rows.map(render)}</div>}
+  </div>;
+}
+const NO_REASON_TEXT = "No reason recorded";
 
 /** Visible next to the tiles: the Needs-you tile counts features only; every other open ask waits in the Needs you list (desk175 minor 1). */
 export function NeedsCaption({ features, openAsks }: { features: number | null; openAsks: number | null }) {

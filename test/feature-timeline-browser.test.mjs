@@ -33,7 +33,7 @@ async function visit(t, { link = "connected", sched = "up", width = 1440, height
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: theme },
       initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");${init}
-        window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); ${JSON.stringify(events)}.forEach(e => this.onmessage({data:JSON.stringify(e)})); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify([...AGENTS, ...agents])}})});},0);} close(){} };`,
+        window.EventSource = class { constructor(){ window.__fxEs = this; setTimeout(()=>{this.onopen&&this.onopen(); ${JSON.stringify(events)}.forEach(e => this.onmessage({data:JSON.stringify(e)})); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify([...AGENTS, ...agents])}})});},0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", r => r.fulfill({ json: { teams, folders: [] } })],
         [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
@@ -354,5 +354,49 @@ test("minors: Needs-you caption visible, Done reads 'not tracked' (not a dash), 
     if (await quiet.count()) { await quiet.click(); assert.equal(await fx.locator(".fx-qsum").count(), 0, "no stray summary line"); }
     await fx.getByTestId("fx-tile-coming").click();
     for (const row of await fx.getByTestId("fx-coming-row").allInnerTexts()) assert.doesNotMatch(row, /next up/i, row);
+  });
+});
+
+// desk175 Major 2: same-reason errored rows fold into one expandable row below running work.
+const silentErr = (id, feature) => ({ ...base, id, title: `Bug9 · ${feature}`, status: "error", labels: lab("bug", "worker", { feature }) });
+const SILENT = [silentErr("rn-s1", "Silent one"), silentErr("rn-s2", "Silent two"), silentErr("rn-s3", "Silent three")];
+
+test("Major 2: errored rows with the same reason fold into one row with a count; it expands with Open and Dismiss; a new one is flagged", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { agents: [...SILENT, ...MIXED.slice(0, 2)], shot: SHOTS && `${SHOTS}/test-1440-light-errgroup.png` }, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    const group = fx.getByTestId("fx-error-group");
+    assert.equal(await group.count(), 1);
+    assert.match(await group.innerText(), /3 stopped with an error, no reason recorded/);
+    assert.equal(await fx.locator('.fx-row[data-st="err"]', { hasText: "Silent" }).count(), 0, "collapsed: the grouped rows are not listed");
+    // A single errored row with its own reason is not grouped; the running row with an errored agent stays with running work.
+    assert.equal(await fx.locator(".fx-list > .fx-row", { hasText: "Pin did not save" }).count(), 1);
+    const order = await fx.locator(".fx-list > .fx-row, .fx-list > .fx-errgroup").evaluateAll(els => els.map(el => el.classList.contains("fx-errgroup") ? "group" : el.dataset.st));
+    assert.ok(order.lastIndexOf("run") < order.indexOf("group"), `group below running work: ${order}`);
+    const head = group.locator(".fx-eg-head");
+    assert.equal(await head.getAttribute("aria-expanded"), "false");
+    await head.click();
+    const rows = group.locator(".fx-row");
+    assert.equal(await rows.count(), 3);
+    for (const r of await rows.all()) { assert.equal(await r.getByTestId("fx-dismiss").count(), 1); assert.equal(await r.getByTestId("fx-open-agent").count(), 1); assert.ok((await r.locator(".fx-name").innerText()).startsWith("Silent")); }
+    if (SHOTS) await page.screenshot({ path: `${SHOTS}/test-1440-light-errgroup-open.png` });
+    await rows.first().getByTestId("fx-dismiss").click();
+    await page.waitForTimeout(300);
+    assert.match(await group.innerText(), /^[\s\S]*2 stopped with an error/);
+    await head.click();
+    assert.equal(await group.getByTestId("fx-error-group-new").count(), 0, "nothing new since the owner looked");
+    // A new error with the same reason arrives: the closed group says so instead of swallowing it.
+    await page.evaluate(agents => window.__fxEs.onmessage({ data: JSON.stringify({ kind: "roster", agents }) }), [...AGENTS, ...SILENT, ...MIXED.slice(0, 2), silentErr("rn-s4", "Silent four")]);
+    await page.waitForTimeout(500);
+    assert.match(await group.getByTestId("fx-error-group-count").innerText(), /^3$/);
+    assert.equal((await group.getByTestId("fx-error-group-new").innerText()).trim(), "1 new");
+    await head.click();
+    await page.waitForTimeout(200);
+    await head.click();
+    assert.equal(await group.getByTestId("fx-error-group-new").count(), 0, "looked at: no longer new");
+    // Dismiss down to one: a lone errored row is a plain row again.
+    await head.click();
+    for (let i = 0; i < 2; i++) { await group.locator(".fx-row").first().getByTestId("fx-dismiss").click(); await page.waitForTimeout(300); }
+    assert.equal(await fx.getByTestId("fx-error-group").count(), 0);
+    assert.equal(await fx.locator(".fx-list > .fx-row", { hasText: "Silent" }).count(), 1);
   });
 });

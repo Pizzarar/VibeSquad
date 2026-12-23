@@ -577,3 +577,13 @@ html[data-vibe="boring"] .fx-state i, html[data-vibe="boring"] .fx .tl-build-pul
 .fx .fx-linkbtn { padding: 0; border: 0; background: none; color: var(--accent); font-size: 11.5px; font-weight: 700; text-decoration: underline; }
 /* #0a7a63 was 4.12:1 on the light tile at 13px; #086b57 is 5.04:1 on the same tile (desk175 minor 6). */
 html[data-theme="light"] .fx { --tl-mint: #086b57; }
+/* Error group (desk175 Major 2): same-reason errored rows fold into one row; it opens in place. */
+.fx-errgroup { --rc: var(--tl-coral); flex: none; border: 1px solid var(--border); border-left: 4px solid var(--rc); border-radius: 5px; background: color-mix(in srgb, var(--p1) 96%, transparent); }
+.fx .fx-eg-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; width: 100%; padding: 6px 10px; border: 0; background: none; color: var(--text-1); font-size: 13px; text-align: left; }
+.fx-eg-head .fx-state { min-width: 0; }
+.fx-eg-title { flex: 1 1 200px; min-width: 0; }
+.fx-eg-new { padding: 0 7px; border: 1px solid var(--rc); border-radius: 999px; color: var(--rc); font-size: 11.5px; font-weight: 800; }
+.fx-eg-head .chev { margin-left: auto; color: var(--text-3); white-space: nowrap; }
+.fx-eg-list { display: flex; flex-direction: column; gap: 4px; padding: 0 6px 6px; }
+html[data-vibe="boring"] .fx-eg-new { border-radius: 999px; }
+
