@@ -698,7 +698,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
             <b>New build ready: {newBuild.label}</b>
             {drafting && <span>Finish your mark first</span>}
             <button type="button" className="try-mock-switch" disabled={locked} onClick={() => switchTo(newBuild)}>Switch</button>
-            <button type="button" className="try-mock-later" onClick={onLater}>Later</button>
+            <button type="button" onClick={onLater}>Later</button>
           </div>}
           <div className="try-mock-screens" data-compare={compare || undefined}>
             <div className="try-mock-screen" ref={setScreen} data-phone={phone || undefined}>
