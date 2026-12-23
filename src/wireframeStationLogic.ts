@@ -901,6 +901,17 @@ export function saveChosenVersion(project: string, artifactId: string, version: 
   }
 }
 
+/** What Implement drafts in the One Chat: which screen, which picked version and where its file is. The owner sends it. */
+export function buildRequestText(o: { screenName: string; screenId?: string; version: number; note?: string | null; file?: string; artifactId: string }): string {
+  return [
+    `Build this Wireframe mock into the real app: ${o.screenName}, version ${o.version}.`,
+    ...(o.note ? [`Last change: "${o.note}"`] : []),
+    ...(o.screenId ? [`Screen: ${o.screenId}`] : []),
+    `Mock: ${o.file ?? `${o.artifactId} v${o.version}`}`,
+    "Use the app's existing components, build it on a branch, and show me before and after. Do not merge it until I accept it.",
+  ].join("\n");
+}
+
 const seededStorageKey = (project: string) => `vibesquad.wireframe.seeded.v1:${project}`;
 
 export function loadSeededScreens(project: string, store: Store | null = defaultStore()): Record<string, true> {

@@ -43,11 +43,13 @@ async function buildBundle() {
         if (source === entry) return entry;
         if (source.endsWith("/mockApi") || source === "./mockApi") return "\0stub:mockApi";
         if (source.endsWith("/wireframeApi") || source === "./wireframeApi") return "\0stub:wireframeApi";
+        if (source.endsWith("/ShellV2StationFrame")) return "\0stub:frame"; // skin off: no shared frame around the page
         if (source.endsWith(".css")) return "\0stub:css";
       },
       load(id) {
         if (id === "\0stub:mockApi") return mockApiStub;
         if (id === "\0stub:wireframeApi") return wfApiStub;
+        if (id === "\0stub:frame") return `export const useStationMockFrame = () => false; export const useStationFrameTitle = () => {}; export const StationSubbar = ({ children }) => children;`;
         if (id === "\0stub:css") return "";
         if (id !== entry) return;
         return `

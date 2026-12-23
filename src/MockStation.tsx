@@ -2,6 +2,8 @@
 // @Dra M3b2: pasted HTML is stored as-is (fallback); any other text goes to a seat (spec -> v1, instruction -> next version).
 import { useCallback, useEffect, useRef, useState } from "react";
 import MockArtifactPane from "./MockArtifactPane";
+import WireframeLoopPane from "./WireframeLoopPane";
+import type { LoopStep } from "./stations/wireframeRoute";
 import { resolveSelected, type MockVersion, type UiPackScreen } from "./mockArtifactView";
 import { addMockVersion, createMock, createMockFromScreen, createMockFromSpec, getMock, listMockVersions, listUiPackScreens, pinMock, riffMock } from "./mockApi";
 import { approveRun, loadMockVersion, looksLikeHtml, revokeRun, scriptsAllowed, startMockMountLoad } from "./mockStationLogic";
@@ -25,6 +27,15 @@ export type MockStationProps = {
   onVersionMeta?: (meta: { createdBy?: string | null; hasSnapshot?: boolean }) => void;
   onArtifactId?: (artifactId: string, meta?: { screenId?: string; screenName?: string; createdBy?: string | null }) => void;
   onClearLink?: () => void;
+  /** Final-mock look: the page owns the step and the step bar; this station draws the matching step. */
+  finalMock?: {
+    step: LoopStep;
+    screenName?: string;
+    onStep: (step: LoopStep) => void;
+    onLoaded: (loaded: boolean) => void;
+    onOpenBoxes: () => void;
+    onCompare: () => void;
+  };
 };
 
 const isMissingMockError = (msg: string) =>
@@ -48,6 +59,7 @@ export default function MockStation({
   onVersionMeta,
   onArtifactId,
   onClearLink,
+  finalMock,
 }: MockStationProps) {
   const [artifactId, setArtifactId] = useState<string | null>(initialArtifactId ?? null);
   const [versions, setVersions] = useState<MockVersion[]>([]);
@@ -56,6 +68,7 @@ export default function MockStation({
   const [error, setError] = useState<string | null>(null);
   const [missingLink, setMissingLink] = useState(false);
   const [spec, setSpec] = useState<string>("");
+  const [working, setWorking] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [screens, setScreens] = useState<UiPackScreen[]>([]);
   const [screensLoading, setScreensLoading] = useState(false);
@@ -70,7 +83,7 @@ export default function MockStation({
   const run = useCallback(async (fn: (isStale: () => boolean) => Promise<void>) => {
     const startedSwitch = artifactSwitchRef.current;
     const isStale = () => artifactSwitchRef.current !== startedSwitch;
-    setBusy(true); setError(null); setNote(null);
+    setBusy(true); setError(null); setNote(null); setWorking(null);
     try { await fn(isStale); } catch (e) { if (!isStale()) setError(e instanceof Error ? e.message : String(e)); } finally { if (!isStale()) setBusy(false); }
   }, []);
 
@@ -161,6 +174,7 @@ export default function MockStation({
 
   const onCreate = (text: string) => run(async (isRunStale) => {
     const pasted = looksLikeHtml(text);
+    if (!pasted) setWorking("Drawing the first version. This can take a few minutes.");
     const made = pasted ? await createMock(project, text) : await createMockFromSpec(project, text);
     if (isRunStale()) return;
     setSpec(pasted ? "" : text);
@@ -202,11 +216,12 @@ export default function MockStation({
     if (!artifactId) return;
     const startedId = artifactId;
     const isStale = () => isRunStale() || activeArtifactRef.current !== startedId;
+    setWorking("Making the next version. This can take a few minutes.");
     const added = looksLikeHtml(text)
       ? await addMockVersion(project, startedId, text)
       : await riffMock(project, startedId, text, spec || undefined, selected ?? undefined);
     if (isStale()) return;
-    await load(startedId, added.version, isStale);
+    if (await load(startedId, added.version, isStale)) finalMock?.onStep("riff");
   });
 
   const onSelect = (version: number) => run(async (isRunStale) => {
@@ -245,6 +260,8 @@ export default function MockStation({
   useEffect(() => {
     if (current) onVersionMeta?.({ createdBy: current.createdBy, hasSnapshot });
   }, [artifactId, current?.version, current?.createdBy, hasSnapshot]);
+  const loaded = current !== null;
+  useEffect(() => { finalMock?.onLoaded(loaded); }, [loaded, project]);
   const allowed = scriptsAllowed(current, artifactId, approved);
   const onRunScripts = (version: number) => { if (artifactId) setApproved(a => approveRun(a, artifactId, version)); };
   const onPauseScripts = (version: number) => { if (artifactId) setApproved(a => revokeRun(a, artifactId, version)); };
@@ -252,32 +269,69 @@ export default function MockStation({
   return (
     <div className="mock-station" data-testid="mock-station">
       {!embedded ? <h2 className="mock-station-title">Mock</h2> : null}
-      <MockArtifactPane
-        versions={versions}
-        selectedVersion={selected}
-        busy={busy}
-        error={error}
-        missingLink={missingLink}
-        onClearMissingLink={missingLink ? handleClearMissingLink : undefined}
-        active={active}
-        screens={effectiveScreens}
-        screensLoading={effectiveScreensLoading}
-        screensError={effectiveScreensError}
-        currentArtifactId={artifactId}
-        mockHistory={mockHistory}
-        onSelectHistoryMock={onSelectHistoryMock}
-        pendingCapture={pendingCapture}
-        onStartFreshCapture={onStartFreshCapture}
-        onDismissPendingCapture={onClearPendingCapture}
-        onPickScreen={onPickScreen}
-        onCreate={onCreate}
-        onRiff={onRiff}
-        onPin={onPin}
-        onSelect={onSelect}
-        scriptsAllowed={allowed}
-        onRunScripts={onRunScripts}
-        onPauseScripts={onPauseScripts}
-      />
+      {finalMock ? (
+        <WireframeLoopPane
+          project={project}
+          screenId={screenId}
+          screenName={finalMock.screenName}
+          step={finalMock.step}
+          onStep={finalMock.onStep}
+          onOpenBoxes={finalMock.onOpenBoxes}
+          onCompare={finalMock.onCompare}
+          working={busy ? working : null}
+            versions={versions}
+            selectedVersion={selected}
+            busy={busy}
+            error={error}
+            missingLink={missingLink}
+            onClearMissingLink={missingLink ? handleClearMissingLink : undefined}
+            active={active}
+            screens={effectiveScreens}
+            screensLoading={effectiveScreensLoading}
+            screensError={effectiveScreensError}
+            currentArtifactId={artifactId}
+            mockHistory={mockHistory}
+            onSelectHistoryMock={onSelectHistoryMock}
+            pendingCapture={pendingCapture}
+            onStartFreshCapture={onStartFreshCapture}
+            onDismissPendingCapture={onClearPendingCapture}
+            onPickScreen={onPickScreen}
+            onCreate={onCreate}
+            onRiff={onRiff}
+            onPin={onPin}
+            onSelect={onSelect}
+            scriptsAllowed={allowed}
+            onRunScripts={onRunScripts}
+            onPauseScripts={onPauseScripts}
+        />
+      ) : (
+        <MockArtifactPane
+          versions={versions}
+          selectedVersion={selected}
+          busy={busy}
+          error={error}
+          missingLink={missingLink}
+          onClearMissingLink={missingLink ? handleClearMissingLink : undefined}
+          active={active}
+          screens={effectiveScreens}
+          screensLoading={effectiveScreensLoading}
+          screensError={effectiveScreensError}
+          currentArtifactId={artifactId}
+          mockHistory={mockHistory}
+          onSelectHistoryMock={onSelectHistoryMock}
+          pendingCapture={pendingCapture}
+          onStartFreshCapture={onStartFreshCapture}
+          onDismissPendingCapture={onClearPendingCapture}
+          onPickScreen={onPickScreen}
+          onCreate={onCreate}
+          onRiff={onRiff}
+          onPin={onPin}
+          onSelect={onSelect}
+          scriptsAllowed={allowed}
+          onRunScripts={onRunScripts}
+          onPauseScripts={onPauseScripts}
+        />
+      )}
       {note ? <div className="mock-note" role="status" data-testid="mock-note">{note}</div> : null}
     </div>
   );
