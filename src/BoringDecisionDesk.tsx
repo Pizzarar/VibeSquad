@@ -343,6 +343,36 @@ export function formatSentChoiceSummary(
   return text ? `${base} + reply ${quoteShortClient(text)}` : base;
 }
 
+/** Wording for "no longer open" notices: option label without internal "option N" index, plus note when present. */
+export function formatGoneChoiceSummary(
+  item: Pick<DecisionItem, "lean" | "alts">,
+  ans: Pick<AnswerPayloadItem, "choice" | "text">,
+): string {
+  const quote = (s: string) => quoteShortClientBase(s, Infinity);
+  const text = typeof ans.text === "string" ? ans.text.trim() : "";
+  let base: string;
+  if (ans.choice === "lean") {
+    const li = resolveLeanAlt(item);
+    const label = li >= 0 ? (item.alts ?? [])[li] : item.lean;
+    base = typeof label === "string" && label.trim()
+      ? quote(label)
+      : li >= 0 ? `option ${li + 1}` : "lean";
+  } else if (ans.choice.startsWith("alt:")) {
+    const idx = Number(ans.choice.slice(4));
+    const label = (item.alts ?? [])[idx];
+    base = typeof label === "string" && label.trim()
+      ? quote(label)
+      : Number.isInteger(idx) && idx >= 0 ? `option ${idx + 1}` : ans.choice;
+  } else if (ans.choice === "not") {
+    base = decisionOptionCount(item) >= 2 ? "none of these" : "not that";
+  } else if (ans.choice === "reply") {
+    return `reply ${quote(text)}`;
+  } else {
+    return "dismissed";
+  }
+  return text ? `${base} + reply ${quote(text)}` : base;
+}
+
 /** A send whose Send bar is gone failed for this answer: it is still a draft, and this says what it held. */
 export function notSentFailedText(item: Pick<DecisionItem, "ask" | "lean" | "alts"> | undefined, ans: AnswerPayloadItem, error: string): string {
   const what = item ? formatSentChoiceSummary(item, ans, Infinity) : ans.text ?? ans.choice;
@@ -847,7 +877,7 @@ export async function refreshDecisions(): Promise<void> {
       // H1: a draft whose ask left the feed is never dropped silently (typed text stays, with a notice).
       pruneDecisionDrafts(new Set(items.map((i) => i.id)), (id, d) => {
         const it = before.get(id);
-        return { ask: it?.ask ?? id, answer: it ? formatSentChoiceSummary(it, d.choice === "dismiss" ? { choice: "dismiss" } : d, Infinity) : draftTypedText(d) || d.choice };
+        return { ask: it?.ask ?? id, answer: it ? formatGoneChoiceSummary(it, d.choice === "dismiss" ? { choice: "dismiss" } : d) : draftTypedText(d) || d.choice };
       });
     } catch (e) {
       if (myEpoch !== feedEpoch) return;
@@ -1964,15 +1994,17 @@ const pageFallbackFocus = (from: Element | null): FocusCandidate[] => [
   () => document.querySelector<HTMLElement>("main"),
 ];
 /**
- * UX Major 2: a new warning (an ask closed while the owner typed in it) is shown where they look. Only when focus fell to
- * the page body (the card they were in is gone): scroll it into view and focus it. If they are busy in another control,
- * nothing moves under them; role=alert still announces it.
+ * UX Major 2: a new warning (an ask closed while the owner typed in it, or rejected as closed after Send left focus on
+ * the passive bar status) is shown where they look. Only when focus fell to the page body or sits on the passive bar
+ * status: scroll it into view and focus it. If they are busy in a text field or another control, nothing moves under
+ * them; role=alert still announces it.
  */
 export function revealFreshNotice(li: HTMLElement | null | undefined): boolean {
   if (!li || typeof document === "undefined") return false;
   const active = document.activeElement;
-  if (active && active !== document.body) return false;
-  li.scrollIntoView?.({ block: "nearest" });
+  const passiveBarStatus = active?.getAttribute?.("data-testid") === "boring-decision-bar-status";
+  if (active && active !== document.body && !passiveBarStatus) return false;
+  li.scrollIntoView?.({ block: "center" });
   li.focus?.({ preventScroll: true });
   return true;
 }
@@ -1994,12 +2026,15 @@ function AnswerNoticeItems({ notices, className, testId }: { notices: readonly A
   };
   return (
     <ul ref={listRef} className={className} data-testid={testId} aria-label="Answer notices">
-      {notices.map((n) => (
-        <li key={n.key} role={n.tone === "ok" ? "status" : "alert"} className={`is-${n.tone}`} data-testid={`answer-notice-${n.id}`} data-notice-key={n.key} tabIndex={-1}>
-          <span className="boring-decision-notice-text">{n.text}</span>
-          <button type="button" className="boring-decision-pill-preset" aria-label={`Close: ${n.text}`} onClick={(e) => close(n, e.currentTarget)}>Close</button>
-        </li>
-      ))}
+      {notices.map((n) => {
+        const closeLabel = n.savedDraft && n.id.startsWith("gone:") ? "Discard draft" : "Close";
+        return (
+          <li key={n.key} role={n.tone === "ok" ? "status" : "alert"} className={`is-${n.tone}`} data-testid={`answer-notice-${n.id}`} data-notice-key={n.key} tabIndex={-1}>
+            <span className="boring-decision-notice-text">{n.text}</span>
+            <button type="button" className="boring-decision-pill-preset" aria-label={`${closeLabel}: ${n.text}`} onClick={(e) => close(n, e.currentTarget)}>{closeLabel}</button>
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -3068,7 +3103,7 @@ export function BoringDecisionDesk({
             delete nextErrs[id];
             const it = itemsById.get(id);
             const pay = payloadById.get(id);
-            const answerText = it && pay ? formatSentChoiceSummary(it, pay, Infinity) : pay?.text ?? pay?.choice ?? id;
+            const answerText = it && pay ? formatGoneChoiceSummary(it, pay) : pay?.text ?? pay?.choice ?? id;
             markDraftGone(id, it?.ask ?? id, answerText);
           }
         }

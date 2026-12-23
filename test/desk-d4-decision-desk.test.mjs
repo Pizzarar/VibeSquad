@@ -1327,7 +1327,7 @@ test("H1: a pick with no text is dropped, and a notice says so; an untouched aut
   await M.refreshDecisions();
   assert.equal(M.getDecisionDrafts().drafts.p1, undefined);
   assert.equal(M.getDecisionDrafts().drafts.p2, undefined);
-  assert.deepEqual(goneNotices().map((n) => n.text), ['No longer open, your pick was dropped: Pick one? · option 2 "Blue"']);
+  assert.deepEqual(goneNotices().map((n) => n.text), ['No longer open, your pick was dropped: Pick one? · "Blue"']);
 });
 
 test("H1: answered elsewhere says already answered (send result), and the owner's own delivered answer raises no notice", async (t) => {
@@ -1572,7 +1572,8 @@ test("review item 2: rejected 'unknown or closed decision id' gone from refreshe
     assert.equal(notices[0].id, "gone:cl1");
     assert.match(notices[0].text, /No longer open, your draft is saved/);
     assert.match(notices[0].text, /Pick a color\?/);
-    assert.match(notices[0].text, /option 2 "Blue"/);
+    assert.match(notices[0].text, /· "Blue"$/);
+    assert.doesNotMatch(notices[0].text, /option 2/);
     assert.doesNotMatch(notices[0].text, /\balt:1\b/);
     assert.doesNotMatch(notices[0].text, /\bcl1\b/);
     assert.deepEqual(M.getDecisionDrafts().drafts.cl1, { choice: "alt:1" }, "draft is kept");
@@ -2098,4 +2099,121 @@ test("m4: an empty batch reads Send; hidden or note labels keep their counts", (
   assert.equal(M.formatSendButtonLabel(0), "Send");
   assert.equal(M.formatSendButtonLabel(1), "Send 1 answer");
   assert.equal(M.formatSendButtonLabel(0, "", " · +1 hidden (VibeSquad)"), "Send 0 answers · +1 hidden (VibeSquad)");
+});
+
+test("m2: gone notices with a saved draft show Discard draft in both list and dock; others keep Close", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = {
+    open: [
+      ask("sd1", "Keep typed?", { alts: ["Red", "Blue"] }),
+      ask("sd2", "Drop plain?", { alts: ["Red", "Blue"] }),
+    ],
+  };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({
+    ...cur,
+    sd1: { choice: "reply", text: "keep me" },
+    sd2: { choice: "alt:1" },
+  }));
+  st.open = [];
+  await M.refreshDecisions();
+  // Also add a markDraftGone notice and a text-spoofed gone notice with no savedDraft flag.
+  M.updateDecisionDrafts((cur) => ({ ...cur, sd3: { choice: "alt:1" } }));
+  M.markDraftGone("sd3", "Rejected closed?", '"Blue"');
+  M.pushAnswerNotice("gone:spoof", M.goneDraftText("Spoof?", '"Blue"', true));
+  M.pushAnswerNotice("sent:ok", "Sent 1 answer: Ok? · reply \"yes\"", "ok");
+
+  const byNoticeId = (id) => M.getAnswerNotices().find((n) => n.id === id);
+  assert.equal(byNoticeId("gone:sd1")?.savedDraft, true, "pruneDecisionDrafts marks typed draft");
+  assert.equal(byNoticeId("gone:sd2")?.savedDraft, undefined, "pruneDecisionDrafts leaves dropped pick unmarked");
+  assert.equal(byNoticeId("gone:sd3")?.savedDraft, true, "markDraftGone marks saved draft");
+  assert.equal(byNoticeId("gone:spoof")?.savedDraft, undefined, "manual push without flag stays unmarked");
+  assert.equal(byNoticeId("sent:ok")?.savedDraft, undefined, "sent notice stays unmarked");
+
+  const checkButtons = (tree, where) => {
+    for (const [id, want] of [
+      ["gone:sd1", "Discard draft"],
+      ["gone:sd2", "Close"],
+      ["gone:sd3", "Discard draft"],
+      ["gone:spoof", "Close"],
+      ["sent:ok", "Close"],
+    ]) {
+      const li = byId(tree, `answer-notice-${id}`);
+      assert.ok(li, `${where}: renders ${id}`);
+      const btn = walk(li, (n) => n.type === "button")[0];
+      assert.ok(btn, `${where}: button on ${id}`);
+      assert.equal(textOf(btn), want, `${where}: visible label for ${id}`);
+      assert.ok(String(btn.props["aria-label"] ?? "").startsWith(`${want}: `), `${where}: aria-label for ${id} got ${btn.props["aria-label"]}`);
+    }
+  };
+
+  // In-page AnswerNoticeList (via mounted BoringDecisionDesk; expand child function components in shallow tree)
+  const expand = (node) => {
+    if (!node || typeof node !== "object") return node;
+    if (Array.isArray(node)) return node.map(expand);
+    if (typeof node.type === "function") return expand(node.type(node.props ?? {}));
+    if (node.props?.children) return { ...node, props: { ...node.props, children: expand(node.props.children) } };
+    return node;
+  };
+  const views = [squad("alpha", "Alpha")];
+  const desk = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 10_000 });
+  const deskTree = desk.render();
+  const listEl = walk(deskTree, (n) => n.type === M.AnswerNoticeList)[0];
+  assert.ok(listEl, "BoringDecisionDesk renders AnswerNoticeList");
+  hs.slots = []; hs.i = 0;
+  checkButtons(expand(listEl), "AnswerNoticeList");
+  desk.unmount();
+
+  // AnswerNoticeDock (no surface mounted)
+  hs.slots = []; hs.i = 0;
+  const dockTree = expand(M.AnswerNoticeDock());
+  checkButtons(dockTree, "AnswerNoticeDock");
+});
+
+test("m1: revealFreshNotice reveals from passive bar status but never steals focus from a text field", (t) => {
+  const prevDoc = globalThis.document;
+  t.after(() => { globalThis.document = prevDoc; });
+  const makeTarget = () => {
+    const calls = { scroll: 0, focus: 0 };
+    return {
+      calls,
+      scrollIntoView() { calls.scroll++; },
+      focus() { calls.focus++; },
+    };
+  };
+  const body = { nodeName: "BODY", getAttribute: () => null };
+  const barStatus = { nodeName: "DIV", getAttribute: (k) => (k === "data-testid" ? "boring-decision-bar-status" : null) };
+  const textInput = { nodeName: "INPUT", getAttribute: (k) => (k === "data-testid" ? "boring-decision-input-other" : null) };
+
+  globalThis.document = { body, activeElement: barStatus };
+  const fromBar = makeTarget();
+  assert.equal(M.revealFreshNotice(fromBar), true, "reveals when focus sits on passive bar status");
+  assert.equal(fromBar.calls.scroll, 1);
+  assert.equal(fromBar.calls.focus, 1);
+
+  globalThis.document = { body, activeElement: textInput };
+  const fromInput = makeTarget();
+  assert.equal(M.revealFreshNotice(fromInput), false, "does not steal focus from a text field");
+  assert.equal(fromInput.calls.scroll, 0);
+  assert.equal(fromInput.calls.focus, 0);
+});
+
+test("m3: formatGoneChoiceSummary omits option number, keeps note and fallbacks, leaves Sent summaries unchanged", () => {
+  const item = { ask: "Pick a color?", lean: "Blue", alts: ["Red", "Blue"] };
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "alt:1" }), '"Blue"');
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "alt:1", text: "match header" }), '"Blue" + reply "match header"');
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "lean" }), '"Blue"');
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "lean", text: "ship it" }), '"Blue" + reply "ship it"');
+  assert.equal(M.formatGoneChoiceSummary({ ask: "Go?", lean: "Ship" }, { choice: "lean" }), '"Ship"');
+  assert.equal(M.formatGoneChoiceSummary({ ask: "Blank?", alts: ["Red", "   "] }, { choice: "alt:1" }), "option 2");
+  assert.equal(M.formatGoneChoiceSummary({ ask: "Missing?", alts: ["Red"] }, { choice: "alt:1" }), "option 2");
+  assert.equal(M.formatGoneChoiceSummary({ ask: "No lean?" }, { choice: "lean" }), "lean");
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "reply", text: "Overview" }), 'reply "Overview"');
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "not" }), "none of these");
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "dismiss" }), "dismissed");
+  // Sent summary wording stays untouched.
+  assert.equal(M.formatSentChoiceSummary(item, { choice: "alt:1" }, Infinity), 'option 2 "Blue"');
+  assert.equal(M.formatSentChoiceSummary(item, { choice: "lean" }, Infinity), 'lean, option 2 "Blue"');
 });

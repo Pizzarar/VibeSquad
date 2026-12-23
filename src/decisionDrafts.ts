@@ -117,7 +117,7 @@ export function markDraftGone(id: string, ask: string, answer: string): void {
   orphaned.add(id);
   const stale = notices.find((n) => n.id === id);
   if (stale) dismissAnswerNotice(stale.key);
-  pushAnswerNotice(goneNoticeId(id), goneDraftText(ask, answer, true));
+  pushAnswerNotice(goneNoticeId(id), goneDraftText(ask, answer, true), "warn", undefined, { savedDraft: true });
 }
 /**
  * After a good load: drafts for asks that left the feed. Never silent (H1): a draft holding typed text stays in the store
@@ -142,7 +142,7 @@ export function pruneDecisionDrafts(openIds: ReadonlySet<string>, describe?: (id
     const what = describe?.(id, d) ?? { ask: id, answer: typed || d.choice };
     if (typed) orphaned.add(id);
     else drop.push(id);
-    pushAnswerNotice(goneNoticeId(id), goneDraftText(what.ask, what.answer, Boolean(typed)));
+    pushAnswerNotice(goneNoticeId(id), goneDraftText(what.ask, what.answer, Boolean(typed)), "warn", undefined, typed ? { savedDraft: true } : undefined);
   }
   if (drop.length) clearDecisionDrafts(drop);
 }
@@ -217,16 +217,21 @@ export function notSentText(ask: string, answer: string, reason?: string): strin
   return `Not sent, ${reason && reason !== "already answered" ? `already answered (${reason})` : "already answered"}: ${ask} · ${answer}`;
 }
 /** `ok`: a confirmation ("Sent 1 answer: …"); `warn`: something the owner must see (not sent, no longer open). */
-export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" | "warn"; askIds?: readonly string[] };
+export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" | "warn"; askIds?: readonly string[]; savedDraft?: boolean };
 let notices: readonly AnswerNotice[] = [];
 let noticeSeq = 0;
 const noticeSubs = new Set<() => void>();
 const setNotices = (next: readonly AnswerNotice[]) => { notices = next; noticeSubs.forEach((f) => f()); };
 /** Keep a notice about an ask's answer on screen after its row is gone, until the owner closes it. One per id. */
-export function pushAnswerNotice(id: string, text: string, tone: "ok" | "warn" = "warn", askIds?: readonly string[]): void {
-  const entry: AnswerNotice = askIds && askIds.length > 0
-    ? { key: ++noticeSeq, id, text, tone, askIds: [...new Set(askIds)] }
-    : { key: ++noticeSeq, id, text, tone };
+export function pushAnswerNotice(id: string, text: string, tone: "ok" | "warn" = "warn", askIds?: readonly string[], opts?: { savedDraft?: boolean }): void {
+  const entry: AnswerNotice = {
+    key: ++noticeSeq,
+    id,
+    text,
+    tone,
+    ...(askIds && askIds.length > 0 ? { askIds: [...new Set(askIds)] } : {}),
+    ...(opts?.savedDraft ? { savedDraft: true } : {}),
+  };
   setNotices([...notices.filter((n) => n.id !== id), entry]);
 }
 /** Remove warning notices for asks that have since been delivered or dismissed; multi-ask notices stay until all are resolved. */

@@ -365,8 +365,8 @@ test("an ask closes while typing in it: the notice is scrolled into view and foc
       if (SHOTS) await page.screenshot({ path: join(SHOTS, `gone-revealed-1440-${theme}.png`) });
     }
     await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
-    // Minor 2: Close by keyboard keeps focus on the page (not BODY).
-    await notice.getByRole("button", { name: /^Close/ }).focus();
+    // Minor 2: Discard draft by keyboard keeps focus on the page (not BODY).
+    await notice.getByRole("button", { name: /^Discard draft/ }).focus();
     await page.keyboard.press("Enter");
     await notice.waitFor({ state: "detached", timeout: 3000 });
     await page.waitForTimeout(50);
@@ -499,9 +499,12 @@ test("review item 2 (browser): closed-elsewhere rejection shows one readable gon
     assert.equal(allNotices.length, 1, `expected exactly 1 notice, got ${JSON.stringify(allNotices)}`);
     assert.match(allNotices[0], /No longer open, your draft is saved/);
     assert.match(allNotices[0], /Pick a color\?/);
-    assert.match(allNotices[0], /option 2 "Blue"/);
+    assert.match(allNotices[0], /· "Blue"/);
+    assert.doesNotMatch(allNotices[0], /option 2/);
     assert.doesNotMatch(allNotices[0], /\balt:1\b/);
     assert.doesNotMatch(allNotices[0], /\bbc1\b/);
+    const closeBtn = notice.getByRole("button", { name: /^Discard draft:/ });
+    assert.equal((await closeBtn.innerText()).trim(), "Discard draft");
     const bannerText = await page.getByTestId("boring-decision-banner").innerText();
     assert.doesNotMatch(bannerText, /kept open below/i, "banner must not say kept open below for a gone card");
     assert.match(bannerText, /no longer open/i);
@@ -581,5 +584,59 @@ test("review item 5 (browser): answer notice dock stays visible while a station 
     await notice.getByRole("button", { name: /^Close/ }).click();
     await page.getByTestId("answer-notice-dock").waitFor({ state: "detached", timeout: 3000 });
     assert.equal(state.posts.length, 1);
+  });
+});
+
+test("m1 + m2 + m3 (browser, phone 390x844): closed-elsewhere notice scrolls into view, omits option number, reads Discard draft in page and dock", { skip, timeout: 120_000 }, async t => {
+  const item = yn("pm1", "Pick a color?");
+  item.alts = ["Red", "Blue"];
+  const state = { items: [item], posts: [] };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: state.items } })],
+        ["**/__vibesquad/decisions/answer", route => {
+          const req = route.request().postDataJSON();
+          state.posts.push(req);
+          state.items = []; // closed elsewhere
+          return route.fulfill({ json: { ok: false, results: req.answers.map(a => ({ id: a.id, choice: a.choice, status: "rejected", error: "unknown or closed decision id" })) } });
+        }],
+      ],
+      url: baseUrl + DESK,
+      contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+    });
+    await page.locator("button", { hasText: /^Needs you/ }).first().click();
+    const card = page.getByTestId("boring-decision-card-pm1");
+    await card.waitFor({ timeout: 8000 });
+    await card.getByRole("button", { name: /Blue/ }).click();
+    await page.getByTestId("boring-decision-send-btn").first().click();
+    await page.getByTestId("boring-decision-send-now-btn").first().click();
+    const notice = page.locator('[data-testid="answer-notice-gone:pm1"]').first();
+    await notice.waitFor({ timeout: 8000 });
+    await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "answer-notice-gone:pm1", null, { timeout: 3000 });
+    const noticeBox = await notice.boundingBox();
+    const barBox = await page.getByTestId("boring-decision-bar").boundingBox();
+    assert.ok(noticeBox && noticeBox.y >= -1 && noticeBox.y + noticeBox.height <= 845, `notice is in phone viewport: ${JSON.stringify(noticeBox)}`);
+    assert.ok(!barBox || noticeBox.y + noticeBox.height <= barBox.y + 1, `notice is not hidden behind sticky bar: notice=${JSON.stringify(noticeBox)} bar=${JSON.stringify(barBox)}`);
+    const text = await notice.innerText();
+    assert.match(text, /· "Blue"/);
+    assert.doesNotMatch(text, /option 2/);
+    const pageBtn = notice.getByRole("button", { name: /^Discard draft:/ });
+    assert.equal((await pageBtn.innerText()).trim(), "Discard draft");
+    // Switch to Chat tab so AnswerNoticeDock renders the notice on phone.
+    await page.locator("button", { hasText: /^Chat$/ }).first().click();
+    const dock = page.getByTestId("answer-notice-dock");
+    await dock.waitFor({ timeout: 5000 });
+    const dockBtn = dock.locator('[data-testid="answer-notice-gone:pm1"]').getByRole("button", { name: /^Discard draft:/ });
+    assert.equal((await dockBtn.innerText()).trim(), "Discard draft");
+    await dockBtn.click();
+    await dock.waitFor({ state: "detached", timeout: 3000 });
+    // Reopening the ask has no saved draft left.
+    state.items = [item];
+    await page.locator("button", { hasText: /^Needs you/ }).first().click();
+    await card.waitFor({ timeout: 8000 });
+    assert.equal(await page.getByTestId("boring-decision-send-btn").count(), 0, "discarded draft did not come back");
   });
 });
