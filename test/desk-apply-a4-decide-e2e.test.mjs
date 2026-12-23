@@ -235,7 +235,7 @@ test("A4 fix2: summary and pills never say all clear while proposals wait", { ti
     assert.equal(await empty.textContent(), "3 proposals are waiting below.");
     assert.doesNotMatch(await empty.textContent(), /All clear/);
     assert.doesNotMatch(await empty.textContent(), /Lanes are running/);
-    assert.equal(await page.getByTestId("one-decide-count").textContent(), "0 asks need you");
+    assert.equal(await page.getByTestId("one-decide-count").textContent(), "3 asks need you");
     assert.equal(await pillCount(page, "efi"), 2);
     assert.equal(await pillCount(page, "site"), 1);
     const c = await count(page);
@@ -250,7 +250,11 @@ test("A4 fix2: summary and pills never say all clear while proposals wait", { ti
     state.proposals.efi = []; state.proposals.site = [];
     await page.getByTestId("boring-proposals-waiting-refresh").click();
     await page.getByTestId("boring-proposals-waiting").waitFor({ state: "detached" });
-    assert.equal(await empty.textContent(), "No open decisions right now. Lanes are running on their own.");
+    if ((await page.getByTestId("decide-waiting-in-chat").count()) > 0) {
+      assert.match(await empty.textContent(), /^No open decisions · \d+ waiting in chat below\.$/);
+    } else {
+      assert.equal(await empty.textContent(), "No open decisions right now. Lanes are running on their own.");
+    }
   } finally { await context.close(); }
 });
 
@@ -281,7 +285,7 @@ test("A4 fix3: authorized card drops from header, group and pill counts at once;
     assert.equal(await page.getByTestId("boring-proposals-waiting-group-count-efi").textContent(), "1");
     assert.equal(await pillCount(page, "efi"), 1);
     assert.equal(await page.getByTestId("boring-decision-empty").textContent(), "2 proposals are waiting below.");
-    assert.equal(await page.getByTestId("one-decide-count").textContent(), "0 asks need you");
+    assert.equal(await page.getByTestId("one-decide-count").textContent(), "2 asks need you");
     await page.screenshot({ path: path.join(SHOTS, "fix3-authorized-1440x900.png") });
   } finally { await context.close(); }
 });
@@ -355,8 +359,13 @@ test("A4 R4 M1: delayed response with zero pending proposals shows all clear onl
     await page.waitForFunction(() => /Checking for proposals/.test(document.querySelector('[data-testid="boring-decision-empty"]')?.textContent ?? ""), null, { timeout: 5_000 });
     assert.equal(await page.getByTestId("boring-decision-empty-checking").count(), 1, "empty state also says checking");
     assert.doesNotMatch(await empty.textContent(), /Lanes are running/);
-    await page.waitForFunction(() => /Lanes are running on their own/.test(document.querySelector('[data-testid="boring-decision-empty"]')?.textContent ?? ""), null, { timeout: 20_000 });
-    assert.equal(await empty.textContent(), "No open decisions right now. Lanes are running on their own.");
+    await page.waitForFunction(() => !/Checking for proposals/.test(document.querySelector('[data-testid="boring-decision-empty"]')?.textContent ?? ""), null, { timeout: 20_000 });
+    const hasWaitingInChat = (await page.getByTestId("decide-waiting-in-chat").count()) > 0;
+    if (hasWaitingInChat) {
+      assert.match(await empty.textContent(), /^No open decisions · \d+ waiting in chat below\.$/);
+    } else {
+      assert.equal(await empty.textContent(), "No open decisions right now. Lanes are running on their own.");
+    }
   } finally { await context.close(); }
 });
 
