@@ -15,7 +15,7 @@ import {
   snapSafeTmpdir,
 } from "../../runner/browser-env.mjs";
 import { killTree } from "../orphan-guard.mjs";
-import { acquireBrowserSlot, runWithSlotHeld, slotAlreadyHeld } from "./browser-slots.mjs";
+import { acquireBrowserSlot, BROWSER_SLOT_WAIT_MS, runWithSlotHeld, slotAlreadyHeld } from "./browser-slots.mjs";
 
 export { findBrowser, isSnapBrowser, SNAP_RUN_MAX_AGE_MS, snapSafeTmpdir } from "../../runner/browser-env.mjs";
 
@@ -529,6 +529,8 @@ export async function withBrowserSession({
   launchTimeoutMs = DEFAULT_LAUNCH_TIMEOUT_MS,
   stepTimeoutMs = DEFAULT_STEP_TIMEOUT_MS,
   closeTimeoutMs = DEFAULT_CLOSE_TIMEOUT_MS,
+  slotWaitMs = BROWSER_SLOT_WAIT_MS,
+  workTimeoutMs = 0,
 } = {}, fn) {
   let server = null;
   let baseUrl = "";
@@ -545,6 +547,9 @@ export async function withBrowserSession({
   };
 
   let slot = null; // idea-3277: held from launch to teardown so only a few Chromium sessions run at once suite-wide
+  let workTimer = null;
+  let workController = null;
+  let sessionSignal = signal;
   let gracefulCleanup = null;
   let forcedCleanup = null;
   const teardown = (force = false) => {
@@ -573,7 +578,7 @@ export async function withBrowserSession({
 
   const step = async (label, work, ms = stepTimeoutMs) => {
     try {
-      return await withStepTimeout(label, work, ms, { signal });
+      return await withStepTimeout(label, work, ms, { signal: sessionSignal });
     } catch (err) {
       if (/timed out after \d+ms|aborted/.test(String(err?.message ?? ""))) forceClose = true;
       throw err;
@@ -591,14 +596,25 @@ export async function withBrowserSession({
     }
     applySnapSafeTmpdir(exe);
     // Only a real Playwright BrowserType queues: the hang-guard tests inject fakes under 2s deadlines that a queue wait would eat.
-    if (typeof chromium?.name === "function") slot = await acquireBrowserSlot({ signal }); // outside any step(): queueing must not eat the launch/step deadlines
+    if (typeof chromium?.name === "function") {
+      slot = await acquireBrowserSlot({ signal, waitMs: slotWaitMs, throwOnTimeout: true }); // outside any step(): queueing must not eat the launch/step/work deadlines
+    }
+    if (workTimeoutMs > 0) {
+      workController = new AbortController();
+      workTimer = setTimeout(() => {
+        workController.abort(new Error(`browser session timed out after ${workTimeoutMs}ms`));
+      }, workTimeoutMs);
+      workTimer.unref?.();
+      workController.signal.addEventListener("abort", onAbort, { once: true });
+      sessionSignal = signal ? AbortSignal.any([signal, workController.signal]) : workController.signal;
+    }
     preLaunchKids = activeChildHandles();
     const launchPromise = Promise.resolve().then(() => runWithSlotHeld(() =>
       chromium.launch({ executablePath: exe, headless, args, timeout: launchTimeoutMs }),
     ));
     launchPromise.then(
       (b) => {
-        if (forceClose || signal?.aborted) {
+        if (forceClose || sessionSignal?.aborted) {
           void closeBrowser(b, { timeoutMs: closeTimeoutMs, force: true, extraProcs: captureNewKids() });
         }
       },
@@ -632,11 +648,32 @@ export async function withBrowserSession({
       return { context, page };
     };
 
-    return await fn({ browser, server, baseUrl, step, openPage });
+    if (!workController) {
+      return await fn({ browser, server, baseUrl, step, openPage });
+    }
+    const fnPromise = Promise.resolve().then(() => fn({ browser, server, baseUrl, step, openPage }));
+    fnPromise.catch(() => {});
+    return await new Promise((resolve, reject) => {
+      const onWorkAbort = () => {
+        forceClose = true;
+        reject(workController.signal.reason ?? new Error(`browser session timed out after ${workTimeoutMs}ms`));
+      };
+      if (workController.signal.aborted) {
+        onWorkAbort();
+        return;
+      }
+      workController.signal.addEventListener("abort", onWorkAbort, { once: true });
+      fnPromise.then(
+        (v) => { workController.signal.removeEventListener("abort", onWorkAbort); resolve(v); },
+        (e) => { workController.signal.removeEventListener("abort", onWorkAbort); reject(e); },
+      );
+    });
   } finally {
+    if (workTimer) clearTimeout(workTimer);
+    if (workController) workController.signal.removeEventListener("abort", onAbort);
     if (signal) signal.removeEventListener("abort", onAbort);
     try {
-      await teardown(forceClose || !!signal?.aborted);
+      await teardown(forceClose || !!sessionSignal?.aborted);
     } finally {
       slot?.release();
     }

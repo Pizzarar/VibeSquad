@@ -32,8 +32,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("station takeover preserves the track and attention, labels concepts, pins a hit, and Esc returns focus to Try", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("station takeover preserves the track and attention, labels concepts, pins a hit, and Esc returns focus to Try", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -129,8 +129,8 @@ test("station takeover preserves the track and attention, labels concepts, pins 
   });
 });
 
-test("project cockpit stations replace the Build workspace beneath the station strip", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("project cockpit stations replace the Build workspace beneath the station strip", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -174,8 +174,8 @@ test("project cockpit stations replace the Build workspace beneath the station s
   });
 });
 
-test("registered Release station renders display-only: no send/ask/hit controls one GET to the log endpoint and zero writes (non-demo mocked feed)", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("registered Release station renders display-only: no send/ask/hit controls one GET to the log endpoint and zero writes (non-demo mocked feed)", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
