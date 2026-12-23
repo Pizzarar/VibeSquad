@@ -3059,11 +3059,19 @@ export function BoringDecisionDesk({
     flashSquadTimerRef.current = setTimeout(() => setFlashSquadId(null), 1500);
   }, [revealSquad, visibleIds, store.items, waitingInChat]);
 
-  const renderSquadFeed = (groups: ReturnType<typeof groupFeedBySquad>, testId = "boring-decision-squad") => groups.map((grp) => (
+  const renderSquadFeed = (groups: ReturnType<typeof groupFeedBySquad>, testId = "boring-decision-squad") => groups.map((grp) => {
+    const squadKey = grp.squad.toLowerCase();
+    const pillCount = isOneDecide
+      ? (decideCounts.byProject.get(squadKey) ?? pills.all.find((p) => p.squadId.toLowerCase() === squadKey)?.openCount)
+      : undefined;
+    const countLabel = pillCount !== undefined && pillCount > grp.items.length
+      ? `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total)`
+      : `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"}`;
+    return (
     <div key={grp.squad} className={`boring-decision-squad-group${flashSquadId === grp.squad ? " is-flash" : ""}`} data-testid={`${testId}-${grp.squad}`} data-revealed={flashSquadId === grp.squad || undefined}>
       <div className="boring-decision-squad-label">
         <span>{views.find(view => view.team.id.toLowerCase() === grp.squad.toLowerCase())?.team.name?.trim() || grp.squadName}</span>
-        <span className="boring-decision-squad-count">{grp.items.length} {grp.items.length === 1 ? "decision" : "decisions"}</span>
+        <span className="boring-decision-squad-count">{countLabel}</span>
       </div>
       <div className="boring-decision-cards">
         {grp.items.map((item) => {
@@ -3248,7 +3256,8 @@ export function BoringDecisionDesk({
         })}
       </div>
     </div>
-  ));
+    );
+  });
 
   const totalStatusLanes = statusGroups.reduce((n, g) => n + g.lanes.length, 0);
   const liveStatusSection = (

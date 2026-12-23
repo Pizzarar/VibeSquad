@@ -294,3 +294,22 @@ test("F4: Waiting in chat and Blocked work cap at 5 rows with Show N more, and B
     assert.equal(await row.getAttribute("data-targeted"), "true", "hidden blocked row is expanded and targeted");
   });
 });
+
+test("F5: group header wording matches pill scope when chat/proposal/offscreen asks exist", { skip, timeout: 120_000 }, async (t) => {
+  const prop = {
+    teamId: "alpha",
+    item: {
+      laneId: "main",
+      authorizationState: "none",
+      proposal: { id: "prop-f5", title: "Prop F5", summary: "Summary", status: "open", revision: 1, promise: { kind: "deliver", direction: "Ship", spendingLimit: { maxUnits: 1, maxUsd: 5, maxTokens: 1e4 } } },
+    },
+  };
+  await openMockPage(t, { items: [ask("a1", "alpha"), ask("b1", "beta")], agents: [lead("alpha")], proposals: [prop] }, async (page) => {
+    await page.getByTestId("boring-proposals-waiting").waitFor({ timeout: 10_000 });
+    await page.waitForFunction(() => document.querySelector('[data-testid="boring-decision-pill-alpha"] .boring-decision-pill-count')?.textContent === "2", { timeout: 10_000 });
+    const alphaLabel = await page.getByTestId("boring-decision-squad-alpha").locator(".boring-decision-squad-count").innerText();
+    assert.equal(alphaLabel, "1 decision here (2 total)");
+    const betaLabel = await page.getByTestId("boring-decision-squad-beta").locator(".boring-decision-squad-count").innerText();
+    assert.equal(betaLabel, "1 decision");
+  });
+});
