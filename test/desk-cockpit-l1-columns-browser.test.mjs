@@ -144,27 +144,19 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
         assert.deepEqual(hit, { inRail: true, reachable: true, railScroll: 0, coversTimeline: false }, `${name}: Follow output ${JSON.stringify(hit)}`);
         await follow.click();
         await follow.waitFor({ state: "detached" });
-        // An opened row shows every answer button once its list is scrolled; none is cut off.
-        const openRow = rail.getByRole("list", { name: "Open decisions" }).getByRole("button", { name: items[0].ask });
-        await openRow.click();
-        for (const label of ["Ship it", "Hold"]) {
-          const b = rail.getByRole("group", { name: items[0].ask }).getByRole("button", { name: label, exact: true });
-          await b.evaluate(el => el.scrollIntoView({ block: "nearest" }));
-          const fit = await b.evaluate(el => { const r = el.getBoundingClientRect(), body = el.closest(".shell-v2-right-disclosure-body").getBoundingClientRect();
-            return r.top >= body.top - 1 && r.bottom <= body.bottom + 1 && r.height >= 24; });
-          assert.ok(fit, `${name}: "${label}" is fully inside the Needs you list once scrolled to`);
-        }
-        // Every option of every decision can be reached by scrolling the Needs you list.
-        const hold = rail.getByRole("button", { name: "Hold" }).first();
-        await hold.scrollIntoViewIfNeeded();
-        assert.ok(await hold.isVisible());
-        await rail.getByRole("list", { name: "Open decisions" }).getByRole("button", { name: chatAsk }).click();
-        const more = rail.getByTestId("decision-more");
-        await more.scrollIntoViewIfNeeded();
-        await more.click();
-        const alt = rail.getByRole("button", { name: "Re-slice s0 into smaller reviewable pieces" });
-        await alt.scrollIntoViewIfNeeded();
-        assert.ok(await alt.isVisible(), "the chat decision keeps its alternatives");
+        // One Decide: no rail Needs-you list or inline answer buttons; chat ask jumps to Decide where its options live.
+        assert.equal(await rail.getByRole("list", { name: "Open decisions" }).count(), 0, `${name}: no Needs-you list in right rail`);
+        assert.equal(await rail.getByTestId("decision-more").count(), 0, `${name}: no decision-more outside Decide`);
+        assert.equal(await rail.getByTestId("decision-do").count(), 0, `${name}: no decision-do outside Decide`);
+        await tl.evaluate(el => { el.scrollTop = 0; });
+        const chatCard = rail.getByTestId("decision-card-inline").filter({ hasText: chatAsk });
+        await chatCard.waitFor();
+        const chatAskId = await chatCard.getAttribute("data-ask-id");
+        await chatCard.getByTestId(`decision-jump-${chatAskId}`).click();
+        await page.getByTestId("boring-decision-desk").waitFor();
+        await page.locator(`[data-ask-id="${chatAskId}"][data-targeted="true"]`).waitFor();
+        const alt = page.getByRole("button", { name: /Re-slice s0 into smaller reviewable pieces/ });
+        assert.ok(await alt.isVisible(), "Decide shows the chat decision's alternatives");
       });
     }
   });

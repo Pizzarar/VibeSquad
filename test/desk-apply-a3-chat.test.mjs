@@ -144,6 +144,8 @@ test("the docked pin reopens a Not-now Apply slot after its host unmounts and re
     "./paseo": 'export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => { globalThis.sent++; }; export const clearNeedsYou = async () => {};',
     "./pinActions": 'export const dismissDecision = () => {}; export const dismissedVersion = () => 0; export const isDecisionDismissed = () => false; export const subscribeDismissed = () => () => {};',
     "./ContextChip": "export const AgentContextChip = () => null;",
+    "./ui": "export const cleanTitle = s => s;",
+    "./decideLink": "export const openDecideAt = id => { globalThis.jumpedTo = id; };",
     "./chatContext": "export const openContextAnswer = () => {};",
     "./phoneCockpitLogic": "export const openBuddy = () => {};",
     "./PinIdeas": 'export const findPinForAgent = () => ({ squad: { id: "fixture" } });',
@@ -170,10 +172,13 @@ test("the docked pin reopens a Not-now Apply slot after its host unmounts and re
           import { createRoot } from "react-dom/client";
           import { flushSync } from "react-dom";
           import { ChatDecisionContext, DecisionCard } from "../src/DecisionCard.tsx";
+          import { focusApplyControl } from "../src/ChatProposalApplyCard.tsx";
           const root = createRoot(document.body.appendChild(document.createElement("div")));
           const offer = { id: "d1", summary: "Apply it?", action: "Apply prop-a3000001", alternatives: [] };
           const context = { hasHeader: true, sticky: true, decisionStates: new Map([["d1", false]]) };
           globalThis.sent = 0;
+          globalThis.jumpedTo = null;
+          globalThis.reopenApply = id => focusApplyControl(id, document);
           globalThis.renderChat = props => flushSync(() => root.render(<ChatDecisionContext.Provider value={context}>
             <DecisionCard agentId="a1" offer={offer} variant="inline" {...props} />
             <DecisionCard agentId="a1" offer={offer} variant="pin" />
@@ -201,12 +206,14 @@ test("the docked pin reopens a Not-now Apply slot after its host unmounts and re
           await render({});
         }
         assert.equal(await host.count(), 1, `${name}: still dismissed`);
-        await page.getByTestId("decision-do").click();
-        await card.waitFor({ timeout: 3_000 }).catch(() => assert.fail(`${name}: the pin's Apply option did not reopen the card`));
+        assert.equal(await page.getByTestId("decision-do").count(), 0, `${name}: no decision-do outside Decide`);
+        await page.evaluate(() => globalThis.reopenApply("prop-a3000001"));
+        await card.waitFor({ timeout: 3_000 }).catch(() => assert.fail(`${name}: vs:reopen-apply did not reopen the card`));
         assert.equal(await page.evaluate(() => document.activeElement?.dataset.testid), "proposal-apply-btn", `${name}: Apply has focus`);
-        assert.equal(await page.getByTestId("decision-apply-missing").count(), 0, `${name}: no missing note`);
       }
-      assert.equal(await page.evaluate(() => globalThis.sent), 0, "reopening sends no reply");
+      await page.getByTestId("decision-jump-d1").click();
+      assert.equal(await page.evaluate(() => globalThis.jumpedTo), "d1", "pin jump button opens Decide at d1");
+      assert.equal(await page.evaluate(() => globalThis.sent), 0, "reopening and jumping send no reply");
     });
   } finally {
     await bundle.close();
