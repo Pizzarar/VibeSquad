@@ -1,6 +1,6 @@
 import { stageHandoffDraft, type HandoffDraft } from "./handoffDraft";
 import { useProfiles } from "./profiles";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { expandFolderMentions } from "./projectContext";
 import { appendContext, useCtxSources } from "./contextSources";
 import type { PaseoAgent } from "./agentTypes";
@@ -37,7 +37,7 @@ import {
 } from "./teams";
 import { titleFor } from "./teams";
 import { parkIdeasInInbox } from "./IdeaInbox";
-import { providerSpec } from "./pixel";
+import { providerSpec, TokenMeter } from "./pixel";
 import { openAgentInTab, paneOfAgent } from "./panes";
 import { setLastBrainstormProfile } from "./pinActions";
 import { useTimeline, Timeline, TimelineErrorBoundary, stripBootPreamble } from "./Timeline";
@@ -225,6 +225,14 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const vibe = useVibe();
   const boringChat = vibe === "boring" && !chatOnly;
   const [ctxPanelOpen, toggleCtxPanel] = useContextPanel();
+  // One Chat's Tools panel: open state lives here only, so chatOnly still leaves the shared dock/panel state alone.
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const toolsButton = useRef<HTMLButtonElement>(null);
+  const toolsId = useId();
+  const closeTools = () => {
+    setToolsOpen(false);
+    toolsButton.current?.focus();
+  };
   const isBs = isBrainstormAgent(agent);
   const isTopicBs = isTopicBrainstorm(agent);
   const { team, laneId: resolvedLaneId } = teamForAgent(agent);
@@ -758,6 +766,16 @@ ${draft}`);
     <aside
       className={boringChat ? "drawer boring-drawer" : "drawer"}
       style={boringChat ? (boringChatVars(agent) as CSSProperties) : undefined}
+      data-owns-escape={compactOverlordChat && toolsOpen ? "" : undefined /* the station strip leaves Esc to the open Tools panel */}
+      onKeyDown={compactOverlordChat && toolsOpen ? (e) => {
+        if (e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing) return;
+        // Inside the panel a field (the terminal, the file editor, a rename box) and an open dialog keep their own Esc.
+        if ((e.target as HTMLElement).closest(".chat-tools-panel :is(input, textarea, select, [contenteditable])")) return;
+        if (e.currentTarget.querySelector(".chat-tools-panel .modal-back")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        closeTools();
+      } : undefined}
       onDragOver={(e) => {
         if (Array.from(e.dataTransfer?.types ?? []).includes("Files")) {
           e.preventDefault();
@@ -889,6 +907,11 @@ ${draft}`);
             <BoringContextPanel key={agent.id} agent={agent} entries={entries} teamId={teamId} laneId={laneId} />
           </TimelineErrorBoundary>
         )}
+        {compactOverlordChat && toolsOpen && (
+          <TimelineErrorBoundary fallbackLabel="tools panel">
+            <BoringContextPanel agent={agent} entries={entries} teamId={teamId} laneId={laneId} overlay={{ id: toolsId, onClose: closeTools }} />
+          </TimelineErrorBoundary>
+        )}
         {vibe !== "boring" && dockOpen && !chatOnly && (
           <TimelineErrorBoundary fallbackLabel="dock">
             <RightDock key={agent.id} agent={agent} />
@@ -945,7 +968,21 @@ ${draft}`);
         switchBlocked={swapBlocked}
         sendBlocked={stagedSwapBlocked}
         phoneChat={phoneChat}
-        prompts={composerPrompts}
+        prompts={compactOverlordChat ? (
+          <>
+            {composerPrompts}
+            <div className="shell-v2-chat-status">
+              {used > 0 && budget > 0 && (
+                <div className="shell-v2-chat-context" role="group" aria-label={`Context used: ${used.toLocaleString()} of ${budget.toLocaleString()} tokens`} data-testid="one-chat-context">
+                  <span aria-hidden="true">Context</span>
+                  <TokenMeter used={used} budget={budget} />
+                </div>
+              )}
+              <button ref={toolsButton} type="button" className="btn small" data-testid="one-chat-tools-btn" aria-expanded={toolsOpen} aria-controls={toolsOpen ? toolsId : undefined}
+                title="Workers, Changes, Plan, Feed, Files and Terminal for this chat's agent" onClick={() => (toolsOpen ? closeTools() : setToolsOpen(true))}>Tools</button>
+            </div>
+          </>
+        ) : composerPrompts}
         onAskSecondModel={isRiffBot ? () => void draftCouncilVerb(teamId).then((drafted) => { if (!drafted) setCouncilOpen(true); }) : undefined}
       />
       {compactOverlordChat && <CouncilVerbHost />}

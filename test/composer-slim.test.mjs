@@ -8,7 +8,7 @@ const more = readFileSync(new URL("../src/ComposerMore.tsx", import.meta.url), "
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
 test("composer-slim: Stop is an icon button rendered only while running", () => {
-  const m = /\{running && !compactOverlordChat && \(\s*<button\s+className="btn ghost composer-stop-btn"[\s\S]*?<\/button>\s*\)\}/.exec(comp);
+  const m = /const turnButtons = running && !\(compactOverlordChat && switching\) && \(\s*<>\s*(<button\s+type="button"\s+className="btn ghost composer-stop-btn"[\s\S]*?<\/button>)/.exec(comp)?.slice(1);
   assert.ok(m);
   assert.match(m[0], /aria-label="Stop"/);
   assert.match(m[0], /data-testid="composer-stop-btn"/);
@@ -16,13 +16,15 @@ test("composer-slim: Stop is an icon button rendered only while running", () => 
   assert.doesNotMatch(m[0], /■ Stop/);
 });
 
-test("composer-slim: attach, secret and park-inbox live in the menu, not the row", () => {
+test("composer-slim: attach, secret and park-inbox live in the menu, not the row (One Chat: Attach is in the row instead)", () => {
   const menu = /<ComposerMore\b[\s\S]*?\bitems=\{\[([\s\S]*?)\]\}\s*\/>/.exec(comp)?.[1];
   assert.ok(menu, "ComposerMore items");
   for (const id of ["composer-attach-btn", "composer-secret-btn", "composer-park-inbox-btn"]) {
     assert.ok(menu.includes(`testid: "${id}"`), id);
     assert.ok(!comp.includes(`data-testid="${id}"`), `${id} no longer a bare row button`);
   }
+  assert.match(menu, /\.\.\.\(compactOverlordChat \? \[\] : \[\{ key: "attach"/);
+  assert.match(comp, /\{compactOverlordChat && \(\s*<button type="button"[^\n]*data-testid="boring-composer-attach-btn"[^\n]*aria-label="Attach file or image"/);
   assert.match(menu, /isBs/);
   assert.match(comp, /<button className=\{compactOverlordChat \? "btn shell-v2-chat-send" : "btn"\} disabled=\{busy/);
 });
