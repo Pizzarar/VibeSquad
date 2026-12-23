@@ -1204,6 +1204,7 @@ export function registryModeCeiling(row) {
 export function routingMode(provider, model, { modes = {}, modelModes = {} } = {}) {
   const id = normalizeProviderFamily(provider);
   const runner = ROUTE_POOLS[id]?.runner ?? id;
+  const modelId = String(model ?? "").trim().toLowerCase();
   const row = modeRow(model);
   const pool = poolOfRun(runner, model) || row?.pool || id;
   const direct = ROUTE_POOLS[pool]?.direct;
@@ -1214,7 +1215,7 @@ export function routingMode(provider, model, { modes = {}, modelModes = {} } = {
   // A dedicated runner switch controls its own account, even if its name is also a model lineage.
   const familyMode = PROVIDERS[family]?.capPool ? undefined : modes[providerModeKey(family) || family];
   return strictest(registryModeCeiling(row), modes[id], modes[runner], modes[pool], modes[direct],
-    familyMode, modelModes[row?.id], modelModes[bare?.id]);
+    familyMode, modelId ? modelModes[modelId] : undefined, modelModes[row?.id], modelModes[bare?.id]);
 }
 
 /** Whether a model is blocked by an account region setting. */
@@ -1237,6 +1238,16 @@ export function splitThinkingSuffix(modelId) {
   const match = THINKING_SUFFIX_RE.exec(id);
   if (!match) return { base: id, effort: null };
   return { base: id.slice(0, match.index), effort: match[1].toLowerCase() };
+}
+
+/** Concrete effort-suffixed variant id that will launch on thinkingSuffixes providers (else `model`). */
+export function effortVariantModel(provider, model, effort) {
+  if (!model || !effort) return model;
+  const id = normalizeProviderFamily(provider);
+  const runner = ROUTE_POOLS[id]?.runner ?? id;
+  if (!providerUsesThinkingSuffixes(runner)) return model;
+  const { base } = splitThinkingSuffix(model);
+  return base ? `${base}-${String(effort).trim().toLowerCase()}` : model;
 }
 
 /** Resolve a base model line + effort to the concrete suffixed id offered by a thinkingSuffixes provider.

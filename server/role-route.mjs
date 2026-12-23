@@ -12,7 +12,7 @@ import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProf
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, rungModels, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, capBlocksModel, isCheapModelCap, providerUsesThinkingSuffixes, splitThinkingSuffix } from "./provider-registry.mjs";
+import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, rungModels, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, capBlocksModel, isCheapModelCap, providerUsesThinkingSuffixes, splitThinkingSuffix, effortVariantModel } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -385,7 +385,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
       const t = tierForPool(pool);
       const rung = rungs[pool]?.[t];
       const options = { routingModes, writers, modality, now, lookup, stakes: rs };
-      let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => t === "cheap" ? selectCheap(pool, model, checkEffort(pool, effort, model)) : modelCapped(model) ? null : select(pool, model, checkEffort(pool, effort, model)) })[0];
+      let pick = roleRungs(pool, t, found?.key, rung, { ...options, modeEffort: (model, effort) => checkEffort(pool, effort, model), selectModel: (model, effort) => t === "cheap" ? selectCheap(pool, model, checkEffort(pool, effort, model)) : modelCapped(model) ? null : select(pool, model, checkEffort(pool, effort, model)) })[0];
       if (!pick && callerModel && pool === callerPool && !exProvider && !exModel) {
         // Keep the pool in the role walk when only its default launch model is missing.
         const defaultPick = roleRungs(pool, t, found?.key, rung, {
@@ -393,7 +393,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
         })[0];
         const effort = callerModel.effort || (defaultPick && checkEffort(pool, defaultPick.effort, callerModel.model));
         const model = defaultPick && select(pool, callerModel.model, effort);
-        if (model && !modelCapped(model) && routingMode(pool, model, routingModes) !== "off" &&
+        if (model && !modelCapped(model) && routingMode(pool, effortVariantModel(pool, model, effort), routingModes) !== "off" &&
             sharedPoolAllows(pool, t, found?.key, model, rungs) &&
             !writers.includes(familyOfProviderModel(pool, model))) {
           const { row } = resolveRegisteredModel(pool, model, effort);
@@ -562,6 +562,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     const matchedRung = pinnedModel && fallback ? rungModels(fallback).find(c => c.model === exModel) : undefined;
     const pinnedOpts = {
       routingModes, writers, modality, now, lookup, stakes: rs,
+      modeEffort: (model, effort) => checkEffort(provider, effort, model),
       selectModel: (model, effort) => modelCapped(model) ? null : select(provider, model, checkEffort(provider, effort, model)),
     };
     const pinned = !pinnedModel && fallback && (
@@ -592,12 +593,13 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
 
   if (isRegionGated(model)) return regionRefusal(model);
 
-  const mode = provider && routingMode(provider, model, routingModes);
+  const launchedModel = provider ? effortVariantModel(provider, model, effort) : model;
+  const mode = provider && routingMode(provider, launchedModel, routingModes);
   const providerOff = provider && routingMode(provider, "", routingModes) === "off";
   if (provider && !disabledOverride && (exProvider || exModel) && mode === "off") {
     reasons.unshift(providerOff ? "provider-disabled" : "model-disabled");
     provider = model = undefined;
-  } else if (provider && !providerOff && (modeRow(model)?.status === "off" || mode !== "off") &&
+  } else if (provider && !providerOff && (modeRow(launchedModel)?.status === "off" || mode !== "off") &&
       select(provider, model, effort) === null) {
     exclusions[provider] = "model-unavailable";
     reasons.unshift("model-unavailable");
