@@ -97,7 +97,7 @@ import { readLessons } from "./lessons.mjs";
 import { readLaneSpec } from "./lane-spec.mjs";
 import {
   OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals, findProposals,
-  applyToProposal, authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage, laneHasAuthorizedPromise,
+  applyToProposal, authorizeProposalBuild, revokeProposalBuild, landProposal, unlandProposal, proposalBuildAuthState, summarizeLaneProposalStage, laneHasAuthorizedPromise,
   PROPOSAL_ID_RE, assertAuthorizedPromise, recordProposalChoice, setProposalPromise,
   upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
 } from "./proposals.mjs";
@@ -1673,6 +1673,18 @@ export async function handleProposals(req, res, caller, rootDir, operation, opts
       case "upsert-dissent":
         result = upsertDissent(teamId, lane, proposalId, patch, actor, rootDir);
         break;
+      case "land-promise":
+      case "unland-promise": {
+        // idea-3479: lane lead, the Squad's Overlord (role lead) or the owner; a Buddy or worker is refused.
+        if (!owner && caller.role !== "lead") {
+          return sendJson(res, 403, { ok: false, error: "Only a lane lead, the Overlord or the owner may stamp a Promise landed", code: "PROPOSAL_LANDING_FORBIDDEN" });
+        }
+        const input = { proposalId, ...(action === "land-promise" && { sha: body.sha, ...(body.part !== undefined && { part: body.part }) }) };
+        result = action === "land-promise"
+          ? landProposal(teamId, lane, input, actor, rootDir, undefined, opts.landingOpts)
+          : unlandProposal(teamId, lane, input, actor, rootDir);
+        return sendFor(req, res, 200, { ok: true, proposal: withAuthorizationState(result.proposal), landing: result.landing }, rootDir);
+      }
       default:
         return sendJson(res, 400, { ok: false, error: "Unknown proposal action" });
     }
