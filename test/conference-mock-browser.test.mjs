@@ -44,7 +44,7 @@ function makeRoomFixture() {
         roundId: "round-1",
         ts: new Date().toISOString(),
         status: "done",
-        owner: "Review the opening premise draft and sharpen what makes each round tense and memorable. Build on each other's ideas, disagree openly, and bring concrete moments of play.\n\n1. Premise: what pulls the player forward?\n2. Core loop: which manual steps stay fun?\n3. Failure: how should shortcuts come due fairly?",
+        owner: "Review the opening premise draft and sharpen what makes each round tense and memorable. Build on each other's ideas, disagree openly, and bring concrete moments of play.\n\n1. **Premise:** what pulls the player forward?\n2. Core loop: which manual steps stay fun?\n3. Failure: how should shortcuts come due fairly?",
         replies: [
           {
             seatIndex: 0,
@@ -354,6 +354,19 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     }
 
     // Exercise core Conference interactions:
+    // 0. Owner pitch renders its numbered list and bold, with no raw markers left over
+    const pitchText = page.locator(".conf-mock-owner-text").first();
+    assert.equal(await pitchText.locator("ol > li").count(), 3);
+    assert.equal(await pitchText.locator("li strong").first().innerText(), "Premise:");
+    assert.equal((await pitchText.innerText()).includes("**"), false);
+    assert.equal(await page.getByTestId("conf-free-seats").innerText().then(text => /^5\s+seats free\. Click a model to sit it down\.$/.test(text)), true);
+    // The next-round note counts the seats and claims no token figure when no doc will be sent (doc-1 already went in round 1).
+    assert.match(await page.getByTestId("conf-mock-token-note").innerText(), /^Next round: 3 seats(?!, context)/);
+    // An empty box sends nothing: the button only puts the cursor in it.
+    await page.getByRole("button", { name: "Pitch to Conference", exact: true }).click();
+    assert.equal(await page.getByLabel("Pitch").evaluate(el => el === document.activeElement), true);
+    assert.equal(state.pitches.length, 0, "an empty pitch must never start a round");
+
     // 1. Unavailable disclosure
     await page.locator(".conf-mock-unavail-sum").click();
     assert.equal(await page.getByText("Unavailable One").isVisible(), true);
@@ -369,7 +382,12 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     await page.getByTestId("conf-pin-banner").waitFor();
     await page.getByTestId("conf-lineup-seat").first().click();
     await page.getByTestId("conf-pinned-tag").waitFor();
-    assert.match(await page.getByTestId("conf-pinned-tag").innerText(), /Model Alpha/);
+    assert.match(await page.getByTestId("conf-pinned-tag").innerText(), /Seat 1, Model Alpha/);
+    // Ask Overlord only fills the chat draft with the pinned spot.
+    await page.getByTestId("conf-pinned-tag").getByRole("button", { name: "Ask Overlord" }).click();
+    await page.getByTestId("conf-action-notice").waitFor();
+    assert.match(await page.getByTestId("conf-action-notice").innerText(), /Nothing was sent/);
+    assert.match(await page.locator("#shell-v2-overlord-chat textarea").inputValue(), /Looking at: Seat 1, Model Alpha/);
 
     // 4. Pitch to Conference sends round (and enabled button stays readable)
     await page.getByLabel("Pitch").fill("Follow-up pitch text");
@@ -386,6 +404,12 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     assert.equal(state.vsLogPosts[0].type, "needs-you");
     assert.match(state.vsLogPosts[0].summary, /Conference Slate: Premise Review/);
     assert.equal(state.vsLogPosts[0].text.includes("Keep the core loop"), false, "must not copy raw untrusted Slate body into decision card");
+
+    // Same unchanged Slate again: reopens its card, never files a second one
+    await openConference(page);
+    await page.getByTestId("conf-take-to-decide").click();
+    await page.waitForTimeout(250);
+    assert.equal(state.vsLogPosts.length, 1, "an unchanged Slate must not be filed twice");
 
     assert.deepEqual(errors, [], `unexpected page errors: ${errors.join("; ")}`);
   });
