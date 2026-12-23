@@ -115,7 +115,7 @@ test("100 units keep Home, Decide, Needs you and project badges in agreement", (
   assert.ok(homeDecide, "Home shows a Decide section");
   assert.match(homeDecide, /title="Open items">10</);
   assert.equal(matches(homeDecide, /class="home-row-link"/g), 5);
-  assert.match(homeDecide, /85 more in Decide/);
+  assert.match(homeDecide, /5 more in Decide/);
   assert.match(result.station, /aria-label="Decide, 10 open" aria-current="page"/);
   assert.match(result.station, /data-testid="boring-decisions-nav-count"[^>]+data-tone="error">· 10</);
 

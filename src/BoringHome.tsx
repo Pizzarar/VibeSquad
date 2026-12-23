@@ -78,7 +78,7 @@ export function BoringHome({ owner, inWorkspace, decisions, decideCount, attenti
   const running = new Set(views.filter(view => view.running > 0).map(view => view.team.id));
   const { decide, active, discovery, watch } = buildHomePortfolio(digest, decisions, history, now, running);
   const decideRows = [
-    ...attention.map(row => ({ row, since: row.since, priority: row.item.kind === "error" || row.item.kind === "permission" ? 0 : 1 })),
+    ...attention.filter(row => Boolean(row.chatDecisionId)).map(row => ({ row, since: row.since, priority: row.item.kind === "error" || row.item.kind === "permission" ? 0 : 1 })),
     ...decide.map(item => ({ item, since: item.ts, priority: 1 })),
   ].sort((a, b) => a.priority - b.priority || a.since - b.since);
   const moreDecide = decideRows.length - NEEDS_YOU_VISIBLE;
