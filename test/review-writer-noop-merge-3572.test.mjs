@@ -239,3 +239,110 @@ test("idea-3572 (d): isNoopMerge fails closed on non-merges, edited merges, bad 
     assert.equal(await isNoopMerge(repo, edited), false);
   }),
 );
+
+test("idea-3572 H1: merge tree == out-of-range ancestor of base refuses (ported Bug205 PoC)",
+  withRepo(async ({ repo, root }) => {
+    const r1 = root;
+    const r2 = commitFile(repo, "test/token-flag-readers-2821.test.mjs", "HARDENED security check\n", T0 - 5 * MIN);
+    git(repo, ["update-ref", "refs/remotes/origin/master", r2]);
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    commitFile(repo, "shared.txt", "legit claude work\n", T0);
+    // Unknown actor checks out old master R1 and merges unit with -s ours -> tree == R1, reverting R2.
+    git(repo, ["checkout", "-q", "--detach", r1]);
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", UNIT], T0 + 3 * 60 * MIN);
+    const m = git(repo, ["rev-parse", "HEAD"]);
+    git(repo, ["checkout", "-q", "-B", UNIT, m]);
+    assert.equal(await isCleanMerge(repo, m), false);
+    assert.equal(await isNoopMerge(repo, m), true); // tree matches parent R1, which is out of range
+
+    const agents = [writerRun("rn-claude", "claude", "claude-opus-5-5", repo, T0 - MIN, T0 + 2 * MIN)];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.elevated, true);
+    assert.equal(review.base, r2);
+    await assert.rejects(
+      promiseWriters(repo, labels, review, agents),
+      error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
+        error.message.includes(m.slice(0, 8)),
+    );
+  }),
+);
+
+test("idea-3572 H1: nested skipped merges bottoming out on an out-of-range parent refuse",
+  withRepo(async ({ dir, repo, root }) => {
+    const r1 = root;
+    const r2 = commitFile(repo, "test/token-flag-readers-2821.test.mjs", "HARDENED security check\n", T0 - 5 * MIN);
+    git(repo, ["update-ref", "refs/remotes/origin/master", r2]);
+
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    commitFile(repo, "shared.txt", "legit p1\n", T0);
+    const side2 = join(dir, "worktrees", "side-nested");
+    git(repo, ["worktree", "add", "-q", "-b", "side-nested", side2, r2]);
+    commitFile(side2, "other.txt", "legit p2\n", T0 + 10 * MIN);
+
+    // M1: -s ours from out-of-range R1 merging UNIT -> tree == R1 (out of range).
+    git(repo, ["checkout", "-q", "--detach", r1]);
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", UNIT], T0 + 2 * 60 * MIN);
+    const m1 = git(repo, ["rev-parse", "HEAD"]);
+    // M2: -s ours from M1 merging side-nested -> tree == M1 == R1 (nested chain bottoming out of range).
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", "side-nested"], T0 + 3 * 60 * MIN);
+    const m2 = git(repo, ["rev-parse", "HEAD"]);
+    git(repo, ["checkout", "-q", "-B", UNIT, m2]);
+    assert.equal(await isNoopMerge(repo, m1), true);
+    assert.equal(await isNoopMerge(repo, m2), true);
+
+    const agents = [
+      writerRun("rn-claude-p1", "claude", "claude-opus-5-5", repo, T0 - MIN, T0 + MIN),
+      writerRun("rn-gemini-p2", "antigravity-cli", "gemini-4-neon", side2, T0 + 9 * MIN, T0 + 11 * MIN),
+    ];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.elevated, true);
+    await assert.rejects(
+      promiseWriters(repo, labels, review, agents),
+      error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
+        error.message.includes(m1.slice(0, 8)) &&
+        error.message.includes(m2.slice(0, 8)),
+    );
+  }),
+);
+
+test("idea-3572 H1: nested -s ours over a clean merge with an out-of-range parent refuses",
+  withRepo(async ({ dir, repo, root }) => {
+    const r1 = root;
+    const r2 = commitFile(repo, "test/token-flag-readers-2821.test.mjs", "HARDENED security check\n", T0 - 5 * MIN);
+    git(repo, ["update-ref", "refs/remotes/origin/master", r2]);
+
+    // C1: clean merge of out-of-range R1 and an empty commit (tree == R1, reverting R2).
+    const emptyBranch = join(dir, "worktrees", "side-empty");
+    git(repo, ["worktree", "add", "-q", "-b", "side-empty", emptyBranch, r1]);
+    git(emptyBranch, ["commit", "-q", "--allow-empty", "-m", "empty"], T0);
+    git(repo, ["checkout", "-q", "--detach", r1]);
+    git(repo, ["merge", "-q", "--no-ff", "--no-edit", "side-empty"], T0 + MIN);
+    const c1 = git(repo, ["rev-parse", "HEAD"]);
+    assert.equal(await isCleanMerge(repo, c1), true);
+
+    // Side branch with a legit commit off R2.
+    const side2 = join(dir, "worktrees", "side-real");
+    git(repo, ["worktree", "add", "-q", "-b", "side-real", side2, r2]);
+    commitFile(side2, "shared.txt", "legit work\n", T0 + 10 * MIN);
+
+    // M2: -s ours on C1 merging side-real -> tree == C1 == R1.
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", "side-real"], T0 + 3 * 60 * MIN);
+    const m2 = git(repo, ["rev-parse", "HEAD"]);
+    git(repo, ["checkout", "-q", "-B", UNIT, m2]);
+
+    const agents = [
+      writerRun("rn-claude-empty", "claude", "claude-opus-5-5", emptyBranch, T0 - MIN, T0 + 30 * 1000),
+      writerRun("rn-gemini-real", "antigravity-cli", "gemini-4-neon", side2, T0 + 9 * MIN, T0 + 11 * MIN),
+    ];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.elevated, true);
+    await assert.rejects(
+      promiseWriters(repo, labels, review, agents),
+      error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
+        error.message.includes(m2.slice(0, 8)),
+    );
+  }),
+);

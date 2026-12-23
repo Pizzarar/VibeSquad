@@ -1,6 +1,6 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, isCleanMerge, isNoopMerge, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
+import { defaultGit, isCleanMerge, noopMergeParents, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 
@@ -157,16 +157,59 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
       }
     }
     // Keep merges in the evidence check. The parent count is for diagnostics only.
+    const parentList = parents.trim() ? parents.trim().split(/\s+/) : [];
     return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true,
-      isMerge: parents.includes(" ") };
+      isMerge: parentList.length > 1, parents: parentList };
   });
   // idea-3392: a clean merge (tree == git's own merge of its parents) adds no hand-written change, so it needs no writer
   // run and names no writer: a lead's batch `merge --no-ff` of reviewed units. Writers still come from the non-merge
   // commits. A resolved, edited or octopus merge, or any git error, stays in the check (fail closed).
-  // idea-3572: a no-op merge (tree == one of its parents, e.g. `merge -s ours`) likewise adds no content of its own;
-  // its content is explained by the parent commits, which remain in the evidence check.
+  // idea-3572: a no-op merge (tree == one of its parents, e.g. `merge -s ours`) may be skipped only when a matching
+  // parent is grounded in the scanned range (never an out-of-range ancestor, and never a chain of skipped merges that
+  // bottoms out outside the range). Unskipped commits (non-merges, real resolutions) ground their descendants because
+  // cumulativeWriters still requires writer evidence for them; a clean merge grounds descendants only when all its
+  // parents are grounded.
+  const meta = new Map();
+  for (const c of all) {
+    if (!c.isMerge) continue;
+    const clean = await isCleanMerge(cwd, c.sha);
+    const matchedParents = clean ? [] : await noopMergeParents(cwd, c.sha);
+    meta.set(c.sha, { clean, matchedParents });
+  }
+  const grounded = new Set();
+  const noopSkipped = new Set();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = all.length - 1; i >= 0; i--) {
+      const c = all[i];
+      if (grounded.has(c.sha)) continue;
+      if (!c.isMerge) {
+        grounded.add(c.sha);
+        changed = true;
+        continue;
+      }
+      const { clean, matchedParents } = meta.get(c.sha);
+      if (clean) {
+        if (c.parents.every(p => grounded.has(p))) {
+          grounded.add(c.sha);
+          changed = true;
+        }
+      } else if (matchedParents.some(p => grounded.has(p))) {
+        noopSkipped.add(c.sha);
+        grounded.add(c.sha);
+        changed = true;
+      } else if (matchedParents.length === 0) {
+        grounded.add(c.sha);
+        changed = true;
+      }
+    }
+  }
   const commits = [];
-  for (const c of all) if (!c.isMerge || !(await isCleanMerge(cwd, c.sha) || await isNoopMerge(cwd, c.sha))) commits.push(c);
+  for (const c of all) {
+    if (!c.isMerge) commits.push(c);
+    else if (!meta.get(c.sha).clean && !noopSkipped.has(c.sha)) commits.push(c);
+  }
   // idea-2840: writer runs are matched by their worktree's git branch and by where the commits were made, not only by the
   // worktree's name (w2-2-a committed to onechat-w2-2-a).
   const worktrees = await loadRunWorktrees(cwd, agents);
