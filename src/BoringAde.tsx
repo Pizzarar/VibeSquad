@@ -613,6 +613,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       mainRef.current?.focus({ preventScroll: true });
     }
   }, [shellV2, mockSingleBar]);
+  // Home in the new look reads this feed too; the new look always runs in the v2 shell (useShellMode), so it is on there.
   const schedulerFeed = useSchedulerStatus(shellV2 && owner);
   useEffect(() => { reportStationSchedulerFresh(!!schedulerFeed.status && !schedulerFeed.error); }, [schedulerFeed.status, schedulerFeed.error]);
   const laneStages = useLaneStages(shellV2);
@@ -1816,7 +1817,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         {wrapWorkspace(<>
         {!opening && homeView && (() => {
           const homeEl = (
-            <BoringHome inWorkspace={workspace} decisions={decisionScope.portfolioItems} decideCount={decideCount} decideCountsByProject={decideCountsByProject} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
+            <BoringHome schedulerFeed={schedulerFeed} inWorkspace={workspace} decisions={decisionScope.portfolioItems} decideCount={decideCount} decideCountsByProject={decideCountsByProject} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
               onNewProject={ownerCanEdit ? onNewSquad : undefined} projectModel={boringSidebarModel} onOpenLane={openHomeLane}
               onOpenAttention={() => openOneDecide()}
               onOpenMain={v => pickCore("_riffbot", boringSidebarModel(v, now).core.riffbot.agentId, v.team.id)}

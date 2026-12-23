@@ -737,3 +737,30 @@ test("Home with skin OFF keeps the original classic Home layout unchanged", { sk
     assert.deepEqual(await home.getByRole("heading", { level: 2 }).allTextContents(), ["Try", "Projects"]);
   });
 });
+
+test("Home final-mock: a refused scheduler read says unavailable, not \"not tracked\"", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [...makeRoutes(), ["**/__vibesquad/scheduler/status*", route => route.fulfill({ status: 403, json: { error: "forbidden" } })]],
+      url: baseUrl + "/?view=home",
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+      initScript: skinInit("dark"),
+      defaultTimeout: 10_000,
+    });
+    await page.getByTestId("home-kpi-promised").getByText("promised work unavailable").waitFor();
+    assert.equal(await page.getByTestId("home-mock-spend").innerText(), "Spend unavailable");
+  });
+});
+
+test("Home final-mock gets the shell's scheduler feed even when the saved shell is Classic", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: makeRoutes(),
+      url: baseUrl + "/?view=home",
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+      initScript: skinInit("dark", `localStorage.setItem("vs.shell", "classic");`),
+      defaultTimeout: 10_000,
+    });
+    await page.getByTestId("home-kpi-promised").getByText("33%").waitFor();
+  });
+});

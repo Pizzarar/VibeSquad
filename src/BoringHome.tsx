@@ -26,7 +26,7 @@ import { isThrowawayLane } from "../server/lane-pure.mjs";
 import { UtilityIcon } from "./utilityIcons";
 import { formatUsd, type SchedulerStatus } from "./shellV2Logic";
 import { useSkin } from "./useSkin";
-import { useSchedulerStatus } from "./BoringShellV2";
+import type { SchedulerFeed } from "./BoringShellV2";
 import { useUsage } from "./UsageDashboard";
 import { providerBoxes } from "./usageHelpers";
 import { railInitials } from "./shellV2RailInitials";
@@ -37,6 +37,8 @@ import "./boringHomeMock.css";
 
 type Props = {
   owner: string;
+  /** The shell's one scheduler feed. Missing means there is none, and the new look says so. */
+  schedulerFeed?: SchedulerFeed;
   inWorkspace?: boolean;
   decisions: DecisionItem[];
   decideCount?: number | null;
@@ -60,7 +62,7 @@ export const HOME_TRY_VISIBLE = 5;
 export const HOME_PROJECTS_VISIBLE = 6;
 const HOME_DIGEST_TIMEOUT_MS = 15_000;
 
-export function BoringHome({ owner, inWorkspace, decisions, decideCount, decideCountsByProject, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
+export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decideCount, decideCountsByProject, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
   const skinOn = useSkin();
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
   const [history, setHistory] = useState(() => readTryHistory(owner));
@@ -110,6 +112,7 @@ export function BoringHome({ owner, inWorkspace, decisions, decideCount, decideC
   if (skinOn) {
     return (
       <HomeMockView
+        schedulerFeed={schedulerFeed}
         digest={digest}
         error={error}
         onRetry={() => setRequest(value => value + 1)}
@@ -214,6 +217,7 @@ type DecideEntry =
   | { item: DecisionItem; since: number; priority: number };
 
 type HomeMockViewProps = {
+  schedulerFeed?: SchedulerFeed;
   digest: ReturnDigest | null;
   error: boolean;
   onRetry: () => void;
@@ -242,14 +246,13 @@ type HomeMockViewProps = {
 };
 
 function HomeMockView({
-  digest, error, onRetry, decideRows, badgeCount, active, discovery, watch,
+  schedulerFeed, digest, error, onRetry, decideRows, badgeCount, active, discovery, watch,
   showAllTry, setShowAllTry, moreTry, record, restoredFocus,
   views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject,
   onOpenLane, onOpenAttention, onOpenAttentionRow, onOpenMain, decideCountsByProject,
 }: HomeMockViewProps) {
   const inMockFrame = useStationMockFrame();
   useStationFrameTitle(inMockFrame ? "Home: all projects" : null);
-  const schedulerFeed = useSchedulerStatus(true);
   const usage = useUsage(null);
   // Sorted so a drag reorder does not restart the feed.
   const okProjectIds = useMemo(() => views.map(view => view.team.id).filter(id => id !== UNASSIGNED.id).sort(), [views]);
@@ -276,7 +279,8 @@ function HomeMockView({
     };
   }, [projectsMenuOpen]);
 
-  const scheduler: SchedulerStatus | null = schedulerFeed.status;
+  const scheduler: SchedulerStatus | null = schedulerFeed?.status ?? null;
+  const feedUnavailable = !schedulerFeed || (schedulerFeed.error && !scheduler);
   const promised = useMemo(() => computePromisedProgress(scheduler), [scheduler]);
   const totalSpend = useMemo(() => computePortfolioSpend(scheduler), [scheduler]);
   const awayEntries = useMemo(() => recentAwayEntries(digest, 5), [digest]);
@@ -360,6 +364,9 @@ function HomeMockView({
           {formatUsd(totalSpend)} spent
         </span>
       )}
+      {feedUnavailable && (
+        <span className="home-mock-toolbar-spend" data-testid="home-mock-spend">Spend unavailable</span>
+      )}
     </div>
   );
 
@@ -401,11 +408,11 @@ function HomeMockView({
           className="home-mock-kpi"
           data-tone="muted"
           data-testid="home-kpi-promised"
-          title={promised.pct !== null ? `${promised.done} of ${promised.total} promised items built` : "No promised work tracked yet"}
+          title={promised.pct !== null ? `${promised.done} of ${promised.total} promised items built` : feedUnavailable ? "Couldn't load promised work" : "No promised work tracked yet"}
         >
           <span className="home-mock-kpi-num">{promised.pct !== null ? `${promised.pct}%` : "—"}</span>
           <span className="home-mock-kpi-label">
-            {promised.pct !== null ? "of promised work built" : "promised work not tracked"}
+            {promised.pct !== null ? "of promised work built" : feedUnavailable ? "promised work unavailable" : "promised work not tracked"}
           </span>
         </div>
       </section>

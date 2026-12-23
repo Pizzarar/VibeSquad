@@ -3,11 +3,12 @@
 // Strictly reuses featureDetailLogic + featureTimelineLogic + featureTimelineTiming + SchedulerStatus — no new server fields.
 // The plan, "Done when" and Park / Resume come from featurePageActions.ts. Sections without real data (diagram, per-line
 // passed/checking words, cost split) are omitted.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildFeatureDetailModel, FEATURE_STAGES } from "./featureDetailLogic.ts";
 import { parkControl, useFeaturePlan, useParkAction, type ParkControl } from "./featurePageActions.ts";
 import type { FeatureAgentBadge } from "./featureTimelineTiming.ts";
 import { usePendingPromises } from "./ShellV2PromiseTrack.tsx";
+import { useDeviceRole } from "./userName.ts";
 import { useRunnerLink } from "./WorkingSignal.tsx";
 import { liveness } from "./workingSignalLogic.ts";
 import { useStationProject } from "./stations/project.ts";
@@ -47,14 +48,18 @@ function useLightTheme(): boolean {
   return light;
 }
 
-function useFeatureScheduler(projectId: string) {
-  const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean; loadedAt: number | null; loading: boolean }>({
-    status: null,
-    error: false,
-    loadedAt: null,
-    loading: true,
-  });
+type FeatureSchedulerState = { status: SchedulerStatus | null; error: boolean; loadedAt: number | null; loading: boolean };
+const NOT_LOADED: FeatureSchedulerState = { status: null, error: false, loadedAt: null, loading: true };
+
+/** Owner-only read: the server refuses other devices, so nothing is requested while `active` is false. */
+function useFeatureScheduler(projectId: string, active: boolean) {
+  const [state, setState] = useState<FeatureSchedulerState>(NOT_LOADED);
+  const loadRef = useRef<(() => void) | null>(null);
   useEffect(() => {
+    if (!active) {
+      setState(NOT_LOADED);
+      return;
+    }
     let current = true;
     let revision = 0;
     const load = async () => {
@@ -69,6 +74,7 @@ function useFeatureScheduler(projectId: string) {
         if (current && at === revision) setState(prev => ({ ...prev, error: true, loading: false }));
       }
     };
+    loadRef.current = () => void load();
     const onReturn = dedupedLoader(load);
     onReturn();
     const timer = window.setInterval(load, 30_000);
@@ -77,12 +83,19 @@ function useFeatureScheduler(projectId: string) {
     window.addEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
     return () => {
       current = false;
+      loadRef.current = null;
       window.clearInterval(timer);
       stopListening();
       window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
     };
-  }, [projectId]);
-  return state;
+  }, [projectId, active]);
+  // Retry goes straight to `load`: dedupedLoader drops calls made within a second of the last one.
+  const reload = useCallback(() => {
+    if (!loadRef.current) return;
+    setState(prev => ({ ...prev, loading: true }));
+    loadRef.current();
+  }, []);
+  return { ...state, reload };
 }
 
 export function FeatureDetailView({
@@ -102,8 +115,10 @@ export function FeatureDetailView({
 }) {
   const inMockFrame = useStationMockFrame();
   const view = useStationProject(project);
-  const scheduler = useFeatureScheduler(project);
-  const pending = usePendingPromises(project ? [project] : []);
+  // "owner" until the first health answer, so a phone or read-only device can switch away from it later.
+  const owner = useDeviceRole() === "owner";
+  const scheduler = useFeatureScheduler(project, owner);
+  const pending = usePendingPromises(owner && project ? [project] : []);
   const link = useRunnerLink();
   const light = useLightTheme();
   const [now, setNow] = useState(() => Date.now());
@@ -351,7 +366,25 @@ export function FeatureDetailView({
       )}
 
       <div className="fd-body">
-        {loading && !model.found ? (
+        {!owner ? (
+          <div className="fd-empty" data-testid="fd-unavailable">
+            <p>This feature is unavailable on this device. Only the owner's device can open it.</p>
+            <button type="button" className="mock-b2" onClick={onBack}>Back to Timeline</button>
+          </div>
+        ) : !model.found && scheduler.error && !scheduler.status ? (
+          <div className="fd-empty" data-testid="fd-load-error">
+            <p role="alert">Couldn't load this feature.</p>
+            <button
+              type="button"
+              className="mock-b2"
+              data-testid="fd-retry"
+              aria-disabled={scheduler.loading || undefined}
+              onClick={() => { if (!scheduler.loading) scheduler.reload(); }}
+            >
+              {scheduler.loading ? "Loading…" : "Retry"}
+            </button>
+          </div>
+        ) : loading && !model.found ? (
           <div className="fd-empty" data-testid="fd-loading">
             <p>Loading feature…</p>
           </div>

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { bustUrl } from "./boringBusts";
-import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
+import { activeTabId, getPanes, openAgent, resolveTabKind, subscribePanes } from "./panes";
 import { useBoringDecisionView } from "./BoringDecisionDesk";
 import { SHOW_DECIDE_EVENT } from "./decideLink";
 import { useSkin } from "./useSkin";
@@ -181,6 +181,18 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     window.addEventListener(SHOW_DECIDE_EVENT, onShowDecide);
     return () => window.removeEventListener(SHOW_DECIDE_EVENT, onShowDecide);
   }, [setHiddenByDecide]);
+  // The Timeline leads to Feature pages, so in the new look's cockpit it goes in the URL: Back from a feature then lands on it.
+  const timelineInUrl = isMock && cockpit;
+  const showStation = useCallback((stationId: string) => {
+    if (timelineInUrl && stationId === "timeline") {
+      setSelection(undefined);
+      openAgent("station:timeline");
+    } else {
+      setSelection({ id: stationId, routeId });
+    }
+    setHiddenByDecide(false);
+    setOverviewStation(true);
+  }, [timelineInUrl, routeId, setSelection, setHiddenByDecide]);
   useEffect(() => {
     const onOpenStation = (event: Event) => {
       const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
@@ -189,13 +201,11 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         setSelection(routeId && resolveTabKind(routeId) ? { id: "__closed__", routeId } : undefined);
         return;
       }
-      setSelection({ id: stationId, routeId });
-      setHiddenByDecide(false);
-      setOverviewStation(true);
+      showStation(stationId);
     };
     window.addEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
     return () => window.removeEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
-  }, [routeId, setSelection, setHiddenByDecide]);
+  }, [routeId, setSelection, showStation]);
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
   useEffect(() => {
@@ -211,11 +221,15 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         const cur = selectionRef.current;
         if (cur?.id === "__closed__" && cur.routeId === urlAgent) setSelection(undefined);
         setHiddenByDecide(false);
+      } else if (timelineInUrl && !urlAgent && !p.get("view")) {
+        // Back past the Timeline: its tab is still the active one, so close it here or this step would do nothing.
+        const active = readActiveTab();
+        if (active && resolveTabKind(active)) setSelection({ id: "__closed__", routeId: active });
       }
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [setSelection, setHiddenByDecide]);
+  }, [timelineInUrl, setSelection, setHiddenByDecide]);
   useLayoutEffect(() => {
     if (!directionRequested || !direction.canDecide || cockpit) return;
     setSelection({ id: "direction", routeId });
@@ -496,9 +510,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         }}
         onDragEnd={() => { setDraggedId(null); setDropTarget(null); }}
         onClick={() => {
-          setSelection({ id: item.id, routeId });
-          setHiddenByDecide(false);
-          setOverviewStation(true);
+          showStation(item.id);
           const details = disclosure.current;
           if (moreRef.current) moreRef.current.open = false;
           if (details) {
