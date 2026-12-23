@@ -7,7 +7,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { PNG } from "pngjs";
 import { browserSkipReason, findBrowser, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
-import { applySkin, readSkin, readSkinChoice, SKIN_EVENT, SKIN_KEY, SKIN_OFF_VALUE, SKIN_VALUE, writeSkin } from "../src/skin.ts";
+import { applySkin, onSkinStorage, readSkin, readSkinChoice, SKIN_EVENT, SKIN_KEY, SKIN_OFF_VALUE, SKIN_VALUE, writeSkin } from "../src/skin.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const SCRATCH = "/home/brimblebean/.vibesquad/scratch/VibeSquad/mock-b0";
@@ -90,6 +90,27 @@ test("blocked storage still gets the new look, and the switch works in this tab"
     writeSkin(true);
     assert.equal(readSkin(), true);
   });
+});
+
+test("another tab's saved look replaces one this tab could not save; other keys and a resize do not", () => {
+  const storage = makeMemoryStorage();
+  const full = { getItem: storage.getItem, setItem: () => { throw new Error("quota"); } };
+  withGlobals({ localStorage: full, document: { documentElement: { dataset: {} } }, window: { dispatchEvent() {} } }, () => {
+    writeSkin(false);
+    storage.setItem(SKIN_KEY, SKIN_VALUE); // the other tab's write
+    onSkinStorage({ key: "vs.prefs.v1" });
+    assert.equal(readSkin(), false, "an unrelated key keeps this tab's choice");
+    onSkinStorage({ key: SKIN_KEY });
+    assert.equal(readSkin(), true, "the other tab's choice wins");
+
+    writeSkin(false);
+    storage.removeItem(SKIN_KEY);
+    onSkinStorage({ key: null });
+    assert.equal(readSkin(), true, "cleared storage goes back to the default");
+  });
+  const hook = fs.readFileSync(path.join(ROOT, "src/useSkin.ts"), "utf8");
+  assert.match(hook, /addEventListener\("storage", onStorage\)/);
+  assert.match(hook, /addEventListener\("resize", onOutside\)/, "a resize never drops the choice");
 });
 
 test("index.html pre-paint script agrees with skin.ts for every saved value, vibe, screen and blocked storage", () => {

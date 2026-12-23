@@ -43,6 +43,11 @@ export function announceSkin() {
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") window.dispatchEvent(new Event(SKIN_EVENT));
 }
 
+/** Another tab saved a look (or cleared storage, key null): that newer choice replaces one only this tab remembered. */
+export function onSkinStorage(event: Pick<StorageEvent, "key">) {
+  if (event.key === SKIN_KEY || event.key === null) unsaved = null;
+}
+
 export function writeSkin(on: boolean) {
   try {
     localStorage.setItem(SKIN_KEY, on ? SKIN_VALUE : SKIN_OFF_VALUE);
