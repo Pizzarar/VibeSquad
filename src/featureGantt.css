@@ -83,7 +83,7 @@ html[data-skin="final-mock"] .fg-kpis {
   background: var(--bg-future, #1a1130);
 }
 
-html[data-skin="final-mock"] .fg-kpi {
+html[data-skin="final-mock"] .fg-kpi.mock-t {
   display: inline-flex;
   align-items: baseline;
   gap: 8px;
@@ -154,6 +154,8 @@ html[data-skin="final-mock"] .fg-chart-scroll {
   position: relative;
   flex: 1 1 0;
   min-height: 0;
+  /* Axis plus whole 48px rows, so a long list never slices its last visible row. */
+  max-height: calc(30px + round(down, 100% - 30px, 48px));
   overflow-y: auto;
   overflow-x: hidden;
   scroll-padding-top: 30px;

@@ -719,6 +719,56 @@ async function checkLabelsAndOverlap(page) {
   });
 }
 
+test("timeline mock match: real estimate ends, short connectors, axis, tint, panels under the rows, light and plain", { skip, timeout: 120_000 }, async t => {
+  await openFixturePage(t, makeDemoFixture(), { width: 1920, height: 1040 }, async ({ page }) => {
+    await page.locator('[data-feature="work:w-layout"]').click();
+    const g = await page.evaluate(() => {
+      const rect = sel => document.querySelector(sel).getBoundingClientRect();
+      const row = k => document.querySelector(`[data-feature="${k}"]`);
+      const track = row("work:w-layout").querySelector(".fg-row-track").getBoundingClientRect();
+      const dash = k => { const d = row(k).querySelector(".fg-bar-dashed"); return d && { left: parseFloat(d.style.left), end: parseFloat(d.style.left) + parseFloat(d.style.width) }; };
+      const baseline = el => { const m = document.createElement("span"); m.style.cssText = "display:inline-block;width:0;height:0"; el.append(m); const y = m.getBoundingClientRect().bottom; m.remove(); return y; };
+      const inner = rect(".fg-chart-inner");
+      return {
+        layout: dash("work:w-layout"), icon: dash("next:ui:u-contrast"), sprites: dash("work:w-sprites"),
+        ticks: [...document.querySelectorAll(".fg-axis-tick")].map(e => [e.textContent, +((e.getBoundingClientRect().left - track.left) / track.width * 100).toFixed(1)]),
+        tintTop: rect(".fg-future-tint").top - rect(".fg-axis").bottom,
+        panelGap: rect(".fg-bottom").top - rect(".fg-rows").bottom,
+        baselines: [...document.querySelectorAll(".fg-kpi")].map(k => Math.abs(baseline(k.querySelector(".fg-kpi-num")) - baseline(k.querySelector(".fg-kpi-label")))),
+        labels: [...document.querySelectorAll(".fg-bar-label")].map(e => [e.offsetHeight, e.scrollWidth - e.clientWidth]),
+        stripe: getComputedStyle(row("work:w-layout")).backgroundImage,
+        elbows: [...document.querySelectorAll('[data-testid="fg-deps-svg"] path')].map(p => {
+          const n = p.getAttribute("d").match(/-?[\d.]+/g).map(Number);
+          return +((n[6] - n[2]) / track.width * 100).toFixed(1);
+        }),
+        innerWidth: inner.width,
+      };
+    });
+    // 170 min median, started 6:25 PM: the real estimate is 9:15 PM, 39 of the 60 minutes in "Next hour" (46 + 14 * 39/60).
+    assert.ok(Math.abs(g.layout.end - 55.1) < 0.1, `layout ends at its estimate, got ${g.layout.end}`);
+    assert.ok(Math.abs(g.icon.left - (g.layout.end + 3)) < 0.1, "waiting bar starts just after its blocker");
+    assert.equal(g.sprites, null, "a row past its usual time has no known end, so no dashed bar");
+    assert.deepEqual(g.ticks, [["5 PM", 0], ["6 PM", 12.7], ["7 PM", 25.5], ["Next hour", 48.5], ["Tonight", 61], ["This week", 75], ["Later", 89]]);
+    assert.ok(Math.abs(g.tintTop) < 1 && Math.abs(g.panelGap) < 1, `tint under the axis, panels right under the rows: ${g.tintTop} ${g.panelGap}`);
+    assert.ok(g.baselines.every(d => d < 1.5), `count labels share the number baseline: ${g.baselines}`);
+    assert.ok(g.labels.every(([h, cut]) => h === 20 && cut <= 0), `labels are one uncut line: ${JSON.stringify(g.labels)}`);
+    assert.equal(g.stripe, "none");
+    assert.ok(g.elbows.length >= 4 && g.elbows.every(d => d === 1.5), `connectors turn just before the waiting bar: ${g.elbows}`);
+
+    for (const [mode, attrs] of [["light", { theme: "light" }], ["plain", { theme: "dark", plain: "1" }]]) {
+      await page.evaluate(a => { document.documentElement.removeAttribute("data-plain"); Object.assign(document.documentElement.dataset, a); }, attrs);
+      await page.waitForTimeout(300);
+      const pairs = await page.evaluate(() => [...document.querySelectorAll(".fg-kpi-label, .fg-row-title, .fg-row-sub, .fg-bar-label, .fg-axis-tick, .fg-axis-now")].map(e => {
+        const bgSel = e.matches(".fg-kpi-label") ? ".fg-kpis" : e.matches(".fg-bar-label") ? ".fg-future-tint" : ".fg-chart-scroll";
+        return [e.className + ":" + e.textContent, getComputedStyle(e).color, getComputedStyle(document.querySelector(bgSel)).backgroundColor];
+      }));
+      const low = pairs.map(([n, c, b]) => [n, +contrastRatio(parseRgb(c), parseRgb(b)).toFixed(2)]).filter(x => x[1] < 4.5);
+      assert.deepEqual(low, [], `${mode} text contrast`);
+      if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `gantt-${mode}-1920.png`) });
+    }
+  });
+});
+
 test("B2 final-mock Gantt: Unpark calls inbox triage and 1440x900 label check & screenshot", { skip, timeout: 90_000 }, async t => {
   const demo = makeDemoFixture();
   const shot1440 = SHOTS ? path.join(SHOTS, "gantt-1440.png") : "";
