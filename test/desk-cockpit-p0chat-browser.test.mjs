@@ -35,9 +35,19 @@ test("right-stack Overlord composer gives the model and thinking controls room b
         `${Math.round(bounds.width)}px stack: Send must fit inside the stack`);
       assert.ok(textarea.height >= 40 && textarea.height <= 52, `compact draft is ${textarea.height}px tall`);
       assert.ok(menu.y >= textarea.y + textarea.height, "Model and Think sit below the draft");
-      const clippedLabels = await more.locator("span").evaluateAll(labels =>
-        labels.filter(label => label.scrollWidth > label.clientWidth).map(label => label.textContent));
-      assert.deepEqual(clippedLabels, [], "Model and Think labels fit");
+      // One line: only the model name may shorten, never to a stub, and the tooltip always has the full model and thinking.
+      const labels = await more.evaluate(el => ({ title: el.title, height: el.getBoundingClientRect().height,
+        spans: [...el.querySelectorAll(":scope > span")].filter(span => span.offsetWidth)
+          .map(span => ({ model: span.matches(".shell-v2-chat-config-model"), text: span.textContent.replace("Think · ", ""),
+            clipped: span.scrollWidth > span.clientWidth, width: span.clientWidth, height: span.offsetHeight })) }));
+      assert.deepEqual(labels.spans.filter(span => span.clipped && !span.model), [], "only the model name may shorten");
+      assert.equal(labels.spans.filter(span => span.model && span.width >= 64).length, 1, `model name is readable: ${JSON.stringify(labels)}`);
+      assert.ok(labels.spans.length >= 2, "model and thinking both show");
+      for (const span of labels.spans) {
+        assert.ok(labels.title.includes(span.text), `tooltip has "${span.text}"`);
+        assert.ok(span.height <= 20, `"${span.text}" stays on one line`);
+      }
+      assert.ok(labels.height <= 41, `model button is ${labels.height}px tall`);
       assert.ok(Math.abs(button.y + button.height / 2 - (menu.y + menu.height / 2)) <= 1,
         `${Math.round(bounds.width)}px stack: Send and More must align`);
       const overflowing = await stack.evaluate(el => [el, ...el.querySelectorAll(".shell-v2-right-chat, .composer, .composer-row")]
@@ -73,8 +83,14 @@ test("right-stack Overlord composer gives the model and thinking controls room b
     ` });
     await checkComposer(700);
     await insets.evaluate(style => style.remove());
+    // Attach is a button in the row, not a menu item.
+    const chooser = page.waitForEvent("filechooser");
+    await chat.getByRole("button", { name: "Attach file or image" }).click();
+    await chooser;
     await more.click();
-    await page.getByRole("dialog", { name: "Composer controls" }).getByRole("button", { name: /Attach file or image/ }).waitFor();
+    const menu = page.getByRole("dialog", { name: "Composer controls" });
+    await menu.getByRole("button", { name: /Secure input/ }).waitFor();
+    assert.equal(await menu.getByRole("button", { name: /Attach|^Stop$|Interrupt/ }).count(), 0, "row buttons are not repeated in the menu");
     await page.keyboard.press("Escape");
     assert.ok(await send.evaluate(button => button.getBoundingClientRect().bottom <= window.innerHeight));
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
