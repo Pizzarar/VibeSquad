@@ -858,6 +858,29 @@ export function checkpointWork(workId, input = {}, opts = {}) {
   });
 }
 
+// Reuse the scheduler's existing hold markers: a held work item uses the id of the scheduler checkpoint
+// written at `heldAt` (unique per hold even within the same ms), falling back to `heldAt` for legacy records.
+// Project holds have no checkpoints, so they use `heldAt`.
+export function workHoldId(w) {
+  if (!w || w.state !== "held") return null;
+  const at = typeof w.heldAt === "string" && w.heldAt ? w.heldAt : null;
+  if (!at) return null;
+  const cp = Array.isArray(w.checkpoints)
+    ? w.checkpoints.filter(c => c && c.actor === "scheduler" && c.ts === at).at(-1)
+    : null;
+  return typeof cp?.id === "string" && cp.id ? cp.id : at;
+}
+
+function workHoldReason(w) {
+  const at = typeof w?.heldAt === "string" && w.heldAt ? w.heldAt : null;
+  if (!at || !Array.isArray(w.checkpoints)) return "";
+  const cp = w.checkpoints.filter(c => c && c.actor === "scheduler" && c.ts === at).at(-1);
+  const summary = typeof cp?.summary === "string" ? cp.summary.trim() : "";
+  return summary === "hold" || summary === "park" ? "" : summary;
+}
+
+const projectHoldId = p => (typeof p?.heldAt === "string" && p.heldAt ? p.heldAt : null);
+
 function transition(action, input, opts) {
   return mutate(action, input, opts, (state, cfg, ts) => {
     const target = input.workId != null ? findWork(state, input.workId) : null;
@@ -865,6 +888,9 @@ function transition(action, input, opts) {
       fail("invalid work target");
     }
     if (input.reason != null && typeof input.reason !== "string") fail("invalid reason");
+    if (Object.hasOwn(input, "holdId") && input.holdId !== undefined && (typeof input.holdId !== "string" || !input.holdId.trim())) {
+      fail("invalid holdId");
+    }
     // A project action covers every lane; naming one would dodge that lane's Desk fence (see releaseScope).
     if (!target && input.lane != null) fail("project actions cover every lane; hold one lane's work by workId");
     const p = projectInfo(target?.project ?? input.project, state, cfg);
@@ -885,6 +911,19 @@ function transition(action, input, opts) {
       }
       p.posture = posture;
     } else if (!target) {
+      if (action === "unhold" && input.holdId !== undefined) {
+        const currentHoldId = projectHoldId(p);
+        if (!p.held || currentHoldId !== input.holdId) {
+          const msg = p.held
+            ? "The hold changed before you confirmed. Review the new hold before resuming."
+            : "The hold was already lifted.";
+          throw Object.assign(new Error(msg), {
+            status: 409,
+            code: p.held ? "HOLD_CHANGED" : "NOT_HELD",
+            hold: { project: p.project, held: p.held, holdId: currentHoldId, heldAt: p.heldAt ?? null },
+          });
+        }
+      }
       p.held = action === "hold";
       if (p.held) p.heldAt = ts;
       else p.resumedAt = ts;
@@ -908,6 +947,20 @@ function transition(action, input, opts) {
         }
       } else if (event === "resume" || event === "unhold") {
         if (target && w.state !== "held") fail("work is not held", 409);
+        if (target && event === "unhold" && input.holdId !== undefined) {
+          const currentHoldId = workHoldId(w);
+          if (currentHoldId !== input.holdId) {
+            const reason = workHoldReason(w);
+            const msg = reason
+              ? `The hold changed before you confirmed. New reason: ${reason}`
+              : "The hold changed before you confirmed. Review the new hold before resuming.";
+            throw Object.assign(new Error(msg), {
+              status: 409,
+              code: "HOLD_CHANGED",
+              hold: { workId: w.workId, holdId: currentHoldId, heldAt: w.heldAt ?? null, reason },
+            });
+          }
+        }
         if (target || w.state === "parked") {
           w.state = w.beforeHold === "blocked" ? "blocked" : "queued";
           delete w.beforeHold;
