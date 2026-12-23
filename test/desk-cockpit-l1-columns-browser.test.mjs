@@ -53,24 +53,27 @@ const widths = page => page.evaluate(() => {
     overflow: document.documentElement.scrollWidth > innerWidth };
 });
 
-test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device, one decision surface", { skip: browserSkipReason({ pw, exe }), timeout: 240_000 }, async t => {
+test("L1 cockpit columns: 25% chat default, draggable dividers, saved per device, one decision surface", { skip: browserSkipReason({ pw, exe }), timeout: 240_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     for (const [name, url] of [["station", stationUrl], ["build", "/?team=vibesquad&focus=1"]]) {
-      await t.test(`default widths on the ${name} page: chat ~22%, center widest, 1440 and 2560`, async () => {
+      await t.test(`default widths on the ${name} page: chat ~25%, center widest, 1440 and 2560`, async () => {
         const page = await open(t, openPage, baseUrl, url, { width: 1440, height: 900 });
         for (const [width, height] of [[1440, 900], [2560, 1440]]) {
           await page.setViewportSize({ width, height });
           await page.waitForTimeout(150);
           const m = await widths(page);
           const share = m.chat / m.grid;
-          assert.ok(share > 0.2 && share < 0.245, `${name} ${width}: chat share ${share.toFixed(3)}`);
-          assert.ok(m.center > m.chat && (name === "build" || m.center > m.track), `${name} ${width}: center is widest ${JSON.stringify(m)}`);
+          // 25% since the Promise track column went (idea-3140; was 22%).
+          assert.ok(share > 0.24 && share < 0.26, `${name} ${width}: chat share ${share.toFixed(3)}`);
+          assert.ok(m.center > m.chat && m.track === 0, `${name} ${width}: center is widest ${JSON.stringify(m)}`);
           assert.equal(m.overflow, false);
         }
       });
       await t.test(`drag, persist across reload, reset on the ${name} page`, async () => {
         const page = await open(t, openPage, baseUrl, url, { width: 1920, height: 1080 });
-        const dividers = name === "station" ? ["Overlord chat width", "Track width"] : ["Overlord chat width"];
+        // The Track width divider went with the Promise track column (idea-3140).
+        assert.equal(await page.getByRole("separator", { name: "Track width" }).count(), 0, "no track divider");
+        const dividers = ["Overlord chat width"];
         for (const label of dividers) {
           const sep = page.getByRole("separator", { name: label });
           const before = await val(page, label);
@@ -97,7 +100,7 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.waitForTimeout(200);
       const m = await widths(page);
-      assert.ok(m.center >= 360 - 1 && m.chat >= 260 - 1 && m.track >= 218 - 1 && !m.overflow, JSON.stringify(m));
+      assert.ok(m.center >= 360 - 1 && m.chat >= 260 - 1 && m.track === 0 && !m.overflow, JSON.stringify(m));
       await page.setViewportSize({ width: 2560, height: 1440 });
       await page.waitForTimeout(200);
       assert.equal(await val(page, "Overlord chat width"), 900, "the saved width comes back when there is room");
@@ -170,7 +173,7 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
   });
 });
 
-test("B5: Timeline station has no Promise track or splitter and the center takes the width; other stations keep the track", { skip: browserSkipReason({ pw, exe }), timeout: 120_000 }, async t => {
+test("B5: no station has a Promise track or splitter and the center takes the width (Timeline and Usage)", { skip: browserSkipReason({ pw, exe }), timeout: 120_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const timeline = await open(t, openPage, baseUrl, "/?team=vibesquad&focus=1&agent=station%3Atimeline", { width: 1440, height: 900 });
     assert.equal(await timeline.getByTestId("shell-v2-track").count(), 0, "no Promise track on Timeline");
@@ -180,7 +183,10 @@ test("B5: Timeline station has no Promise track or splitter and the center takes
     assert.ok(tw.center > tw.grid * 0.6, `center gets the width back: ${tw.center} of ${tw.grid}`);
     assert.equal(tw.overflow, false);
     const usage = await open(t, openPage, baseUrl, stationUrl, { width: 1440, height: 900 });
-    assert.equal(await usage.getByTestId("shell-v2-track").count(), 1, "other stations keep the track");
-    assert.equal(await usage.getByRole("separator", { name: "Track width" }).count(), 1);
+    // idea-3140: the column is gone from every station, not only Timeline.
+    assert.equal(await usage.getByTestId("shell-v2-track").count(), 0, "no track on Usage either");
+    assert.equal(await usage.getByRole("separator", { name: "Track width" }).count(), 0);
+    const uw = await widths(usage);
+    assert.ok(uw.center > uw.grid * 0.6, `Usage center gets the width back: ${uw.center} of ${uw.grid}`);
   });
 });
