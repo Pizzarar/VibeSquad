@@ -28,6 +28,7 @@ import { useUsage } from "./UsageDashboard";
 import { providerBoxes } from "./usageHelpers";
 import { railInitials } from "./shellV2RailInitials";
 import { inkFor } from "./pixel";
+import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./boringHome.css";
 import "./boringHomeMock.css";
 
@@ -253,6 +254,8 @@ function HomeMockView({
   views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject,
   onOpenLane, onOpenAttention, onOpenAttentionRow, onOpenMain, decideCountsByProject,
 }: HomeMockViewProps) {
+  const inMockFrame = useStationMockFrame();
+  useStationFrameTitle(inMockFrame ? "Home: all projects" : null);
   const schedulerFeed = useSchedulerStatus(true);
   const usage = useUsage(null);
   const [projectsMenuOpen, setProjectsMenuOpen] = useState(false);
@@ -314,64 +317,76 @@ function HomeMockView({
     openDecideAt(topDecide.item.id);
   };
 
-  return (
-    <div className="home-portfolio home-mock-shell mock-win" data-testid="boring-home-view">
-      <header className="mock-ramp home-mock-ramp">
-        <h1 className="home-mock-ramp-title">Home: all projects</h1>
-        <span className="mock-win-btns" aria-hidden="true">
-          <span className="mock-win-btn-min" />
-          <span className="mock-win-btn-max" />
-          <span className="mock-win-btn-close" />
-        </span>
-      </header>
-
-      <div className="home-mock-toolbar" role="toolbar" aria-label="Home actions">
-        <div className="home-mock-toolbar-left">
-          {onNewProject && (
-            <button type="button" id="home-new-project" className="mock-t" onClick={onNewProject}>
-              New project
-            </button>
-          )}
-          <button type="button" className="mock-t" onClick={() => setNewFolderSignal(n => n + 1)}>
-            New folder
+  const toolbar = (
+    <div className="home-mock-toolbar" role="toolbar" aria-label="Home actions">
+      <div className="home-mock-toolbar-left">
+        {onNewProject && (
+          <button type="button" id="home-new-project" className="mock-t" onClick={onNewProject}>
+            New project
           </button>
-          <div className="home-mock-projects-menu-wrap" ref={projectsMenuRef}>
-            <button
-              type="button"
-              className="mock-t"
-              aria-haspopup="menu"
-              aria-expanded={projectsMenuOpen}
-              onClick={() => setProjectsMenuOpen(open => !open)}
-            >
-              Projects ▾
-            </button>
-            {projectsMenuOpen && (
-              <div className="home-mock-projects-menu" role="menu" aria-label="Jump to project">
-                {views.length > 0 ? views.map(view => (
-                  <button
-                    key={view.team.id}
-                    type="button"
-                    role="menuitem"
-                    className="mock-t"
-                    onClick={() => {
-                      setProjectsMenuOpen(false);
-                      onOpenProject(view.team.id);
-                    }}
-                  >
-                    <span>{view.team.name}</span>
-                    {view.running > 0 && <span className="home-mock-lane-state">{view.running} active</span>}
-                  </button>
-                )) : <div className="home-mock-projects-menu-empty">No projects</div>}
-              </div>
-            )}
-          </div>
-        </div>
-        {totalSpend !== null && (
-          <span className="home-mock-toolbar-spend" data-testid="home-mock-spend">
-            {formatUsd(totalSpend)} spent
-          </span>
         )}
+        <button type="button" className="mock-t" onClick={() => setNewFolderSignal(n => n + 1)}>
+          New folder
+        </button>
+        <div className="home-mock-projects-menu-wrap" ref={projectsMenuRef}>
+          <button
+            type="button"
+            className="mock-t"
+            aria-haspopup="menu"
+            aria-expanded={projectsMenuOpen}
+            onClick={() => setProjectsMenuOpen(open => !open)}
+          >
+            Projects ▾
+          </button>
+          {projectsMenuOpen && (
+            <div className="home-mock-projects-menu" role="menu" aria-label="Jump to project">
+              {views.length > 0 ? views.map(view => (
+                <button
+                  key={view.team.id}
+                  type="button"
+                  role="menuitem"
+                  className="mock-t"
+                  onClick={() => {
+                    setProjectsMenuOpen(false);
+                    onOpenProject(view.team.id);
+                  }}
+                >
+                  <span>{view.team.name}</span>
+                  {view.running > 0 && <span className="home-mock-lane-state">{view.running} active</span>}
+                </button>
+              )) : <div className="home-mock-projects-menu-empty">No projects</div>}
+            </div>
+          )}
+        </div>
       </div>
+      {totalSpend !== null && (
+        <span className="home-mock-toolbar-spend" data-testid="home-mock-spend">
+          {formatUsd(totalSpend)} spent
+        </span>
+      )}
+    </div>
+  );
+
+  return (
+    <div
+      className={inMockFrame ? "home-portfolio home-mock-shell" : "home-portfolio home-mock-shell mock-win"}
+      data-testid={inMockFrame ? undefined : "boring-home-view"}
+    >
+      {inMockFrame ? (
+        <StationSubbar ownActions>{toolbar}</StationSubbar>
+      ) : (
+        <>
+          <header className="mock-ramp home-mock-ramp">
+            <h1 className="home-mock-ramp-title">Home: all projects</h1>
+            <span className="mock-win-btns" aria-hidden="true">
+              <span className="mock-win-btn-min" />
+              <span className="mock-win-btn-max" />
+              <span className="mock-win-btn-close" />
+            </span>
+          </header>
+          {toolbar}
+        </>
+      )}
 
       <section className="home-mock-kpi-strip" aria-label="Studio status">
         <button type="button" className="home-mock-kpi" data-tone="pink" data-testid="home-kpi-decide" onClick={onOpenAttention}>

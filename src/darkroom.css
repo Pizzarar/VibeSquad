@@ -1213,13 +1213,13 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-slot-popover {
 
 /* Plain mode fallbacks (html[data-plain="1"]): crisp 1px borders, solid fills, zero border-image */
 html[data-skin="final-mock"][data-plain="1"] .dr-root.dr-mock-root button.mock-b1 {
-  border-image: none;
+  border-image-source: none;
   border: 1px solid var(--cyan-fill, #4fd6cf);
   background: var(--cyan-fill, #4fd6cf);
   color: var(--on-cyan-fill, #140c26);
 }
 html[data-skin="final-mock"][data-plain="1"] .dr-root.dr-mock-root button.mock-b2 {
-  border-image: none;
+  border-image-source: none;
   border: 1px solid var(--dr-line);
   background: var(--dr-control);
   color: var(--dr-ink);

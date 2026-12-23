@@ -71,27 +71,7 @@ const subscribeSkin = (notify: () => void) => {
   };
 };
 
-export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner, hideTitle, hidden }: {
-  tab: StationTab;
-  station?: StationDescriptor;
-  project: string;
-  projectName: string;
-  screenId?: string;
-  artifactId?: string;
-  owner: boolean;
-  /** Cockpit: the strip already names the station, so the panel header drops its own title. */
-  hideTitle?: boolean;
-  /** Keep the station mounted (preserving unsaved state such as Wireframe drafts) while Decide is shown. */
-  hidden?: boolean;
-}) {
-  const view = useStationProject(project);
-  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
-  const ownMockFrame = skinOn && tab.id === "timeline";
-  const [pin, setPin] = useState(false);
-  const [tag, setTag] = useState("");
-  const [menu, setMenu] = useState(false);
-  const [sending, setSending] = useState(false);
-  const [result, setResult] = useState<{ text: string; error?: boolean }>();
+function useStationFrameState() {
   const [titleOverrides, setTitleOverrides] = useState<{ id: symbol; text: string }[]>([]);
   const [subbarSlot, setSubbarSlot] = useState<HTMLDivElement | null>(null);
   const [subbarCount, setSubbarCount] = useState(0);
@@ -116,6 +96,71 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
     };
   }, []);
   const frameApi = useMemo<StationFrameApi>(() => ({ subbarSlot, setTitle, registerSubbar }), [subbarSlot, setTitle, registerSubbar]);
+  return { titleOverrides, setSubbarSlot, subbarCount, ownActionsCount, frameApi };
+}
+
+/** Shared final-mock window chrome (.mock-win + .mock-ramp + optional 34px .shell-v2-station-subbar)
+ *  for top-level views outside ShellV2StationFrame (such as Home). Children use useStationMockFrame,
+ *  useStationFrameTitle, and StationSubbar just like stations. */
+export function MockWindowFrame({ title, testId, className, heading, children }: {
+  title: string;
+  testId?: string;
+  className?: string;
+  heading?: boolean;
+  children: ReactNode;
+}) {
+  const { titleOverrides, setSubbarSlot, subbarCount, frameApi } = useStationFrameState();
+  const hasSubbar = subbarCount > 0;
+  const activeRampTitle = (titleOverrides.length > 0 ? titleOverrides[titleOverrides.length - 1].text : null) ?? title;
+  return (
+    <section
+      className={className ? `shell-v2-station-panel mock-win ${className}` : "shell-v2-station-panel mock-win"}
+      data-testid={testId}
+    >
+      <header className="shell-v2-station-header mock-ramp" data-testid="shell-v2-station-ramp">
+        {heading
+          ? <h1 className="mock-px shell-v2-station-ramp-title">{activeRampTitle}</h1>
+          : <span className="mock-px shell-v2-station-ramp-title">{activeRampTitle}</span>}
+        <span className="mock-win-btns" aria-hidden="true">
+          <span className="mock-win-btn-min" />
+          <span className="mock-win-btn-max" />
+          <span className="mock-win-btn-close" />
+        </span>
+      </header>
+      <div className="shell-v2-station-subbar" data-testid="shell-v2-station-subbar" data-merged={hasSubbar || undefined} hidden={!hasSubbar || undefined}>
+        <div ref={setSubbarSlot} className="shell-v2-station-subbar-slot" hidden={!hasSubbar || undefined} />
+      </div>
+      <div className="shell-v2-station-body">
+        <StationFrameContext.Provider value={frameApi}>
+          {children}
+        </StationFrameContext.Provider>
+      </div>
+    </section>
+  );
+}
+
+export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner, hideTitle, hidden }: {
+  tab: StationTab;
+  station?: StationDescriptor;
+  project: string;
+  projectName: string;
+  screenId?: string;
+  artifactId?: string;
+  owner: boolean;
+  /** Cockpit: the strip already names the station, so the panel header drops its own title. */
+  hideTitle?: boolean;
+  /** Keep the station mounted (preserving unsaved state such as Wireframe drafts) while Decide is shown. */
+  hidden?: boolean;
+}) {
+  const view = useStationProject(project);
+  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const ownMockFrame = skinOn && tab.id === "timeline";
+  const [pin, setPin] = useState(false);
+  const [tag, setTag] = useState("");
+  const [menu, setMenu] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [result, setResult] = useState<{ text: string; error?: boolean }>();
+  const { titleOverrides, setSubbarSlot, subbarCount, ownActionsCount, frameApi } = useStationFrameState();
   const readOnly = useLocalReadOnly();
   const link = useRunnerLink();
   const schedulerFresh = useStationSchedulerFresh();

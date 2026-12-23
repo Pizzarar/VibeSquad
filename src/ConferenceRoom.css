@@ -872,7 +872,7 @@ html[data-skin="final-mock"] .conf-mock-decide-btn {
   flex: none;
 }
 html[data-skin="final-mock"] .conf-mock-decide-btn:disabled {
-  border-image: none;
+  border-image-source: none;
   background: var(--panel);
   border: 1px solid var(--line);
   color: var(--muted);
@@ -1123,7 +1123,7 @@ html[data-skin="final-mock"] .conf-mock-composer-btns button.conf-primary:not(:d
   border: 0;
 }
 html[data-skin="final-mock"] .conf-mock-composer-btns button.conf-primary:disabled {
-  border-image: none;
+  border-image-source: none;
   background: var(--panel-hi);
   color: var(--muted);
   border: 1px solid var(--line);

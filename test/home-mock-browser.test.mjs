@@ -1,9 +1,10 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   buildProjectFeatureRows,
   computePortfolioSpend,
@@ -16,6 +17,7 @@ import {
 } from "../src/homePortfolio.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
+const distFontsDir = join(fileURLToPath(new URL("..", import.meta.url)), "dist", "fonts");
 const shotsDir = process.env.VS_TEST_HOME_MOCK_SHOTS || join(homedir(), ".cache", "vs-test-tmp", "hub-mock-home");
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -382,6 +384,11 @@ function makeRoutes({ empty = false } = {}) {
       };
 
   return [
+    ["**/fonts/*.woff2", route => {
+      const fpath = join(distFontsDir, basename(new URL(route.request().url()).pathname));
+      if (existsSync(fpath)) return route.fulfill({ status: 200, contentType: "font/woff2", body: readFileSync(fpath) });
+      return route.continue();
+    }],
     ["**/api/teams", route => route.fulfill({ json: SYNTHETIC_TEAMS })],
     ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, role: "owner", localAccess: "owner" } })],
     ["**/__vibesquad/log", route => route.fulfill({ json: [] })],
@@ -434,6 +441,32 @@ for (const theme of ["dark", "light"]) {
       const outerHeader = page.locator(".shell-v2-center > .shell-v2-column-header");
       const outerBox = await outerHeader.boundingBox();
       assert.ok(!outerBox || outerBox.height <= 1, `outer Home header bar should be hidden with skin on (got ${JSON.stringify(outerBox)})`);
+
+      // Shared mock frame contract: one ramp (28px), one subbar (34px), no nested .mock-win/.mock-ramp, aligned with chat window
+      assert.equal(await home.locator('[data-testid="shell-v2-station-ramp"]').count(), 1, "exactly one shared ramp");
+      assert.equal((await home.getByTestId("shell-v2-station-ramp").innerText()).trim(), "Home: all projects");
+      assert.equal(await home.getByTestId("shell-v2-station-ramp").evaluate(el => Math.round(el.getBoundingClientRect().height)), 28);
+      assert.equal(await home.locator('[data-testid="shell-v2-station-subbar"]').count(), 1, "exactly one shared subbar");
+      const subbar = home.getByTestId("shell-v2-station-subbar");
+      assert.equal(await subbar.evaluate(el => Math.round(el.getBoundingClientRect().height)), 34);
+      assert.equal(await subbar.getByRole("button", { name: "New project", exact: true }).count(), 1);
+      assert.equal(await subbar.getByRole("button", { name: "New folder", exact: true }).count(), 1);
+      assert.equal(await subbar.getByRole("button", { name: /Projects/ }).count(), 1);
+      assert.equal(await home.locator(".mock-win").count(), 0, "no nested .mock-win inside Home frame");
+      assert.equal(await home.locator(".home-mock-ramp").count(), 0, "no duplicate .home-mock-ramp inside Home frame");
+      const homeBox = await home.boundingBox();
+      const chatBox = await page.locator(".shell-v2-right-stack").boundingBox();
+      assert.ok(homeBox && chatBox, "both Home and Overlord chat windows have boxes");
+      assert.ok(Math.abs(homeBox.y - chatBox.y) <= 1, `Home top (${homeBox.y}) should align with Overlord chat top (${chatBox.y})`);
+      assert.ok(Math.abs((homeBox.y + homeBox.height) - (chatBox.y + chatBox.height)) <= 1, `Home bottom (${homeBox.y + homeBox.height}) should align with Overlord chat bottom (${chatBox.y + chatBox.height})`);
+
+      // Real local mock fonts loaded
+      const loadedFonts = await page.evaluate(async () => {
+        await document.fonts.ready;
+        return [...new Set([...document.fonts].filter(f => f.status === "loaded").map(f => f.family.replace(/"/g, "")))];
+      });
+      assert.ok(loadedFonts.includes("DotGothic16"), `expected DotGothic16 loaded, got ${JSON.stringify(loadedFonts)}`);
+      assert.ok(loadedFonts.includes("Plus Jakarta Sans"), `expected Plus Jakarta Sans loaded, got ${JSON.stringify(loadedFonts)}`);
 
       // Item 3: 56px project tiles, DotGothic16 heading font on project names & Start here, dithered KPI strip
       const tileBox = await home.locator(".home-mock-tile").first().boundingBox();
@@ -511,8 +544,10 @@ for (const theme of ["dark", "light"]) {
         await page.waitForTimeout(100);
         const tileClip = await home.locator(".home-mock-tile").first().evaluate(el => getComputedStyle(el).clipPath);
         const plainKpiBgImg = await home.locator(".home-mock-kpi-strip").evaluate(el => getComputedStyle(el).backgroundImage);
+        const plainWinBorderImg = await home.evaluate(el => getComputedStyle(el).borderImageSource);
         assert.equal(tileClip, "none", "plain mode should remove pixel clip-path on project tiles");
         assert.equal(plainKpiBgImg, "none", "plain mode should remove dither background on KPI strip");
+        assert.equal(plainWinBorderImg, "none", "plain mode should remove border-image-source on Home frame");
         await page.screenshot({ path: join(shotsDir, "home-mock-plain-1920x1040.png"), animations: "disabled" });
         await page.evaluate(() => { delete document.documentElement.dataset.plain; });
       }

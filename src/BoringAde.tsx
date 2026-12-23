@@ -46,6 +46,7 @@ import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { openShellStation } from "./ShellV2StationStrip";
+import { MockWindowFrame } from "./ShellV2StationFrame";
 import { BoringShellV2, CardResumeControl, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
 import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, readSkin, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, SKIN_EVENT, spendSummary } from "./shellV2Logic";
@@ -1773,8 +1774,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           <div className="boring-opening" data-testid="boring-opening" role="status">Opening agent…</div>
         )}
         {wrapWorkspace(<>
-        {!opening && homeView && (
-          <div className="boring-dashboard-wrap">
+        {!opening && homeView && (() => {
+          const homeEl = (
             <BoringHome inWorkspace={workspace} decisions={decisionScope.portfolioItems} decideCount={decideCount} decideCountsByProject={decideCountsByProject} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
               onNewProject={ownerCanEdit ? onNewSquad : undefined} projectModel={boringSidebarModel} onOpenLane={openHomeLane}
               onOpenAttention={() => openOneDecide()}
@@ -1782,8 +1783,17 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
               renderDirection={team => <DirectionChip project={team.name} direction={team.direction} />}
               onOpenDecide={() => openOneDecide()}
               onOpenProject={openProjectOverview} />
-          </div>
-        )}
+          );
+          return (
+            <div className="boring-dashboard-wrap">
+              {mockSingleBar ? (
+                <MockWindowFrame title="Home: all projects" testId="boring-home-view" className="home-mock-frame" heading>
+                  {homeEl}
+                </MockWindowFrame>
+              ) : homeEl}
+            </div>
+          );
+        })()}
         {!opening && returnView && (
           <div className="boring-dashboard-wrap">
             <BoringReturnView key={ownerName} owner={ownerName} titleId="return-mode-title" projectIds={allViews.map(item => item.team.id)}

@@ -456,6 +456,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"] > 
     margin-block-end: 8px;
   }
   html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]):has(> .shell-v2-right-stack) > .boring-main {
+    height: auto;
     margin-block-end: 8px;
   }
   /* Full size chat on non-cockpit views (Home, Decide, etc.). */
