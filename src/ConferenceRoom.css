@@ -344,3 +344,856 @@ html[data-theme="dark"] .conference, html[data-theme="dark"] .conf-composer {
 /* F2: Stop / Mark interrupted live in the Relay Chat header, beside the h2 */
 .conf-relay-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
 .conf-relay-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+
+/* ─── Final Mock Skin (Block B6: Conference, docs/PLAN_FINAL_MOCK_1222.md) ───────────────────
+ * Strictly scoped under html[data-skin="final-mock"]. Skin off stays 100% unchanged.
+ * Uses shared classes/tokens from src/shellV2MockSkin.css and src/styles.css.
+ */
+
+html[data-skin="final-mock"] .shell-v2-station-panel:has(> .shell-v2-station-body > .conference) {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+}
+html[data-skin="final-mock"] .shell-v2-station-panel:has(> .shell-v2-station-body > .conference) > .shell-v2-station-header,
+html[data-skin="final-mock"] .shell-v2-station-panel:has(> .shell-v2-station-body > .conference) > .shell-v2-station-for,
+html[data-skin="final-mock"] .shell-v2-station-panel:has(> .shell-v2-station-body > .conference) > .shell-v2-station-menu {
+  display: none;
+}
+html[data-skin="final-mock"] .shell-v2-station-body:has(> .conference) {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+html[data-skin="final-mock"] .shell-v2-station-body > .conference,
+html[data-skin="final-mock"] .conference.conf-mock-standalone {
+  position: relative;
+  inset: auto;
+  flex: 1 1 0;
+  min-height: 0;
+  height: 100%;
+  padding: 0;
+  overflow: hidden;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text);
+}
+html[data-skin="final-mock"] .conference.conf-mock-standalone {
+  position: fixed;
+  inset: 0;
+  background: var(--bg) var(--mock-stars-img);
+  padding: 8px;
+}
+
+html[data-skin="final-mock"] .conf-mock-win {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  color: var(--text);
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+}
+html[data-skin="final-mock"] .conf-mock-win :where(button, summary, input, select, textarea) {
+  border-radius: 0;
+  font-family: inherit;
+}
+html[data-skin="final-mock"] .conf-mock-win button:focus-visible,
+html[data-skin="final-mock"] .conf-mock-win summary:focus-visible,
+html[data-skin="final-mock"] .conf-mock-win textarea:focus-visible,
+html[data-skin="final-mock"] .conf-mock-win input:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+
+/* Title bar */
+html[data-skin="final-mock"] .conf-mock-ramp {
+  flex: none;
+  padding: 0 6px 2px 10px;
+}
+html[data-skin="final-mock"] .conf-mock-ramp-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Sub-toolbar (34px, plum) */
+html[data-skin="final-mock"] .conf-mock-subbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 34px;
+  padding: 0 6px;
+  background: var(--panel-hi);
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+}
+html[data-skin="final-mock"] .conf-mock-subbar-desc {
+  margin-left: auto;
+  padding-right: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-skin="final-mock"] .conf-mock-squad-label select {
+  height: 26px;
+  padding: 0 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-size: 13px;
+}
+
+/* Room ▾ popover */
+html[data-skin="final-mock"] .conf-mock-menu {
+  position: relative;
+}
+html[data-skin="final-mock"] .conf-mock-menu > summary {
+  list-style: none;
+}
+html[data-skin="final-mock"] .conf-mock-menu > summary::-webkit-details-marker {
+  display: none;
+}
+html[data-skin="final-mock"] .conf-mock-menu-pop {
+  position: absolute;
+  z-index: 25;
+  top: 30px;
+  left: 0;
+  width: 224px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-shadow: 0 8px 24px #0006;
+}
+html[data-skin="final-mock"] .conf-mock-menu-rooms {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 4px;
+  margin-bottom: 2px;
+  max-height: 180px;
+  overflow: auto;
+}
+html[data-skin="final-mock"] .conf-mock-menu-pop .mock-t {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  padding: 6px 12px;
+  white-space: normal;
+}
+html[data-skin="final-mock"] .conf-mock-menu-pop .mock-t[aria-pressed="true"] {
+  background: var(--panel-hi);
+  color: var(--text);
+  font-weight: 700;
+}
+
+/* Inline status/rename/new-room banners */
+html[data-skin="final-mock"] .conf-mock-banners {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 6px 12px;
+  background: var(--bg-future);
+  border-bottom: 1px solid var(--line);
+}
+html[data-skin="final-mock"] .conf-mock-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+html[data-skin="final-mock"] .conf-mock-inline-form input {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--text);
+  padding: 4px 8px;
+  min-width: 200px;
+}
+html[data-skin="final-mock"] .conf-mock-banner-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--text);
+}
+html[data-skin="final-mock"] .conf-mock-banner-ok {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--emerald);
+}
+
+/* Empty state */
+html[data-skin="final-mock"] .conf-mock-empty-wrap {
+  flex: 1 1 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+html[data-skin="final-mock"] .conf-mock-create-inline {
+  display: grid;
+  gap: 12px;
+  justify-items: center;
+}
+html[data-skin="final-mock"] .conf-mock-create-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+html[data-skin="final-mock"] .conf-mock-create-row input {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--text);
+  padding: 6px 10px;
+  min-width: 220px;
+}
+
+/* 2-col main body */
+html[data-skin="final-mock"] .conf-mock-body {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+}
+html[data-skin="final-mock"] .conf-mock-body[data-pinning],
+html[data-skin="final-mock"] .conf-mock-body[data-pinning] * {
+  cursor: crosshair;
+}
+
+/* Left Models rail (216px) */
+html[data-skin="final-mock"] .conf-mock-models {
+  flex: 0 0 216px;
+  min-width: 0;
+  background: var(--bg-future);
+  border-right: 1px solid color-mix(in srgb, var(--line) 45%, transparent);
+  display: flex;
+  flex-direction: column;
+  padding: 12px 0;
+  overflow: auto;
+}
+html[data-skin="final-mock"] .conf-mock-models-title {
+  margin: 0 0 6px;
+  padding: 0 12px;
+  color: var(--text);
+}
+html[data-skin="final-mock"] .conf-mock-models-err {
+  margin: 0 10px 8px;
+  font-size: 12px;
+}
+html[data-skin="final-mock"] .conf-mock-win button.conf-mock-model-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--text);
+  border: 0;
+  cursor: pointer;
+}
+html[data-skin="final-mock"] .conf-mock-win button.conf-mock-model-row:disabled {
+  color: var(--muted);
+  background: transparent;
+  cursor: default;
+}
+html[data-skin="final-mock"] .conf-mock-model-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-skin="final-mock"] .conf-mock-web-note {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  flex: none;
+}
+html[data-skin="final-mock"] .conf-mock-add-cue {
+  margin-left: auto;
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--cyan);
+  visibility: hidden;
+  flex: none;
+}
+html[data-skin="final-mock"] .conf-mock-model-row:hover:not(:disabled) .conf-mock-add-cue,
+html[data-skin="final-mock"] .conf-mock-model-row:focus-visible:not(:disabled) .conf-mock-add-cue {
+  visibility: visible;
+}
+
+/* Unavailable models disclosure */
+html[data-skin="final-mock"] .conf-mock-unavail {
+  margin-top: 6px;
+}
+html[data-skin="final-mock"] .conf-mock-unavail-sum {
+  width: 100%;
+  justify-content: flex-start;
+  color: var(--muted);
+  font-weight: 500;
+  padding: 7px 12px;
+  list-style: none;
+}
+html[data-skin="final-mock"] .conf-mock-unavail-sum::-webkit-details-marker {
+  display: none;
+}
+html[data-skin="final-mock"] .conf-mock-unavail-list {
+  display: grid;
+  gap: 6px;
+  padding: 6px 12px 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+html[data-skin="final-mock"] .conf-mock-unavail-item {
+  display: grid;
+  gap: 1px;
+}
+html[data-skin="final-mock"] .conf-mock-unavail-name {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+/* Right main area */
+html[data-skin="final-mock"] .conf-mock-main {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Lineup stage with subtle pixel-dithered bottom band & sun halos */
+html[data-skin="final-mock"] .conf-mock-lineup {
+  flex: none;
+  min-height: 236px;
+  padding: 14px 20px 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background-color: var(--panel);
+  background-image:
+    linear-gradient(180deg, transparent 0%, transparent 56%, rgba(155, 114, 232, 0.16) 76%, rgba(51, 37, 92, 0.72) 100%),
+    repeating-linear-gradient(90deg, rgba(155, 114, 232, 0.14) 0 4px, transparent 4px 8px),
+    repeating-linear-gradient(0deg, rgba(155, 114, 232, 0.08) 0 4px, transparent 4px 8px);
+  background-size: 100% 100%, 100% 24px, 100% 24px;
+  background-position: 0 0, 0 100%, 0 100%;
+  background-repeat: no-repeat, repeat-x, repeat-x;
+}
+html[data-skin="final-mock"] .conf-mock-seats {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+html[data-skin="final-mock"] .conf-mock-seat {
+  flex: none;
+  width: 176px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+html[data-skin="final-mock"] .conf-mock-win button.conf-mock-seat-card {
+  width: 176px;
+  border: 0;
+  background: none;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  cursor: pointer;
+  color: var(--text);
+}
+html[data-skin="final-mock"] .conf-mock-win button.conf-mock-seat-card:hover {
+  background: none;
+}
+html[data-skin="final-mock"] .conf-mock-sun {
+  display: grid;
+  place-items: center;
+  width: 136px;
+  height: 128px;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 50% 54%, rgba(241, 194, 162, 0.92) 0 38%, rgba(255, 104, 168, 0.72) 39% 62%, rgba(155, 114, 232, 0.55) 63% 76%, transparent 77%),
+    repeating-conic-gradient(from 0deg, rgba(155, 114, 232, 0.16) 0 15deg, rgba(255, 104, 168, 0.12) 15deg 30deg);
+  image-rendering: pixelated;
+  border: 2px solid color-mix(in srgb, var(--line) 80%, transparent);
+}
+html[data-skin="final-mock"] .conf-mock-seat.is-selected .conf-mock-sun {
+  border-color: var(--marble);
+  box-shadow: 0 0 0 2px var(--mock-ink);
+}
+html[data-skin="final-mock"] .conf-mock-sun .tl-guest-face {
+  display: block;
+}
+html[data-skin="final-mock"] .conf-mock-sun .boring-bust-img {
+  width: 128px;
+  height: 128px;
+  object-fit: contain;
+  image-rendering: pixelated;
+}
+html[data-skin="final-mock"] .conf-mock-seat-title {
+  margin-top: 8px;
+  color: var(--text);
+  max-width: 176px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-skin="final-mock"] .conf-mock-seat-role {
+  font-size: 12px;
+  color: var(--muted);
+}
+html[data-skin="final-mock"] .conf-mock-seat-role.is-fin {
+  color: var(--amber);
+  font-weight: 600;
+}
+html[data-skin="final-mock"] .conf-mock-seat-actions {
+  display: flex;
+  align-items: center;
+  margin-top: 2px;
+  visibility: hidden;
+}
+html[data-skin="final-mock"] .conf-mock-seat.is-selected .conf-mock-seat-actions,
+html[data-skin="final-mock"] .conf-mock-seat:hover .conf-mock-seat-actions,
+html[data-skin="final-mock"] .conf-mock-seat:focus-within .conf-mock-seat-actions {
+  visibility: visible;
+}
+html[data-skin="final-mock"] .conf-mock-seat-actions .mock-t {
+  padding: 3px 6px;
+  font-size: 12px;
+}
+html[data-skin="final-mock"] .conf-mock-seat-actions .mock-t:disabled {
+  color: var(--muted);
+  background: transparent;
+  cursor: default;
+}
+html[data-skin="final-mock"] .conf-mock-free {
+  margin: 42px 0 0 16px;
+  color: var(--mock-body);
+  max-width: 176px;
+  font-size: 13.5px;
+  line-height: 1.4;
+  flex: none;
+}
+html[data-skin="final-mock"] .conf-mock-free-num {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--text);
+}
+
+/* Slate bar */
+html[data-skin="final-mock"] .conf-mock-slate {
+  position: static;
+  flex: none;
+  background: var(--panel-hi);
+  padding: 0;
+  border: 0;
+}
+html[data-skin="final-mock"] .conf-mock-slate-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 20px 6px 20px;
+  min-width: 0;
+}
+html[data-skin="final-mock"] .conf-mock-win button.conf-mock-slate-head {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  padding: 5px 8px 5px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-weight: 400;
+  cursor: pointer;
+}
+html[data-skin="final-mock"] .conf-mock-slate-head:hover {
+  background: color-mix(in srgb, var(--violet) 16%, transparent);
+}
+html[data-skin="final-mock"] .conf-mock-slate-title {
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 320px;
+}
+html[data-skin="final-mock"] .conf-mock-slate-sub {
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1 1 0;
+}
+html[data-skin="final-mock"] .conf-mock-slate-open {
+  margin-left: auto;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  flex: none;
+}
+html[data-skin="final-mock"] .conf-mock-decide-btn {
+  flex: none;
+}
+html[data-skin="final-mock"] .conf-mock-decide-btn:disabled {
+  border-image: none;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  cursor: default;
+}
+html[data-skin="final-mock"] .conf-mock-slate-drawer {
+  padding: 0 20px 14px;
+}
+html[data-skin="final-mock"] .conf-mock-slate-form {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+html[data-skin="final-mock"] .conf-mock-slate-area {
+  width: 100%;
+  padding: 10px 12px;
+  color: var(--text);
+  resize: vertical;
+  font-size: 14px;
+}
+html[data-skin="final-mock"] .conf-mock-slate-save-row {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* Context shelf drawer */
+html[data-skin="final-mock"] .conf-mock-context-drawer {
+  flex: none;
+  max-height: 220px;
+  overflow: auto;
+  background: var(--bg-future);
+  border-bottom: 1px solid var(--line);
+  padding: 6px 20px;
+}
+html[data-skin="final-mock"] .conf-mock-context-drawer .conf-context {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+}
+
+/* Relay chat */
+html[data-skin="final-mock"] .conf-mock-relay {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--panel);
+}
+html[data-skin="final-mock"] .conf-mock-relay > .conf-relay-head {
+  position: relative;
+  min-height: 0;
+}
+html[data-skin="final-mock"] .conf-mock-relay > .conf-relay-head h2 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+html[data-skin="final-mock"] .conf-mock-relay > .conf-relay-head:has(.conf-relay-actions:empty) {
+  display: none;
+}
+html[data-skin="final-mock"] .conf-mock-empty-relay {
+  color: var(--muted);
+  font-size: 14px;
+  padding: 8px;
+}
+html[data-skin="final-mock"] .conf-mock-round {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+html[data-skin="final-mock"] .conf-mock-win button.conf-mock-round-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-weight: 400;
+  cursor: pointer;
+}
+html[data-skin="final-mock"] .conf-mock-win button.conf-mock-round-head:hover {
+  background: transparent;
+}
+html[data-skin="final-mock"] .conf-mock-round-title {
+  flex: none;
+  color: var(--text);
+}
+html[data-skin="final-mock"] .conf-mock-round-status {
+  margin-left: 0;
+  flex: none;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--emerald);
+}
+html[data-skin="final-mock"] .conf-mock-round-status[data-status="running"] {
+  color: var(--cyan);
+}
+html[data-skin="final-mock"] .conf-mock-round-status[data-status="stopped"],
+html[data-skin="final-mock"] .conf-mock-round-status[data-status="interrupted"] {
+  color: var(--amber);
+}
+html[data-skin="final-mock"] .conf-mock-round-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+html[data-skin="final-mock"] .conf-mock-owner-pitch {
+  max-width: 78ch;
+  padding: 0 8px;
+}
+html[data-skin="final-mock"] .conf-mock-owner-label {
+  margin: 0 0 6px;
+  color: var(--text);
+}
+html[data-skin="final-mock"] .conf-mock-owner-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+}
+html[data-skin="final-mock"] .conf-mock-replies {
+  display: flex;
+  flex-direction: column;
+}
+html[data-skin="final-mock"] .conf-mock-reply {
+  margin: 0;
+}
+html[data-skin="final-mock"] .conf-mock-win button.conf-mock-reply-row,
+html[data-skin="final-mock"] .conf-mock-reply-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 8px;
+  border: 0;
+  width: 100%;
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--text);
+}
+html[data-skin="final-mock"] .conf-mock-reply-row .tl-guest-face {
+  flex: none;
+}
+html[data-skin="final-mock"] .conf-mock-reply-row .boring-bust-img {
+  width: 32px;
+  height: 32px;
+  image-rendering: pixelated;
+}
+html[data-skin="final-mock"] .conf-mock-reply-name {
+  flex: 0 0 156px;
+  max-width: 156px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+html[data-skin="final-mock"] .conf-mock-reply-excerpt {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mock-body);
+  font-size: 14px;
+}
+html[data-skin="final-mock"] .conf-mock-reply-act {
+  flex: none;
+  font-size: 13px;
+  color: var(--text);
+  visibility: hidden;
+}
+html[data-skin="final-mock"] .conf-mock-reply-row:hover .conf-mock-reply-act,
+html[data-skin="final-mock"] .conf-mock-reply-row:focus-visible .conf-mock-reply-act,
+html[data-skin="final-mock"] .conf-mock-reply-row[aria-expanded="true"] .conf-mock-reply-act {
+  visibility: visible;
+}
+html[data-skin="final-mock"] .conf-mock-answer {
+  margin: 2px 8px 8px 52px;
+  padding: 10px 12px;
+  background: var(--bg-future);
+  border-left: 2px solid var(--violet);
+  color: var(--text);
+}
+html[data-skin="final-mock"] .conf-mock-answer .tl-guest-md {
+  color: var(--text);
+}
+html[data-skin="final-mock"] .conf-mock-answer .tl-guest-code {
+  background: var(--bg);
+  color: var(--text);
+}
+html[data-skin="final-mock"] .conf-mock-answer :is(.tl-guest-code-lang, .tl-icode) {
+  color: var(--muted);
+}
+
+/* Composer well at bottom */
+html[data-skin="final-mock"] .conf-mock-composer-wrap {
+  flex: none;
+  padding: 0 16px 12px;
+  background: var(--panel);
+}
+html[data-skin="final-mock"] .conf-mock-composer-well {
+  padding: 10px 12px;
+}
+html[data-skin="final-mock"] .conf-composer[data-mock="true"] {
+  gap: 6px;
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  color: var(--text);
+}
+html[data-skin="final-mock"] .conf-mock-composer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+html[data-skin="final-mock"] .conf-composer[data-mock="true"] textarea {
+  flex: 1 1 0;
+  min-width: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  resize: none;
+  font-size: 15px;
+  line-height: 1.4;
+  padding: 4px 0;
+  outline: 0;
+}
+html[data-skin="final-mock"] .conf-composer[data-mock="true"] textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+html[data-skin="final-mock"] .conf-mock-composer-btns {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+html[data-skin="final-mock"] .conf-mock-composer-btns button.conf-primary:not(:disabled) {
+  background: none;
+  color: var(--mock-ink-btn);
+  border: 0;
+}
+html[data-skin="final-mock"] .conf-mock-composer-btns button.conf-primary:disabled {
+  border-image: none;
+  background: var(--panel-hi);
+  color: var(--muted);
+  border: 1px solid var(--line);
+  cursor: default;
+}
+html[data-skin="final-mock"] .conf-mock-token-note {
+  margin: 6px 4px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+html[data-skin="final-mock"] .conf-mock-total-note {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Light theme (Pastel Morning) high-contrast >=4.5:1 overrides */
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-subbar-desc,
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-slate-sub,
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-unavail-sum,
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-unavail-list,
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-unavail-name {
+  color: #3f2a52;
+}
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-add-cue,
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-round-status[data-status="running"] {
+  color: var(--cyan-t);
+}
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-seat-role.is-fin,
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-round-status[data-status="stopped"],
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-round-status[data-status="interrupted"] {
+  color: var(--amber-t);
+}
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-round-status,
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-banner-ok {
+  color: var(--mint-t);
+}
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-lineup {
+  background-image:
+    linear-gradient(180deg, transparent 0%, transparent 56%, rgba(154, 127, 224, 0.14) 76%, rgba(214, 194, 208, 0.8) 100%),
+    repeating-linear-gradient(90deg, rgba(154, 127, 224, 0.14) 0 4px, transparent 4px 8px),
+    repeating-linear-gradient(0deg, rgba(154, 127, 224, 0.08) 0 4px, transparent 4px 8px);
+}
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-sun {
+  background:
+    radial-gradient(circle at 50% 54%, rgba(246, 205, 178, 0.92) 0 38%, rgba(239, 143, 189, 0.72) 39% 62%, rgba(154, 127, 224, 0.5) 63% 76%, transparent 77%);
+}
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-seat.is-selected .conf-mock-sun {
+  border-color: var(--text);
+  box-shadow: 0 0 0 2px var(--marble);
+}
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-composer-btns button.conf-primary:not(:disabled) {
+  color: var(--on-cyan-fill);
+}
+
+/* Plain mode fallback (html[data-plain="1"]): clean 1px borders, no dither/halos/gradients */
+html[data-skin="final-mock"][data-plain="1"] .conference.conf-mock-standalone {
+  background-image: none;
+}
+html[data-skin="final-mock"][data-plain="1"] .conf-mock-lineup {
+  background-image: none;
+  background-color: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+html[data-skin="final-mock"][data-plain="1"] .conf-mock-sun {
+  background: var(--bg-future);
+  border: 1px solid var(--line);
+}
+html[data-skin="final-mock"][data-plain="1"] .conf-mock-seat.is-selected .conf-mock-sun {
+  border: 2px solid var(--text);
+  box-shadow: none;
+}
+html[data-skin="final-mock"][data-plain="1"] .conf-mock-slate {
+  border-bottom: 1px solid var(--line);
+}
+html[data-skin="final-mock"][data-plain="1"] .conf-mock-composer-btns button.conf-primary:not(:disabled) {
+  color: var(--on-cyan-fill);
+}
+
+@media (max-width: 960px) {
+  html[data-skin="final-mock"] .conf-mock-subbar-desc {
+    display: none;
+  }
+  html[data-skin="final-mock"] .conf-mock-models {
+    flex: 0 0 170px;
+  }
+}
