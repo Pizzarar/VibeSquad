@@ -949,6 +949,7 @@ for (const [how, openTimeline] of [
       const depth = () => page.evaluate(() => history.length);
       await page.locator("#station-tab-timeline").waitFor();
       await page.waitForTimeout(400);
+      await page.keyboard.press("Shift"); // until the first input a load counts as a landing, which replaces instead of pushing
       const start = await depth();
       const gantt = page.getByTestId("feature-gantt");
       await openTimeline(page);

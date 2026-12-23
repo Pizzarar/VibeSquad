@@ -762,6 +762,6 @@ test("Home final-mock in the classic shell still gets the shell's scheduler feed
       defaultTimeout: 10_000,
     });
     await page.getByTestId("home-kpi-promised").getByText("33%").waitFor();
-    assert.equal(await page.locator(".shell-v2-frame, .shell-v2-mock-ramp").count(), 0, "this is the classic shell");
+    assert.equal(await page.locator("#station-tab-timeline").count(), 0, "this is the classic shell");
   });
 });

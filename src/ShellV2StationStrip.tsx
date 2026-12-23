@@ -221,11 +221,15 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         const cur = selectionRef.current;
         if (cur?.id === "__closed__" && cur.routeId === urlAgent) setSelection(undefined);
         setHiddenByDecide(false);
+      } else if (timelineInUrl && !urlAgent && !p.get("view")) {
+        // Back past the Timeline: its tab is still the active one, so close it here or this step would do nothing.
+        const active = readActiveTab();
+        if (active && resolveTabKind(active)) setSelection({ id: "__closed__", routeId: active });
       }
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [setSelection, setHiddenByDecide]);
+  }, [timelineInUrl, setSelection, setHiddenByDecide]);
   useLayoutEffect(() => {
     if (!directionRequested || !direction.canDecide || cockpit) return;
     setSelection({ id: "direction", routeId });
