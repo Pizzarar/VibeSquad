@@ -13,6 +13,7 @@ import { isImeComposing, shouldComposerSubmit } from "./IdeaInbox";
 import { SecretInputPopover } from "./SecretInputPopover";
 import { ComposerMore } from "./ComposerMore";
 import { BoringComposerBar } from "./BoringComposerBar";
+import { UtilityIcon } from "./utilityIcons";
 import type { useAgentConfig } from "./useAgentConfig";
 import { composerKeyAction, usePref } from "./prefs";
 import {
@@ -543,6 +544,32 @@ export function Composer({
   const draftEmpty = !draft.trim() && !imgs.images.length && !atts.items.length && !ctx.items.length;
   const interruptTitle = `Interrupt current turn and send (${sendKey === "ctrl-enter" ? "Ctrl+Shift+Enter" : "Ctrl+Enter"})`;
   const stop = () => stopAgent(agent.id).catch((e) => atts.setNotice(`Couldn't stop: ${e instanceof Error ? e.message : String(e)}`));
+  // The One Chat column keeps Send last (right edge); the classic row keeps them after Send.
+  const turnButtons = running && !(compactOverlordChat && switching) && (
+    <>
+      <button
+        type="button"
+        className="btn ghost composer-stop-btn"
+        title="Stop the current turn (keeps the agent)"
+        aria-label="Stop"
+        data-testid="composer-stop-btn"
+        onClick={stop}
+      >
+        ■
+      </button>
+      <button
+        type="button"
+        className="btn warn composer-interrupt-btn"
+        disabled={busy || draftEmpty || (compactOverlordChat && sendOff)}
+        title={interruptTitle}
+        aria-label={compactOverlordChat ? "Interrupt & send" : undefined}
+        data-testid="composer-interrupt-btn"
+        onClick={onInterrupt}
+      >
+        <span className="emoji-glyph">⚡ </span><span className="composer-interrupt-label">Interrupt &amp; send</span>
+      </button>
+    </>
+  );
 
   return (
     <footer
@@ -866,6 +893,11 @@ export function Composer({
           />
         ) : (
           <>
+        {compactOverlordChat && (
+          <button type="button" className="boring-composer-icon" data-testid="boring-composer-attach-btn" title="Attach file or image" aria-label="Attach file or image" onClick={() => fileInput.current?.click()}>
+            <UtilityIcon kind="attach" />
+          </button>
+        )}
         {!switching && <ComposerMore
           compact={compactOverlordChat}
           config={compactOverlordChat && boringConfig ? {
@@ -891,11 +923,7 @@ export function Composer({
             switchBtn: boringConfig.providerSwitchBtn,
           } : undefined}
           items={[
-            ...(compactOverlordChat && running ? [
-              { key: "stop", label: "Stop current turn", ariaLabel: "Stop", onSelect: stop },
-              { key: "interrupt", label: "Interrupt & send", title: interruptTitle, disabled: busy || draftEmpty || sendOff, onSelect: interrupt },
-            ] : []),
-            { key: "attach", label: "📎 Attach file or image", title: "Attach file or image", testid: "composer-attach-btn", onSelect: () => fileInput.current?.click() },
+            ...(compactOverlordChat ? [] : [{ key: "attach", label: "📎 Attach file or image", title: "Attach file or image", testid: "composer-attach-btn", onSelect: () => fileInput.current?.click() }]),
             {
               key: "secret",
               label: "🔒 Secure input",
@@ -921,31 +949,11 @@ export function Composer({
               : []),
           ]}
         />}
+        {compactOverlordChat && turnButtons}
         <button className={compactOverlordChat ? "btn shell-v2-chat-send" : "btn"} disabled={busy || draftEmpty || sendOff} onClick={send} title={sendBlocked ? sendBlocked : running ? "Queue for after current turn (or click Send this now to steer)" : undefined}>
           {switching ? "Switching…" : running && !compactOverlordChat ? "Queue" : "Send"}
         </button>
-        {running && !compactOverlordChat && (
-          <button
-            className="btn ghost composer-stop-btn"
-            title="Stop the current turn (keeps the agent)"
-            aria-label="Stop"
-            data-testid="composer-stop-btn"
-            onClick={stop}
-          >
-            ■
-          </button>
-        )}
-        {running && !compactOverlordChat && (
-          <button
-            className="btn warn composer-interrupt-btn"
-            disabled={busy || draftEmpty}
-            title={interruptTitle}
-            data-testid="composer-interrupt-btn"
-            onClick={onInterrupt}
-          >
-            <span className="emoji-glyph">⚡ </span>Interrupt &amp; send
-          </button>
-        )}
+        {!compactOverlordChat && turnButtons}
           </>
         )}
       </div>
