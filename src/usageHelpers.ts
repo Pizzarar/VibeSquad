@@ -197,6 +197,7 @@ export type UsageData = {
   byRole: RoleRow[];
   coordination?: { coordinationTokens: number; executionTokens: number; coordinationShare: number };
   merged?: { perLane: PerLane[]; units?: MergedUnit[] };
+  ledgerCoverage?: LedgerCoverage;
   loops?: { threshold: number; flagged: LoopRow[] };
   byProfile?: ProfileRow[];
   spawnStorms?: SpawnStorm[];
@@ -801,7 +802,29 @@ export type CohortStats = {
   fixAfterMergeRate: number | null;
 };
 export type CohortKey = "firstTryPassRate" | "avgReviewRounds" | "costPerUnit" | "avgUnitCycleMs" | "fixAfterMergeRate";
-export type Cohorts = { recent: CohortStats; prior: CohortStats; delta: Partial<Record<CohortKey | "tokensPerUnit", number | null>> };
+export type LedgerCoverageGapDay = {
+  day: string;
+  status: "incomplete";
+  reasons: string[];
+  archivedUnits: number | null;
+  effectiveUnits: number;
+  locIncompleteUnits: number;
+};
+export type LedgerCoverage = {
+  status: "complete" | "incomplete";
+  hasGap: boolean;
+  hasUnitGap: boolean;
+  hasLocGap: boolean;
+  gapDays: LedgerCoverageGapDay[];
+  note: string | null;
+};
+export type Cohorts = {
+  recent: CohortStats;
+  prior: CohortStats;
+  delta: Partial<Record<CohortKey | "tokensPerUnit", number | null>>;
+  comparisonHeld?: boolean;
+  gapDays?: string[];
+};
 export type Floor = {
   cleanCostUsd: number;
   cleanShare: number | null;
@@ -824,6 +847,8 @@ export type Savings = {
   totalLocChanged: number;
   costPer100Loc: number | null;
   costPerMergedUnit: number | null;
+  coverageGap?: boolean;
+  ratioNote?: string;
 };
 export type WorkflowRow = {
   workflowMode: string;
