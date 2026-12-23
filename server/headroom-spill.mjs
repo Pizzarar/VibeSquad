@@ -21,7 +21,7 @@ export { spillCost } from "./provider-registry.mjs";
 // Resolve a pool before ranking quota. The same meter gets one reservation,
 // one margin and one spill position regardless of the number of models.
 export function roleRungs(pool, tier, role, rung, {
-  requestedTier = tier, stakes, routingModes, selectModel = (model) => model, explicit = false, writers = [], modality, now = Date.now(), lookup,
+  requestedTier = tier, stakes, routingModes, selectModel = (model) => model, modeEffort, explicit = false, writers = [], modality, now = Date.now(), lookup,
 } = {}) {
   const eligible = [];
   for (const candidate of rungModels(rung)) {
@@ -32,7 +32,8 @@ export function roleRungs(pool, tier, role, rung, {
     const fitModel = fallback ? candidate.model : model;
     const rungRow = fallback ? routingRow(pool, fitModel) : row;
     if (!automaticRung(pool, tier, role, fitModel, requestedTier, rungRow)) continue;
-    const mode = routingMode(pool, model, routingModes);
+    const effort = fallback ? "" : (modeEffort ? modeEffort(model, candidate.effort) : candidate.effort);
+    const mode = routingMode(pool, model, routingModes, effort);
     if (mode === "off" || (!explicit && mode === "manual-only")) continue;
     if (writers.length && writers.includes(familyOfProviderModel(pool, model))) continue;
     const fit = rungRow && rungFit(rungRow, tier, role, requestedTier);
