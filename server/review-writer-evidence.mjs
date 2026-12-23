@@ -725,14 +725,15 @@ export async function isCleanMerge(cwd, sha, git = defaultGit) {
 }
 
 /**
- * idea-3572: returns the parent commit SHAs of a merge `sha` whose tree equals `sha`'s tree (e.g. `git merge -s ours`
- * or taking one parent verbatim). Returns [] for non-merges, real resolutions, edited merges, bad ids or any git error
- * (fail closed). Callers must verify that a returned parent is grounded in the scanned range before skipping `sha`.
+ * idea-3572: returns the parent commit SHAs of a two-parent merge `sha` whose tree equals `sha`'s tree (e.g.
+ * `git merge -s ours` or taking one parent verbatim). Returns [] for non-merges, octopus merges, real resolutions,
+ * edited merges, bad ids or any git error (fail closed). Callers must verify that a returned parent is grounded in the
+ * scanned range before skipping `sha`.
  */
 export async function noopMergeParents(cwd, sha, git = defaultGit) {
   if (!OID_RE.test(String(sha))) return [];
   const parents = (await git(cwd, ["rev-list", "--parents", "-n", "1", sha]))?.trim().split(/\s+/);
-  if (!parents || parents[0] !== sha || parents.length < 3 || !parents.every(p => OID_RE.test(p))) return [];
+  if (!parents || parents[0] !== sha || parents.length !== 3 || !parents.every(p => OID_RE.test(p))) return [];
   const rawTrees = await Promise.all(parents.map(p => git(cwd, ["rev-parse", "--verify", "--quiet", `${p}^{tree}`])));
   const trees = rawTrees.map(t => t?.trim() ?? "");
   if (!trees.every(t => OID_RE.test(t))) return [];

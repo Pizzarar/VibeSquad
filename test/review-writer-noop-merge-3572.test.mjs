@@ -346,3 +346,40 @@ test("idea-3572 H1: nested -s ours over a clean merge with an out-of-range paren
     );
   }),
 );
+
+test("idea-3572 L1: octopus -s ours merge (3 parents, tree == in-range parent1) refuses",
+  withRepo(async ({ dir, repo, root }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    commitFile(repo, "test/token-flag-readers-2821.test.mjs", "ours token test\n", T0);
+
+    const sideA = join(dir, "worktrees", "side-oct-a");
+    git(repo, ["worktree", "add", "-q", "-b", "side-oct-a", sideA, root]);
+    commitFile(sideA, "shared.txt", "oct a\n", T0 + 10 * MIN);
+
+    const sideB = join(dir, "worktrees", "side-oct-b");
+    git(repo, ["worktree", "add", "-q", "-b", "side-oct-b", sideB, root]);
+    commitFile(sideB, "other.txt", "oct b\n", T0 + 20 * MIN);
+
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", "side-oct-a", "side-oct-b"], T0 + 3 * 60 * MIN);
+    const oct = git(repo, ["rev-parse", "HEAD"]);
+    const parents = git(repo, ["rev-list", "--parents", "-n", "1", oct]).split(/\s+/);
+    assert.equal(parents.length, 4); // commit + 3 parents
+    assert.equal(git(repo, ["rev-parse", `${oct}^{tree}`]), git(repo, ["rev-parse", `${parents[1]}^{tree}`]));
+    assert.equal(await isCleanMerge(repo, oct), false);
+    assert.equal(await isNoopMerge(repo, oct), false);
+
+    const agents = [
+      writerRun("rn-gemini-p1", "antigravity-cli", "gemini-4-neon", repo, T0 - MIN, T0 + MIN),
+      writerRun("rn-claude-a", "claude", "claude-opus-5-5", sideA, T0 + 9 * MIN, T0 + 11 * MIN),
+      writerRun("rn-claude-b", "claude", "claude-opus-5-5", sideB, T0 + 19 * MIN, T0 + 21 * MIN),
+    ];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.elevated, true);
+    await assert.rejects(
+      promiseWriters(repo, labels, review, agents),
+      error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
+        error.message.includes(oct.slice(0, 8)),
+    );
+  }),
+);
