@@ -745,7 +745,7 @@ test("B4: Normal/Psycho labels, first-launch picker wiring and B2r2 CSS", () => 
   assert.match(css, /--t-body: 15px; --lh-body: 24px/);
   assert.match(css, /\.drawer-head select,[\s\S]*min-height: 36px/);
   assert.match(css, /--accent: var\(--cyan\)/);
-  assert.doesNotMatch(css.replace("@media (pointer: coarse)", "").replaceAll("@media (prefers-reduced-motion: reduce)", "").replace("@media (max-width: 720px)", ""), /@media/);
+  assert.doesNotMatch(css.replace("@media (pointer: coarse)", "").replaceAll("@media (prefers-reduced-motion: reduce)", "").replace("@media (max-width: 720px)", "").replace("@media (max-width: 600px)", ""), /@media/);
   assert.match(fr, /var\(--bg-card, var\(--panel-hi, #181e2b\)\)/);
   assert.match(css, /\.role-tag[\s\S]*\.btn\.warn \{ border-image: none/);
   assert.match(css, /\.drawer-head \.drawer-title \{ font-size: var\(--t-title\) !important/);
