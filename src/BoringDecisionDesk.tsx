@@ -734,12 +734,13 @@ type DecisionStoreState = {
   loaded: boolean;
   /** A load has succeeded at least once (the count in the store is real, not a default). */
   everOk?: boolean;
+  updatedAt?: number | null;
   loading: boolean;
   error: string | null;
   demoFallback: boolean;
 };
 
-let storeState: DecisionStoreState = { items: [], loaded: false, loading: false, error: null, demoFallback: false };
+let storeState: DecisionStoreState = { items: [], loaded: false, updatedAt: null, loading: false, error: null, demoFallback: false };
 const storeSubs = new Set<() => void>();
 let inFlightFetch: Promise<void> | null = null;
 
@@ -758,7 +759,7 @@ export function useOpenDecisions(): DecisionItem[] {
 }
 
 export function resetDecisionStoreForTest() {
-  storeState = { items: [], loaded: false, loading: false, error: null, demoFallback: false };
+  storeState = { items: [], loaded: false, updatedAt: null, loading: false, error: null, demoFallback: false };
   inFlightFetch = null;
   filterOverrides = null;
   decisionsTimeoutMs = DECISIONS_TIMEOUT_MS;
@@ -792,6 +793,8 @@ export async function refreshDecisions(): Promise<void> {
   const demoFallback = () => setStore({
     items: storeState.demoFallback ? storeState.items : demoDecisionItems(),
     loaded: true,
+    everOk: true,
+    updatedAt: Date.now(),
     loading: false,
     error: null,
     demoFallback: true,
@@ -809,7 +812,7 @@ export async function refreshDecisions(): Promise<void> {
       if (!Array.isArray(data?.items)) throw new Error("The decisions feed answered without a list");
       const items = data.items as DecisionItem[];
       const before = new Map(storeState.items.map((i) => [i.id, i]));
-      setStore({ items, loaded: true, everOk: true, loading: false, error: null, demoFallback: false });
+      setStore({ items, loaded: true, everOk: true, updatedAt: Date.now(), loading: false, error: null, demoFallback: false });
       // H1: a draft whose ask left the feed is never dropped silently (typed text stays, with a notice).
       pruneDecisionDrafts(new Set(items.map((i) => i.id)), (id, d) => {
         const it = before.get(id);
@@ -869,6 +872,14 @@ export function jumpToAnswerColumnCard(itemId: string): void {
 /** A decisions load has completed (success or failure). Until then no surface may claim "all clear". */
 export function useDecisionLoaded(): boolean {
   return useSyncExternalStore(subscribeStore, () => storeState.loaded, () => false);
+}
+/** True only when decisions have loaded and the last read succeeded. */
+export function useDecisionKnown(): boolean {
+  return useSyncExternalStore(subscribeStore, () => storeState.loaded && !storeState.error, () => false);
+}
+/** Timestamp (ms) of the last successful decisions load, or null. */
+export function useDecisionUpdatedAt(): number | null {
+  return useSyncExternalStore(subscribeStore, () => storeState.updatedAt ?? null, () => null);
 }
 /** Open asks in the store, whatever the project filter hides. */
 export function useAllOpenDecisionCount(): number {

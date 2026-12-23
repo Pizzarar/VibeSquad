@@ -9,7 +9,7 @@ type Props = {
   crumbs: readonly Crumb[];
   projectCrumb: boolean;
   projects: readonly { id: string; name: string }[];
-  attentionCount: number;
+  attentionCount: number | null;
   attentionError: boolean;
   decisionRefreshError?: boolean;
   onHome?: Action;
@@ -102,12 +102,12 @@ export function BoringStationBar({
           aria-current={selection.mode === "home" ? "page" : undefined}>
           <UtilityIcon kind="home" className="station-icon" /><span className="station-label">Home</span>
         </button>}
-        <button type="button" className="station-button" title={`Decide · ${attentionCount}${decisionRefreshError ? " (refresh failed)" : ""}`} onClick={onDecide} data-testid="boring-decisions-nav"
-          aria-label={`Decide, ${attentionCount} open${decisionRefreshError ? ", refresh failed" : ""}`}
+        <button type="button" className="station-button" title={`Decide · ${attentionCount === null ? "—" : attentionCount}${decisionRefreshError ? " (refresh failed)" : ""}`} onClick={onDecide} data-testid="boring-decisions-nav"
+          aria-label={`Decide, ${attentionCount === null ? "status unknown" : `${attentionCount} open`}${decisionRefreshError ? ", refresh failed" : ""}`}
           aria-current={selection.mode === "decisions" ? "page" : undefined}>
           <UtilityIcon kind="decide" className="station-icon" /><span className="station-label">Decide</span>
           <span data-testid="boring-decisions-nav-count" className="station-count"
-            data-tone={attentionError || decisionRefreshError ? "error" : attentionCount ? "attention" : undefined}>{`· ${attentionCount}`}</span>
+            data-tone={attentionError || decisionRefreshError || attentionCount === null ? "error" : attentionCount ? "attention" : undefined}>{`· ${attentionCount === null ? "—" : attentionCount}`}</span>
         </button>
         {onTry && <button type="button" className="station-button" title="Try" aria-label="Try" onClick={onTry}>
           <UtilityIcon kind="try" className="station-icon" /><span className="station-label">Try</span>

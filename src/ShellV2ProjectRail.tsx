@@ -31,15 +31,16 @@ function RailMark({ rows, color, size }: { rows: readonly string[]; color: strin
   );
 }
 
-function RailDecide({ count, onDecide }: { count: number; onDecide?: () => void }) {
+function RailDecide({ count, onDecide }: { count: number | null; onDecide?: () => void }) {
   // In-app navigation keeps the session query (demo, riff) that a full-page link would drop.
+  const label = count === null ? "Decide (status unknown)" : `Decide (${count})`;
   return (
-    <a href="?view=decisions" aria-label={`Decide (${count})`} onClick={onDecide ? event => {
+    <a href="?view=decisions" aria-label={label} onClick={onDecide ? event => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
       event.preventDefault();
       onDecide();
     } : undefined}>
-      Decide{count > 0 && <span className="shell-v2-rail-badge" aria-hidden="true">{count}</span>}
+      Decide{(count === null || count > 0) && <span className="shell-v2-rail-badge" aria-hidden="true">{count === null ? "—" : count}</span>}
     </a>
   );
 }
@@ -61,7 +62,7 @@ function readCollapsed(): Record<string, boolean> {
 
 export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, onProject, onNewProject, onSettings, onDecide, variant }: {
   projects: RailProject[];
-  decideCount: number;
+  decideCount: number | null;
   folders: FolderDef[];
   activeId: string | null;
   onProject: (id: string) => void;

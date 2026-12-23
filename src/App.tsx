@@ -61,7 +61,7 @@ import { CommandPaletteHost, agentCtxItems, dateBucket, teamCtxItems, openContex
 import { RunnerUsageHeaderChip } from "./RunnerSettingsSection";
 import { MobileBar, useMobileTeamView } from "./MobileBar";
 import { BORING_OPEN_AGENT_EVENT, BoringApp, boringAgentLanding } from "./BoringAde";
-import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, refreshDecisions, useBoringDecisionView, useOpenDecisions } from "./BoringDecisionDesk";
+import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, refreshDecisions, useBoringDecisionView, useDecisionKnown, useOpenDecisions } from "./BoringDecisionDesk";
 import { deskLandingAtLoad, deskLandingGate, urlSyncAgent, urlSyncDecision, urlSyncScreen } from "./urlSync";
 import { BlueprintHost } from "./BlueprintView";
 import { blueprintBackInFlight, closeBlueprint, getBlueprintTarget, readBlueprintProject, takeBlueprintReplace, useBlueprintTarget } from "./blueprintNavigation";
@@ -1083,6 +1083,13 @@ const TeamPage = memo(function TeamPage(props: {
 }) {
   const { view, unassignedMembers, onPick, query, showOld, archivedMembers } = props;
   const full = useFullView();
+  const decisionsKnown = useDecisionKnown();
+  const openDecisions = useOpenDecisions();
+  const awakeIds = new Set(filterAwakeViews(derived().views, getFolders()).map((v) => v.team.id.toLowerCase()));
+  const portfolioDecisions = openDecisions.filter((d) => awakeIds.has(d.squad.toLowerCase())).length;
+  const teamDecisions = openDecisions.filter((d) => d.squad.toLowerCase() === view.team.id.toLowerCase()).length;
+  const hubNeedCount = decisionsKnown ? Math.max(view.needsYou, portfolioDecisions) : null;
+  const teamNeedCount = decisionsKnown ? Math.max(view.needsYou, teamDecisions) : null;
   const [showDoneAlerts, setShowDoneAlerts] = useState(false);
   const alerts = view.members.filter((m) => m.attention && m.attention.tone !== "finished" && m.kind !== "old-lead").sort(alertOrder);
   const doneAlerts = view.members.filter((m) => m.attention?.tone === "finished" && m.kind !== "old-lead").sort(alertOrder);
@@ -1110,7 +1117,7 @@ const TeamPage = memo(function TeamPage(props: {
               </>
             )}
             <span className="h1-stats">
-              {teamCount} TEAMS · <span className={view.needsYou > 0 ? "stat-alert" : ""}>{view.needsYou} NEED YOU</span>
+              {teamCount} TEAMS · <span className={(hubNeedCount ?? 0) > 0 ? "stat-alert" : ""}>{hubNeedCount ?? "—"} NEED YOU</span>
             </span>
           </h1>
           <div className="team-actions">
@@ -1152,7 +1159,7 @@ const TeamPage = memo(function TeamPage(props: {
           )}
           <span className="h1-stats">
             <span className="stat-cyan">{view.running} WORKING</span> ·{" "}
-            <span className={view.needsYou > 0 ? "stat-alert" : ""}>{view.needsYou} NEED YOU</span> · {view.members.length} AGENTS
+            <span className={(teamNeedCount ?? 0) > 0 ? "stat-alert" : ""}>{teamNeedCount ?? "—"} NEED YOU</span> · {view.members.length} AGENTS
           </span>
         </h1>
         <div className="team-actions">

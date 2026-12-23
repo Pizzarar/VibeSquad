@@ -10,7 +10,7 @@ import { derived } from "./ui";
 import "./shellV2Cockpit.css";
 
 export function ShellV2DecideSheet({ count, children, queueOnly, projectId, onOpenQueue }: {
-  count: number;
+  count: number | null;
   children: ReactNode;
   queueOnly: ReadonlyMap<string, number>;
   projectId?: string;
@@ -34,9 +34,9 @@ export function ShellV2DecideSheet({ count, children, queueOnly, projectId, onOp
   const close = () => setOpen(false);
   return <>
     <button type="button" className="shell-v2-link" ref={trigger} aria-haspopup="dialog" aria-expanded={open}
-      data-testid="shell-v2-decide-open" title={`${count} open across all projects`}
+      data-testid="shell-v2-decide-open" title={count === null ? "Status unknown" : `${count} open across all projects`}
       onClick={() => setOpen(true)}>
-      Decide{count > 0 && <span className="shell-v2-decide-count">{count}</span>}
+      Decide{(count === null || count > 0) && <span className="shell-v2-decide-count">{count === null ? "—" : count}</span>}
     </button>
     {open && createPortal(
       <dialog ref={dialog} className="shell-v2-decide-sheet" aria-labelledby={titleId} data-testid="shell-v2-decide-sheet"
@@ -46,7 +46,7 @@ export function ShellV2DecideSheet({ count, children, queueOnly, projectId, onOp
         <div className="shell-v2-decide-panel">
           <header className="shell-v2-decide-heading">
             <h2 id={titleId}>Needs you</h2>
-            {count > 0 && <span>{count} open across all projects</span>}
+            {count !== null && count > 0 && <span>{count} open across all projects</span>}
             <button type="button" className="btn" autoFocus onClick={close}>Close</button>
           </header>
           <div className="shell-v2-decide-body">
@@ -61,7 +61,7 @@ export function ShellV2DecideSheet({ count, children, queueOnly, projectId, onOp
 /** Use the Decision Desk’s existing approval cards, decision delivery and Undo controls in the cockpit. */
 export function ShellV2Decide({ items, count, queueOnly, projectId, onOpenQueue }: {
   items: DecisionItem[];
-  count: number;
+  count: number | null;
   queueOnly: ReadonlyMap<string, number>;
   projectId?: string;
   onOpenQueue: (id: string) => void;

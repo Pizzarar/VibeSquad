@@ -12,7 +12,7 @@ const TAB_LABEL: Record<ShellV2PhoneTab | "Direction", string> = { Chat: "Chat",
 export function ShellV2PhoneTabs({ active, onPick, needsCount }: {
   active: ShellV2PhoneTab;
   onPick: (tab: ShellV2PhoneTab) => void;
-  needsCount: number;
+  needsCount: number | null;
 }) {
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     const index = Math.max(0, PHONE_TABS.indexOf(active));
@@ -29,7 +29,7 @@ export function ShellV2PhoneTabs({ active, onPick, needsCount }: {
     {PHONE_TABS.map(tab => <button key={tab} type="button" role="tab" id={`shell-v2-phone-tab-${tab.toLowerCase()}`}
       aria-controls="shell-v2-phone-panel" aria-selected={tab === active} tabIndex={tab === active ? 0 : -1}
       onClick={() => onPick(tab)}>
-      {TAB_LABEL[tab]}{tab === "Needs" && needsCount > 0 && <span className="shell-v2-decide-count">{needsCount}</span>}
+      {TAB_LABEL[tab]}{tab === "Needs" && (needsCount === null || needsCount > 0) && <span className="shell-v2-decide-count">{needsCount === null ? "—" : needsCount}</span>}
     </button>)}
   </nav>;
 }

@@ -357,7 +357,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   });
   const targets = targetsFor(feed.status);
   const projectHeld = targets.all.held;
-  const attention = useCockpitAttention(projectViews, owner);
+  const attention = useCockpitAttention(projectViews, owner, projectFolders);
   const direction = useDirectionQueue(projectViews.find(view => view.team.id === project?.id), attention);
   const [directionRequested, setDirectionRequested] = useState(false);
   const directionOpened = useCallback(() => setDirectionRequested(false), []);
@@ -387,9 +387,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} laneChat={!!laneId} onOpenLane={onOpenLane} onSuccessor={onSuccessor} onDecide={onDecide} onStartOverlord={onStartOverlord} overlordBusy={overlordBusy} overlordError={overlordError} />;
   // Cockpit: the header number is the rail's Needs you number (this project), because that is where the link goes; other projects' rows are linked separately.
   const railNeeds = usePublishedRailNeeds();
-  const decideCount = cockpit
-    ? (railNeeds && railNeeds.projectId === (project?.id ?? null) ? railNeeds.count : project ? attention.counts.get(project.id.toLowerCase()) ?? 0 : attention.total)
-    : attention.total;
+  const decideCount: number | null = attention.total;
   const header = <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
     <div className="shell-v2-title">
       <strong data-testid="shell-v2-project" title={scope}>{project?.name ?? "All projects"}</strong>

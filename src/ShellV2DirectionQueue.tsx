@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { publishAttention } from "./shellV2AttentionCounts";
 import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems";
 import { cockpitNeeds, cockpitNeedKinds, usePublishedExtras } from "./shellV2CockpitNeeds";
-import { BoringDecisionDesk, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
+import { computeDecideCounts } from "./decideCounts";
+import { BoringDecisionDesk, useDecisionKnown, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { BoringInbox, InboxChatDecisions, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import { DecisionCard, type ChatDecisionState } from "./DecisionCard";
 import { useProposalCounts } from "./proposalCounts";
@@ -13,11 +14,12 @@ import { useDeviceRole, useLocalReadOnly } from "./userName";
 const noFolders: FolderDef[] = [];
 
 /** Counter and queue data shared by the desktop and phone cockpit. */
-export function useCockpitAttention(views: TeamView[], enabled: boolean) {
+export function useCockpitAttention(views: TeamView[], enabled: boolean, folders: FolderDef[] = []) {
   const owner = useDeviceRole() === "owner";
   const readOnly = useLocalReadOnly();
   const canDecide = enabled && owner && !readOnly;
   const open = useOpenDecisions();
+  const decisionsKnown = useDecisionKnown();
   const proposals = useProposalCounts();
   const published = usePublishedExtras();
   const [snapshots, setSnapshots] = useState<Record<string, ChatDecisionState[]>>({});
@@ -33,13 +35,14 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean) {
 
   const now = Date.now();
   const projects = new Map<string, { offers: ChatDecisionState[]; rows: NeedsYouRow[] }>();
-  const counts = new Map<string, number>();
+  const chatOffersByProject = new Map<string, ChatDecisionState[]>();
   const queueOnly = new Map<string, number>();
   let items = open;
   const observers = canDecide ? views.map(view => {
     const project = view.team.id.toLowerCase();
     const member = skyZonesFor(view).overlord.member;
     const offers = (member && snapshots[member.agent.id]) || [];
+    if (offers.length) chatOffersByProject.set(project, offers);
     const visibleItems = withoutChatDecisionMirrors(open.filter(item => item.squad.toLowerCase() === project), project, offers);
     if (offers.length) items = withoutChatDecisionMirrors(items, project, offers);
     const askers = new Set(visibleItems.map(item => item.asker?.id ?? item.askerId));
@@ -47,27 +50,22 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean) {
     if (member && unanswered.length) askers.add(member.agent.id);
     const allRows = needsYouRows([view], now);
     const rows = allRows.filter(({ item }) => item.kind !== "label" || !askers.has(item.agent.id));
-    // The project's count IS its Needs you card list (cockpitNeeds). Blocked and proposal cards are known only for the project on screen;
-    // other projects fall back to the shared proposal count.
     const onScreen = published?.projectId.toLowerCase() === project;
     const cards = cockpitNeeds({ decisions: open, projectId: project, offers, offerAgentId: member?.agent.id, attention: allRows, extra: onScreen ? published.extra : [] });
     const kinds = cockpitNeedKinds(cards);
     const extra = kinds.offer + kinds.attention;
     if (extra > 0) queueOnly.set(view.team.id, extra);
-    const count = cards.length + (onScreen ? 0 : proposals[project] ?? 0);
     projects.set(project, { offers, rows });
-    counts.set(project, count);
     return member && <InboxChatDecisions key={member.agent.id} member={member} onChange={noteOffers} />;
   }) : [];
-  // The portfolio still includes open records for projects absent from the registry.
-  const otherItems = items.filter(item => !projects.has(item.squad.toLowerCase())).length;
-  const otherProposals = Object.entries(proposals).reduce((sum, [id, count]) => sum + (projects.has(id) ? 0 : count), 0);
-  const total = canDecide ? [...counts.values()].reduce((sum, count) => sum + count, otherItems + otherProposals) : 0;
+  const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, decisionsKnown });
+  const counts = decideCounts.byProject;
+  const total = canDecide ? decideCounts.total : 0;
   useEffect(() => {
     publishAttention(canDecide ? { total, counts } : null);
   });
   useEffect(() => () => publishAttention(null), []);
-  return { canDecide, counts, items, now, observers, projects, queueOnly, total };
+  return { canDecide, counts, decideCounts, items, now, observers, projects, queueOnly, total };
 }
 
 export function DirectionQueueSummary({ counts, projectId, onOpen }: {

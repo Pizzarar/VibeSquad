@@ -56,7 +56,8 @@ import { applyFromConversation } from "./ApplyToPromiseSheet";
 import { BoringHome } from "./BoringHome";
 import * as DecisionDesk from "./BoringDecisionDesk";
 import { applyAllPreset } from "./decisionFilter";
-import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, type DecisionItem } from "./BoringDecisionDesk";
+import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionKnown, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, type DecisionItem } from "./BoringDecisionDesk";
+import { computeDecideCounts } from "./decideCounts";
 
 export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirstLaunchVibePicker } from "./FirstRunModal";
 
@@ -1329,9 +1330,16 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   };
   const portfolioAttention = withoutDecisionAskers(decisionScope.portfolioItems);
   const pendingAttention = portfolioAttention.filter(({ item }) => isCountedAttention(item));
+  const decisionsKnown = useDecisionKnown();
   const publishedAttention = usePublishedAttention();
-  const localDecideCount = pendingAttention.length + decisionScope.portfolioItems.length;
-  const decideCount = shellV2 ? decideBadgeCount(publishedAttention, shellProject?.id ?? null, localDecideCount) : localDecideCount;
+  const localDecideCounts = computeDecideCounts({
+    decisions: decisionScope.portfolioItems,
+    views: allViews,
+    folders,
+    chatOffersByProject: new Map(),
+    decisionsKnown,
+  });
+  const decideCount = shellV2 ? decideBadgeCount(publishedAttention, shellProject?.id ?? null, localDecideCounts.total) : localDecideCounts.total;
   // B13b: the living sky reacts to Squad state; an asleep project is always idle.
   // Shell v2 (U3): a frame over the same state. Flipping it only changes what is drawn around the workspace.
   const shellLaneId = mode === "chat" && sel.laneId && !sel.laneId.startsWith("_") ? sel.laneId : null;
