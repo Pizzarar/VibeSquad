@@ -4,6 +4,7 @@
 // - drafts: one per ask, whatever surface shows it, so a draft survives a row turning into a jump row or a surface
 //   unmounting. In memory only.
 // - locked: asks in a send or its undo window. No surface may stage or send them again until that ends.
+// - undoable: the locked asks still in a mounted Send bar's undo window (so other copies say where Undo is, or that it's gone).
 // - surfaces: which mounted surface owns the one answerable copy of an ask (column, then queue, then rail).
 // - notices: "Not sent, already answered: …" (and kept-draft failures) that must outlive the row that sent them.
 import { useEffect, useRef, useSyncExternalStore } from "react";
@@ -16,8 +17,8 @@ export type StagedChoice =
   | { choice: "dismiss" };
 
 // ---- Drafts and locks ------------------------------------------------------------------------------------------------
-export type DraftState = { drafts: Readonly<Record<string, StagedChoice>>; locked: ReadonlySet<string> };
-let draftState: DraftState = { drafts: {}, locked: new Set() };
+export type DraftState = { drafts: Readonly<Record<string, StagedChoice>>; locked: ReadonlySet<string>; undoable: ReadonlySet<string> };
+let draftState: DraftState = { drafts: {}, locked: new Set(), undoable: new Set() };
 const draftSubs = new Set<() => void>();
 function setDraftState(next: Partial<DraftState>) {
   draftState = { ...draftState, ...next };
@@ -29,18 +30,16 @@ export function useDecisionDrafts(): DraftState {
   return useSyncExternalStore(subscribeDrafts, getDecisionDrafts, getDecisionDrafts);
 }
 /**
- * Change drafts; asks in a send are left as they are. Returns the ids whose edit was refused because the ask is locked,
- * so a caller never loses typed text silently: every UI path must disable an ask's inputs while `locked` has it.
+ * Change drafts; asks in a send are left as they are (a safety net: every UI path disables an ask's inputs and refuses
+ * its edits while `locked` has it, so typed text is never taken and then dropped here).
  */
 export function updateDecisionDrafts(
   fn: (cur: Readonly<Record<string, StagedChoice>>) => Record<string, StagedChoice>,
   opts: { auto?: boolean } = {},
-): string[] {
+): void {
   const prev = draftState.drafts;
   const next = { ...fn(prev) };
-  const refused: string[] = [];
   for (const id of draftState.locked) {
-    if (next[id] !== prev[id]) refused.push(id);
     if (prev[id]) next[id] = prev[id];
     else delete next[id];
   }
@@ -51,7 +50,6 @@ export function updateDecisionDrafts(
     else autoDrafts.delete(id);
   }
   setDraftState({ drafts: next });
-  return refused;
 }
 /** Drafts the app staged by itself (the auto lean) and the owner has not touched since. */
 const autoDrafts = new Set<string>();
@@ -63,16 +61,23 @@ export function clearDecisionDrafts(ids: Iterable<string>): void {
   for (const id of ids) { orphaned.delete(id); autoDrafts.delete(id); if (id in next) { delete next[id]; changed = true; } }
   if (changed) setDraftState({ drafts: next });
 }
-/** Claim asks for a send; false (nothing claimed) if any is already being sent elsewhere. */
-export function lockDecisionAsks(ids: readonly string[]): boolean {
+/** Claim asks for a send; false (nothing claimed) if any is already being sent elsewhere. `undo`: they start in an undo window. */
+export function lockDecisionAsks(ids: readonly string[], opts: { undo?: boolean } = {}): boolean {
   if (ids.some((id) => draftState.locked.has(id))) return false;
-  setDraftState({ locked: new Set([...draftState.locked, ...ids]) });
+  setDraftState({ locked: new Set([...draftState.locked, ...ids]), ...(opts.undo ? { undoable: new Set([...draftState.undoable, ...ids]) } : {}) });
   return true;
+}
+/** The undo window ended (the send started, or its bar unmounted): the asks stay locked until the send ends. */
+export function endUndoWindow(ids: Iterable<string>): void {
+  const next = new Set(draftState.undoable);
+  for (const id of ids) next.delete(id);
+  if (next.size !== draftState.undoable.size) setDraftState({ undoable: next });
 }
 export function unlockDecisionAsks(ids: Iterable<string>): void {
   const next = new Set(draftState.locked);
-  for (const id of ids) next.delete(id);
-  setDraftState({ locked: next });
+  const undo = new Set(draftState.undoable);
+  for (const id of ids) { next.delete(id); undo.delete(id); }
+  setDraftState({ locked: next, undoable: undo });
 }
 /** Typed text a draft holds (a reply, or the note on a pick); "" for a plain pick or a dismiss. */
 export function draftTypedText(d: StagedChoice | undefined): string {
@@ -202,7 +207,7 @@ export function useAnswerNotices(): readonly AnswerNotice[] {
 }
 
 export function resetDecisionDraftsForTest(): void {
-  draftState = { drafts: {}, locked: new Set() };
+  draftState = { drafts: {}, locked: new Set(), undoable: new Set() };
   surfaces.clear();
   ownerSnapshot = new Map();
   noticeHost = null;

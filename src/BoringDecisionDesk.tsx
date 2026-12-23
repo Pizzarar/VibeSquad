@@ -18,14 +18,14 @@ import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
-  answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest,
+  answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest,
   unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerSurfaceKind, type StagedChoice,
 } from "./decisionDrafts";
 // Shared answer state lives in ./decisionDrafts (no UI imports); re-exported so existing importers and test stubs keep working.
 export {
   ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getDecisionDrafts,
-  draftTypedText, goneDraftText, isAutoDraft, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
+  draftTypedText, endUndoWindow, goneDraftText, isAutoDraft, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
   useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerOwners, type AnswerSurfaceKind, type DraftState,
 } from "./decisionDrafts";
@@ -983,6 +983,8 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
   const body = await res.json().catch(() => ({}));
   if (!res.ok) return { ok: false, results: [], error: body?.error || `Answer request failed (${res.status})` };
   const results = Array.isArray(body?.results) ? (body.results as AnswerResultItem[]) : [];
+  // L4: a 200 that says ok:false and reports no answer took nothing: a request-level failure, so every draft is kept.
+  if (!body?.ok && results.length === 0) return { ok: false, results: [], error: body?.error || "The server did not take the answers" };
   const closed = new Set(results.filter((r) => r.status === "delivered" || r.status === "dismissed" || r.already).map((r) => r.id));
   if (closed.size > 0) {
     setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
@@ -1912,13 +1914,13 @@ export function AnswerNoticeDock() {
 }
 
 /** A queue or offscreen row whose ask another surface answers: the ask and a jump to that card. */
-function AnswerJumpRow({ item, where, staged, sendingNow, rowType }: { item: DecisionItem; where: AnswerSurfaceKind; staged: boolean; sendingNow: boolean; rowType: DecisionRowType }) {
+function AnswerJumpRow({ item, where, staged, sendingNow, undoNow = sendingNow, rowType }: { item: DecisionItem; where: AnswerSurfaceKind; staged: boolean; sendingNow: boolean; undoNow?: boolean; rowType: DecisionRowType }) {
   const label = answerSurfaceLabel(where);
   return (
     <article className="boring-decision-card boring-decision-compact" data-testid={`boring-decision-compact-${item.id}`} data-row-type={rowType}>
       <span className="boring-decision-ask">{item.ask}</span>
       {(staged || sendingNow) && <span className="boring-decision-staged-mark" data-testid={`boring-decision-compact-staged-${item.id}`}>
-        {sendingNow ? "Sending · Undo is in the bar" : `Staged in ${label} · Send is in the bar`}</span>}
+        {sendingNow ? (undoNow ? "Sending · Undo is in the bar" : "Sending…") : `Staged in ${label} · Send is in the bar`}</span>}
       <button type="button" className="boring-decision-pill-preset" data-testid={`boring-decision-jump-${item.id}`} onClick={() => jumpToAnswerColumnCard(item.id)}>
         Answer in {label} ↗
       </button>
@@ -2040,7 +2042,7 @@ export function BoringDecisionDesk({
   const { overrides, updateOverrides, pills, visibleIds, visibleItems, waitingProposals, totalProposals } = scope;
   const [deferredOpen, setDeferredOpen] = useState(false);
   // Drafts are shared with every other surface showing the same ask (R9); `locked` = asks in a send anywhere.
-  const { drafts: staged, locked } = useDecisionDrafts();
+  const { drafts: staged, locked, undoable } = useDecisionDrafts();
   const setStaged = updateDecisionDrafts;
   const owners = useAnswerOwners();
   const [note, setNote] = useState("");
@@ -2136,12 +2138,14 @@ export function BoringDecisionDesk({
       if (tickRef.current) clearInterval(tickRef.current);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
       const queued = pendingSendRef.current;
-      pendingSendRef.current = null;
       if (timerRef.current && queued && !sendingRef.current) {
         timerRef.current = null;
         tickRef.current = null;
         void executeRef.current(queued.batch, queued.note);
-      } else if (!sendingRef.current && heldRef.current.length) { unlockDecisionAsks(heldRef.current); heldRef.current = []; }
+      } else {
+        pendingSendRef.current = null;
+        if (!sendingRef.current && heldRef.current.length) { unlockDecisionAsks(heldRef.current); heldRef.current = []; }
+      }
     };
   }, []);
 
@@ -2235,6 +2239,9 @@ export function BoringDecisionDesk({
   };
   /** Undo: the answers go back to plain drafts that any surface can send. */
   const cancelPending = () => {
+    // A stale Undo (the bar had not re-rendered yet when the timer or Send now started the send) must not unlock asks
+    // that are going out: that would let another surface send them a second time (code review M2).
+    if (!pendingSendRef.current) return;
     focusAfterRef.current = "undone";
     clearPendingTimers();
     unlockDecisionAsks(heldRef.current);
@@ -2281,14 +2288,16 @@ export function BoringDecisionDesk({
   executeRef.current = executeBatch;
 
   const executeBatchInner = async (toSend: AnswerPayloadItem[], noteToSend = "") => {
+    // Only the batch in this bar's undo window goes out, and once: a stale Send now or timer (after Undo, after the send
+    // already started, or for an earlier batch) finds no matching pending batch and does nothing. startSend locked these
+    // asks for this surface and only Undo, the unmount without a send, or this send's finally release them.
+    const queued = pendingSendRef.current;
+    if (!queued || queued.batch !== toSend) return;
     // M2: the undo window ends here (timer or Send now): focus goes back to the bar's status, not the page body.
-    if (pendingSendRef.current && mountedRef.current) focusAfterRef.current = "sent";
+    if (mountedRef.current) focusAfterRef.current = "sent";
     clearPendingTimers();
     const ids = toSend.map((b) => b.id);
-    const mine = new Set(heldRef.current);
-    const claim = ids.filter((id) => !mine.has(id));
-    // Every ask in the send must be this surface's: one claimed by another surface's send is not sent twice.
-    if (claim.length && !lockDecisionAsks(claim)) { unlockDecisionAsks(heldRef.current); heldRef.current = []; return; }
+    endUndoWindow(ids);
     heldRef.current = ids;
     // L1: from here on the locks are held, so everything (state updates included) sits inside the try and its finally
     // releases them and `sending`, whatever throws.
@@ -2338,6 +2347,9 @@ export function BoringDecisionDesk({
           });
         }
       }
+      // L4: an answer the server did not report on was not sent: it stays a draft with a row error, never counted as sent.
+      const reported = new Set(res.results.map((r) => r.id));
+      for (const b of toSend) if (!reported.has(b.id) && !res.unsent.some((u) => u.id === b.id)) nextErrs[b.id] = "No reply from the server";
       setRowErrors(nextErrs);
       clearDecisionDrafts(succeeded);
       if (!mountedRef.current) {
@@ -2354,7 +2366,7 @@ export function BoringDecisionDesk({
         setBanner({ tone: "err", text: `${head}${notSent.join(" ")}${res.error ? ` ${res.error}` : failCount > 0 ? ` ${failCount} failed (kept open below).` : ""}` });
       } else if (res.error) {
         setBanner({ tone: "err", text: partialFailureText(okCount, toSend.length, res.unsent.length, failCount, res.error) });
-      } else if (failCount > 0) setBanner({ tone: "err", text: `Sent ${okCount}; ${failCount} failed (kept open below).` });
+      } else if (failCount > 0) setBanner({ tone: "err", text: okCount > 0 ? `Sent ${okCount}; ${failCount} failed (kept open below).` : `Not sent: ${failCount} failed (kept open below).` });
       else {
         if (deliveredCount > 0) setNote("");
         setBanner({ tone: "ok", text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}${noteToSend && deliveredCount > 0 ? " + note" : ""}.` });
@@ -2377,7 +2389,7 @@ export function BoringDecisionDesk({
   const startSend = () => {
     if (batch.length === 0 || sending || pending || sendingRef.current || timerRef.current) return;
     const toSend = [...batch];
-    if (!lockDecisionAsks(toSend.map((b) => b.id))) return;
+    if (!lockDecisionAsks(toSend.map((b) => b.id), { undo: true })) return;
     heldRef.current = toSend.map((b) => b.id);
     const noteSnapshot = trimmedNote;
     const deadline = Date.now() + undoMs;
@@ -2499,7 +2511,7 @@ export function BoringDecisionDesk({
           const replyValue = sel && sel.choice !== "dismiss" ? (sel.text ?? "") : "";
           // Another surface answers this ask (R9): a jump row; the draft, if any, shows on the owner's card.
           const where = elsewhere(item.id);
-          if (where) return <AnswerJumpRow key={item.id} item={item} where={where} staged={isStaged} sendingNow={locked.has(item.id)} rowType={rowType} />;
+          if (where) return <AnswerJumpRow key={item.id} item={item} where={where} staged={isStaged} sendingNow={locked.has(item.id)} undoNow={undoable.has(item.id)} rowType={rowType} />;
           return (
             <article
               key={item.id}
@@ -2651,7 +2663,7 @@ export function BoringDecisionDesk({
               </div>
 
               {locked.has(item.id) && !pending && !sending && (
-                <div className="boring-decision-staged-mark" data-testid={`boring-decision-locked-${item.id}`}>Being sent · Undo is in the other Send bar</div>
+                <div className="boring-decision-staged-mark" data-testid={`boring-decision-locked-${item.id}`}>{undoable.has(item.id) ? "Being sent · Undo is in the other Send bar" : "Being sent…"}</div>
               )}
               {rowErrors[item.id] && (
                 <div className="boring-decision-row-err" role="alert">
@@ -2860,7 +2872,7 @@ export function BoringDecisionDesk({
             {offscreenItems.map((item) => {
               const sel = staged[item.id];
               const where = elsewhere(item.id);
-              if (where) return <AnswerJumpRow key={item.id} item={item} where={where} staged={Boolean(sel)} sendingNow={locked.has(item.id)} rowType="offscreen" />;
+              if (where) return <AnswerJumpRow key={item.id} item={item} where={where} staged={Boolean(sel)} sendingNow={locked.has(item.id)} undoNow={undoable.has(item.id)} rowType="offscreen" />;
               const age = formatAge(item.ts, now);
               const askedByChip = formatAskedByChip(item);
               return (
