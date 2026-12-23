@@ -19,9 +19,9 @@
 import type { PaseoAgent } from "./agentTypes";
 import { stalledReason } from "./attentionItems.ts";
 import { BORING_NEEDS_YOU_STALL_SECONDS } from "./boringHeaderStrip.ts";
-import { buildFeatureTimeline, type FeatureTimeline, type FeatureTimelineInput } from "./featureTimelineLogic.ts";
+import { buildFeatureTimeline, featureName, workerWrites, type FeatureTimeline, type FeatureTimelineInput } from "./featureTimelineLogic.ts";
 import type { SchedulerPromise, SchedulerWork } from "./shellV2Logic.ts";
-import type { TeamView } from "./teams.ts";
+import type { Member, TeamView } from "./teams.ts";
 
 export const ET_TIME_ZONE = "America/New_York";
 export const HOUR_MS = 3_600_000;
@@ -60,6 +60,19 @@ export type TimelineHistory = {
   units: TimelineHistoryUnit[];
 };
 
+export type FeatureAgentBadge = {
+  id: string;
+  role: "worker" | "reviewer" | "lead" | "buddy";
+  frozen: boolean;
+};
+
+export type FeatureFinishedRow = {
+  key: string;
+  name: string;
+  endedAt: number | null;
+  liveWord: "Live since" | "Finished";
+};
+
 export type FeatureRowTiming = {
   key: string;
   kind: string | null;
@@ -71,6 +84,12 @@ export type FeatureRowTiming = {
   lastSignAt: number | null;
   /** Milliseconds since lastSignAt when the row is errored or an agent triggers stalledReason; otherwise null. */
   frozenMs: number | null;
+  /** Recorded provider display names (e.g. ["Claude", "Grok"]). Empty when none recorded. */
+  providers: string[];
+  /** True when active work on this row is review/checking rather than writing/building. */
+  isChecking: boolean;
+  /** Active agents on this row mapped to display sprite roles. */
+  agentBadges: FeatureAgentBadge[];
   estimate: FeatureEstimate;
   /** Direct resolved feature keys this row depends on (no self-links, no missing targets, deduped). */
   dependsOn: string[];
@@ -118,6 +137,8 @@ export type FeatureTimelineTiming = {
   samplesByKind: Record<string, { count: number; medianMs: number | null }>;
   /** Real "what looks missing" signals (plan row 12 only). */
   gaps: TimelineGap[];
+  /** Owner-readable finished rows for timeline display (never raw ids or lane names). */
+  finishedRows: FeatureFinishedRow[];
   /** Midnight ET boundary (epoch ms) used for finishedToday. */
   todayStartEtMs: number;
 };
@@ -181,6 +202,75 @@ export function etWallTimeToUtcMs(year: number, month: number, day: number, hour
   const guess = Date.UTC(year, month - 1, day, hour, minute, second);
   const first = guess - etOffsetMs(guess);
   return guess - etOffsetMs(first);
+}
+
+/** Format an epoch ms timestamp as 12-hour ET wall-clock time (e.g. "8:36 PM"). */
+export function formatEtTime(ms: number): string {
+  const p = etParts(ms);
+  const h12 = p.hour % 12 === 0 ? 12 : p.hour % 12;
+  const ampm = p.hour >= 12 ? "PM" : "AM";
+  return `${h12}:${String(p.minute).padStart(2, "0")} ${ampm}`;
+}
+
+/** Format an epoch ms timestamp as a short ET hour label (e.g. "5 PM", "12 AM"). */
+export function formatEtHour(ms: number): string {
+  const p = etParts(ms);
+  const h12 = p.hour % 12 === 0 ? 12 : p.hour % 12;
+  return `${h12} ${p.hour >= 12 ? "PM" : "AM"}`;
+}
+
+/** Format a duration in ms concisely ("1h 34m", "52 min", "< 1 min"). */
+export function formatDurationShort(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 1) return "< 1 min";
+  if (mins < 60) return `${mins} min`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m ? `${h}h ${m}m` : `${h}h`;
+}
+
+/** Format a relative timestamp ("just now", "1 min ago", "2h ago", "3d ago"). */
+export function formatAgoShort(ts: number, now: number): string {
+  const diff = Math.max(0, now - ts);
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
+
+const PROVIDER_DISPLAY: Record<string, string> = {
+  claude: "Claude",
+  anthropic: "Claude",
+  gemini: "Gemini",
+  google: "Gemini",
+  gpt: "GPT",
+  openai: "GPT",
+  codex: "GPT",
+  grok: "Grok",
+  xai: "Grok",
+};
+
+/** Normalize a recorded provider/family name for display, or "" when absent/blank. Never invents one. */
+export function formatProviderName(raw: unknown): string {
+  const t = clean(raw);
+  if (!t) return "";
+  const key = low(t);
+  if (PROVIDER_DISPLAY[key]) return PROVIDER_DISPLAY[key];
+  const base = key.split(/[-_\s:/]/)[0];
+  if (base && PROVIDER_DISPLAY[base]) return PROVIDER_DISPLAY[base];
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
+/** Join provider names for status copy ("Claude", "Claude and Grok", "Claude, Grok and GPT"). */
+export function joinProviderNames(names: readonly string[]): string {
+  if (!names.length) return "";
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return `${names[0]} and ${names[1]}`;
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
 /** Midnight ET (00:00:00) of the ET calendar date containing `now`. */
@@ -319,23 +409,62 @@ function hasActiveRetry(w: SchedulerWork | undefined, rosterById: Map<string, Pa
 
 function collectRoster(views: readonly TeamView[], projectId: string): {
   rosterById: Map<string, PaseoAgent>;
+  memberById: Map<string, Member>;
   agentLastSign: Map<string, number>;
 } {
   const rosterById = new Map<string, PaseoAgent>();
+  const memberById = new Map<string, Member>();
   const agentLastSign = new Map<string, number>();
   const view = views.find(v => sameStr(v.team.id, projectId));
-  if (!view) return { rosterById, agentLastSign };
+  if (!view) return { rosterById, memberById, agentLastSign };
   for (const lane of view.lanes ?? []) {
     for (const m of lane.members ?? []) {
       const a = m.agent as PaseoAgent & { lastActivityAt?: string | null };
       if (!a?.id) continue;
       rosterById.set(a.id, a);
+      memberById.set(a.id, m);
       const candidates = [parseMs(a.lastActivityAt), parseMs(a.updatedAt), parseMs(a.lastUserMessageAt), parseMs(a.openToolSince)]
         .filter((x): x is number => x !== null);
       if (candidates.length) agentLastSign.set(a.id, Math.max(...candidates));
     }
   }
-  return { rosterById, agentLastSign };
+  return { rosterById, memberById, agentLastSign };
+}
+
+function recordedProviders(
+  agentIds: readonly string[],
+  rosterById: Map<string, PaseoAgent>,
+  w: SchedulerWork | undefined,
+): string[] {
+  const out: string[] = [];
+  const add = (raw: unknown) => {
+    const label = formatProviderName(raw);
+    if (label && !out.includes(label)) out.push(label);
+  };
+  for (const id of agentIds) {
+    const a = rosterById.get(id);
+    if (a?.provider) add(a.provider);
+  }
+  if (!out.length && w) {
+    for (const att of w.dispatch?.attempts ?? []) {
+      if (att?.family) add(att.family);
+    }
+  }
+  if (!out.length && w) {
+    for (const wp of w.writerProvenance ?? []) {
+      if (wp?.family) add(wp.family);
+    }
+  }
+  return out;
+}
+
+function badgeRoleOf(m: Member | undefined): FeatureAgentBadge["role"] {
+  if (!m) return "worker";
+  if (m.kind === "lead") return "lead";
+  if (m.kind === "brainstorm") return "buddy";
+  const profile = clean((m.agent.labels as Record<string, string> | undefined)?.profile);
+  if (!workerWrites(profile, m.agentType)) return "reviewer";
+  return "worker";
 }
 
 function exactUnitIdsForRow(key: string, work?: SchedulerWork): Set<string> {
@@ -368,7 +497,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   const projectPromises = (status?.promises ?? []).filter(p => sameStr(p.project, projectId));
   const promiseById = new Map<string, SchedulerPromise>(projectPromises.map(p => [low(p.proposalId), p]));
   const pendingById = new Map(pending.filter(r => sameStr(r.teamId, projectId)).map(r => [low(r.proposal.id), r]));
-  const { rosterById, agentLastSign } = collectRoster(views, projectId);
+  const { rosterById, memberById, agentLastSign } = collectRoster(views, projectId);
   const historyUnits = Array.isArray(input.history?.units) ? input.history.units : [];
   const hasHistory = historyUnits.length > 0;
   const sampleWindowStartMs = now - HISTORY_SAMPLE_WINDOW_MS;
@@ -468,7 +597,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     work?: SchedulerWork;
   };
 
-  const rawRows: RawRow[] = [];
+  const rawRows: (RawRow & { agentIds?: string[] })[] = [];
   const aliases = new Map<string, string>();
   const registerAlias = (id: string | null | undefined, key: string) => {
     const t = clean(id);
@@ -506,6 +635,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       anyAgentStalled,
       rawDeps,
       work: w,
+      agentIds: row.agentIds,
     });
     registerAlias(row.key, row.key);
     if (w) {
@@ -569,14 +699,21 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     });
   }
 
+  const finishedRows: FeatureFinishedRow[] = [];
   for (const f of finishedKeys) {
     if (rawRows.some(r => r.key === f.key)) continue;
     const w = f.key.startsWith("work:") ? workById.get(f.key.slice(5)) : undefined;
     const p = f.key.startsWith("promise:") ? promiseById.get(low(f.key.slice(8))) : undefined;
     const rawDeps = w ? depList(w.dependencies) : p ? promiseDeps(p) : [];
+    const readableName = featureName(w?.nextAction) || featureName(p?.title) || "";
+    const liveWord: FeatureFinishedRow["liveWord"] =
+      w?.publish?.state === "published" || w?.retired?.outcome === "merged" || p?.state === "landed" ? "Live since" : "Finished";
+    if (readableName) {
+      finishedRows.push({ key: f.key, name: readableName, endedAt: f.endedAt, liveWord });
+    }
     rawRows.push({
       key: f.key,
-      name: clean(w?.nextAction) || clean(p?.title) || f.key,
+      name: readableName || f.key,
       state: "done",
       kind: f.kind,
       startedAt: f.startedAt,
@@ -765,6 +902,20 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   for (const r of rawRows) {
     const isFrozen = r.state === "errored" || r.anyAgentStalled;
     const frozenMs = isFrozen && r.lastSignAt !== null ? Math.max(0, now - r.lastSignAt) : null;
+    const agentIds = r.agentIds ?? [];
+    const agentBadges: FeatureAgentBadge[] = agentIds.map(id => {
+      const m = memberById.get(id);
+      const a = rosterById.get(id);
+      const frozen = isFrozen || (a ? (a.status === "error" || stalledReason(a, now) !== null) : false);
+      return { id, role: badgeRoleOf(m), frozen };
+    });
+    const workerBadges = agentBadges.filter(b => b.role === "worker" || b.role === "reviewer");
+    const workState = low(clean(r.work?.state));
+    const isChecking =
+      workState === "review" ||
+      workState === "in-review" ||
+      workState === "evidence-ready" ||
+      (workerBadges.length > 0 && workerBadges.every(b => b.role === "reviewer"));
     rows[r.key] = {
       key: r.key,
       kind: r.kind,
@@ -772,6 +923,9 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       endedAt: r.endedAt,
       lastSignAt: r.lastSignAt,
       frozenMs,
+      providers: recordedProviders(agentIds, rosterById, r.work),
+      isChecking,
+      agentBadges,
       estimate: computeEstimate(r.key),
       dependsOn: dependsOnMap.get(r.key) ?? [],
       holdsUp: holdsUpMap.get(r.key) ?? [],
@@ -828,6 +982,12 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     }
   }
 
+  // Sync history-updated endedAt onto finishedRows before returning.
+  const syncedFinishedRows = finishedRows.map(fr => {
+    const r = rowMap.get(fr.key);
+    return r ? { ...fr, endedAt: r.endedAt } : fr;
+  });
+
   return {
     timeline,
     rows,
@@ -835,6 +995,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     finishedTodayKeys,
     samplesByKind,
     gaps,
+    finishedRows: syncedFinishedRows,
     todayStartEtMs,
   };
 }

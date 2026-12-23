@@ -182,6 +182,8 @@ function parsePromises(raw: unknown): SchedulerPromise[] | undefined {
       ...(p.deadlineAt === null || typeof p.deadlineAt === "string" ? { deadlineAt: p.deadlineAt as string | null } : {}),
       ...(str(p.state) ? { state: str(p.state) } : {}),
       ...(Array.isArray(p.workIds) ? { workIds: p.workIds.filter((id): id is string => typeof id === "string") } : {}),
+      ...(Array.isArray(p.dependencies) ? { dependencies: p.dependencies.filter((id): id is string => typeof id === "string" && !!id.trim()).map(id => id.trim()) } : {}),
+      ...(Array.isArray(p.dependsOn) ? { dependsOn: p.dependsOn.filter((id): id is string => typeof id === "string" && !!id.trim()).map(id => id.trim()) } : {}),
       ...(str(p.landing) ? { landing: str(p.landing) } : {}),
       ...(str(p.landedSha) ? { landedSha: str(p.landedSha) } : {}),
       ...(str(p.landedAt) ? { landedAt: str(p.landedAt) } : {}),
@@ -203,7 +205,13 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawNext && typeof rawNext === "object" && !Array.isArray(rawNext)) {
     for (const [lane, units] of Object.entries(rawNext)) {
       const kept = Array.isArray(units) ? units.filter((u): u is SchedulerLaneNextUnit => !!u && typeof u.id === "string"
-        && typeof u.goal === "string").map(u => ({ id: u.id, goal: u.goal, status: typeof u.status === "string" && u.status.trim() ? u.status.trim().toLowerCase() : "todo" })) : [];
+        && typeof u.goal === "string").map(u => {
+          const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter((d): d is string => typeof d === "string" && !!d.trim()).map(d => d.trim()) : [];
+          return {
+            id: u.id, goal: u.goal, status: typeof u.status === "string" && u.status.trim() ? u.status.trim().toLowerCase() : "todo",
+            ...(dependsOn.length ? { dependsOn } : {}),
+          };
+        }) : [];
       if (kept.length) laneNext[lane] = kept;
     }
   }

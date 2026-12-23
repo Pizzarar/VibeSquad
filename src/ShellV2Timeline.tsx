@@ -8,7 +8,11 @@ import {
 import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
 import { FeatureTimelineView } from "./FeatureTimelineView";
+import { FeatureGantt } from "./FeatureGantt";
 import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
+import { buildFeatureTimelineTiming } from "./featureTimelineTiming";
+import { useInboxCards } from "./IdeaInbox";
+import { NEEDS_CHIP_OPEN_EVENT } from "./shellV2NeedsChip";
 import { dedupedLoader, listenTabReturn } from "./tabReturn";
 import { FIRST_LOAD_MS, asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
@@ -19,7 +23,7 @@ import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHi
 import { stampFor } from "./shellV2Stamp";
 import { StampRow } from "./ShellV2Weird";
 import {
-  cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, publishShellCard, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH,
+  cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, publishShellCard, readSkin, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SKIN_EVENT, SKIN_VALUE,
   type CockpitSlot, type ProposedSlot, type SchedulerStatus, type SchedulerWork,
 } from "./shellV2Logic";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -353,7 +357,8 @@ function useTimelineScheduler(projectId: string) {
     const load = async () => {
       const at = ++revision;
       try {
-        const response = await fetch(SCHEDULER_STATUS_PATH, { cache: "no-store" });
+        const url = projectId ? `${SCHEDULER_STATUS_PATH}?project=${encodeURIComponent(projectId)}` : SCHEDULER_STATUS_PATH;
+        const response = await fetch(url, { cache: "no-store" });
         const status = response.ok ? parseSchedulerStatus(await response.json()) : null;
         if (!status) throw new Error("Could not load scheduler status");
         if (current && at === revision) setState({ status, error: false, loadedAt: Date.now(), loading: false });
@@ -576,7 +581,30 @@ const columnTemplates: Record<TimelineColumn, string> = {
   later: "172px 138px minmax(0,1.1fr) minmax(0,.9fr) minmax(0,1.6fr)",
 };
 
+function useFinalMockSkin(): boolean {
+  const read = () => (typeof document !== "undefined" && document.documentElement.dataset.skin === SKIN_VALUE) || readSkin();
+  const [on, setOn] = useState<boolean>(read);
+  useEffect(() => {
+    const sync = () => setOn(read());
+    sync();
+    window.addEventListener(SKIN_EVENT, sync);
+    window.addEventListener("storage", sync);
+    const mo = typeof MutationObserver !== "undefined"
+      ? new MutationObserver(sync)
+      : null;
+    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
+    return () => {
+      window.removeEventListener(SKIN_EVENT, sync);
+      window.removeEventListener("storage", sync);
+      mo?.disconnect();
+    };
+  }, []);
+  return on;
+}
+
 export function ShellV2Timeline({ project }: { project: string }) {
+  const finalMock = useFinalMockSkin();
+  const inboxCards = useInboxCards();
   const view = useStationProject(project);
   const scheduler = useTimelineScheduler(project);
   const pending = usePendingPromises(project ? [project] : []);
@@ -622,6 +650,17 @@ export function ShellV2Timeline({ project }: { project: string }) {
     [scheduler.status, project, pending.rows, view]);
   const features = useMemo(() => buildFeatureTimeline({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], now }),
     [scheduler.status, project, pending.rows, view, now]);
+  const unplacedIdeas = useMemo(() => inboxCards.filter(c => c.status === "parked" && !c.parkedAt).length, [inboxCards]);
+  const timing = useMemo(() => finalMock ? buildFeatureTimelineTiming({
+    status: scheduler.status,
+    projectId: project,
+    pending: pending.rows,
+    views: view ? [view] : [],
+    now,
+    hits: previewHits.hits,
+    unplacedIdeas,
+    history: scheduler.status?.history ?? null,
+  }) : null, [finalMock, scheduler.status, project, pending.rows, view, now, previewHits.hits, unplacedIdeas]);
   const overlord = skyZonesFor(view).overlord.member?.agent;
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
@@ -784,6 +823,41 @@ export function ShellV2Timeline({ project }: { project: string }) {
     : selectedSpace
       ? `${selectedSpace.name}: ${gate.known ? "" : "last known, "}${spaceCards.filter(card => card.wave === "shipped").length} of ${spaceCards.length} shipped, ${spaceCards.filter(card => ["building", "review"].includes(card.status)).length} in flight, ${spaceCards.filter(card => card.blocked).length} blocked.${selectedSpace.needsYou.length ? ` Needs you: ${selectedSpace.needsYou.join("; ")}.` : ""}`
       : "";
+
+  const askOverlordDirect = (text?: string) => {
+    if (!overlord) return;
+    if (text && text.trim()) {
+      prefillOverlordChat(overlord.id, text);
+      setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
+    } else {
+      const el = document.querySelector<HTMLElement>("#shell-v2-overlord-chat textarea, #shell-v2-overlord-chat input, #shell-v2-overlord-chat [contenteditable='true'], #shell-v2-overlord-chat");
+      if (el) el.focus();
+      else prefillOverlordChat(overlord.id, "");
+    }
+  };
+  const openDecide = () => window.dispatchEvent(new CustomEvent(NEEDS_CHIP_OPEN_EVENT));
+
+  if (finalMock && timing) {
+    return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station" data-skin-view="final-mock">
+      <FeatureGantt
+        timing={timing}
+        projectName={view?.team.name ?? ""}
+        live={gate.known}
+        loading={scheduler.loading && !scheduler.status}
+        now={now}
+        asOfMs={scheduler.status ? scheduler.loadedAt : null}
+        selectedKey={featurePick}
+        onSelect={setFeaturePick}
+        onAskOverlord={askOverlordDirect}
+        onOpenDecide={openDecide}
+        onOpenTry={() => openAgent("station:try")}
+        onOpenAgent={id => openAgent(id)}
+        problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh."].filter((x): x is string => !!x)}
+        onRetry={retryAll}
+      />
+      {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
+    </section>;
+  }
 
   return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station"
     onDragEnd={() => setDragId(null)}
