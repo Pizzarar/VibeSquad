@@ -1,0 +1,489 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { PNG } from "pngjs";
+import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { featureTabId, resolveTabKind } from "../src/panes.ts";
+import { buildFeatureDetailModel } from "../src/featureDetailLogic.ts";
+import { etWallTimeToUtcMs } from "../src/featureTimelineTiming.ts";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+const SHOTS = process.env.FD_SHOTS || "";
+const REF_IMG = "/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/shots/03-feature.png";
+const DIST_FONTS_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../dist/fonts");
+
+const DEMO_NOW = etWallTimeToUtcMs(2026, 12, 22, 20, 36, 0);
+const MIN = 60_000;
+const iso = (ms) => new Date(ms).toISOString();
+
+function parseRgb(str) {
+  const m = String(str || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+  if (m) return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+  const s = String(str || "").match(/color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)/);
+  if (s) return { r: Math.round(Number(s[1]) * 255), g: Math.round(Number(s[2]) * 255), b: Math.round(Number(s[3]) * 255), a: 1 };
+  return null;
+}
+function luminance({ r, g, b }) {
+  const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+function contrastRatio(fg, bg) {
+  const l1 = luminance(fg);
+  const l2 = luminance(bg);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function makeFixture() {
+  const lab = (lane, role, extra = {}) => ({ team: "vibesquad", lane, role, ...extra });
+  const base = { cwd: "/workspace/project" };
+  const teams = [
+    {
+      id: "vibesquad",
+      name: "VibeSquad",
+      lanes: [
+        { id: "hub", name: "Hub", hub: true },
+        { id: "ui", name: "UI Layout" },
+        { id: "rel", name: "Release" },
+      ],
+    },
+  ];
+  const agents = [
+    { ...base, id: "rn-overlord", provider: "gemini", title: "Overlord", status: "idle", updatedAt: iso(DEMO_NOW - MIN), labels: lab("hub", "lead") },
+    { ...base, id: "rn-rev-1", provider: "gemini", title: "Rev1 · Layout check", status: "running", updatedAt: iso(DEMO_NOW - MIN), lastActivityAt: iso(DEMO_NOW - MIN), labels: lab("ui", "worker", { profile: "Review" }) },
+    { ...base, id: "rn-err-1", provider: "claude", title: "Ui2 · Stalled work", status: "error", lastError: "Worker stopped responding", updatedAt: iso(DEMO_NOW - 45 * MIN), lastActivityAt: iso(DEMO_NOW - 45 * MIN), labels: lab("ui", "worker", { profile: "Implement" }) },
+  ];
+  const work = [
+    {
+      workId: "w-layout",
+      project: "vibesquad",
+      lane: "ui",
+      state: "active",
+      kind: "ui",
+      waveNumber: 4,
+      nextAction: "One shell header per project with every tool one click away.",
+      spend: { usd: 1.35, tokens: 42000 },
+      createdAt: iso(DEMO_NOW - 124 * MIN),
+      updatedAt: iso(DEMO_NOW - 5 * MIN),
+      dispatch: {
+        status: "running",
+        attempts: [
+          { profile: "Implement", agentId: "rn-impl-old", outcome: "done", ts: iso(DEMO_NOW - 46 * MIN), family: "claude" },
+          { profile: "Review", agentId: "rn-rev-1", outcome: "started", ts: iso(DEMO_NOW - 5 * MIN), family: "gemini" },
+        ],
+      },
+      checkpoints: [
+        { id: "cp-1", ts: iso(DEMO_NOW - 24 * MIN), summary: "Tests passed", actor: "worker" },
+        { id: "cp-2", ts: iso(DEMO_NOW - 116 * MIN), summary: "Plan written", actor: "lead" },
+      ],
+    },
+    {
+      workId: "w-blocked-dep",
+      project: "vibesquad",
+      lane: "ui",
+      state: "queued",
+      kind: "ui",
+      waveNumber: 4,
+      nextAction: "Follow-up density adjustment",
+      dependencies: ["w-layout"],
+      createdAt: iso(DEMO_NOW - 90 * MIN),
+    },
+    {
+      workId: "w-stalled",
+      project: "vibesquad",
+      lane: "ui",
+      state: "blocked",
+      kind: "ui",
+      waveNumber: 4,
+      nextAction: "Fix stalled lane action",
+      blockReason: "Worker stopped responding",
+      createdAt: iso(DEMO_NOW - 80 * MIN),
+      updatedAt: iso(DEMO_NOW - 45 * MIN),
+      dispatch: {
+        status: "errored",
+        attempts: [
+          { profile: "Implement", agentId: "rn-err-1", outcome: "failed", ts: iso(DEMO_NOW - 45 * MIN), family: "claude" },
+        ],
+      },
+    },
+  ];
+  const laneNext = {
+    "vibesquad/rel": [
+      { id: "u-planned", goal: "Release checklist notes", status: "queued" },
+    ],
+  };
+  return {
+    teams,
+    agents,
+    work,
+    laneNext,
+    promises: [
+      { project: "vibesquad", lane: "ui", proposalId: "prop-layout", title: "Project shell header and station row", workIds: ["w-layout"] },
+    ],
+    proposals: [],
+    hits: [],
+    history: { units: [], total: 0 },
+  };
+}
+
+function makeTeamView(fixture) {
+  const team = fixture.teams[0];
+  const members = fixture.agents.map(a => ({ agent: a, laneId: a.labels.lane, role: a.labels.role }));
+  const lanes = team.lanes.map(lane => {
+    const laneMembers = members.filter(m => m.laneId === lane.id);
+    return {
+      lane,
+      lead: laneMembers.find(m => m.role === "lead") ?? null,
+      duplicateLeads: [],
+      brainstorm: laneMembers.find(m => m.role === "brainstorm") ?? null,
+      duplicateBrainstorms: [],
+      topicBrainstorms: [],
+      members: laneMembers,
+    };
+  });
+  return { team, members, lanes };
+}
+
+test("panes route: feature:<key> registers and resolves cleanly", () => {
+  const id = featureTabId("work:w-layout");
+  assert.equal(id, "feature:work:w-layout");
+  assert.deepEqual(resolveTabKind(id), { kind: "feature", featureKey: "work:w-layout" });
+  assert.equal(resolveTabKind("feature:"), null);
+  assert.deepEqual(resolveTabKind("station:timeline"), { kind: "station", stationId: "timeline" });
+});
+
+test("buildFeatureDetailModel: checking feature maps stage, ET events, spend without fake split, and touches", () => {
+  const fixture = makeFixture();
+  const status = {
+    ok: true,
+    projects: { vibesquad: { waveNumber: 4 } },
+    work: fixture.work.map(w => w.workId === "w-layout" ? { ...w, promiseRef: "prop-layout" } : w),
+    laneNext: fixture.laneNext,
+    promises: fixture.promises,
+    history: null,
+  };
+  const model = buildFeatureDetailModel({
+    featureKey: "work:w-layout",
+    projectId: "vibesquad",
+    status,
+    pending: [],
+    view: makeTeamView(fixture),
+    now: DEMO_NOW,
+    live: true,
+  });
+
+  assert.equal(model.found, true);
+  assert.equal(model.stageId, "checking");
+  assert.equal(model.stageIndex, 3);
+  assert.equal(model.stageTone, "ok");
+  assert.equal(model.canTryEarly, true);
+  assert.equal(model.tryLabel, "Try it early");
+  assert.equal(model.waveNumber, 4);
+  assert.equal(model.spend?.usdLabel, "$1.35");
+  assert.equal(model.spend?.tokensLabel, "42k");
+  assert.ok(model.workers.length >= 1, "should include active worker/reviewer");
+  assert.ok(model.events.length >= 3, "should include checkpoints and dispatch events");
+  assert.ok(model.events.every(e => e.timeLabel.endsWith("ET")), "all event times must include ET");
+  for (let i = 1; i < model.events.length; i++) {
+    assert.ok(model.events[i - 1].ts >= model.events[i].ts, "events sorted newest first");
+  }
+  assert.ok(model.touches?.lanes.includes("UI Layout"));
+});
+
+test("buildFeatureDetailModel: shows distinct nextAction under The plan when a second linked work row adds detail", () => {
+  const fixture = makeFixture();
+  const status = {
+    ok: true,
+    projects: { vibesquad: { waveNumber: 4 } },
+    work: [
+      ...fixture.work.map(w => w.workId === "w-layout" ? { ...w, promiseRef: "prop-layout" } : w),
+      {
+        workId: "w-layout-2",
+        project: "vibesquad",
+        lane: "ui",
+        state: "active",
+        promiseRef: "prop-layout",
+        nextAction: "Follow-up pass to tighten mobile station overflow.",
+        createdAt: iso(DEMO_NOW - 30 * MIN),
+      },
+    ],
+    laneNext: fixture.laneNext,
+    promises: [{ project: "vibesquad", lane: "ui", proposalId: "prop-layout", title: "Project shell header", workIds: ["w-layout", "w-layout-2"] }],
+    history: null,
+  };
+  const model = buildFeatureDetailModel({
+    featureKey: "work:w-layout",
+    projectId: "vibesquad",
+    status,
+    pending: [],
+    view: makeTeamView(fixture),
+    now: DEMO_NOW,
+    live: true,
+  });
+  assert.equal(model.planText, "Follow-up pass to tighten mobile station overflow.");
+});
+
+test("buildFeatureDetailModel: omits The plan when nextAction duplicates title verbatim", () => {
+  const fixture = makeFixture();
+  const status = {
+    ok: true,
+    projects: { vibesquad: { waveNumber: 4 } },
+    work: fixture.work,
+    laneNext: fixture.laneNext,
+    promises: [],
+    history: null,
+  };
+  const model = buildFeatureDetailModel({
+    featureKey: "work:w-layout",
+    projectId: "vibesquad",
+    status,
+    pending: [],
+    view: makeTeamView(fixture),
+    now: DEMO_NOW,
+    live: true,
+  });
+  assert.equal(model.planText, null);
+});
+
+test("buildFeatureDetailModel: planned and unknown features omit empty sections honestly", () => {
+  const fixture = makeFixture();
+  const status = {
+    ok: true,
+    projects: { vibesquad: { waveNumber: 4 } },
+    work: fixture.work,
+    laneNext: fixture.laneNext,
+    promises: [],
+    history: null,
+  };
+  const planned = buildFeatureDetailModel({
+    featureKey: "next:rel:u-planned",
+    projectId: "vibesquad",
+    status,
+    pending: [],
+    view: makeTeamView(fixture),
+    now: DEMO_NOW,
+    live: true,
+  });
+  assert.equal(planned.found, true);
+  assert.equal(planned.stageId, "plan");
+  assert.equal(planned.canTryEarly, false);
+  assert.equal(planned.workers.length, 0);
+  assert.equal(planned.events.length, 0);
+  assert.equal(planned.spend, null);
+
+  const missing = buildFeatureDetailModel({
+    featureKey: "work:does-not-exist",
+    projectId: "vibesquad",
+    status,
+    pending: [],
+    view: makeTeamView(fixture),
+    now: DEMO_NOW,
+    live: true,
+  });
+  assert.equal(missing.found, false);
+});
+
+test("buildFeatureDetailModel: stalled/errored feature uses bad stage tone", () => {
+  const fixture = makeFixture();
+  const status = {
+    ok: true,
+    projects: { vibesquad: { waveNumber: 4 } },
+    work: fixture.work,
+    laneNext: fixture.laneNext,
+    promises: [],
+    history: null,
+  };
+  const stalled = buildFeatureDetailModel({
+    featureKey: "work:w-stalled",
+    projectId: "vibesquad",
+    status,
+    pending: [],
+    view: makeTeamView(fixture),
+    now: DEMO_NOW,
+    live: true,
+  });
+  assert.equal(stalled.found, true);
+  assert.equal(stalled.stageTone, "bad");
+});
+
+test("no mock sample strings shipped in FeatureDetailView or featureDetail.css", () => {
+  const tsx = fs.readFileSync(path.resolve("src/FeatureDetailView.tsx"), "utf8");
+  const css = fs.readFileSync(path.resolve("src/featureDetail.css"), "utf8");
+  const combined = tsx + "\n" + css;
+  for (const sample of [
+    "Build page layout and station strip",
+    "Station strip",
+    "Every tool opens from the strip",
+    "The strip fits at 1440px",
+    "A different AI agrees",
+    "Building $1.02",
+    "Compact Timeline Feature Cards",
+  ]) {
+    assert.ok(!combined.includes(sample), `mock sample leaked into app source: ${sample}`);
+  }
+});
+
+test("B3 Feature page browser: open from Timeline, Ask Overlord prefill, no fake sections, dark/light/plain contrast, back to Timeline, skin-off unchanged", { skip, timeout: 120_000 }, async t => {
+  const fixture = makeFixture();
+  const errors = [];
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
+      initScript: `
+        localStorage.setItem("vs.vibePicked","1");
+        localStorage.setItem("vs.shell","v2");
+        localStorage.setItem("vs.firstRunDone","1");
+        localStorage.setItem("vs.theme","dark");
+        localStorage.setItem("vs.skin","final-mock");
+        const __OrigDate = Date; const __fixed = ${DEMO_NOW};
+        class FixedDate extends __OrigDate { constructor(...a) { if (a.length === 0) super(__fixed); else super(...a); } static now() { return __fixed; } }
+        window.Date = FixedDate;
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen && this.onopen();
+              this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+              this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(fixture.agents)} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/fonts/*.woff2", r => {
+          const fname = path.basename(new URL(r.request().url()).pathname);
+          const fpath = path.join(DIST_FONTS_DIR, fname);
+          if (fs.existsSync(fpath)) return r.fulfill({ status: 200, contentType: "font/woff2", body: fs.readFileSync(fpath) });
+          return r.continue();
+        }],
+        ["**/api/teams", r => r.fulfill({ json: { teams: fixture.teams, folders: [] } })],
+        [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
+        ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+        ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => r.fulfill({
+          json: {
+            ok: true,
+            projects: { vibesquad: { waveNumber: 4 } },
+            work: fixture.work,
+            laneNext: fixture.laneNext,
+            promises: fixture.promises,
+            history: fixture.history,
+          },
+        })],
+        [/\/__vibesquad\/bugs\/hits(?:\?|$)/, r => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+        [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
+        [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, r => r.fulfill({ json: { ok: true, items: [], proposals: [] } })],
+        ["**/__vibesquad/proposals/find?*", r => r.fulfill({ json: { ok: true, items: [] } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
+      ],
+      url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Atimeline",
+    });
+    page.on("pageerror", err => errors.push(err.message));
+
+    // 1. Timeline loads, click row, click Open feature -> Feature detail opens
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor();
+    await gantt.locator('[data-feature="work:w-layout"]').click();
+    await gantt.getByTestId("fg-open-feature").click();
+
+    const detail = page.getByTestId("feature-detail");
+    await detail.waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForTimeout(400);
+
+    // Verify real sections & honest omissions
+    assert.equal(await detail.getByTestId("fd-stages").getAttribute("data-stage"), "checking");
+    assert.equal(await detail.getByTestId("fd-try-btn").count(), 1);
+    assert.equal(await detail.getByRole("button", { name: "Park" }).count(), 0, "Park button must be omitted (no backend endpoint)");
+    assert.equal(await detail.getByText("Done when").count(), 0, "Done when section must be omitted (no structured data)");
+    assert.doesNotMatch(await detail.innerText(), /Building \$/i, "must not fabricate cost split");
+    assert.equal((await detail.getByTestId("fd-cost-val").innerText()).trim(), "$1.35");
+
+    // Dark screenshot
+    if (SHOTS) {
+      fs.mkdirSync(SHOTS, { recursive: true });
+      await page.screenshot({ path: path.join(SHOTS, "feature-1920-dark.png") });
+    }
+
+    // Dark contrast checks (>= 4.5:1)
+    const darkContrast = await page.evaluate(() => {
+      const bgEl = document.querySelector(".fd-body");
+      const bg = getComputedStyle(bgEl).backgroundColor;
+      const sels = [".fd-title", ".fd-subtitle", ".fd-stage[data-state='current'] .fd-stage-label", ".fd-prose", ".fd-event time", ".fd-event span", ".fd-cost-val"];
+      return { bg, items: sels.map(s => { const el = document.querySelector(s); return el ? { s, color: getComputedStyle(el).color } : null; }).filter(Boolean) };
+    });
+    const darkBg = parseRgb(darkContrast.bg);
+    for (const item of darkContrast.items) {
+      const ratio = contrastRatio(parseRgb(item.color), darkBg);
+      assert.ok(ratio >= 4.5, `dark contrast ${item.s}: ${ratio.toFixed(2)} < 4.5 (${item.color} on ${darkContrast.bg})`);
+    }
+
+    // Light theme check + screenshot
+    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+    await page.waitForTimeout(250);
+    if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "feature-1920-light.png") });
+    const lightContrast = await page.evaluate(() => {
+      const bgEl = document.querySelector(".fd-body");
+      const bg = getComputedStyle(bgEl).backgroundColor;
+      const sels = [".fd-title", ".fd-subtitle", ".fd-stage[data-state='current'] .fd-stage-label", ".fd-prose", ".fd-event time", ".fd-event span", ".fd-cost-val"];
+      return { bg, items: sels.map(s => { const el = document.querySelector(s); return el ? { s, color: getComputedStyle(el).color } : null; }).filter(Boolean) };
+    });
+    const lightBg = parseRgb(lightContrast.bg);
+    for (const item of lightContrast.items) {
+      const ratio = contrastRatio(parseRgb(item.color), lightBg);
+      assert.ok(ratio >= 4.5, `light contrast ${item.s}: ${ratio.toFixed(2)} < 4.5 (${item.color} on ${lightContrast.bg})`);
+    }
+
+    // Plain mode fallback check + screenshot
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = "dark";
+      document.documentElement.dataset.plain = "1";
+    });
+    await page.waitForTimeout(200);
+    const plainBorder = await page.evaluate(() => getComputedStyle(document.querySelector(".fd-stage-bar")).borderTopWidth);
+    assert.equal(plainBorder, "1px", "plain mode gives stage bars a 1px solid border");
+    if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "feature-1920-plain.png") });
+    await page.evaluate(() => { delete document.documentElement.dataset.plain; });
+
+    // Ask Overlord prefills chat without sending
+    await detail.getByTestId("fd-ask-overlord").click();
+    await page.waitForTimeout(300);
+    const draftVal = await page.locator("#shell-v2-overlord-chat .composer textarea").inputValue();
+    assert.match(draftVal, /About "/, "Ask Overlord should prefill chat composer");
+
+    // Back to Timeline works
+    await detail.getByTestId("fd-back").click();
+    await page.getByTestId("feature-gantt").waitFor();
+
+    // Skin off: FeatureTimelineView does NOT show fx-open-feature
+    await page.evaluate(() => {
+      localStorage.removeItem("vs.skin");
+      delete document.documentElement.dataset.skin;
+      window.dispatchEvent(new Event("vs:skin-changed"));
+    });
+    await page.getByTestId("feature-timeline").waitFor();
+    assert.equal(await page.getByTestId("fx-open-feature").count(), 0, "fx-open-feature must be hidden when skin is off");
+
+    assert.deepEqual(errors, [], `unexpected page errors: ${errors.join("; ")}`);
+  });
+
+  // Produce side-by-side PNG (mock left, ours right) if SHOTS is enabled
+  if (SHOTS && fs.existsSync(REF_IMG) && fs.existsSync(path.join(SHOTS, "feature-1920-dark.png"))) {
+    const refPng = PNG.sync.read(fs.readFileSync(REF_IMG));
+    const ourPng = PNG.sync.read(fs.readFileSync(path.join(SHOTS, "feature-1920-dark.png")));
+    const w = refPng.width + ourPng.width;
+    const h = Math.max(refPng.height, ourPng.height);
+    const out = new PNG({ width: w, height: h });
+    PNG.bitblt(refPng, out, 0, 0, refPng.width, refPng.height, 0, 0);
+    PNG.bitblt(ourPng, out, 0, 0, ourPng.width, ourPng.height, refPng.width, 0);
+    fs.writeFileSync(path.join(SHOTS, "side-by-side-1920.png"), PNG.sync.write(out));
+  }
+});

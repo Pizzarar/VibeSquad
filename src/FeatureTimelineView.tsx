@@ -9,7 +9,8 @@ import { explainCode } from "./timelineBoardLogic";
 import { dismissLocal, isLocallyHidden, subscribeAttentionLocal } from "./attentionLocal";
 import { isInboxLoadedOnce, refreshInboxCards, useInboxCards } from "./IdeaInbox";
 import { bustUrl } from "./boringBusts";
-import { openAgent } from "./panes";
+import { openAgent, featureTabId } from "./panes";
+import { readSkin, SKIN_EVENT, SKIN_VALUE } from "./shellV2Logic";
 import { useNeedsChip } from "./shellV2NeedsChip";
 import { openDecideAt } from "./decideLink";
 
@@ -216,6 +217,15 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   const rootRef = useRef<HTMLElement>(null);
   const [list, setList] = useState<FeatureList>("now");
   const [quietOpen, setQuietOpen] = useState(false);
+  const [finalMock, setFinalMock] = useState(() => (typeof document !== "undefined" && document.documentElement.dataset.skin === SKIN_VALUE) || readSkin());
+  useEffect(() => {
+    const sync = () => setFinalMock((typeof document !== "undefined" && document.documentElement.dataset.skin === SKIN_VALUE) || readSkin());
+    sync();
+    window.addEventListener(SKIN_EVENT, sync);
+    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(sync) : null;
+    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
+    return () => { window.removeEventListener(SKIN_EVENT, sync); mo?.disconnect(); };
+  }, []);
   const quietRef = useRef<HTMLDivElement>(null);
   // Opening Quiet brings its list on screen: it sits at the end of the list, often below the fold.
   useEffect(() => { if (quietOpen) quietRef.current?.scrollIntoView?.({ block: "nearest" }); }, [quietOpen]);
@@ -414,6 +424,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
         </div>
         <div className="tb-detail-actions">
           <button type="button" className="tb-ask" onClick={() => onAsk(selected)}>Ask about this</button>
+          {finalMock && <button type="button" data-testid="fx-open-feature" onClick={() => openAgent(featureTabId(selected.key))}>Open feature</button>}
           {onOpenAgent && selected.agentIds.slice(0, 3).map((id, i) => <button type="button" key={id} onClick={() => onOpenAgent(id)}>{selected.agentIds.length > 1 ? `Open agent ${i + 1}` : "Open agent"}</button>)}
           {onOpenTry && <button type="button" onClick={onOpenTry}>Open in Try</button>}
         </div>

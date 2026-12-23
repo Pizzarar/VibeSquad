@@ -20,7 +20,7 @@ import { dedupedLoader, listenTabReturn } from "./tabReturn";
 import { FIRST_LOAD_MS, asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
 import { prefillOverlordChat } from "./prefillOverlordChat";
-import { openAgent } from "./panes";
+import { featureTabId, openAgent } from "./panes";
 import { ApprovalDialog, usePendingPromises } from "./ShellV2PromiseTrack";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import { stampFor } from "./shellV2Stamp";
@@ -995,6 +995,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         onOpenDecide={openDecide}
         onOpenTry={() => openAgent("station:try")}
         onOpenAgent={id => openAgent(id)}
+        onOpenFeature={key => openAgent(featureTabId(key))}
         problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh."].filter((x): x is string => !!x)}
         onRetry={retryAll}
       />

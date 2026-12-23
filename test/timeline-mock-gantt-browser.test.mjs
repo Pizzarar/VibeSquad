@@ -637,10 +637,12 @@ test("B2 final-mock Gantt: demo 10 rows, B0 tokens, fonts, row order, labels, no
     // Clear filter so screenshot matches p02-1920.png cleanly
     await gantt.getByTestId("fg-kpi-moving").click();
 
-    // 8. Open feature toggles inline detail, then close for clean screenshot
+    // 8. Open feature navigates to Feature detail page, then back returns cleanly to Timeline
     await gantt.getByTestId("fg-open-feature").click();
-    await gantt.getByTestId("fg-detail-inline").waitFor();
-    await gantt.getByTestId("fg-open-feature").click();
+    await page.getByTestId("feature-detail").waitFor();
+    await page.getByTestId("fd-back").click();
+    await gantt.waitFor();
+    await gantt.locator('[data-feature="work:w-layout"]').click();
 
     // Also ensure "Verify card density at 1440px" reads "Ready for you to try"
     assert.match(chartText, /Ready for you to try/);

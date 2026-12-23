@@ -8,7 +8,8 @@ import type { NeedsYouRow } from "./BoringInbox";
 // Flipping it reads and writes one localStorage key.
 import { Children, cloneElement, isValidElement, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
 import { openShellStation, ShellV2StationStrip, type MockBarChrome } from "./ShellV2StationStrip";
-import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
+import { activeTabId, getPanes, openAgent, resolveTabKind, subscribePanes } from "./panes";
+import { FeatureDetailView } from "./FeatureDetailView";
 import { stationTabs } from "./stations/catalog";
 import { ShellV2CockpitGrid } from "./ShellV2CockpitGrid";
 import { usePendingPromises } from "./ShellV2PromiseTrack";
@@ -1024,13 +1025,22 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
     </section>
   );
 
+  const featureRouteActive = skinOn
+    && activeRoute?.kind === "feature"
+    && !!activeRoute.featureKey
+    && !(stationSelectionState[0] && stationSelectionState[0].routeId === activeRouteId);
   if (cockpit && project) return <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
     onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} mockBar={mockBar} renderCockpit={(tabs, station, stationId) => <>
     {attention.observers}
     {skinOn ? tabs : frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
-      <ShellV2CockpitGrid projectId={project.id} owner={owner} right={right} station={station} stationId={stationId}
+      <ShellV2CockpitGrid projectId={project.id} owner={owner} right={right}
+        station={featureRouteActive && activeRoute?.featureKey
+          ? <FeatureDetailView project={project.id} projectName={project.name} featureKey={activeRoute.featureKey}
+              onBack={() => openAgent("station:timeline")} onOpenTry={() => openAgent("station:try")} onOpenAgent={id => openAgent(id)} />
+          : station}
+        stationId={featureRouteActive ? "feature" : stationId}
         rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}
         status={feed.status} error={feed.error} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
         onRefresh={() => { pending.refresh(); feed.refresh(); }}
