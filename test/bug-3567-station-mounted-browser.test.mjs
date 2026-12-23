@@ -117,3 +117,59 @@ test("idea-3567: tab-clicked station and right rail stay mounted across Project 
     assert.equal(await page.evaluate(() => document.querySelector('[data-testid="shell-v2-station-panel"]') === window.__bug3567.panel), true);
   });
 });
+
+test("idea-3567: Escape while Project overview hides a station keeps selection and focus intact", { skip, timeout: 90_000 }, async t => {
+  await visit(t, async page => {
+    await page.getByTestId("shell-v2-build-timeline").waitFor();
+    await page.locator("#station-tab-usage").click();
+    const panel = page.getByTestId("shell-v2-station-panel");
+    await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage");
+    const tryTab = page.locator("#station-tab-try");
+    const usageTab = page.locator("#station-tab-usage");
+    const toggle = page.getByTestId("boring-done-lanes-toggle");
+    const area = page.locator("#shell-v2-overlord-chat .composer textarea").first();
+    await area.waitFor();
+    await area.fill("Composer draft across Esc");
+
+    // Case 1: Esc from overview outside the composer.
+    await openOverview(page);
+    await toggle.waitFor();
+    assert.equal(await panel.count(), 1);
+    assert.equal(await panel.getAttribute("hidden"), "");
+    await page.keyboard.press("Escape");
+    assert.equal(await toggle.isVisible(), true, "overview remains open on Esc");
+    assert.equal(await panel.count(), 1, "Usage panel stays mounted on Esc");
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-usage", "Usage stays selected on Esc");
+    assert.equal(await panel.getAttribute("hidden"), "", "Usage panel stays hidden under overview");
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "false", "Try does not look pressed while overview shows");
+    assert.notEqual(await page.evaluate(() => document.activeElement?.id ?? ""), "station-tab-try", "focus does not jump to Try tab");
+
+    await page.getByRole("button", { name: "Back to Cockpit", exact: true }).click();
+    await panel.waitFor();
+    await assertOnTop(panel, "Usage station after Esc and Back to Cockpit");
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-usage");
+    assert.equal(await usageTab.getAttribute("aria-pressed"), "true", "Back to Cockpit returns to Usage, not Build");
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "false");
+
+    // Case 2: Esc from overview with focus in the Overlord composer (no armed reply chip).
+    await openOverview(page);
+    await toggle.waitFor();
+    await area.focus();
+    assert.equal(await page.locator("#shell-v2-overlord-chat .composer .one-chat-armed").count(), 0);
+    await page.keyboard.press("Escape");
+    assert.equal(await toggle.isVisible(), true, "overview remains open on Esc from composer");
+    assert.equal(await panel.count(), 1, "Usage panel stays mounted on Esc from composer");
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-usage", "Usage stays selected on Esc from composer");
+    assert.equal(await panel.getAttribute("hidden"), "", "Usage panel stays hidden under overview after Esc from composer");
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "false", "Try does not look pressed after Esc from composer");
+    assert.equal(await page.evaluate(() => document.activeElement === document.querySelector("#shell-v2-overlord-chat .composer textarea")), true, "focus stays in composer");
+    assert.equal(await area.inputValue(), "Composer draft across Esc", "composer draft intact");
+
+    await page.getByRole("button", { name: "Back to Cockpit", exact: true }).click();
+    await panel.waitFor();
+    await assertOnTop(panel, "Usage station after composer Esc and Back to Cockpit");
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-usage");
+    assert.equal(await usageTab.getAttribute("aria-pressed"), "true", "Back to Cockpit returns to Usage after composer Esc");
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "false");
+  });
+});

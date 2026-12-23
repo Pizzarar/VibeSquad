@@ -471,7 +471,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       // Only the message box: Esc on a composer button never reaches the chip, so there it closes the station.
       if (event.target instanceof HTMLTextAreaElement && event.target.closest("#shell-v2-overlord-chat .composer")?.querySelector(".one-chat-armed")) return;
       const details = disclosure.current;
-      if (!details?.open && !open) return;
+      if (!details?.open && (!open || panelHidden)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       if (details?.open) {
