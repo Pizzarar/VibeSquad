@@ -107,11 +107,23 @@ export type SchedulerPromise = {
 export type SchedulerLaneNextUnit = { id: string; goal: string; status: string; dependsOn?: string[] };
 /** Optional read model: blocked units per lane, keyed like laneNext, capped at 10; laneBlockedTotal holds the uncapped count per key. */
 export type SchedulerLaneBlockedUnit = { id: string; goal: string; reason: string; needsOwner?: boolean };
+/** Optional read model: read-only timeline unit history from agent logs and git merges (server/timeline-history.mjs). */
+export type TimelineHistoryUnit = {
+  unit: string;
+  feature: string | null;
+  kind: string | null;
+  writerStartAt: number | null;
+  lastEventAt: number | null;
+  landedAt: number | null;
+  landedSha: string | null;
+};
+export type TimelineHistory = { generatedAt: number; units: TimelineHistoryUnit[] };
 export type SchedulerStatus = {
   projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
   laneNext?: Record<string, SchedulerLaneNextUnit[]>;
   laneBlocked?: Record<string, SchedulerLaneBlockedUnit[]>;
   laneBlockedTotal?: Record<string, number>;
+  history?: TimelineHistory | null;
 };
 /** Client-only id prefix for an authorized Promise that has no scheduler row yet. Never sent to hold/unhold. */
 export const AUTHORIZED_WORK_PREFIX = "promise:";
@@ -179,13 +191,41 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawTotal && typeof rawTotal === "object" && !Array.isArray(rawTotal)) {
     for (const [lane, n] of Object.entries(rawTotal)) if (typeof n === "number" && Number.isFinite(n) && n >= 0) laneBlockedTotal[lane] = Math.floor(n);
   }
+  const rawHistory = (body as { history?: unknown }).history;
+  const history = parseTimelineHistory(rawHistory);
   return {
     projects, work,
     ...(promises?.length ? { promises } : {}),
     ...(Object.keys(laneNext).length ? { laneNext } : {}),
     ...(Object.keys(laneBlocked).length ? { laneBlocked } : {}),
     ...(Object.keys(laneBlockedTotal).length ? { laneBlockedTotal } : {}),
+    ...(history !== undefined ? { history } : {}),
   };
+}
+
+const finiteOrNull = (x: unknown): number | null => (typeof x === "number" && Number.isFinite(x) ? x : null);
+const strOrNull = (x: unknown): string | null => (typeof x === "string" && x ? x : null);
+
+function parseTimelineHistory(raw: unknown): TimelineHistory | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as { generatedAt?: unknown; units?: unknown };
+  if (typeof r.generatedAt !== "number" || !Number.isFinite(r.generatedAt) || !Array.isArray(r.units)) return undefined;
+  const units: TimelineHistoryUnit[] = [];
+  for (const u of r.units as Record<string, unknown>[]) {
+    if (!u || typeof u !== "object" || typeof u.unit !== "string" || !u.unit) continue;
+    units.push({
+      unit: u.unit,
+      feature: strOrNull(u.feature),
+      kind: strOrNull(u.kind),
+      writerStartAt: finiteOrNull(u.writerStartAt),
+      lastEventAt: finiteOrNull(u.lastEventAt),
+      landedAt: finiteOrNull(u.landedAt),
+      landedSha: strOrNull(u.landedSha),
+    });
+  }
+  return { generatedAt: r.generatedAt, units };
 }
 
 const workOf = (status: SchedulerStatus | null, projectId: string | null) =>
