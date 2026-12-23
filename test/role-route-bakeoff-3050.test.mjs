@@ -16,6 +16,7 @@ import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { DEFAULT_PACK_PROFILES, TIER_A_PRECHECK_RULE, loadProfiles } from "../server/profiles.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
+import { catalogFallbacks, familyOfProviderModel } from "../server/provider-registry.mjs";
 import { routingFixture } from "./fixtures/inspect-spawn.mjs";
 import { verifiedIdentity } from "./helpers/agent-token.mjs";
 import { USER_PROFILES } from "./helpers/route-golden.mjs";
@@ -74,15 +75,28 @@ test("Lever 1 (updated idea-3109): Lead chain is Opus -> Sol -> Neon, keeping ex
   assert.deepEqual([legPin.provider, legPin.model], ["antigravity-cli", "gemini-4-hydrogen-medium"], "legacy Lead explicit model pin preserved");
 });
 
-test("Gemini Implement uses Hydrogen at normal stakes and Neon at Tier A", () => {
-  for (const [stakes, model, tier] of [
-    ["normal", "gemini-4-hydrogen-medium", "mid"],
-    ["tierA-invariant", "gemini-4-neon", "top"],
-    ["tierA-security", "gemini-4-neon", "top"],
+test("Gemini Implement uses Helium High at normal stakes and Neon at Tier A", () => {
+  for (const [stakes, model, effort, tier] of [
+    ["normal", "gemini-helium-high", "high", "mid"],
+    ["tierA-invariant", "gemini-4-neon", "medium", "top"],
+    ["tierA-security", "gemini-4-neon", "medium", "top"],
   ]) {
     const route = resolveRoute({ role: "implement", stakes, explicit: { provider: "antigravity-cli" }, ...HERMETIC });
-    assert.deepEqual([route.provider, route.model, route.effort, route.tier], ["antigravity-cli", model, "medium", tier], stakes);
+    assert.deepEqual([route.provider, route.model, route.effort, route.tier], ["antigravity-cli", model, effort, tier], stakes);
   }
+  assert.deepEqual(catalogFallbacks("antigravity-cli", "gemini-helium-high"), ["gemini-4-hydrogen-medium"]);
+  assert.equal(familyOfProviderModel("antigravity-cli", "gemini-helium-high"), "gemini");
+  const fb = resolveRoute({
+    role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli" },
+    ...HERMETIC, routingModes: { modelModes: { "gemini-helium-high": "off" } },
+  });
+  assert.deepEqual([fb.provider, fb.model, fb.effort, fb.tier], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium", "mid"]);
+  const noSilentCheap = resolveRoute({
+    role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli" },
+    routingModes: {}, caps: [],
+    advertisedModels: { "antigravity-cli": { models: [{ id: "gemini-helium-medium" }, { id: "gemini-4-neon-medium" }] } },
+  });
+  assert.deepEqual([noSilentCheap.provider, noSilentCheap.model, noSilentCheap.effort, noSilentCheap.tier], ["antigravity-cli", "gemini-4-neon", "medium", "mid"]);
 });
 
 test("M1 regression (idea-3109): loadProfiles migrates unmodified Lead - Gemini (gemini-4-hydrogen-medium -> gemini-4-neon) and preserves deliberate pins", (t) => {
@@ -259,11 +273,12 @@ test("M3 regression: Implement/Planner/Spec/Work Order/Senior Reasoning failover
   }
 });
 
-test("Lever 2: Implement defaults to medium at normal, rework, and tierA-* across providers; explicit high escalates; Tier A Review keeps high", async () => {
+test("Lever 2: Implement defaults to medium on Claude/Codex and Tier A (Helium high builder at normal on antigravity-cli); explicit high escalates; Tier A Review keeps high", async () => {
   for (const pool of ["claude", "antigravity-cli", "codex"]) {
     for (const stakes of ["normal", "tierA-invariant", "tierA-security"]) {
       const r = resolveRoute({ role: "implement", stakes, explicit: { provider: pool }, ...HERMETIC });
-      assert.equal(r.effort, "medium", `implement/${stakes}/${pool}`);
+      const want = stakes === "normal" && pool === "antigravity-cli" ? "high" : "medium";
+      assert.equal(r.effort, want, `implement/${stakes}/${pool}`);
     }
     const esc = resolveRoute({ role: "implement", stakes: "tierA-security", explicit: { provider: pool, effort: "high" }, ...HERMETIC });
     assert.equal(esc.effort, "high", `explicit high implement/${pool}`);

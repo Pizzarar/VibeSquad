@@ -42,10 +42,11 @@ test("tierA Review and UX Review keep high", () => {
   }
 });
 
-test("normal Implement and Review are unchanged (medium, mid tier)", () => {
+test("normal Implement and Review are unchanged (medium, mid tier; Helium high builder on antigravity-cli)", () => {
   for (const pool of POOLS) for (const role of ["implement", "review"]) {
     const r = route(role, "normal", pool);
-    assert.deepEqual([r.effort, r.tier], ["medium", "mid"], `${role}/${pool}`);
+    const wantEffort = role === "implement" && pool === "antigravity-cli" ? "high" : "medium";
+    assert.deepEqual([r.effort, r.tier], [wantEffort, "mid"], `${role}/${pool}`);
   }
 });
 

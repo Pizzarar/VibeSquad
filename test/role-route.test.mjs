@@ -27,7 +27,7 @@ const OPUS_MED = row(C, "claude-opus-5-5", "medium", "auto");
 const SOL_MED = row("codex", "gpt-6.2-sol", "medium", "default");
 const SONNET_MED = row(C, "claude-sonnet-5-5", "medium", "auto");
 const NEON_AE = row(A, "gemini-4-neon", "medium", "accept-edits");
-const HYD_AE = row(A, "gemini-4-hydrogen-medium", "medium", "accept-edits");
+const HELIUM_HIGH_AE = row(A, "gemini-helium-high", "high", "accept-edits");
 const NEON_DEF = row(A, "gemini-4-neon", "medium", "default");
 const DSP = row(O, "deepseek/deepseek-v4-pro", "high", "build");
 const AGY = "agy-claude"; // R10: Claude on agy, walked just before direct claude by worker roles
@@ -206,7 +206,7 @@ test("done check: capped claude + Lead -> codex Sol, then antigravity Neon (idea
 
 test("role failover only walks providers with an active rung for that role and tier", () => {
   const normal = resolveRoute({ role: "Implement" });
-  assert.deepEqual(pick(normal), HYD_AE);
+  assert.deepEqual(pick(normal), HELIUM_HIGH_AE);
   assert.deepEqual(normal.walk, [A, OPENCODE_GO_POOL, C, "codex"]);
   for (const role of ["lead", "Review", "Art Director", "Art Painter", "Planner"]) {
     const r = resolveRoute({ role, caps: [AGY, A, C, "codex", OPENCODE_GO_POOL, GROK_SUB_POOL] });

@@ -136,12 +136,12 @@ test("spawn-reason helpers: precedence soft > failover > override > all-capped >
 });
 
 test(
-  "normal Implement follows the Hydrogen ladder without an arm experiment",
+  "normal Implement follows the Helium high builder ladder without an arm experiment",
   withEnv(async () => {
     const { go, creates, logs, stop } = rig();
     try {
       const res = await go({ profile: "Implement", stakes: "normal" });
-      assert.equal(res.spawned, "Implement · gemini-4-hydrogen-medium · ladder");
+      assert.equal(res.spawned, "Implement · gemini-helium-high · ladder");
       assertNoLabelDrift(res, last(creates), "normal");
       assert.equal(res.ab, undefined);
       assert.equal(logs.length, 0);
@@ -251,8 +251,8 @@ test(
   "idea-962: pin / wf / override opt-outs log an implementer-arm metric with refs; they still carry no vs.arm",
   withEnv(async () => {
     for (const [args, reason, prov, model] of [
-      [{ labels: { ab: "pin" } }, "pin", "antigravity-cli", "gemini-4-hydrogen-medium"],
-      [{ labels: { wf: "sonnet" } }, "wf", "antigravity-cli", "gemini-4-hydrogen-medium"],
+      [{ labels: { ab: "pin" } }, "pin", "antigravity-cli", "gemini-helium-high"],
+      [{ labels: { wf: "sonnet" } }, "wf", "antigravity-cli", "gemini-helium-high"],
       [{ provider: "claude", model: "claude-sonnet-5-5" }, "override", "claude", "claude-sonnet-5-5"],
     ]) {
       const { go, creates, logs, stop } = rig();

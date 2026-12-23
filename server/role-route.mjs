@@ -364,15 +364,19 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   // drop /high to medium (reserving high for explicit escalation); tierA Review/UX Review keep high.
   // r2 H1: applied to the availability check too (choice / pinned below), so the variant looked up is the one launched.
   const modeOf = pool => roleDef?.modes?.[pool] ?? (ROUTE_POOLS[pool] ? roleDef?.modes?.[ROUTE_POOLS[pool].runner] : undefined) ?? {};
-  const launchEffort = (pool, rungEffort) => {
+  const launchEffort = (pool, rungEffort, rungModel) => {
     const eff = rungEffort ?? modeOf(pool).effort;
     const topHigh = eff === "high" && tier === "top";
+    // Keep high when an exact mid Implement rung encodes it in its registry id (e.g. gemini-helium-high).
+    const exactMidHigh = found?.key === "implement" && tier === "mid" && eff === "high"
+      && typeof rungModel === "string" && rungModel.endsWith("-high")
+      && registryRow(rungModel)?.id === rungModel;
     return topHigh && coordinator ? modeOf(pool).effort ?? "medium"
       : topHigh && !REVIEW_ROLES.has(found?.key) ? "medium"
-      : found?.key === "implement" && eff === "high" ? "medium"
+      : found?.key === "implement" && eff === "high" && !exactMidHigh ? "medium"
       : eff;
   };
-  const checkEffort = (pool, rungEffort) => exEffort || launchEffort(pool, rungEffort);
+  const checkEffort = (pool, rungEffort, rungModel) => exEffort || launchEffort(pool, rungEffort, rungModel);
   const callerPool = callerModel && spawnFamily(callerModel.provider, callerModel.model);
   const choices = new Map();
   function choice(pool) {
@@ -380,7 +384,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
       const t = tierForPool(pool);
       const rung = rungs[pool]?.[t];
       const options = { routingModes, writers, modality, now, lookup, stakes: rs };
-      let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => (t === "cheap" ? selectCheap : select)(pool, model, checkEffort(pool, effort)) })[0];
+      let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => (t === "cheap" ? selectCheap : select)(pool, model, checkEffort(pool, effort, model)) })[0];
       if (!pick && callerModel && pool === callerPool && !exProvider && !exModel) {
         // Keep the pool in the role walk when only its default launch model is missing.
         const defaultPick = roleRungs(pool, t, found?.key, rung, {
@@ -555,12 +559,12 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   } else {
     const fallback = (exProvider || exModel) && !disabledOverride ? rungs[provider]?.[tier] : undefined;
     const pinned = fallback && roleRungs(provider, tier, found?.key, fallback,
-      { routingModes, explicit: true, writers, modality, now, lookup, stakes: rs, selectModel: (model, effort) => select(provider, model, checkEffort(provider, effort)) })[0];
+      { routingModes, explicit: true, writers, modality, now, lookup, stakes: rs, selectModel: (model, effort) => select(provider, model, checkEffort(provider, effort, model)) })[0];
     const rung = roleDef ? pinned ?? choice(provider) ?? fallback ?? {} : {};
     // agy-claude runs on the antigravity-cli runner: same mode set as Gemini unless a stored role names its own.
     // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
     model = rung.model;
-    effort = launchEffort(provider, rung.effort);
+    effort = launchEffort(provider, rung.effort, rung.model);
     modeId = modeOf(provider).modeId;
   }
   if (!disabledOverride) {

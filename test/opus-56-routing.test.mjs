@@ -262,7 +262,7 @@ test("hook: Lead - Sonnet stays on Sonnet; an owner-marked saved 5.5 Lead row st
 // Exact base (14b00a93d) landings, from the mod69 base probe (probe2 base2.clean.json): any change or refusal fails.
 const NEON = "antigravity-cli/gemini-4-neon";
 const NON_LEAD_BASE = {
-  Implement: { normal: "antigravity-cli/gemini-4-hydrogen-medium", tierA: NEON },
+  Implement: { normal: "antigravity-cli/gemini-helium-high", tierA: NEON },
   Review: { normal: NEON, tierA: NEON },
   "Pre-check": { normal: "antigravity-cli/gemini-4-hydrogen-low", tierA: NEON },
   Planner: { normal: NEON, tierA: NEON },

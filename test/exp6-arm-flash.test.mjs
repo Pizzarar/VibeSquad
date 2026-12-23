@@ -144,7 +144,7 @@ test("R8 spawn_worker: opt-in flash stamps vs.arm=flash and routes to gemini-hel
 
   const plain = await go(ctx, { profile: "Implement", stakes: "normal" });
   assert.ok(!plain.ab);
-  assert.equal(creates[1].config.model, "gemini-4-hydrogen-medium");
+  assert.equal(creates[1].config.model, "gemini-helium-high");
 
   // Capped antigravity falls back to direct Claude Sonnet with reason capped:antigravity-cli (idea-3039: Implement never uses agy-claude).
   const { ctx: c2, creates: cr2 } = ctxWith([], [], { env: { VIBESQUAD_HOME: home({ "antigravity-cli": {} }) } });
