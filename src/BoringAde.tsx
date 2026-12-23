@@ -1467,7 +1467,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const decisionDesk = (
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
       <BoringDecisionDesk views={allViews} folders={folders} scope={decisionScope} key={decisionProject ?? ""}
-        doneSlot={<BoringInbox views={awakeViews} rows={inboxRows} now={now} onOpen={openNeedsYou} showEveryRow doneOnly refreshKey={doneLogRev} />}
+        doneSlot={<BoringInbox views={awakeViews} rows={inboxRows} now={now} onOpen={openNeedsYou} refreshKey={doneLogRev} showEveryRow doneOnly />}
         onLogChanged={() => setDoneLogRev((n) => n + 1)}
         waitingInChat={waitingInChat}
         stoppedAgents={stoppedAgents}
