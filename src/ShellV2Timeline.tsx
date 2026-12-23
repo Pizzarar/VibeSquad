@@ -667,13 +667,13 @@ export function resolveTimelineDecideTarget(
   }
 
   if (exact) {
+    // Opaque exact decision ID match first (before inspecting any prefix).
+    const byId = ctx.openDecisions.find(d => same(d.squad, ctx.project) && d.id === exact);
+    if (byId) return byId.id;
     if (exact.startsWith("proposal:")) return matchProposal(exact);
     if (exact.startsWith("held:")) return matchWork(exact.slice(5));
     if (exact.startsWith("blocked:")) return matchWork(exact.slice(8));
     if (exact.startsWith("attention:")) return matchAttention(exact.slice(10));
-    // Exact decision ID match first.
-    const byId = ctx.openDecisions.find(d => same(d.squad, ctx.project) && d.id === exact);
-    if (byId) return byId.id;
     // Exact asker ID match (never searches other agents on the row). Ambiguous multi-ask for one asker opens heading.
     const byAsker = ctx.openDecisions.filter(d => same(d.squad, ctx.project) && (d.asker?.id === exact || d.askerId === exact));
     if (byAsker.length === 1) return byAsker[0].id;
@@ -963,14 +963,16 @@ export function ShellV2Timeline({ project }: { project: string }) {
     }
   };
   const openDecide = (target?: TimelineDecideTarget) => {
-    openDecideAt(resolveTimelineDecideTarget(target, {
+    const id = resolveTimelineDecideTarget(target, {
       project,
       openDecisions,
       pending: pending.rows,
       work: scheduler.status?.work ?? [],
       view,
       now,
-    }));
+    });
+    if (id) openDecideAt(id);
+    else openDecideAt();
   };
 
   if (finalMock && timing) {

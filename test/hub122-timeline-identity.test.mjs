@@ -310,6 +310,23 @@ test("H5: Go to Decide opens exact ask ID (never reviewer-ask appearing first) a
     { project: P, openDecisions: [openDecisions[0]], pending: [], work: [], view: v, now: NOW },
   );
   assert.equal(afterClose, undefined, "when the exact target has closed, must open Decide heading (undefined)");
+
+  // Opaque ask IDs (even prefix-like ones) match verbatim without parsing or rebuilding.
+  const opaqueId = "attention:opaque-v2-decision-99";
+  const opaqueDecisions = [
+    { id: opaqueId, squad: P, asker: { id: "w-writer", title: "Writer", live: true }, askerId: "w-writer" },
+    ...openDecisions,
+  ];
+  assert.equal(
+    resolveTimelineDecideTarget({ askId: opaqueId, key: "work:w1" }, { project: P, openDecisions: opaqueDecisions, pending: [], work: [], view: v, now: NOW }),
+    opaqueId,
+    "opaque decision id must pass through verbatim before any prefix handling",
+  );
+  assert.equal(
+    resolveTimelineDecideTarget({ askId: opaqueId, key: "work:w1" }, { project: P, openDecisions: [openDecisions[0]], pending: [], work: [], view: v, now: NOW }),
+    undefined,
+    "closed opaque decision id must return undefined (open Decide heading)",
+  );
 });
 
 test("M1: dependency on grouped w2 and work:w2 both resolve to work:w1", () => {
