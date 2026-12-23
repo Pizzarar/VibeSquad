@@ -122,13 +122,14 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     assert.equal(await railDecide.count(), 1, "Decide link in the cockpit rail");
     assert.equal(await headerDecide.count(), 1, "cockpit header has Decide button");
     assert.equal(await rail.getByRole("group", { name: "Cockpit utilities" }).count(), 0);
+    // One Decide: stopped/errored agents are never counted, so vibesquad has 0 badge and only slimedrift's 2 asks count.
     const mainBadge = rail.locator('[data-rail-project="vibesquad"] .shell-v2-rail-badge');
-    const mainCount = Number(await mainBadge.innerText());
+    assert.equal(await mainBadge.count(), 0, "vibesquad has no open asks so no rail badge");
     const projectBadges = rail.locator(".shell-v2-rail-project .shell-v2-rail-badge");
     const badgeTotal = (await projectBadges.allInnerTexts()).reduce((sum, text) => sum + Number(text), 0);
-    assert.equal(badgeTotal, mainCount + 2, "per-project rail badges sum to the whole awake Needs-you count");
+    assert.equal(badgeTotal, 2, "per-project rail badges sum to the whole awake Needs-you count");
     assert.equal((await railDecide.locator(".shell-v2-rail-badge").innerText()).trim(), String(badgeTotal), "rail Decide badge matches project badges");
-    assert.match(await headerDecide.innerText(), new RegExp(`\\b${badgeTotal}\\b`), "header Decide button matches project badges");
+    assert.equal((await headerDecide.locator(".shell-v2-decide-count").innerText()).trim(), String(badgeTotal), "header Decide button matches project badges");
     // Compact round badges carry two-letter initials; the project name stays in the accessible name.
     const vsBadge = rail.locator('[data-rail-project="vibesquad"] [data-testid="rail-initials"]');
     assert.equal((await vsBadge.textContent())?.trim(), "VS");
@@ -295,8 +296,8 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     await page.reload();
     await rail.locator('[data-rail-project="slimedrift"]').waitFor();
     assert.equal(await rail.locator('[data-rail-project="slimedrift"] .shell-v2-rail-badge').count(), 0, "decisions cleared: project badge gone");
-    assert.equal(await rail.locator('[data-rail-project="vibesquad"] .shell-v2-rail-badge').innerText(), String(mainCount),
-      "attention-only badge stays");
+    assert.equal(await rail.locator('[data-rail-project="vibesquad"] .shell-v2-rail-badge').count(), 0,
+      "One Decide: stopped/errored agents never show a badge");
   });
 });
 
