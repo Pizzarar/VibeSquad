@@ -148,7 +148,9 @@ html[data-skin="final-mock"] .fg-chart-scroll {
 html[data-skin="final-mock"] .fg-chart-inner {
   position: relative;
   min-width: 100%;
+  min-height: 100%;
   padding-bottom: 10px;
+  box-sizing: border-box;
 }
 
 /* Right-of-Now background tint behind rows */
@@ -187,13 +189,14 @@ html[data-skin="final-mock"] .fg-now-line {
   width: 2px;
   background: var(--cyan, #4fd6cf);
   transform: translateX(-1px);
+  z-index: 2;
 }
 
 /* Sticky time axis header */
 html[data-skin="final-mock"] .fg-axis {
   position: sticky;
   top: 0;
-  z-index: 5;
+  z-index: 6;
   display: flex;
   align-items: center;
   height: 30px;
@@ -225,7 +228,7 @@ html[data-skin="final-mock"] .fg-axis-tick {
   position: absolute;
   top: 50%;
   transform: translateY(-50%);
-  padding-left: 6px;
+  padding-left: 8px;
   font-size: 13px;
   color: var(--muted, #b5a5d8);
   white-space: nowrap;
@@ -236,12 +239,12 @@ html[data-skin="final-mock"] .fg-axis-now {
   position: absolute;
   top: 50%;
   left: 46%;
-  transform: translate(-50%, -50%);
+  transform: translate(-100%, -50%);
   color: var(--cyan, #4fd6cf);
   font-size: 15px;
   white-space: nowrap;
   background: var(--panel, #21163d);
-  padding: 0 5px;
+  padding: 0 7px 0 4px;
 }
 
 /* Dependency SVG overlay */
@@ -418,13 +421,27 @@ html[data-skin="final-mock"] .fg-bar-dashed[data-cat="planned"] { border-color: 
 html[data-skin="final-mock"] .fg-bar-label {
   position: absolute;
   top: 14px;
-  padding-left: 8px;
+  padding: 0 6px;
+  margin-left: 6px;
   font-size: 13px;
   font-weight: 500;
   line-height: 20px;
   color: var(--mock-body, #d9cde9);
+  background: var(--bg-future, #1a1130);
   white-space: nowrap;
   pointer-events: none;
+  z-index: 5;
+}
+
+html[data-skin="final-mock"] .fg-row[aria-pressed="true"] .fg-bar-label {
+  background: color-mix(in srgb, var(--violet, #9b72e8) 22%, var(--bg-future, #1a1130));
+}
+
+html[data-skin="final-mock"] .fg-bar-label[data-align="left"] {
+  margin-left: 0;
+  margin-right: 6px;
+  transform: translateX(-100%);
+  text-align: right;
 }
 
 html[data-skin="final-mock"] .fg-bar-label[data-muted="true"] {
@@ -441,9 +458,9 @@ html[data-skin="final-mock"] .fg-edge-cluster {
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
-  padding-right: 1px;
+  padding-right: 2px;
   pointer-events: none;
-  z-index: 4;
+  z-index: 5;
 }
 
 html[data-skin="final-mock"] .fg-pill {
@@ -485,11 +502,13 @@ html[data-skin="final-mock"] .fg-mascot-more {
 }
 
 html[data-skin="final-mock"] .fg-empty-chart {
-  padding: 36px 18px;
+  margin: 0;
+  padding: 28px 18px;
   font-size: 14px;
   color: var(--muted, #b5a5d8);
+  background: var(--panel, #21163d);
   position: relative;
-  z-index: 3;
+  z-index: 4;
 }
 
 /* Bottom 3-column inspector strip */

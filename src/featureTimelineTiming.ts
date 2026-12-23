@@ -477,7 +477,11 @@ function exactUnitIdsForRow(key: string, work?: SchedulerWork): Set<string> {
   if (key.startsWith("work:")) add(key.slice(5));
   else if (key.startsWith("unit:")) add(key.slice(5));
   else if (key.startsWith("promise:")) add(key.slice(8));
-  else if (key.startsWith("next:") || key.startsWith("proposal:")) add(key.split(":").slice(2).join(":"));
+  else if (key.startsWith("next:")) add(key.split(":").slice(2).join(":"));
+  else if (key.startsWith("proposal:")) {
+    const parts = key.split(":");
+    add(parts.length >= 4 ? parts.slice(3).join(":") : parts.slice(2).join(":"));
+  }
   add(work?.workId);
   return ids;
 }
@@ -672,7 +676,8 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       registerAlias(`proposal:${id}`, c.key);
       registerAlias(id, c.key);
     } else if (c.source === "proposal") {
-      const propId = c.key.split(":").slice(2).join(":");
+      const parts = c.key.split(":");
+      const propId = parts.length >= 4 ? parts.slice(3).join(":") : parts.slice(2).join(":");
       const pendingRow = pendingById.get(low(propId));
       const prop = pendingRow?.proposal;
       kind = clean(prop?.promise?.kind).toLowerCase() || null;

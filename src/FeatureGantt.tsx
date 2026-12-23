@@ -139,7 +139,7 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
     const t = tMap[row.key];
     const cat = categoryOfFeature(row, t);
     const providers = t?.providers ?? [];
-    const isReadyToTry = cat === "waiting" && !row.ask && /ready/i.test(row.reason ?? "");
+    const isReadyToTry = cat === "waiting" && /ready for you to try/i.test(row.ask?.text ?? row.reason ?? "");
     out.push({
       key: row.key,
       name: row.name,
@@ -420,7 +420,7 @@ function pastHourTicks(now: number): Array<{ leftPct: number; label: string }> {
     const hoursAgo = h + fracHour - 1;
     if (hoursAgo < 0.35 || hoursAgo > PAST_SPAN_HOURS + 0.05) continue;
     const leftPct = GANTT_NOW_PCT - hoursAgo * GANTT_HOUR_PCT;
-    if (leftPct < -1 || leftPct > GANTT_NOW_PCT - 6) continue;
+    if (leftPct < -1 || leftPct > GANTT_NOW_PCT - 12) continue;
     const ts = baseHourMs - (h - 1) * HOUR_MS;
     out.push({ leftPct: Math.max(0, leftPct), label: formatEtHour(ts) });
   }
@@ -542,7 +542,7 @@ export function FeatureGantt({
           const y1 = pRect.top - cRect.top + pRect.height / 2;
           const x1 = pBarRect.right - cRect.left;
           const active = selectedKey === parentKey || selectedKey === child.key;
-          const elbowX = x2 > x1 + 12 ? x1 + Math.min(26, (x2 - x1) * 0.5) : x1 + 14;
+          const elbowX = x2 > x1 + 36 ? Math.max(x1 + 10, x2 - 22) : x1 + 10;
           const d = x2 >= elbowX
             ? `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y2.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`
             : `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y2.toFixed(1)} L ${Math.max(0, x2).toFixed(1)} ${y2.toFixed(1)}`;
@@ -866,15 +866,21 @@ export function FeatureGantt({
                       </span>
                     )}
 
-                    {bar.dashedLabel && bar.dashedLabelLeftPct !== null && (
-                      <span
-                        className="fg-bar-label"
-                        data-muted={bar.dashedLabelMuted || undefined}
-                        style={{ left: `${bar.dashedLabelLeftPct}%` }}
-                      >
-                        {bar.dashedLabel}
-                      </span>
-                    )}
+                    {bar.dashedLabel && bar.dashedLabelLeftPct !== null && (() => {
+                      const flipLeft = bar.dashedLeftPct !== null && bar.dashedWidthPct !== null
+                        && bar.dashedLeftPct + bar.dashedWidthPct >= 82 && bar.dashedLabel.length > 12;
+                      const labelLeft = flipLeft ? bar.dashedLeftPct! : bar.dashedLabelLeftPct;
+                      return (
+                        <span
+                          className="fg-bar-label"
+                          data-muted={bar.dashedLabelMuted || undefined}
+                          data-align={flipLeft ? "left" : undefined}
+                          style={{ left: `${labelLeft}%` }}
+                        >
+                          {bar.dashedLabel}
+                        </span>
+                      );
+                    })()}
                   </span>
                 </button>
               );

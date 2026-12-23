@@ -36,7 +36,11 @@ async function loadTimelineModule() {
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
     "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
     "./FeatureTimelineView": moduleUrl("export const FeatureTimelineView = () => null;"),
+    "./FeatureGantt": moduleUrl("export const FeatureGantt = () => null;"),
     "./featureTimelineLogic": new URL("../src/featureTimelineLogic.ts", import.meta.url).href,
+    "./featureTimelineTiming": new URL("../src/featureTimelineTiming.ts", import.meta.url).href,
+    "./IdeaInbox": moduleUrl("export const useInboxCards = () => [];"),
+    "./shellV2NeedsChip": moduleUrl("export const NEEDS_CHIP_OPEN_EVENT = 'vs:needs-chip-open';"),
     "./timelineBoardLayout": new URL("../src/timelineBoardLayout.ts", import.meta.url).href,
     "./workingSignalLogic": new URL("../src/workingSignalLogic.ts", import.meta.url).href,
     "./tabReturn": new URL("../src/tabReturn.ts", import.meta.url).href,
@@ -82,7 +86,7 @@ const registry = {
 const statusBody = { projects: { vibesquad: { waveNumber: 3, kickoffCount: 3 } }, work };
 const timelineRoutes = [
   ["**/api/teams", route => route.fulfill({ json: registry })],
-  ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: statusBody })],
+  [/\/__vibesquad\/scheduler\/status(?:\?|$)/, route => route.fulfill({ json: statusBody })],
   ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: new URL(route.request().url()).searchParams.has("pending")
     ? { ok: true, items: [proposal] } : { ok: true, ...proposal } })],
   ["**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards: [{
@@ -318,7 +322,7 @@ test("Timeline handles no cards, malformed local plans and refresh failure witho
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const routes = [
       ["**/api/teams", route => route.fulfill({ json: registry })],
-      ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: {}, work: [] } })],
+      [/\/__vibesquad\/scheduler\/status(?:\?|$)/, route => route.fulfill({ json: { projects: {}, work: [] } })],
       ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
       ["**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards: [] } })],
     ];
@@ -342,7 +346,7 @@ test("Timeline handles no cards, malformed local plans and refresh failure witho
     assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').innerText(), "Idle");
     assert.equal(await station.locator('[data-space-row="shell"] .tl-space-activity').getAttribute("data-activity"), "idle");
     assert.equal(await station.locator('[data-space-row="riffbot"] .tl-space-activity').innerText(), "Working");
-    await page.route("**/__vibesquad/scheduler/status", route => route.fulfill({ status: 503 }));
+    await page.route(/\/__vibesquad\/scheduler\/status(?:\?|$)/, route => route.fulfill({ status: 503 }));
     await page.reload();
     await station.getByText("Promise progress could not refresh.").waitFor();
     await station.getByRole("button", { name: "Retry", exact: true }).waitFor();
@@ -357,7 +361,7 @@ test("Timeline header reads quiet when the whole roster is idle and there are no
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],
-        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: {}, work: [] } })],
+        [/\/__vibesquad\/scheduler\/status(?:\?|$)/, route => route.fulfill({ json: { projects: {}, work: [] } })],
         ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
         ["**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards: [] } })],
       ],
@@ -633,7 +637,7 @@ const boardStatus = {
 };
 const boardRoutes = (status = boardStatus) => [
   ["**/api/teams", route => route.fulfill({ json: registry })],
-  ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: status })],
+  [/\/__vibesquad\/scheduler\/status(?:\?|$)/, route => route.fulfill({ json: status })],
   ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
   ["**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards: [] } })],
 ];
@@ -807,7 +811,7 @@ test("Board: empty feed, failed feed keeping the last good data, no data yet, Co
     await empty.board.locator('.tb-tile[data-bucket="coming"]').click();
     assert.match(await empty.board.locator(".tb-empty").innerText(), /Nothing is listed as coming yet/);
     // Failed first load: the roster's rows still show, the Active count says "Status unknown", and the notice says what is missing.
-    const down = await openBoard(openPage, baseUrl, { routes: boardRoutes().map(r => r[0].includes("scheduler/status") ? [r[0], route => route.fulfill({ status: 503 })] : r) });
+    const down = await openBoard(openPage, baseUrl, { routes: boardRoutes().map(r => String(r[0]).includes("scheduler/status") ? [r[0], route => route.fulfill({ status: 503 })] : r) });
     await down.board.locator(".tb-notice").waitFor();
     assert.match(await down.board.locator(".tb-notice").innerText(), /Some work couldn't load\. Active and Blocked counts may be incomplete, and upcoming work may be missing\./);
     assert.match(await down.board.locator(".tb-tile[data-bucket=\"active\"]").innerText(), /Status unknown/);
@@ -816,7 +820,7 @@ test("Board: empty feed, failed feed keeping the last good data, no data yet, Co
     assert.equal(await down.board.getByTestId("timeline-coming-empty").count(), 0);
     // Failed refresh after a good load: the last good data stays, with a notice and Retry.
     let fail = false;
-    const flaky = boardRoutes().map(r => r[0].includes("scheduler/status") ? [r[0], route => fail ? route.fulfill({ status: 503 }) : route.fulfill({ json: boardStatus })] : r);
+    const flaky = boardRoutes().map(r => String(r[0]).includes("scheduler/status") ? [r[0], route => fail ? route.fulfill({ status: 503 }) : route.fulfill({ json: boardStatus })] : r);
     const good = await openBoard(openPage, baseUrl, { routes: flaky });
     await good.board.getByText("Dock rework").waitFor();
     fail = true;
@@ -903,7 +907,7 @@ test("Board rework: blocked and needs-you cards wrap whole, long lane names stop
 // ---- T2b round 3: tab return, cold stall, selection by key, Exploring order, Coming wrap ----
 // A page clock the test can move: Date.now() = real time + window.__skew (ms).
 const skewInit = "const __now = Date.now.bind(Date); window.__skew = 0; Date.now = () => __now() + window.__skew;";
-const swapRoute = (routes, part, fn) => routes.map(r => r[0].includes(part) ? [r[0], fn] : r);
+const swapRoute = (routes, part, fn) => routes.map(r => String(r[0]).includes(part) ? [r[0], fn] : r);
 
 test("R4: returning to the tab refreshes BOTH feeds and the clock, one request each even when focus and visibilitychange fire together", { timeout: 120_000, skip: browserSkip }, async t => {
   const hits = { scheduler: 0, proposals: 0 };
@@ -1068,7 +1072,7 @@ test("R7: the Coming filter wraps titles and lane names in full at 840, 1440 and
 
 test("Capture T2b board shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: browserSkip || (!shotsOut ? "set T2B_SHOTS_DIR to capture board shots" : false) }, async t => {
   mkdirSync(shotsOut, { recursive: true });
-  const swap = (routes, fn) => routes.map(r => r[0].includes("scheduler/status") ? [r[0], fn] : r);
+  const swap = (routes, fn) => routes.map(r => String(r[0]).includes("scheduler/status") ? [r[0], fn] : r);
   const down = swap(boardRoutes(), route => route.fulfill({ status: 503 }));
   let fail = false;
   const flaky = swap(boardRoutes(), route => fail ? route.fulfill({ status: 503 }) : route.fulfill({ json: boardStatus }));
