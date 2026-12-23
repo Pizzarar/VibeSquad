@@ -9,6 +9,7 @@ import { seedConferenceDraft } from "./conferenceDraftSeed";
 import { openDecideAt } from "./decideLink";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import { readSkin, SKIN_EVENT, SKIN_VALUE } from "./shellV2Logic";
+import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./ConferenceRoom.css";
 
 function subscribeSkin(notify: () => void) {
@@ -136,12 +137,15 @@ function StandaloneBar({ standalone, squad }: { standalone: StandaloneNav; squad
 
 export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomId?: string | null; standalone?: StandaloneNav }) {
   const skinOn = useSkinOn();
+  const inMockFrame = useStationMockFrame();
   const [rooms, setRooms] = useState<{ id: string; title: string }[] | null>(null);
   const [selected, setSelected] = useState("");
   const [title, setTitle] = useState("");
   const [creating, setCreating] = useState(false);
   const [newRoomOpen, setNewRoomOpen] = useState(false);
   const [error, setError] = useState("");
+  const activeTitle = rooms?.find(item => item.id === selected)?.title ?? "";
+  useStationFrameTitle(inMockFrame ? (activeTitle ? `Conference: ${activeTitle}` : "Conference") : null);
   useEffect(() => {
     const abort = new AbortController();
     conference.list(squad, abort.signal).then(({ rooms }) => {
@@ -173,7 +177,6 @@ export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomI
   }
 
   if (skinOn) {
-    const activeTitle = rooms?.find(item => item.id === selected)?.title ?? "";
     const roomControls = {
       rooms,
       selected,
@@ -190,13 +193,18 @@ export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomI
     if (selected) {
       return <RoomWorkspace key={selected} id={selected} squad={squad} onEdit={update} mockNav={roomControls} />;
     }
+    const subbarItems = (
+      <>
+        {standalone && <StandaloneBar standalone={standalone} squad={squad} />}
+        <span className="conf-mock-subbar-desc">Relay a pitch through the seats, then the finalizer writes the Slate</span>
+      </>
+    );
     return (
-      <section className="mock-win conf-mock-win" data-testid="conference-mock-shell">
-        <MockRampHeader title={activeTitle ? `Conference: ${activeTitle}` : "Conference"} />
-        <div className="conf-mock-subbar">
-          {standalone && <StandaloneBar standalone={standalone} squad={squad} />}
-          <span className="conf-mock-subbar-desc">Relay a pitch through the seats, then the finalizer writes the Slate</span>
-        </div>
+      <section className={inMockFrame ? "conf-mock-win" : "mock-win conf-mock-win"} data-testid="conference-mock-shell">
+        {!inMockFrame && <MockRampHeader title={activeTitle ? `Conference: ${activeTitle}` : "Conference"} />}
+        {inMockFrame
+          ? <StationSubbar ownActions>{subbarItems}</StationSubbar>
+          : <div className="conf-mock-subbar">{subbarItems}</div>}
         <div className="conf-mock-empty-wrap">
           {error && <p className="conf-warning" role="alert">{error}</p>}
           {rooms ? (
@@ -699,6 +707,7 @@ type MockNav = {
 
 function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: string; onEdit: (room: Room) => void; mockNav?: MockNav }) {
   const skinOn = !!mockNav;
+  const inMockFrame = useStationMockFrame();
   const [room, setRoom] = useState<Room | null>(null);
   const roomGen = useRef(0);
   const [seats, setSeats] = useState<TraySeat[]>([]);
@@ -719,6 +728,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const [pinning, setPinning] = useState(false);
   const [pinnedTag, setPinnedTag] = useState("");
   const [actionNotice, setActionNotice] = useState<{ text: string; error?: boolean } | null>(null);
+  useStationFrameTitle(inMockFrame && room ? `Conference: ${room.title}` : null);
   const [takingToDecide, setTakingToDecide] = useState(false);
   const [selectedSeat, setSelectedSeat] = useState<number | null>(null);
   const roomMenuRef = useRef<HTMLDetailsElement>(null);
@@ -1110,48 +1120,54 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       ? latestTotals.cost.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 })
       : "";
 
-    return (
-      <section className="mock-win conf-mock-win" data-testid="conference-mock-shell">
-        <MockRampHeader title={`Conference: ${room.title}`} />
+    const subbarItems = (
+      <>
+        {mockNav.standalone && <StandaloneBar standalone={mockNav.standalone} squad={squad} />}
+        <details ref={roomMenuRef} className="conf-mock-menu">
+          <summary className="mock-t" data-testid="conf-room-menu-btn">Room ▾</summary>
+          <div className="mock-win conf-mock-menu-pop" role="group" aria-label="Room actions">
+            {mockNav.rooms && mockNav.rooms.length > 1 && (
+              <div className="conf-mock-menu-rooms">
+                {mockNav.rooms.map(item => (
+                  <button key={item.id} type="button" className="mock-t" aria-pressed={item.id === mockNav.selected}
+                    onClick={() => { closeRoomMenu(); mockNav.onSelect(item.id); }}>
+                    {item.title}
+                  </button>
+                ))}
+              </div>
+            )}
+            <button type="button" className="mock-t" disabled={locked} onClick={() => { closeRoomMenu(); mockNav.onToggleNewRoom(true); }}>New room…</button>
+            <button type="button" className="mock-t" disabled={locked} onClick={() => { closeRoomMenu(); setRename(room.title); }}>Rename</button>
+            <button type="button" className="mock-t" disabled={locked} onClick={() => {
+              closeRoomMenu();
+              if (window.confirm(`Archive “${room.title}”?`)) void edit({ archived: true });
+            }}>Archive</button>
+            <button type="button" className="mock-t" data-testid="conf-graduate-btn" disabled={!canGraduate}
+              onClick={() => { closeRoomMenu(); void graduate(); }}>Graduate to RiffBot</button>
+          </div>
+        </details>
+        <button type="button" className="mock-t" aria-expanded={contextOpen} data-testid="conf-context-toggle"
+          onClick={() => setContextOpen(open => !open)}>
+          Context{docsCount > 0 ? ` ${docsCount}` : ""} ▾
+        </button>
+        <button type="button" className="mock-t" aria-pressed={pinning} data-testid="conf-pin-hit"
+          onClick={() => { setPinning(p => !p); setActionNotice(null); }}>
+          {pinning ? "Click what’s wrong" : "Pin a hit"}
+        </button>
+        <button type="button" className="mock-t" data-testid="conf-ask-overlord" onClick={askOverlord}>
+          Ask Overlord
+        </button>
+        <span className="conf-mock-subbar-desc">Relay a pitch through the seats, then the finalizer writes the Slate</span>
+      </>
+    );
 
-        <div className="conf-mock-subbar">
-          {mockNav.standalone && <StandaloneBar standalone={mockNav.standalone} squad={squad} />}
-          <details ref={roomMenuRef} className="conf-mock-menu">
-            <summary className="mock-t" data-testid="conf-room-menu-btn">Room ▾</summary>
-            <div className="mock-win conf-mock-menu-pop" role="group" aria-label="Room actions">
-              {mockNav.rooms && mockNav.rooms.length > 1 && (
-                <div className="conf-mock-menu-rooms">
-                  {mockNav.rooms.map(item => (
-                    <button key={item.id} type="button" className="mock-t" aria-pressed={item.id === mockNav.selected}
-                      onClick={() => { closeRoomMenu(); mockNav.onSelect(item.id); }}>
-                      {item.title}
-                    </button>
-                  ))}
-                </div>
-              )}
-              <button type="button" className="mock-t" disabled={locked} onClick={() => { closeRoomMenu(); mockNav.onToggleNewRoom(true); }}>New room…</button>
-              <button type="button" className="mock-t" disabled={locked} onClick={() => { closeRoomMenu(); setRename(room.title); }}>Rename</button>
-              <button type="button" className="mock-t" disabled={locked} onClick={() => {
-                closeRoomMenu();
-                if (window.confirm(`Archive “${room.title}”?`)) void edit({ archived: true });
-              }}>Archive</button>
-              <button type="button" className="mock-t" data-testid="conf-graduate-btn" disabled={!canGraduate}
-                onClick={() => { closeRoomMenu(); void graduate(); }}>Graduate to RiffBot</button>
-            </div>
-          </details>
-          <button type="button" className="mock-t" aria-expanded={contextOpen} data-testid="conf-context-toggle"
-            onClick={() => setContextOpen(open => !open)}>
-            Context{docsCount > 0 ? ` ${docsCount}` : ""} ▾
-          </button>
-          <button type="button" className="mock-t" aria-pressed={pinning} data-testid="conf-pin-hit"
-            onClick={() => { setPinning(p => !p); setActionNotice(null); }}>
-            {pinning ? "Click what’s wrong" : "Pin a hit"}
-          </button>
-          <button type="button" className="mock-t" data-testid="conf-ask-overlord" onClick={askOverlord}>
-            Ask Overlord
-          </button>
-          <span className="conf-mock-subbar-desc">Relay a pitch through the seats, then the finalizer writes the Slate</span>
-        </div>
+    return (
+      <section className={inMockFrame ? "conf-mock-win" : "mock-win conf-mock-win"} data-testid="conference-mock-shell">
+        {!inMockFrame && <MockRampHeader title={`Conference: ${room.title}`} />}
+
+        {inMockFrame
+          ? <StationSubbar ownActions>{subbarItems}</StationSubbar>
+          : <div className="conf-mock-subbar">{subbarItems}</div>}
 
         {(mockNav.newRoomOpen || rename !== null || pinning || pinnedTag || graduated || actionNotice || error || mockNav.roomError) && (
           <div className="conf-mock-banners">

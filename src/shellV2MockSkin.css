@@ -553,28 +553,71 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar {
   justify-content: space-between;
   gap: 8px;
   height: 34px;
-  padding: 0 10px 0 6px;
+  padding: 0 6px;
   background: var(--panel-hi);
   border-bottom: 1px solid var(--line);
+  position: relative;
+  z-index: 15;
 }
-html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar > .shell-v2-station-actions {
-  margin-inline-start: 0;
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar-slot {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
   gap: 2px;
 }
-html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar > .shell-v2-station-actions button.mock-t {
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar-slot[hidden] {
+  display: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar > .shell-v2-station-actions {
+  flex: none;
+  margin-inline-start: 0;
+  gap: 2px;
+  flex-wrap: nowrap;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar > .shell-v2-station-actions[data-merged="true"] {
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--line);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar :is(button.mock-t, summary.mock-t) {
   min-height: 28px;
   padding: 4px 8px;
   border: 0;
   border-radius: 0;
   background: none;
   color: var(--mock-body);
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   font-size: 13px;
   font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
 }
-html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar > .shell-v2-station-actions button.mock-t:hover:not(:disabled),
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar :is(button.mock-t, summary.mock-t):hover:not(:disabled) {
+  background: var(--violet);
+  color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar :is(button.mock-t, summary.mock-t):focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar > .shell-v2-station-actions button.mock-t[aria-pressed="true"],
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar-slot button.mock-t[aria-pressed="true"] {
+  background: var(--bg);
+  color: var(--text);
+}
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar > .shell-v2-station-actions button.mock-t[aria-pressed="true"] {
   background: var(--violet);
   color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar-slot button.mock-t:hover:not(:disabled) {
+  background: var(--violet);
+  color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar button.mock-t:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar-meta {
   display: inline-flex;

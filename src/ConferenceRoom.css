@@ -350,18 +350,6 @@ html[data-theme="dark"] .conference, html[data-theme="dark"] .conf-composer {
  * Uses shared classes/tokens from src/shellV2MockSkin.css and src/styles.css.
  */
 
-html[data-skin="final-mock"] .shell-v2-station-panel:has(> .shell-v2-station-body > .conference) {
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  padding: 0;
-}
-html[data-skin="final-mock"] .shell-v2-station-panel:has(> .shell-v2-station-body > .conference) > .shell-v2-station-header,
-html[data-skin="final-mock"] .shell-v2-station-panel:has(> .shell-v2-station-body > .conference) > .shell-v2-station-for,
-html[data-skin="final-mock"] .shell-v2-station-panel:has(> .shell-v2-station-body > .conference) > .shell-v2-station-menu {
-  display: none;
-}
 html[data-skin="final-mock"] .shell-v2-station-body:has(> .conference) {
   overflow: hidden;
   display: flex;
@@ -513,14 +501,16 @@ html[data-skin="final-mock"] .conf-mock-menu-rooms {
   max-height: 180px;
   overflow: auto;
 }
-html[data-skin="final-mock"] .conf-mock-menu-pop .mock-t {
+html[data-skin="final-mock"] .conf-mock-menu-pop .mock-t,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .conf-mock-menu-pop button.mock-t {
   width: 100%;
   justify-content: flex-start;
   text-align: left;
   padding: 6px 12px;
   white-space: normal;
 }
-html[data-skin="final-mock"] .conf-mock-menu-pop .mock-t[aria-pressed="true"] {
+html[data-skin="final-mock"] .conf-mock-menu-pop .mock-t[aria-pressed="true"],
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .conf-mock-menu-pop button.mock-t[aria-pressed="true"] {
   background: var(--panel-hi);
   color: var(--text);
   font-weight: 700;

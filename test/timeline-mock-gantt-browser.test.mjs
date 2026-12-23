@@ -535,8 +535,9 @@ test("B2 final-mock Gantt: demo 10 rows, B0 tokens, fonts, row order, labels, no
     assert.match(themeCheck.rowBtnFont, /Plus Jakarta Sans/);
 
     // 2. Decorative window icons hidden from assistive tech (never dead buttons)
-    assert.equal(await page.locator(".mock-win-btns").getAttribute("aria-hidden"), "true");
-    assert.equal(await page.locator(".mock-win-btns button").count(), 0);
+    const timelineWinBtns = page.locator('[data-testid="feature-gantt"] .mock-win-btns');
+    assert.equal(await timelineWinBtns.getAttribute("aria-hidden"), "true");
+    assert.equal(await timelineWinBtns.locator("button").count(), 0);
 
     // 3. All 5 KPIs present with real counts
     const gantt = page.getByTestId("feature-gantt");

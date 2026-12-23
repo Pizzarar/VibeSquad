@@ -23,6 +23,7 @@ import {
 } from "./darkroomBoard";
 import { vsListProjectMedia, vsReadMedia, vsReadFile, VsFilesError } from "./vsFiles";
 import { SKIN_EVENT, SKIN_VALUE } from "./shellV2Logic";
+import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./darkroom.css";
 
 function subscribeMockSkin(onChange: () => void) {
@@ -558,6 +559,8 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     ...slots.flatMap((slot) => slot.unit ? [slot.unit] : []),
   ])].sort((a, b) => a.localeCompare(b)), [assets, slots]);
   const currentUnit = units.includes(activeUnit) ? activeUnit : "";
+  const inMockFrame = useStationMockFrame();
+  useStationFrameTitle(mockSkin && inMockFrame && !hidden ? (currentUnit ? `Darkroom: ${currentUnit}` : `Darkroom: ${projectName}`) : null);
   const kinds = useMemo(() => [...new Set([...assets.map(boardKind), ...slots.flatMap((slot) => slot.kind || [])])].sort(), [assets, slots]);
   const activeKind = kinds.includes(kind) ? kind : "";
   const visible = useMemo(() => tab === "Missing" ? [] : filterSubjects(subjects, tab, {
@@ -897,7 +900,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     const lookTitle = currentUnit ? `${currentUnit}’s look` : `${projectName}’s look`;
     const anchorTitle = styleAnchor?.asset ? subjectTitle(styleAnchor.asset.name) : styleAnchor?.ref;
 
-    return <section className="dr-board dr-mock-board" aria-label="Art Board" hidden={hidden}>
+    const placeToolbar = (
       <div className="dr-mock-subbar" role="toolbar" aria-label="Places">
         <button type="button" className="mock-t" aria-pressed={!currentUnit}
           onClick={() => { setActiveUnit(""); setMockSelection(undefined); }}>All</button>
@@ -908,6 +911,10 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
           {units.length ? `${units.length} ${units.length === 1 ? "unit" : "units"}` : "Live project media"}
         </span>
       </div>
+    );
+
+    return <section className="dr-board dr-mock-board" aria-label="Art Board" hidden={hidden}>
+      {inMockFrame && !hidden ? <StationSubbar>{placeToolbar}</StationSubbar> : placeToolbar}
       {addSlotPopover}
       <div className="dr-mock-viewbar">
         <div className="dr-mock-modes" role="group" aria-label="Darkroom views">
@@ -1293,6 +1300,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
 }) {
   const storybookPresent = useStorybookPresent(projectId);
   const mockSkin = useMockSkin();
+  const inMockFrame = useStationMockFrame();
   const [index, setIndex] = useState<Awaited<ReturnType<typeof vsListProjectMedia>>>();
   const [generatedIndex, setGeneratedIndex] = useState<GeneratedAssetIndex>();
   const [generatedError, setGeneratedError] = useState("");
@@ -1522,7 +1530,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
 
   return (
     <main className={mockSkin ? "dr-root dr-mock-root" : "dr-root"}>
-      {!stageOpen && (mockSkin
+      {!stageOpen && !inMockFrame && (mockSkin
         ? <header className="dr-header mock-ramp dr-mock-ramp">
             <h1 className="mock-px">Darkroom: {name}</h1>
             <button type="button" className="mock-t dr-mock-back" aria-label="Back" onClick={() => onClose()}>← Back</button>

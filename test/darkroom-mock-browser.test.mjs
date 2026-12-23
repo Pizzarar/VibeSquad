@@ -169,6 +169,17 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     await places.getByRole("button", { name: "Alpha", exact: true }).click();
     await page.locator(".dr-mock-tile", { hasText: "Signal Shed" }).waitFor();
 
+    // Verify Darkroom shares the single frame window and merges Places + frame actions into one 34px subbar row.
+    const stationPanel = page.getByTestId("shell-v2-station-panel");
+    assert.equal(await stationPanel.locator(".mock-ramp").count(), 1, "Darkroom must render exactly one title bar");
+    assert.equal((await page.getByTestId("shell-v2-station-ramp").innerText()).trim(), "Darkroom: Alpha");
+    const subbar = page.getByTestId("shell-v2-station-subbar");
+    assert.equal(await subbar.evaluate((el) => Math.round(el.getBoundingClientRect().height)), 34, "merged subbar stays 34px");
+    assert.equal(await subbar.getByRole("toolbar", { name: "Places" }).count(), 1, "Places toolbar sits inside shared subbar");
+    assert.equal(await subbar.getByRole("button", { name: "Pin a hit" }).isVisible(), true);
+    assert.equal(await subbar.getByRole("button", { name: "Ask Overlord" }).isVisible(), true);
+    assert.equal(await subbar.getByRole("button", { name: /Send to lane/ }).isVisible(), true);
+
     // Honest summary: NO "being painted" and NO "Make the N missing" button (no spend confirm path).
     const summaryText = await page.getByTestId("dr-mock-summary").textContent();
     assert.equal(summaryText, "8 made, 1 to review, 3 missing");

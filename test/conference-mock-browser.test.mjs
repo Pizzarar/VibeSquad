@@ -275,8 +275,21 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     await page.getByTestId("conf-lineup-seat").first().waitFor();
     await page.waitForTimeout(300);
 
-    // Verify duplicate flat station header is hidden under final-mock
-    assert.equal(await page.locator(".shell-v2-station-header").isVisible(), false, "flat station header should be hidden under final-mock");
+    // Verify Conference uses the single shared frame window (one .mock-win, one 28px .mock-ramp, one 34px subbar)
+    const stationPanel = page.getByTestId("shell-v2-station-panel");
+    assert.equal(await stationPanel.locator(".mock-ramp").count(), 1, "Conference must render exactly one title bar");
+    assert.equal(await stationPanel.locator("> .shell-v2-station-body .mock-win").count(), 0, "Conference body must not nest a second .mock-win inside the frame");
+    assert.equal(await page.getByTestId("shell-v2-station-ramp").isVisible(), true, "shared station ramp must be visible");
+    assert.equal((await page.getByTestId("shell-v2-station-ramp").innerText()).trim(), "Conference: Premise Review");
+    assert.equal(await page.getByTestId("shell-v2-station-ramp").evaluate(el => Math.round(el.getBoundingClientRect().height)), 28);
+    const subbar = page.getByTestId("shell-v2-station-subbar");
+    assert.equal(await subbar.evaluate(el => Math.round(el.getBoundingClientRect().height)), 34);
+    assert.equal(await page.locator(".conf-mock-subbar").count(), 0, "Conference must not stack a second subbar");
+    assert.equal(await subbar.getByTestId("conf-room-menu-btn").isVisible(), true);
+    assert.equal(await subbar.getByTestId("conf-context-toggle").isVisible(), true);
+    assert.equal(await subbar.getByTestId("conf-pin-hit").isVisible(), true);
+    assert.equal(await subbar.getByTestId("conf-ask-overlord").isVisible(), true);
+    assert.equal(await subbar.locator(".shell-v2-station-actions").count(), 0, "Conference provides its own Pin a hit / Ask Overlord actions");
 
     // Dark screenshot at 1920x1040
     const darkShot = join(shotsDir, "conference-dark-1920x1040.png");
