@@ -2322,9 +2322,11 @@ function OneDecideChatAskCard({
   const sending = sendState?.status === "sending";
   const failed = sendState?.status === "failed";
   const delivered = sendState?.status === "delivered";
+  const uncertainFail = failed && sendState?.failureKind !== "rejected";
   const controlsLocked = sending || delivered;
+  const inputsLocked = controlsLocked || uncertainFail;
   const encodedReply = reply.trim() ? encodeChatTransfer(reply.trim(), offer.sourceRef, agentTitle) : "";
-  const editedAfterFail = failed && Boolean(encodedReply && encodedReply !== sendState?.text);
+  const editedAfterFail = failed && !uncertainFail && Boolean(encodedReply && encodedReply !== sendState?.text);
   const [err, setErr] = useState("");
   const canAnswer = getDeviceRole() === "owner" && !getLocalReadOnly();
 
@@ -2342,9 +2344,10 @@ function OneDecideChatAskCard({
 
   const send = async (text: string) => {
     if (!canAnswer || controlsLocked) return;
+    if (uncertainFail && text !== sendState?.text) return;
     setErr("");
     try {
-      if (failed) await retryAskSend(sendKey, text);
+      if (failed) await retryAskSend(sendKey, uncertainFail ? undefined : text);
       else await sendAskMessage(sendKey, agentId, text, { onDelivered: finalizeDelivered });
     } catch (e) {
       setErr(`Could not send: ${(e as Error)?.message ?? e}`);
@@ -2352,10 +2355,10 @@ function OneDecideChatAskCard({
   };
 
   const retry = async (nextText?: string) => {
-    if (!canAnswer || !failed) return;
+    if (!canAnswer || !failed || sending) return;
     setErr("");
     try {
-      await retryAskSend(sendKey, nextText);
+      await retryAskSend(sendKey, uncertainFail ? undefined : nextText);
     } catch (e) {
       setErr(`Could not send: ${(e as Error)?.message ?? e}`);
     }
@@ -2399,7 +2402,7 @@ function OneDecideChatAskCard({
                 type="button"
                 className="boring-decision-choice is-lean suggested"
                 data-testid={`decide-chat-lean-${offer.id}`}
-                disabled={controlsLocked}
+                disabled={inputsLocked}
                 onClick={() => void send(approvalText(offer))}
               >
                 <span className="boring-decision-choice-tag">Lean</span>
@@ -2412,7 +2415,7 @@ function OneDecideChatAskCard({
                 type="button"
                 className="boring-decision-choice"
                 data-testid={`decide-chat-alt-${offer.id}-${idx}`}
-                disabled={controlsLocked}
+                disabled={inputsLocked}
                 onClick={() => void send(alternativeText(alt))}
               >
                 <span className="boring-decision-choice-tag is-alt">Or</span>
@@ -2427,11 +2430,11 @@ function OneDecideChatAskCard({
               data-testid={`decide-chat-input-${offer.id}`}
               aria-label={`Reply to ${offer.summary}`}
               placeholder="Type a reply…"
-              disabled={controlsLocked}
+              disabled={inputsLocked}
               value={reply}
               onChange={(e) => setReply(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && reply.trim()) {
+                if (e.key === "Enter" && !inputsLocked && reply.trim()) {
                   e.preventDefault();
                   void send(encodedReply);
                 }
@@ -2467,6 +2470,11 @@ function OneDecideChatAskCard({
               Not now
             </button>
           </div>
+          {uncertainFail && (
+            <div className="boring-decision-row-err" role="alert" data-testid={`decide-chat-uncertain-${offer.id}`}>
+              We didn&apos;t get a clear answer from the server, so your first try may have arrived. Editing is locked — tap Send again to retry the same reply, or Not now to dismiss.
+            </div>
+          )}
         </>
       )}
       {sending && (
@@ -2537,6 +2545,7 @@ export function BoringDecisionDesk({
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
+  const canAnswer = getDeviceRole() === "owner" && !getLocalReadOnly();
   const isOneDecide = !cardsOnly && !moreOnly && !embedded;
   const { overrides, updateOverrides, pills: scopePills, visibleItems: scopeVisibleItems, waitingProposals, totalProposals, proposalCounts } = scope;
   const dedupedHeldWork = useMemo(() => {
@@ -3759,7 +3768,7 @@ export function BoringDecisionDesk({
               </div>
               <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
               {rowType === "action" ? (
-                <OwnerActionCard views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
+                canAnswer ? <OwnerActionCard views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
                   setSweepResult(result);
                   setCatchUpResult(null);
                   setLogRev((n) => n + 1);
@@ -3773,7 +3782,7 @@ export function BoringDecisionDesk({
                   setWaiverResult(result);
                   setLogRev((n) => n + 1);
                   void refreshDecisions();
-                }} />
+                }} /> : null
               ) : <>
               {item.kind === "answer" && item.asker?.live && onOpenAgent && (
                 <button type="button" className="btn ghost small" data-testid={`boring-decision-open-chat-${item.id}`} onClick={() => openAskChat(item)}>
@@ -3785,7 +3794,7 @@ export function BoringDecisionDesk({
                   <span className="boring-decision-decides-label">Decides:</span> {item.decides}
                 </div>
               )}
-              <GrantOverrideButton item={item} />
+              {canAnswer && <GrantOverrideButton item={item} />}
 
               <SourceDisclosure
                 item={item}
@@ -3793,7 +3802,7 @@ export function BoringDecisionDesk({
                 onToggle={() => setSourceOpen((cur) => ({ ...cur, [item.id]: !cur[item.id] }))}
               />
 
-              {hasOptions && (
+              {canAnswer && hasOptions && (
                 <div className="boring-decision-choices" role="group" aria-label={`Options for ${item.ask}`}>
                   {item.lean?.trim() && leanAlt < 0 && (
                     <button
@@ -3844,7 +3853,7 @@ export function BoringDecisionDesk({
                 </div>
               )}
 
-              <div className="boring-decision-answer-row">
+              {canAnswer && <div className="boring-decision-answer-row">
                 <input
                   type="text"
                   className="boring-decision-input"
@@ -3866,7 +3875,7 @@ export function BoringDecisionDesk({
                     {sel?.choice === "dismiss" ? "✓ Dismiss" : "Dismiss"}
                   </button>
                 )}
-              </div>
+              </div>}
 
               {locked.has(item.id) && !pending && !sending && (
                 <div className="boring-decision-staged-mark" data-testid={`boring-decision-locked-${item.id}`}>{undoable.has(item.id) ? "Being sent · Undo is in the other Send bar" : "Being sent…"}</div>
@@ -4145,12 +4154,12 @@ export function BoringDecisionDesk({
       )}
 
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
-      {moreOnly ? (!DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />) : <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
+      {moreOnly ? (canAnswer && !DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />) : <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
         {(!isOneDecide || deferred.length > 0) && <div className="boring-decision-section-head">
           {!isOneDecide && <h2 className="boring-decision-section-title">Decisions</h2>}
           <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
         </div>}
-        {!DEMO && !cardsOnly && !isOneDecide && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+        {canAnswer && !DEMO && !cardsOnly && !isOneDecide && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
         {sweepResult && <SweepResultCard result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
         {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}
 
@@ -4306,14 +4315,14 @@ export function BoringDecisionDesk({
                         <span className="boring-decision-decides-label">Decides:</span> {item.decides}
                       </div>
                     )}
-                    <GrantOverrideButton item={item} />
+                    {canAnswer && <GrantOverrideButton item={item} />}
                     <SourceDisclosure
                       item={item}
                       open={Boolean(sourceOpen[item.id])}
                       onToggle={() => setSourceOpen((cur) => ({ ...cur, [item.id]: !cur[item.id] }))}
                     />
                   </div>
-                  <div className="boring-decision-offscreen-actions">
+                  {canAnswer && <div className="boring-decision-offscreen-actions">
                     <button
                       type="button"
                       className={`boring-decision-choice${sel?.choice === "reply" ? " selected staged" : ""}`}
@@ -4332,7 +4341,7 @@ export function BoringDecisionDesk({
                     >
                       {sel?.choice === "dismiss" ? "✓ Dismiss" : "Dismiss"}
                     </button>
-                  </div>
+                  </div>}
                 </div>
               );
             })}
@@ -4537,7 +4546,7 @@ export function BoringDecisionDesk({
           </summary>
           <div className="boring-decision-more-content">
             {doneSlot}
-            {!DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+            {canAnswer && !DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
             {liveStatusSection}
           </div>
         </details>
@@ -4577,7 +4586,7 @@ export function BoringDecisionDesk({
 
       {!moreOnly && <AnswerNoticeList token={surfaceToken} />}
       {/* 4. Sticky batch Send bar with 5s Undo */}
-      {!moreOnly && (batch.length > 0 || hiddenStaged.total > 0 || pending || sending || banner || (lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar" ref={barRef}>
+      {!moreOnly && canAnswer && (batch.length > 0 || hiddenStaged.total > 0 || pending || sending || banner || (lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar" ref={barRef}>
         <div className="boring-decision-bar-status" data-testid="boring-decision-bar-status" role="status" aria-live="polite" tabIndex={-1}>
           {pending ? (
             <span className="boring-decision-undo-msg" data-testid="boring-decision-undo-msg">

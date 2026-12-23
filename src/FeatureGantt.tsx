@@ -88,8 +88,8 @@ function pastPct(ts: number, now: number): number {
 
 function categoryOfFeature(row: FeatureRow, t: FeatureRowTiming | undefined): GanttCategory {
   if (row.state === "done") return "finished";
-  if (row.state === "errored" || row.stopped || (t?.frozenMs !== null && t?.frozenMs !== undefined)) return "frozen";
   if (row.state === "needs-owner") return "waiting";
+  if (row.state === "errored" || row.stopped || (t?.frozenMs !== null && t?.frozenMs !== undefined)) return "frozen";
   if (row.state === "running") return "moving";
   return "waiting";
 }

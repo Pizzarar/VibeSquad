@@ -3,7 +3,7 @@ import type { ActiveTurnBehavior, PaseoAgent, PaseoWorkspace } from "./agentType
 import { applyLabelsOptimistic } from "./attentionItems";
 import { clearUnreadLocal, dismissLocal, markUnreadLocal, subscribeAttentionLocal } from "./attentionLocal";
 import { runnerSpawnRequest } from "./spawn-env";
-import { isRunnerId, runnerArchive, runnerCancel, runnerListArchived, runnerSend, runnerSpawn, runnerUpdate, runnerStatusLoaded, startRunnerBridge, onRunnerStatusChange, noteLocalUpsert, noteLocalRemove } from "./runnerBridge";
+import { isRunnerDefinitelyRejected, isRunnerId, runnerArchive, runnerCancel, runnerListArchived, runnerSend, runnerSpawn, runnerUpdate, runnerStatusLoaded, startRunnerBridge, onRunnerStatusChange, noteLocalUpsert, noteLocalRemove } from "./runnerBridge";
 export { setOptimisticConfig, clearOptimisticConfig } from "./runnerBridge";
 import { useSyncExternalStore } from "react";
 import { refreshTeams, retiredLeadTitle } from "./teams";
@@ -14,7 +14,7 @@ import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { DEMO } from "./demoFlag";
 import { demoAgents, demoArchived, demoProviderUsage, demoWorkspaces } from "./demo";
 import { perfRecord, perfSendBegin, perfSendResolved } from "./perf";
-import { addPending, failPending, getPending, markDelivered, retryPending } from "./pendingSend";
+import { addPending, dismissPending, failPending, getPending, markDelivered, retryPending } from "./pendingSend";
 import { invalidateBareNameMisses } from "./fileLinks";
 import { clearAgentCwd } from "./attachments";
 
@@ -223,6 +223,7 @@ export async function retrySend(id: string): Promise<void> {
 
 // ---- Per-ask prepared sends (canonical ask id, shared across One Decide, remounts, and Timeline retry) ---------------
 export type AskSendStatus = "idle" | "sending" | "failed" | "delivered";
+export type AskSendFailureKind = "rejected" | "uncertain";
 export type AskSendSnapshot = {
   askId: string;
   agentId: string;
@@ -230,6 +231,7 @@ export type AskSendSnapshot = {
   clientMsgId: string | null;
   status: AskSendStatus;
   error?: string;
+  failureKind?: AskSendFailureKind;
 };
 type AskSendEntry = AskSendSnapshot & {
   attempt?: Promise<void>;
@@ -249,6 +251,7 @@ const notifyAskSend = (entry: AskSendEntry) => {
     clientMsgId: entry.clientMsgId,
     status: entry.status,
     ...(entry.error ? { error: entry.error } : {}),
+    ...(entry.failureKind ? { failureKind: entry.failureKind } : {}),
   });
   for (const l of askSendSubs) l();
 };
@@ -308,8 +311,9 @@ export function prepareAskSend(
         return;
       }
       if (entry.attempt) return entry.attempt;
+      const prevFailureKind = entry.failureKind;
       if (entry.clientMsgId) {
-        retryPending(entry.clientMsgId, entry.text);
+        retryPending(entry.clientMsgId);
       } else {
         entry.clientMsgId = addPending(entry.agentId, entry.text);
         retryableSends.set(entry.clientMsgId, entry.send);
@@ -326,6 +330,7 @@ export function prepareAskSend(
           entry.attempt = undefined;
           entry.status = "delivered";
           entry.error = undefined;
+          entry.failureKind = undefined;
           notifyAskSend(entry);
           if (!entry.deliveredNotified) {
             entry.deliveredNotified = true;
@@ -342,6 +347,9 @@ export function prepareAskSend(
           entry.attempt = undefined;
           entry.status = "failed";
           entry.error = msg;
+          // Once a clientMsgId has had an uncertain failure, keep it uncertain so edited retries never reuse it.
+          const nextKind: AskSendFailureKind = isRunnerDefinitelyRejected(error) ? "rejected" : "uncertain";
+          entry.failureKind = prevFailureKind === "uncertain" ? "uncertain" : nextKind;
           notifyAskSend(entry);
           throw error;
         },
@@ -365,9 +373,20 @@ export async function sendAskMessage(
 
 export async function retryAskSend(askId: string, nextText?: string): Promise<void> {
   const entry = askSends.get(askId);
-  if (!entry) return;
-  if (entry.status === "failed" && typeof nextText === "string" && nextText.trim() && nextText !== entry.text) {
+  if (!entry || entry.status === "delivered") return;
+  if (entry.attempt) return entry.attempt;
+  const edited = typeof nextText === "string" && nextText.trim() !== "" && nextText !== entry.text;
+  if (entry.status === "failed" && edited) {
+    if (entry.failureKind !== "rejected") {
+      throw new Error("Previous attempt may have arrived; send the original reply again or dismiss this card.");
+    }
+    if (entry.clientMsgId) {
+      retryableSends.delete(entry.clientMsgId);
+      dismissPending(entry.clientMsgId);
+    }
+    entry.clientMsgId = null;
     entry.text = nextText;
+    entry.failureKind = undefined;
   }
   await entry.send();
 }

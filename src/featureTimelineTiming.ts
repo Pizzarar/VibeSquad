@@ -1583,7 +1583,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   for (const r of rawRows) {
     const neverStarted = r.neverStarted === true;
     const askOpen = r.askOpen === true;
-    const isFrozen = !neverStarted && (r.state === "errored" || r.allCurrentWorkersStalled);
+    const isFrozen = !neverStarted && !askOpen && (r.state === "errored" || r.allCurrentWorkersStalled);
     const frozenMs = isFrozen && r.lastSignAt !== null ? Math.max(0, now - r.lastSignAt) : null;
     const agentIds = r.linkedAgentIds ?? r.agentIds ?? [];
     const agentBadges: FeatureAgentBadge[] = agentIds.map(id => {

@@ -16,7 +16,7 @@ import { DecisionCard, type ChatDecisionState } from "./DecisionCard";
 import { hasWaitingProposalsOwner } from "./BoringProposalsWaiting";
 import { isWaiting } from "./proposalsWaiting";
 import type { ApplyItem } from "./proposalApplyLogic";
-import { setProposalCounts, useProposalCounts } from "./proposalCounts";
+import { setProposalCounts, setProposalStatus, useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
@@ -31,6 +31,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
   const open = useOpenDecisions();
   const decisionsKnown = useDecisionKnown();
   const proposals = useProposalCounts();
+  const proposalStatus = useProposalStatus();
   const proposalsRef = useRef(proposals);
   proposalsRef.current = proposals;
   const teamIdsKey = views.map(view => view.team.id).join("|");
@@ -38,10 +39,25 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
   const logsByTeam = useTeamLogs(teamIds, { enabled: canDecide, demoFallback: DEMO ? demoLog : undefined });
   const closedMirrorRefsByProject = useClosedMirrorRefs(decisionsKnown, open, logsByTeam);
   useEffect(() => {
-    if (!canDecide || !teamIdsKey || typeof fetch !== "function") return;
+    if (!canDecide || typeof fetch !== "function") return;
+    if (!teamIdsKey) {
+      if (!hasWaitingProposalsOwner()) {
+        setProposalCounts({});
+        setProposalStatus("ready");
+      }
+      return;
+    }
     let alive = true;
     let ac: AbortController | null = null;
     const ids = teamIdsKey.split("|");
+    const activeKeys = new Set(ids.map((id) => id.toLowerCase()));
+    if (!hasWaitingProposalsOwner()) {
+      const pruned: Record<string, number> = {};
+      for (const [k, v] of Object.entries(proposalsRef.current)) {
+        if (activeKeys.has(k.toLowerCase())) pruned[k] = v;
+      }
+      setProposalCounts(pruned);
+    }
     const load = async () => {
       if (hasWaitingProposalsOwner()) return;
       ac?.abort();
@@ -58,15 +74,17 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
         }
       }));
       if (!alive || controller.signal.aborted || hasWaitingProposalsOwner()) return;
-      const next: Record<string, number> = { ...proposalsRef.current };
-      let changed = false;
+      const next: Record<string, number> = {};
+      let failed = false;
       for (const entry of settled) {
-        if (!entry) continue;
+        if (!entry) {
+          failed = true;
+          continue;
+        }
         if (entry.count > 0) next[entry.key] = entry.count;
-        else delete next[entry.key];
-        changed = true;
       }
-      if (changed) setProposalCounts(next);
+      setProposalCounts(next);
+      setProposalStatus(failed ? "error" : "ready");
     };
     void load();
     const timer = window.setInterval(() => void load(), 15_000);
@@ -238,7 +256,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
       forgetAskSend(canonicalId);
     }
   }, [canDecide, forgettableKey, dismissedRev]);
-  const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, proposalCounts: proposals, decisionsKnown });
+  const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, proposalCounts: proposals, decisionsKnown: decisionsKnown && proposalStatus !== "error" });
   const counts = decideCounts.byProject;
   const total = canDecide ? decideCounts.total : 0;
   useEffect(() => {

@@ -273,6 +273,7 @@ test("H7: sendAskMessage, retryAskSend, and Timeline retrySend share one clientM
     stub("spawn-env.mjs", "export const runnerSpawnRequest = (r) => r;");
     stub("runnerBridge.mjs", `
       export const isRunnerId = (id) => String(id).startsWith("rn-");
+      export const isRunnerDefinitelyRejected = (err) => Boolean(err?.definitelyRejected);
       export const runnerArchive = async () => ({ archivedAt: "" });
       export const runnerCancel = async () => {};
       export const runnerListArchived = async () => [];
@@ -411,32 +412,57 @@ test("H11: decisionCoversHeldWork requires exact work reference and same resume/
   }
 });
 
-test("item 3: failed chat ask keeps input, options, and Not now enabled, and edited retry reuses the same clientMsgId", async () => {
-  // 1. UI check: failed state in OneDecideChatAskCard must not disable input, lean/alt options, or dismiss button.
+test("A (hub141): rejected vs uncertain failed chat ask — edited retry gets new id only on definite rejection; uncertain locks editing, reuses id, never claims unsent edit delivered; double Enter sends once", async () => {
+  // 1. UI check: OneDecideChatAskCard locks editing/options and warns on uncertain failure, unlocks on definite rejection, keeps Not now, guards double Enter.
   const deskSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
   const cardStart = deskSrc.indexOf("function OneDecideChatAskCard(");
   const cardEnd = deskSrc.indexOf("\nexport function BoringDecisionDesk(", cardStart);
   assert.ok(cardStart >= 0 && cardEnd > cardStart, "found OneDecideChatAskCard");
   const cardSrc = deskSrc.slice(cardStart, cardEnd);
-  assert.doesNotMatch(cardSrc, /const controlsLocked\s*=\s*sending\s*\|\|\s*failed\s*\|\|\s*delivered/, "failed state must not lock input and choice buttons");
+  assert.match(cardSrc, /const uncertainFail\s*=\s*failed\s*&&\s*sendState\?\.failureKind\s*!==\s*"rejected"/, "missing/unknown failureKind must fail safe to uncertain");
+  assert.match(cardSrc, /const inputsLocked\s*=\s*controlsLocked\s*\|\|\s*uncertainFail/, "uncertain failure must lock input and options");
+  assert.match(cardSrc, /may have arrived/i, "uncertain failure must warn in plain words that the first try may have arrived");
   assert.doesNotMatch(cardSrc, /if\s*\(!canAnswer\s*\|\|\s*sending\s*\|\|\s*failed\)\s*return/, "dismiss handler must allow dismissing after failure");
   assert.doesNotMatch(cardSrc, /disabled=\{sending\s*\|\|\s*failed\}/, "Not now button must stay enabled after failure");
+  assert.match(cardSrc, /if\s*\(e\.key\s*===\s*"Enter"\s*&&\s*!inputsLocked\s*&&\s*reply\.trim\(\)\)/, "Enter handler must honor inputsLocked");
 
-  // 2. Send-layer check: retryAskSend with edited text reuses the exact same clientMsgId so runner deduplicates if first arrived.
-  const dir = mkdtempSync(join(tmpdir(), "vs-paseo-item3-"));
+  // 2. runnerBridge status classification check (real module).
+  const rbDir = mkdtempSync(join(tmpdir(), "vs-rb-hub141-"));
+  const prevFetch = globalThis.fetch;
+  try {
+    writeFileSync(join(rbDir, "runnerBridge.mjs"), transformSync("runnerBridge.ts", readFileSync(join(ROOT, "src", "runnerBridge.ts"), "utf8"), { lang: "ts" }).code);
+    const rb = await import(pathToFileURL(join(rbDir, "runnerBridge.mjs")).href);
+    for (const status of [401, 403, 404, 409, 413, 422, 429]) {
+      globalThis.fetch = async () => Response.json({ error: `err ${status}` }, { status });
+      await assert.rejects(rb.runnerSend("rn-w", "hi", { clientMsgId: "m1" }), (err) => rb.isRunnerDefinitelyRejected(err) === true, `HTTP ${status} must be classified as definitely rejected`);
+    }
+    for (const status of [400, 408, 500, 503]) {
+      globalThis.fetch = async () => Response.json({ error: `err ${status}` }, { status });
+      await assert.rejects(rb.runnerSend("rn-w", "hi", { clientMsgId: "m1" }), (err) => rb.isRunnerDefinitelyRejected(err) === false, `HTTP ${status} must be classified as uncertain`);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    rmSync(rbDir, { recursive: true, force: true });
+  }
+
+  // 3. Send-layer checks via real paseo.ts + pendingSend.ts.
+  const dir = mkdtempSync(join(tmpdir(), "vs-paseo-hub141-"));
   const reactUrl = import.meta.resolve("react");
   const stub = (name, body) => writeFileSync(join(dir, name), `import React from ${JSON.stringify(reactUrl)};\n${body}\n`);
   try {
     const sent = [];
-    let shouldFail = true;
+    let nextErr = null;
+    let gate = null;
     globalThis.__item3RunnerSend = async (agentId, text, opts) => {
       sent.push({ agentId, text, clientMsgId: opts?.clientMsgId });
-      if (shouldFail) throw new Error("agent is not running");
+      if (gate) await gate;
+      if (nextErr) throw nextErr;
     };
+    const rejectedErr = (msg) => Object.assign(new Error(msg), { definitelyRejected: true });
     stub("attentionItems.mjs", "export const applyLabelsOptimistic = async () => {};");
     stub("attentionLocal.mjs", "export const clearUnreadLocal = () => {}; export const dismissLocal = () => {}; export const markUnreadLocal = () => {}; export const subscribeAttentionLocal = () => () => {};");
     stub("spawn-env.mjs", "export const runnerSpawnRequest = (r) => r;");
-    stub("runnerBridge.mjs", "export const isRunnerId = (id) => String(id).startsWith('rn-'); export const runnerArchive = async () => ({ archivedAt: '' }); export const runnerCancel = async () => {}; export const runnerListArchived = async () => []; export const runnerSend = (...a) => globalThis.__item3RunnerSend(...a); export const runnerSpawn = async () => ({}); export const runnerUpdate = async () => {}; export const runnerStatusLoaded = Promise.resolve(); export const startRunnerBridge = () => {}; export const onRunnerStatusChange = () => {}; export const noteLocalUpsert = () => {}; export const noteLocalRemove = () => {}; export const setOptimisticConfig = () => {}; export const clearOptimisticConfig = () => {};");
+    stub("runnerBridge.mjs", "export const isRunnerId = (id) => String(id).startsWith('rn-'); export const isRunnerDefinitelyRejected = (err) => Boolean(err?.definitelyRejected); export const runnerArchive = async () => ({ archivedAt: '' }); export const runnerCancel = async () => {}; export const runnerListArchived = async () => []; export const runnerSend = (...a) => globalThis.__item3RunnerSend(...a); export const runnerSpawn = async () => ({}); export const runnerUpdate = async () => {}; export const runnerStatusLoaded = Promise.resolve(); export const startRunnerBridge = () => {}; export const onRunnerStatusChange = () => {}; export const noteLocalUpsert = () => {}; export const noteLocalRemove = () => {}; export const setOptimisticConfig = () => {}; export const clearOptimisticConfig = () => {};");
     stub("teams.mjs", "export const refreshTeams = async () => {}; export const retiredLeadTitle = () => '';");
     stub("antigravity.mjs", "export const normalizeProviderUsage = (x) => x; export const runnerUsageToQuota = (x) => x;");
     stub("paseoProviders.mjs", "export const loadRunnerUsage = async () => [];");
@@ -456,20 +482,80 @@ test("item 3: failed chat ask keeps input, options, and Not now enabled, and edi
     const paseo = await import(pathToFileURL(join(dir, "paseo.mjs")).href);
     const pending = await import(pathToFileURL(join(dir, "pendingSend.mjs")).href);
 
+    // 3a. Definitely rejected -> edited retry delivers edited text once under a NEW clientMsgId.
     paseo.resetAskSendsForTest();
     pending.resetPending();
+    sent.length = 0;
+    let delivered = 0;
+    const askRej = "decision-p:alpha:*:-:rej";
+    nextErr = rejectedErr("forbidden");
+    await assert.rejects(paseo.sendAskMessage(askRej, "rn-worker", "Original reply", { onDelivered: () => { delivered++; } }), /forbidden/);
+    const rejState = paseo.getAskSendState(askRej);
+    assert.equal(rejState?.failureKind, "rejected");
+    const firstId = rejState?.clientMsgId;
+    assert.ok(firstId);
 
-    const askId = "decision-p:alpha:*:-:item3";
-    await assert.rejects(paseo.sendAskMessage(askId, "rn-worker", "Original reply"), /not running/);
-    const msgId = paseo.getAskSendState(askId)?.clientMsgId;
-    assert.ok(msgId);
-
-    shouldFail = false;
-    await paseo.retryAskSend(askId, "Edited reply");
+    nextErr = null;
+    await paseo.retryAskSend(askRej, "Edited reply");
     assert.equal(sent.length, 2);
-    assert.equal(sent[1].clientMsgId, msgId, "edited retry must reuse the exact same clientMsgId");
-    assert.equal(sent[1].text, "Edited reply", "edited retry sends the edited text");
-    assert.equal(paseo.getAskSendState(askId)?.status, "delivered");
+    assert.notEqual(sent[1].clientMsgId, firstId, "edited retry after definite rejection must use a NEW clientMsgId");
+    assert.equal(sent[1].text, "Edited reply");
+    assert.equal(paseo.getAskSendState(askRej)?.status, "delivered");
+    assert.equal(delivered, 1);
+
+    // 3b. Uncertain failure -> edited retry is refused and never sends or claims sent; unchanged retry reuses same clientMsgId and delivers once.
+    paseo.resetAskSendsForTest();
+    pending.resetPending();
+    sent.length = 0;
+    delivered = 0;
+    const askUnc = "decision-p:alpha:*:-:unc";
+    nextErr = new Error("response lost");
+    await assert.rejects(paseo.sendAskMessage(askUnc, "rn-worker", "Original reply", { onDelivered: () => { delivered++; } }), /response lost/);
+    const uncState = paseo.getAskSendState(askUnc);
+    assert.equal(uncState?.failureKind, "uncertain");
+    const uncId = uncState?.clientMsgId;
+    assert.ok(uncId);
+
+    // Attempting to send an edit on uncertain failure must reject without sending or marking delivered.
+    nextErr = null;
+    await assert.rejects(paseo.retryAskSend(askUnc, "Edited reply"), /may have arrived/i);
+    assert.equal(sent.length, 1, "uncertain edit must not send");
+    assert.equal(paseo.getAskSendState(askUnc)?.status, "failed");
+    assert.equal(paseo.getAskSendState(askUnc)?.text, "Original reply");
+    assert.equal(paseo.getAskSendState(askUnc)?.clientMsgId, uncId);
+    assert.equal(delivered, 0, "must never claim edited text was delivered");
+
+    // A later definite rejection on the same uncertain clientMsgId keeps it uncertain.
+    nextErr = rejectedErr("no such agent");
+    await assert.rejects(paseo.retryAskSend(askUnc), /no such agent/);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].clientMsgId, uncId);
+    assert.equal(paseo.getAskSendState(askUnc)?.failureKind, "uncertain", "same clientMsgId must never downgrade from uncertain to rejected");
+
+    // Unchanged retry reuses exact same clientMsgId and delivers once.
+    nextErr = null;
+    await paseo.retryAskSend(askUnc);
+    assert.equal(sent.length, 3);
+    assert.equal(sent[2].clientMsgId, uncId);
+    assert.equal(sent[2].text, "Original reply");
+    assert.equal(paseo.getAskSendState(askUnc)?.status, "delivered");
+    assert.equal(delivered, 1);
+
+    // 3c. Double Enter (concurrent sendAskMessage calls) sends once.
+    paseo.resetAskSendsForTest();
+    pending.resetPending();
+    sent.length = 0;
+    delivered = 0;
+    let release;
+    gate = new Promise((r) => { release = r; });
+    const askDbl = "decision-p:alpha:*:-:dbl";
+    const p1 = paseo.sendAskMessage(askDbl, "rn-worker", "Send once", { onDelivered: () => { delivered++; } });
+    const p2 = paseo.sendAskMessage(askDbl, "rn-worker", "Send once", { onDelivered: () => { delivered++; } });
+    release();
+    await Promise.all([p1, p2]);
+    gate = null;
+    assert.equal(sent.length, 1, "double Enter must send only once");
+    assert.equal(delivered, 1);
   } finally {
     delete globalThis.__item3RunnerSend;
     rmSync(dir, { recursive: true, force: true });

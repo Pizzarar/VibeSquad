@@ -9,6 +9,20 @@ const BASE = "/__vibesquad/runner";
 
 class RunnerTransportError extends Error {}
 
+/** HTTP statuses that provably reject a runner POST /input before runner.send() can accept or append it.
+ * 400 is intentionally excluded (treated as uncertain) because runner/server.mjs maps any uncaught throw to 400. */
+const DEFINITELY_REJECTED_STATUSES = new Set([401, 403, 404, 409, 413, 422, 429]);
+
+export class RunnerRejectedError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export const isRunnerDefinitelyRejected = (error: unknown): boolean => error instanceof RunnerRejectedError;
+
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     ...init,
@@ -21,6 +35,9 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     const message = (body as { error?: string }).error ?? `runner ${res.status}`;
     if (res.status === 502 || res.status === 504 || message === "VibeSquad server unreachable") {
       throw new RunnerTransportError(message);
+    }
+    if (DEFINITELY_REJECTED_STATUSES.has(res.status)) {
+      throw new RunnerRejectedError(message, res.status);
     }
     throw new Error(message);
   }
