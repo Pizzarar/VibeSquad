@@ -433,3 +433,63 @@ test("E (idea-3541): a subscriber throwing inside endUndoWindow still unlocks th
     globalThis.fetch = prevFetch;
   }
 });
+
+test("F (idea-3578): jumpToAnswerColumnCard opens Deferred in React state so next render keeps it open", async (t) => {
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  try {
+    M.resetDecisionStoreForTest();
+    const d1 = makeItem("d1", "Older creative d1", { ts: 1000 });
+    const d2 = makeItem("d2", "Deferred creative d2", { ts: 2000 });
+    globalThis.fetch = async (url) => {
+      if (String(url) === "/__vibesquad/decisions") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, items: [d1, d2] }) };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    await M.refreshDecisions();
+    const views = [squad("vibesquad", "VibeSquad")];
+    const d = mountDesk({
+      views,
+      now: Date.now(),
+      scope: { overrides: {}, updateOverrides: () => {}, pills: { all: [], active: [], onHold: [] }, visibleItems: [d1, d2], waitingProposals: 0, totalProposals: 0, proposalCounts: {} },
+      cardsOnly: true,
+    });
+    t.after(() => { d.unmount(); M.resetDecisionStoreForTest(); });
+
+    let tree = d.render();
+    let foldEl = byId(tree, "boring-decision-deferred");
+    assert.ok(foldEl, "expected Deferred fold");
+    assert.equal(foldEl.props.open, false, "Deferred starts closed");
+
+    // Fake <details> DOM node wired to the React ref if present.
+    const listeners = new Map();
+    const fakeFold = {
+      open: false,
+      addEventListener: (ev, fn) => { const s = listeners.get(ev) ?? new Set(); s.add(fn); listeners.set(ev, s); },
+      removeEventListener: (ev, fn) => { listeners.get(ev)?.delete(fn); },
+      dispatchEvent: (ev) => { for (const fn of listeners.get(ev.type) ?? []) fn(ev); return true; },
+    };
+    const refFn = typeof foldEl.props?.ref === "function" ? foldEl.props.ref : typeof foldEl.ref === "function" ? foldEl.ref : null;
+    if (refFn) refFn(fakeFold);
+    else if (foldEl.ref && typeof foldEl.ref === "object") foldEl.ref.current = fakeFold;
+
+    const fakeCard = {
+      closest: (sel) => (sel === "details.boring-decision-deferred" ? fakeFold : null),
+      scrollIntoView: () => {},
+      focus: () => {},
+    };
+    globalThis.document = { getElementById: (id) => (id === `boring-decision-card-${d2.id}` ? fakeCard : null) };
+
+    M.jumpToAnswerColumnCard(d2.id);
+    assert.equal(fakeFold.open, true, "imperative open happens immediately");
+
+    // Next React render must keep Deferred open instead of snapping shut.
+    tree = d.render();
+    foldEl = byId(tree, "boring-decision-deferred");
+    assert.equal(foldEl.props.open, true, "Deferred fold must stay open on the next render");
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});

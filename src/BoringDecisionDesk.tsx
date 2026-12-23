@@ -943,9 +943,13 @@ export function useDecisionRefreshError(): boolean {
   return useSyncExternalStore(subscribeStore, () => Boolean(storeState.error), () => false);
 }
 
+const deferredOpeners = new WeakMap<HTMLDetailsElement, () => void>();
+
 /** Scroll to (and focus) the answerable card for an ask; opens its Deferred fold if needed. */
 export function jumpToAnswerColumnCard(itemId: string): void {
-  revealDecisionCard(`${DECISION_CARD_ID_PREFIX}${itemId}`, () => {});
+  revealDecisionCard(`${DECISION_CARD_ID_PREFIX}${itemId}`, (fold) => {
+    if (fold) deferredOpeners.get(fold)?.();
+  });
 }
 
 /** A decisions load has completed (success or failure). Until then no surface may claim "all clear". */
@@ -2015,11 +2019,11 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
 }
 
 
-function revealDecisionCard(id: string, openDeferred: () => void): HTMLElement | null {
+function revealDecisionCard(id: string, openDeferred: (fold?: HTMLDetailsElement) => void): HTMLElement | null {
   const card = document.getElementById(id);
   const fold = card?.closest<HTMLDetailsElement>("details.boring-decision-deferred");
   if (fold) {
-    openDeferred();
+    openDeferred(fold);
     fold.open = true; // Give the card a layout box before scrolling or focusing it.
   }
   card?.scrollIntoView?.({ block: "center", behavior: "smooth" });
@@ -4123,7 +4127,12 @@ export function BoringDecisionDesk({
         )}
         {renderSquadFeed(squadFeed)}
         {deferred.length > 0 && (
-          <details className="boring-decision-deferred" data-testid="boring-decision-deferred" open={deferredOpen || stagedDeferred}>
+          <details
+            ref={(el) => { if (el) deferredOpeners.set(el, () => setDeferredOpen(true)); }}
+            className="boring-decision-deferred"
+            data-testid="boring-decision-deferred"
+            open={deferredOpen || stagedDeferred}
+          >
             <summary
               className="boring-decision-section-head boring-decision-deferred-summary"
               aria-labelledby="boring-decision-deferred-title"
