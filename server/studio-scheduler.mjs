@@ -326,6 +326,77 @@ function listLaneNext(cfg, opts) {
   return out;
 }
 const safely = (fn, empty) => { try { return fn(); } catch { return empty; } };
+const SHA_HEX_RE = /^[0-9a-f]{7,40}$/i;
+const WORK_KINDS = new Set(["deliver", "explore"]);
+
+function recordedShasOfWork(w) {
+  const out = new Set();
+  const add = v => {
+    if (typeof v !== "string") return;
+    const s = v.trim().toLowerCase();
+    if (SHA_HEX_RE.test(s)) out.add(s);
+  };
+  add(w?.landedSha);
+  add(w?.landing?.sha);
+  for (const cp of Array.isArray(w?.checkpoints) ? w.checkpoints : []) add(cp?.verificationSha);
+  for (const a of Array.isArray(w?.dispatch?.attempts) ? w.dispatch.attempts : []) {
+    if (a?.outcome === "passed") add(a?.tip);
+  }
+  return out;
+}
+
+/**
+ * Resolve missing history unit `kind` values from recorded scheduler work items by recorded id only:
+ * 1) unit.workId === work.workId, 2) unambiguous recorded landing/verification SHA, 3) unit.unit === work.workId.
+ * Never joins by worktree path, title, lane or time; conflicting or unmatched entries stay unknown (null).
+ */
+export function resolveHistoryWorkKinds(history, workRows, project = null) {
+  if (!history || !Array.isArray(history.units) || !history.units.length) return history;
+  const scoped = (Array.isArray(workRows) ? workRows : []).filter(w =>
+    w && typeof w.workId === "string" && w.workId.trim() && WORK_KINDS.has(w.kind) && (!project || same(w.project, project)));
+  if (!scoped.length) return history;
+
+  const byWorkId = new Map();
+  const shaEntries = [];
+  const exactShaKinds = new Map();
+  for (const w of scoped) {
+    byWorkId.set(w.workId.trim().toLowerCase(), w.kind);
+    for (const sha of recordedShasOfWork(w)) {
+      shaEntries.push([sha, w.kind]);
+      let kinds = exactShaKinds.get(sha);
+      if (!kinds) { kinds = new Set(); exactShaKinds.set(sha, kinds); }
+      kinds.add(w.kind);
+    }
+  }
+
+  const kindFromSha = raw => {
+    if (typeof raw !== "string") return null;
+    const s = raw.trim().toLowerCase();
+    if (!SHA_HEX_RE.test(s)) return null;
+    const exact = exactShaKinds.get(s);
+    if (exact) return exact.size === 1 ? [...exact][0] : null;
+    const matched = new Set();
+    for (const [sha, kind] of shaEntries) {
+      if (sha.startsWith(s) || s.startsWith(sha)) matched.add(kind);
+    }
+    return matched.size === 1 ? [...matched][0] : null;
+  };
+
+  let changed = false;
+  const units = history.units.map(u => {
+    if (!u || typeof u !== "object" || u.kind) return u;
+    const workId = typeof u.workId === "string" ? u.workId.trim().toLowerCase() : "";
+    const unitId = typeof u.unit === "string" ? u.unit.trim().toLowerCase() : "";
+    const resolved = (workId && byWorkId.get(workId))
+      || kindFromSha(u.landedSha)
+      || (unitId && byWorkId.get(unitId))
+      || null;
+    if (!resolved) return u;
+    changed = true;
+    return { ...u, kind: resolved };
+  });
+  return changed ? { ...history, units } : history;
+}
 
 export function schedulerStatus(opts = {}) {
   const { projects, work, events, pending, ownerChecks = [] } = readSchedulerState(opts);
@@ -338,7 +409,7 @@ export function schedulerStatus(opts = {}) {
     work: Object.values(work).filter(w => !opts.project || same(w.project, opts.project)),
     promises: safely(() => listPromises(cfg, Object.values(work), opts), []),
     laneNext: safely(() => listLaneNext(cfg, opts), {}),
-    history: safely(() => getTimelineHistory({ ...opts, teamsConfig: cfg }), null),
+    history: safely(() => resolveHistoryWorkKinds(getTimelineHistory({ ...opts, teamsConfig: cfg }), Object.values(work), opts.project), null),
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,
     // Effects that need the owner (e.g. a legacy release with no frozen scope): one card each on status/Desk.
     ownerChecks: ownerChecks.filter(c => !opts.project || same(c.project, opts.project)),
@@ -1179,7 +1250,7 @@ export async function dispatchUnit(workId, input, opts) {
       // runner's pre-spawn recheck (checkStudioSpawnGate dispatchAttempt) and the receipt refuse a re-flipped run.
       const step = { id: randomUUID(), profile, tip, ts, runId: input.runId ?? null };
       d.attempts.push(step);
-      const labels = { team: w.project, lane: w.lane, branch, "vs.work-id": workId, "vs.scheduler-attempt": step.id,
+      const labels = { team: w.project, lane: w.lane, branch, "vs.work-id": workId, "vs.work-kind": w.kind, "vs.scheduler-attempt": step.id,
         ...(step.runId && { "vs.controller-run": step.runId }) };
       if (profile === "Review") {
         step.reviewBase = risk.elevated ? risk.base : base;
