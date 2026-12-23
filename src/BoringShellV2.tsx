@@ -1,17 +1,16 @@
 import { WorkingSignal, LiveProjectState, StatusUnknownState, useLiveness } from "./WorkingSignal";
-import { filterAwakeViews } from "./boringFolders";
 import type { FeedEntry } from "./demo";
 import { ShellV2NeedsMore, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
 import { ShellV2NeedsChip } from "./shellV2NeedsChip";
 import type { NeedsYouRow } from "./BoringInbox";
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
-// transport header and the Promise track beside the workspace.
+// transport header beside the workspace (the Promise track column was removed 12-22; its list is Timeline's Coming).
 // Flipping it reads and writes one localStorage key.
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
 import { ShellV2StationStrip } from "./ShellV2StationStrip";
 import type { StudioLaneStages } from "./laneStage";
 import { ShellV2CockpitGrid } from "./ShellV2CockpitGrid";
-import { ShellV2PromiseTrack, usePendingPromises } from "./ShellV2PromiseTrack";
+import { usePendingPromises } from "./ShellV2PromiseTrack";
 import { useShellV2Workspace } from "./shellV2Workspace";
 import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
 import { ShellV2TransportBar } from "./ShellV2TransportBar";
@@ -302,11 +301,12 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, projectLogs, openAttention, onDecide, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, onOpenExploringLane, canOpenLane, onClassic, cockpit, onCockpit }: {
+export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
-  projectLogs: Record<string, FeedEntry[]>;
+  /** Unused since the Promise track column was removed (12-22); kept so callers need no edit. */
+  projectLogs?: Record<string, FeedEntry[]>;
   onProject: (id: string) => void;
   onNewProject?: () => void;
   onSettings: () => void;
@@ -324,7 +324,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   overlordError?: { squadId: string; message: string } | null;
   controllerFlip?: ReactNode;
   feed: SchedulerFeed;
-  stages: StudioLaneStages | null;
+  /** Unused since the Promise track column was removed (12-22). */
+  stages?: StudioLaneStages | null;
   workspace: boolean;
   selected: string | null;
   work: SchedulerWork | null;
@@ -353,7 +354,6 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     projectId: project?.id ?? null, projectName: project?.name, laneId, laneName, workId: work?.workId ?? null,
   });
   const targets = targetsFor(feed.status);
-  const projectHeld = targets.all.held;
   const attention = useCockpitAttention(projectViews, owner);
   const direction = useDirectionQueue(projectViews.find(view => view.team.id === project?.id), attention);
   const [directionRequested, setDirectionRequested] = useState(false);
@@ -377,10 +377,6 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   const laneRowGone = !!exploring && mode.showSlots && !mode.hasScheduledWork;
   useEffect(() => { if (laneRowGone) setSelected(null); }, [laneRowGone, setSelected]);
   const selectedLaneId = exploring && exploring.projectId === project?.id.toLowerCase() ? exploring.laneId : null;
-  const track = <ShellV2PromiseTrack key={`track:${project?.id ?? ""}`} owner={owner} project={project} pending={pending}
-    feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
-    laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld}
-    awakeViews={filterAwakeViews(projectViews, projectFolders)} projectLogs={projectLogs} onOpenLane={onOpenLane} onOpenExploringLane={onOpenExploringLane} canOpenLane={canOpenLane} />;
   const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} laneChat={!!laneId} onOpenLane={onOpenLane} onSuccessor={onSuccessor} onDecide={onDecide} onStartOverlord={onStartOverlord} overlordBusy={overlordBusy} overlordError={overlordError} />;
   // Cockpit: the header number is the rail's Needs you number (this project), because that is where the link goes; other projects' rows are linked separately.
   const railNeeds = usePublishedRailNeeds();
@@ -450,7 +446,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     {frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
-      <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right} station={station} stationId={stationId}
+      <ShellV2CockpitGrid projectId={project.id} owner={owner} right={right} station={station} stationId={stationId}
         rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}
         status={feed.status} error={feed.error} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
         onRefresh={() => { pending.refresh(); feed.refresh(); }}
@@ -461,5 +457,5 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   return <>{attention.observers}
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} /></div>}
     {frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} />)}{track}{right}{navigate}</>;
+    onDirectionOpened={directionOpened} openAttention={openAttention} />)}{right}{navigate}</>;
 }
