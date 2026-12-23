@@ -65,14 +65,14 @@ test("a lift confirmation closes when the selected card changes", { timeout: 90_
     await id("shell-v2-hold-card").click();
     assert.match(await id("shell-v2-lift-confirm").innerText(), /Held A/);
     if (await id("shell-v2-hold-card").isVisible()) await page.getByText("Navigate", { exact: true }).click();
-    // DOM click: after scrolling, this card can sit under the Board's sticky column head (pointer intercepted; carded separately).
-    await pick("held-b").evaluate(node => node.click());
+    // A real pointer click: the Board's scroll-padding keeps the scrolled card clear of the sticky column head.
+    await pick("held-b").click();
     await id("shell-v2-lift-confirm").waitFor({ state: "detached" });
     // Reopen on B, then pick a card that is not held (scheduler-only row: "Queued for build", not Building, desk99): closed again, nothing sent.
     if (!(await id("shell-v2-hold-card").isVisible())) await page.getByText("Navigate", { exact: true }).click();
     await id("shell-v2-hold-card").click();
     assert.match(await id("shell-v2-lift-confirm").innerText(), /Held B/);
-    await pick("run").evaluate(node => node.click());
+    await pick("run").click();
     await id("shell-v2-lift-confirm").waitFor({ state: "detached" });
     assert.deepEqual(writes, []);
   });

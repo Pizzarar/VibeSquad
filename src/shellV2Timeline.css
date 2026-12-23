@@ -164,6 +164,8 @@ html[data-theme="light"] .shell-v2-timeline {
   flex-direction: column;
   min-height: 0;
   overflow: auto;
+  /* Keep a card scrolled into view (focus, scrollIntoView) clear of the sticky column head: 32px head + 1px border. */
+  scroll-padding-top: 33px;
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
 }
