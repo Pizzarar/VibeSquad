@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { bustUrl } from "./boringBusts";
 import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
 import type { NeedsYouRow } from "./BoringInbox";
-import { ShellV2DirectionQueue, type useDirectionQueue } from "./ShellV2DirectionQueue";
+import type { useDirectionQueue } from "./ShellV2DirectionQueue";
 import { ShellV2StationFrame } from "./ShellV2StationFrame";
 import { stationTabs, type StationTab } from "./stations/catalog";
 import { getStations } from "./stations";
@@ -212,7 +212,6 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         }}>
         <StationArt item={item} />
         {item.label}
-        {item.id === "direction" && direction.count > 0 && <span className="shell-v2-decide-count" aria-label={`${direction.count} open in this project’s Direction queue`} title="Part of Decide that belongs to this project">{direction.count}</span>}
         {next && <i aria-hidden="true" />}
       </button>
       {reordering && <span className="shell-v2-station-move">
@@ -269,14 +268,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const stripContent = collapsed ? <details ref={disclosure} className="shell-v2-cockpit-stations" onToggle={updateEdges}>
     <summary>Stations</summary>{controls}
   </details> : controls;
-  const panel = tab.id === "direction" ? (
-    <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" aria-labelledby="station-tab-direction">
-      <header className="shell-v2-station-header"><strong>Direction queue</strong><span className="shell-v2-station-badge">{project?.name}</span></header>
-      <div className="shell-v2-station-body shell-v2-direction-body">
-        <ShellV2DirectionQueue key={project?.id} queue={direction} onOpen={openAttention} />
-      </div>
-    </section>
-  ) : open ? <ShellV2StationFrame
+  const panel = open ? <ShellV2StationFrame
     key={JSON.stringify([project?.id, tab.id, routeId])} tab={tab} station={station}
     project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner} hideTitle={cockpit}
     screenId={tab.id === route?.kind ? route?.screenId : undefined}

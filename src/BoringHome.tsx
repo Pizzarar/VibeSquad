@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import type { DecisionItem } from "./BoringDecisionDesk";
 import { NEEDS_YOU_VISIBLE, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
+import { openDecideAt } from "./decideLink";
 import {
   buildHomePortfolio, readTryHistory, recordTryVisit,
   rememberUndatedResults, saveTryHistory, type HomeTryRow,
@@ -97,12 +98,12 @@ export function BoringHome({ owner, inWorkspace, decisions, attention, onOpenAtt
           {decideRows.length > 0 ? <ul className="home-list">
             {decideRows.slice(0, NEEDS_YOU_VISIBLE).map(entry => "row" in entry ? (
               <li className="home-row" key={`attention-${entry.row.item.id}`}>
-                <button type="button" className="home-row-link" onClick={() => openNeedsYouRow(entry.row, onOpenAttentionRow)}>{entry.row.who}</button>
+                <button type="button" className="home-row-link" onClick={() => entry.row.chatDecisionId ? openDecideAt(entry.row.chatDecisionId) : openNeedsYouRow(entry.row, onOpenAttentionRow)}>{entry.row.who}</button>
                 {projectButton(entry.row.teamId, entry.row.project)}
               </li>
             ) : (
               <li className="home-row" key={entry.item.id}>
-                <button type="button" className="home-row-link" onClick={() => onOpenDecide(entry.item.squad)}>{entry.item.ask}</button>
+                <button type="button" className="home-row-link" onClick={() => openDecideAt(entry.item.id)}>{entry.item.ask}</button>
                 {projectButton(entry.item.squad, entry.item.squadName ?? entry.item.squad)}
               </li>
             ))}

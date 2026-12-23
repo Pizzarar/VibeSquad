@@ -2,7 +2,7 @@ import { WorkingSignal, LiveProjectState, StatusUnknownState, useLiveness } from
 import { filterAwakeViews } from "./boringFolders";
 import type { FeedEntry } from "./demo";
 import { ShellV2NeedsMore, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
-import { ShellV2NeedsChip } from "./shellV2NeedsChip";
+import { openDecideAt } from "./decideLink";
 import type { NeedsYouRow } from "./BoringInbox";
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
 // transport header and the Promise track beside the workspace.
@@ -404,12 +404,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
       </>}
     </div>
     {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
-    {cockpit && <ShellV2NeedsChip />}
-    {attention.canDecide && !cockpit && <ShellV2Decide items={attention.items} count={decideCount}
-      queueOnly={attention.queueOnly} projectId={project?.id} onOpenQueue={id => {
-        if (id !== project?.id) onProject(id);
-        setDirectionRequested(true);
-      }} />}
+    {attention.canDecide && <ShellV2Decide count={decideCount} onDecide={() => (onDecide ? onDecide() : openDecideAt())} />}
     {!cockpit && controllerFlip}
     {!cockpit && revert}
     {cockpit?.exposure && <div className="shell-v2-exposure">{cockpit.exposure}</div>}

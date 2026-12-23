@@ -1527,7 +1527,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           <div className="boring-return-panel">
             <BoringReturnView key={ownerName} owner={ownerName} onClose={closeShellDialog}
               projectIds={allViews.map(item => item.team.id)}
-              onOpenDecide={id => { closeShellDialog(); setDecisionProject(id); setMode("decisions"); }}
+              onOpenDecide={() => { closeShellDialog(); setDecisionProject(null); setMode("decisions"); }}
               onOpenProject={id => { closeShellDialog(); openProject(id); }} />
           </div>
         </dialog>
@@ -1608,7 +1608,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
               onOpenAttention={() => { setDecisionProject(null); setMode("decisions"); }}
               onOpenMain={v => pickCore("_riffbot", boringSidebarModel(v, now).core.riffbot.agentId, v.team.id)}
               renderDirection={team => <DirectionChip project={team.name} direction={team.direction} />}
-              onOpenDecide={id => { setDecisionProject(id); setMode("decisions"); }}
+              onOpenDecide={() => { setDecisionProject(null); setMode("decisions"); }}
               onOpenProject={openProjectOverview} />
           </div>
         )}

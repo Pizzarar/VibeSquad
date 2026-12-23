@@ -9,6 +9,7 @@ import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { initials, inkFor } from "./pixel";
 import { nextRailIndex, type RailProject } from "./shellV2ProjectRailLogic";
 import { railInitials } from "./shellV2RailInitials";
+import { openDecideAt } from "./decideLink";
 import { UtilityIcon } from "./utilityIcons";
 import "./shellV2ProjectRail.css";
 
@@ -35,11 +36,12 @@ function RailDecide({ count, onDecide }: { count: number | null; onDecide?: () =
   // In-app navigation keeps the session query (demo, riff) that a full-page link would drop.
   const label = count === null ? "Decide (status unknown)" : `Decide (${count})`;
   return (
-    <a href="?view=decisions" aria-label={label} onClick={onDecide ? event => {
+    <a href="?view=decisions" data-testid="shell-v2-rail-decide" aria-label={label} onClick={event => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
       event.preventDefault();
-      onDecide();
-    } : undefined}>
+      if (onDecide) onDecide();
+      else openDecideAt();
+    }}>
       Decide{(count === null || count > 0) && <span className="shell-v2-rail-badge" aria-hidden="true">{count === null ? "—" : count}</span>}
     </a>
   );
@@ -399,6 +401,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
           </div>
         </details>
         <span className="shell-v2-rail-spacer" aria-hidden="true" />
+        {canEdit && <RailDecide count={decideCount} onDecide={onDecide} />}
         <button type="button" className="shell-v2-rail-gear" aria-label="Settings" title="Settings" onClick={onSettings}>⚙</button>
       </> : <div className="shell-v2-rail-utilities" role="group" aria-label="Cockpit utilities">
         {onNewProject && <button type="button" className="shell-v2-rail-new-project" title="New project"

@@ -77,7 +77,7 @@ import { PhonePairSheet } from "./PhonePairSheet";
 import { PhoneBugPill } from "./PhoneBugSheet";
 import { TesterCockpit } from "./TesterCockpit";
 import { FocusRail } from "./FocusRail";
-import { topNeedsYouId } from "./needsYouTop";
+import { openDecideAt } from "./decideLink";
 import { nowTickValue, useNowTick } from "./useNowTick";
 import { BoringInbox, type NeedsYouRow } from "./BoringInbox";
 import { attentionItems, needsYouCount, needsYouTotal } from "./attentionItems";
@@ -1412,15 +1412,10 @@ function onShortcut(e: KeyboardEvent) {
 }
 
 function openTopNeedsYou() {
-  // Row 0 of the SAME list that renders boring-needs-you-count (R6-2), in Normal and in the Psycho sidebar spine; empty = no-op.
-  const id = topNeedsYouId(filterAwakeViews(derived().views, getFolders()), nowTickValue()); // R11-1: asleep projects are not in the visible Needs-you list
-  if (!id) return;
   closeBlueprint("replace");
   closeDarkroom("replace");
   closeStorybook("replace"); // a Storybook takeover must not swallow the jump
-  // Normal mode opens it like a Needs-you click (keeps ?agent= in step); otherwise the plain open.
-  const handled = !window.dispatchEvent(new CustomEvent("vs:boring-open-agent", { detail: { agentId: id }, cancelable: true }));
-  if (!handled) openAgent(id);
+  openDecideAt();
 }
 
 const LICENSES_FALLBACK =

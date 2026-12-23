@@ -1,9 +1,10 @@
-import { DirectionQueueSummary, ShellV2DirectionQueue, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
+import { useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
+import { OPEN_DECIDE_EVENT } from "./decideLink";
 import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { AnswerNoticeDock, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh } from "./BoringDecisionDesk";
+import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
@@ -223,9 +224,17 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const teamName = (id: string) => views.find((v) => v.team.id === id)?.team.name ?? id;
   const [vibe] = usePref("app.vibe");
   const shellV2 = vibe === "boring" && readShell() === "v2";
-  const [utilityTab, setUtilityTab] = useState<"Try" | "Direction" | "Projects" | null>(null)
+  const [utilityTab, setUtilityTab] = useState<"Try" | "Projects" | null>(null);
   const attention = useCockpitAttention(views, shellV2);
   const direction = useDirectionQueue(view, attention);
+  useEffect(() => {
+    const onOpenDecide = () => {
+      setUtilityTab(null);
+      setSurface("decide");
+    };
+    window.addEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
+    return () => window.removeEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
+  }, []);
   const [attentionAgentId, setAttentionAgentId] = useState<string>();
   const attentionAgent = view?.members.find(({ agent }) => agent.id === attentionAgentId)?.agent;
   const [undoHost, setUndoHost] = useState<HTMLDivElement | null>(null);
@@ -302,7 +311,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const controllerLane = view?.team.lanes?.find(lane => lane.id === controllerLaneId && !lane.dynamic);
   // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
   const activeTab = (shellV2 && utilityTab) || (shown === "decide" ? "Needs" : "Chat");
-  const tabKey = activeTab === "Direction" ? "needs" : activeTab.toLowerCase();
+  const tabKey = activeTab.toLowerCase();
   // idea-3109 r12 H1: same Lead default as desktop (Opus -> Sol -> Neon); the Buddy provider preference never steers the Overlord.
   const canStartOverlord = !!view && !!overlordProfile(view, profilesState);
   const restartState = host?.restartRequest?.state ?? null;
@@ -648,29 +657,16 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
               disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
           } : null}>
             <div key="decide" style={{ display: activeTab === "Needs" ? "flex" : "none", flexDirection: "column" }}>
-              {shellV2 && !attention.canDecide
+              {shellV2 ? (!attention.canDecide
                 ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
-                : <PhoneOwnerActions slideConfirm={vibe === "boring"} showAllDecisions={shellV2}
-                    decisions={shellV2 ? attention.items : undefined} views={views} onWaiverAvailability={setHasWaivers}
-                    teamIds={teamIds} nameOf={teamName}
-                    queueSummary={shellV2 && attention.queueOnly.size > 0 ? <DirectionQueueSummary counts={attention.queueOnly}
-                      projectId={view?.team.id} onOpen={id => {
-                        if (id !== view?.team.id) onSquad(id);
-                        setAttentionAgentId(undefined);
-                        setUtilityTab("Direction");
-                      }} /> : undefined} />}
+                : <BoringDecisionDesk views={views} scope={direction.scope} now={attention.now} slideConfirm={vibe === "boring"} />)
+                : <PhoneOwnerActions slideConfirm={vibe === "boring"} showAllDecisions={false}
+                    views={views} onWaiverAvailability={setHasWaivers}
+                    teamIds={teamIds} nameOf={teamName} />}
             </div>
             {shellV2 && <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>{body}</div>}
             {!shellV2 && shown !== "decide" && body}
           </PhoneProposalApprovalContext.Provider>
-          {shellV2 && activeTab === "Direction" && (
-            direction.canDecide && attentionAgent
-              ? <><button type="button" className="btn" onClick={() => setAttentionAgentId(undefined)}>Back</button>
-                  <AgentDrawer key={attentionAgent.id} agent={attentionAgent} chatOnly phoneChat onClose={() => setAttentionAgentId(undefined)} /></>
-              : <section className="shell-v2-direction-body" aria-label="Chat-only items">
-                  <ShellV2DirectionQueue key={view?.team.id} queue={direction} onOpen={row => setAttentionAgentId(row.item.agent.id)} />
-                </section>
-          )}
           {shellV2 && activeTab === "Try" && <ShellV2PhoneTry key={view?.team.id} project={view?.team.id} />}
           {shellV2 && activeTab === "Projects" && <ShellV2PhoneProjects views={orderViews(views)} current={view?.team.id} counts={attention.counts}
             onOpen={id => { onSquad(id); pick("overlord"); }} />}
@@ -680,7 +676,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
       <AnswerNoticeDock />
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
-        <ShellV2PhoneTabs active={activeTab === "Direction" ? "Needs" : activeTab} onPick={pickShellTab} needsCount={attention.total} />
+        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} needsCount={attention.total} />
       </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}
