@@ -2519,9 +2519,16 @@ export function BoringDecisionDesk({
   const [targetedAskId, setTargetedAskId] = useState<string | null>(null);
   const [askGoneNotice, setAskGoneNotice] = useState(false);
   const handledTargetSeq = useRef(0);
+  const targetSettleRef = useRef<{ seq: number; stop: () => void } | null>(null);
+  useEffect(() => () => {
+    targetSettleRef.current?.stop();
+    targetSettleRef.current = null;
+  }, []);
   useEffect(() => {
     if (!isOneDecide) return;
     if (!decideTarget.askId) {
+      targetSettleRef.current?.stop();
+      targetSettleRef.current = null;
       setTargetedAskId(null);
       setAskGoneNotice(false);
       return;
@@ -2541,8 +2548,53 @@ export function BoringDecisionDesk({
       }
       if (handledTargetSeq.current !== decideTarget.seq) {
         handledTargetSeq.current = decideTarget.seq;
-        el.scrollIntoView?.({ block: "center", behavior: "smooth" });
+        targetSettleRef.current?.stop();
+        const desk = el.closest<HTMLElement>(".boring-decision-desk") ?? el.parentElement;
+        const align = () => {
+          if (!el.isConnected) return;
+          const rect = el.getBoundingClientRect();
+          let scroller = el.parentElement;
+          while (scroller && scroller !== document.documentElement) {
+            const cs = getComputedStyle(scroller);
+            if (/(auto|scroll)/.test(cs.overflowY) && scroller.scrollHeight > scroller.clientHeight + 2) break;
+            scroller = scroller.parentElement;
+          }
+          const sRect = scroller && scroller !== document.documentElement
+            ? scroller.getBoundingClientRect()
+            : { top: 0, bottom: window.innerHeight, height: window.innerHeight };
+          const fits = rect.height <= sRect.height;
+          if (rect.top < sRect.top || rect.bottom > sRect.bottom) {
+            el.scrollIntoView?.({ block: fits ? "center" : "start", behavior: "auto" });
+          }
+          if (document.activeElement !== el && (!document.activeElement || document.activeElement === document.body)) {
+            el.focus?.({ preventScroll: true });
+          }
+        };
+        el.scrollIntoView?.({ block: "center", behavior: "auto" });
         el.focus?.({ preventScroll: true });
+        let stopped = false;
+        let rafId = 0;
+        const scheduleAlign = () => {
+          if (stopped) return;
+          if (rafId) cancelAnimationFrame(rafId);
+          rafId = requestAnimationFrame(() => { rafId = 0; align(); });
+        };
+        const ro = typeof ResizeObserver === "function" && desk ? new ResizeObserver(scheduleAlign) : null;
+        if (ro && desk) ro.observe(desk);
+        const timer = window.setTimeout(() => stop(), 1500);
+        const onUser = () => stop();
+        const events = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+        for (const ev of events) window.addEventListener(ev, onUser, { passive: true, capture: true });
+        const stop = () => {
+          if (stopped) return;
+          stopped = true;
+          if (rafId) cancelAnimationFrame(rafId);
+          window.clearTimeout(timer);
+          ro?.disconnect();
+          for (const ev of events) window.removeEventListener(ev, onUser, { capture: true });
+          if (targetSettleRef.current?.seq === decideTarget.seq) targetSettleRef.current = null;
+        };
+        targetSettleRef.current = { seq: decideTarget.seq, stop };
       }
       setTargetedAskId(el.dataset.askId ?? resolvedId);
       setAskGoneNotice(false);
