@@ -176,3 +176,49 @@ test("idea-3367: a browser crash or disconnect frees the slot (context/server cl
     for (const [k, v] of [["VS_BROWSER_SLOTS_DIR", prev.d], ["VS_BROWSER_SLOTS", prev.n]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
 });
+
+test("idea-3501: queued session passes when slot wait exceeds workTimeoutMs, and slot-wait cap fails with clear error", async () => {
+  const { withBrowserSession } = await import("../scripts/ui-overlap/env.mjs");
+  const dir = mk();
+  const prev = { d: process.env.VS_BROWSER_SLOTS_DIR, n: process.env.VS_BROWSER_SLOTS };
+  process.env.VS_BROWSER_SLOTS_DIR = dir; process.env.VS_BROWSER_SLOTS = "1";
+  try {
+    const fakeBrowser = { on() {}, close: async () => {}, process: () => null, contexts: () => [] };
+    const chromium = { name() { return "chromium"; }, launch: async () => fakeBrowser };
+    const base = { exe: "/bin/true", ensure: async () => {}, serve: null, stepTimeoutMs: 5_000, launchTimeoutMs: 5_000, closeTimeoutMs: 2_000 };
+
+    // Fake slot holder keeps the only slot busy for 450ms (> workTimeoutMs of 250ms), then releases it.
+    const holder = await acquireBrowserSlot({ env: { VS_BROWSER_SLOTS_DIR: dir, VS_BROWSER_SLOTS: "1" } });
+    assert.equal(holder.slot, 0);
+    setTimeout(() => holder.release(), 450);
+
+    let ran = false;
+    await withBrowserSession({ ...base, chromium, workTimeoutMs: 250, slotWaitMs: 5_000 }, async () => {
+      await new Promise((r) => setTimeout(r, 50));
+      ran = true;
+    });
+    assert.equal(ran, true, "queued session completes when work fits workTimeoutMs even though slot wait exceeded it");
+
+    // Work that genuinely exceeds workTimeoutMs still times out after the slot is held.
+    await assert.rejects(
+      withBrowserSession({ ...base, chromium, workTimeoutMs: 100, slotWaitMs: 5_000 }, async () => {
+        await new Promise((r) => setTimeout(r, 400));
+      }),
+      /browser session timed out after 100ms/,
+    );
+
+    // A dead/stuck holder that outlasts slotWaitMs fails with a clear slot-wait timeout error.
+    const stuck = await acquireBrowserSlot({ env: { VS_BROWSER_SLOTS_DIR: dir, VS_BROWSER_SLOTS: "1" } });
+    try {
+      await assert.rejects(
+        withBrowserSession({ ...base, chromium, workTimeoutMs: 5_000, slotWaitMs: 200 }, async () => {}),
+        /Timed out waiting for a browser slot after \d+ms \(limit 200ms\)/,
+      );
+    } finally {
+      stuck.release();
+    }
+    assert.deepEqual(fs.readdirSync(dir), [], "all slots released");
+  } finally {
+    for (const [k, v] of [["VS_BROWSER_SLOTS_DIR", prev.d], ["VS_BROWSER_SLOTS", prev.n]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
