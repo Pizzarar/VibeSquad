@@ -662,12 +662,21 @@ function storyLineSpeakerKey(e: SbEntity): string {
 }
 
 const CAST_MASCOT_ROLES = ["coordinator", "implementer", "reviewer", "art-spatial", "side-chores", "ui-designer"] as const;
-function castPortrait(key: string, lightTheme: boolean): string {
-  const k = key.trim().toLowerCase();
-  let h = 0;
-  for (let i = 0; i < k.length; i++) h = ((h * 31) + k.charCodeAt(i)) >>> 0;
-  const role = CAST_MASCOT_ROLES[h % CAST_MASCOT_ROLES.length];
-  return `/ui/shell-v2/mascot-${role}-${lightTheme ? "light" : "dark"}.png`;
+/** One portrait per cast member, picked from the name; nobody shares one until every portrait is taken. */
+export function castPortraitRoles(cast: readonly StoryMapCast[]): Map<string, string> {
+  const roles = new Map<string, string>();
+  let used = new Set<string>();
+  for (const { key } of cast) {
+    const k = key.trim().toLowerCase();
+    let h = 0;
+    for (let i = 0; i < k.length; i++) h = ((h * 31) + k.charCodeAt(i)) >>> 0;
+    if (used.size === CAST_MASCOT_ROLES.length) used = new Set();
+    let at = h % CAST_MASCOT_ROLES.length;
+    while (used.has(CAST_MASCOT_ROLES[at])) at = (at + 1) % CAST_MASCOT_ROLES.length;
+    used.add(CAST_MASCOT_ROLES[at]);
+    roles.set(key, CAST_MASCOT_ROLES[at]);
+  }
+  return roles;
 }
 
 export type StoryMapLine = {
@@ -753,8 +762,55 @@ export type StoryMapData = {
 
 const SM_NODE_W = 156;
 const SM_NODE_H = 48;
-const SM_COL_STEP = 196;
+const SM_COL_STEP = 186;
+const SM_COL_STEP_MAX = 260;
 const SM_COL_PAD = 12;
+
+/** Longest route from the start to each scene, so every choice reads left to right. Choices that loop back are ignored. */
+function sceneColumns(startId: string, ids: readonly string[], next: (id: string) => string[]): Map<string, number> {
+  const order: string[] = [];
+  const state = new Map<string, "open" | "done">();
+  const back = new Set<string>();
+  for (const root of [startId, ...ids]) {
+    if (state.has(root)) continue;
+    state.set(root, "open");
+    const stack = [{ id: root, todo: next(root) }];
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const to = top.todo.shift();
+      if (to === undefined) {
+        state.set(top.id, "done");
+        order.push(top.id);
+        stack.pop();
+      } else if (state.get(to) === "open") back.add(`${top.id}->${to}`);
+      else if (!state.has(to)) {
+        state.set(to, "open");
+        stack.push({ id: to, todo: next(to) });
+      }
+    }
+  }
+  const col = new Map<string, number>(ids.map(id => [id, id === startId ? 0 : 1]));
+  for (const id of order.reverse()) {
+    for (const to of next(id)) {
+      if (to === startId || back.has(`${id}->${to}`)) continue;
+      col.set(to, Math.max(col.get(to) ?? 1, (col.get(id) ?? 0) + 1));
+    }
+  }
+  return col;
+}
+
+/** Spreads the columns over the room there is; long stories keep the smallest step and scroll. */
+export function spreadStoryMap(map: StoryMapData, available: number): StoryMapData {
+  const maxCol = map.nodes.reduce((max, n) => Math.max(max, n.col), 0);
+  if (maxCol === 0) return map;
+  const room = Math.floor((available - SM_COL_PAD * 2 - SM_NODE_W) / maxCol);
+  const step = Math.max(SM_COL_STEP, Math.min(SM_COL_STEP_MAX, room));
+  return {
+    ...map,
+    nodes: map.nodes.map(n => ({ ...n, x: SM_COL_PAD + n.col * step })),
+    width: SM_COL_PAD * 2 + maxCol * step + SM_NODE_W,
+  };
+}
 
 function layoutNodes(nodes: StoryMapNode[]): { width: number; height: number } {
   const byCol = new Map<number, StoryMapNode[]>();
@@ -788,17 +844,32 @@ function normalizeSpeakerKey(name: string): string {
   return name.trim().toLowerCase().replace(/\s+/g, "_");
 }
 
-function buildEdgePath(from: StoryMapNode, to: StoryMapNode, bottomY: number): string {
+function buildEdgePath(from: StoryMapNode, to: StoryMapNode, nodes: readonly StoryMapNode[], bottomY: number): string {
   const x1 = from.x + SM_NODE_W;
   const y1 = from.y + SM_NODE_H / 2;
   const x2 = to.x;
   const y2 = to.y + SM_NODE_H / 2;
+  if (to.col === from.col + 1) return `M${x1} ${y1}H${x2 - 15}V${y2}H${x2}`;
   if (to.col > from.col) {
-    const midX = to.col - from.col === 1 ? x1 + 20 : x2 - 20;
-    return `M${x1} ${y1}H${midX}V${y2}H${x2}`;
+    // Passing over other columns: take the nearest height where no scene is in the way.
+    const between = nodes.filter(n => n.col > from.col && n.col < to.col);
+    const clear = (y: number) => y >= 4 && y <= bottomY - 4 && between.every(n => y < n.y - 5 || y > n.y + SM_NODE_H + 5);
+    const lane = [y1, y2, ...between.flatMap(n => [n.y - 10, n.y + SM_NODE_H + 10])]
+      .filter(clear)
+      .sort((a, b) => Math.abs(a - y1) + Math.abs(a - y2) - Math.abs(b - y1) - Math.abs(b - y2))[0] ?? y1;
+    return `M${x1} ${y1}H${x1 + 15}V${lane}H${x2 - 15}V${y2}H${x2}`;
   }
   const loopY = Math.min(bottomY - 6, Math.max(from.y, to.y) + SM_NODE_H + 14);
   return `M${x1} ${y1}H${x1 + 14}V${loopY}H${x2 - 14}V${y2}H${x2}`;
+}
+
+/** A never-says finding names who broke character; anything else keeps its check name. */
+function findingTitle(f: SbSnapshot["findings"][number], ent: SbEntity | null | undefined, cast: ReadonlyMap<string, string>): string {
+  if (/never-says/i.test(f.msg)) {
+    const who = [...cast.values()].filter(label => f.msg.includes(label)).sort((a, b) => b.length - a.length)[0];
+    if (who) return `${who} breaks character`;
+  }
+  return ent ? `${checkLabel(f.check)}: ${cleanTodo(ent.display)}` : checkLabel(f.check);
 }
 
 export function buildStoryMap(
@@ -885,19 +956,12 @@ export function buildStoryMap(
     for (const ch of choicesById.values()) for (const c of ch) incoming.add(c.to);
     const startId = explicitStart?.id ?? scenes.find(s => !incoming.has(s.id))?.id ?? scenes[0].id;
 
-    // BFS columns (choices locked by an unset flag are still structurally traced as dashed edges)
-    const colOf = new Map<string, number>();
-    const queue: { id: string; col: number }[] = [{ id: startId, col: 0 }];
-    colOf.set(startId, 0);
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
-      const curChoices = choicesById.get(cur.id) ?? [];
-      for (const c of curChoices) {
-        if (!colOf.has(c.to)) {
-          colOf.set(c.to, Math.min(cur.col + 1, 8));
-          queue.push({ id: c.to, col: Math.min(cur.col + 1, 8) });
-        }
-      }
+    const colOf = sceneColumns(startId, scenes.map(s => s.id), id => (choicesById.get(id) ?? []).map(c => c.to));
+    const isEnding = (s: SbEntity) => s.data?.ending === true || s.data?.type === "ending";
+    // Endings line up at the right edge, as long as nothing leads on from them.
+    const lastCol = Math.max(...colOf.values());
+    for (const s of scenes) {
+      if (s.id !== startId && isEnding(s) && !choicesById.get(s.id)?.length) colOf.set(s.id, lastCol);
     }
     // Recompute true reachability excluding choices whose required flag is never set anywhere
     const trulyReachable = new Set<string>([startId]);
@@ -912,16 +976,6 @@ export function buildStoryMap(
         }
       }
     }
-    // Assign disconnected scenes cleanly after max reachable col
-    let fallbackCol = 1;
-    for (const s of scenes) {
-      if (!colOf.has(s.id)) {
-        const nextCol = scenes.find(x => (choicesById.get(x.id) ?? []).some(c => c.to === s.id));
-        colOf.set(s.id, nextCol && colOf.has(nextCol.id) ? (colOf.get(nextCol.id)! + 1) : fallbackCol);
-        fallbackCol = Math.max(fallbackCol, colOf.get(s.id)!);
-      }
-    }
-
     const nodes: StoryMapNode[] = scenes.map(s => {
       entityToNodeId.set(entityKey(s.kind, s.id), s.id);
       const ch = choicesById.get(s.id) ?? [];
@@ -955,7 +1009,7 @@ export function buildStoryMap(
         }
       }
       const speakers = [...new Set(lines.map(l => l.speakerKey))];
-      const ending = s.data?.ending === true || s.data?.type === "ending";
+      const ending = isEnding(s);
       const unreachable = !trulyReachable.has(s.id);
       const deadEnd = !ending && ch.length === 0;
       const changedLines: StoryMapChangedLine[] = [];
@@ -1067,7 +1121,7 @@ export function buildStoryMap(
       const nodeId = f.entityRef ? (entityToNodeId.get(entityKey(f.entityRef.kind, f.entityRef.id)) ?? null) : null;
       breaks.push({
         id: `f:${i}`,
-        title: ent ? `${checkLabel(f.check)}: ${cleanTodo(ent.display)}` : checkLabel(f.check),
+        title: findingTitle(f, ent, castMap),
         desc: f.msg,
         nodeId,
         entity: ent,
@@ -1228,7 +1282,7 @@ export function buildStoryMap(
     const nodeId = f.entityRef ? (entityToNodeId.get(entityKey(f.entityRef.kind, f.entityRef.id)) ?? null) : null;
     return {
       id: `f:${i}`,
-      title: ent ? `${checkLabel(f.check)}: ${cleanTodo(ent.display)}` : checkLabel(f.check),
+      title: findingTitle(f, ent, castMap),
       desc: f.msg,
       nodeId,
       entity: ent,
@@ -1295,7 +1349,7 @@ function FinalMockStorybookTask({ task, idx, renderChip }: { task: Record<string
 }
 
 function FinalMockStorybookMap({
-  map,
+  map: baseMap,
   idx,
   lightTheme,
   path,
@@ -1331,6 +1385,22 @@ function FinalMockStorybookMap({
   onOpenReview: (e: SbEntity) => void;
   renderChip: ChipRenderer;
 }) {
+  const [mapEl, setMapEl] = useState<HTMLDivElement | null>(null);
+  const [room, setRoom] = useState(0);
+  useLayoutEffect(() => {
+    if (!mapEl) return;
+    const measure = () => {
+      const cs = getComputedStyle(mapEl);
+      setRoom(mapEl.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(mapEl);
+    return () => observer.disconnect();
+  }, [mapEl]);
+  const map = useMemo(() => spreadStoryMap(baseMap, room), [baseMap, room]);
+  const portraits = useMemo(() => castPortraitRoles(map.cast), [map.cast]);
+  const portrait = (key: string) => `/ui/shell-v2/mascot-${portraits.get(key) ?? CAST_MASCOT_ROLES[0]}-${lightTheme ? "light" : "dark"}.png`;
   const nodeById = useMemo(() => new Map(map.nodes.map(n => [n.id, n])), [map.nodes]);
   const selectedId = path[path.length - 1] ?? map.startId;
   const selected = selectedId ? (nodeById.get(selectedId) ?? map.nodes[0] ?? null) : null;
@@ -1399,7 +1469,7 @@ function FinalMockStorybookMap({
                 onClick={() => setFollowKey(on ? null : person.key)}
               >
                 <img
-                  src={castPortrait(person.key, lightTheme)}
+                  src={portrait(person.key)}
                   alt=""
                   width={32}
                   height={32}
@@ -1413,7 +1483,7 @@ function FinalMockStorybookMap({
       )}
 
       {/* Horizontal node-edge story map */}
-      <div className="sb-mock-map" aria-label="Story map" data-testid="sb-mock-map">
+      <div ref={setMapEl} className="sb-mock-map" aria-label="Story map" data-testid="sb-mock-map">
         <div
           className="sb-mock-map-inner"
           style={{ width: `${map.width}px`, height: `${map.height}px` }}
@@ -1439,7 +1509,7 @@ function FinalMockStorybookMap({
               return (
                 <path
                   key={edge.id}
-                  d={buildEdgePath(from, to, map.height)}
+                  d={buildEdgePath(from, to, map.nodes, map.height)}
                   className="sb-mock-edge"
                   data-tone={tone}
                   strokeDasharray={edge.dashed ? "6 5" : undefined}
@@ -1506,7 +1576,7 @@ function FinalMockStorybookMap({
             ) : selected.lines.map(line => (
               <div key={line.id} className="sb-mock-line" data-testid="sb-mock-line">
                 <img
-                  src={castPortrait(line.speakerKey, lightTheme)}
+                  src={portrait(line.speakerKey)}
                   alt=""
                   width={48}
                   height={48}
