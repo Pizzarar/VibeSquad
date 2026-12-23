@@ -68,13 +68,13 @@ export function writePlain(on: boolean) {
 type Amounts = { units?: number; tokens?: number; usd?: number; minutes?: number };
 type Limit = { maxUsd?: number; maxTokens?: number } | null;
 /** `ts` is written by the server on each dispatch attempt (server/studio-scheduler.mjs): when it was dispatched, not when work began. */
-export type DispatchAttempt = { profile?: string; agentId?: string; outcome?: string; ts?: string };
+export type DispatchAttempt = { profile?: string; agentId?: string; outcome?: string; ts?: string; family?: string | null };
 type AgentSpend = { agent: string; usd: number };
 
 export type SchedulerWork = {
   workId: string; project: string; lane: string; state: string; kind?: string;
   waveNumber?: number; dispatch?: { attempts?: DispatchAttempt[] };
-  writerProvenance?: { sha?: string }[];
+  writerProvenance?: { sha?: string; family?: string | null }[];
   promiseRef?: string | null; nextAction?: string | null; spend?: Amounts; spendingLimit?: Limit;
   /** Free text, often empty. Set when work is blocked. */
   blockReason?: string | null; updatedAt?: string; publish?: { finishedAt?: string } | null;

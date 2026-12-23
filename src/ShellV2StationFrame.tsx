@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { useRunnerLink, useStationSchedulerFresh } from "./WorkingSignal";
-import { bustUrl } from "./boringBusts";
 import { DEMO } from "./demoFlag";
 import { getDraft } from "./drafts";
 import { foldTarget, useFoldReady } from "./oneChatFoldReady";
@@ -10,6 +9,8 @@ import { oneChatOnScreen } from "./paletteOneChat";
 import { isLive, pinsForSquad } from "./pins";
 import { getPaseoState, sendMessage } from "./paseo";
 import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
+import { MascotBadge } from "./ShellV2Weird";
+import { mascotRoleFor } from "./shellV2WeirdAssets";
 import { skyZonesFor } from "./skyZonesLogic";
 import type { StationTab } from "./stations/catalog";
 import { StationConceptCard } from "./stations/StationConceptCard";
@@ -57,6 +58,9 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   const unavailable = sending || !canSend;
   const member = tab.role === "overlord" ? overlord : tab.role === "riffbot" ? zones.riffbot.member
     : lanes.find(lane => lane.id === tab.id)?.agent;
+  const mascot = mascotRoleFor(tab.role);
+  // A lead station stands for every lane lead: "+N" counts the other live lanes, and only while the link confirms them.
+  const moreLanes = tab.role === "lead" && link === "up" ? Math.max(0, lanes.length - 1) : 0;
   const agentName = member && ("agent" in member ? member.agent.title : member.title);
 
   // The One Chat box shows about six lines: the ask goes first, and "Looking at" only when it says more than "Station".
@@ -111,7 +115,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   return (
     <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" data-looking-at={lookingAt} aria-labelledby={`station-tab-${tab.id}`}>
       <header className="shell-v2-station-header">
-        <img src={bustUrl(tab.role)} alt="" width={24} height={24} title={agentName || undefined} />
+        {mascot && <MascotBadge role={mascot} more={moreLanes} moreLabel={`${moreLanes} more live ${moreLanes === 1 ? "lane" : "lanes"}`} />}
         {!hideTitle && <strong>{label}</strong>}
         {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
         {(!Body || (link === "up" && schedulerFresh)) && <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>}

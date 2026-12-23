@@ -8,6 +8,8 @@ import { capsText, type ApplyItem } from "./proposalApplyLogic";
 import { resolveQuickBugsLane } from "./pins";
 import type { WaitingRow } from "./proposalsWaiting";
 import { cockpitTrack, trackMode, parseExploringLaneKey, exploringLaneKey, exploringLanes, EXPLORING_VISIBLE, formatUsd, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
+import { stampFor, type Stamp } from "./shellV2Stamp";
+import { StampRow } from "./ShellV2Weird";
 import { StationConceptCard } from "./stations/StationConceptCard";
 import { countsAsNeedsYou, isHiddenLane, isHubLane, UNASSIGNED, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
@@ -84,7 +86,7 @@ function Segments({ slot, expanded = false }: { slot: Exclude<CockpitSlot, Propo
   </span>;
 }
 
-function SlotDetail({ slot, onApprove, openLane }: { slot: CockpitSlot; onApprove: (slot: ProposedSlot) => void; openLane?: () => void }) {
+function SlotDetail({ slot, stamp, onApprove, openLane }: { slot: CockpitSlot; stamp: Stamp | null; onApprove: (slot: ProposedSlot) => void; openLane?: () => void }) {
   if (slot.state === "proposed") {
     return <div className="shell-v2-slot-detail">
       <p>{capsText(slot.row.proposal.promise).join(" · ") || "Spending limits unavailable"}</p>
@@ -104,10 +106,11 @@ function SlotDetail({ slot, onApprove, openLane }: { slot: CockpitSlot; onApprov
   }[slot.state];
   return <div className="shell-v2-slot-detail">
     {slot.state === "active" && <Segments slot={slot} expanded />}
+    {stamp && <StampRow stamp={stamp} text={stamp === "HELD" ? detail : undefined} />}
     {slot.now.length ? slot.now.map(row => <div className="shell-v2-agent-now" key={row.agent}>
       <AgentMark agent={row.agent} /><b>{row.agent}</b><span>{row.text}</span>
     </div>)
-      : <p>{detail}</p>}
+      : stamp !== "HELD" && <p>{detail}</p>}
     {openLane && <a className="shell-v2-open-lane" data-testid="shell-v2-slot-open" href={`?team=${encodeURIComponent(slot.work.project)}&lane=${encodeURIComponent(slot.work.lane)}`}
       onClick={event => { event.preventDefault(); openLane(); }}>Open lane</a>}
   </div>;
@@ -392,7 +395,7 @@ export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, wor
                     <Segments slot={slot} />
                   </>}
             </button>
-            {expanded && <SlotDetail slot={slot} onApprove={setApproval}
+            {expanded && <SlotDetail slot={slot} stamp={gate.known && slot.state !== "proposed" ? stampFor(slot.work, feed.status?.promises) : null} onApprove={setApproval}
               openLane={slot.state !== "proposed" && onOpenLane && (!canOpenLane || canOpenLane(projectId, laneId)) ? () => onOpenLane(projectId, laneId) : undefined} />}
           </li>
           {track.kickoffAfter === slot.key && <li className="shell-v2-kickoff">{kickoffLabel}</li>}

@@ -55,9 +55,14 @@ html[data-vibe="boring"] [data-weird-slot="chrome"][data-active][data-state="nee
 
 /* Stamps 72x20, 1x only. */
 html[data-vibe="boring"] [data-weird-slot="stamp"] { background-position: center; }
-html[data-vibe="boring"] [data-weird-slot="stamp"][data-stamp="promised"] { background-image: var(--w-stamp-promised); }
-html[data-vibe="boring"] [data-weird-slot="stamp"][data-stamp="held"] { background-image: var(--w-stamp-held); }
-html[data-vibe="boring"] [data-weird-slot="stamp"][data-stamp="cross-checked"] { background-image: var(--w-stamp-cross-checked); }
+html[data-vibe="boring"] [data-weird-slot="stamp"][data-stamp="promised" i] { background-image: var(--w-stamp-promised); }
+html[data-vibe="boring"] [data-weird-slot="stamp"][data-stamp="held" i] { background-image: var(--w-stamp-held); }
+html[data-vibe="boring"] [data-weird-slot="stamp"][data-stamp="cross-checked" i] { background-image: var(--w-stamp-cross-checked); }
+
+/* In a row the stamp is in flow beside its words, never the corner overlay from boringShellV2.css. */
+html[data-vibe="boring"] .shell-v2-stamp-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+html[data-vibe="boring"] .shell-v2-stamp-row .shell-v2-slot-stamp { position: static; display: block; flex: none; }
+html[data-vibe="boring"] .shell-v2-stamp-text { min-width: 0; color: var(--text-1); }
 
 /* Vignettes: 80x60 art shown at 160x120 (2x via the @2x file). */
 html[data-vibe="boring"] [data-weird-slot="vignette"] { background-size: 160px 120px; background-position: center bottom; background-image: var(--w-vignette-door); }
@@ -69,13 +74,13 @@ html[data-vibe="boring"] .shell-v2-statbar > i { display: block; height: 100%; b
 html[data-vibe="boring"] .shell-v2-statbar[data-warm] > i { background-image: var(--w-statbar-warm); }
 
 /* Mascot: both modes rendered, the active theme shown. */
-html[data-vibe="boring"] .shell-v2-slot-mascot { position: relative; }
+html[data-vibe="boring"] .shell-v2-slot-mascot { position: relative; display: block; flex: none; overflow: hidden; }
 html[data-vibe="boring"] .shell-v2-mascot-mode { position: absolute; inset: 0; display: none; }
 html[data-vibe="boring"]:not([data-theme="light"]) .shell-v2-mascot-mode[data-mode="dark"],
 html[data-vibe="boring"][data-theme="light"] .shell-v2-mascot-mode[data-mode="light"] { display: block; }
 html[data-vibe="boring"] .shell-v2-weird-img { position: absolute; inset: 0; width: 40px; height: 40px; max-width: none; image-rendering: pixelated; pointer-events: none; }
 html[data-vibe="boring"] .shell-v2-mascot-overlay { inset: auto; }
-html[data-vibe="boring"] .shell-v2-slot-mascot-more-text { color: var(--text-2, var(--text-1)); display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; box-sizing: border-box; }
+html[data-vibe="boring"] .shell-v2-slot-mascot-more-text { color: var(--text-1); display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; box-sizing: border-box; }
 
 /* Plain toggle pressed = on: inverted colours (no opacity, no size change). */
 html[data-vibe="boring"] .shell-v2-plain-toggle[aria-pressed="true"] { background: #f5e6ef; color: #1a1020; border-color: #f5e6ef; }
