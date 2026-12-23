@@ -2,6 +2,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { DECISION_REF_PREFIX, deliveryLogSummary } from "../server/decisions.mjs";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -92,7 +93,10 @@ async function openMockPage(t, { items = [], agents = [], work = [], proposals =
         ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
         ["**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
         ["**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } })],
-        [/\/__vibesquad\/log(?:\?|$)/, (r) => r.fulfill({ json: state.log })],
+        [/\/__vibesquad\/log(?:\?|$)/, (r) => {
+          const team = new URL(r.request().url()).searchParams.get("team");
+          return r.fulfill({ json: state.log.filter((e) => !e._team || e._team === team).map(({ _team, ...rest }) => rest) });
+        }],
         [/\/__vibesquad\/inbox(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, cards: [] } })],
         ["**/__vibesquad/scheduler/status*", (r) => r.fulfill({ json: { ok: true, projects: { alpha: { currentWave: 1, kickoffCount: 0, held: false }, beta: { currentWave: 1, kickoffCount: 0, held: false } }, work } })],
         ["**/__vibesquad/proposals/find*", (r) => {
@@ -116,12 +120,13 @@ async function openMockPage(t, { items = [], agents = [], work = [], proposals =
             state.items = state.items.filter((i) => i.id !== a.id);
             if (item) {
               state.log.push({
+                _team: item.squad,
                 ts: new Date().toISOString(),
                 agent: "Aub",
                 lane: item.lane,
                 type: "you",
-                text: `Decision Desk: option ${(a.altIndex ?? 0) + 1} ${JSON.stringify(item.alts?.[a.altIndex ?? 0] ?? "ok")} → lead-${item.squad} re ${JSON.stringify(item.ask)}`,
-                refs: [`decision:${item.id}`],
+                text: deliveryLogSummary(item, a, { deliveredTo: `lead-${item.squad}`, via: "asker" }),
+                refs: [`${DECISION_REF_PREFIX}${item.id}`],
               });
             }
           }
@@ -191,8 +196,8 @@ test("F1: phone Open chat opens the worker chat with permission prompt, deep lin
 
 test("F2: answered ask appears under Done recently as ask → choice, plain owner messages excluded, no nested closed fold", { skip, timeout: 120_000 }, async (t) => {
   const initialLog = [
-    { ts: new Date(Date.now() - 120_000).toISOString(), agent: "Aub", lane: "main", type: "you", text: "Just a normal owner message" },
-    { ts: new Date(Date.now() - 110_000).toISOString(), agent: "Aub", lane: "main", type: "you", text: "Idea note", refs: ["idea-42"] },
+    { _team: "alpha", ts: new Date(Date.now() - 120_000).toISOString(), agent: "Aub", lane: "main", type: "you", text: "Just a normal owner message" },
+    { _team: "alpha", ts: new Date(Date.now() - 110_000).toISOString(), agent: "Aub", lane: "main", type: "you", text: "Idea note", refs: ["idea-42"] },
   ];
   await openMockPage(t, { items: [ask("a1", "alpha")], agents: [lead("alpha")], log: initialLog }, async (page) => {
     await page.getByTestId("boring-decision-alt-a1-0").click();
@@ -274,8 +279,19 @@ test("F4: Waiting in chat and Blocked work cap at 5 rows with Show N more, and B
     assert.equal(await page.locator('[data-row-type="blocked"]').count(), 8);
   });
 
-  // Build jump to hidden Waiting row (#7 -> newest) auto-expands the list.
-  await openMockPage(t, { items: [ask("a1", "alpha")], agents, work, path: "/?riff=1&calm=1&team=alpha" }, async (page) => {
+  // Build jump to hidden Waiting row (#7 -> newest in alpha while 7 older sit in beta) auto-expands the list.
+  const jumpWaitAgents = [
+    lead("alpha"),
+    ...Array.from({ length: 7 }, (_, i) => worker(`rn-w${i}`, "beta", "build", `Worker wait ${i}`, {
+      title: `Build · wait ${i}`,
+      updatedAt: new Date(now - (10 - i) * 60_000).toISOString(),
+    })),
+    worker("rn-w7", "alpha", "main", "Worker wait 7", {
+      title: "Main · wait 7",
+      updatedAt: new Date(now - 60_000).toISOString(),
+    }),
+  ];
+  await openMockPage(t, { items: [ask("a1", "alpha")], agents: jumpWaitAgents, work: [], path: "/?riff=1&calm=1&team=alpha" }, async (page) => {
     const workerTile = page.getByTestId("shell-v2-build-node-gated").filter({ hasText: "Worker wait 7" }).locator("button");
     await workerTile.waitFor({ timeout: 10_000 });
     await workerTile.click();
@@ -284,8 +300,28 @@ test("F4: Waiting in chat and Blocked work cap at 5 rows with Show N more, and B
     assert.equal(await row.getAttribute("data-targeted"), "true", "hidden waiting row is expanded and targeted");
   });
 
-  // Build jump to hidden Blocked row (#7) auto-expands the list.
-  await openMockPage(t, { items: [ask("a1", "alpha")], agents, work, path: "/?riff=1&calm=1&team=alpha" }, async (page) => {
+  // Build jump to hidden Blocked row (#7 in alpha after 7 blocked items in beta) auto-expands the list.
+  const jumpBlockedWork = [
+    ...Array.from({ length: 7 }, (_, i) => ({
+      workId: `w-blk-${i}`,
+      project: "beta",
+      lane: "build",
+      wave: 1,
+      state: "blocked",
+      nextAction: `Blocked item ${i}`,
+      promiseRef: `proposal:pb-${i}`,
+    })),
+    {
+      workId: "w-blk-7",
+      project: "alpha",
+      lane: "main",
+      wave: 1,
+      state: "blocked",
+      nextAction: "Blocked item 7",
+      promiseRef: "proposal:pb-7",
+    },
+  ];
+  await openMockPage(t, { items: [ask("a1", "alpha")], agents: [lead("alpha")], work: jumpBlockedWork, path: "/?riff=1&calm=1&team=alpha" }, async (page) => {
     const blkTile = page.getByTestId("shell-v2-build-node-gated").filter({ hasText: "Blocked item 7" }).locator("button");
     await blkTile.waitFor({ timeout: 10_000 });
     await blkTile.click();
