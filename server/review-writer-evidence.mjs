@@ -727,8 +727,8 @@ export async function isCleanMerge(cwd, sha, git = defaultGit) {
 /**
  * idea-3572: returns `{ matched, dropped }` pairs for a two-parent merge `sha` where `tree(sha) === tree(matched)`.
  * Returns [] for non-merges, octopus merges, real resolutions, edited merges, bad ids or any git error (fail closed).
- * Callers must check (2) `matched` is not an ancestor of `review.base` and (3) no commit in `dropped ^matched` is
- * reachable from `review.base` before skipping `sha`.
+ * Callers must check (2') `matched` is in the scanned commit set built from `review.range` and (3') no commit in
+ * `dropped ^matched` is reachable from any ref excluded by `review.range` before skipping `sha`.
  */
 export async function noopMergePairs(cwd, sha, git = defaultGit) {
   if (!OID_RE.test(String(sha))) return [];

@@ -578,3 +578,127 @@ test("idea-3572 r3 (Desk7 shape): A off old master, D off old master (neither re
     assert.deepEqual(await promiseWriters(tip2, labels, review, agents), ["claude", "gemini"]);
   }),
 );
+
+test("idea-3572 (cc-probe2): criss-cross range excludes second base b2; M = -s ours (b2, d) refuses",
+  withRepo(async ({ dir, repo, root }) => {
+    const r0 = root;
+    // b1: mainline commit 1 with extra history so |b1..tip| < |b2..tip| and nearestFork picks review.base = b1.
+    const b1Wt = join(dir, "worktrees", "cc-b1");
+    git(repo, ["worktree", "add", "-q", "-b", "cc-b1", b1Wt, r0]);
+    commitFile(b1Wt, "x1.txt", "x1\n", T0 - 9 * MIN);
+    commitFile(b1Wt, "x2.txt", "x2\n", T0 - 8 * MIN - 30 * 1000);
+    const b1 = commitFile(b1Wt, "b1.txt", "b1\n", T0 - 8 * MIN);
+
+    // b2: mainline commit 2 (touches a different file, independent of b1)
+    const b2Wt = join(dir, "worktrees", "cc-b2");
+    git(repo, ["worktree", "add", "-q", "-b", "cc-b2", b2Wt, r0]);
+    const b2 = commitFile(b2Wt, "b2.txt", "b2\n", T0 - 7 * MIN);
+
+    // origin/master merges both b1 and b2 cleanly, so both are ancestors of main (and excluded by --not main).
+    const mainWt = join(dir, "worktrees", "cc-main");
+    git(repo, ["worktree", "add", "-q", "-b", "cc-main", mainWt, b1]);
+    git(mainWt, ["merge", "-q", "--no-ff", "--no-edit", b2], T0 - 6 * MIN);
+    const mainTip = git(mainWt, ["rev-parse", "HEAD"]);
+    git(repo, ["update-ref", "refs/remotes/origin/master", mainTip]);
+
+    // d: side commit off r0 (NOT descending from b1).
+    const side = join(dir, "worktrees", "cc-d");
+    git(repo, ["worktree", "add", "-q", "-b", "cc-d", side, r0]);
+    const d = commitFile(side, "d.txt", "d\n", T0);
+
+    // M: -s ours on b2 merging d -> tree(M) == tree(b2), where b2 is NOT in review.range ([tip, --not, mainTip]).
+    // M has no writer run covering its timestamp.
+    git(repo, ["checkout", "-q", "-B", UNIT, b2]);
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", "cc-d"], T0 + 3 * 60 * MIN);
+    const m = git(repo, ["rev-parse", "HEAD"]);
+    assert.equal(await isCleanMerge(repo, m), false);
+    assert.equal(await isNoopMerge(repo, m), true);
+
+    // Merge b1 into UNIT cleanly so tip contains both b1 and b2 (criss-cross: merge-base --all == {b1, b2}).
+    // Add one extra commit on tip touching a Tier A file so review is elevated.
+    git(repo, ["merge", "-q", "--no-ff", "--no-edit", b1], T0 + 4 * 60 * MIN);
+    const extra = commitFile(repo, "test/token-flag-readers-2821.test.mjs", "tier a edit\n", T0 + 4 * 60 * MIN + MIN);
+
+    const bases = git(repo, ["merge-base", "--all", "HEAD", mainTip]).split("\n").filter(Boolean);
+    assert.equal(bases.length, 2);
+    assert.ok(bases.includes(b1) && bases.includes(b2));
+    assert.notEqual(d, b1);
+    assert.notEqual(m, extra);
+
+    const agents = [
+      writerRun("rn-claude-d", "claude", "claude-opus-5-5", side, T0 - MIN, T0 + MIN),
+      writerRun("rn-gemini-tip", "antigravity-cli", "gemini-4-neon", repo, T0 + 4 * 60 * MIN - MIN, T0 + 4 * 60 * MIN + 2 * MIN),
+    ];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.elevated, true);
+    assert.equal(review.base, b1);
+    assert.deepEqual(review.range, [review.tip, "--not", mainTip]);
+    // Verify the exact old (2)+(3) preconditions would have passed (neither b2 nor d is an ancestor of review.base b1).
+    assert.throws(() => git(repo, ["merge-base", "--is-ancestor", b2, b1]));
+    assert.equal(git(repo, ["rev-list", "--count", d, `^${b2}`]), git(repo, ["rev-list", "--count", d, `^${b2}`, `^${b1}`]));
+    await assert.rejects(
+      promiseWriters(repo, labels, review, agents),
+      error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
+        error.message.includes(m.slice(0, 8)),
+    );
+  }),
+);
+
+test("idea-3572 (cc-3prime): criss-cross range excludes second base b2 on dropped side; M = -s ours (A, b2) refuses",
+  withRepo(async ({ dir, repo, root }) => {
+    const r0 = root;
+    const b1Wt = join(dir, "worktrees", "cc3-b1");
+    git(repo, ["worktree", "add", "-q", "-b", "cc3-b1", b1Wt, r0]);
+    commitFile(b1Wt, "x1.txt", "x1\n", T0 - 9 * MIN);
+    commitFile(b1Wt, "x2.txt", "x2\n", T0 - 8 * MIN - 30 * 1000);
+    const b1 = commitFile(b1Wt, "b1.txt", "b1\n", T0 - 8 * MIN);
+
+    const b2Wt = join(dir, "worktrees", "cc3-b2");
+    git(repo, ["worktree", "add", "-q", "-b", "cc3-b2", b2Wt, r0]);
+    const b2 = commitFile(b2Wt, "b2.txt", "b2\n", T0 - 7 * MIN);
+
+    const mainWt = join(dir, "worktrees", "cc3-main");
+    git(repo, ["worktree", "add", "-q", "-b", "cc3-main", mainWt, b1]);
+    git(mainWt, ["merge", "-q", "--no-ff", "--no-edit", b2], T0 - 6 * MIN);
+    const mainTip = git(mainWt, ["rev-parse", "HEAD"]);
+    git(repo, ["update-ref", "refs/remotes/origin/master", mainTip]);
+
+    // A: in-range commit off r0 (NOT in main).
+    git(repo, ["checkout", "-q", "-B", UNIT, r0]);
+    const a = commitFile(repo, "a.txt", "a\n", T0);
+
+    // M: -s ours on A dropping b2 (which IS excluded by --not main).
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", b2], T0 + 3 * 60 * MIN);
+    const m = git(repo, ["rev-parse", "HEAD"]);
+    assert.equal(await isCleanMerge(repo, m), false);
+    assert.equal(await isNoopMerge(repo, m), true);
+
+    // Add b1 cleanly so merge-base --all == {b1, b2} and tip touches a Tier A file.
+    git(repo, ["merge", "-q", "--no-ff", "--no-edit", b1], T0 + 4 * 60 * MIN);
+    commitFile(repo, "test/token-flag-readers-2821.test.mjs", "tier a edit\n", T0 + 4 * 60 * MIN + MIN);
+
+    const bases = git(repo, ["merge-base", "--all", "HEAD", mainTip]).split("\n").filter(Boolean);
+    assert.equal(bases.length, 2);
+    assert.ok(bases.includes(b1) && bases.includes(b2));
+    assert.notEqual(a, b1);
+
+    const agents = [
+      writerRun("rn-claude-a", "claude", "claude-opus-5-5", repo, T0 - MIN, T0 + MIN),
+      writerRun("rn-gemini-tip", "antigravity-cli", "gemini-4-neon", repo, T0 + 4 * 60 * MIN - MIN, T0 + 4 * 60 * MIN + 2 * MIN),
+    ];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.elevated, true);
+    assert.equal(review.base, b1);
+    assert.deepEqual(review.range, [review.tip, "--not", mainTip]);
+    // Old (3) would pass because b2 is not reachable from review.base b1; (3') excludes mainTip so b2 is caught.
+    assert.equal(git(repo, ["rev-list", "--count", b2, `^${a}`]), git(repo, ["rev-list", "--count", b2, `^${a}`, `^${b1}`]));
+    assert.notEqual(git(repo, ["rev-list", "--count", b2, `^${a}`]), git(repo, ["rev-list", "--count", b2, `^${a}`, `^${mainTip}`]));
+    await assert.rejects(
+      promiseWriters(repo, labels, review, agents),
+      error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
+        error.message.includes(m.slice(0, 8)),
+    );
+  }),
+);
