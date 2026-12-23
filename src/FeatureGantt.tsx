@@ -604,6 +604,8 @@ export type FeatureGanttProps = {
   onOpenAgent?: (agentId: string) => void;
   onOpenFeature?: (key: string) => void;
   problems?: readonly string[];
+  /** What the last Ask Overlord press did; null until one is pressed. */
+  askNote?: { text: string; error?: boolean } | null;
   onRetry?: () => void;
 };
 
@@ -622,6 +624,7 @@ export function FeatureGantt({
   onOpenTry,
   onOpenFeature,
   problems,
+  askNote,
   onRetry,
 }: FeatureGanttProps) {
   const [filter, setFilter] = useState<GanttCategory | null>(null);
@@ -931,6 +934,8 @@ export function FeatureGantt({
           {onRetry && <button type="button" className="mock-t" onClick={onRetry}>Retry</button>}
         </div>
       )}
+
+      {askNote && <div className="fg-notice" role={askNote.error ? "alert" : "status"} data-testid="fg-ask-note">{askNote.text}</div>}
 
       {/* 3. KPI filter strip */}
       <div className="fg-kpis" role="group" aria-label="Filter timeline rows">

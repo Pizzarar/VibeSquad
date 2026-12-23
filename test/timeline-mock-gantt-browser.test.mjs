@@ -1201,3 +1201,27 @@ test("hub234 browser: a failed inbox load says so and Retry loads the ideas; the
     assert.equal(await ideas.getByText("Ideas could not load").count(), 0);
   });
 });
+
+test("hub234 browser: asking the Overlord from the Timeline says what happened, or that no Overlord chat is open", { skip, timeout: 90_000 }, async t => {
+  await openFixturePage(t, makeDemoFixture(), { width: 1440, height: 900 }, async ({ page }) => {
+    await page.getByTestId("fg-missing").getByRole("button").first().click();
+    const note = page.getByTestId("fg-ask-note");
+    await note.waitFor({ timeout: 5_000 });
+    assert.equal(await note.getAttribute("role"), "status");
+    assert.equal((await note.innerText()).trim(), "Added to the Overlord chat draft. Nothing was sent.");
+    // A plain Ask Overlord drafts nothing, so the old line must not linger.
+    await page.getByTestId("fg-ask-overlord").click();
+    await note.waitFor({ state: "detached", timeout: 5_000 });
+  });
+
+  const alone = makeDemoFixture();
+  alone.agents = alone.agents.filter(a => a.id !== "rn-overlord");
+  await openFixturePage(t, alone, { width: 1440, height: 900 }, async ({ page }) => {
+    assert.equal(await page.getByTestId("fg-ask-note").count(), 0);
+    await page.getByTestId("fg-ask-overlord").click();
+    const note = page.getByTestId("fg-ask-note");
+    await note.waitFor({ timeout: 5_000 });
+    assert.equal(await note.getAttribute("role"), "alert");
+    assert.equal((await note.innerText()).trim(), "No Overlord chat is open");
+  });
+});

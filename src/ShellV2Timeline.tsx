@@ -730,6 +730,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
     history: scheduler.status?.history ?? null,
   }) : null, [finalMock, scheduler.status, project, pending.rows, view, now, previewHits.hits, unplacedIdeas]);
   const overlord = skyZonesFor(view).overlord.member?.agent;
+  // A "no Overlord" note is out of date as soon as one appears or the project changes.
+  useEffect(() => setAskNote(note => note?.error ? null : note), [overlord?.id]);
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
   const canEdit = role === "owner" && !readOnly;
@@ -938,11 +940,15 @@ export function ShellV2Timeline({ project }: { project: string }) {
       : "";
 
   const askOverlordDirect = (text?: string) => {
-    if (!overlord) return;
+    if (!overlord) {
+      setAskNote({ text: "No Overlord chat is open", error: true });
+      return;
+    }
     if (text && text.trim()) {
       prefillOverlordChat(overlord.id, text);
       setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
     } else {
+      setAskNote(null);
       const el = document.querySelector<HTMLElement>("#shell-v2-overlord-chat textarea, #shell-v2-overlord-chat input, #shell-v2-overlord-chat [contenteditable='true'], #shell-v2-overlord-chat");
       if (el) el.focus();
       else prefillOverlordChat(overlord.id, "");
@@ -980,6 +986,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         onOpenFeature={key => openAgent(featureTabId(key))}
         problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh."].filter((x): x is string => !!x)}
         onRetry={retryAll}
+        askNote={askNote}
       />
       {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
     </section>;
