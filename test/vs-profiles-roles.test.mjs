@@ -123,7 +123,7 @@ test("vs profiles --roles displays the role and tier capability order with exact
   const review = roles.find(r => r.key === "review");
   const preCheck = roles.find(r => r.key === "pre-check");
   assert.equal(implement.tier, "mid");
-  assert.equal(implement.rungs["antigravity-cli"], "gemini-4-hydrogen-medium/medium");
+  assert.equal(implement.rungs["antigravity-cli"], "gemini-helium-high/high");
   assert.equal(implement.rungs.codex, "gpt-6.2-sol/medium");
   assert.deepEqual(implement.capabilities.codex, { rank: 4, scoreSource: modelRowOf("gpt-6.2-sol").scoreSource });
   assert.deepEqual(implement.capabilities.claude, { rank: 3, scoreSource: modelRowOf("claude-sonnet-5-5").scoreSource });

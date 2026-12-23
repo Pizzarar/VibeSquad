@@ -10,7 +10,7 @@ import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork, normWorkKey } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, isAgyClaudeModel, migrateProviderModelId } from "./model-ids.mjs";
-import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, modelRowByKey, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap } from "./provider-registry.mjs";
+import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, modelRowByKey, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap, capBlocksModel } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 import { cachedModelLists } from "./model-advertisements.mjs";
@@ -44,10 +44,9 @@ export function availableSpawnModel(provider, model, effort, advertisedModels = 
 export function availableCheapModel(provider, model, effort, { advertisedModels = cachedModelLists(), caps = [], routingModes } = {}) {
   if (!isCheapModelCap(model)) return availableSpawnModel(provider, model, effort, advertisedModels);
   const offered = advertisedModels[provider]?.models;
-  const excluded = new Set(caps.map(cheapModelCapKey));
   const route = cheapModelCapKey(model);
   for (const id of [route, ...catalogFallbacks(provider, route)]) {
-    if (excluded.has(id) || routingMode(provider, id, routingModes) !== "active") continue;
+    if (caps.some(cap => capBlocksModel(cap, id)) || routingMode(provider, id, routingModes) !== "active") continue;
     if (!offered?.length || resolveModelRequest(id, offered, effort, provider)) return id;
   }
   return null;
