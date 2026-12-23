@@ -8,7 +8,7 @@ export { wireframeMockTabId };
 
 export const wireframeStation = {
   id: "wireframe", n: 5, label: "Wireframe",
-  forLine: "Place boxes to show agents the direction a screen should go.",
+  forLine: "Start from a screen or paste HTML, riff in chat, arrange boxes, and compare against the build.",
   Body: WireframeBody,
 } satisfies StationDescriptor;
 export default wireframeStation;

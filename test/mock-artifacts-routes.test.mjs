@@ -109,3 +109,15 @@ test("extractHtml/buildRiffPrompt: 512KB adversarial inputs finish fast and neve
   assert.equal(extractHtml("x".repeat(MAX_MOCK_BYTES + 5000)).error, "MOCK_TOO_LARGE");
   assert.ok(buildRiffPrompt({ currentHtml: "`".repeat(300000) }).includes("`".repeat(300001)));
 });
+
+test("L2: createMockHandler and addVersionHandler force createdBy import even if caller sends owner", async () => {
+  const { project, opts } = setup();
+  const c = await createMockHandler(project, { html: "<!doctype html><html><body><p>in</p></body></html>", createdBy: "owner" }, opts);
+  assert.equal(c.status, 201);
+  assert.equal(c.body.createdBy, "import");
+  const a = await addVersionHandler(project, c.body.artifactId, { html: "<p>v2</p>", createdBy: "owner" }, opts);
+  assert.equal(a.status, 201);
+  assert.equal(a.body.createdBy, "import");
+  const l = await listVersionsHandler(project, c.body.artifactId, opts);
+  assert.deepEqual(l.body.versions.map(v => v.createdBy), ["import", "import"]);
+});

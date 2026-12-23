@@ -122,3 +122,16 @@ test("pin: oversized spec is refused 413 (size check precedes validation)", asyn
   const r = await req(owner, `/${c.data.artifactId}/pin`, { project: "game", version: 1, spec });
   assert.equal(r.status, 413); assert.equal(r.data.error, "MOCK_TOO_LARGE");
 });
+test("L2: pasted/imported HTML is stored as createdBy import; client cannot claim owner", async () => {
+  const c = await req(owner, "", { project: "game", html: html("outside"), title: "Outside", createdBy: "owner" });
+  assert.equal(c.status, 201, JSON.stringify(c.data));
+  assert.equal(c.data.createdBy, "import");
+  const id = c.data.artifactId;
+  const v2 = await req(owner, `/${id}/versions`, { project: "game", html: html("outside v2"), createdBy: "owner" });
+  assert.equal(v2.status, 201, JSON.stringify(v2.data));
+  assert.equal(v2.data.createdBy, "import");
+  const list = await req(owner, `/${id}/versions?project=game`);
+  assert.deepEqual(list.data.versions.map(v => v.createdBy), ["import", "import"]);
+  const got = await req(owner, `/${id}?project=game&version=1`);
+  assert.equal(got.data.createdBy, "import");
+});

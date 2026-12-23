@@ -751,3 +751,68 @@ export function wireframeScreenFromSearch(search: string): string | undefined {
   const v = new URLSearchParams(search).get("screen");
   return v && /^[a-z][a-z0-9-]{0,63}$/.test(v) ? v : undefined;
 }
+
+// ---------- screen <-> mock artifact link persistence (localStorage, non-destructive) ----------
+
+export const MOCK_LINK_STORAGE_VERSION = 1;
+export const mockLinkStorageKey = (project: string) => `vibesquad.wireframe.mockLink.v${MOCK_LINK_STORAGE_VERSION}:${project}`;
+const MOCK_ARTIFACT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+
+export function loadMockLinks(project: string, store: Store | null = defaultStore()): Record<string, string> {
+  if (!store || !project) return {};
+  try {
+    const raw = store.getItem(mockLinkStorageKey(project));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isObj(parsed) || parsed.v !== MOCK_LINK_STORAGE_VERSION || !isObj(parsed.links)) return {};
+    const out: Record<string, string> = {};
+    for (const [screenId, artifactId] of Object.entries(parsed.links)) {
+      if (SCREEN_ID_RE.test(screenId) && typeof artifactId === "string" && MOCK_ARTIFACT_ID_RE.test(artifactId)) {
+        out[screenId] = artifactId;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function linkedArtifactForScreen(project: string, screenId: string, store: Store | null = defaultStore()): string | undefined {
+  if (!SCREEN_ID_RE.test(screenId)) return undefined;
+  return loadMockLinks(project, store)[screenId];
+}
+
+export function linkedScreenForArtifact(project: string, artifactId: string, store: Store | null = defaultStore()): string | undefined {
+  if (!MOCK_ARTIFACT_ID_RE.test(artifactId)) return undefined;
+  const links = loadMockLinks(project, store);
+  for (const [screenId, id] of Object.entries(links)) {
+    if (id === artifactId) return screenId;
+  }
+  return undefined;
+}
+
+export function linkScreenMock(project: string, screenId: string, artifactId: string, store: Store | null = defaultStore()): boolean {
+  if (!store || !project || !SCREEN_ID_RE.test(screenId) || !MOCK_ARTIFACT_ID_RE.test(artifactId)) return false;
+  try {
+    const links = loadMockLinks(project, store);
+    if (links[screenId] === artifactId) return true;
+    links[screenId] = artifactId;
+    store.setItem(mockLinkStorageKey(project), JSON.stringify({ v: MOCK_LINK_STORAGE_VERSION, links }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function unlinkScreenMock(project: string, screenId: string, store: Store | null = defaultStore()): boolean {
+  if (!store || !project || !SCREEN_ID_RE.test(screenId)) return false;
+  try {
+    const links = loadMockLinks(project, store);
+    if (!(screenId in links)) return true;
+    delete links[screenId];
+    store.setItem(mockLinkStorageKey(project), JSON.stringify({ v: MOCK_LINK_STORAGE_VERSION, links }));
+    return true;
+  } catch {
+    return false;
+  }
+}
