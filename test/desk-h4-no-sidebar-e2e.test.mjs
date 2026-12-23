@@ -5,9 +5,9 @@ import test from "node:test";
 import { findBrowser, resolvePlaywright, serveDist, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 for (const theme of ["dark", "light"]) {
-  test(`H4 sidebar jobs, selection and attention in ${theme}`, { timeout: 90_000 }, async t => {
+  test(`H4 sidebar jobs, selection and attention in ${theme}`, async t => {
     const { chromium } = resolvePlaywright({ npx: false });
-    await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       const registry = structuredClone(TEAMS_REGISTRY);
       registry.teams[0].quickLanes = { bugs: "bug-chaser" };
       registry.teams[0].lanes.push({ id: "bug-chaser", name: "Bugs", paths: ["VibeSquad"] });
@@ -175,13 +175,13 @@ for (const theme of ["dark", "light"]) {
   });
 }
 
-test("Home project drag persists order, keeps Main pinned and rejects cross-folder drops", { timeout: 90_000 }, async t => {
+test("Home project drag persists order, keeps Main pinned and rejects cross-folder drops", async t => {
   const { chromium } = resolvePlaywright({ npx: false });
   const project = (id, extra = {}) => ({ id, name: id, color: "#789", paths: [], lanes: [], ...extra });
   const sixLanes = Array.from({ length: 6 }, (_, index) => ({ id: `lane-${index}`, name: `Lane ${index + 1}` }));
   let teams = [project("Alpha"), project("Beta", { lanes: sixLanes }), project("Main", { main: true }), project("Gamma", { folder: "Later" })];
   let saves = 0;
-  await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1",
       contextOptions: { viewport: { width: 1440, height: 900 } },

@@ -7,16 +7,17 @@ import { directionServer, endpoint } from "./helpers/desk-direction.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
 import { readTeamsConfig } from "../server/teams-file.mjs";
 import { readInboxCards } from "../server/inbox.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 for (const theme of ["dark", "light"]) {
-  test(`Normal Direction and Deferred persist in ${theme}`, { timeout: 240_000 }, async t => {
+  test(`Normal Direction and Deferred persist in ${theme}`, { timeout: 240_000 + BROWSER_SLOT_WAIT_MS }, async t => {
     const { home, base } = await directionServer(t);
     writeFileSync(join(home, "inbox.json"), JSON.stringify([
       { id: "idea-12", title: "Add a compact project view", text: "Show the next milestone beside each project.",
         laneId: "design", teamId: "studio", scope: "UI", status: "parked", createdAt: new Date().toISOString() },
     ]));
     const { chromium } = resolvePlaywright({ npx: false });
-    await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 240_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       // Exercise the real owner gate, file lock, validation and triage, isolated from the live daemon.
       let readOnly = false;
       const api = async route => {

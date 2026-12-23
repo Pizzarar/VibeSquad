@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { browserSkipReason, cleanupShotsDir, findBrowser, resolvePlaywright, shotsDir, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 // One Chat folds F2 + F3 (idea-3240): a permission question's answer and a deny note are typed in One Chat, behind a chip that the
 // card arms on a click. Allow and Deny stay one click. No runner raises permissions today, so the response is read at the
@@ -18,7 +19,7 @@ const TOOL = { id: "p1", name: "Bash", title: "Bash: rg --stats", description: "
 const QUESTION = { id: "q1", kind: "question", name: "AskUser", title: "Which port should the preview use?", input: { hint: "dev" } };
 const ANSWER = text => ({ behavior: "allow", updatedInput: { hint: "dev", answer: text, answers: {} } });
 
-test("permission answer and deny note: chips in One Chat; old boxes without the fold", { timeout: 240_000 }, async t => {
+test("permission answer and deny note: chips in One Chat; old boxes without the fold", { timeout: 240_000 + BROWSER_SLOT_WAIT_MS }, async t => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable);
   const { build, preview } = await import("vite");
@@ -58,7 +59,7 @@ test("permission answer and deny note: chips in One Chat; old boxes without the 
     const p = await preview({ configFile: false, root: ROOT, logLevel: "error", build: { outDir }, preview: { port: 0, host: "127.0.0.1" } });
     return { server: p.httpServer, baseUrl: `http://127.0.0.1:${p.httpServer.address().port}` };
   };
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 240_000, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
     const wide = { width: 1920, height: 1080 }, narrow = { width: 1000, height: 900 };
     const open = async ({ shell = "v2", theme = "dark", flags = {}, viewport = wide, perm = TOOL } = {}) => {
       const { page, context } = await openPage({

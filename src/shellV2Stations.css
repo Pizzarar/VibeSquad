@@ -42,10 +42,11 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-scroll-button {
 html[data-vibe="boring"] .shell-v2-workspace > .shell-v2-station-panel {
   grid-area: 1 / 2 / 2 / -1;
 }
-html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :is(.shell-v2-center, [data-testid="shell-v2-selected-column"]),
-.boring-main:has(> .shell-v2-station-panel) > :not(.shell-v2-station-panel) {
+html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel:not([hidden])) > :is(.shell-v2-center, [data-testid="shell-v2-selected-column"]),
+.boring-main:has(> .shell-v2-station-panel:not([hidden])) > :not(.shell-v2-station-panel) {
   display: none;
 }
+.shell-v2-station-panel[hidden] { display: none; }
 .boring-main > .shell-v2-station-panel {
   flex: 1;
   margin-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right));

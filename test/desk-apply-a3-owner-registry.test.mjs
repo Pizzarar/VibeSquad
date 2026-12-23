@@ -4,8 +4,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { rolldown } from "rolldown";
 import { findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
-test("Apply slots hand off on unmount and keep the survivor on remount under StrictMode", { timeout: 45_000 }, async t => {
+test("Apply slots hand off on unmount and keep the survivor on remount under StrictMode", { timeout: 45_000 + BROWSER_SLOT_WAIT_MS }, async t => {
   const entry = fileURLToPath(new URL("./apply-owner-harness.jsx", import.meta.url));
   const bundle = await rolldown({
     input: entry,
@@ -49,7 +50,7 @@ test("Apply slots hand off on unmount and keep the survivor on remount under Str
   try {
     const { output } = await bundle.generate({ format: "iife" });
     const { chromium } = resolvePlaywright({ npx: false });
-    await withBrowserSession({ chromium, exe: findBrowser(), signal: t.signal, ensure: null, serve: null }, async ({ openPage }) => {
+    await withBrowserSession({ chromium, exe: findBrowser(), signal: t.signal, workTimeoutMs: 45_000, ensure: null, serve: null }, async ({ openPage }) => {
       const { page } = await openPage({ routes: null });
       await page.addScriptTag({ content: output[0].code });
       const render = names => page.evaluate(names => globalThis.renderSlots(names), names);

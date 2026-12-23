@@ -7,8 +7,8 @@ const exe = findBrowser();
 const pw = resolvePlaywright({ npx: false });
 const skip = browserSkipReason({ pw, exe });
 
-test("transport controls fit, save once, retain saved settings and gate shipping", { timeout: 120_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("transport controls fit, save once, retain saved settings and gate shipping", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     let enabled = false;
     let refuse = true;
     const writes = [];

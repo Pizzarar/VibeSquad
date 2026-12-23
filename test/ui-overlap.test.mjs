@@ -106,9 +106,9 @@ const SMALL_LIST = `<div id="p" style="position:absolute;left:0;top:0;width:300p
 const BIG_MENU = `<div role="menu" id="m" style="position:absolute;left:0;top:0;width:90vw;height:80vh;background:#ccc">menu</div>`;
 const SMALL_MENU = `<div role="menu" id="m" style="position:absolute;left:0;top:0;width:200px;height:240px;background:#ccc">menu</div>`;
 
-test("compact guard: geometry checks fire on massive scrolls / overbearing menus and not on compact ones", { skip: browserSkip, timeout: CLICK_TEST_MS }, async (t) => {
+test("compact guard: geometry checks fire on massive scrolls / overbearing menus and not on compact ones", { skip: browserSkip }, async (t) => {
   await withBrowserSession(
-    { signal: t.signal, chromium: pw.chromium, exe, ensure: false, serve: false, stepTimeoutMs: STEP_MS },
+    { signal: t.signal, workTimeoutMs: CLICK_TEST_MS, chromium: pw.chromium, exe, ensure: false, serve: false, stepTimeoutMs: STEP_MS },
     async ({ step, openPage }) => {
       const { context, page } = await openPage({
         label: "compact-guard",

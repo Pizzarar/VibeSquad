@@ -7,8 +7,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("Build uses the new grid while station takeovers keep the chat splitter and have no Promise track column", { skip, timeout: 45_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Build uses the new grid while station takeovers keep the chat splitter and have no Promise track column", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 45_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const deadlineAt = new Date(Date.now() + 192 * 60_000).toISOString();
     const { page } = await openPage({
       defaultTimeout: 6000,
@@ -153,8 +153,8 @@ test("Build uses the new grid while station takeovers keep the chat splitter and
   });
 });
 
-test("Overlord chat splitter clamps, persists and resets its width", { skip, timeout: 35_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Overlord chat splitter clamps, persists and resets its width", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 35_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
       contextOptions: { viewport: { width: 1920, height: 1080 } },

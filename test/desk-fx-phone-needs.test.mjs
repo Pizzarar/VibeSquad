@@ -32,8 +32,8 @@ async function open(openPage, baseUrl, items, theme) {
   return { page, live };
 }
 
-test("phone cockpit 390x844: one Needs you entry with the count, no Decide or Direction, and an ask can be answered", { timeout: 90_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("phone cockpit 390x844: one Needs you entry with the count, no Decide or Direction, and an ask can be answered", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, live } = await open(openPage, baseUrl, five, "dark");
     const runs = [];
     await page.route("**/__vibesquad/owner-actions/preview?*", route => route.fulfill({ json: { preview: {
@@ -73,8 +73,8 @@ test("phone cockpit 390x844: one Needs you entry with the count, no Decide or Di
   });
 });
 
-test("phone cockpit 390x844 at 0 asks: Needs you has no count and still no Decide", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("phone cockpit 390x844 at 0 asks: Needs you has no count and still no Decide", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await open(openPage, baseUrl, [], "dark");
     const tabs = page.getByRole("tablist", { name: "Cockpit", exact: true });
     await tabs.waitFor();
@@ -83,11 +83,11 @@ test("phone cockpit 390x844 at 0 asks: Needs you has no count and still no Decid
   });
 });
 
-test("phone cockpit shots (only with FX_PHONE_SHOTS)", { timeout: 120_000, skip: skip || !process.env.FX_PHONE_SHOTS }, async t => {
+test("phone cockpit shots (only with FX_PHONE_SHOTS)", { skip: skip || !process.env.FX_PHONE_SHOTS }, async t => {
   const dir = process.env.FX_PHONE_SHOTS;
   mkdirSync(dir, { recursive: true });
   for (const theme of ["dark", "light"]) for (const [name, items] of [["5asks", five], ["0asks", []]]) {
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
       const { page } = await open(openPage, baseUrl, items, theme);
       await page.getByRole("tablist", { name: "Cockpit", exact: true }).waitFor();
       await page.waitForTimeout(800);

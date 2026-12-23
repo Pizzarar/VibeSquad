@@ -27,8 +27,8 @@ async function serveStaticDist() {
 }
 
 for (const theme of ["dark", "light"]) for (const [w, h, dpr] of [[3200, 1800, 1.2], [1920, 1080, 1], [1280, 720, 1]]) {
-  test(`Needs-you reason expands in place (${theme} ${w}x${h})`, { skip, timeout: 300_000 }, async (t) => {
-    await withBrowserSession({ signal: t.signal, chromium, exe, serve: serveStaticDist, stepTimeoutMs: 30_000 }, async ({ baseUrl, step, openPage }) => {
+  test(`Needs-you reason expands in place (${theme} ${w}x${h})`, { skip }, async (t) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 300_000, chromium, exe, serve: serveStaticDist, stepTimeoutMs: 30_000 }, async ({ baseUrl, step, openPage }) => {
       const label = `reason-${theme}-${w}x${h}`;
       const { context, page } = await openPage({
         label,

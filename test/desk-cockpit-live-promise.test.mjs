@@ -11,8 +11,8 @@ const skip = browserSkipReason({ pw, exe });
 
 // idea-3140: the Promise track column was removed (12-22). Its component tests (live-lane tiles and lines, Exploring rows, footer, arrow keys)
 // went with it; the transport readout checks stay, on the Timeline station. Approve from a Coming row: desk-promise-track-removal-browser.
-test("S3 transport readouts fit both themes without horizontal clipping (on the Timeline station since the track was removed)", { skip, timeout: 90_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("S3 transport readouts fit both themes without horizontal clipping (on the Timeline station since the track was removed)", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "vibesquad";
     const work = [
       { workId: "landed", state: "done", nextAction: "Preview port", spend: { usd: 2, tokens: 4000 } },

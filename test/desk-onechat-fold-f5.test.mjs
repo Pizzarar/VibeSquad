@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { browserSkipReason, cleanupShotsDir, findBrowser, resolvePlaywright, shotsDir, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 // F5 (docs/PLAN_DESK_ONECHAT_FOLD.md): with the fold ON a pin's reply addresses the One Chat's next send to that lane's Buddy.
 // No shell renders the PinGrid beside the One Chat today (the grid is Psycho's, the chat is the cockpit's), so the test mounts the
@@ -14,7 +15,7 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const pw = resolvePlaywright({ npx: true });
 const exe = findBrowser();
 
-test("pin reply: One Chat recipient for one send; flag off, no chat or no recipient keeps the input", { timeout: 180_000 }, async t => {
+test("pin reply: One Chat recipient for one send; flag off, no chat or no recipient keeps the input", { timeout: 180_000 + BROWSER_SLOT_WAIT_MS }, async t => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable);
   const { build, preview } = await import("vite");
@@ -53,7 +54,7 @@ test("pin reply: One Chat recipient for one send; flag off, no chat or no recipi
     const p = await preview({ configFile: false, root: ROOT, logLevel: "error", build: { outDir }, preview: { port: 0, host: "127.0.0.1" } });
     return { server: p.httpServer, baseUrl: `http://127.0.0.1:${p.httpServer.address().port}` };
   };
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
     const open = async ({ shell = "v2", theme = "dark", flags = {} } = {}) => {
       const { page, context } = await openPage({
         url: `${baseUrl}/?demo=1&view=home`,

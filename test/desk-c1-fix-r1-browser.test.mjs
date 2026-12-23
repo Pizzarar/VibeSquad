@@ -46,8 +46,8 @@ async function open(openPage, baseUrl, { state, viewport, url = "/?team=vibesqua
   return page;
 }
 
-test("C1 fix r1", { skip, timeout: 280_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("C1 fix r1", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 280_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     await t.test("M1: at 1024x800 with the rail collapsed, the header Needs-you chip expands the rail and focuses Needs you", async () => {
       const page = await open(openPage, baseUrl, { state: { items: [item("ny-a", "Ship tonight?")] }, viewport: { width: 1024, height: 800 } });
       const toggle = page.locator(".shell-v2-right-toggle");

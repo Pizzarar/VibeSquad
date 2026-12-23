@@ -56,10 +56,10 @@ async function open({ openPage, baseUrl }, { fold, f0, shell = "v2", theme = "da
   return { page, context, posts, world, modal, box, askButton, oneChatError: page.locator("#shell-v2-overlord-chat").getByTestId("send-error") };
 }
 
-const run = (name, fn) => test(name, { timeout: 120_000 }, async (t) => {
+const run = (name, fn) => test(name, async (t) => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable);
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, fn);
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, fn);
 });
 
 run("fold ON: RiffBot's button types /council in One Chat, which opens a picker without a question box", async (session) => {

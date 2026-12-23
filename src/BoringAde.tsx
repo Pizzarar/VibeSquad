@@ -1547,6 +1547,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
                 <button key={team.id} type="button" onClick={() => { setOverviewTab("overview", team.id); openProject(team.id); }}>{team.name || team.id}</button>)}
             </div>,
         } : undefined}
+        overview={mode === "project" && projectOverview}
         onCockpit={mode === "project" && !!shellProject && !cockpit ? () => {
           setOverviewTab("overview"); setProjectOverview(false);
         } : undefined}

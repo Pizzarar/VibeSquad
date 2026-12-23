@@ -3,7 +3,7 @@
 // 8-10 browsers on one box starve each other: `context.newPage timed out after 30000ms`, `Target crashed`, composers measured
 // before layout settles. Every file passes alone. A slot is an O_EXCL file under a machine-wide dir, held from launch until the
 // browser disconnects/closes (or the owner pid dies), so the cap holds across processes. Soft by design: a wait that outlasts
-// BROWSER_SLOT_WAIT_MS proceeds without a slot rather than deadlocking a test that nests two sessions.
+// BROWSER_SLOT_WAIT_MS logs a warning and proceeds without a slot rather than failing or deadlocking (unless throwOnTimeout is set).
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -62,10 +62,18 @@ function reapIfStale(file, staleMs, now) {
 }
 
 /**
- * Wait for a free slot and return `{ release }` (idempotent). Resolves with a no-op release when the wait budget runs out
- * or the slots dir is unusable (the cap is a load shaper, never a reason to fail a test).
+ * Wait for a free slot and return `{ release }` (idempotent). Resolves with a no-op release when the slots dir is
+ * unusable or when `waitMs` runs out with `throwOnTimeout: false`. When `throwOnTimeout: true`, throws a clear error
+ * if `waitMs` is exhausted (so a dead holder cannot hang the suite).
  */
-export async function acquireBrowserSlot({ env = process.env, waitMs = BROWSER_SLOT_WAIT_MS, staleMs = BROWSER_SLOT_STALE_MS, pollMs = POLL_MS, signal } = {}) {
+export async function acquireBrowserSlot({
+  env = process.env,
+  waitMs = BROWSER_SLOT_WAIT_MS,
+  staleMs = BROWSER_SLOT_STALE_MS,
+  pollMs = POLL_MS,
+  signal,
+  throwOnTimeout = false,
+} = {}) {
   const noop = { release() {}, waitedMs: 0, slot: -1 };
   if (!inTestContext()) return noop;
   const dir = browserSlotsDir(env);
@@ -97,7 +105,17 @@ export async function acquireBrowserSlot({ env = process.env, waitMs = BROWSER_S
         }
       } catch { return noop; }
     }
-    if (signal?.aborted || Date.now() - start >= waitMs) return noop;
+    if (signal?.aborted) return noop;
+    const waitedMs = Date.now() - start;
+    if (waitedMs >= waitMs) {
+      if (throwOnTimeout) {
+        throw new Error(`Timed out waiting for a browser slot after ${waitedMs}ms (limit ${waitMs}ms)`);
+      }
+      if (waitMs > 0) {
+        console.warn(`[browser-slots] timed out waiting for a browser slot after ${waitedMs}ms (limit ${waitMs}ms); proceeding without a slot`);
+      }
+      return noop;
+    }
     await new Promise((r) => setTimeout(r, pollMs + Math.floor(Math.random() * pollMs)));
   }
 }
