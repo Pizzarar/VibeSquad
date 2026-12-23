@@ -1,10 +1,15 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import * as scheduler from "../server/studio-scheduler.mjs";
+import { getLocalToken } from "../server/auth.mjs";
+import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import { sendParkRequests } from "../src/featurePageActions.ts";
 import { holdTargets, parseSchedulerStatus } from "../src/shellV2Logic.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
@@ -70,11 +75,11 @@ test("H12 server: unhold refuses stale holdId even when re-held in the same mill
   // Existing 409 when no longer held stays.
   await assert.rejects(
     scheduler.unhold({ workId, holdId: holdIdB }, opts),
-    (err) => err.status === 409 && err.message === "work is not held",
+    (err) => err.status === 409 && err.code === "NOT_HELD" && err.message === "work is not held",
   );
   await assert.rejects(
     scheduler.unhold({ workId }, opts),
-    (err) => err.status === 409 && err.message === "work is not held",
+    (err) => err.status === 409 && err.code === "NOT_HELD" && err.message === "work is not held",
   );
 });
 
@@ -122,6 +127,39 @@ test("H12 server: invalid holdId rejected, legacy saved held work without hold f
     scheduler.unhold({ project: "alpha", holdId: projB.heldAt }, opts),
     (e) => e.status === 409 && e.code === "NOT_HELD",
   );
+});
+
+test("H12 API: a refused Resume carries its code and the current hold over HTTP; the feature page skips one already lifted", async (t) => {
+  const { opts } = setupScheduler();
+  const api = createVibesquadMiddleware(opts.rootDir, { homeDir: opts.homeDir, backend: { listAgents: async () => [] } });
+  const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const headers = { "x-vibesquad-token": getLocalToken(), "content-type": "application/json" };
+  const call = (path, init) => fetch(`http://127.0.0.1:${server.address().port}${path}`, { ...init, headers });
+  const post = async (route, body) => {
+    const r = await call(`/__vibesquad/scheduler${route}`, { method: "POST", body: JSON.stringify(body) });
+    return { status: r.status, body: await r.json() };
+  };
+  const { workId } = (await post("/work", { project: "alpha", lane: "main", kind: "deliver" })).body.work;
+  const held = (await post("/hold", { workId, reason: "New security issue" })).body.work;
+
+  const changed = await post("/unhold", { workId, holdId: "old-hold" });
+  assert.equal(changed.status, 409);
+  assert.equal(changed.body.code, "HOLD_CHANGED");
+  assert.deepEqual(changed.body.hold, { workId, holdId: holdIdOf(held), heldAt: held.heldAt, reason: "New security issue" });
+
+  const unhold = { path: "/__vibesquad/scheduler/unhold", body: { workId, holdId: holdIdOf(held), reason: "r" } };
+  assert.deepEqual(await sendParkRequests([unhold], call), { done: 1, skipped: 0 });
+  const gone = await post("/unhold", { workId });
+  assert.deepEqual([gone.status, gone.body], [409, { ok: false, error: "work is not held", code: "NOT_HELD" }]);
+  assert.deepEqual(await sendParkRequests([unhold], call), { done: 0, skipped: 1 });
+
+  // A lifted project hold has its own wording: only the code says it is already gone.
+  const project = await post("/unhold", { project: "alpha", holdId: "old-hold" });
+  assert.deepEqual([project.status, project.body.code, project.body.hold.held], [409, "NOT_HELD", false]);
+  assert.deepEqual(await sendParkRequests([{ path: unhold.path, body: { project: "alpha", holdId: "old-hold", reason: "r" } }], call), { done: 0, skipped: 1 });
 });
 
 test("H12 logic: holdTargets includes holdId on card, lane, and all lift requests", () => {
@@ -223,7 +261,7 @@ test("H12 browser: confirming a stale Resume after hold changed refuses, shows n
           unholdPayloads.push(payload);
           const cur = currentWork[0];
           const curId = cur ? holdIdOf(cur) : null;
-          if (!cur) return r.fulfill({ status: 409, json: { ok: false, error: "work is not held" } });
+          if (!cur) return r.fulfill({ status: 409, json: { ok: false, error: "work is not held", code: "NOT_HELD" } });
           if (payload.holdId !== undefined && payload.holdId !== curId) {
             const reason = cur.checkpoints.at(-1)?.summary || "";
             return r.fulfill({ status: 409, json: { ok: false, error: `The hold changed before you confirmed. New reason: ${reason}` } });
@@ -256,6 +294,64 @@ test("H12 browser: confirming a stale Resume after hold changed refuses, shows n
     await page.getByTestId("decide-held-work").waitFor({ state: "detached", timeout: 10_000 });
     assert.equal(unholdPayloads.length, 2);
     assert.equal(unholdPayloads[1].holdId, "cp_b_222222");
+  });
+});
+
+test("H12 browser: confirming Resume on a hold already lifted elsewhere counts as done", { skip, timeout: 120_000 }, async (t) => {
+  const holdA = makeHeld("w-h12", "Hold A", "cp_a_111111", "2026-12-23T12:00:00.000Z");
+  let currentWork = [holdA];
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
+        window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify([lead("alpha")])}})}); },0);} close(){} };`,
+      routeHandlers: [
+        ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],
+        ["**/api/auth/status", (r) => r.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, (r) => r.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/bugs/hits*", (r) => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+        ["**/__vibesquad/proposals/find*", (r) => r.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", (r) => r.fulfill({ json: { items: [] } })],
+        ["**/__vibesquad/scheduler/status*", (r) => r.fulfill({
+          json: { ok: true, projects: { alpha: { currentWave: 1, kickoffCount: 0, held: false } }, work: currentWork },
+        })],
+        ["**/__vibesquad/scheduler/unhold", async (r) => {
+          const payload = JSON.parse(r.request().postData() || "{}");
+          const cur = currentWork[0];
+          const curId = cur ? holdIdOf(cur) : null;
+          if (!cur) return r.fulfill({ status: 409, json: { ok: false, error: "work is not held", code: "NOT_HELD" } });
+          if (payload.holdId !== undefined && payload.holdId !== curId) {
+            const reason = cur.checkpoints.at(-1)?.summary || "";
+            return r.fulfill({ status: 409, json: { ok: false, error: `The hold changed before you confirmed. New reason: ${reason}` } });
+          }
+          currentWork = [];
+          return r.fulfill({ json: { ok: true, work: { workId: payload.workId, state: "queued" } } });
+        }],
+      ],
+    });
+
+    const row = page.getByTestId("decide-held-held:w-h12");
+    await row.waitFor({ timeout: 10_000 });
+    await row.getByRole("button", { name: /Lift hold: Card/ }).click();
+    await row.getByTestId("shell-v2-lift-confirm").waitFor({ timeout: 5_000 });
+
+    // Another place lifts it before the owner confirms: that is what was asked for, so no error shows.
+    currentWork = [];
+    await page.evaluate(() => {
+      window.__liftErrors = 0;
+      document.addEventListener("vs:hold-lift-error", () => { window.__liftErrors += 1; });
+    });
+    const refused = page.waitForResponse((r) => r.url().endsWith("/scheduler/unhold") && r.status() === 409);
+    await row.getByTestId("shell-v2-lift-yes").click();
+    await refused;
+    await page.getByTestId("decide-held-work").waitFor({ state: "detached", timeout: 10_000 });
+    assert.equal(await page.evaluate(() => window.__liftErrors), 0, "an already lifted hold is not a failure");
   });
 });
 

@@ -1,15 +1,16 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { applySkin, readSkin, readSkinChoice, SKIN_EVENT } from "./skin";
+import { applySkin, onSkinStorage, readSkin, readSkinChoice, SKIN_EVENT } from "./skin";
 
 /** Another tab's change, or a resize across the phone width, reaches html[data-skin] before any reader re-renders, so CSS and components switch together. */
 function subscribeSkin(notify: () => void): () => void {
   const onOutside = () => { applySkin(); notify(); };
+  const onStorage = (event: StorageEvent) => { onSkinStorage(event); onOutside(); };
   window.addEventListener(SKIN_EVENT, notify);
-  window.addEventListener("storage", onOutside);
+  window.addEventListener("storage", onStorage);
   window.addEventListener("resize", onOutside);
   return () => {
     window.removeEventListener(SKIN_EVENT, notify);
-    window.removeEventListener("storage", onOutside);
+    window.removeEventListener("storage", onStorage);
     window.removeEventListener("resize", onOutside);
   };
 }

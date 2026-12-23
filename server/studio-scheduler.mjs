@@ -73,8 +73,8 @@ function filterWork(state, opts) {
     (!opts.project || same(w.project, opts.project)) && (!opts.lane || same(w.lane, opts.lane)));
 }
 
-export function fail(message, status = 400) {
-  throw Object.assign(new Error(message), { status });
+export function fail(message, status = 400, code) {
+  throw Object.assign(new Error(message), { status, ...(code ? { code } : {}) });
 }
 
 export function findWork(state, workId) {
@@ -946,7 +946,7 @@ function transition(action, input, opts) {
           }
         }
       } else if (event === "resume" || event === "unhold") {
-        if (target && w.state !== "held") fail("work is not held", 409);
+        if (target && w.state !== "held") fail("work is not held", 409, "NOT_HELD");
         if (target && event === "unhold" && input.holdId !== undefined) {
           const currentHoldId = workHoldId(w);
           if (currentHoldId !== input.holdId) {

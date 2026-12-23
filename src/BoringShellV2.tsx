@@ -103,6 +103,7 @@ export function useSchedulerStatus(active: boolean): SchedulerFeed {
 }
 
 /** Posts every request. A Hold refused with "work cannot be held" means the card stopped being holdable since the read: skipped, not fatal.
+ * A Lift refused with NOT_HELD is done: the hold is already gone, which is what was asked for.
  * Anything else is a genuine failure; the rest still go out and the failures are reported together. */
 async function send(requests: HoldRequest[]) {
   const failed: string[] = [];
@@ -111,8 +112,9 @@ async function send(requests: HoldRequest[]) {
     try {
       const response = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       if (!response.ok) {
-        const detail = await response.json().catch(() => null) as { error?: string } | null;
-        // Only the scheduler's "work cannot be held" refusal on a Hold is a skip. Any other 409 (a Lift, or an authority refusal) is reported.
+        const detail = await response.json().catch(() => null) as { error?: string; code?: string } | null;
+        if (response.status === 409 && path.endsWith("/unhold") && detail?.code === "NOT_HELD") continue;
+        // Only the scheduler's "work cannot be held" refusal on a Hold is a skip. Any other 409 (a changed hold, or an authority refusal) is reported.
         if (response.status === 409 && path.endsWith("/hold") && detail?.error === "work cannot be held") { skipped += 1; continue; }
         failed.push(detail?.error || `request failed (${response.status})`);
       }
