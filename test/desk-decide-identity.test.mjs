@@ -104,6 +104,7 @@ test("H8: saved legacy dismissals keep hiding dismissed asks; new scoped dismiss
     stub("pinComplete.mjs", "export const runMarkComplete = async () => {};");
     stub("pinRemoveLogic.mjs", "export const runRemoveTeam = async () => ({});");
     stub("demoFlag.mjs", "export const DEMO = true;");
+    stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
     stub("coordinator-profiles.mjs", "export const inheritedCoordinatorProfile = () => null;");
     writeFileSync(join(dir, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(join(ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code.replace("./contextChipLogic.ts", "./contextChipLogic.mjs"));
     stub("contextChipLogic.mjs", "export const decodeChatTransfer = () => null; export const encodeChatTransfer = (t) => t; export const messageSource = () => null; export const messageSourceRef = () => undefined;");
@@ -294,6 +295,7 @@ test("H7: sendAskMessage, retryAskSend, and Timeline retrySend share one clientM
     stub("userName.mjs", "export const LEGACY_NEEDS_LABEL = 'needs-you-legacy'; export const LEGACY_NEEDS_UNTIL = 'needs-you-until-legacy'; export const LEGACY_NEEDS_REASON = 'needs-you-reason-legacy';");
     stub("token-flag-text.mjs", "export const ownerNeedsYouOf = () => null;");
     stub("demoFlag.mjs", "export const DEMO = false;");
+    stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
     stub("demo.mjs", "export const demoAgents = () => new Map(); export const demoArchived = () => new Map(); export const demoProviderUsage = () => []; export const demoWorkspaces = () => new Map();");
     stub("perf.mjs", "export const perfRecord = () => {}; export const perfSendBegin = () => {}; export const perfSendResolved = () => {};");
     writeFileSync(join(dir, "pendingSend.mjs"), transformSync("pendingSend.ts", readFileSync(join(ROOT, "src", "pendingSend.ts"), "utf8"), { lang: "ts" }).code);
@@ -361,6 +363,7 @@ test("H11: decisionCoversHeldWork requires exact work reference and same resume/
     stub("ContextChip.mjs", "export const ContextChip = () => null;");
     stub("contextChipLogic.mjs", "export const decodeChatTransfer = () => null; export const encodeChatTransfer = (t) => t; export const messageSource = () => null; export const messageSourceRef = () => undefined;");
     stub("demoFlag.mjs", "export const DEMO = false;");
+    stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
     stub("demo.mjs", "export const demoLog = () => [];");
     stub("inboxCardType.mjs", "export const cardTypeLabel = () => '';");
     stub("CardPayloadLine.mjs", "export const CardPayloadLine = () => null;");
@@ -473,6 +476,7 @@ test("A (hub141): rejected vs uncertain failed chat ask — edited retry gets ne
     stub("userName.mjs", "export const LEGACY_NEEDS_LABEL = 'needs-you-legacy'; export const LEGACY_NEEDS_UNTIL = 'needs-you-until-legacy'; export const LEGACY_NEEDS_REASON = 'needs-you-reason-legacy';");
     stub("token-flag-text.mjs", "export const ownerNeedsYouOf = () => null;");
     stub("demoFlag.mjs", "export const DEMO = false;");
+    stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
     stub("demo.mjs", "export const demoAgents = () => new Map(); export const demoArchived = () => new Map(); export const demoProviderUsage = () => []; export const demoWorkspaces = () => new Map();");
     stub("perf.mjs", "export const perfRecord = () => {}; export const perfSendBegin = () => {}; export const perfSendResolved = () => {};");
     writeFileSync(join(dir, "pendingSend.mjs"), transformSync("pendingSend.ts", readFileSync(join(ROOT, "src", "pendingSend.ts"), "utf8"), { lang: "ts" }).code);

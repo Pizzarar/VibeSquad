@@ -36,6 +36,7 @@ async function loadTimelineModule() {
     "./shellV2Stamp": new URL("../src/shellV2Stamp.ts", import.meta.url).href,
     "./ShellV2Weird": moduleUrl("export const StampRow = () => null;"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
+    "./useSkin": moduleUrl("export const useSkin = () => false;"), // the old look, which these tests cover
     "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
     "./FeatureTimelineView": moduleUrl("export const FeatureTimelineView = () => null;"),
     "./FeatureGantt": moduleUrl("export const FeatureGantt = () => null;"),

@@ -41,6 +41,7 @@ stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export 
 stub("chatContext.mjs", "export const openContextAnswer = () => {};");
 stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null; export const encodeChatTransfer = () => '';");
 stub("demoFlag.mjs", "export const DEMO = false;");
+stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
 stub("demo.mjs", "export const demoLog = () => [];");
 stub("attentionItems.mjs", `export const formatAge = () => "1m"; export const isCountedAttention = () => true; export const matchesChatDecision = () => false; export const withoutChatDecisionMirrors = (rows) => rows;`);
 stub("shellV2RightStackLogic.mjs", "export const rightStackDecisions = () => [];");

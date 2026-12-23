@@ -38,6 +38,7 @@ function loadFeatureGanttModule() {
   `);
   stub("etTime.mjs", `export const etClock = () => ""; export const etDateTime = () => "";`);
   stub("demoFlag.mjs", `export const DEMO = false;`);
+  stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
   stub("userName.mjs", `export const getDeviceRole = () => "owner"; export const getLocalReadOnly = () => false;`);
   transpileTs("featureTimelineTiming.ts", "featureTimelineTiming.mjs", (c) =>
     c.replace(/from "\.\/([A-Za-z0-9_-]+)(?:\.ts)?"/g, 'from "./$1.mjs"')
@@ -202,6 +203,7 @@ test("B3: ShellV2DirectionQueue proposal poll drops projects leaving views and c
   stub("closedMirrors.mjs", "export const isClosedMirrorRef = () => false; export const offerSourceRefAmbiguity = () => ({ shared: new Set(), duplicateSummary: new Set() }); export const useClosedMirrorRefs = () => new Map(); export const useTeamLogs = () => new Map();");
   writeFileSync(join(dir, "decideCounts.mjs"), transformSync("decideCounts.ts", readFileSync(join(ROOT, "src", "decideCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/([A-Za-z0-9_-]+)(?:\.ts)?"/g, 'from "./$1.mjs"'));
   stub("demoFlag.mjs", "export const DEMO = false;");
+  stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
   stub("demo.mjs", "export const demoLog = () => [];");
   stub("decideLink.mjs", "export const forgetRememberedChatAsk = () => {}; export const useRememberedChatAsks = () => new Map();");
   stub("decisionLogic.mjs", "export const ambiguousChatAskBases = () => new Set(); export const chatAskDismissKey = (id) => id; export const parseScopedChatAskId = (id) => ({ baseId: id }); export const scopedChatAskId = (id) => id;");
@@ -287,6 +289,7 @@ test("B4: read-only device gets no answer controls on BoringDecisionDesk", async
   stub("chatContext.mjs", "export const openContextAnswer = () => {};");
   stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null; export const encodeChatTransfer = (x) => x;");
   stub("demoFlag.mjs", "export const DEMO = false;");
+  stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
   stub("demo.mjs", "export const demoLog = () => [];");
   stub("attentionItems.mjs", `export const formatAge = () => "1m"; export const isCountedAttention = () => true; export const matchesChatDecision = () => false; export const withoutChatDecisionMirrors = (rows) => rows;`);
   stub("shellV2RightStackLogic.mjs", "export const rightStackDecisions = () => [];");
