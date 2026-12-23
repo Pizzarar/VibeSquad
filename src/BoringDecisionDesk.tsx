@@ -11,11 +11,11 @@ import { clearDecideTarget, consumeDecideHeadingFocus, forgetRememberedChatAsk, 
 import { computeDecideCounts } from "./decideCounts";
 import { chatAskMembersForView, InboxChatDecisions, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
-import { dismissDecision, dismissedVersion, isDecisionDismissed, subscribeDismissed } from "./pinActions";
-import { clearNeedsYou, getPaseoState, retryAskSend, sendAskMessage, useAskSendState } from "./paseo";
+import { dismissDecision, dismissedVersion, isDecisionDismissed, setAmbiguousChatAskBases, subscribeDismissed } from "./pinActions";
+import { clearNeedsYou, forgetAskSend, getAskSendIds, getAskSendState, getPaseoState, retryAskSend, sendAskMessage, useAskSendState } from "./paseo";
 import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { getDeviceRole, getLocalReadOnly } from "./userName";
-import { alternativeText, approvalText, needsYouMatchesChatOffer, parseScopedChatAskId, scopedChatAskId, splitCreativeQuestions } from "./decisionLogic";
+import { alternativeText, ambiguousChatAskBases, approvalText, chatAskDismissKey, needsYouMatchesChatOffer, parseScopedChatAskId, scopedChatAskId, splitCreativeQuestions } from "./decisionLogic";
 import { laneCode, laneDisplayName } from "./boringLocation";
 import { isHubPin, isLive, liveBuddyId, pinsForSquad, quickBugsChipState } from "./pins";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -2209,9 +2209,11 @@ function OneDecideChatAskCard({
   offer: ChatDecisionState;
   targeted: boolean;
 }) {
+  const sendKey = chatAskDismissKey(offer.id, offer.sourceRef);
+  const dismissKey = sendKey;
   const reply = useChatAskDraft(offer.id);
   const setReply = (value: string) => setChatAskDraft(offer.id, value);
-  const sendState = useAskSendState(offer.id);
+  const sendState = useAskSendState(sendKey);
   const sending = sendState?.status === "sending";
   const failed = sendState?.status === "failed";
   const delivered = sendState?.status === "delivered";
@@ -2226,15 +2228,16 @@ function OneDecideChatAskCard({
       void clearNeedsYou(agent!, { optimistic: true }).catch(() => undefined);
     }
     clearChatAskDraft(offer.id);
-    forgetRememberedChatAsk(offer.id);
-    dismissDecision(offer.id);
-  }, [agentId, offer]);
+    forgetRememberedChatAsk(offer.id, offer.sourceRef);
+    dismissDecision(dismissKey);
+    forgetAskSend(sendKey);
+  }, [agentId, offer, dismissKey, sendKey]);
 
   const send = async (text: string) => {
     if (!canAnswer || controlsLocked) return;
     setErr("");
     try {
-      await sendAskMessage(offer.id, agentId, text, { onDelivered: finalizeDelivered });
+      await sendAskMessage(sendKey, agentId, text, { onDelivered: finalizeDelivered });
     } catch (e) {
       setErr(`Could not send: ${(e as Error)?.message ?? e}`);
     }
@@ -2244,7 +2247,7 @@ function OneDecideChatAskCard({
     if (!canAnswer || !failed) return;
     setErr("");
     try {
-      await retryAskSend(offer.id);
+      await retryAskSend(sendKey);
     } catch (e) {
       setErr(`Could not send: ${(e as Error)?.message ?? e}`);
     }
@@ -2253,8 +2256,9 @@ function OneDecideChatAskCard({
   const dismiss = () => {
     if (!canAnswer || sending || failed) return;
     clearChatAskDraft(offer.id);
-    forgetRememberedChatAsk(offer.id);
-    dismissDecision(offer.id);
+    forgetRememberedChatAsk(offer.id, offer.sourceRef);
+    dismissDecision(dismissKey);
+    forgetAskSend(sendKey);
   };
 
   const shownErr = err || (failed && sendState?.error ? `Could not send: ${sendState.error}` : "");
@@ -2654,9 +2658,27 @@ export function BoringDecisionDesk({
     return closed;
   }, [store.loaded, store.error, store.items, logsByTeam]);
   const chatCollection = useMemo(() => {
+    // First collect every (scope, baseId) across live and remembered asks so legacy unscoped dismissals never hide
+    // two projects' asks when the saved id cannot tell them apart.
+    const scopeEntries: { baseId: string; scope: string }[] = [];
+    for (const v of views) {
+      const proj = v.team.id.toLowerCase();
+      for (const member of chatAskMembersForView(v)) {
+        for (const offer of chatSnapshots[member.agent.id] ?? []) {
+          scopeEntries.push({ baseId: parseScopedChatAskId(scopedChatAskId(offer.id, proj)).baseId, scope: proj });
+        }
+      }
+    }
+    for (const saved of rememberedChatAsks.values()) {
+      const proj = saved.projectId.toLowerCase();
+      if (!proj) continue;
+      scopeEntries.push({ baseId: parseScopedChatAskId(scopedChatAskId(saved.offer.id, proj)).baseId, scope: proj });
+    }
+    const ambiguousBaseIds = ambiguousChatAskBases(scopeEntries);
+
     const offersByProject = new Map<string, ChatDecisionState[]>();
     const metaById = new Map<string, { projectId: string; projectName: string; laneLabel?: string; agentId: string; agentTitle: string }>();
-    const seenByProject = new Map<string, Set<string>>();
+    const indexByProject = new Map<string, Map<string, number>>();
     const addOffer = (
       projectId: string,
       projectName: string,
@@ -2667,16 +2689,28 @@ export function BoringDecisionDesk({
     ) => {
       const proj = projectId.toLowerCase();
       const canonicalId = scopedChatAskId(rawOffer.id, proj);
-      const seen = seenByProject.get(proj) ?? new Set<string>();
-      if (seen.has(canonicalId)) return;
-      seen.add(canonicalId);
-      seenByProject.set(proj, seen);
+      const baseId = parseScopedChatAskId(canonicalId).baseId;
       const closedMirror = Boolean(rawOffer.sourceRef && closedMirrorRefsByProject.get(proj)?.has(rawOffer.sourceRef));
-      const answered = rawOffer.answered || closedMirror || isDecisionDismissed(canonicalId);
+      const answered = rawOffer.answered || closedMirror || isDecisionDismissed(canonicalId, [], {
+        allowLegacyBase: !ambiguousBaseIds.has(baseId),
+        sourceRef: rawOffer.sourceRef,
+      });
       const offer: ChatDecisionState = canonicalId === rawOffer.id && answered === rawOffer.answered
         ? rawOffer
         : { ...rawOffer, id: canonicalId, answered };
       const list = offersByProject.get(proj) ?? [];
+      const projIndex = indexByProject.get(proj) ?? new Map<string, number>();
+      const existingIdx = projIndex.get(canonicalId);
+      if (existingIdx != null) {
+        // An unanswered newer ask with the same wording must win over an older answered occurrence.
+        if (list[existingIdx].answered && !offer.answered) {
+          list[existingIdx] = offer;
+          metaById.set(canonicalId, { projectId, projectName, laneLabel, agentId, agentTitle });
+        }
+        return;
+      }
+      projIndex.set(canonicalId, list.length);
+      indexByProject.set(proj, projIndex);
       list.push(offer);
       offersByProject.set(proj, list);
       if (!metaById.has(canonicalId)) {
@@ -2714,8 +2748,12 @@ export function BoringDecisionDesk({
       );
     }
 
-    return { offersByProject, metaById };
+    return { offersByProject, metaById, ambiguousBaseIds };
   }, [views, chatSnapshots, rememberedChatAsks, closedMirrorRefsByProject, dismissedRev]);
+  useEffect(() => {
+    if (!isOneDecide) return;
+    setAmbiguousChatAskBases(chatCollection.ambiguousBaseIds);
+  }, [isOneDecide, chatCollection.ambiguousBaseIds]);
   const chatOffersByProject = chatCollection.offersByProject;
   const decideCounts = useMemo(
     () => computeDecideCounts({
@@ -2753,16 +2791,79 @@ export function BoringDecisionDesk({
     }
     return out;
   }, [isOneDecide, decideCounts.unloggedChatOffersByProject, chatCollection.metaById]);
-  // Forget remembered chat asks once they are observed answered or closed as a logged mirror.
+  const observedChatIds = useMemo(
+    () => views.flatMap((v) => chatAskMembersForView(v).map((m) => m.agent.id)),
+    [views],
+  );
+  const allChatsLoaded = observedChatIds.every((id) => chatStatuses[id]?.loaded);
+  const anyChatError = observedChatIds.some((id) => Boolean(chatStatuses[id]?.error));
+  // Forget remembered chat asks and prepared sends once answered, dismissed, or closed as a logged mirror.
   useEffect(() => {
-    if (!isOneDecide || rememberedChatAsks.size === 0) return;
-    for (const saved of rememberedChatAsks.values()) {
-      const proj = saved.projectId.toLowerCase();
-      const canonicalId = scopedChatAskId(saved.offer.id, proj);
-      const observed = chatOffersByProject.get(proj)?.find((o) => o.id === canonicalId);
-      if (observed?.answered) forgetRememberedChatAsk(canonicalId);
+    if (!isOneDecide) return;
+    if (rememberedChatAsks.size > 0) {
+      for (const saved of rememberedChatAsks.values()) {
+        const proj = saved.projectId.toLowerCase();
+        const canonicalId = scopedChatAskId(saved.offer.id, proj);
+        const baseId = parseScopedChatAskId(canonicalId).baseId;
+        const observed = chatOffersByProject.get(proj)?.find((o) =>
+          o.id === canonicalId && (!saved.offer.sourceRef || !o.sourceRef || o.sourceRef === saved.offer.sourceRef),
+        );
+        const closedMirror = Boolean(saved.offer.sourceRef && closedMirrorRefsByProject.get(proj)?.has(saved.offer.sourceRef));
+        const dismissed = isDecisionDismissed(canonicalId, [], {
+          allowLegacyBase: !chatCollection.ambiguousBaseIds.has(baseId),
+          sourceRef: saved.offer.sourceRef,
+        });
+        if (observed?.answered || closedMirror || dismissed) {
+          forgetRememberedChatAsk(canonicalId, saved.offer.sourceRef);
+          forgetAskSend(chatAskDismissKey(canonicalId, saved.offer.sourceRef));
+          forgetAskSend(canonicalId);
+        }
+      }
     }
-  }, [isOneDecide, rememberedChatAsks, chatOffersByProject]);
+    const sendIds = getAskSendIds();
+    if (sendIds.length > 0) {
+      const answeredKeys = new Set<string>();
+      const openKeys = new Set<string>();
+      for (const offers of chatOffersByProject.values()) {
+        for (const o of offers) {
+          const k = chatAskDismissKey(o.id, o.sourceRef);
+          if (o.answered) answeredKeys.add(k);
+          else {
+            openKeys.add(k);
+            openKeys.add(o.id);
+          }
+        }
+      }
+      for (const key of sendIds) {
+        if (answeredKeys.has(key)) {
+          forgetAskSend(key);
+          continue;
+        }
+        const atIdx = key.indexOf("@message:");
+        const baseAskId = atIdx > 0 ? key.slice(0, atIdx) : key;
+        const sourceRef = atIdx > 0 ? key.slice(atIdx + 1) : undefined;
+        const parsed = parseScopedChatAskId(baseAskId);
+        if (isDecisionDismissed(baseAskId, [], {
+          allowLegacyBase: !chatCollection.ambiguousBaseIds.has(parsed.baseId),
+          sourceRef,
+        })) {
+          forgetAskSend(key);
+          continue;
+        }
+        if (parsed.scope && sourceRef && closedMirrorRefsByProject.get(parsed.scope)?.has(sourceRef)) {
+          forgetAskSend(key);
+          continue;
+        }
+        const snap = getAskSendState(key);
+        if (snap && snap.status !== "sending" && !openKeys.has(key)) {
+          // Only drop non-sending prepared sends when all relevant feeds loaded cleanly and the ask is gone.
+          if (store.loaded && !store.error && allChatsLoaded && !anyChatError) {
+            forgetAskSend(key);
+          }
+        }
+      }
+    }
+  }, [isOneDecide, rememberedChatAsks, chatOffersByProject, chatCollection.ambiguousBaseIds, closedMirrorRefsByProject, dismissedRev, store.loaded, store.error, allChatsLoaded, anyChatError]);
   // Migrate legacy unscoped chat ask drafts when exactly one open ask shares that legacy base id.
   useEffect(() => {
     if (!isOneDecide || chatAsks.length === 0) return;
@@ -2817,12 +2918,6 @@ export function BoringDecisionDesk({
     () => chatAsks.filter((c) => !c.projectId || visibleIds.has(c.projectId.toLowerCase()) || c.offer.id === decideTarget.askId),
     [chatAsks, visibleIds, decideTarget.askId],
   );
-  const observedChatIds = useMemo(
-    () => views.flatMap((v) => chatAskMembersForView(v).map((m) => m.agent.id)),
-    [views],
-  );
-  const allChatsLoaded = observedChatIds.every((id) => chatStatuses[id]?.loaded);
-  const anyChatError = observedChatIds.some((id) => Boolean(chatStatuses[id]?.error));
   const proposalStatus = useProposalStatus();
   const [targetedAskId, setTargetedAskId] = useState<string | null>(null);
   const [askGoneNotice, setAskGoneNotice] = useState(false);
@@ -3963,7 +4058,7 @@ export function BoringDecisionDesk({
           <div className="boring-decision-cards" data-testid="decide-chat-asks">
             {visibleChatAsks.map((c) => (
               <OneDecideChatAskCard
-                key={c.offer.id}
+                key={chatAskDismissKey(c.offer.id, c.offer.sourceRef)}
                 projectId={c.projectId}
                 projectName={c.projectName}
                 laneLabel={c.laneLabel}

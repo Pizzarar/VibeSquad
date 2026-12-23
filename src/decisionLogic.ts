@@ -124,6 +124,34 @@ export function parseScopedChatAskId(id: string): { baseId: string; scope: strin
   return { baseId: `decision:${rest.slice(sep + 1)}`, scope: normalizeAskScope(scope) || null };
 }
 
+/** Per-occurrence dismissal/send key when a chat ask carries a message sourceRef (keeps new asks with identical wording open). */
+export function chatAskDismissKey(canonicalId: string, sourceRef?: string | null): string {
+  const ref = String(sourceRef ?? "").trim();
+  return ref ? `${canonicalId}@${ref}` : canonicalId;
+}
+
+/**
+ * Compute base chat ask ids (`decision:*:...`) that appear in 2+ distinct scopes/projects.
+ * Legacy unscoped dismissals cannot tell those projects apart, so callers must keep both asks visible.
+ */
+export function ambiguousChatAskBases(
+  entries: Iterable<{ baseId: string; scope?: string | null }>,
+): Set<string> {
+  const scopesByBase = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    const scope = normalizeAskScope(entry.scope);
+    if (!entry.baseId || !scope) continue;
+    const set = scopesByBase.get(entry.baseId) ?? new Set<string>();
+    set.add(scope);
+    scopesByBase.set(entry.baseId, set);
+  }
+  const out = new Set<string>();
+  for (const [baseId, scopes] of scopesByBase) {
+    if (scopes.size > 1) out.add(baseId);
+  }
+  return out;
+}
+
 /**
  * True only when an agent's active owner `needs-you` label explicitly matches the answered chat ask summary.
  * Prevents answering an unlogged chat ask from clearing an unrelated `needs-you` label on the same agent.
@@ -211,7 +239,7 @@ function matchesReply(offer: DecisionOffer, source: string, reply: UserReply, ag
 export function chatDecisionStates(
   agentId: string,
   entries: readonly DecisionEntry[],
-  isDismissed: (id: string) => boolean = () => false,
+  isDismissed: (id: string, sourceRef?: string) => boolean = () => false,
 ) {
   const offers = new Map<string, { offer: DecisionOffer; chatId: string; answered: boolean }>();
   for (const entry of entries) {
@@ -221,9 +249,11 @@ export function chatDecisionStates(
     if (item.type === "assistant_message") {
       for (const offer of decisionsFromText(agentId, item.text, messageSourceRef(agentId, entry))) {
         if (!offer) continue;
-        const answered = offers.get(offer.id)?.answered ?? false;
-        offers.delete(offer.id);
-        offers.set(offer.id, { offer, chatId, answered });
+        // Key by offer.id + sourceRef when present so a NEW ask with the same wording never inherits an earlier answered state.
+        const key = offer.sourceRef ? `${offer.id}\u0000${offer.sourceRef}` : offer.id;
+        const answered = offers.get(key)?.answered ?? false;
+        offers.delete(key);
+        offers.set(key, { offer, chatId, answered });
       }
     } else {
       const reply = parseUserReply(agentId, entry);
@@ -235,7 +265,7 @@ export function chatDecisionStates(
     }
   }
   return [...offers.values()].reverse().map(({ offer, answered }) => ({
-    ...offer, answered: answered || isDismissed(offer.id),
+    ...offer, answered: answered || isDismissed(offer.id, offer.sourceRef),
   }));
 }
 
@@ -243,7 +273,7 @@ export function chatDecisionStates(
 export function decisionFromEntries(
   agentId: string,
   entries: readonly (DecisionEntry | undefined)[],
-  isDismissed: (id: string) => boolean = () => false,
+  isDismissed: (id: string, sourceRef?: string) => boolean = () => false,
 ): DecisionOffer | null {
   let newest = true;
   const replies: UserReply[] = [];
@@ -261,7 +291,7 @@ export function decisionFromEntries(
     if (offer) {
       const matchIdx = replies.findIndex(r => matchesReply(offer, chatId, r, agentId));
       if (matchIdx !== -1) replies.splice(matchIdx, 1);
-      else if (!isDismissed(offer.id) && (offer.kind === "answer" || newest)) return offer;
+      else if (!isDismissed(offer.id, offer.sourceRef) && (offer.kind === "answer" || newest)) return offer;
     }
     newest = false;
   }

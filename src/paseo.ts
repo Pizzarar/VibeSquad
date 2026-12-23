@@ -320,11 +320,12 @@ export function prepareAskSend(
       notifyAskSend(entry);
       entry.attempt = deliver(entry.agentId, entry.text, { images: opts?.images, opts: opts?.opts }, sendId).then(
         () => {
+          retryableSends.delete(sendId);
+          markDelivered(sendId);
+          if (askSends.get(askId) !== entry) return;
           entry.attempt = undefined;
           entry.status = "delivered";
           entry.error = undefined;
-          retryableSends.delete(sendId);
-          markDelivered(sendId);
           notifyAskSend(entry);
           if (!entry.deliveredNotified) {
             entry.deliveredNotified = true;
@@ -333,10 +334,14 @@ export function prepareAskSend(
         },
         (error) => {
           const msg = error instanceof Error ? error.message : String(error);
+          failPending(sendId, msg);
+          if (askSends.get(askId) !== entry) {
+            retryableSends.delete(sendId);
+            throw error;
+          }
           entry.attempt = undefined;
           entry.status = "failed";
           entry.error = msg;
-          failPending(sendId, msg);
           notifyAskSend(entry);
           throw error;
         },
@@ -362,6 +367,20 @@ export async function retryAskSend(askId: string): Promise<void> {
   const entry = askSends.get(askId);
   if (!entry) return;
   await entry.send();
+}
+
+export function getAskSendIds(): string[] {
+  return [...askSends.keys()];
+}
+
+/** Drop a prepared send once its ask is answered, dismissed, or closed so it can never be reused or resent. */
+export function forgetAskSend(askId: string): void {
+  const entry = askSends.get(askId);
+  if (!entry && !askSendSnapshots.has(askId)) return;
+  if (entry?.clientMsgId) retryableSends.delete(entry.clientMsgId);
+  askSends.delete(askId);
+  askSendSnapshots.delete(askId);
+  for (const l of askSendSubs) l();
 }
 
 export function resetAskSendsForTest(): void {

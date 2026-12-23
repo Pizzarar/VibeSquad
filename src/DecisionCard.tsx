@@ -25,12 +25,12 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   const projectScope = pin?.squad.id ?? agentLabels.team ?? "";
   const canonicalId = scopedChatAskId(offer.id, projectScope);
   const dv = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
-  const [hidden, setHidden] = useState(() => isDecisionDismissed(canonicalId));
+  const [hidden, setHidden] = useState(() => isDecisionDismissed(canonicalId, [], { sourceRef: offer.sourceRef }));
   const [full, setFull] = useState(false); // touch has no title tooltip: tapping a pin's one-line question shows all of it
   useEffect(() => {
-    setHidden(isDecisionDismissed(canonicalId));
+    setHidden(isDecisionDismissed(canonicalId, [], { sourceRef: offer.sourceRef }));
     setFull(false);
-  }, [canonicalId, dv]);
+  }, [canonicalId, offer.sourceRef, dv]);
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
   const [notNow, setNotNow] = useState(false); // UX R6 m1: "Not now" hid the card; an Apply option brings it back
@@ -129,7 +129,7 @@ export function usePinnedDecision(agentId: string, entries: Parameters<typeof de
   useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const agent = getPaseoState().agents.get(agentId);
   const projectScope = findPinForAgent(agentId)?.squad.id ?? ((agent?.labels ?? {}) as Record<string, string>).team ?? "";
-  return pin ? decisionFromEntries(agentId, entries, (id) => isDecisionDismissed(scopedChatAskId(id, projectScope))) : null;
+  return pin ? decisionFromEntries(agentId, entries, (id, sourceRef) => isDecisionDismissed(scopedChatAskId(id, projectScope), [], { sourceRef })) : null;
 }
 
 export type ChatDecisionState = ReturnType<typeof chatDecisionStates>[number];
@@ -139,7 +139,7 @@ export function useChatDecisions(agentId: string, entries: Parameters<typeof cha
   const version = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const agent = getPaseoState().agents.get(agentId);
   const scope = projectScope ?? findPinForAgent(agentId)?.squad.id ?? ((agent?.labels ?? {}) as Record<string, string>).team ?? "";
-  return useMemo(() => enabled ? chatDecisionStates(agentId, entries, (id) => isDecisionDismissed(scopedChatAskId(id, scope))) : noDecisions,
+  return useMemo(() => enabled ? chatDecisionStates(agentId, entries, (id, sourceRef) => isDecisionDismissed(scopedChatAskId(id, scope), [], { sourceRef })) : noDecisions,
     [agentId, entries, enabled, version, scope]);
 }
 

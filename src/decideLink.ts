@@ -47,15 +47,20 @@ export function rememberChatAsk(chatAsk: DecideTargetChatAsk): DecideTargetChatA
   return normalized;
 }
 
-export function forgetRememberedChatAsk(askId: string): void {
+export function forgetRememberedChatAsk(askId: string, sourceRef?: string): void {
   if (!askId) return;
   const parsed = parseScopedChatAskId(askId);
+  const matchesRef = (saved: DecideTargetChatAsk | undefined) => {
+    if (!saved) return false;
+    if (!sourceRef || !saved.offer.sourceRef) return true;
+    return saved.offer.sourceRef === sourceRef;
+  };
   let next: Map<string, DecideTargetChatAsk> | null = null;
-  if (rememberedChatAsks.has(askId)) {
+  if (rememberedChatAsks.has(askId) && matchesRef(rememberedChatAsks.get(askId))) {
     next = new Map(rememberedChatAsks);
     next.delete(askId);
   }
-  if (parsed.baseId !== askId && rememberedChatAsks.has(parsed.baseId)) {
+  if (parsed.baseId !== askId && rememberedChatAsks.has(parsed.baseId) && matchesRef(rememberedChatAsks.get(parsed.baseId))) {
     next ??= new Map(rememberedChatAsks);
     next.delete(parsed.baseId);
   }
