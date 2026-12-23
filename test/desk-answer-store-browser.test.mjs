@@ -154,9 +154,11 @@ test("Undo returns focus to Send, and nothing is sent", { skip, timeout: 120_000
 });
 
 const LONG = "Overview, with the release notes folded under it and the credits after them, so the owner can read the whole change list without opening a second tab or scrolling the rail";
+// The Promise track left the shell (idea-3140), so the workspace and its notice are ~900px wide at 1440: a longer answer keeps this a several-line notice.
+const LONGER = LONG + ", and the Hub can schedule the next batch from the same notice before the weekend sync starts for every lane";
 test("leaving Decide during the countdown sends once and the Sent notice stays on screen, clear of the chat composer", { skip, timeout: 120_000 }, async t => {
   await visit(t, [ask("a3", "Name the overview tab?")], async (page, state) => {
-    const notice = await sendAndLeave(page, "a3", LONG);
+    const notice = await sendAndLeave(page, "a3", LONGER);
     assert.match(await notice.innerText(), /Sent 1 answer: Name the overview tab\? · reply "Overview, with the release notes/);
     assert.equal(state.posts.length, 1, "sent exactly once");
     await page.waitForTimeout(5600);
