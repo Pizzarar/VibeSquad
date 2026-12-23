@@ -238,22 +238,32 @@ async function defaultGitLogMerges(repoDir, ref) {
   return stdout;
 }
 
-async function loadMergesByUnit(repoDir, gitLogFn) {
+function isMissingRefError(err) {
+  const msg = `${err?.stderr ?? ""}\n${err?.message ?? ""}`;
+  return /(?:unknown revision|ambiguous argument|bad revision)/i.test(msg);
+}
+
+async function loadMergesByUnit(repoDir, gitLogFn, allowEmptyOnMissingRefs = false) {
   const run = gitLogFn ?? defaultGitLogMerges;
   let stdout = "";
   let loaded = false;
+  let allMissingRef = true;
   for (const ref of ["origin/master", "master"]) {
     try {
       stdout = await run(repoDir, ref);
       loaded = true;
       break;
-    } catch {
+    } catch (err) {
+      if (!isMissingRefError(err)) allMissingRef = false;
       // Try fallback ref.
     }
   }
-  if (!loaded) return null;
+  if (!loaded) {
+    if (allowEmptyOnMissingRefs && allMissingRef) return { byUnit: new Map(), mergesLoaded: false };
+    return null;
+  }
   const byUnit = new Map();
-  if (typeof stdout !== "string" || !stdout) return byUnit;
+  if (typeof stdout !== "string" || !stdout) return { byUnit, mergesLoaded: true };
   for (const rawLine of stdout.split("\n")) {
     if (!rawLine) continue;
     const parts = rawLine.split("\0");
@@ -269,7 +279,7 @@ async function loadMergesByUnit(repoDir, gitLogFn) {
     if (!list) { list = []; byUnit.set(unit, list); }
     list.push({ sha, ts });
   }
-  return byUnit;
+  return { byUnit, mergesLoaded: true };
 }
 
 function resolveScope(opts) {
@@ -647,20 +657,25 @@ function getDirRecords(agentsDir, cache, now, maxAgeMs, opts) {
   return dirEntry.inFlight;
 }
 
-export async function scanTimelineHistory(opts = {}) {
+async function scanTimelineHistoryInternal(opts = {}) {
   const scope = resolveScope(opts);
   if (!scope) return null;
   const cache = opts.cache ?? sharedCache;
   const now = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
   const maxAgeMs = typeof opts.maxAgeMs === "number" ? opts.maxAgeMs : HISTORY_MAX_AGE_MS;
 
-  const mergesPromise = loadMergesByUnit(scope.repoDir, opts.gitLogFn);
+  const mergesPromise = loadMergesByUnit(scope.repoDir, opts.gitLogFn, Boolean(opts.allowEmptyOnMissingRefs));
   const records = await getDirRecords(scope.agentsDir, cache, now, maxAgeMs, opts);
-  const mergesByUnit = await mergesPromise;
-  if (mergesByUnit === null) return null;
-  const units = aggregateUnits(records, scope, mergesByUnit);
+  const mergesResult = await mergesPromise;
+  if (mergesResult === null) return null;
+  const units = aggregateUnits(records, scope, mergesResult.byUnit);
   const generatedAt = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
-  return { generatedAt, units };
+  return { snapshot: { generatedAt, units }, mergesLoaded: mergesResult.mergesLoaded };
+}
+
+export async function scanTimelineHistory(opts = {}) {
+  const result = await scanTimelineHistoryInternal(opts);
+  return result ? result.snapshot : null;
 }
 
 export function getTimelineHistory(opts = {}) {
@@ -671,7 +686,7 @@ export function getTimelineHistory(opts = {}) {
     const key = `${scope.agentsDir}\0${scope.projectKey}\0${scope.repoDir}`;
     let entry = cache.projects.get(key);
     if (!entry) {
-      entry = { snapshot: null, lastScanStartedAt: null, inFlight: null };
+      entry = { snapshot: null, mergesLoaded: false, lastScanStartedAt: null, inFlight: null };
       cache.projects.set(key, entry);
     }
     const now = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
@@ -680,9 +695,17 @@ export function getTimelineHistory(opts = {}) {
       : HISTORY_REFRESH_INTERVAL_MS;
     if (!entry.inFlight && (entry.lastScanStartedAt === null || now - entry.lastScanStartedAt >= refreshIntervalMs)) {
       entry.lastScanStartedAt = now;
-      entry.inFlight = scanTimelineHistory({ ...opts, cache, reuseDirIfFreshMs: refreshIntervalMs })
-        .then(snap => {
-          if (snap) entry.snapshot = snap;
+      entry.inFlight = scanTimelineHistoryInternal({
+        ...opts,
+        cache,
+        reuseDirIfFreshMs: refreshIntervalMs,
+        allowEmptyOnMissingRefs: !entry.mergesLoaded,
+      })
+        .then(result => {
+          if (result) {
+            entry.mergesLoaded = Boolean(result.mergesLoaded);
+            entry.snapshot = result.snapshot;
+          }
         })
         .catch(() => {
           // Leave previous snapshot (or null before first scan) intact.

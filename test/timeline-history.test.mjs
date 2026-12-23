@@ -636,3 +636,63 @@ test("item 4: keeps last good snapshot when git log fails on both refs", async t
   assert.equal(after.units[0].landedAt, mergeSec * 1000, "landedAt must not be wiped to null");
   assert.deepEqual(refsTried, ["origin/master", "master"]);
 });
+
+test("missing origin/master and master refs still load history and refresh until merges load, then preserve good snapshot", async t => {
+  const { root, agentsDir, teamsConfig } = mkSandbox(t);
+  let clock = 1_800_000_000_000;
+  const sha = "a".repeat(40);
+  const mergeSec = Math.floor((clock - 20_000) / 1000);
+  writeAgent(agentsDir, "rn-u1", [
+    createdLine({ ts: clock - 100_000, cwd: "/home/u/.vibesquad/worktrees/VibeSquad/unit-one", profile: "Implement" }),
+  ], clock - 10_000);
+
+  let mode = "missing-ref";
+  const missingErr = (ref) => Object.assign(new Error(`fatal: ambiguous argument '${ref}': unknown revision or path not in the working tree.`), {
+    stderr: `fatal: ambiguous argument '${ref}': unknown revision or path not in the working tree.`,
+  });
+  const opts = {
+    homeDir: root,
+    rootDir: root,
+    teamsConfig,
+    project: "vibesquad",
+    nowFn: () => clock,
+    refreshIntervalMs: HISTORY_REFRESH_INTERVAL_MS,
+    gitLogFn: async (_repoDir, ref) => {
+      if (mode === "missing-ref") throw missingErr(ref);
+      return `${sha}\0${mergeSec}\0Merge unit-one: landed (@vibesquad)\n`;
+    },
+  };
+
+  assert.equal(getTimelineHistory(opts), null);
+  const first = await waitFor(() => getTimelineHistory(opts));
+  assert.deepEqual(first.units.map(u => u.unit), ["unit-one"]);
+  assert.equal(first.units[0].landedSha, null);
+
+  // Refresh while refs are still absent still discovers new units.
+  writeAgent(agentsDir, "rn-u2", [
+    createdLine({ ts: clock - 90_000, cwd: "/home/u/.vibesquad/worktrees/VibeSquad/unit-two", profile: "Implement" }),
+  ], clock - 5_000);
+  clock += HISTORY_REFRESH_INTERVAL_MS + 1000;
+  const second = await waitFor(() => {
+    const snap = getTimelineHistory(opts);
+    return snap?.units?.some(u => u.unit === "unit-two") ? snap : null;
+  });
+  assert.deepEqual(second.units.map(u => u.unit).sort(), ["unit-one", "unit-two"]);
+
+  // Once merges load successfully, a later missing-ref failure must NOT wipe landedSha.
+  mode = "ok";
+  clock += HISTORY_REFRESH_INTERVAL_MS + 1000;
+  const landed = await waitFor(() => {
+    const snap = getTimelineHistory(opts);
+    return snap?.units?.find(u => u.unit === "unit-one")?.landedSha === sha ? snap : null;
+  });
+  assert.equal(landed.units.find(u => u.unit === "unit-one").landedSha, sha);
+
+  mode = "missing-ref";
+  clock += HISTORY_REFRESH_INTERVAL_MS + 1000;
+  getTimelineHistory(opts);
+  await new Promise(r => setTimeout(r, 40));
+  const after = getTimelineHistory(opts);
+  assert.equal(after.generatedAt, landed.generatedAt, "missing-ref error after good merge scan keeps previous snapshot");
+  assert.equal(after.units.find(u => u.unit === "unit-one").landedSha, sha);
+});
