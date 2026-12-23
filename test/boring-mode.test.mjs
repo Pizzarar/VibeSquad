@@ -137,7 +137,7 @@ stub("BoringDecisionDesk.mjs", `export function DecisionDeskWorkspace() { return
 stub("decideLink.mjs", `export const OPEN_DECIDE_EVENT = "vs:open-decide"; export const SHOW_DECIDE_EVENT = "vs:show-decide"; export const openDecideAt = () => {}; export const consumePendingDecideOpen = () => false; export const requestDecideHeadingFocus = () => {}; export const clearDecideTarget = () => {}; export const consumeDecideHeadingFocus = () => false; export const getDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 }); export const useDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 });`);
 stub("decideCounts.mjs", `export const computeDecideCounts = ({ decisions, decisionsKnown }) => ({ total: decisionsKnown ? decisions.length : null, byProject: new Map(), asleepCount: 0, asleepOldestTs: null, awakeDecisions: decisions, asleepDecisions: [] });`);
 stub("proposalCounts.mjs", `export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};`);
-stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; } export const useTimeline = () => ({ entries: [] });`);
+stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; } export const useTimeline = () => ({ entries: [] }); export const useSharedChatAskTimeline = () => ({ entries: [], loaded: true, error: null });`);
 stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => { globalThis.__laneRemove = o?.onRemove; return ["lane", v.team.id, p.lane.id, Boolean(o?.onRemove), o?.displayName]; }; export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; export const parseUrlState = (search) => { const p = new URLSearchParams(search); return { team: p.get("team") || null, agent: p.get("agent") || null }; };`);
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
 stub("PinRemove.mjs", `export function RemoveTeamDialog() { return null; }`);
@@ -994,17 +994,26 @@ writeFileSync(join(dir, "attentionLocal.mjs"), `export const isMarkedUnread = ()
 writeFileSync(join(dir, "boringHeaderStripStub.mjs"), tsx("boringHeaderStrip.ts"));
 // isHubLane stub: the real one pulls in React via teams.ts (same rule, covered by teams tests).
 writeFileSync(join(dir, "identity.mjs"), tsx("identity.ts").replace("\"../teams.example.json\"", JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "..", "teams.example.json")).href)));
+writeFileSync(join(dir, "objectRef.mjs"), tsx("objectRef.ts"));
+writeFileSync(
+  join(dir, "contextChipLogic.mjs"),
+  tsx("contextChipLogic.ts").replace(/from "\.\/objectRef\.ts"/, `from "./objectRef.mjs"`),
+);
+writeFileSync(
+  join(dir, "decisionLogic.mjs"),
+  tsx("decisionLogic.ts").replace(/from "\.\/contextChipLogic\.ts"/, `from "./contextChipLogic.mjs"`),
+);
 writeFileSync(
   join(dir, "attentionItems.mjs"),
   tsx("attentionItems.ts")
     .replace(/from "\.\/attentionLocal\.ts"/, `from "./attentionLocal.mjs"`)
     .replace(/from "\.\/boringHeaderStrip\.ts"/, `from "./boringHeaderStripStub.mjs"`)
+    .replace(/from "\.\/decisionLogic\.ts"/, `from "./decisionLogic.mjs"`)
 );
 globalThis.__resp = [];
 globalThis.__cleared = [];
 stub("paseoInbox.mjs", `export const bumpAgents = () => {}; export const clearAgentAttention = (id) => { globalThis.__cleared.push(["attention", id]); return Promise.resolve(); }; export const clearNeedsYou = (a) => { globalThis.__cleared.push(["needs-you", a.id]); return Promise.resolve(); }; export const snoozeNeedsYou = () => Promise.resolve();`);
 stub("PermissionCard.mjs", `export const respondToPermission = (...a) => { globalThis.__resp.push(a); return Promise.resolve(); };`);
-stub("contextChipLogic.mjs", "export const messageSource = () => null;");
 stub("DecisionCard.mjs", "const offers = []; export const useChatDecisions = () => offers;");
 writeFileSync(join(dir, "reasonClip.mjs"), tsx("reasonClip.ts"));
 writeFileSync(
