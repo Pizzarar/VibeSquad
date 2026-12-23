@@ -57,7 +57,7 @@ writeFileSync(join(dir, "etTime.mjs"), transformSync("etTime.ts", readFileSync(j
 stub("attentionItems.mjs", `export const formatAge = (ts, now = Date.now()) => Number.isFinite(ts) ? Math.max(0, Math.round((now - ts) / 60000)) + "m" : ""; export const isCountedAttention = item => item.kind !== "finished"; export const attentionItems = () => []; export const countedItems = items => items.filter(isCountedAttention); export const stalledCount = () => 0; export const isInNeedsYou = () => false; export const glyphStatusOf = (a) => a.status; export const matchesChatDecision = (item, offer) => item.id === offer.id || item.decisionId === offer.id || Boolean(item.sourceIds?.includes(offer.id)) || Boolean(offer.sourceRef && item.sourceRef === offer.sourceRef); export const withoutChatDecisionMirrors = items => items;`);
 stub("DeskControllerFlip.mjs", "export const DeskControllerFlip = () => null;");
 stub("skin.mjs", `export const writeSkin = () => {};`);
-stub("useSkin.mjs", `export const useSkin = () => false; export const useSkinAttribute = () => {};`); // the old look, which these tests cover
+stub("useSkin.mjs", `export const useSkin = () => globalThis.__mockSkin === true; export const useSkinAttribute = () => {};`); // the old look, which these tests cover
 stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; export const directionHoldLabel = () => 'Held';");
 stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
 stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null;");
@@ -97,6 +97,7 @@ const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
 const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc + "\nexport { NewWaiver, ReviewWaivers, grantStatus, waiverScope };", { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
+  .replace(/import\("\.\/\w+\.css"\)/g, "Promise.resolve()")
   .replace(/from "\.\.\/server\/token-flag-text\.mjs"/, `from "./token-flag-text.mjs"`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
 // Shared answer state (R9) lives in its own module; the desk imports it.
@@ -1904,6 +1905,35 @@ for (const mounted of [true, false]) {
     else assert.deepEqual(M.getAnswerNotices().map((n) => [n.tone, n.text]), [["warn", M.NOT_SENT_ELSEWHERE_TEXT]], "the dock says why");
   });
 }
+
+test("Go with all picks: a refused lock says so and stages nothing; a free one stages, locks and sends", async (t) => {
+  M.resetDecisionStoreForTest();
+  globalThis.__mockSkin = true;
+  t.after(() => { delete globalThis.__mockSkin; M.unlockDecisionAsks(["g1"]); M.resetDecisionStoreForTest(); });
+  const pick = { kind: "yesno", lean: "Yes, ship it" };
+  const st = { open: [ask("g1", "Ship one?", pick), ask("g2", "Ship two?", pick)] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  const views = [squad("alpha", "Alpha")];
+  const d = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 10_000 });
+  t.after(() => d.unmount());
+  d.render();
+  M.updateDecisionDrafts(() => ({}));
+  const goAll = byId(d.render(), "decide-mock-go-all-picks").props.onClick;
+  assert.equal(M.lockDecisionAsks(["g1"]), true, "another surface takes one ask before the click lands");
+  goAll();
+  assert.equal(textOf(byId(d.render(), "boring-decision-banner")), M.NOT_SENT_ELSEWHERE_TEXT);
+  assert.deepEqual(M.getDecisionDrafts().drafts, {}, "no pick is left staged");
+  assert.deepEqual([...M.getDecisionDrafts().locked], ["g1"]);
+
+  M.unlockDecisionAsks(["g1"]);
+  byId(d.render(), "decide-mock-go-all-picks").props.onClick();
+  assert.deepEqual(Object.keys(M.getDecisionDrafts().drafts).sort(), ["g1", "g2"], "the picks are drafts, so Undo or a failure keeps them");
+  assert.deepEqual([...M.getDecisionDrafts().locked].sort(), ["g1", "g2"]);
+  byId(d.render(), "boring-decision-send-now-btn").props.onClick();
+  await settle(() => M.getDecisionDrafts().locked.size === 0);
+  assert.deepEqual(st.posts.map((p) => p.answers.map((a) => a.id).sort()), [["g1", "g2"]]);
+});
 
 test("a notice counts as new until a list has shown it, however late that first render is", (t) => {
   M.resetDecisionStoreForTest();

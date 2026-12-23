@@ -3683,10 +3683,20 @@ export function BoringDecisionDesk({
     }
   };
 
-  const startBatchSend = (toSend: AnswerPayloadItem[], noteSnapshot = "") => {
+  /**
+   * `stage` puts the batch's picks in the drafts, only when the lock is free, so a refused send changes no draft. It runs
+   * just before the lock (same tick, so nothing can take the asks in between): drafts of locked asks can't be changed.
+   */
+  const startBatchSend = (toSend: AnswerPayloadItem[], noteSnapshot = "", stage?: () => void) => {
     if (toSend.length === 0 || sending || pending || sendingRef.current || timerRef.current) return;
-    if (!lockDecisionAsks(toSend.map((b) => b.id), { undo: true, owner: lockOwner })) return;
-    heldRef.current = toSend.map((b) => b.id);
+    const ids = toSend.map((b) => b.id);
+    const taken = ids.some((id) => getDecisionDrafts().locked.has(id));
+    if (!taken) stage?.();
+    if (taken || !lockDecisionAsks(ids, { undo: true, owner: lockOwner })) {
+      setBanner({ tone: "err", text: NOT_SENT_ELSEWHERE_TEXT });
+      return;
+    }
+    heldRef.current = ids;
     const deadline = Date.now() + undoMs;
     setBanner(null);
     focusAfterRef.current = "undo";
@@ -3710,11 +3720,8 @@ export function BoringDecisionDesk({
     if (eligibleItems.length === 0) return;
     const leanDrafts: Record<string, StagedChoice> = {};
     for (const it of eligibleItems) leanDrafts[it.id] = leanStage(it);
-    setBanner(null);
     setBannerOpen(false);
-    setStaged((cur) => ({ ...cur, ...leanDrafts }));
-    const leanBatch = buildAnswerBatch(eligibleItems, leanDrafts);
-    startBatchSend(leanBatch, "");
+    startBatchSend(buildAnswerBatch(eligibleItems, leanDrafts), "", () => setStaged((cur) => ({ ...cur, ...leanDrafts })));
   };
 
   const answerPermissionRow = (row: NeedsYouRow, behavior: "allow" | "deny") => {
