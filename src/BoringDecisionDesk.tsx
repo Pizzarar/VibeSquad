@@ -333,6 +333,13 @@ export function notSentFailedText(item: Pick<DecisionItem, "ask" | "lean" | "alt
   return `Not sent (${error}), kept as a draft: ${item?.ask ?? ans.id} · ${what}`;
 }
 
+/** L4: the server's reply left this answer out. It may have gone out, so it is never called unsent; the draft is kept. */
+export const UNCONFIRMED_ROW_TEXT = "No reply from the server for this answer: it may have gone out. Your draft is kept; check before sending again.";
+export function unconfirmedText(item: Pick<DecisionItem, "ask" | "lean" | "alts"> | undefined, ans: AnswerPayloadItem): string {
+  const what = item ? formatSentChoiceSummary(item, ans, Infinity) : ans.text ?? ans.choice;
+  return `Not confirmed (no reply from the server, it may have gone out), kept as a draft: ${item?.ask ?? ans.id} · ${what}`;
+}
+
 /** M3: shared confirmation for answers delivered after their Send bar closed ("Sent 1 answer: <ask> · <answer>"). */
 export function sentNoticeText(sent: readonly { ask: string; summary: string }[]): string {
   return `Sent ${sent.length} ${sent.length === 1 ? "answer" : "answers"}: ${sent.map((d) => `${d.ask} · ${d.summary}`).join("; ")}`;
@@ -2412,13 +2419,15 @@ export function BoringDecisionDesk({
           });
         }
       }
-      // L4: an answer the server did not report on was not sent: it stays a draft with a row error, never counted as sent.
+      // L4: an answer the server's reply left out may or may not have gone out: never counted as sent nor called unsent;
+      // it stays a draft with a row note saying so.
       const reported = new Set(res.results.map((r) => r.id));
-      for (const b of toSend) if (!reported.has(b.id) && !res.unsent.some((u) => u.id === b.id)) nextErrs[b.id] = "No reply from the server";
-      setRowErrors(nextErrs);
+      const unconfirmed = toSend.filter((b) => !reported.has(b.id) && !res.unsent.some((u) => u.id === b.id));
+      setRowErrors({ ...nextErrs, ...Object.fromEntries(unconfirmed.map((b) => [b.id, UNCONFIRMED_ROW_TEXT])) });
       clearDecisionDrafts(succeeded);
       if (!mountedRef.current) {
         for (const [id, err] of Object.entries(nextErrs)) { const b = payloadById.get(id); if (b) pushAnswerNotice(id, notSentFailedText(itemsById.get(id), b, err)); }
+        for (const b of unconfirmed) pushAnswerNotice(b.id, unconfirmedText(itemsById.get(b.id), b));
         for (const b of res.unsent) if (!nextErrs[b.id]) pushAnswerNotice(b.id, notSentFailedText(itemsById.get(b.id), b, res.error ?? "Not sent"));
         // M3: the bar that would say "Sent" is gone; the shared notices confirm what the server delivered.
         if (sentDetails.length > 0) pushAnswerNotice(`sent:${sentDetails[0].id}`, sentNoticeText(sentDetails), "ok");
@@ -2426,11 +2435,14 @@ export function BoringDecisionDesk({
       const okCount = sentDetails.length;
       const failCount = Object.keys(nextErrs).length;
       setLastSent(okCount > 0 ? sentDetails : null);
-      if (notSent.length > 0) {
-        const head = okCount > 0 ? `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}. ` : "";
+      const unconfirmedLine = unconfirmed.length > 0
+        ? [{ tone: "err" as const, text: `${unconfirmed.length} not confirmed: no reply from the server, ${unconfirmed.length === 1 ? "it" : "they"} may have gone out (kept as ${unconfirmed.length === 1 ? "a draft" : "drafts"} below).` }]
+        : [];
+      if (notSent.length > 0 || unconfirmed.length > 0) {
         setBanner(bannerOf("err", [
           ...(okCount > 0 ? [{ tone: "ok" as const, text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}.` }] : []),
           ...notSent.map((text) => ({ tone: "err" as const, text })),
+          ...unconfirmedLine,
           ...(res.error ? [{ tone: "err" as const, text: res.error }] : failCount > 0 ? [{ tone: "err" as const, text: `${failCount} failed (kept open below).` }] : []),
         ]));
       } else if (res.error) {
