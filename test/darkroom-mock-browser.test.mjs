@@ -1,0 +1,298 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { PNG } from "pngjs";
+import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const shotsDir = process.env.VS_TEST_DARKROOM_MOCK_SHOTS || join(homedir(), ".cache", "vs-test-tmp", "hub-mock-darkroom");
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+const project = {
+  id: "vibesquad",
+  name: "VibeSquad",
+  color: "#9b72e8",
+  paths: ["VibeSquad"],
+  lanes: [{ id: "vibesquad", name: "VibeSquad", hub: true, paths: ["VibeSquad"] }],
+};
+
+const TEAMS_REGISTRY = { teams: [project], revision: "darkroom-mock" };
+
+function makeSpritePng(width, height, fillRgba, accentRgba) {
+  const png = new PNG({ width, height });
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (width * y + x) << 2;
+      const border = x < 3 || y < 3 || x >= width - 3 || y >= height - 3;
+      const band = y > height * 0.25 && y < height * 0.55 && x > width * 0.2 && x < width * 0.8;
+      const c = border ? [7, 4, 15, 255] : band ? accentRgba : fillRgba;
+      png.data[i] = c[0];
+      png.data[i + 1] = c[1];
+      png.data[i + 2] = c[2];
+      png.data[i + 3] = c[3];
+    }
+  }
+  return PNG.sync.write(png);
+}
+
+function parseRgb(str) {
+  const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(str);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+function luminance([r, g, b]) {
+  const c = [r, g, b].map((v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+}
+
+function contrastRatio(fg, bg) {
+  const l1 = luminance(fg);
+  const l2 = luminance(bg);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+const fixtures = {
+  items: [
+    // Unit: Alpha — Cast (people)
+    { source: "generated", path: "art/alpha/guide_clerk.png", name: "guide_clerk.png", ext: "png", size: 4200, modifiedAt: "2026-12-20T12:00:00Z", unit: "Alpha", kind: "cast", verdict: "PASS", palette: "#33255c #9b72e8 #4fd6cf #ff68a8 #ffc46c #d9cde9", anchorRef: "art/alpha/guide_clerk.png", color: [[155, 114, 232, 255], [79, 214, 207, 255]], sizePx: [64, 96] },
+    { source: "generated", path: "art/alpha/dock_runner.png", name: "dock_runner.png", ext: "png", size: 3900, modifiedAt: "2026-12-20T11:00:00Z", unit: "Alpha", kind: "cast", verdict: "PASS", color: [[79, 214, 207, 255], [255, 196, 108, 255]], sizePx: [64, 96] },
+    { source: "generated", path: "art/alpha/deck_watch.png", name: "deck_watch.png", ext: "png", size: 3700, modifiedAt: "2026-12-20T10:00:00Z", unit: "Alpha", kind: "cast", verdict: "PASS", color: [[255, 104, 168, 255], [247, 240, 255, 255]], sizePx: [64, 96] },
+    { source: "generated", path: "art/alpha/radio_tech.png", name: "radio_tech.png", ext: "png", size: 4000, modifiedAt: "2026-12-20T09:00:00Z", unit: "Alpha", kind: "cast", verdict: "NEEDS_REVIEW", color: [[255, 196, 108, 255], [51, 37, 92, 255]], sizePx: [64, 96] },
+    // Unit: Alpha — Buildings (2 takes on Signal Shed!)
+    { source: "generated", path: "art/alpha/storage_bay.png", name: "storage_bay.png", ext: "png", size: 8100, modifiedAt: "2026-12-20T08:00:00Z", unit: "Alpha", kind: "building", verdict: "PASS", color: [[84, 66, 138, 255], [255, 196, 108, 255]], sizePx: [128, 96] },
+    { source: "generated", path: "art/alpha/signal_shed_v1.png", name: "signal_shed_v1.png", ext: "png", size: 8200, modifiedAt: "2026-12-20T08:30:00Z", unit: "Alpha", kind: "building", verdict: "PASS", takeLabel: "Keeping", color: [[155, 114, 232, 255], [255, 104, 168, 255]], sizePx: [128, 112] },
+    { source: "generated", path: "art/alpha/signal_shed_v2.png", name: "signal_shed_v2.png", ext: "png", size: 8400, modifiedAt: "2026-12-20T08:45:00Z", unit: "Alpha", kind: "building", verdict: "NEEDS_REVIEW", takeLabel: "Take 2", color: [[79, 214, 207, 255], [255, 196, 108, 255]], sizePx: [128, 112] },
+    // Unit: Alpha — Props
+    { source: "generated", path: "art/alpha/cargo_box.png", name: "cargo_box.png", ext: "png", size: 2200, modifiedAt: "2026-12-20T07:00:00Z", unit: "Alpha", kind: "prop", verdict: "PASS", color: [[121, 223, 168, 255], [51, 37, 92, 255]], sizePx: [64, 64] },
+    { source: "generated", path: "art/alpha/winch_coil.png", name: "winch_coil.png", ext: "png", size: 2400, modifiedAt: "2026-12-20T06:00:00Z", unit: "Alpha", kind: "prop", verdict: "PASS", color: [[255, 196, 108, 255], [84, 66, 138, 255]], sizePx: [64, 64] },
+    { source: "generated", path: "art/alpha/lamp_post.png", name: "lamp_post.png", ext: "png", size: 2300, modifiedAt: "2026-12-20T05:00:00Z", unit: "Alpha", kind: "prop", verdict: "PASS", color: [[79, 214, 207, 255], [247, 240, 255, 255]], sizePx: [48, 88] },
+    // Unit: Beta — no anchor or palette (verifies honest fallback!)
+    { source: "generated", path: "art/beta/gate_panel.png", name: "gate_panel.png", ext: "png", size: 3100, modifiedAt: "2026-12-19T12:00:00Z", unit: "Beta", kind: "ui", verdict: "NEEDS_REVIEW", color: [[155, 114, 232, 255], [217, 205, 233, 255]], sizePx: [96, 64] },
+  ],
+  slots: [
+    { id: "slot-1", title: "Night Pilot", kind: "cast", unit: "Alpha", brief: "Pilot wearing reflective deck coat." },
+    { id: "slot-2", title: "North Gate", kind: "building", unit: "Alpha", brief: "Steel harbor gate with amber beacon." },
+    { id: "slot-3", title: "Signal Flag", kind: "prop", unit: "Alpha", brief: "Weathered pennant for pier rail." },
+  ],
+};
+
+const pngByPath = new Map(
+  fixtures.items.map((item) => [item.path, makeSpritePng(item.sizePx[0], item.sizePx[1], item.color[0], item.color[1])]),
+);
+const generatedPayload = fixtures.items.map(({ color: _c, sizePx: _s, ...item }) => item);
+
+test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain contrast, and skin-off regression", { skip }, async (t) => {
+  mkdirSync(shotsDir, { recursive: true });
+  const now = new Date().toISOString();
+  const agents = [
+    {
+      id: "rn-lead", title: "Overlord", provider: "fixture", model: null, status: "idle",
+      labels: { team: project.id, lane: project.id, role: "lead" },
+      cwd: "/fixture/VibeSquad", createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false,
+    },
+  ];
+  let generationPosts = 0;
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const errors = [];
+    const { page } = await openPage({
+      label: "darkroom-mock",
+      url: null,
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.skin", "final-mock");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+      routes: (context) => context.route("**/*", async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/api/teams") return route.fulfill({ json: TEAMS_REGISTRY });
+        if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+        if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+        if (url.pathname === "/__vibesquad/runner/events") {
+          return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n` });
+        }
+        if (url.pathname.endsWith("/input")) {
+          generationPosts += 1;
+          return route.fulfill({ status: 500, json: { error: "Test must not trigger real generation" } });
+        }
+        if (url.pathname === "/__vibesquad/scheduler/status") {
+          return route.fulfill({ json: { ok: true, projects: { vibesquad: { project: "vibesquad", held: false, waveNumber: 2 } }, work: [], events: [], pending: {} } });
+        }
+        if (url.pathname === "/__vibesquad/decisions") return route.fulfill({ json: { ok: true, items: [] } });
+        if (url.pathname === "/__vibesquad/proposals/find") return route.fulfill({ json: { ok: true, items: [] } });
+        if (url.pathname === "/__vibesquad/proposals/stages") return route.fulfill({ json: { ok: true, stages: {} } });
+        if (url.pathname === "/__vibesquad/leave") return route.fulfill({ json: { ok: true, projects: [{ id: "vibesquad", keepBuilding: false }] } });
+        if (url.pathname === "/__vibesquad/log") return route.fulfill({ json: [] });
+        if (url.pathname === "/__vibesquad/first-run/status" || url.pathname.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
+        if (url.pathname === "/__vibesquad/files") {
+          return route.fulfill({ json: { cwd: "/fixture/VibeSquad", files: [], truncated: false } });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/generated") {
+          return route.fulfill({ json: { items: generatedPayload, counts: { generated: generatedPayload.length, scratch: 0, repoScratch: 0 }, truncated: false } });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/asset") {
+          const path = url.searchParams.get("path");
+          const bytes = pngByPath.get(path);
+          if (!bytes) return route.fulfill({ status: 404 });
+          return route.fulfill({ contentType: "image/png", body: bytes });
+        }
+        if (url.pathname === "/__vibesquad/fs/read" && url.searchParams.get("path") === "art/darkroom-board.json") {
+          return route.fulfill({ contentType: "application/json", body: JSON.stringify({ slots: fixtures.slots }) });
+        }
+        if (url.pathname === "/__vibesquad/fs/read") return route.fulfill({ status: 404, json: { error: "not found" } });
+        if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+        return route.continue();
+      }),
+      defaultTimeout: 15_000,
+    });
+    page.on("pageerror", (e) => errors.push(e.message));
+
+    await page.goto(`${baseUrl}/?team=${project.id}`, { waitUntil: "domcontentloaded" });
+    await page.locator("#station-tab-darkroom").click();
+    await page.locator(".dr-mock-root").waitFor();
+
+    // Wait for thumbnails in the board and aside to finish decoding.
+    await page.waitForFunction(() => {
+      const imgs = [...document.querySelectorAll(".dr-mock-tile-stage img, .dr-mock-take img")];
+      return imgs.length >= 6 && imgs.every((img) => img.complete && img.naturalWidth > 0);
+    });
+
+    // Switch to unit Alpha so the style anchor & palette + multi-take building show cleanly.
+    const places = page.getByRole("toolbar", { name: "Places" });
+    await places.getByRole("button", { name: "Alpha", exact: true }).click();
+    await page.locator(".dr-mock-tile", { hasText: "Signal Shed" }).waitFor();
+
+    // Honest summary: NO "being painted" and NO "Make the N missing" button (no spend confirm path).
+    const summaryText = await page.getByTestId("dr-mock-summary").textContent();
+    assert.equal(summaryText, "8 made, 1 to review, 3 missing");
+    assert.equal(await page.getByRole("button", { name: /Make the .* missing/i }).count(), 0);
+    assert.doesNotMatch(await page.locator(".dr-mock-root").textContent(), /being painted|The harbor|Harbor master|Lighthouse/i);
+
+    // Select Signal Shed and verify side-by-side take compare.
+    await page.locator(".dr-mock-tile", { hasText: "Signal Shed" }).click();
+    const compare = page.getByRole("group", { name: "Compare takes" });
+    assert.equal(await compare.getByRole("button").count(), 2);
+    await compare.getByRole("button", { name: /Keeping/ }).waitFor();
+    await compare.getByRole("button", { name: /Take 2/ }).waitFor();
+
+    // Screenshot: dark 1920x1040
+    await page.screenshot({ path: join(shotsDir, "darkroom-mock-dark-1920x1040.png"), fullPage: false });
+
+    // Verify take switching updates highlight and aria-pressed.
+    await compare.getByRole("button", { name: /Take 2/ }).click();
+    assert.equal(await compare.getByRole("button", { name: /Take 2/ }).getAttribute("aria-pressed"), "true");
+    assert.equal(await compare.getByRole("button", { name: /Keeping/ }).getAttribute("aria-pressed"), "false");
+
+    // Verify recorded style anchor and palette swatches appear for Alpha.
+    await page.getByText("Match to Guide Clerk", { exact: true }).waitFor();
+    assert.equal(await page.locator(".dr-mock-palette .dr-mock-swatch").count(), 6);
+
+    // Verify "Say what's off" opens Stage view and "← Board" returns.
+    await page.getByRole("button", { name: "Say what’s off", exact: true }).click();
+    await page.getByTestId("darkroom-stage").waitFor();
+    await page.getByRole("button", { name: "← Board", exact: true }).click();
+    await page.locator(".dr-mock-groups").waitFor();
+
+    // Verify unit Beta shows honest style anchor fallback (no fake swatches/prose).
+    await places.getByRole("button", { name: "Beta", exact: true }).click();
+    await page.getByText("No style anchor or palette recorded yet.", { exact: true }).waitFor();
+    assert.equal(await page.locator(".dr-mock-palette").count(), 0);
+    await places.getByRole("button", { name: "Alpha", exact: true }).click();
+    await page.locator(".dr-mock-tile", { hasText: "Signal Shed" }).click();
+
+    // Verify missing slot selection in aside shows brief and disabled Generate (no live Art Agent).
+    await page.locator(".dr-mock-tile-missing", { hasText: "Night Pilot" }).click();
+    await page.getByText("Pilot wearing reflective deck coat.", { exact: true }).waitFor();
+    assert.equal(await page.locator(".dr-mock-aside").getByRole("button", { name: "Generate", exact: true }).isDisabled(), true);
+
+    // Select Signal Shed again before lineup / theme shots.
+    await page.locator(".dr-mock-tile", { hasText: "Signal Shed" }).click();
+
+    // Verify "Do they match?" lineup view + Shapes only toggle.
+    await page.getByRole("button", { name: "Do they match?", exact: true }).click();
+    await page.locator(".dr-mock-lineup-stage").waitFor();
+    await page.getByRole("button", { name: "Shapes only", exact: true }).click();
+    assert.match(await page.locator(".dr-mock-lineup-stage img").first().evaluate((el) => getComputedStyle(el).filter), /brightness\(0\)/);
+    await page.getByRole("button", { name: "What it needs", exact: true }).click();
+    await page.locator(".dr-mock-groups").waitFor();
+
+    // Verify light theme readability (>= 4.5:1) and capture light screenshot.
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = "light";
+      document.documentElement.dataset.vibe = "boring";
+    });
+    await page.waitForTimeout(150);
+    const lightChecks = await page.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      const ctx = canvas.getContext("2d");
+      const toRgb = (cssColor) => {
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = cssColor;
+        ctx.fillRect(0, 0, 1, 1);
+        const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+        return [r, g, b];
+      };
+      const sample = (sel, bgSel) => {
+        const el = document.querySelector(sel);
+        const bgEl = bgSel ? document.querySelector(bgSel) : el;
+        const fg = getComputedStyle(el).color;
+        let bg = getComputedStyle(bgEl).backgroundColor;
+        let cur = bgEl;
+        while (cur && (!bg || bg === "rgba(0, 0, 0, 0)" || bg === "transparent")) {
+          cur = cur.parentElement;
+          bg = cur ? getComputedStyle(cur).backgroundColor : "rgb(255, 255, 255)";
+        }
+        return { sel, fg, bg, fgRgb: toRgb(fg), bgRgb: toRgb(bg) };
+      };
+      return [
+        sample(".dr-mock-group-head h3", ".dr-mock-main"),
+        sample(".dr-mock-group-count", ".dr-mock-main"),
+        sample(".dr-mock-tile-label", ".dr-mock-main"),
+        sample(".dr-mock-summary", ".dr-mock-viewbar"),
+        sample(".dr-mock-viewbar button[aria-pressed='true']", ".dr-mock-viewbar button[aria-pressed='true']"),
+        sample(".dr-mock-aside-muted", ".dr-mock-aside"),
+        sample(".dr-mock-missing-box", ".dr-mock-main"),
+      ];
+    });
+    for (const check of lightChecks) {
+      const ratio = contrastRatio(check.fgRgb, check.bgRgb);
+      assert.ok(ratio >= 4.5, `Light contrast ${check.sel}: ${ratio.toFixed(2)}:1 (fg=${check.fg}, bg=${check.bg})`);
+    }
+    await page.screenshot({ path: join(shotsDir, "darkroom-mock-light-1920x1040.png"), fullPage: false });
+
+    // Verify plain mode fallback (data-plain="1") strips border-image and keeps solid borders.
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = "dark";
+      document.documentElement.dataset.plain = "1";
+    });
+    await page.waitForTimeout(100);
+    const plainStyles = await page.evaluate(() => ({
+      b1BorderImage: getComputedStyle(document.querySelector(".dr-mock-aside button.mock-b1")).borderImageSource,
+      b2BorderImage: getComputedStyle(document.querySelector(".dr-mock-aside button.mock-b2")).borderImageSource,
+      missingBorderStyle: getComputedStyle(document.querySelector(".dr-mock-missing-box")).borderTopStyle,
+    }));
+    assert.equal(plainStyles.b1BorderImage, "none");
+    assert.equal(plainStyles.b2BorderImage, "none");
+    assert.equal(plainStyles.missingBorderStyle, "solid");
+    await page.screenshot({ path: join(shotsDir, "darkroom-mock-plain-1920x1040.png"), fullPage: false });
+
+    // Verify skin OFF reverts cleanly to legacy ArtBoard DOM.
+    await page.evaluate(() => {
+      delete document.documentElement.dataset.plain;
+      delete document.documentElement.dataset.skin;
+    });
+    await page.locator(".dr-board-controls").waitFor();
+    assert.equal(await page.locator(".dr-mock-body").count(), 0);
+    assert.equal(generationPosts, 0, "Browser test must never trigger generation posts");
+    assert.deepEqual(errors, []);
+  });
+});

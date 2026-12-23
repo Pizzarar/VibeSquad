@@ -1,4 +1,4 @@
-import { type PointerEvent as ReactPointerEvent, type ReactNode, type Ref, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type PointerEvent as ReactPointerEvent, type ReactNode, type Ref, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { bytesToDataUrl, formatFileSize } from "./FilePreview";
 import { ProjectTabs } from "./ProjectTabs";
 import { useStorybookPresent } from "./StorybookView";
@@ -22,7 +22,96 @@ import {
   type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
 } from "./darkroomBoard";
 import { vsListProjectMedia, vsReadMedia, vsReadFile, VsFilesError } from "./vsFiles";
+import { SKIN_EVENT, SKIN_VALUE } from "./shellV2Logic";
 import "./darkroom.css";
+
+function subscribeMockSkin(onChange: () => void) {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener(SKIN_EVENT, onChange);
+  window.addEventListener("storage", onChange);
+  const observer = typeof MutationObserver !== "undefined" && typeof document !== "undefined"
+    ? new MutationObserver(onChange)
+    : undefined;
+  if (observer) observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
+  return () => {
+    window.removeEventListener(SKIN_EVENT, onChange);
+    window.removeEventListener("storage", onChange);
+    observer?.disconnect();
+  };
+}
+const readMockSkin = () => typeof document !== "undefined" && document.documentElement.dataset.skin === SKIN_VALUE;
+function useMockSkin(): boolean {
+  return useSyncExternalStore(subscribeMockSkin, readMockSkin, () => false);
+}
+
+const HEX_COLOR_RE = /#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})\b/gi;
+const WIDE_KIND_RE = /^(?:building|buildings|environment|environments|scene|scenes|room|rooms|office|hall|map|maps|bg|background|backgrounds|banner|banners|stage|ui)$/i;
+const kindOrder = (kind: string) => {
+  const k = kind.toLowerCase();
+  if (/^(?:people|person|cast|character|characters|npc|npcs|avatar|avatars|hero|heroes|sprite|sprites)$/.test(k)) return 0;
+  if (/^(?:building|buildings|environment|environments|scene|scenes|room|rooms|office|hall|map|maps|bg|background|backgrounds)$/.test(k)) return 1;
+  if (/^(?:thing|things|prop|props|item|items|object|objects|icon|icons)$/.test(k)) return 2;
+  if (k === "ui") return 3;
+  if (k === "image") return 4;
+  return 5;
+};
+const formatKindTitle = (kind: string) =>
+  kind.replace(/[_-]+/g, " ").replace(/\b[a-z]/g, (c) => c.toUpperCase());
+
+function extractPaletteSwatches(assets: readonly BoardAsset[]): string[] {
+  const seen = new Set<string>();
+  const colors: string[] = [];
+  for (const asset of assets) {
+    const raw = asset.manifest?.palette;
+    if (!raw) continue;
+    for (const match of raw.matchAll(HEX_COLOR_RE)) {
+      const hex = match[0].toLowerCase();
+      if (!seen.has(hex)) {
+        seen.add(hex);
+        colors.push(match[0]);
+        if (colors.length >= 10) return colors;
+      }
+    }
+  }
+  return colors;
+}
+
+function findStyleAnchor(assets: readonly BoardAsset[]): { ref: string; asset?: BoardAsset } | undefined {
+  for (const asset of assets) {
+    const ref = asset.manifest?.anchorRef?.trim();
+    if (!ref) continue;
+    const norm = ref.replaceAll("\\", "/").toLowerCase();
+    const base = norm.split("/").pop() ?? norm;
+    const target = assets.find((item) => {
+      const path = item.path.replaceAll("\\", "/").toLowerCase();
+      return path === norm || path.endsWith("/" + norm) || item.name.toLowerCase() === base;
+    });
+    return { ref, asset: target };
+  }
+  return undefined;
+}
+
+function subjectPrimaryAsset(card: SubjectCard): BoardAsset | undefined {
+  return card.buckets.Good?.find((a) => !a.manifest?.pruned)
+    ?? card.buckets["Needs Review"]?.find((a) => !a.manifest?.pruned)
+    ?? card.takes.find((a) => !a.manifest?.pruned)
+    ?? card.takes[0];
+}
+
+function assetMatchesUnit(asset: BoardAsset, unit: string): boolean {
+  return !unit || asset.manifest?.unit === unit;
+}
+
+function subjectMatchesUnit(card: SubjectCard, unit: string): boolean {
+  return !unit || card.takes.some((a) => assetMatchesUnit(a, unit));
+}
+
+type MockBoardMode = "overview" | "match" | "status";
+type MockSelection = { kind: "subject"; id: string } | { kind: "slot"; id: string };
+
+function MockTakeThumb({ cwd, asset }: { cwd: string; asset: MediaAsset }) {
+  return <BoardThumbnail key={assetKey(asset)} cwd={cwd} asset={asset} />;
+}
 
 type MediaLoad = { url: string; size: number } | { error: string };
 
@@ -417,9 +506,10 @@ function readTileSize(): TileSize {
   }
 }
 
-function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen, planned, artAgent,
-  loading, truncated, error, retry, onChange }: {
+function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, hidden, onOpen, planned, artAgent,
+  loading, truncated, error, retry, onChange, mockSkin }: {
   projectId: string;
+  projectName: string;
   cwd?: string;
   assets: BoardAsset[];
   verdicts: Record<string, string>;
@@ -434,6 +524,7 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
   error: string;
   retry?: () => void;
   onChange: (assets: BoardAsset[], change: BoardChange) => void;
+  mockSkin: boolean;
 }) {
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState("");
@@ -443,6 +534,16 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
   const [checked, setChecked] = useState(new Set<string>());
   const [pending, setPending] = useState(false);
   const [sending, setSending] = useState<string>();
+  const [sendingNewTake, setSendingNewTake] = useState(false);
+  const [mockMode, setMockMode] = useState<MockBoardMode>("overview");
+  const [activeUnit, setActiveUnit] = useState("");
+  const [mockSelection, setMockSelection] = useState<MockSelection>();
+  const [pickedTakeKey, setPickedTakeKey] = useState("");
+  const [matchKind, setMatchKind] = useState("");
+  const [shapesOnly, setShapesOnly] = useState(false);
+  const [showMockFilters, setShowMockFilters] = useState(false);
+  const [mockTweakOpen, setMockTweakOpen] = useState(false);
+  const [mockTweak, setMockTweak] = useState("");
   const [notice, setNotice] = useState("");
   const [actionError, setActionError] = useState("");
   const scroll = useRef<HTMLDivElement>(null);
@@ -452,12 +553,18 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
   const subjects = useMemo(() => buildSubjects(assets, verdicts), [assets, verdicts]);
   const slots = useMemo(() => mergeMissingSlots(planned, local), [planned, local]);
   const missing = useMemo(() => unresolvedSlots(slots, subjects), [slots, subjects]);
+  const units = useMemo(() => [...new Set([
+    ...assets.flatMap((asset) => asset.manifest?.unit ? [asset.manifest.unit] : []),
+    ...slots.flatMap((slot) => slot.unit ? [slot.unit] : []),
+  ])].sort((a, b) => a.localeCompare(b)), [assets, slots]);
+  const currentUnit = units.includes(activeUnit) ? activeUnit : "";
   const kinds = useMemo(() => [...new Set([...assets.map(boardKind), ...slots.flatMap((slot) => slot.kind || [])])].sort(), [assets, slots]);
   const activeKind = kinds.includes(kind) ? kind : "";
   const visible = useMemo(() => tab === "Missing" ? [] : filterSubjects(subjects, tab, {
     search, kind: activeKind, sort, verdicts,
-  }), [subjects, tab, search, activeKind, sort, verdicts]);
-  const visibleSlots = missing.filter((slot) => (!activeKind || slot.kind === activeKind)
+  }).filter(({ card }) => !mockSkin || subjectMatchesUnit(card, currentUnit)), [subjects, tab, search, activeKind, sort, verdicts, mockSkin, currentUnit]);
+  const visibleSlots = missing.filter((slot) => (!mockSkin || !currentUnit || slot.unit === currentUnit)
+    && (!activeKind || slot.kind === activeKind)
     && [slot.title, slot.kind, slot.brief, slot.unit].some((value) => value?.toLowerCase().includes(search.trim().toLowerCase())));
   if (sort === "Name") visibleSlots.sort((a, b) => a.title.localeCompare(b.title));
   if (sort === "Newest") visibleSlots.reverse();
@@ -465,6 +572,95 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
     (card.buckets["Old / Cleanup"] ?? []).filter((asset) => isPrunable(asset) && checked.has(assetKey(asset)))) : [];
   const deleteScope = JSON.stringify([tab, search, activeKind, ...selected.map(assetKey)]);
   const selectedBytes = selected.reduce((sum, asset) => sum + (asset.manifest?.size ?? 0), 0);
+
+  // Derived data for the final-mock categorized board, lineup view, and style anchor card.
+  const scopedAssets = useMemo(() => assets.filter((asset) => assetMatchesUnit(asset, currentUnit)), [assets, currentUnit]);
+  const scopedSubjects = useMemo(() => subjects.filter((card) => subjectMatchesUnit(card, currentUnit)), [subjects, currentUnit]);
+  const scopedMissing = useMemo(() => missing.filter((slot) => !currentUnit || slot.unit === currentUnit), [missing, currentUnit]);
+  const overviewSubjects = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    return scopedSubjects.flatMap((card) => {
+      const asset = card.buckets.Good?.find((item) => !item.manifest?.pruned)
+        ?? card.buckets["Needs Review"]?.find((item) => !item.manifest?.pruned);
+      if (!asset) return [];
+      const itemKind = boardKind(asset);
+      if (activeKind && itemKind !== activeKind) return [];
+      if (query && ![
+        card.title, asset.path, asset.name, verdicts[assetKey(asset)], roundToken(asset.manifest?.round),
+        asset.manifest && JSON.stringify(Object.values(asset.manifest)),
+      ].some((value) => value?.toLowerCase().includes(query))) return [];
+      const isGood = Boolean(card.buckets.Good?.some((item) => !item.manifest?.pruned));
+      return [{ card, asset, kind: itemKind, isGood }];
+    });
+  }, [scopedSubjects, search, activeKind, verdicts]);
+  const mockGroups = useMemo(() => {
+    type Group = {
+      key: string;
+      rawKind: string;
+      title: string;
+      items: Array<{ kind: "subject"; card: SubjectCard; asset: BoardAsset; isGood: boolean } | { kind: "slot"; slot: MissingSlot }>;
+      goodCount: number;
+      wide: boolean;
+    };
+    const byKey = new Map<string, Group>();
+    const ensure = (rawKind: string) => {
+      const clean = rawKind.trim() || "Other";
+      const key = clean.toLowerCase();
+      let group = byKey.get(key);
+      if (!group) {
+        group = { key, rawKind: clean, title: formatKindTitle(clean), items: [], goodCount: 0, wide: false };
+        byKey.set(key, group);
+      }
+      return group;
+    };
+    for (const entry of overviewSubjects) {
+      const group = ensure(entry.kind);
+      group.items.push({ kind: "subject", card: entry.card, asset: entry.asset, isGood: entry.isGood });
+      if (entry.isGood) group.goodCount++;
+    }
+    for (const slot of visibleSlots) {
+      const group = ensure(slot.kind || "Other");
+      group.items.push({ kind: "slot", slot });
+    }
+    const groups = [...byKey.values()];
+    for (const group of groups) {
+      group.items.sort((a, b) => {
+        const rank = (item: Group["items"][number]) => item.kind === "slot" ? 2 : item.isGood ? 0 : 1;
+        return rank(a) - rank(b)
+          || (a.kind === "slot" ? a.slot.title : a.card.title).localeCompare(b.kind === "slot" ? b.slot.title : b.card.title);
+      });
+      group.wide = WIDE_KIND_RE.test(group.rawKind) && group.items.length <= 4;
+    }
+    return groups.sort((a, b) => kindOrder(a.rawKind) - kindOrder(b.rawKind) || a.title.localeCompare(b.title));
+  }, [overviewSubjects, visibleSlots]);
+  const summaryCounts = useMemo(() => ({
+    good: overviewSubjects.filter((item) => item.isGood).length,
+    review: overviewSubjects.filter((item) => !item.isGood).length,
+    missing: scopedMissing.length,
+  }), [overviewSubjects, scopedMissing]);
+  const paletteSwatches = useMemo(() => extractPaletteSwatches(scopedAssets), [scopedAssets]);
+  const styleAnchor = useMemo(() => findStyleAnchor(scopedAssets), [scopedAssets]);
+  const matchGroups = useMemo(() => mockGroups.filter((group) => group.items.some((item) => item.kind === "subject")), [mockGroups]);
+  const activeMatchGroup = matchGroups.find((group) => group.key === matchKind) ?? matchGroups[0];
+  const resolvedSelection: MockSelection | undefined = useMemo(() => {
+    if (mockSelection?.kind === "subject" && scopedSubjects.some((card) => card.id === mockSelection.id)) return mockSelection;
+    if (mockSelection?.kind === "slot" && scopedMissing.some((slot) => slot.id === mockSelection.id)) return mockSelection;
+    const firstWithTakes = scopedSubjects.find((card) => card.takes.length > 1) ?? overviewSubjects[0]?.card ?? scopedSubjects[0];
+    if (firstWithTakes) return { kind: "subject", id: firstWithTakes.id };
+    if (scopedMissing[0]) return { kind: "slot", id: scopedMissing[0].id };
+    return undefined;
+  }, [mockSelection, scopedSubjects, scopedMissing, overviewSubjects]);
+  const selectedCard = resolvedSelection?.kind === "subject"
+    ? scopedSubjects.find((card) => card.id === resolvedSelection.id)
+    : undefined;
+  const selectedSlot = resolvedSelection?.kind === "slot"
+    ? scopedMissing.find((slot) => slot.id === resolvedSelection.id)
+    : undefined;
+  const selectedTakes = selectedCard?.takes ?? [];
+  const selectedTakeLabels = useMemo(() => takeLabels(selectedTakes), [selectedTakes]);
+  const activeTake = selectedTakes.find((item) => assetKey(item) === pickedTakeKey)
+    ?? (selectedCard && subjectPrimaryAsset(selectedCard))
+    ?? selectedTakes[0];
 
   useLayoutEffect(() => {
     if (!hidden && scroll.current) {
@@ -511,65 +707,450 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
     }
   };
 
+  const requestNewTake = async (card: SubjectCard, reference: BoardAsset) => {
+    if (!artAgent || sendingNewTake || DEMO) return;
+    setNotice("");
+    setActionError("");
+    setSendingNewTake(true);
+    try {
+      await sendMessage(artAgent.id, assembleNewTakeBrief(card.title, reference, mockTweak));
+      setMockTweak("");
+      setMockTweakOpen(false);
+      setNotice("New take requested from " + (artAgent.title || artAgent.id) + ".");
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not send the brief.");
+    } finally {
+      setSendingNewTake(false);
+    }
+  };
+
+  const addSlotPopover = <div id="dr-add-slot" className="dr-slot-popover" popover="auto" ref={addSlot} aria-labelledby="dr-add-slot-title">
+    <h2 id="dr-add-slot-title">Add Missing Art Slot</h2>
+    <form onSubmit={(e) => {
+      e.preventDefault();
+      const form = e.currentTarget;
+      const fields = Object.fromEntries(new FormData(form));
+      const [slot] = parseMissingSlots([fields]);
+      if (!slot) return;
+      try {
+        setLocal(addMissingSlot(projectId, localStorage, slot));
+        setActionError("");
+        form.reset();
+        addSlot.current?.hidePopover();
+        if (mockSkin) setMockSelection({ kind: "slot", id: slot.id });
+      } catch {
+        setActionError("Could not save the art slot.");
+      }
+    }}>
+      <label>Title <input name="title" required maxLength={120} /></label>
+      <label>Kind <input name="kind" list="dr-slot-kinds" maxLength={64} /></label>
+      <datalist id="dr-slot-kinds">{kinds.map((value) => <option key={value} value={value} />)}</datalist>
+      <label>Brief / notes <textarea name="brief" rows={4} maxLength={4000} /></label>
+      <button type="submit">Save slot</button>
+    </form>
+  </div>;
+
+  const statusButtons = <div className="dr-toolbar" role="group" aria-label="Art status">
+    {boardTabs.map((name) => {
+      const count = name === "Missing"
+        ? (mockSkin ? scopedMissing.length : missing.length)
+        : (mockSkin ? scopedSubjects : subjects).filter((card) => card.buckets[name]?.length).length;
+      const active = mockSkin ? mockMode === "status" && tab === name : tab === name;
+      return <button type="button" key={name} className={mockSkin ? "mock-t dr-mock-status-tab" : undefined} aria-pressed={active} onClick={() => {
+        if (scroll.current) scroll.current.scrollTop = 0;
+        setChecked(new Set());
+        if (mockSkin) setMockMode("status");
+        onTab(name);
+      }}>{name} <span className="dr-board-count">{count}</span></button>;
+    })}
+  </div>;
+
+  const filterBar = <div className="dr-toolbar dr-mock-filter-row">
+    <input type="search" aria-label="Search art" placeholder="Search art…" value={search} onChange={(e) => { setSearch(e.target.value); setChecked(new Set()); }} />
+    <select aria-label="Kind" value={activeKind} onChange={(e) => { setKind(e.target.value); setChecked(new Set()); }}>
+      <option value="">All kinds</option>
+      {kinds.map((value) => <option key={value} value={value}>{value}</option>)}
+    </select>
+    <select aria-label="Sort" value={sort} onChange={(e) => setSort(e.target.value as BoardSort)}>
+      {(["Needs Review", "Newest", "Name"] as const).map((value) => <option key={value} value={value}>{value === "Needs Review" ? "Review First" : value}</option>)}
+    </select>
+    <div className="dr-toolbar" role="group" aria-label="Tile size">
+      {tileSizes.map((value) => <button type="button" key={value} aria-pressed={size === value}
+        onClick={() => {
+          setSize(value);
+          try { localStorage.setItem(tileSizeKey, value); } catch { /* Keep the current view usable. */ }
+        }}>{value}</button>)}
+    </div>
+    {(!mockSkin || (mockMode === "status" && tab === "Missing")) && <button type="button" popoverTarget="dr-add-slot">+ Add Slot</button>}
+    {tab === "Old / Cleanup" && (!mockSkin || mockMode === "status") && <DeleteButton key={deleteScope} disabled={!selected.length || pending || DEMO}
+      label={`Delete Selected (${formatFileSize(selectedBytes)})`} onDelete={() => void mutate("prune", selected)} />}
+    {notice && <span role="status">{notice}</span>}
+  </div>;
+
+  const renderStatusGrid = () => <div className="dr-board-grid" data-size={size}>
+    {tab === "Missing" && visibleSlots.map((slot) => <article key={slot.id} className="dr-board-card">
+      <div className="dr-slot-details">
+        <strong>{slot.title}</strong>
+        {slot.kind && <span>{slot.kind}</span>}
+        {slot.brief && <p>{slot.brief}</p>}
+      </div>
+      <div className="dr-toolbar dr-slot-actions">
+        <button type="button" disabled={!artAgent || !!sending || DEMO}
+          title={!artAgent ? "No live Art Agent in this project" : undefined}
+          onClick={() => void generate(slot)}>{sending === slot.id ? "Sending…" : "Generate"}</button>
+        {local.some((item) => item.id === slot.id) && <button type="button" onClick={() => {
+          try {
+            setLocal(removeMissingSlot(projectId, localStorage, slot.id));
+            setActionError("");
+          } catch {
+            setActionError("Could not remove the art slot.");
+          }
+        }}>Remove</button>}
+      </div>
+    </article>)}
+    {cwd && visible.map(({ card, asset, eligible }) => {
+      const manifest = asset.manifest;
+      const live = !manifest?.pruned;
+      const canApprove = live && manifest?.source !== "repo-scratch" && tab !== "Good";
+      const canPin = live && manifest?.source === "generated";
+      const canPrune = isPrunable(asset);
+      const labels = tab === "Old / Cleanup" ? takeLabels(card.takes) : [];
+      const details = [boardKind(asset), card.takes.length > 1 && card.takes.length + " takes",
+        manifest?.pinned && "Pinned", verdicts[assetKey(asset)] ?? manifest?.verdict].filter(Boolean).join(" · ");
+      return <article key={card.id} className="dr-board-card">
+        <div className="dr-board-art">
+          <button type="button" className="dr-board-open" aria-label={card.title} aria-description={details}
+            title={card.takes.map((take) => take.path).join("\n")} onClick={(e) => {
+              opener.current = e.currentTarget;
+              position.current = scroll.current?.scrollTop ?? 0;
+              if (mockSkin) {
+                setMockSelection({ kind: "subject", id: card.id });
+                setPickedTakeKey(assetKey(asset));
+                setMockTweakOpen(false);
+              } else {
+                onOpen(card, asset);
+              }
+            }} onDoubleClick={() => {
+              if (mockSkin) onOpen(card, asset);
+            }}>
+            <BoardThumbnail key={assetKey(asset)} cwd={cwd} asset={asset} />
+            <span className="dr-board-caption"><strong>{card.title}</strong><span>{details}</span></span>
+          </button>
+          {(canApprove || canPin || canPrune) && <div className="dr-board-triage">
+            {canApprove && <button type="button" disabled={DEMO} aria-disabled={pending || undefined} onClick={() => void mutate("status", [asset])}>✓ Good</button>}
+            {canPin && <button type="button" aria-pressed={!!manifest?.pinned} disabled={DEMO} aria-disabled={pending || undefined}
+              onClick={() => void mutate("pin", [asset])}>★ Pin</button>}
+            {canPrune && <DeleteButton key={JSON.stringify([deleteScope, assetKey(asset), hidden])} disabled={pending || DEMO}
+              label="✕ Delete" onDelete={() => void mutate("prune", [asset])} />}
+          </div>}
+        </div>
+        {tab === "Old / Cleanup" && eligible.filter(isPrunable).map((take) => {
+          const key = assetKey(take);
+          return <label key={key} className="dr-board-check" title={take.path}>
+            <input type="checkbox" checked={checked.has(key)} disabled={pending || DEMO} onChange={(e) => {
+              const checked = e.target.checked;
+              setChecked((current) => {
+                const next = new Set(current);
+                if (checked) next.add(key);
+                else next.delete(key);
+                return next;
+              });
+            }} />
+            <span>{cleanupTakeLabel(take, labels[card.takes.indexOf(take)])}</span>
+          </label>;
+        })}
+      </article>;
+    })}
+  </div>;
+
+  if (mockSkin) {
+    const summaryParts = [
+      `${summaryCounts.good} made`,
+      ...(summaryCounts.review > 0 ? [`${summaryCounts.review} to review`] : []),
+      `${summaryCounts.missing} missing`,
+    ];
+    const openSelectedTake = () => {
+      if (!selectedCard || !activeTake) return;
+      position.current = scroll.current?.scrollTop ?? 0;
+      onOpen(selectedCard, activeTake);
+    };
+    const activeTakeVerdict = activeTake ? takeVerdict(activeTake, verdicts) : undefined;
+    const activeTakeMutable = activeTake && !activeTake.manifest?.pruned && activeTake.manifest?.source !== "repo-scratch";
+    const activeTakePinnable = activeTake && !activeTake.manifest?.pruned && activeTake.manifest?.source === "generated";
+    const takeStatusCopy = selectedTakes.length === 1
+      ? (activeTakeVerdict === "PASS" ? "One take, marked good." : "One take. Review or request another.")
+      : selectedTakes.length === 2
+        ? "Two takes. Pick the one to keep."
+        : `${selectedTakes.length} takes. Pick the one to keep.`;
+    const lookTitle = currentUnit ? `${currentUnit}’s look` : `${projectName}’s look`;
+    const anchorTitle = styleAnchor?.asset ? subjectTitle(styleAnchor.asset.name) : styleAnchor?.ref;
+
+    return <section className="dr-board dr-mock-board" aria-label="Art Board" hidden={hidden}>
+      <div className="dr-mock-subbar" role="toolbar" aria-label="Places">
+        <button type="button" className="mock-t" aria-pressed={!currentUnit}
+          onClick={() => { setActiveUnit(""); setMockSelection(undefined); }}>All</button>
+        {units.map((unit) => <button key={unit} type="button" className="mock-t" aria-pressed={currentUnit === unit}
+          onClick={() => { setActiveUnit(unit); setMockSelection(undefined); }}>{unit}</button>)}
+        <button type="button" className="mock-t" popoverTarget="dr-add-slot">+ Add slot</button>
+        <span className="dr-mock-subbar-meta">
+          {units.length ? `${units.length} ${units.length === 1 ? "unit" : "units"}` : "Live project media"}
+        </span>
+      </div>
+      {addSlotPopover}
+      <div className="dr-mock-viewbar">
+        <div className="dr-mock-modes" role="group" aria-label="Darkroom views">
+          <button type="button" className="mock-t" aria-pressed={mockMode === "overview"}
+            onClick={() => setMockMode("overview")}>What it needs</button>
+          <button type="button" className="mock-t" aria-pressed={mockMode === "match"}
+            onClick={() => setMockMode("match")}>Do they match?</button>
+        </div>
+        <span className="dr-mock-viewbar-sep" aria-hidden="true" />
+        {statusButtons}
+        <div className="dr-mock-viewbar-right">
+          <span className="dr-mock-summary" data-testid="dr-mock-summary">{summaryParts.join(", ")}</span>
+          {mockMode === "overview" && <button type="button" className="mock-t" aria-pressed={showMockFilters}
+            onClick={() => setShowMockFilters(!showMockFilters)}>Filter</button>}
+        </div>
+      </div>
+      {(mockMode === "status" || showMockFilters) && <div className="dr-board-controls dr-mock-controls">
+        {filterBar}
+        {error && <div className="dr-toolbar"><span role="alert">{error}</span>{retry && <button type="button" className="mock-b2" onClick={retry}>Retry</button>}</div>}
+        {actionError && <div role="alert">{actionError}</div>}
+        {truncated && <div role="status">Media index limit reached. Some files are omitted.</div>}
+      </div>}
+      {!(mockMode === "status" || showMockFilters) && (error || actionError || truncated || notice) && <div className="dr-mock-alerts">
+        {error && <div className="dr-toolbar"><span role="alert">{error}</span>{retry && <button type="button" className="mock-b2" onClick={retry}>Retry</button>}</div>}
+        {actionError && <div role="alert">{actionError}</div>}
+        {truncated && <div role="status">Media index limit reached. Some files are omitted.</div>}
+        {notice && <div role="status">{notice}</div>}
+      </div>}
+      <div className="dr-mock-body">
+        <div className="dr-board-scroll dr-mock-main" ref={scroll}>
+          {loading && !error && <p className="dr-mock-empty" role="status">Indexing media…</p>}
+          {!loading && !error && mockMode === "overview" && (
+            !mockGroups.length
+              ? <p className="dr-mock-empty">{search || activeKind ? "No matching art." : "No art or missing slots yet."}</p>
+              : <div className="dr-mock-groups">
+                {mockGroups.map((group) => <section key={group.key} className="dr-mock-group">
+                  <div className="dr-mock-group-head">
+                    <h3 className="mock-px">{group.title}</h3>
+                    <span className="dr-mock-group-count">{group.goodCount} of {group.items.length}</span>
+                    <div className="mock-rule" aria-hidden="true" />
+                  </div>
+                  <div className="dr-mock-grid" data-wide={group.wide || undefined}>
+                    {group.items.map((entry) => {
+                      if (entry.kind === "slot") {
+                        const isSelected = resolvedSelection?.kind === "slot" && resolvedSelection.id === entry.slot.id;
+                        return <button key={"slot:" + entry.slot.id} type="button" className="mock-row dr-mock-tile dr-mock-tile-missing"
+                          aria-pressed={isSelected}
+                          onClick={() => {
+                            setMockSelection({ kind: "slot", id: entry.slot.id });
+                            setMockTweakOpen(false);
+                          }}>
+                          <span className="dr-mock-tile-stage">
+                            <span className="dr-mock-missing-box">Missing</span>
+                          </span>
+                          <b className="dr-mock-tile-label">{entry.slot.title}</b>
+                        </button>;
+                      }
+                      const { card, asset } = entry;
+                      const isSelected = resolvedSelection?.kind === "subject" && resolvedSelection.id === card.id;
+                      const canApprove = !asset.manifest?.pruned && asset.manifest?.source !== "repo-scratch" && !entry.isGood;
+                      const canPin = !asset.manifest?.pruned && asset.manifest?.source === "generated";
+                      const canPrune = isPrunable(asset);
+                      return <div key={card.id} className="dr-mock-tile-wrap" data-selected={isSelected || undefined}>
+                        <button type="button" className="mock-row dr-mock-tile" aria-pressed={isSelected}
+                          aria-label={card.title}
+                          title={card.takes.map((take) => take.path).join("\n")}
+                          onClick={(e) => {
+                            opener.current = e.currentTarget;
+                            setMockSelection({ kind: "subject", id: card.id });
+                            setPickedTakeKey(assetKey(asset));
+                            setMockTweakOpen(false);
+                          }}
+                          onDoubleClick={() => {
+                            position.current = scroll.current?.scrollTop ?? 0;
+                            onOpen(card, asset);
+                          }}>
+                          <span className="dr-mock-tile-stage">
+                            {cwd && <BoardThumbnail key={assetKey(asset)} cwd={cwd} asset={asset} />}
+                          </span>
+                          <b className="dr-mock-tile-label">{card.title}</b>
+                        </button>
+                        {(canApprove || canPin || canPrune) && <div className="dr-board-triage dr-mock-tile-triage">
+                          {canApprove && <button type="button" disabled={DEMO} aria-disabled={pending || undefined} onClick={() => void mutate("status", [asset])}>✓ Good</button>}
+                          {canPin && <button type="button" aria-pressed={!!asset.manifest?.pinned} disabled={DEMO} aria-disabled={pending || undefined}
+                            onClick={() => void mutate("pin", [asset])}>★ Pin</button>}
+                          {canPrune && <DeleteButton key={JSON.stringify([deleteScope, assetKey(asset), hidden])} disabled={pending || DEMO}
+                            label="✕ Delete" onDelete={() => void mutate("prune", [asset])} />}
+                        </div>}
+                      </div>;
+                    })}
+                  </div>
+                </section>)}
+              </div>
+          )}
+          {!loading && !error && mockMode === "match" && (
+            !activeMatchGroup
+              ? <p className="dr-mock-empty">No art to line up yet.</p>
+              : <div className="dr-mock-lineup-wrap">
+                <div className="dr-mock-lineup-bar">
+                  <div className="dr-mock-modes" role="group" aria-label="Lineup kinds">
+                    {matchGroups.map((group) => <button key={group.key} type="button" className="mock-t"
+                      aria-pressed={activeMatchGroup.key === group.key}
+                      onClick={() => setMatchKind(group.key)}>{group.title}</button>)}
+                  </div>
+                  <button type="button" className="mock-t" aria-pressed={shapesOnly}
+                    onClick={() => setShapesOnly(!shapesOnly)}>Shapes only</button>
+                </div>
+                <div className="dr-mock-lineup-stage" data-shapes={shapesOnly || undefined}>
+                  {activeMatchGroup.items.flatMap((entry) => entry.kind !== "subject" ? [] : [
+                    <button key={entry.card.id} type="button" className="dr-mock-lineup-item"
+                      aria-label={entry.card.title}
+                      aria-pressed={resolvedSelection?.kind === "subject" && resolvedSelection.id === entry.card.id}
+                      onClick={() => {
+                        setMockSelection({ kind: "subject", id: entry.card.id });
+                        setPickedTakeKey(assetKey(entry.asset));
+                        setMockTweakOpen(false);
+                      }}>
+                      {cwd && <BoardThumbnail key={assetKey(entry.asset)} cwd={cwd} asset={entry.asset} />}
+                    </button>,
+                  ])}
+                </div>
+                <div className="dr-mock-lineup-labels">
+                  {activeMatchGroup.items.flatMap((entry) => {
+                    if (entry.kind !== "subject") return [];
+                    const verdict = takeVerdict(entry.asset, verdicts);
+                    const stateText = entry.isGood ? "Approved" : verdict === "REJECTED" ? "Rejected" : "Needs review";
+                    const countText = entry.card.takes.length > 1 ? `${entry.card.takes.length} takes` : boardKind(entry.asset);
+                    return [<div key={entry.card.id} className="dr-mock-lineup-meta">
+                      <b>{entry.card.title}</b>
+                      <span className="dr-mock-lineup-state" data-state={entry.isGood ? "good" : "review"}>{stateText}</span>
+                      <span className="dr-mock-lineup-note">{countText}</span>
+                    </div>];
+                  })}
+                </div>
+              </div>
+          )}
+          {!loading && !error && mockMode === "status" && (
+            <>
+              {!visible.length && (tab !== "Missing" || !visibleSlots.length) &&
+                <p className="dr-mock-empty">{search || activeKind ? "No matching art." : tab === "Missing" ? "No missing slots." : "No art in this status."}</p>}
+              {renderStatusGrid()}
+            </>
+          )}
+        </div>
+        <aside className="dr-mock-aside" aria-label="Take compare and look">
+          <section className="dr-mock-aside-sec">
+            <div className="dr-mock-aside-head">
+              <h3 className="mock-px">{selectedCard?.title ?? selectedSlot?.title ?? "Selection"}</h3>
+              <div className="mock-rule" aria-hidden="true" />
+            </div>
+            {selectedCard && activeTake && <>
+              <div className="dr-mock-takes" data-single={selectedTakes.length === 1 || undefined} role="group" aria-label="Compare takes">
+                {selectedTakes.map((take, idx) => {
+                  const key = assetKey(take);
+                  const isPicked = key === assetKey(activeTake);
+                  const verdict = takeVerdict(take, verdicts);
+                  const label = verdict === "PASS" || take.manifest?.pinned || take.manifest?.promotedTo
+                    ? "Keeping"
+                    : selectedTakeLabels[idx];
+                  return <button key={key} type="button" className="dr-mock-take" aria-pressed={isPicked}
+                    title={take.path + " · " + verdict}
+                    onClick={() => { setPickedTakeKey(key); setMockTweakOpen(false); }}>
+                    {cwd && <MockTakeThumb cwd={cwd} asset={take} />}
+                    <span className="dr-mock-take-label">
+                      <span className="dr-take-dot" aria-hidden="true" data-verdict={verdict} />
+                      {label}
+                    </span>
+                  </button>;
+                })}
+              </div>
+              <p className="dr-mock-aside-note">
+                {takeStatusCopy}
+                {activeTake.manifest?.pruned ? " (Pruned metadata only)" : ""}
+              </p>
+              <div className="dr-mock-aside-actions">
+                <button type="button" className="mock-b1" onClick={openSelectedTake}>Say what’s off</button>
+                <button type="button" className="mock-b2" disabled={!artAgent || sendingNewTake || DEMO}
+                  title={!artAgent ? "No live Art Agent in this project" : undefined}
+                  onClick={() => setMockTweakOpen(!mockTweakOpen)}>New take</button>
+              </div>
+              {(activeTakeMutable || activeTakePinnable) && <div className="dr-mock-aside-subactions">
+                {activeTakeMutable && activeTakeVerdict !== "PASS" &&
+                  <button type="button" className="mock-t" disabled={pending || DEMO}
+                    onClick={() => void mutate("status", [activeTake])}>✓ Keep this take</button>}
+                {activeTakePinnable &&
+                  <button type="button" className="mock-t" aria-pressed={!!activeTake.manifest?.pinned} disabled={pending || DEMO}
+                    onClick={() => void mutate("pin", [activeTake])}>{activeTake.manifest?.pinned ? "★ Unpin" : "★ Pin"}</button>}
+              </div>}
+              {mockTweakOpen && artAgent && <form className="dr-mock-tweak-form" onSubmit={(e) => {
+                e.preventDefault();
+                void requestNewTake(selectedCard, activeTake);
+              }}>
+                <input aria-label="Optional take tweak" placeholder="What should change?" value={mockTweak} maxLength={500}
+                  disabled={sendingNewTake || DEMO} onChange={(e) => setMockTweak(e.target.value)} />
+                <div className="dr-mock-aside-actions">
+                  <button type="submit" className="mock-b1" disabled={sendingNewTake || DEMO}>
+                    {sendingNewTake ? "Sending…" : "Send request"}
+                  </button>
+                  <button type="button" className="mock-b2" onClick={() => { setMockTweakOpen(false); setMockTweak(""); }}>Cancel</button>
+                </div>
+              </form>}
+            </>}
+            {selectedSlot && <>
+              <p className="dr-mock-slot-brief">{selectedSlot.brief || "No brief recorded yet."}</p>
+              <p className="dr-mock-aside-muted">
+                {[selectedSlot.kind, selectedSlot.unit].filter(Boolean).join(" · ") || "Missing slot"}
+              </p>
+              <div className="dr-mock-aside-actions">
+                <button type="button" className="mock-b1" disabled={!artAgent || !!sending || DEMO}
+                  title={!artAgent ? "No live Art Agent in this project" : undefined}
+                  onClick={() => void generate(selectedSlot)}>{sending === selectedSlot.id ? "Sending…" : "Generate"}</button>
+                {local.some((item) => item.id === selectedSlot.id) && <button type="button" className="mock-b2" onClick={() => {
+                  try {
+                    setLocal(removeMissingSlot(projectId, localStorage, selectedSlot.id));
+                    setMockSelection(undefined);
+                    setActionError("");
+                  } catch {
+                    setActionError("Could not remove the art slot.");
+                  }
+                }}>Remove</button>}
+              </div>
+            </>}
+            {!selectedCard && !selectedSlot && <p className="dr-mock-aside-muted">Select an item to compare takes.</p>}
+          </section>
+          <section className="dr-mock-aside-sec">
+            <div className="dr-mock-aside-head">
+              <h3 className="mock-px">{lookTitle}</h3>
+              <div className="mock-rule" aria-hidden="true" />
+            </div>
+            {styleAnchor && <div className="dr-mock-anchor">
+              {styleAnchor.asset && cwd && <span className="dr-mock-anchor-thumb">
+                <BoardThumbnail key={assetKey(styleAnchor.asset)} cwd={cwd} asset={styleAnchor.asset} />
+              </span>}
+              <span className="dr-mock-anchor-copy">
+                <b>Match to {anchorTitle}</b>
+                <span className="dr-mock-aside-muted">Recorded style anchor</span>
+              </span>
+            </div>}
+            {paletteSwatches.length > 0 && <div className="dr-mock-palette" aria-label="Recorded palette">
+              {paletteSwatches.map((hex) => <span key={hex} className="dr-mock-swatch" style={{ backgroundColor: hex }} title={hex} />)}
+            </div>}
+            {styleAnchor || paletteSwatches.length > 0
+              ? <p className="dr-mock-aside-muted">Read from asset manifests in this view.</p>
+              : <p className="dr-mock-aside-muted">No style anchor or palette recorded yet.</p>}
+          </section>
+        </aside>
+      </div>
+    </section>;
+  }
+
   return <section className="dr-board" aria-label="Art Board" hidden={hidden}>
     <div className="dr-board-controls">
-      <div className="dr-toolbar" role="group" aria-label="Art status">
-        {boardTabs.map((name) => {
-          const count = name === "Missing" ? missing.length : subjects.filter((card) => card.buckets[name]?.length).length;
-          return <button type="button" key={name} aria-pressed={tab === name} onClick={() => {
-            if (scroll.current) scroll.current.scrollTop = 0;
-            setChecked(new Set());
-            onTab(name);
-          }}>{name} <span className="dr-board-count">{count}</span></button>;
-        })}
-      </div>
-      <div className="dr-toolbar">
-        <input type="search" aria-label="Search art" placeholder="Search art…" value={search} onChange={(e) => { setSearch(e.target.value); setChecked(new Set()); }} />
-        <select aria-label="Kind" value={activeKind} onChange={(e) => { setKind(e.target.value); setChecked(new Set()); }}>
-          <option value="">All kinds</option>
-          {kinds.map((value) => <option key={value} value={value}>{value}</option>)}
-        </select>
-        <select aria-label="Sort" value={sort} onChange={(e) => setSort(e.target.value as BoardSort)}>
-          {(["Needs Review", "Newest", "Name"] as const).map((value) => <option key={value} value={value}>{value === "Needs Review" ? "Review First" : value}</option>)}
-        </select>
-        <div className="dr-toolbar" role="group" aria-label="Tile size">
-          {tileSizes.map((value) => <button type="button" key={value} aria-pressed={size === value}
-            onClick={() => {
-              setSize(value);
-              try { localStorage.setItem(tileSizeKey, value); } catch { /* Keep the current view usable. */ }
-            }}>{value}</button>)}
-        </div>
-        {tab === "Missing" && <>
-          <button type="button" popoverTarget="dr-add-slot">+ Add Slot</button>
-          <div id="dr-add-slot" className="dr-slot-popover" popover="auto" ref={addSlot} aria-labelledby="dr-add-slot-title">
-            <h2 id="dr-add-slot-title">Add Missing Art Slot</h2>
-            <form onSubmit={(e) => {
-              e.preventDefault();
-              const form = e.currentTarget;
-              const fields = Object.fromEntries(new FormData(form));
-              const [slot] = parseMissingSlots([fields]);
-              if (!slot) return;
-              try {
-                setLocal(addMissingSlot(projectId, localStorage, slot));
-                setActionError("");
-                form.reset();
-                addSlot.current?.hidePopover();
-              } catch {
-                setActionError("Could not save the art slot.");
-              }
-            }}>
-              <label>Title <input name="title" required maxLength={120} /></label>
-              <label>Kind <input name="kind" list="dr-slot-kinds" maxLength={64} /></label>
-              <datalist id="dr-slot-kinds">{kinds.map((value) => <option key={value} value={value} />)}</datalist>
-              <label>Brief / notes <textarea name="brief" rows={4} maxLength={4000} /></label>
-              <button type="submit">Save slot</button>
-            </form>
-          </div>
-        </>}
-        {tab === "Old / Cleanup" && <DeleteButton key={deleteScope} disabled={!selected.length || pending || DEMO}
-          label={`Delete Selected (${formatFileSize(selectedBytes)})`} onDelete={() => void mutate("prune", selected)} />}
-        {notice && <span role="status">{notice}</span>}
-      </div>
+      {statusButtons}
+      {filterBar}
+      {addSlotPopover}
       {error && <div className="dr-toolbar"><span role="alert">{error}</span>{retry && <button onClick={retry}>Retry</button>}</div>}
       {actionError && <div role="alert">{actionError}</div>}
       {truncated && <div role="status">Media index limit reached. Some files are omitted.</div>}
@@ -578,73 +1159,7 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
       {loading && !error && <p role="status">Indexing media…</p>}
       {!loading && !error && !visible.length && (tab !== "Missing" || !visibleSlots.length) &&
         <p>{search || activeKind ? "No matching art." : tab === "Missing" ? "No missing slots." : "No art in this status."}</p>}
-      <div className="dr-board-grid" data-size={size}>
-        {tab === "Missing" && visibleSlots.map((slot) => <article key={slot.id} className="dr-board-card">
-          <div className="dr-slot-details">
-            <strong>{slot.title}</strong>
-            {slot.kind && <span>{slot.kind}</span>}
-            {slot.brief && <p>{slot.brief}</p>}
-          </div>
-          <div className="dr-toolbar dr-slot-actions">
-            <button type="button" disabled={!artAgent || !!sending || DEMO}
-              title={!artAgent ? "No live Art Agent in this project" : undefined}
-              onClick={() => void generate(slot)}>{sending === slot.id ? "Sending…" : "Generate"}</button>
-            {local.some((item) => item.id === slot.id) && <button type="button" onClick={() => {
-              try {
-                setLocal(removeMissingSlot(projectId, localStorage, slot.id));
-                setActionError("");
-              } catch {
-                setActionError("Could not remove the art slot.");
-              }
-            }}>Remove</button>}
-          </div>
-        </article>)}
-        {cwd && visible.map(({ card, asset, eligible }) => {
-          const manifest = asset.manifest;
-          const live = !manifest?.pruned;
-          const canApprove = live && manifest?.source !== "repo-scratch" && tab !== "Good";
-          const canPin = live && manifest?.source === "generated";
-          const canPrune = isPrunable(asset);
-          const labels = tab === "Old / Cleanup" ? takeLabels(card.takes) : [];
-          const details = [boardKind(asset), card.takes.length > 1 && card.takes.length + " takes",
-            manifest?.pinned && "Pinned", verdicts[assetKey(asset)] ?? manifest?.verdict].filter(Boolean).join(" · ");
-          return <article key={card.id} className="dr-board-card">
-            <div className="dr-board-art">
-              <button type="button" className="dr-board-open" aria-label={card.title} aria-description={details}
-                title={card.takes.map((take) => take.path).join("\n")} onClick={(e) => {
-                  opener.current = e.currentTarget;
-                  position.current = scroll.current?.scrollTop ?? 0;
-                  onOpen(card, asset);
-                }}>
-                <BoardThumbnail key={assetKey(asset)} cwd={cwd} asset={asset} />
-                <span className="dr-board-caption"><strong>{card.title}</strong><span>{details}</span></span>
-              </button>
-              {(canApprove || canPin || canPrune) && <div className="dr-board-triage">
-                {canApprove && <button type="button" disabled={DEMO} aria-disabled={pending || undefined} onClick={() => void mutate("status", [asset])}>✓ Good</button>}
-                {canPin && <button type="button" aria-pressed={!!manifest?.pinned} disabled={DEMO} aria-disabled={pending || undefined}
-                  onClick={() => void mutate("pin", [asset])}>★ Pin</button>}
-                {canPrune && <DeleteButton key={JSON.stringify([deleteScope, assetKey(asset), hidden])} disabled={pending || DEMO}
-                  label="✕ Delete" onDelete={() => void mutate("prune", [asset])} />}
-              </div>}
-            </div>
-            {tab === "Old / Cleanup" && eligible.filter(isPrunable).map((take) => {
-              const key = assetKey(take);
-              return <label key={key} className="dr-board-check" title={take.path}>
-                <input type="checkbox" checked={checked.has(key)} disabled={pending || DEMO} onChange={(e) => {
-                  const checked = e.target.checked;
-                  setChecked((current) => {
-                    const next = new Set(current);
-                    if (checked) next.add(key);
-                    else next.delete(key);
-                    return next;
-                  });
-                }} />
-                <span>{cleanupTakeLabel(take, labels[card.takes.indexOf(take)])}</span>
-              </label>;
-            })}
-          </article>;
-        })}
-      </div>
+      {renderStatusGrid()}
     </div>
   </section>;
 }
@@ -769,6 +1284,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   inspector?: (asset: MediaAsset | undefined, annotationCount: number, controls: Ref<DispatchControls>, buildExport?: BuildExport) => ReactNode;
 }) {
   const storybookPresent = useStorybookPresent(projectId);
+  const mockSkin = useMockSkin();
   const [index, setIndex] = useState<Awaited<ReturnType<typeof vsListProjectMedia>>>();
   const [generatedIndex, setGeneratedIndex] = useState<GeneratedAssetIndex>();
   const [generatedError, setGeneratedError] = useState("");
@@ -997,15 +1513,27 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const visualProjectAssets = useMemo(() => partitionDarkroomAudio(projectAssets).visual, [projectAssets]);
 
   return (
-    <main className="dr-root">
-      {!stageOpen && <header className="dr-header">
-        <button type="button" aria-label="Back" onClick={() => onClose()}>← Back</button>
-        <h1>{name}</h1>
-        <ProjectTabs projectId={projectId} name={name} active="darkroom" storybookPresent={storybookPresent} />
-        {needsButton}
-      </header>}
-      <ArtBoard projectId={projectId} cwd={cwd} assets={boardAssets} verdicts={verdicts} tab={tab} onTab={setTab}
-        hidden={stageOpen} onOpen={openSubject} planned={planned} artAgent={artAgent}
+    <main className={mockSkin ? "dr-root dr-mock-root" : "dr-root"}>
+      {!stageOpen && (mockSkin
+        ? <header className="dr-header mock-ramp dr-mock-ramp">
+            <h1 className="mock-px">Darkroom: {name}</h1>
+            <button type="button" className="mock-t dr-mock-back" aria-label="Back" onClick={() => onClose()}>← Back</button>
+            <ProjectTabs projectId={projectId} name={name} active="darkroom" storybookPresent={storybookPresent} />
+            {needsButton}
+            <span className="mock-win-btns" aria-hidden="true">
+              <span className="mock-win-btn-min" />
+              <span className="mock-win-btn-max" />
+              <span className="mock-win-btn-close" />
+            </span>
+          </header>
+        : <header className="dr-header">
+            <button type="button" aria-label="Back" onClick={() => onClose()}>← Back</button>
+            <h1>{name}</h1>
+            <ProjectTabs projectId={projectId} name={name} active="darkroom" storybookPresent={storybookPresent} />
+            {needsButton}
+          </header>)}
+      <ArtBoard projectId={projectId} projectName={name} cwd={cwd} assets={boardAssets} verdicts={verdicts} tab={tab} onTab={setTab}
+        hidden={stageOpen} onOpen={openSubject} planned={planned} artAgent={artAgent} mockSkin={mockSkin}
         loading={!index || !generatedIndex || (cleanupOpen && !noise)}
         truncated={index?.truncated || generatedIndex?.truncated || (cleanupOpen && (noise?.project.truncated || noise?.generated.truncated))}
         error={error || generatedError || (cleanupOpen && noiseError) || (tab === "Missing" && slotError) || ""}
