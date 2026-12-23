@@ -366,6 +366,7 @@ html[data-skin="final-mock"] .bdd-mock-row-actions:empty {
 /* Held and blocked rows: text beside the button; the resume confirmation takes a full line when it opens. */
 html[data-skin="final-mock"] .bdd-mock-work-row > .boring-decision-offscreen-main {
   flex: 1 1 200px;
+  gap: 0;
 }
 
 html[data-skin="final-mock"] .bdd-mock-work-row > .bdd-mock-work-actions {
@@ -376,9 +377,7 @@ html[data-skin="final-mock"] .bdd-mock-work-row > .bdd-mock-work-actions:has(.sh
   flex: 1 1 100%;
 }
 
-html[data-skin="final-mock"] .bdd-mock-work-row .boring-decision-offscreen-main,
-html[data-skin="final-mock"] .bdd-mock-list-row .boring-decision-offscreen-main {
-  gap: 0;
+html[data-skin="final-mock"] .bdd-mock-work-row .boring-decision-offscreen-main {
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
@@ -553,11 +552,15 @@ html[data-skin="final-mock"] .bdd-mock-q-sub {
   overflow-wrap: anywhere;
 }
 
-html[data-skin="final-mock"] .bdd-mock-q-clamp {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
+/* Undo the skin-off stopped row's wrapping: here the reason is a line under the name. */
+html[data-vibe="boring"][data-skin="final-mock"] .bdd-mock-q-row.boring-decision-stopped-link {
+  flex-wrap: nowrap;
+  padding: 6px 14px;
+  align-items: center;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .bdd-mock-q-body > .bdd-mock-q-sub {
+  flex: none;
 }
 
 /* Pinned counts: one press to any group, so On hold and Blocked are never lost below a long list. */

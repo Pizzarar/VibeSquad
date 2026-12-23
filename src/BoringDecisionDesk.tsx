@@ -4807,13 +4807,13 @@ export function BoringDecisionDesk({
               data-targeted={targetedAskId === askId || undefined}
               data-testid={`decide-waiting-in-chat-${row.item.id}`} data-row-type="waiting-in-chat">
               {useMockLayout ? (
-                <button type="button" className="boring-decision-offscreen-main bdd-mock-row-main" aria-current={mockSelected ? "true" : undefined}
+                <button type="button" className="bdd-mock-row-main" aria-current={mockSelected ? "true" : undefined}
                   title={[needsYouReason(row.item), [row.project, row.lane].filter(Boolean).join(", ")].filter(Boolean).join("\n")}
                   onClick={() => setMockFocusKey(mockKey)}>
                   <span className="bdd-mock-dot" aria-hidden="true" />
                   <span className="bdd-mock-q-body">
                     <span className="bdd-mock-q-title">{row.who}</span>
-                    <span className="bdd-mock-q-sub bdd-mock-q-clamp">{needsYouReason(row.item)}</span>
+                    <span className="bdd-mock-q-sub boring-decision-decides">{needsYouReason(row.item)}</span>
                   </span>
                 </button>
               ) : (
@@ -5031,7 +5031,7 @@ export function BoringDecisionDesk({
             <li key={row.item.id} className={useMockLayout ? "bdd-mock-stopped-item" : "boring-decision-stopped-item"}>
               <button
                 type="button"
-                className={useMockLayout ? `mock-row bdd-mock-q-row is-agent${mockSelected ? " is-selected" : ""}` : "boring-decision-stopped-link"}
+                className={useMockLayout ? `mock-row bdd-mock-q-row is-agent boring-decision-stopped-link${mockSelected ? " is-selected" : ""}` : "boring-decision-stopped-link"}
                 data-ask-id={askId}
                 data-targeted={targetedAskId === askId || undefined}
                 data-testid={useMockLayout ? `decide-mock-stopped-${row.item.id}` : undefined}
@@ -5051,7 +5051,7 @@ export function BoringDecisionDesk({
                     <span className="bdd-mock-dot is-err" aria-hidden="true" />
                     <span className="bdd-mock-q-body">
                       <span className="bdd-mock-q-title">{row.who}</span>
-                      <span className="bdd-mock-q-sub bdd-mock-q-clamp" title={row.item.reason}>{row.item.reason}</span>
+                      <span className="bdd-mock-q-sub boring-decision-stopped-reason">{row.item.reason}</span>
                     </span>
                     {row.age && <span className="bdd-mock-q-age">{row.age.replace(/\s+ago$/i, "")}</span>}
                   </>

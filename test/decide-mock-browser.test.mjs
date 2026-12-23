@@ -818,9 +818,10 @@ test("Decide final-mock: agent rows keep mark, name and Allow/Deny on one line; 
       const box = (sel) => { const b = el.querySelector(sel).getBoundingClientRect(); return { left: b.left, right: b.right, mid: b.top + b.height / 2 }; };
       return { h: el.getBoundingClientRect().height, dot: box(".bdd-mock-dot"), body: box(".bdd-mock-q-body"), allow: box(".bdd-mock-q-perm-btn") };
     });
-    assert.ok(geo.dot.right <= geo.body.left, `mark sits left of the name (${JSON.stringify(geo)})`);
+    assert.ok(geo.dot.right + 8 <= geo.body.left, `mark sits left of the name with a gap (${JSON.stringify(geo)})`);
     assert.ok(Math.abs(geo.dot.mid - geo.body.mid) < 6, `mark is level with the name (${JSON.stringify(geo)})`);
     assert.ok(Math.abs(geo.allow.mid - geo.body.mid) < 6, "Allow is level with the name");
+    assert.ok(geo.body.right <= geo.allow.left + 1, "the reason never runs under Allow");
     assert.ok(geo.h <= 60, `two-line row, got ${geo.h}px`);
 
     const held = page.locator('[data-testid="decide-held-work"] [data-row-type="held"]').first();
