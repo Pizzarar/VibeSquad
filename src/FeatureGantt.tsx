@@ -17,7 +17,7 @@ import {
   type FeatureTimelineTiming,
   type TimelineGap,
 } from "./featureTimelineTiming";
-import type { ComingRow, FeatureRow } from "./featureTimelineLogic";
+import type { ActionableItem, ComingRow, FeatureRow } from "./featureTimelineLogic";
 // @ts-expect-error The shared JS module has no declarations.
 import { PROVIDERS, familyLabel } from "../server/provider-registry.mjs";
 import { isInboxLoadedOnce, refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
@@ -68,6 +68,8 @@ export type GanttRow = {
   reasonCode: string | null;
   next: string | null;
   ask: FeatureRow["ask"];
+  actionableItems: ActionableItem[];
+  actionableWorkId: string | null;
   agentIds: string[];
   laneIds: string[];
   sourceRow?: FeatureRow;
@@ -231,6 +233,8 @@ function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
       reasonCode: row.reasonCode,
       next: row.next,
       ask: row.ask,
+      actionableItems: row.actionableItems ?? [],
+      actionableWorkId: row.actionableWorkId ?? null,
       agentIds: row.agentIds,
       laneIds: row.laneIds,
       sourceRow: row,
@@ -274,6 +278,8 @@ function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
       reasonCode: null,
       next: null,
       ask: null,
+      actionableItems: [],
+      actionableWorkId: null,
       agentIds: [],
       laneIds: [],
       liveWord: fr.liveWord,
@@ -323,6 +329,8 @@ function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
       reasonCode: null,
       next: null,
       ask: null,
+      actionableItems: [],
+      actionableWorkId: null,
       agentIds: [],
       laneIds: c.laneId ? [c.laneId] : [],
       comingRow: c,
@@ -574,7 +582,14 @@ function pastHourTicks(now: number): Array<{ leftPct: number; label: string }> {
 
 type DepEdge = { key: string; d: string; active: boolean };
 
-export type TimelineDecideTarget = { askId?: string | null; key?: string; agentIds?: string[] };
+export type TimelineDecideTarget = {
+  askId?: string | null;
+  kind?: "decision" | "attention" | "proposal" | "held-work" | "blocked-work";
+  key?: string;
+  workId?: string | null;
+  agentIds?: string[];
+  ambiguous?: boolean;
+};
 
 export type FeatureGanttProps = {
   timing: FeatureTimelineTiming;
@@ -838,6 +853,22 @@ export function FeatureGantt({
     { id: "finished", label: "finished today", title: "Count of features finished since midnight ET" },
   ];
 
+  const targetForActionable = (row: GanttRow, item: ActionableItem): TimelineDecideTarget => {
+    if (item.kind === "held-work") {
+      return { kind: "held-work", workId: item.id, askId: `held:${item.id}`, key: row.key };
+    }
+    if (item.kind === "blocked-unit") {
+      return { kind: "blocked-work", workId: item.id, askId: `blocked:${item.id}`, key: row.key };
+    }
+    return { askId: item.id, key: row.key };
+  };
+
+  const shortChoiceLabel = (item: ActionableItem): string => {
+    const raw = item.text.trim().replace(/\s+/g, " ");
+    const label = raw || item.id;
+    return label.length > 28 ? `${label.slice(0, 27).trimEnd()}…` : label;
+  };
+
   const renderPrimaryAction = (row: GanttRow): ReactNode => {
     if (row.category === "waiting") {
       if (row.isIdle) return null;
@@ -845,14 +876,53 @@ export function FeatureGantt({
         return <button type="button" className="mock-b1" onClick={onOpenTry}>Try it</button>;
       }
       if (onOpenDecide) {
-        return <button type="button" className="mock-b1" onClick={() => onOpenDecide({ askId: row.ask?.id ?? null, key: row.key, agentIds: row.agentIds })}>Go to Decide</button>;
+        if (row.actionableItems.length > 1) {
+          return (
+            <>
+              {row.actionableItems.map(item => (
+                <button
+                  key={`${item.kind}:${item.id}`}
+                  type="button"
+                  className="mock-b1"
+                  data-actionable-kind={item.kind}
+                  data-actionable-id={item.id}
+                  title={item.text}
+                  onClick={() => onOpenDecide(targetForActionable(row, item))}
+                >
+                  Go to Decide: {shortChoiceLabel(item)}
+                </button>
+              ))}
+            </>
+          );
+        }
+        if (row.actionableItems.length === 1) {
+          return (
+            <button type="button" className="mock-b1" onClick={() => onOpenDecide(targetForActionable(row, row.actionableItems[0]))}>
+              Go to Decide
+            </button>
+          );
+        }
+        return (
+          <button
+            type="button"
+            className="mock-b1"
+            onClick={() => onOpenDecide({
+              askId: row.ask?.id ?? null,
+              workId: row.actionableWorkId,
+              key: row.key,
+              ...(row.actionableWorkId ? { kind: "held-work" as const } : {}),
+            })}
+          >
+            Go to Decide
+          </button>
+        );
       }
     }
     if (row.category === "frozen") {
       return <button type="button" className="mock-b1" onClick={() => onAskOverlord(`What happened with "${row.name}"? ${row.reason ?? ""}`.trim())}>Ask what happened</button>;
     }
     if (row.category === "planned" && row.awaitingOwnerOk && onOpenDecide) {
-      return <button type="button" className="mock-b1" onClick={() => onOpenDecide({ askId: row.ask?.id ?? null, key: row.key, agentIds: row.agentIds })}>Go to Decide</button>;
+      return <button type="button" className="mock-b1" onClick={() => onOpenDecide({ kind: "proposal", askId: row.key, key: row.key })}>Go to Decide</button>;
     }
     return null;
   };

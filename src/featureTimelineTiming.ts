@@ -19,7 +19,19 @@
 import type { PaseoAgent } from "./agentTypes";
 import { stalledReason } from "./attentionItems.ts";
 import { BORING_NEEDS_YOU_STALL_SECONDS } from "./boringHeaderStrip.ts";
-import { buildFeatureTimeline, featureName, workerWrites, type FeatureTimeline, type FeatureTimelineInput } from "./featureTimelineLogic.ts";
+import {
+  buildFeatureTimeline,
+  featureName,
+  parseRevision,
+  promiseRevisionMapsConflict,
+  sameRecordedIdentity,
+  shaSetHas,
+  shaSetsConflict,
+  shaSetsOverlap,
+  workerWrites,
+  type FeatureTimeline,
+  type FeatureTimelineInput,
+} from "./featureTimelineLogic.ts";
 import { PROVIDER_NAME, providerName } from "./roleSpawn.ts";
 import type { SchedulerPromise, SchedulerWork } from "./shellV2Logic.ts";
 import type { Member, TeamView } from "./teams.ts";
@@ -383,33 +395,29 @@ export function classifyEstimateBucket(opts: {
 }
 
 const ROUTING_STAKES = new Set(["normal", "mechanical", "tiera-invariant", "tiera-security"]);
-const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 
-function parseRev(v: unknown): number | null {
-  if (typeof v === "number" && Number.isFinite(v)) return v;
-  if (typeof v === "string" && /^\d+$/.test(v.trim())) return Number(v.trim());
-  return null;
+const parseRev = parseRevision;
+
+function addPromiseRev(map: Map<string, Set<number | null>>, pid: string, rev: number | null): void {
+  const k = low(clean(pid).replace(/^proposal:/i, ""));
+  if (!k) return;
+  let set = map.get(k);
+  if (!set) { set = new Set<number | null>(); map.set(k, set); }
+  set.add(rev);
 }
-
-function shasMatch(a: string, b: string): boolean {
-  if (!a || !b) return false;
-  if (a === b) return true;
-  return HEX_SHA_RE.test(a) && HEX_SHA_RE.test(b) && (a.startsWith(b) || b.startsWith(a));
-}
-
-function shaSetHas(set: ReadonlySet<string>, sha: string): boolean {
-  if (!sha) return false;
-  if (set.has(sha)) return true;
-  if (!HEX_SHA_RE.test(sha)) return false;
-  for (const s of set) {
-    if (shasMatch(s, sha)) return true;
+function mergePromiseRevs(target: Map<string, Set<number | null>>, source: ReadonlyMap<string, ReadonlySet<number | null>>): void {
+  for (const [pid, revs] of source.entries()) {
+    for (const r of revs) addPromiseRev(target, pid, r);
   }
-  return false;
 }
-
-function shaSetsOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-  for (const sha of a) if (shaSetHas(b, sha)) return true;
-  return false;
+function parsePromiseKey(raw: string): { pid: string; rev: number | null } | null {
+  if (!raw.startsWith("promise:")) return null;
+  const body = raw.slice(8);
+  const at = body.lastIndexOf("@");
+  if (at > 0 && /^\d+$/.test(body.slice(at + 1))) {
+    return { pid: low(body.slice(0, at)), rev: Number(body.slice(at + 1)) };
+  }
+  return { pid: low(body), rev: null };
 }
 
 function normalizeKind(raw: unknown): string | null {
@@ -619,12 +627,18 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   const projectPromises = (status?.promises ?? []).filter(p => sameStr(p.project, projectId));
   const promiseById = new Map<string, SchedulerPromise>();
   const promiseByIdRev = new Map<string, SchedulerPromise>();
+  const promiseRevisions = new Map<string, Set<number>>();
   const promisesByWorkId = new Map<string, SchedulerPromise[]>();
   for (const p of projectPromises) {
     const pid = low(clean(p.proposalId));
     if (!pid) continue;
     const rev = parseRev(p.revision);
-    if (rev !== null && !promiseByIdRev.has(`${pid}@${rev}`)) promiseByIdRev.set(`${pid}@${rev}`, p);
+    if (rev !== null) {
+      if (!promiseByIdRev.has(`${pid}@${rev}`)) promiseByIdRev.set(`${pid}@${rev}`, p);
+      const set = promiseRevisions.get(pid) ?? new Set<number>();
+      set.add(rev);
+      promiseRevisions.set(pid, set);
+    }
     const prev = promiseById.get(pid);
     if (!prev) promiseById.set(pid, p);
     else {
@@ -639,13 +653,34 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       promisesByWorkId.set(k, list);
     }
   }
-  /** Revision-compatible promises linked to a set of work rows and/or explicit promise ids. */
-  const linkedPromisesFor = (works: readonly SchedulerWork[], explicitIds: readonly string[]): SchedulerPromise[] => {
+  const hasMultiplePromiseRevs = (pid: string): boolean => (promiseRevisions.get(low(clean(pid)))?.size ?? 0) > 1;
+  const isCurrentPromiseRev = (pid: string, rev: number | null): boolean => {
+    const id = low(clean(pid));
+    const curRev = parseRev(promiseById.get(id)?.revision);
+    if (hasMultiplePromiseRevs(id)) return rev !== null && curRev !== null && rev === curRev;
+    return rev === null || curRev === null || rev === curRev;
+  };
+  /** Revision-compatible promises linked to a set of work rows and/or explicit promise ids/groups. */
+  const linkedPromisesFor = (works: readonly SchedulerWork[], explicitIds: readonly string[], explicitGroups: readonly string[] = []): SchedulerPromise[] => {
     const out: SchedulerPromise[] = [];
     const add = (p: SchedulerPromise | undefined) => {
       if (p && !out.includes(p)) out.push(p);
     };
-    for (const pidRaw of explicitIds) add(promiseById.get(low(clean(pidRaw))));
+    const seenGroupPids = new Set<string>();
+    for (const gk of explicitGroups) {
+      const at = gk.lastIndexOf("@");
+      if (at <= 0) continue;
+      const pid = low(gk.slice(0, at));
+      const revRaw = gk.slice(at + 1);
+      seenGroupPids.add(pid);
+      if (/^\d+$/.test(revRaw)) add(promiseByIdRev.get(`${pid}@${revRaw}`));
+      else if (!hasMultiplePromiseRevs(pid)) add(promiseById.get(pid));
+    }
+    for (const pidRaw of explicitIds) {
+      const pid = low(clean(pidRaw));
+      if (seenGroupPids.has(pid)) continue;
+      if (!hasMultiplePromiseRevs(pid)) add(promiseById.get(pid));
+    }
     for (const w of works) {
       const wRev = workAuthRevision(w);
       for (const p of promisesByWorkId.get(low(w.workId)) ?? []) {
@@ -681,8 +716,8 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     }
   }
 
-  // 1. Deduplicate confirmed completions across work, promise, and history by recorded identity (SHA / unit id),
-  //    never by title, BEFORE building rows, counts, and ETA samples.
+  // 1. Deduplicate confirmed completions across work, promise, and history using the shared identity rule
+  //    (work id, run id, landing SHA, promise id WITH revision; conflicting SHAs or revisions never merge).
   type CompletionRec = {
     key: string;
     source: "work" | "promise" | "history";
@@ -696,16 +731,16 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     works: SchedulerWork[];
     promises: SchedulerPromise[];
     unitIds: Set<string>;
+    workIds: Set<string>;
+    runIds: Set<string>;
+    rawUnitIds: Set<string>;
+    promiseRevs: Map<string, Set<number | null>>;
     shas: Set<string>;
   };
 
   const completions: CompletionRec[] = [];
   const mergeCompletion = (incoming: CompletionRec) => {
-    const match = completions.find(existing => {
-      if (shaSetsOverlap(existing.shas, incoming.shas)) return true;
-      for (const id of incoming.unitIds) if (existing.unitIds.has(id)) return true;
-      return false;
-    });
+    const match = completions.find(existing => sameRecordedIdentity(existing, incoming));
     if (!match) {
       completions.push(incoming.source === "history" && incoming.endedAt !== null
         ? { ...incoming, endedAtFromHistory: true }
@@ -734,6 +769,10 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     for (const w of incoming.works) if (!match.works.includes(w)) match.works.push(w);
     for (const p of incoming.promises) if (!match.promises.includes(p)) match.promises.push(p);
     for (const id of incoming.unitIds) match.unitIds.add(id);
+    for (const id of incoming.workIds) match.workIds.add(id);
+    for (const id of incoming.runIds) match.runIds.add(id);
+    for (const id of incoming.rawUnitIds) match.rawUnitIds.add(id);
+    mergePromiseRevs(match.promiseRevs, incoming.promiseRevs);
     for (const sha of incoming.shas) match.shas.add(sha);
   };
 
@@ -741,11 +780,18 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     if (!isFinishedWork(w)) continue;
     const pubSha = low(clean(w.publish?.sha));
     const unitIds = new Set<string>();
+    const workIds = new Set<string>();
+    const runIds = new Set<string>(workRunIds(w));
     const wid = low(clean(w.workId));
-    if (wid) unitIds.add(wid);
+    if (wid) { unitIds.add(wid); workIds.add(wid); }
     const shas = new Set<string>();
     if (pubSha) shas.add(pubSha);
     const linked = linkedPromisesFor([w], []);
+    const promiseRevs = new Map<string, Set<number | null>>();
+    const wRev = workAuthRevision(w);
+    const wRef = low(clean(w.promiseRef).replace(/^proposal:/i, ""));
+    if (wRef) addPromiseRev(promiseRevs, wRef, wRev);
+    for (const p of linked) addPromiseRev(promiseRevs, p.proposalId, parseRev(p.revision));
     const kind = workKind(w) ?? linked.map(p => normalizeKind(p.kind)).find((k): k is string => k !== null) ?? null;
     const liveWord: FeatureFinishedRow["liveWord"] =
       w.publish?.state === "published" || w.retired?.outcome === "merged" ? "Live since" : "Finished";
@@ -761,6 +807,10 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       works: [w],
       promises: linked,
       unitIds,
+      workIds,
+      runIds,
+      rawUnitIds: new Set<string>(),
+      promiseRevs,
       shas,
     });
   }
@@ -768,18 +818,25 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   for (const p of projectPromises) {
     if (p.state !== "landed") continue;
     const unitIds = new Set<string>();
+    const workIds = new Set<string>();
+    const promiseRevs = new Map<string, Set<number | null>>();
     const pid = low(clean(p.proposalId));
-    if (pid) unitIds.add(`promise:${pid}`);
+    const pRev = parseRev(p.revision);
+    if (pid) {
+      unitIds.add(pRev !== null && hasMultiplePromiseRevs(pid) ? `promise:${pid}@${pRev}` : `promise:${pid}`);
+      addPromiseRev(promiseRevs, pid, pRev);
+    }
     for (const id of p.workIds ?? []) {
       const k = low(clean(id));
-      if (k) unitIds.add(k);
+      if (k) { unitIds.add(k); workIds.add(k); }
     }
     const shas = new Set<string>();
     const sha = low(clean(p.landedSha));
     if (sha) shas.add(sha);
     const endedAt = parseMs(p.landedAt);
+    const pKey = pRev !== null && hasMultiplePromiseRevs(pid) ? `promise:${p.proposalId}@${pRev}` : `promise:${p.proposalId}`;
     mergeCompletion({
-      key: `promise:${p.proposalId}`,
+      key: pKey,
       source: "promise",
       name: featureName(p.title) || "",
       liveWord: "Live since",
@@ -790,6 +847,10 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       works: [],
       promises: [p],
       unitIds,
+      workIds,
+      runIds: new Set<string>(),
+      rawUnitIds: new Set<string>(),
+      promiseRevs,
       shas,
     });
   }
@@ -799,16 +860,28 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     if (end === null) continue;
     const unitId = low(clean(u?.unit));
     const uWorkId = low(clean(u?.workId));
+    const uRunId = low(clean(u?.runId));
+    const uAttemptId = low(clean(u?.attemptId));
     const uPromiseId = low(clean(u?.promiseId));
+    const uRev = parseRev(u?.revision);
     const sha = low(clean(u?.landedSha));
     const unitIds = new Set<string>();
-    if (uWorkId) unitIds.add(uWorkId);
-    if (unitId) unitIds.add(unitId);
-    if (uPromiseId) unitIds.add(`promise:${uPromiseId}`);
+    const workIds = new Set<string>();
+    const runIds = new Set<string>();
+    const rawUnitIds = new Set<string>();
+    const promiseRevs = new Map<string, Set<number | null>>();
+    if (uWorkId) { unitIds.add(uWorkId); workIds.add(uWorkId); }
+    if (uRunId) runIds.add(uRunId);
+    if (uAttemptId) runIds.add(uAttemptId);
+    if (unitId) { unitIds.add(unitId); if (!uWorkId) rawUnitIds.add(unitId); }
+    if (uPromiseId) {
+      unitIds.add(uRev !== null && hasMultiplePromiseRevs(uPromiseId) ? `promise:${uPromiseId}@${uRev}` : `promise:${uPromiseId}`);
+      addPromiseRev(promiseRevs, uPromiseId, uRev);
+    }
     const shas = new Set<string>();
     if (sha) shas.add(sha);
-    if (!unitIds.size && !shas.size) continue;
-    const key = uWorkId ? `work:${uWorkId}` : unitId ? `unit:${unitId}` : `sha:${sha}`;
+    if (!unitIds.size && !shas.size && !runIds.size) continue;
+    const key = uWorkId ? `work:${uWorkId}` : uRunId ? `run:${uRunId}` : unitId ? `unit:${unitId}` : `sha:${sha}`;
     mergeCompletion({
       key,
       source: "history",
@@ -821,6 +894,10 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       works: [],
       promises: [],
       unitIds,
+      workIds,
+      runIds,
+      rawUnitIds,
+      promiseRevs,
       shas,
     });
   }
@@ -874,6 +951,8 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     neverStarted?: boolean;
     workLastSignAt?: number | null;
     toolSince?: number | null;
+    promiseRevs?: Map<string, Set<number | null>>;
+    extraAliases?: string[];
   };
 
   const rawRows: RawRow[] = [];
@@ -884,18 +963,39 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   };
   const registerRowAliases = (r: RawRow) => {
     registerAlias(r.key, r.key);
-    for (const w of r.works) registerAlias(w.workId, r.key);
+    for (const extra of r.extraAliases ?? []) registerAlias(extra, r.key);
+    for (const w of r.works) {
+      registerAlias(w.workId, r.key);
+      registerAlias(`work:${w.workId}`, r.key);
+    }
     // Stopped rows never claim promise aliases (avoid stealing aliases from live/planned/finished rows).
     if (!r.stopped) {
       for (const p of r.promises) {
-        registerAlias(`promise:${p.proposalId}`, r.key);
-        registerAlias(`proposal:${p.proposalId}`, r.key);
-        registerAlias(p.proposalId, r.key);
+        const pid = low(clean(p.proposalId));
+        const pRev = parseRev(p.revision);
+        if (pRev !== null) {
+          registerAlias(`promise:${pid}@${pRev}`, r.key);
+          registerAlias(`proposal:${pid}@${pRev}`, r.key);
+          registerAlias(`${pid}@${pRev}`, r.key);
+        }
+        if (isCurrentPromiseRev(pid, pRev)) {
+          registerAlias(`promise:${p.proposalId}`, r.key);
+          registerAlias(`proposal:${p.proposalId}`, r.key);
+          registerAlias(p.proposalId, r.key);
+        }
       }
-      if (r.key.startsWith("promise:")) {
-        const pid = r.key.slice(8);
-        registerAlias(`proposal:${pid}`, r.key);
-        registerAlias(pid, r.key);
+      const parsed = parsePromiseKey(r.key);
+      if (parsed) {
+        if (parsed.rev !== null) {
+          registerAlias(`promise:${parsed.pid}@${parsed.rev}`, r.key);
+          registerAlias(`proposal:${parsed.pid}@${parsed.rev}`, r.key);
+          registerAlias(`${parsed.pid}@${parsed.rev}`, r.key);
+        }
+        if (isCurrentPromiseRev(parsed.pid, parsed.rev)) {
+          registerAlias(`promise:${parsed.pid}`, r.key);
+          registerAlias(`proposal:${parsed.pid}`, r.key);
+          registerAlias(parsed.pid, r.key);
+        }
       }
     }
     if (r.key.startsWith("unit:")) registerAlias(r.key.slice(5), r.key);
@@ -906,9 +1006,10 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const rowWorkIds = row.workIds ?? (row.key.startsWith("work:") ? [row.key.slice(5)] : []);
     const works = rowWorkIds.map(id => workById.get(id)).filter((x): x is SchedulerWork => !!x);
     const w = works[0];
-    const directPromiseId = row.key.startsWith("promise:") ? row.key.slice(8) : null;
-    const explicitPromiseIds = [...(row.promiseIds ?? []), ...(directPromiseId ? [directPromiseId] : [])];
-    const promises = row.stopped ? [] : linkedPromisesFor(works, explicitPromiseIds);
+    const parsedKeyPromise = parsePromiseKey(row.key);
+    const explicitPromiseIds = [...(row.promiseIds ?? []), ...(parsedKeyPromise && parsedKeyPromise.rev === null ? [parsedKeyPromise.pid] : [])];
+    const explicitPromiseGroups = [...(row.promiseGroups ?? []), ...(parsedKeyPromise && parsedKeyPromise.rev !== null ? [`${parsedKeyPromise.pid}@${parsedKeyPromise.rev}`] : [])];
+    const promises = row.stopped ? [] : linkedPromisesFor(works, explicitPromiseIds, explicitPromiseGroups);
     const startTimes = works.map(workStartedAt).filter((x): x is number => x !== null);
     const startedAt = startTimes.length ? Math.min(...startTimes) : null;
     const endTimes = works.map(workEndedAt).filter((x): x is number => x !== null);
@@ -989,6 +1090,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     let promises: SchedulerPromise[] = [];
     let kind: string | null = null;
     let rawDeps: string[] = [];
+    const extraAliases: string[] = [];
     if (c.source === "work") {
       const id = c.key.startsWith("work:") ? c.key.slice(5) : c.key;
       w = workById.get(id);
@@ -1015,12 +1117,11 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       const prop = pendingRow?.proposal;
       kind = normalizeKind(prop?.promise?.kind);
       rawDeps = depList(prop?.promise?.dependencies ?? prop?.promise?.dependsOn ?? prop?.dependsOn);
-      registerAlias(`proposal:${propId}`, c.key);
-      registerAlias(propId, c.key);
+      extraAliases.push(`proposal:${propId}`, propId);
     } else if (c.source === "laneNext") {
       const unitId = c.key.split(":").slice(2).join(":");
       rawDeps = unitDeps.get(low(unitId)) ?? [];
-      registerAlias(unitId, c.key);
+      extraAliases.push(unitId, `unit:${unitId}`);
     }
     rawRows.push({
       key: c.key,
@@ -1037,6 +1138,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       works,
       promises,
       shas: new Set(),
+      extraAliases,
     });
   }
 
@@ -1066,6 +1168,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       works: c.works,
       promises: c.promises,
       shas: c.shas,
+      promiseRevs: c.promiseRevs,
     });
   }
 
@@ -1169,8 +1272,17 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       }
     }
     const rowPromiseRevs = new Map<string, number | null>();
+    const rowPromiseRevMap = new Map<string, Set<number | null>>();
+    if (r.promiseRevs) mergePromiseRevs(rowPromiseRevMap, r.promiseRevs);
     for (const p of r.promises) {
-      rowPromiseRevs.set(low(clean(p.proposalId)), parseRev(p.revision));
+      const pid = low(clean(p.proposalId));
+      const pRev = parseRev(p.revision);
+      rowPromiseRevs.set(pid, pRev);
+      addPromiseRev(rowPromiseRevMap, pid, pRev);
+    }
+    for (const wk of r.works) {
+      const wRef = low(clean(wk.promiseRef).replace(/^proposal:/i, ""));
+      if (wRef) addPromiseRev(rowPromiseRevMap, wRef, workAuthRevision(wk));
     }
     // Recorded link filter for mascots/providers/activity:
     // workers and reviewers stay on their grouped row; leads and buddies only appear with an explicit
@@ -1223,11 +1335,16 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       const uFeat = normFeature(u.feature);
       const uLanded = validEpochMs(u.landedAt);
 
+      const uShaSet = uSha ? new Set([uSha]) : new Set<string>();
+      const uPromiseRevMap = new Map<string, Set<number | null>>();
+      if (uPromiseId) addPromiseRev(uPromiseRevMap, uPromiseId, uRev);
+
       if (r.state === "done") {
+        if (shaSetsConflict(r.shas, uShaSet)) return false;
+        if (promiseRevisionMapsConflict(rowPromiseRevMap, uPromiseRevMap)) return false;
         if (uSha && shaSetHas(r.shas, uSha)) return true;
         const idMatch = (uWorkId && rowWorkIds.has(uWorkId)) || (!uWorkId && uUnit && rowWorkIds.has(uUnit));
         if (!idMatch) return false;
-        if (uSha && r.shas.size > 0 && !shaSetHas(r.shas, uSha)) return false;
         if (uRev !== null) {
           const matchedWork = r.works.find(wk => low(wk.workId) === (uWorkId || uUnit));
           const wRev = workAuthRevision(matchedWork);
@@ -1240,10 +1357,11 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       if (r.state === "planned" || r.stopped) return false;
       // Non-done row: never inherit from a prior landing.
       if (uLanded !== null) return false;
-      // Reject conflicting recorded work/run/attempt identities.
+      // Reject conflicting recorded work/run/attempt/revision identities.
       if (uWorkId && rowWorkIds.size > 0 && !rowWorkIds.has(uWorkId)) return false;
       if (uRunId && rowControllerRunIds.size > 0 && !rowControllerRunIds.has(uRunId)) return false;
       if (uAttemptId && rowWorkRunIds.size > 0 && !rowWorkRunIds.has(uAttemptId)) return false;
+      if (promiseRevisionMapsConflict(rowPromiseRevMap, uPromiseRevMap)) return false;
       // Require explicit attempt / run / agent / work / revision / feature link.
       if (uAgentId && rowAgentIds.has(uAgentId)) return true;
       if ((uRunId && rowRunIds.has(uRunId)) || (uAttemptId && rowWorkRunIds.has(uAttemptId))) return true;

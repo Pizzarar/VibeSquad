@@ -597,7 +597,8 @@ test("B2 final-mock Gantt: demo 10 rows, B0 tokens, fonts, row order, labels, no
 
     // Verify waiting, ready-to-try, and frozen rows keep their action buttons
     await gantt.locator('[data-feature="work:w-approve"]').click();
-    assert.equal(await selectedPanel.getByRole("button", { name: "Go to Decide" }).count(), 1);
+    assert.equal(await selectedPanel.getByRole("button", { name: "Go to Decide", exact: true }).count(), 0, "row with held work + pending permission must not silently pick one");
+    assert.equal(await selectedPanel.getByRole("button", { name: /^Go to Decide: / }).count(), 2, "offers one choice per actionable item (held work and pending permission)");
     await gantt.locator('[data-feature="work:w-verify-1440"]').click();
     assert.equal(await selectedPanel.getByRole("button", { name: "Try it" }).count(), 1);
     await gantt.locator('[data-feature="work:w-team-actions"]').click();

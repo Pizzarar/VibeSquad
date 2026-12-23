@@ -605,6 +605,22 @@ function useFinalMockSkin(): boolean {
   return on;
 }
 
+/** Resolve the exact work ID that Hold / Lift targets for a selected feature row.
+ *  When a row needs the owner, targets only the unambiguous held work item (never an active sibling or one of multiple items). */
+export function resolveFeatureWorkId(row: FeatureRow | null | undefined): string | null {
+  if (!row) return null;
+  if (row.state === "needs-owner") {
+    const items = row.actionableItems ?? [];
+    if (items.length > 1) return null;
+    if (items.length === 1) return items[0].kind === "held-work" ? items[0].id : null;
+    if (row.actionableWorkId !== undefined) return row.actionableWorkId;
+    return row.key.startsWith("work:") ? row.key.slice(5) : null;
+  }
+  const wids = row.workIds ?? (row.key.startsWith("work:") ? [row.key.slice(5)] : []);
+  if (wids.length > 1) return null;
+  return wids[0] ?? (row.key.startsWith("work:") ? row.key.slice(5) : null);
+}
+
 /** Resolve a Timeline row's Decide target to the exact data-ask-id used by One Decide (or undefined to open Decide at its heading). */
 export function resolveTimelineDecideTarget(
   target: TimelineDecideTarget | undefined,
@@ -617,26 +633,58 @@ export function resolveTimelineDecideTarget(
     now: number;
   },
 ): string | undefined {
-  if (!target) return undefined;
-  const key = target.key ?? "";
-  if (key.startsWith("proposal:") && ctx.pending.some(r => `proposal:${r.teamId.toLowerCase()}:${r.laneId}:${r.proposal.id}` === key)) {
-    return key;
+  if (!target || target.ambiguous) return undefined;
+  const key = (target.key ?? "").trim();
+  const exact = (target.askId ?? "").trim();
+  const matchProposal = (id: string) =>
+    id.startsWith("proposal:") && ctx.pending.some(r => `proposal:${r.teamId.toLowerCase()}:${r.laneId}:${r.proposal.id}` === id)
+      ? id : undefined;
+  const matchWork = (workId: string) => {
+    const wid = workId.trim();
+    if (!wid) return undefined;
+    const matchedWork = ctx.work.find(w => w.workId === wid && same(w.project, ctx.project));
+    if (matchedWork?.state === "blocked") return `blocked:${wid}`;
+    if (matchedWork && workWaitsOnOwner(matchedWork)) return `held:${wid}`;
+    return undefined;
+  };
+  const matchAttention = (agentId: string) => {
+    const aid = agentId.trim();
+    if (!aid || !ctx.view) return undefined;
+    const attn = attentionItems(ctx.view.members, ctx.now).find(item => isCountedAttention(item) && item.kind !== "error" && item.id === aid);
+    return attn ? `attention:${attn.id}` : undefined;
+  };
+
+  if (target.kind === "proposal") return matchProposal(exact || key);
+  if (target.kind === "held-work" || target.kind === "blocked-work") {
+    const wid = (target.workId ?? (exact.startsWith("held:") ? exact.slice(5) : exact.startsWith("blocked:") ? exact.slice(8) : "")).trim();
+    return matchWork(wid);
   }
-  const ids = [target.askId, ...(target.agentIds ?? [])].filter((id): id is string => !!id);
-  if (ids.length > 0) {
-    const matchedDecision = ctx.openDecisions.find(d => same(d.squad, ctx.project) && ids.some(id => d.asker?.id === id || d.askerId === id));
-    if (matchedDecision) return matchedDecision.id;
-    if (ctx.view) {
-      const attn = attentionItems(ctx.view.members, ctx.now).find(item => isCountedAttention(item) && item.kind !== "error" && ids.includes(item.id));
-      if (attn) return `attention:${attn.id}`;
-    }
+  if (target.kind === "attention") {
+    return matchAttention(exact.startsWith("attention:") ? exact.slice(10) : exact);
   }
-  if (key.startsWith("work:")) {
-    const workId = key.slice(5);
-    const matchedWork = ctx.work.find(w => w.workId === workId && same(w.project, ctx.project));
-    if (matchedWork?.state === "blocked") return `blocked:${workId}`;
-    if (matchedWork && workWaitsOnOwner(matchedWork)) return `held:${workId}`;
+  if (target.kind === "decision") {
+    return ctx.openDecisions.find(d => same(d.squad, ctx.project) && d.id === exact)?.id;
   }
+
+  if (exact) {
+    if (exact.startsWith("proposal:")) return matchProposal(exact);
+    if (exact.startsWith("held:")) return matchWork(exact.slice(5));
+    if (exact.startsWith("blocked:")) return matchWork(exact.slice(8));
+    if (exact.startsWith("attention:")) return matchAttention(exact.slice(10));
+    // Exact decision ID match first.
+    const byId = ctx.openDecisions.find(d => same(d.squad, ctx.project) && d.id === exact);
+    if (byId) return byId.id;
+    // Exact asker ID match (never searches other agents on the row). Ambiguous multi-ask for one asker opens heading.
+    const byAsker = ctx.openDecisions.filter(d => same(d.squad, ctx.project) && (d.asker?.id === exact || d.askerId === exact));
+    if (byAsker.length === 1) return byAsker[0].id;
+    if (byAsker.length > 1) return undefined;
+    // Exact attention item match. If closed, return undefined (open Decide heading).
+    return matchAttention(exact);
+  }
+
+  if (key.startsWith("proposal:")) return matchProposal(key);
+  if (target.workId) return matchWork(target.workId);
+  if (key.startsWith("work:")) return matchWork(key.slice(5));
   return undefined;
 }
 
@@ -719,7 +767,13 @@ export function ShellV2Timeline({ project }: { project: string }) {
   // The picked scheduled card becomes the shell's selected card (Hold card / Lift target), the route the removed track column was.
   // Resolve strictly from the view currently on screen (final-mock Gantt overrides any saved viewMode).
   const ganttActive = finalMock && !!timing;
-  const featureWorkId = (ganttActive || viewMode === "features") && featurePick?.startsWith("work:") ? featurePick.slice(5) : null;
+  const pickedFeatureRow = useMemo(
+    () => (ganttActive || viewMode === "features") && featurePick
+      ? [...features.shown, ...features.quiet].find(r => r.key === featurePick) ?? null
+      : null,
+    [ganttActive, viewMode, featurePick, features.shown, features.quiet],
+  );
+  const featureWorkId = resolveFeatureWorkId(pickedFeatureRow);
   const boardPickWorkId = !ganttActive && viewMode === "board" && boardPick
     ? board.lanes.flatMap(l => [...l.active, ...l.blocked, ...l.coming]).find(item => item.key === boardPick)?.workId ?? null
     : null;
