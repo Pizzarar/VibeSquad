@@ -612,6 +612,8 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   for (const row of allFeatureRows) {
     const workId = row.key.startsWith("work:") ? row.key.slice(5) : null;
     const w = workId ? workById.get(workId) : undefined;
+    const promiseId = row.key.startsWith("promise:") ? row.key.slice(8) : null;
+    const p = promiseId ? promiseById.get(low(promiseId)) : undefined;
     const startedAt = workStartedAt(w);
     const endedAt = workEndedAt(w);
     const candidates: number[] = [];
@@ -626,13 +628,14 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const anyAgentStalled = rowAgents.some(a => stalledReason(a, now) !== null);
     const lastSignAt = candidates.length ? Math.max(...candidates) : null;
     const rawDeps = w ? depList(w.dependencies)
+      : p ? promiseDeps(p)
       : row.key.startsWith("unit:") ? (unitDeps.get(low(row.key.slice(5))) ?? []) : [];
 
     rawRows.push({
       key: row.key,
       name: row.name,
       state: row.state,
-      kind: workKind(w),
+      kind: w ? workKind(w) : p ? (clean(p.kind).toLowerCase() || null) : null,
       startedAt,
       endedAt,
       lastSignAt,
@@ -648,6 +651,10 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
         registerAlias(w.promiseRef, row.key);
         registerAlias(w.promiseRef.replace(/^proposal:/i, ""), row.key);
       }
+    } else if (promiseId) {
+      registerAlias(`promise:${promiseId}`, row.key);
+      registerAlias(`proposal:${promiseId}`, row.key);
+      registerAlias(promiseId, row.key);
     } else if (row.key.startsWith("unit:")) {
       registerAlias(row.key.slice(5), row.key);
     }

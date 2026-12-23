@@ -2,8 +2,12 @@
 // Pure. No UI, no fetch. Contract shared with Desk164 (UI). Do not change without telling it.
 //
 // One FeatureRow = one thing being built or waiting, grouped from the roster (agents) and the scheduler (work, promises, units):
-//   (1) the work item that names the agent (dispatch attempts); (2) labels.unit matching a recorded unit (laneNext/laneBlocked/work id);
-//   (3) agents sharing labels.feature (one project, any worktree); (4) agents sharing a managed worktree (cwd .../worktrees/<project>/<unit>), reviewers included; (5) otherwise the lane.
+//   (1) the work item that names the agent (dispatch attempts);
+//   (2) vs.promise-ref matching a promise in this project (strip "proposal:", case-insensitive);
+//   (3) labels.unit matching a recorded unit (laneNext/laneBlocked/work id);
+//   (4) agents sharing labels.feature (one project, any worktree);
+//   (5) agents sharing a managed worktree (cwd .../worktrees/<project>/<unit>), reviewers included;
+//   (6) otherwise the lane.
 // Name order: work title (only when short), promise, proposal, unit goal / unit id, labels.feature, worktree name (lane prefix and -rN dropped), writer's job, short head of a long work title, helper's job, lane.
 // A lead or Buddy never makes a row when its lane already has one.
 // done window: counts.done = work rows the scheduler still lists as landed for this project (doneWindow says so); it is not "today".
@@ -209,7 +213,9 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   }
 
   // Roster: live members by lane. Members of a hidden or removed lane never appear.
+  // Closed/archived workers in visible lanes are kept aside only to keep a non-landed promise row idle/quiet (never running/done/"not started").
   const roster: (Member & { lane: string })[] = [];
+  const closedWorkers: (Member & { lane: string })[] = [];
   for (const row of view?.lanes ?? []) {
     const lane = row.lane.id === "_other" ? "" : row.lane.id;
     if (lane) {
@@ -217,21 +223,39 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       if (!laneDefs.has(low(lane))) laneDefs.set(low(lane), row.lane);
       if (registry.get(low(lane)) ?? (row.lane.state === "removed" || isHiddenLane(view!.team, row.lane))) continue;
     }
-    for (const m of row.members) if (live(m)) roster.push(Object.assign(m, { lane }));
+    for (const m of row.members) {
+      if (live(m)) roster.push(Object.assign(m, { lane }));
+      else if (m.kind === "worker") closedWorkers.push(Object.assign(m, { lane }));
+    }
   }
   const rosterById = new Map(roster.map(m => [m.agent.id, m]));
 
   const work = (status?.work ?? []).filter(w => sameStr(w.project, projectId));
   const workById = new Map(work.map(w => [w.workId, w]));
+  type PromiseEntry = NonNullable<SchedulerStatus["promises"]>[number];
+  const promiseById = new Map<string, PromiseEntry>();
+  for (const p of status?.promises ?? []) {
+    if (sameStr(p.project, projectId) && clean(p.proposalId)) {
+      const id = low(clean(p.proposalId));
+      if (!promiseById.has(id)) promiseById.set(id, p);
+    }
+  }
+  const promiseOfAgent = (m: Member): PromiseEntry | undefined => {
+    const ref = low(clean(labelsOf(m.agent)["vs.promise-ref"]).replace(/^proposal:/i, ""));
+    return ref ? promiseById.get(ref) : undefined;
+  };
+  const proposalTitleById = (proposalId: string): string => {
+    const row = pending.find(r => sameStr(r.teamId, projectId) && sameStr(r.proposal.id, proposalId));
+    return featureName(row?.proposal.title);
+  };
   const promiseTitle = (w: SchedulerWork): string => {
     const ref = clean(w.promiseRef).replace(/^proposal:/i, "");
-    const p = (status?.promises ?? []).find(e => sameStr(e.project, projectId) && ref && sameStr(e.proposalId, ref));
+    const p = ref ? promiseById.get(low(ref)) : undefined;
     return featureName(p?.title);
   };
   const proposalTitle = (w: SchedulerWork): string => {
     const ref = clean(w.promiseRef).replace(/^proposal:/i, "");
-    const row = pending.find(r => sameStr(r.teamId, projectId) && ref && sameStr(r.proposal.id, ref));
-    return featureName(row?.proposal.title);
+    return ref ? proposalTitleById(ref) : "";
   };
   // Recorded units: id -> goal, from laneNext / laneBlocked (this project's keys only).
   const units = new Map<string, { lane: string; goal: string }>();
@@ -315,10 +339,26 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   const featureOf = (m: Member) => low(clean(labelsOf(m.agent).feature).replace(/\s+/g, " "));
   const isWriter = (m: Member) => m.kind === "worker" && workerWrites(clean(labelsOf(m.agent).profile), m.agentType);
   const wtOf = (m: Member) => { const wt = managedWorktree(m.agent.cwd); return wt && sameStr(wt.project, projectId) ? wt : null; };
-  /** The row an agent names by itself: a work item that lists it, a recorded unit (labels.unit or its worktree), or labels.feature. */
+  const promiseKeyOf = (proposalId: string): string => {
+    const id = low(clean(proposalId));
+    const existing = accs.get(`work:promise:${id}`) ?? [...accs.values()].find(a => a.ids.has(`promise:${id}`));
+    return existing ? existing.key : `promise:${id}`;
+  };
+  const seedPromise = (a: Acc, p: PromiseEntry) => {
+    const pid = `promise:${low(clean(p.proposalId))}`;
+    if (a.ids.has(pid)) return;
+    a.ids.add(pid);
+    const pt = featureName(p.title);
+    if (pt) a.cands.push({ rank: "promise", text: pt });
+    const pp = proposalTitleById(p.proposalId);
+    if (pp) a.cands.push({ rank: "proposal", text: pp });
+  };
+  /** The row an agent names by itself: a work item that lists it, vs.promise-ref matching a project promise, a recorded unit, or labels.feature. */
   const ownTarget = (m: Member & { lane: string }): string | null => {
     const named = workKeyOfAgent.get(m.agent.id);
     if (named) return named;
+    const p = promiseOfAgent(m);
+    if (p) return promiseKeyOf(p.proposalId);
     const wt = wtOf(m);
     for (const unit of [low(clean(labelsOf(m.agent).unit)), wt ? wt.unit : ""]) {
       if (!unit) continue;
@@ -376,13 +416,25 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   };
   const workers = roster.filter(m => m.kind === "worker");
   const chat = roster.filter(m => m.kind !== "worker");
+  const idlePromiseWorkers: { m: Member & { lane: string }; p: PromiseEntry }[] = [];
   for (const m of workers) {
     const st = stateOf(m);
-    if (st.state === "idle") continue; // an idle worker is not news; its feature, if any, comes from work
+    if (st.state === "idle") {
+      // An idle worker is not news, unless it carries vs.promise-ref for a non-landed promise (and no work item names it).
+      if (!workKeyOfAgent.get(m.agent.id)) {
+        const p = promiseOfAgent(m);
+        if (p && p.state !== "landed") idlePromiseWorkers.push({ m, p });
+      }
+      continue;
+    }
     const key = targetOf(m);
     const a = accs.get(key) ?? acc(key, m.lane);
     // A freshly created unit/wt/lane row gets its lane; a joined row keeps the first lane plus this one.
     if (m.lane) acc(a.key, m.lane);
+    if (!workKeyOfAgent.get(m.agent.id)) {
+      const p = promiseOfAgent(m);
+      if (p && a.key === promiseKeyOf(p.proposalId)) seedPromise(a, p);
+    }
     absorb(a, m, st);
   }
   for (const m of chat) {
@@ -395,6 +447,32 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     } else {
       absorb(acc(`lane:${low(m.lane)}`, m.lane), m, st);
     }
+  }
+  // Idle live workers linked to a non-landed promise join its row (or create an honest idle/quiet one, never falling back to "not started").
+  // Done after the chat loop so an unrelated running lead/buddy in the same lane does not turn an idle promise row into "running".
+  const IDLE_PROMISE_REASON = "No running agent confirmed";
+  const idleCreatedKeys = new Set<string>();
+  for (const { m, p } of idlePromiseWorkers) {
+    const key = promiseKeyOf(p.proposalId);
+    const existed = accs.has(key);
+    const a = accs.get(key) ?? acc(key, m.lane);
+    if (!existed) { idleCreatedKeys.add(a.key); a.reason = IDLE_PROMISE_REASON; }
+    if (m.lane) acc(a.key, m.lane);
+    seedPromise(a, p);
+    absorb(a, m, { state: "idle" });
+  }
+  // Closed/archived workers linked to a non-landed promise with no work row and no live worker still keep the row honestly idle/quiet.
+  for (const m of closedWorkers) {
+    if (workKeyOfAgent.get(m.agent.id)) continue;
+    const p = promiseOfAgent(m);
+    if (!p || p.state === "landed") continue;
+    const key = promiseKeyOf(p.proposalId);
+    if (accs.has(key) && !idleCreatedKeys.has(key)) continue;
+    const a = accs.get(key) ?? acc(key, m.lane);
+    if (!idleCreatedKeys.has(a.key)) { idleCreatedKeys.add(a.key); a.reason = IDLE_PROMISE_REASON; }
+    if (m.lane) acc(a.key, m.lane);
+    seedPromise(a, p);
+    absorb(a, m, { state: "idle" });
   }
 
   // 3. Finish rows.
@@ -436,7 +514,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   const order = new Map(recorded.map((k, i) => [k, i]));
   const rank = { promise: 0, work: 1, proposal: 2, laneNext: 3 } as const;
   const rowNames = new Set(rows.map(r => `${low(r._lane)}|${norm(r.name)}`));
-  const featureIds = new Set([...accs.values()].flatMap(a => [...a.ids]));
+  const featureIds = new Set([...accs.values()].filter(a => a.states.length > 0).flatMap(a => [...a.ids]));
   const comingItems = board.lanes.filter(l => !l.hidden).flatMap(l => l.coming)
     .filter(i => i.source !== "work" || ["queued", "evidence-ready"].includes(workById.get(i.workId ?? "")?.state ?? ""))
     .sort((a, b) => rank[a.source as keyof typeof rank] - rank[b.source as keyof typeof rank] || (order.get(a.key) ?? 1e9) - (order.get(b.key) ?? 1e9));
@@ -451,12 +529,11 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     // Work already under way is not coming: a laneNext unit with status "running" only names a running row (via labels.unit).
     if (i.source === "laneNext" && low(clean(i.state)) === "running") continue;
     const entry = i.source === "promise" ? promiseOf(i.workId) : undefined;
-    // Promise record state: "landed" is done; "awaiting-start" is approved. "in-progress" belongs with running work, so it is dropped
-    // only when a feature row already carries that promise (its promise:<id> work row or one of its workIds); otherwise it would vanish
-    // from the page, so it is listed with the approved group. Nothing else is inferred.
+    // Promise record state: "landed" is done. Any promise whose row is already on the page (via its promise:<id> row,
+    // a linked worker's vs.promise-ref, or one of its workIds) is dropped from coming/approved, whatever its recorded state.
     if (entry && entry.state === "landed") continue;
+    if (entry && [`promise:${entry.proposalId}`, ...(entry.workIds ?? [])].some(id => featureIds.has(low(clean(id))))) continue;
     const inProgress = entry?.state === "in-progress";
-    if (inProgress && [`promise:${entry!.proposalId}`, ...(entry!.workIds ?? [])].some(id => featureIds.has(low(clean(id))))) continue;
     const w = i.workId ? workById.get(i.workId) : undefined;
     const laneId = i.lane === "_nolane" ? "" : i.lane;
     let text = "";
