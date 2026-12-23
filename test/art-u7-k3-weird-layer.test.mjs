@@ -32,7 +32,7 @@ test("CSS references only shipped files and uses the static pole tile, not the 3
   for (const [, f] of css.matchAll(/url\("\/ui\/shell-v2\/([^"]+)"\)/g)) assert.ok(existsSync(new URL(`../${dir}${f}`, import.meta.url)), f);
   assert.doesNotMatch(css, /pole-anim|pole-needs-you-anim/);
   assert.match(css, /steps\(4\)/);
-  assert.match(css, /to \{ background-position: 16px 3px; \}/);
+  assert.match(css, /to \{ background-position: 4px 3px; \}/);
   assert.match(css, /\[data-weird-slot\] \{[^}]*pointer-events: none/);
   assert.match(css, /shell-v2-plain-toggle\[aria-pressed="true"\]/);
   assert.match(css, /shell-v2-slot-mascot-more-text[^}]*width: 24px; height: 24px/);
@@ -148,4 +148,31 @@ test("reduced motion: weird slots do not animate", { skip, timeout: 90_000 }, as
     assert.equal(name, "none");
     assert.equal(await page.evaluate(() => document.documentElement.dataset.vibe), "boring");
   });
+});
+
+test("pole keyframe shifts one diagonal period (4px) so steps(4) is 1px/frame", () => {
+  assert.doesNotMatch(css, /background-position: 16px/);
+});
+
+const lum = hex => { const c = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
+
+test("pressed plain toggle keeps >=4.5:1 on hover in dark and light, bg+colour restated", () => {
+  for (const light of [false, true]) {
+    const sel = light ? 'html[data-vibe="boring"][data-theme="light"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-plain-toggle[aria-pressed="true"]:hover:not(:disabled)'
+      : 'html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-plain-toggle[aria-pressed="true"]:hover:not(:disabled)';
+    const i = css.indexOf(sel);
+    assert.ok(i >= 0, `hover rule missing (${light ? "light" : "dark"})`);
+    const body = css.slice(i, css.indexOf("}", i));
+    const bg = /background: (#[0-9a-f]{6})/i.exec(body)?.[1], fg = /color: (#[0-9a-f]{6})/i.exec(body)?.[1];
+    assert.ok(bg && fg, "bg and colour set");
+    assert.ok(ratio(bg, fg) >= 4.5, `${ratio(bg, fg).toFixed(2)}:1`);
+  }
+});
+
+test("mascotRoleFor anchors substrings on word boundaries", () => {
+  const src = /export function mascotRoleFor[\s\S]*?\n\}/.exec(logic)[0]
+    .replace(/export function mascotRoleFor\(label: [^)]*\): MascotRole \| null/, "function f(label)");
+  const f = new Function(`${src}; return f;`)();
+  for (const [l, r] of [["Build", null], ["suite", null], ["start", null], ["chart", null], ["Lead", "art-spatial"], ["Art", "art-spatial"], ["UI", "ui-designer"], ["Review", "reviewer"], ["Implementer", "implementer"], ["Overlord", "coordinator"], ["bug-chaser", null], ["Bugs", "reviewer"]]) assert.equal(f(l), r, l);
 });
