@@ -50,11 +50,11 @@ const { urlSyncScreen, urlSyncDecision, deskLandingAtLoad, deskLandingGate } = a
 writeFileSync(join(dir, "shellV2AttentionCounts.mjs"), transformSync("shellV2AttentionCounts.ts", readFileSync(join(ROOT, "src", "shellV2AttentionCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("ContextChip.mjs", "export const ContextChip = () => null;");
 stub("chatContext.mjs", "export const openContextAnswer = () => {};");
-stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null;");
+stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null; export const encodeChatTransfer = (text) => text;");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
 writeFileSync(join(dir, "etTime.mjs"), transformSync("etTime.ts", readFileSync(join(ROOT, "src", "etTime.ts"), "utf8"), { lang: "ts" }).code);
-stub("attentionItems.mjs", `export const formatAge = (ts, now = Date.now()) => Number.isFinite(ts) ? Math.max(0, Math.round((now - ts) / 60000)) + "m" : ""; export const isCountedAttention = item => item.kind !== "finished"; export const attentionItems = () => []; export const countedItems = items => items.filter(isCountedAttention); export const stalledCount = () => 0; export const isInNeedsYou = () => false; export const glyphStatusOf = (a) => a.status; export const withoutChatDecisionMirrors = items => items;`);
+stub("attentionItems.mjs", `export const formatAge = (ts, now = Date.now()) => Number.isFinite(ts) ? Math.max(0, Math.round((now - ts) / 60000)) + "m" : ""; export const isCountedAttention = item => item.kind !== "finished"; export const attentionItems = () => []; export const countedItems = items => items.filter(isCountedAttention); export const stalledCount = () => 0; export const isInNeedsYou = () => false; export const glyphStatusOf = (a) => a.status; export const matchesChatDecision = (item, offer) => item.id === offer.id || item.decisionId === offer.id || Boolean(item.sourceIds?.includes(offer.id)) || Boolean(offer.sourceRef && item.sourceRef === offer.sourceRef); export const withoutChatDecisionMirrors = items => items;`);
 stub("DeskControllerFlip.mjs", "export const DeskControllerFlip = () => null;");
 stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; export const directionHoldLabel = () => 'Held';");
 stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
@@ -85,7 +85,7 @@ stub("decideLink.mjs", `export const OPEN_DECIDE_EVENT = "vs:open-decide"; expor
 writeFileSync(join(dir, "decideCounts.mjs"), transformSync("decideCounts.ts", readFileSync(join(ROOT, "src", "decideCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/(\w+)\.ts"/g, (_m, n) => `from "./${n}.mjs"`).replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 stub("BoringInbox.mjs", `export const BoringInbox = () => null; export const InboxChatDecisions = () => null; export const needsYouReason = () => ""; export const needsYouRows = () => []; export const openNeedsYouRow = () => {};`);
 stub("DecisionCard.mjs", ``);
-stub("pinActions.mjs", `export const createQuickBugsPin = async () => null; export const dismissDecision = () => {};`);
+stub("pinActions.mjs", `export const createQuickBugsPin = async () => null; export const dismissDecision = () => {}; export const dismissedVersion = () => 0; export const isDecisionDismissed = () => false; export const subscribeDismissed = () => () => {};`);
 stub("paseo.mjs", `export const clearNeedsYou = async () => {}; export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => {}; export const usePaseo = () => ({ agents: new Map(), rosterLoaded: true });`);
 stub("token-flag-text.mjs", `export const ownerNeedsYouOf = () => false;`);
 stub("userName.mjs", `export const getDeviceRole = () => "owner"; export const getLocalReadOnly = () => false; export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
