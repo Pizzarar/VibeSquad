@@ -613,8 +613,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       mainRef.current?.focus({ preventScroll: true });
     }
   }, [shellV2, mockSingleBar]);
-  const schedulerFeed = useSchedulerStatus(shellV2 && owner);
-  useEffect(() => { reportStationSchedulerFresh(!!schedulerFeed.status && !schedulerFeed.error); }, [schedulerFeed.status, schedulerFeed.error]);
   const laneStages = useLaneStages(shellV2);
   const ownerName = useUserName();
   const [decisionProject, setDecisionProject] = useState<string | null>(url0?.decisionProject ?? null);
@@ -624,6 +622,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     if (owner && url0?.view === "return") return "return";
     return urlKeys0?.slot || urlLane0 ? "chat" : "project";
   });
+  // Home in the new look reads this feed too, and it can be open in the classic shell.
+  const schedulerFeed = useSchedulerStatus(owner && (shellV2 || (skinOn && mode === "home")));
+  useEffect(() => { reportStationSchedulerFresh(!!schedulerFeed.status && !schedulerFeed.error); }, [schedulerFeed.status, schedulerFeed.error]);
   const coldUsage = useRef(mode === "usage"); // cold ?focus=usage: the first agent-landing must not override it
   const theme = useTheme(); // B13e: light theme shows the -light busts
   useEffect(() => {
@@ -1816,7 +1817,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         {wrapWorkspace(<>
         {!opening && homeView && (() => {
           const homeEl = (
-            <BoringHome inWorkspace={workspace} decisions={decisionScope.portfolioItems} decideCount={decideCount} decideCountsByProject={decideCountsByProject} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
+            <BoringHome schedulerFeed={schedulerFeed} inWorkspace={workspace} decisions={decisionScope.portfolioItems} decideCount={decideCount} decideCountsByProject={decideCountsByProject} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
               onNewProject={ownerCanEdit ? onNewSquad : undefined} projectModel={boringSidebarModel} onOpenLane={openHomeLane}
               onOpenAttention={() => openOneDecide()}
               onOpenMain={v => pickCore("_riffbot", boringSidebarModel(v, now).core.riffbot.agentId, v.team.id)}
