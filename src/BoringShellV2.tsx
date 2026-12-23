@@ -6,9 +6,10 @@ import type { NeedsYouRow } from "./BoringInbox";
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
 // transport header beside the workspace (the Promise track column was removed 12-22; its list is Timeline's Coming).
 // Flipping it reads and writes one localStorage key.
-import { Children, cloneElement, isValidElement, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
 import { initialStationSelection, openShellStation, ShellV2StationStrip, type MockBarChrome } from "./ShellV2StationStrip";
 import { MockWindowFrame } from "./ShellV2StationFrame";
+import { ExposureChip, NoticesChip } from "./ShellV2Notices";
 import { activeTabId, getPanes, openAgent, resolveTabKind, subscribePanes } from "./panes";
 import { FeatureDetailView } from "./FeatureDetailView";
 import { stationTabs } from "./stations/catalog";
@@ -45,8 +46,11 @@ const subscribeShell = (notify: () => void) => {
   };
 };
 
+/** The new look has one layout, so it always uses Shell v2. The saved Classic choice is kept and applies again when the skin is off. */
 export function useShellMode(): [ShellMode, (mode: ShellMode) => void, boolean] {
-  return [useSyncExternalStore(subscribeShell, readShell, () => "classic" as const), writeShell, useShellV2Workspace()];
+  const saved = useSyncExternalStore(subscribeShell, readShell, () => "classic" as const);
+  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  return [skinOn ? "v2" : saved, writeShell, useShellV2Workspace()];
 }
 
 /** Keeps html[data-plain] in step with vs.plain (this tab's writes and other tabs'). @art owns the toggle UI. */
@@ -694,7 +698,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
+export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -710,6 +714,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   onLeave?: (trigger: HTMLButtonElement) => void;
   onReturn?: (trigger: HTMLButtonElement) => void;
   exposure?: ReactNode;
+  /** Final mock: every other app banner, shown behind one chip in the top bar. */
+  notices?: ReactNode;
   /** The lane on screen, when it is a real lane (not a Desk slot). */
   laneId: string | null;
   laneName: string | null;
@@ -855,30 +861,6 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   const mockWaveLine = [waveNumber ? `Wave ${waveNumber}` : "", mockStateText ?? ""].filter(Boolean).join(", ");
   const mockSpendRecorded = owner && hasRecordedSpend(feed.status, project?.id ?? null);
   const mockSpend = mockSpendRecorded ? spendSummary(feed.status, project?.id ?? null) : null;
-  function decorateMockExposure(node: ReactNode): ReactNode {
-    if (!isValidElement<{ className?: string; children?: ReactNode; title?: string; "aria-label"?: string }>(node)) return node;
-    if (node.props.className !== "exposed-network-banner") return node;
-    const kids = Children.toArray(node.props.children);
-    const spanChild = kids.find(k => isValidElement<{ title?: string; children?: ReactNode }>(k) && k.type === "span");
-    const fullText = isValidElement<{ title?: string; children?: ReactNode }>(spanChild)
-      ? (typeof spanChild.props.children === "string" && spanChild.props.children.trim())
-        || spanChild.props.title
-        || ""
-      : "";
-    const nextKids = kids.map(k => {
-      if (!isValidElement<Record<string, unknown>>(k)) return k;
-      if (k.props["data-testid"] === "dismiss-lan-banner-btn") {
-        return cloneElement(k, { title: "Hide this warning", "aria-label": "Hide this warning" });
-      }
-      if (k.type === "span" && fullText) {
-        return cloneElement(k, { title: fullText, "aria-label": fullText });
-      }
-      return k;
-    });
-    return cloneElement(node, {
-      ...(fullText ? { title: fullText, "aria-label": fullText } : {}),
-    }, ...nextKids);
-  }
   const resolvedExposure = exposure ?? cockpit?.exposure;
   const mockBar: MockBarChrome | undefined = skinOn ? {
     closeMoreRef,
@@ -955,7 +937,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
     ),
     rightCluster: (
       <>
-        {resolvedExposure && <div className="shell-v2-exposure shell-v2-mock-exposure">{decorateMockExposure(resolvedExposure)}</div>}
+        {resolvedExposure && <div className="shell-v2-exposure shell-v2-mock-exposure"><ExposureChip banner={resolvedExposure} /></div>}
+        <NoticesChip>{notices}</NoticesChip>
         {attention.canDecide && (
           <div className="shell-v2-mock-decide">
             <ShellV2Decide count={decideCount} onDecide={() => (onDecide ? onDecide() : openDecideAt())} />
