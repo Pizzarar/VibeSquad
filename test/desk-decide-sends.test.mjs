@@ -376,3 +376,60 @@ test("D (idea-3541): already-answered response after ask left the feed during un
     globalThis.fetch = prevFetch;
   }
 });
+
+test("E (idea-3541): a subscriber throwing inside endUndoWindow still unlocks the asks", async (t) => {
+  const prevFetch = globalThis.fetch;
+  let unsubThrow;
+  try {
+    M.resetDecisionStoreForTest();
+    const item = makeItem("ny-end-undo-throw", "Will lock release?");
+    globalThis.fetch = async (url) => {
+      if (String(url) === "/__vibesquad/decisions") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, items: [item] }) };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    await M.refreshDecisions();
+    M.updateDecisionDrafts(() => ({ [item.id]: { choice: "reply", text: "yes" } }));
+    const views = [squad("vibesquad", "VibeSquad")];
+    const slots = [];
+    const run = (fn) => {
+      const prev = globalThis.__hs;
+      globalThis.__hs = { slots, i: 0 };
+      try { return fn(); } finally { globalThis.__hs = prev; }
+    };
+    const render = () => run(() => M.BoringDecisionDesk({
+      views,
+      now: Date.now(),
+      scope: { overrides: {}, updateOverrides: () => {}, pills: { all: [], active: [], onHold: [] }, visibleItems: [item], waitingProposals: 0, totalProposals: 0, proposalCounts: {} },
+      undoMs: 10_000,
+    }));
+    const d = { render, unmount: () => { for (const s of slots) if (s && typeof s.cleanup === "function") { s.cleanup(); s.cleanup = undefined; } } };
+    t.after(() => { unsubThrow?.(); d.unmount(); M.resetDecisionStoreForTest(); });
+
+    byId(d.render(), "boring-decision-send-btn").props.onClick();
+    const sendNow = byId(d.render(), "boring-decision-send-now-btn").props.onClick;
+
+    // Subscribe a throwing listener to the draft store (the same subscribe fn passed to useSyncExternalStore).
+    const draftSub = slots.find((s) => s && typeof s.sub === "function" && s.sub.name === "subscribeDrafts")?.sub;
+    assert.ok(draftSub, "expected subscribeDrafts listener slot");
+    let threw = false;
+    unsubThrow = draftSub(() => {
+      if (!threw) { threw = true; throw new Error("boom in subscriber"); }
+    });
+
+    const onReject = () => {};
+    process.once("unhandledRejection", onReject);
+    try {
+      sendNow();
+      await new Promise((r) => setTimeout(r, 30));
+    } finally {
+      process.removeListener("unhandledRejection", onReject);
+    }
+    assert.equal(threw, true, "subscriber should have fired and thrown during endUndoWindow");
+    assert.equal(M.getDecisionDrafts().locked.has(item.id), false, "ask must not stay permanently locked when endUndoWindow throws");
+  } finally {
+    unsubThrow?.();
+    globalThis.fetch = prevFetch;
+  }
+});

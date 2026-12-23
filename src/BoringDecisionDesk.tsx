@@ -3295,14 +3295,14 @@ export function BoringDecisionDesk({
       else pushAnswerNotice(`elsewhere:${ids[0] ?? ""}`, NOT_SENT_ELSEWHERE_TEXT, "warn", ids); // the bar is gone: the dock says why
       return;
     }
-    endUndoWindow(ids);
-    heldRef.current = ids;
     const itemsById = new Map<string, DecisionItem>(seenDecisionItems);
     for (const i of store.items) itemsById.set(i.id, i);
     for (const i of storeState.items) itemsById.set(i.id, i);
     // L1: from here on the locks are held, so everything (state updates included) sits inside the try and its finally
     // releases them and `sending`, whatever throws.
     try {
+      endUndoWindow(ids);
+      heldRef.current = ids;
       setSending(true);
       setProgress(toSend.length > ANSWER_CHUNK_SIZE ? { sent: 0, total: toSend.length } : null);
       setBanner(null);
