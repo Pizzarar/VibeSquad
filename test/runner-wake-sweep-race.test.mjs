@@ -1,0 +1,147 @@
+// idea-3484b (Bug172 H1/M1): the merged-worktree sweep may remove the tree of an idle parked worker (idle >= 6h). A send or
+// resume that wakes that worker while removeSweptWorktree holds the worktree-run lock must never spawn the CLI into the tree
+// being deleted: the wake is refused with 409 WORKTREE_CLEANUP_BUSY (the server retries it), and once the tree is gone with
+// 410 `worktree removed`. A wake that lands first is seen by the sweep's roster re-read, which then keeps the tree.
+import "./setup/hermetic.mjs";
+import "./setup/worktree-runner.mjs";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { Runner } from "../runner/runner.mjs";
+import { createServer } from "../runner/server.mjs";
+import { WORKTREE_CLEANUP_BUSY } from "../runner/lock.mjs";
+import { removeSweptWorktree, sweepLiveAgentCwds } from "../server/team-worktrees.mjs";
+
+const H = 60 * 60_000;
+const agentsDir = join(process.env.VIBESQUAD_HOME, "runner", "agents");
+const sh = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const realGit = (args, cwd) => sh(args, cwd);
+const livePick = (agents, o) => sweepLiveAgentCwds(agents, { ...o, idleMs: 6 * H });
+
+function repoWithWorktree(branch) {
+  const root = mkdtempSync(join(tmpdir(), "vs-wake-race-"));
+  const repo = join(root, "repo");
+  mkdirSync(repo);
+  sh(["init", "-q", "-b", "master"], repo);
+  sh(["config", "user.email", "t@example.invalid"], repo);
+  sh(["config", "user.name", "t"], repo);
+  writeFileSync(join(repo, "README.md"), "base\n");
+  sh(["add", "."], repo);
+  sh(["commit", "-q", "-m", "init"], repo);
+  const wt = join(root, "wt", branch);
+  sh(["worktree", "add", "-q", "-b", branch, wt, "HEAD"], repo);
+  return { repo, wt };
+}
+
+let seq = 0;
+/** A parked worker whose last activity was 10h ago (idleFinishedWorker: its tree no longer holds the sweep). */
+function parkedWorker(t, cwd) {
+  const id = `rn-3484b${String(++seq).padStart(7, "0")}`;
+  const ts = Date.now() - 10 * H;
+  const events = [
+    { type: "created", provider: "claude", model: null, cwd, meta: { labels: { role: "worker", team: "vibesquad", lane: "bug-chaser" } } },
+    { type: "status", status: "running" },
+    { type: "status", status: "idle" },
+    { type: "parked", sessionId: "sess-1", systemPrompt: null },
+    { type: "status", status: "parked" },
+  ];
+  const f = join(agentsDir, `${id}.jsonl`);
+  writeFileSync(f, events.map((e, i) => JSON.stringify({ seq: i, ts, ...e })).join("\n") + "\n");
+  t.after(() => { try { unlinkSync(f); } catch {} });
+  return id;
+}
+
+function mkRunner(t) {
+  const starts = [];
+  const adapter = {
+    canPark: true,
+    start(o) {
+      starts.push({ cwd: o.cwd, existed: existsSync(o.cwd) });
+      return { send() {}, cancel() {}, kill() {} };
+    },
+  };
+  const runner = new Runner({ dir: agentsDir, worktreeRunLockDir: agentsDir, adapters: { claude: adapter }, parkGraceMs: 60_000 });
+  t.after(() => runner.shutdown());
+  return { runner, starts };
+}
+
+test("send mid-removal: refused 409 (no spawn), tree removed, then 410 worktree removed; never spawned into the tree", (t) => {
+  const { repo, wt } = repoWithWorktree("u-race-send");
+  const { runner, starts } = mkRunner(t);
+  const id = parkedWorker(t, wt);
+  let midErr = null;
+  const git = (args, cwd) => {
+    if (args.includes("worktree") && args.includes("remove")) {
+      // A send fires while the sweep holds the worktree-run lock, between its roster re-read and `git worktree remove`.
+      try { runner.send(id, "wake up"); } catch (err) { midErr = err; }
+    }
+    return realGit(args, cwd);
+  };
+  const res = removeSweptWorktree(repo, wt, { git, livePick });
+  assert.deepEqual(starts, [], "no CLI spawned while the tree was being removed");
+  assert.equal(midErr?.status, 409, `mid-removal send refused busy: ${midErr?.message}`);
+  assert.equal(midErr.message, WORKTREE_CLEANUP_BUSY);
+  assert.deepEqual(res, { removed: true });
+  assert.ok(!existsSync(wt));
+  assert.ok(!runner.timeline(id).some((e) => e.type === "input"), "a refused wake logs no input");
+
+  // The server's retry after the removal: 410, still parked, still nothing spawned.
+  assert.throws(() => runner.send(id, "wake up"), (err) => err.status === 410 && err.message === `worktree removed: ${wt}`);
+  assert.deepEqual(starts, []);
+  assert.equal(runner.status(id).status, "parked");
+  assert.equal(runner.timeline(id).at(-1).message, `worktree removed: ${wt}`, "refusal logged");
+});
+
+test("resume mid-removal: refused 409 (no spawn), then 410", async (t) => {
+  const { repo, wt } = repoWithWorktree("u-race-resume");
+  const { runner, starts } = mkRunner(t);
+  const id = parkedWorker(t, wt);
+  let midErr = null;
+  const git = (args, cwd) => {
+    if (args.includes("worktree") && args.includes("remove")) {
+      try { runner._resumeAgent(id); } catch (err) { midErr = err; } // resume() = budget check + this, synchronously
+    }
+    return realGit(args, cwd);
+  };
+  assert.deepEqual(removeSweptWorktree(repo, wt, { git, livePick }), { removed: true });
+  assert.equal(midErr?.status, 409, String(midErr?.message));
+  assert.deepEqual(starts, []);
+  await assert.rejects(async () => runner.resume(id), (err) => err.status === 410);
+  assert.deepEqual(starts, []);
+});
+
+test("wake before the sweep: the sweep's roster re-read sees it and keeps the tree", (t) => {
+  const { repo, wt } = repoWithWorktree("u-race-first");
+  const { runner, starts } = mkRunner(t);
+  const id = parkedWorker(t, wt);
+  // Without the wake the idle parked worker does not hold its tree (sanity check of the fixture).
+  assert.deepEqual(livePick([{ id, cwd: wt, status: "idle", labels: { role: "worker" }, pendingPermissions: [], lastActivityAt: new Date(Date.now() - 10 * H).toISOString() }], { now: Date.now() }), []);
+  runner.send(id, "wake up");
+  assert.equal(starts.length, 1);
+  const res = removeSweptWorktree(repo, wt, { git: realGit, livePick });
+  assert.equal(res.removed, false);
+  assert.match(res.reason, /^live-/);
+  assert.ok(existsSync(wt));
+});
+
+test("POST /agents/:id/input to a parked worker whose tree was swept answers 410, not 202", async (t) => {
+  const { repo, wt } = repoWithWorktree("u-race-http");
+  const { runner, starts } = mkRunner(t);
+  const id = parkedWorker(t, wt);
+  assert.deepEqual(removeSweptWorktree(repo, wt, { git: realGit, livePick }), { removed: true });
+  const server = createServer(runner, { token: "t" });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.close(); server.closeAllConnections?.(); });
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/agents/${id}/input`, {
+    method: "POST",
+    headers: { authorization: "Bearer t", "content-type": "application/json" },
+    body: JSON.stringify({ text: "wake up" }),
+  });
+  const body = await res.json();
+  assert.equal(res.status, 410, JSON.stringify(body));
+  assert.equal(body.error, `worktree removed: ${wt}`);
+  assert.deepEqual(starts, []);
+});

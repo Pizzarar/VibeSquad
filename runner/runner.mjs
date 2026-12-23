@@ -2349,6 +2349,10 @@ export class Runner {
     const parked = this._parkedSpec(id);
     const spec = parked ?? this._lostSpec(id);
     if (!spec) return false;
+    return this._wakeLocked(id, spec.cwd, () => this._resumeSpec(id, parked, spec)); // idea-3484b: never into a tree mid-sweep
+  }
+
+  _resumeSpec(id, parked, spec) {
     // idea-869: inputs owed to turns of their own that waited behind the turn the restart cut (_owedOwn), read before anything
     // below is logged. A fresh queued log is recoverQueued's/the next send's (_unstartedPlan carries all its inputs).
     const owed = this._unstartedPlan(id) ? null : this._owedOwn(id);
@@ -2435,8 +2439,12 @@ export class Runner {
     this.live.delete(id);
     try { e.handle?.kill(); } catch { /* already gone */ }
     if (retry && cont) { this._admit(this._continueJob(id, cont.spec, cont.text, cont.owner === true)); this._pump(); return { action: 'retried' }; }
-    if (retry && this._resumeAgent(id)) { this._pump(); return { action: 'retried' }; }
-    const message = `resume did not finish starting${reason ? `: ${reason}` : ''}`;
+    let retryErr = null;
+    if (retry) {
+      try { if (this._resumeAgent(id)) { this._pump(); return { action: 'retried' }; } } catch (err) { retryErr = err; } // idea-3484b: a swept tree (410) or a sweep mid-removal (409) closes it below
+    }
+    const why = [reason, retryErr?.message].filter(Boolean).join('; ');
+    const message = `resume did not finish starting${why ? `: ${why}` : ''}`;
     this.store.append(id, 'error', { message });
     this.store.append(id, 'status', { status: 'lost', resume: true, abandoned: true, reason: message });
     this._pump();
@@ -2674,6 +2682,13 @@ export class Runner {
       spec = this._parkedSpec(id) ?? this._lostSpec(id) ?? pending?.spec ?? null;
     }
     if (!live?.handle && !spec && !mine.length) throw new Error(`agent ${id} is not running`);
+    const ctx = { live, mine, tail, slash, queued, spec, pending };
+    // idea-3484b: a wake (no live process, nothing queued) runs under the worktree-run lock, its input logged before release.
+    if (!live && !mine.length) return this._wakeLocked(id, spec.cwd, () => this._sendQueued(id, text, opts, provenance, ctx));
+    return this._sendQueued(id, text, opts, provenance, ctx);
+  }
+
+  _sendQueued(id, text, opts, provenance, { live, mine, tail, slash, queued, spec, pending }) {
     // idea-869: inputs owed to turns of their own that a restart left behind a cut turn (_owedOwn) ride ahead of this text, as
     // queued inputs that never ran do; ones the agent may no longer act on are dropped, never left to resurrect.
     let owed = !live && !mine.length && !pending ? this._owedOwn(id) : null;
@@ -3055,6 +3070,33 @@ export class Runner {
     const release = acquireWorktreeRunLock(this.worktreeRunLockDir);
     if (!release) throw Object.assign(new Error(WORKTREE_CLEANUP_BUSY), { status: 409 });
     try { write(); } finally { release(); }
+  }
+
+  // idea-3484b (Bug172 H1/M1): waking a parked/lost agent (send, resume) takes the worktree-run lock the sweep holds across
+  // its roster re-read and removal, checks the cwd is still a directory, and writes the wake's first event before letting go.
+  // So the sweep either sees the wake (a fresh input / non-idle status: the tree is held) or removed the tree first (410
+  // here, nothing spawned). Busy lock: 409 WORKTREE_CLEANUP_BUSY before any write (the server retries it, as for unarchive).
+  _wakeLocked(id, cwd, write) {
+    // A wake nested in one already holding the lock (a job its _admit runs that sends again) keeps it: the lock is not re-entrant.
+    const release = this._wakeLockHeld ? () => {} : acquireWorktreeRunLock(this.worktreeRunLockDir);
+    if (!release) throw Object.assign(new Error(WORKTREE_CLEANUP_BUSY), { status: 409 });
+    const outer = !this._wakeLockHeld;
+    this._wakeLockHeld = true;
+    try {
+      if (typeof cwd === 'string' && cwd) {
+        let isDirectory = false;
+        try { isDirectory = statSync(cwd).isDirectory(); } catch (err) { if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err; }
+        if (!isDirectory) {
+          const message = `worktree removed: ${cwd}`;
+          try { this.store.append(id, 'error', { message }); } catch { /* log gone */ }
+          throw Object.assign(new Error(message), { status: 410 });
+        }
+      }
+      return write();
+    } finally {
+      if (outer) this._wakeLockHeld = false;
+      release();
+    }
   }
 
   // Reads only this agent's log (lazy: no other file is touched).
