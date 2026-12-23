@@ -3249,6 +3249,7 @@ export function BoringDecisionDesk({
               <div className="boring-decision-pill-group" data-testid="boring-decision-pills-awake">
                 {pills.awake.map((p) => {
                   const hiddenCount = !p.active ? (hiddenStaged.bySquad[p.squadId.toLowerCase()] ?? 0) : 0;
+                  const pillCount = decideCounts.byProject.get(p.squadId.toLowerCase()) ?? 0;
                   return (
                     <button
                       key={p.squadId}
@@ -3256,7 +3257,7 @@ export function BoringDecisionDesk({
                       className={`boring-decision-pill${p.active ? " on" : ""}${hiddenCount > 0 ? " has-hidden-staged" : ""}`}
                       data-testid={`boring-decision-pill-${p.squadId}`}
                       aria-pressed={p.active}
-                      aria-label={hiddenCount > 0 ? `${p.squadName}, ${p.openCount} open, ${hiddenCount} staged hidden` : `${p.squadName}, ${p.openCount} open`}
+                      aria-label={hiddenCount > 0 ? `${p.squadName}, ${pillCount} open, ${hiddenCount} staged hidden` : `${p.squadName}, ${pillCount} open`}
                       title={hiddenCount > 0 ? `${hiddenCount} staged ${hiddenCount === 1 ? "answer" : "answers"} hidden` : undefined}
                       onClick={() => updateOverrides(toggleDecisionPill(overrides, p.squadId, p.asleep))}
                     >
@@ -3264,7 +3265,7 @@ export function BoringDecisionDesk({
                         <span className="boring-decision-pill-staged-dot" data-testid={`boring-decision-pill-staged-dot-${p.squadId}`} aria-hidden="true" />
                       )}
                       <span className="boring-decision-pill-name">{p.squadName}</span>
-                      <span className="boring-decision-pill-count">{decideCounts.total === null ? "—" : p.openCount}</span>
+                      <span className="boring-decision-pill-count">{decideCounts.total === null ? "—" : pillCount}</span>
                     </button>
                   );
                 })}
