@@ -16,7 +16,7 @@ import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import {
   applyPlain, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
-  revertProjectToClassic, revertState, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
+  revertProjectToClassic, revertState, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
 import "./boringShellV2.css";
@@ -171,6 +171,7 @@ function HoldControls({ targets, resolve, onDone, placement, request }: {
       refocus.current = scope;
       setBusy(false);
       onDone();
+      window.dispatchEvent(new Event(SCHEDULER_CHANGED_EVENT));
     }
   };
   return (

@@ -19,6 +19,8 @@ export function publishShellCard(workId: string) {
 }
 export const PLAIN_EVENT = "vs:plain-changed";
 export const SCHEDULER_STATUS_PATH = "/__vibesquad/scheduler/status";
+/** idea-3140: a hold or lift settled. Every scheduler reader (the shell feed, the Timeline Board) refetches at once instead of on its 30s poll. */
+export const SCHEDULER_CHANGED_EVENT = "vs:scheduler-changed";
 
 /** Weird-layer slot contract for @art U7 (docs/PLAN_DESK_SHELL_V2.md). U3 reserves the boxes and leaves them empty. */
 export const WEIRD_SLOTS = {

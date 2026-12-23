@@ -106,12 +106,13 @@ for (const theme of ["dark", "light"]) {
         const stationsMenu = frame.locator(".shell-v2-cockpit-stations > summary");
         if (await stationsMenu.isVisible()) await stationsMenu.click();
         await page.locator("#station-tab-usage").click();
-        await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor();
+        await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor({ state: "attached" }); // the Stations menu closes on pick, so the pressed tab can be hidden
         await id("shell-v2-station-panel").waitFor();
         assert.equal(await id("shell-v2-track").count(), 0, "no Promise track column (idea-3140)");
         async function checkSpend(label) {
           const metrics = frame.getByText("Metrics", { exact: true });
-          if (await metrics.isVisible()) await metrics.click();
+          // Narrow frames fold spend into Metrics; a refetch with no spend can remove that toggle mid-click, which is fine (the check below still runs).
+          if (await metrics.isVisible()) await metrics.click({ timeout: 2_000 }).catch(error => { if (label !== null) throw error; });
           // No recorded spend is no data: the readout is hidden, not shown as zero or a dash.
           if (label === null) await frame.locator(".shell-v2-transport-spend").waitFor({ state: "detached" });
           else await frame.locator(".shell-v2-transport-spend").getByText(label, { exact: true }).waitFor();
@@ -195,8 +196,10 @@ for (const theme of ["dark", "light"]) {
         await id("shell-v2-hold-all").click();
         await page.locator('[data-testid="shell-v2-hold-all"][aria-pressed="true"]').waitFor();
         assert.deepEqual(writes.at(-1), ["/hold", "vibesquad"]);
-        // The project hold reads "All held"; the two held cards say Held on the Board (the track's "All held" and held rows).
-        assert.equal(await id("shell-v2-hold-all").innerText(), "All held");
+        // The project hold shows as held on the transport button (Resume, labelled Lift hold); the two held cards say Held on the Board
+        // (these replace the track's "All held" text and its held rows).
+        assert.equal((await id("shell-v2-hold-all").innerText()).trim(), "▶ Resume");
+        assert.match(await id("shell-v2-hold-all").getAttribute("aria-label"), /^Lift hold: /);
         await closeNavigation();
         await page.waitForFunction(() => ["w-active", "w-queued"].every(w => /Held/.test(document.querySelector(`[data-timeline-card="work:${w}"]`)?.getAttribute("aria-label") ?? "")));
         await shot("v2-held");
@@ -271,7 +274,15 @@ async function openFromLaneStrip(t, lane, body) {
     await frame.waitFor();
     await page.locator(".shell-v2-cockpit-menu > summary").click();
     await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
-    const row = page.getByTestId(`boring-lane-row-${lane.id}`);
+    let row = page.getByTestId(`boring-lane-row-${lane.id}`);
+    if (lane.state === "done") {
+      // idea-3140: completed lanes sit in the closed Done (N) fold under the Lanes strip.
+      const toggle = page.getByTestId("boring-done-lanes-toggle");
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await row.count(), 0);
+      await toggle.click();
+      row = page.getByTestId("boring-done-lanes-list").getByTestId(`boring-lane-row-${lane.id}`);
+    }
     await row.locator(".boring-project-lane-head > .boring-lane-cell").click();
     await page.getByTestId("boring-crumb-lane").waitFor();
     await body({ page, baseUrl });

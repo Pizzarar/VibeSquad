@@ -17,7 +17,7 @@ import { openAgent } from "./panes";
 import { ApprovalDialog, usePendingPromises } from "./ShellV2PromiseTrack";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import {
-  cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, publishShellCard, SCHEDULER_STATUS_PATH,
+  cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, publishShellCard, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH,
   type CockpitSlot, type ProposedSlot, type SchedulerStatus, type SchedulerWork,
 } from "./shellV2Logic";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -363,7 +363,10 @@ function useTimelineScheduler(projectId: string) {
     onReturn();
     const timer = window.setInterval(load, 30_000);
     const stopListening = listenTabReturn(onReturn);
-    return () => { current = false; window.clearInterval(timer); stopListening(); };
+    // A hold or lift from the shell settles: refetch now, not on the 30s poll (the removed track read the shell feed and showed it at once).
+    const onChanged = () => void load();
+    window.addEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
+    return () => { current = false; window.clearInterval(timer); stopListening(); window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged); };
   }, [projectId, attempt]);
   return { ...state, startedAt, refresh: () => setAttempt(value => value + 1) };
 }

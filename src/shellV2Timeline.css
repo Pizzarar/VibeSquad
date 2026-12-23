@@ -211,7 +211,8 @@ html[data-theme="light"] .shell-v2-timeline {
 .tl-column-head[aria-pressed="true"] { background: var(--p2); box-shadow: inset 0 -2px 0 var(--tl-mint); }
 .tl-grip { width: 6px; height: 12px; flex: none; background: radial-gradient(circle, var(--text-3) 1px, transparent 1.3px) 0 0 / 3px 4px; }
 .tl-rows { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
-.tl-row { flex: 1 1 auto; min-height: 62px; border-bottom: 1px solid var(--border); }
+/* Rows grow to fill the Board but never shrink below their cards: a shrunk row let a wrapped card spill under the next row, which then took its clicks (idea-3140). */
+.tl-row { flex: 1 0 auto; min-height: 62px; border-bottom: 1px solid var(--border); }
 .tl-row[data-selected] .tl-space { background: var(--p3); box-shadow: inset 3px 0 0 var(--tl-mint); }
 .tl-row[data-selected] .tl-cell { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 .tl-space {
