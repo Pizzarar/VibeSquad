@@ -139,6 +139,7 @@ test("homeLimitsRows picks tightest active limit bar per provider and skips off/
     rows.map(r => [r.id, r.leftPct, r.tone]),
     [["alpha", 14, "pink"], ["beta", 38, "amber"], ["gamma", 82, "mint"]],
   );
+  assert.deepEqual(rows.map(r => r.usedPct), [86, 62, 18], "the bar fills by the share already used");
 });
 
 test("buildProjectFeatureRows orders blocked/needs-you/try-it/checking/building/ready-to-start and never lists bare lanes", () => {
@@ -191,6 +192,36 @@ test("buildProjectFeatureRows orders blocked/needs-you/try-it/checking/building/
     running: 0,
   };
   assert.deepEqual(buildProjectFeatureRows({ projectId: "gamma", scheduler, view: emptyView, activeTryRows: tryRows, now }), []);
+});
+
+const okProposal = (teamId, id, title, extra = {}) => ({
+  teamId, laneId: "core",
+  proposal: { id, status: "open", title, summary: "One line about the plan.", revision: 1, promise: { kind: "build" } },
+  authorizationState: "none", ...extra,
+});
+
+test("buildProjectFeatureRows lists a waiting plan as needs your ok, with the id its Decide card carries", () => {
+  const now = Date.parse("2026-12-23T18:00:00.000Z");
+  const scheduler = {
+    projects: { alpha: { project: "alpha", held: false } },
+    work: [
+      { workId: "w-held", project: "alpha", lane: "core", state: "held", nextAction: "Confirm cache retention", holdReason: "Needs owner call" },
+      { workId: "w-check", project: "alpha", lane: "core", state: "evidence-ready", nextAction: "Verify drawer focus" },
+    ],
+  };
+  const view = { team: { id: "Alpha", name: "AlphaApp", paths: [], lanes: [{ id: "core", name: "Core engine" }] }, lanes: [], members: [], running: 0 };
+  const pending = [
+    okProposal("Alpha", "prop-1", "Denser result cards"),
+    okProposal("Alpha", "prop-2", "Already approved plan", { authorizationState: "authorized" }),
+    okProposal("beta", "prop-3", "Another project's plan"),
+  ];
+  const rows = buildProjectFeatureRows({ projectId: "Alpha", scheduler, view, pending, now });
+  assert.deepEqual(rows.map(r => [r.name, r.state, r.dotTone, r.decideId]), [
+    ["Confirm cache retention", "needs you", "amber", undefined],
+    ["Denser result cards", "needs your ok", "amber", "proposal:alpha:core:prop-1"],
+    ["Verify drawer focus", "checking", "mint", undefined],
+  ]);
+  assert.ok(buildProjectFeatureRows({ projectId: "Alpha", scheduler, view, now }).every(r => r.state !== "needs your ok" && !r.decideId));
 });
 
 test("resolveProjectStatusLine never says Building when 0 agents are working", () => {
@@ -285,7 +316,7 @@ const SYNTHETIC_TEAMS = {
   ],
 };
 
-function makeRoutes({ empty = false } = {}) {
+function makeRoutes({ empty = false, proposals = () => ({ json: { ok: true, items: [] } }) } = {}) {
   const decisions = empty ? [] : [
     {
       id: "dec-alpha-1",
@@ -393,7 +424,10 @@ function makeRoutes({ empty = false } = {}) {
     ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, role: "owner", localAccess: "owner" } })],
     ["**/__vibesquad/log", route => route.fulfill({ json: [] })],
     ["**/__vibesquad/decisions", route => route.fulfill({ json: { ok: true, items: decisions, agentsOk: true } })],
-    ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+    ["**/__vibesquad/proposals/find?*", route => {
+      const query = new URL(route.request().url()).searchParams;
+      return route.fulfill(proposals(query.get("teamId"), query.get("proposalId")));
+    }],
     ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
     ["**/__vibesquad/leave?*", route => route.fulfill({ json: { ok: true, projects: [] } })],
     ["**/__vibesquad/scheduler/**", route => route.fulfill({ json: { ok: true, ...scheduler, events: [], pending: {} } })],
@@ -503,6 +537,16 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await home.getByRole("region", { name: "While you were away" }).locator("li").count(), 3);
       assert.equal(await page.getByTestId("home-limits-panel").locator(".home-mock-limit-row").count(), 3);
 
+      const firstLimit = page.getByTestId("home-limits-panel").locator(".home-mock-limit-row").first();
+      assert.equal((await firstLimit.locator(".home-mock-limit-pct").innerText()).trim(), "86% used, 14% left");
+      const fillShare = await firstLimit.locator(".home-mock-limit-fill").evaluate(el => el.getBoundingClientRect().width / el.parentElement.clientWidth);
+      assert.ok(Math.abs(fillShare - 0.86) < 0.02, `limit bar should fill 86%, got ${(fillShare * 100).toFixed(1)}%`);
+      // No plans waiting: no "needs your ok" row and no feed warning
+      assert.equal(await home.getByText("needs your ok").count(), 0);
+      assert.equal(await page.getByTestId("home-ok-feed-error").count(), 0);
+      // Start here is pinned above the scroll area
+      assert.equal(await start.evaluate(el => Boolean(el.closest(".home-mock-body"))), false);
+
       // Contrast >= 4.5:1 on key text elements
       const checks = [
         ["kpi decide num", page.getByTestId("home-kpi-decide").locator(".home-mock-kpi-num")],
@@ -558,6 +602,75 @@ for (const theme of ["dark", "light"]) {
     });
   });
 }
+
+const skinInit = (theme, extra = "") => `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}));${extra}`;
+
+test("Home final-mock: a plan waiting for the owner's OK shows on its project and opens on Decide", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: makeRoutes({ proposals: (teamId, proposalId) => ({
+        // The Decide card looks its own plan up by id and gets that one record, not a list.
+        json: proposalId ? { ok: true, ...okProposal("beta", "prop-1", "Denser result cards") }
+          : { ok: true, items: teamId === "beta" ? [okProposal("beta", "prop-1", "Denser result cards")] : [] },
+      }) }),
+      url: baseUrl + "/?view=home",
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+      initScript: skinInit("dark"),
+      defaultTimeout: 10_000,
+    });
+    const row = page.getByTestId("home-project-beta").getByRole("button", { name: /Denser result cards\s*needs your ok/ });
+    await row.waitFor();
+    assert.equal(await page.getByTestId("home-project-alpha").getByText("needs your ok").count(), 0);
+    await row.click();
+    await page.getByTestId("boring-decisions-view").waitFor();
+    await page.locator('[data-ask-id="proposal:beta:core:prop-1"]').waitFor();
+  });
+});
+
+test("Home final-mock: a failed plans feed says so, keeps the page, and Retry recovers", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    let failing = true;
+    const { page } = await openPage({
+      routeHandlers: makeRoutes({ proposals: teamId => failing
+        ? { status: 500, json: { ok: false } }
+        : { json: { ok: true, items: teamId === "beta" ? [okProposal("beta", "prop-1", "Denser result cards")] : [] } } }),
+      url: baseUrl + "/?view=home",
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+      initScript: skinInit("dark"),
+      defaultTimeout: 10_000,
+    });
+    const note = page.getByTestId("home-ok-feed-error");
+    await note.waitFor();
+    await page.getByTestId("home-project-alpha").locator(".home-mock-lane-list li").first().waitFor();
+    assert.equal(await page.getByTestId("boring-home-view").getByText("needs your ok").count(), 0);
+    failing = false;
+    await note.getByRole("button", { name: /^Retry/ }).click();
+    await page.getByTestId("home-project-beta").getByText("needs your ok").waitFor();
+    await note.waitFor({ state: "detached" });
+  });
+});
+
+test("Home final-mock at 620px, the narrowest window before the phone layout, scrolls to the limits with nothing cut off", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: makeRoutes(),
+      url: baseUrl + "/?view=home",
+      contextOptions: { viewport: { width: 620, height: 700 }, colorScheme: "dark" },
+      initScript: skinInit("dark"),
+      defaultTimeout: 10_000,
+    });
+    const limit = page.locator(".home-mock-limit-row").first();
+    await limit.waitFor();
+    await page.screenshot({ path: join(shotsDir, "home-mock-620-top.png"), animations: "disabled" });
+    await limit.scrollIntoViewIfNeeded();
+    const boxes = await page.locator(".home-mock-start, .home-mock-start-cta, .home-mock-project-card, .home-mock-limit-pct, .home-mock-limit-track").evaluateAll(els => els.map(el => {
+      const r = el.getBoundingClientRect();
+      return { cls: el.className, left: r.left, right: r.right, width: r.width };
+    }));
+    for (const b of boxes) assert.ok(b.width > 0 && b.left >= 0 && b.right <= 620, `cut off at 620px: ${JSON.stringify(b)}`);
+    await page.screenshot({ path: join(shotsDir, "home-mock-620-limits.png"), animations: "disabled" });
+  });
+});
 
 test("Home final-mock shows honest fallbacks when feeds are empty", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {

@@ -2,6 +2,7 @@ import type { DecisionItem } from "./BoringDecisionDesk";
 import { buildFeatureTimelineTiming } from "./featureTimelineTiming.ts";
 import type { ReturnDigest, ReturnPlayable } from "./returnDigest";
 import type { SchedulerStatus } from "./shellV2Logic";
+import type { WaitingRow } from "./proposalsWaiting";
 import type { TeamView } from "./teams";
 import type { BoxBar, BoxStatus } from "./usageHelpers";
 
@@ -227,6 +228,8 @@ export type HomeLimitRow = {
   label: string;
   window: string;
   leftPct: number;
+  /** Share already used: what the Home bar fills by. */
+  usedPct: number;
   leftText: string;
   resetText: string;
   stale: boolean;
@@ -248,6 +251,7 @@ export function homeLimitsRows(boxes: readonly HomeLimitBoxInput[], limit = 4): 
       label: box.label,
       window: tightest.window,
       leftPct,
+      usedPct: 100 - leftPct,
       leftText: tightest.leftText,
       resetText: tightest.resetText,
       stale: Boolean(tightest.stale),
@@ -263,6 +267,7 @@ export const HOME_FEATURES_VISIBLE = 6;
 export type HomeFeatureState =
   | "blocked"
   | "needs you"
+  | "needs your ok"
   | "try it"
   | "checking"
   | "building"
@@ -276,20 +281,24 @@ export type HomeFeatureRow = {
   rank: number;
   href?: string;
   tryRow?: HomeTryRow;
+  /** The Decide entry this row waits on, when it is a proposal. */
+  decideId?: string;
 };
 
 const FEATURE_RANK: Record<HomeFeatureState, number> = {
   blocked: 0,
   "needs you": 1,
-  "try it": 2,
-  checking: 3,
-  building: 4,
-  "ready to start": 5,
+  "needs your ok": 2,
+  "try it": 3,
+  checking: 4,
+  building: 5,
+  "ready to start": 6,
 };
 
 const FEATURE_DOT: Record<HomeFeatureState, HomeFeatureRow["dotTone"]> = {
   blocked: "pink",
   "needs you": "amber",
+  "needs your ok": "amber",
   "try it": "amber",
   checking: "mint",
   building: "mint",
@@ -310,19 +319,22 @@ export function buildProjectFeatureRows({
   scheduler,
   view,
   activeTryRows = [],
+  pending = [],
   now,
 }: {
   projectId: string;
   scheduler: SchedulerStatus | null;
   view?: TeamView | null;
   activeTryRows?: readonly HomeTryRow[];
+  /** Plans waiting for the owner's OK in this project. */
+  pending?: readonly WaitingRow[];
   now: number;
 }): HomeFeatureRow[] {
   const pid = projectId.toLowerCase();
   const timing = buildFeatureTimelineTiming({
     status: scheduler,
     projectId,
-    pending: [],
+    pending,
     views: view ? [view] : [],
     now,
   });
@@ -392,10 +404,11 @@ export function buildProjectFeatureRows({
     const rawState = (item.state ?? "").trim().toLowerCase();
     let state: HomeFeatureState = "ready to start";
     if (rawState === "blocked") state = "blocked";
-    else if (item.awaitingOwnerOk || rawState === "held") state = "needs you";
+    else if (item.awaitingOwnerOk) state = "needs your ok";
+    else if (rawState === "held") state = "needs you";
     else if (rawState === "review" || rawState === "in-review" || rawState === "evidence-ready") state = "checking";
     else if (rawState === "in-progress" || rawState === "started") state = "building";
-    push({ key: `coming:${item.key}`, name: item.name, state });
+    push({ key: `coming:${item.key}`, name: item.name, state, ...(state === "needs your ok" && { decideId: item.key }) });
   }
 
   rows.sort((a, b) => a.rank - b.rank || a.order - b.order);
