@@ -1650,6 +1650,45 @@ test("review item 4: Note to all persists in memory across Decide unmount/remoun
   assert.equal(M.getDecisionNote(), "second", "older delivered send must not wipe a newer note");
 });
 
+test("review item 6: closing a gone notice drops its draft only if the ask is still gone", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const item1 = ask("gd1", "Gone forever?");
+  const item2 = ask("gd2", "Comes back?");
+  const st = { open: [item1, item2] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({
+    ...cur,
+    gd1: { choice: "reply", text: "drop me on close" },
+    gd2: { choice: "reply", text: "keep me if reopened" },
+  }));
+  st.open = [];
+  await M.refreshDecisions();
+  const n1 = M.getAnswerNotices().find((n) => n.id === "gone:gd1");
+  const n2 = M.getAnswerNotices().find((n) => n.id === "gone:gd2");
+  assert.ok(n1 && n2);
+  assert.deepEqual(M.getDecisionDrafts().drafts.gd1, { choice: "reply", text: "drop me on close" });
+
+  // Closing gd1's gone notice while gd1 is still gone drops the draft.
+  M.dismissAnswerNotice(n1.key);
+  assert.equal(M.getDecisionDrafts().drafts.gd1, undefined, "closing gone notice drops draft when ask is still gone");
+
+  // If gd2 comes back, closing (or stale close of) its gone notice must keep the draft.
+  st.open = [item2];
+  await M.refreshDecisions();
+  M.dismissAnswerNotice(n2.key);
+  assert.deepEqual(M.getDecisionDrafts().drafts.gd2, { choice: "reply", text: "keep me if reopened" }, "reopened ask keeps its draft");
+
+  // Closing a gone notice created by markDraftGone (rejected unknown/closed) also drops its draft while still gone.
+  M.updateDecisionDrafts((cur) => ({ ...cur, gd3: { choice: "alt:1" } }));
+  M.markDraftGone("gd3", "Closed elsewhere?", 'option 2 "Blue"');
+  const n3 = M.getAnswerNotices().find((n) => n.id === "gone:gd3");
+  assert.ok(n3);
+  M.dismissAnswerNotice(n3.key);
+  assert.equal(M.getDecisionDrafts().drafts.gd3, undefined, "closing markDraftGone notice drops draft when still gone");
+});
+
 test("L1: a throw after the locks are claimed still releases them and ends sending", async (t) => {
   M.resetDecisionStoreForTest();
   t.after(() => M.resetDecisionStoreForTest());

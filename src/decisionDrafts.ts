@@ -100,6 +100,7 @@ export function draftTypedText(d: StagedChoice | undefined): string {
 }
 /** Asks whose typed draft outlived the ask (kept, with a notice). Cleared when the ask comes back. */
 const orphaned = new Set<string>();
+let lastOpenIds: ReadonlySet<string> = new Set();
 const goneNoticeId = (id: string) => `gone:${id}`;
 /** "No longer open" notice for a draft whose ask left the feed (the feed does not say it was answered, so this never does). */
 export function goneDraftText(ask: string, answer: string, typed: boolean): string {
@@ -125,6 +126,7 @@ export function markDraftGone(id: string, ask: string, answer: string): void {
  * An answer this app delivered clears its draft first (dispatchAnswerBatch), so it never reaches here.
  */
 export function pruneDecisionDrafts(openIds: ReadonlySet<string>, describe?: (id: string, d: StagedChoice) => { ask: string; answer: string }): void {
+  lastOpenIds = openIds;
   for (const id of [...orphaned]) {
     if (!openIds.has(id)) continue;
     orphaned.delete(id);
@@ -259,8 +261,15 @@ export function clearAnswerNoticesForAsks(ids: Iterable<string>): void {
   if (changed) setNotices(next);
 }
 export function dismissAnswerNotice(key: number): void {
+  const target = notices.find((n) => n.key === key);
   shownNotices.delete(key);
   setNotices(notices.filter((n) => n.key !== key));
+  if (target && target.id.startsWith("gone:")) {
+    const askId = target.id.slice(5);
+    if (orphaned.has(askId) && !lastOpenIds.has(askId) && !draftState.locked.has(askId)) {
+      clearDecisionDrafts([askId]);
+    }
+  }
 }
 /** Notices some list has already put on screen: a list mounting later (a dock taking over) does not treat them as new. */
 const shownNotices = new Set<number>();
@@ -297,6 +306,7 @@ export function resetDecisionDraftsForTest(): void {
   notices = [];
   shownNotices.clear();
   orphaned.clear();
+  lastOpenIds = new Set();
   autoDrafts.clear();
   noteDraft = "";
 }
