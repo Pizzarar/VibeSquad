@@ -42,7 +42,9 @@ async function loadTimelineModule() {
     "./featureTimelineLogic": new URL("../src/featureTimelineLogic.ts", import.meta.url).href,
     "./featureTimelineTiming": new URL("../src/featureTimelineTiming.ts", import.meta.url).href,
     "./IdeaInbox": moduleUrl("export const useInboxCards = () => [];"),
-    "./shellV2NeedsChip": moduleUrl("export const NEEDS_CHIP_OPEN_EVENT = 'vs:needs-chip-open';"),
+    "./decideLink": moduleUrl("export const openDecideAt = () => {};"),
+    "./BoringDecisionDesk": moduleUrl("export const useOpenDecisions = () => [];"),
+    "./attentionItems": new URL("../src/attentionItems.ts", import.meta.url).href,
     "./timelineBoardLayout": new URL("../src/timelineBoardLayout.ts", import.meta.url).href,
     "./workingSignalLogic": new URL("../src/workingSignalLogic.ts", import.meta.url).href,
     "./tabReturn": new URL("../src/tabReturn.ts", import.meta.url).href,
@@ -212,6 +214,42 @@ test("Timeline registration is a scoped station with no shell/track/rail overlap
   assert.match(css, /\.tl-top \{[^}]*min-height: 52px/);
   assert.match(css, /--tl-sky: #6cc4ff/);
   assert.match(css, /html\[data-theme="light"\] \.shell-v2-timeline \{[^}]*--tl-sky: #0b6aa8/);
+});
+
+test("Timeline Go to Decide routes through openDecideAt and resolves the matching ask", async () => {
+  const { resolveTimelineDecideTarget } = await loadTimelineModule();
+  const source = readFileSync(new URL("../src/ShellV2Timeline.tsx", import.meta.url), "utf8");
+  assert.match(source, /import \{ openDecideAt \} from "\.\/decideLink";/);
+  assert.doesNotMatch(source, /NEEDS_CHIP_OPEN_EVENT|shellV2NeedsChip/);
+  const base = {
+    project: "vibesquad",
+    openDecisions: [
+      { id: "dec-1", squad: "VibeSquad", asker: { id: "agent-a", title: "Lead", live: true } },
+      { id: "dec-other", squad: "other-proj", askerId: "agent-b" },
+    ],
+    pending: [{ teamId: "VibeSquad", laneId: "track", proposal: { id: "light-theme" } }],
+    work: [
+      { workId: "w-blocked", project: "vibesquad", state: "blocked" },
+      { workId: "w-held", project: "vibesquad", state: "held" },
+    ],
+    view: {
+      team: { id: "vibesquad" },
+      members: [
+        { agent: { id: "agent-perm", status: "running", labels: {}, pendingPermissions: [{ id: "p1" }] }, attention: { tone: "permission", reason: "Approve" } },
+        { agent: { id: "agent-err", status: "error", labels: {} }, attention: { tone: "error", reason: "Crashed" } },
+      ],
+    },
+    now: 1000,
+  };
+  assert.equal(resolveTimelineDecideTarget({ key: "proposal:vibesquad:track:light-theme" }, base), "proposal:vibesquad:track:light-theme");
+  assert.equal(resolveTimelineDecideTarget({ key: "proposal:vibesquad:track:missing" }, base), undefined);
+  assert.equal(resolveTimelineDecideTarget({ askId: "agent-a", key: "work:w1", agentIds: ["agent-a"] }, base), "dec-1");
+  assert.equal(resolveTimelineDecideTarget({ askId: "agent-b", key: "work:w2", agentIds: ["agent-b"] }, base), undefined, "other-project decision is ignored");
+  assert.equal(resolveTimelineDecideTarget({ askId: "agent-perm", key: "work:w3", agentIds: ["agent-perm"] }, base), "attention:agent-perm");
+  assert.equal(resolveTimelineDecideTarget({ askId: "agent-err", key: "work:w4", agentIds: ["agent-err"] }, base), undefined, "error attention items are not Waiting in chat");
+  assert.equal(resolveTimelineDecideTarget({ key: "work:w-blocked" }, base), "blocked:w-blocked");
+  assert.equal(resolveTimelineDecideTarget({ key: "work:w-held" }, base), undefined);
+  assert.equal(resolveTimelineDecideTarget(undefined, base), undefined);
 });
 
 test("Timeline lenses, elastic focus, inspector selection, local replan and Undo work live", { skip: browserSkip }, async t => {
