@@ -1,17 +1,42 @@
-import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { bustUrl } from "./boringBusts";
 import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
 import { useBoringDecisionView } from "./BoringDecisionDesk";
 import { SHOW_DECIDE_EVENT } from "./decideLink";
+import { readSkin, SKIN_EVENT } from "./shellV2Logic";
 import type { NeedsYouRow } from "./BoringInbox";
 import type { useDirectionQueue } from "./ShellV2DirectionQueue";
 import { ShellV2StationFrame } from "./ShellV2StationFrame";
+import { ShellV2TryPanel } from "./ShellV2TryMonitor";
 import { stationTabs, type StationTab } from "./stations/catalog";
 import { getStations } from "./stations";
+import type { StationDescriptor } from "./stations/types";
 import { clearStationOrder, cockpitDefaultOrder, moveToIndex, moveWithin, splitCockpitOrder, readStationOrder, reconcileStationOrder, reset, writeStationOrder } from "./shellV2StationOrder";
 import "./stations/builtins";
 import "./shellV2Stations.css";
+
+export const SHELL_OPEN_STATION_EVENT = "vs:shell-open-station";
+export function openShellStation(stationId: string) {
+  window.dispatchEvent(new CustomEvent(SHELL_OPEN_STATION_EVENT, { detail: { stationId } }));
+}
+
+const subscribeSkin = (notify: () => void) => {
+  window.addEventListener(SKIN_EVENT, notify);
+  window.addEventListener("storage", notify);
+  return () => {
+    window.removeEventListener(SKIN_EVENT, notify);
+    window.removeEventListener("storage", notify);
+  };
+};
+
+const tryStationDescriptor: StationDescriptor = {
+  id: "try",
+  n: 0,
+  label: "Try",
+  forLine: "Run the preview and tell Bugs what looks wrong.",
+  Body: ({ project }) => <ShellV2TryPanel projectId={project || null} />,
+};
 
 const readActiveTab = () => activeTabId(getPanes());
 const compactQuery = "(max-width: 1399px)";
@@ -61,7 +86,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const strip = useRef<HTMLElement>(null);
   const disclosure = useRef<HTMLDetailsElement>(null);
   const narrow = useSyncExternalStore(subscribeCompact, readCompact, readCompactOnServer);
+  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
   const cockpit = !!renderCockpit;
+  const tryOpensPanel = !cockpit || skinOn;
   const collapsed = cockpit && narrow;
   const defaultStationOrder = cockpit ? cockpitDefaultOrder(catalogOrder) : catalogOrder;
   const [order, setOrder] = useState<string[]>(() => readStationOrder(defaultStationOrder));
@@ -124,7 +151,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       setHiddenByDecide(true);
     } else if (!decisionView && prev) {
       setHiddenByDecide(false);
-      if (!cockpit && hiddenByDecide && (resolveTabKind(routeId) || selection)) setSelection({ id: "try", routeId });
+      if (!cockpit && hiddenByDecide && (resolveTabKind(routeId) || selection)) setSelection(undefined);
     }
   }, [decisionView, routeId, selection, hiddenByDecide, cockpit, setHiddenByDecide, setSelection]);
   useLayoutEffect(() => {
@@ -132,6 +159,17 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     window.addEventListener(SHOW_DECIDE_EVENT, onShowDecide);
     return () => window.removeEventListener(SHOW_DECIDE_EVENT, onShowDecide);
   }, [setHiddenByDecide]);
+  useEffect(() => {
+    const onOpenStation = (event: Event) => {
+      const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
+      if (typeof stationId !== "string" || !stationId) return;
+      setSelection({ id: stationId, routeId });
+      setHiddenByDecide(false);
+      setOverviewStation(true);
+    };
+    window.addEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
+    return () => window.removeEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
+  }, [routeId, setSelection, setHiddenByDecide]);
   useLayoutEffect(() => {
     if (!directionRequested || !direction.canDecide || cockpit) return;
     setSelection({ id: "direction", routeId });
@@ -140,10 +178,12 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit]);
   const [host, setHost] = useState<Element | null>(null);
   const selected = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
-  const tab = orderedTabs.find(item => item.id === selected) ?? stationTabs[0];
+  const matchedTab = selected ? orderedTabs.find(item => item.id === selected) : undefined;
+  const tab = matchedTab ?? stationTabs[0];
+  const activeTabIdForUi = matchedTab?.id ?? (tryOpensPanel ? undefined : "try");
   const stations = getStations();
-  const station = stations.find(item => item.id === tab.id);
-  const open = tab.id !== "try";
+  const station = tab.id === "try" && tryOpensPanel ? tryStationDescriptor : stations.find(item => item.id === tab.id);
+  const open = tryOpensPanel ? !!matchedTab : tab.id !== "try";
   const [overviewStation, setOverviewStation] = useState(false);
   if (!overview && overviewStation) setOverviewStation(false);
   const hiddenByOverview = !!overview && !overviewStation;
@@ -192,14 +232,14 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         details.open = false;
         details.querySelector("summary")?.focus();
       } else {
-        setSelection({ id: "try", routeId });
+        setSelection(tryOpensPanel ? undefined : { id: "try", routeId });
         if (details) details.querySelector("summary")?.focus();
-        else focusTab("try");
+        else focusTab(tryOpensPanel ? tab.id : "try");
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit]);
+  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit, tryOpensPanel, tab.id]);
 
   const commitOrder = (next: string[]) => {
     setOrder(next);
@@ -227,7 +267,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         setDraggedId(null);
         setDropTarget(null);
       }}>
-      <button type="button" id={`station-tab-${item.id}`} aria-pressed={!panelHidden && tab.id === item.id}
+      <button type="button" id={`station-tab-${item.id}`} aria-pressed={!panelHidden && activeTabIdForUi === item.id}
         aria-label={next ? `${item.label}, Next` : undefined} title={item.forLine} draggable
         onDragStart={event => {
           event.dataTransfer.effectAllowed = "move";
@@ -259,7 +299,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       </span>}
     </div>;
   };
-  const moreActive = !panelHidden && moreTabs.some(item => item.id === tab.id);
+  const moreActive = !panelHidden && !!activeTabIdForUi && moreTabs.some(item => item.id === activeTabIdForUi);
   // Arrow keys walk every visible station button plus the More summary, in DOM order.
   const walkStrip = (event: ReactKeyboardEvent<HTMLElement>) => {
     const root = event.currentTarget.closest<HTMLElement>(".shell-v2-station-scroll");

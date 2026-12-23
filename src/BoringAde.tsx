@@ -45,6 +45,7 @@ import { BoringReturnView } from "./BoringReturnView";
 import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
+import { openShellStation } from "./ShellV2StationStrip";
 import { BoringShellV2, CardResumeControl, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
 import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, spendSummary } from "./shellV2Logic";
@@ -1601,7 +1602,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         onHome={owner ? () => setMode("home") : undefined}
         onTry={owner ? () => { setMode("home"); setTryRequest(true); } : undefined}
         onDecide={() => openOneDecide()}
-        onConference={onConference} onSearch={() => openOverlay("palette")}
+        onConference={shellV2 ? () => openShellStation("conference") : onConference} onSearch={() => openOverlay("palette")}
         onLeave={ownerCanLeave ? trigger => openShellDialog("leave", trigger) : undefined}
         onReturn={owner ? trigger => openShellDialog("return", trigger) : undefined}
         onUsage={() => setMode("usage")} onSettings={onSettings}

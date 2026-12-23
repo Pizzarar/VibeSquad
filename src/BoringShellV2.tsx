@@ -137,8 +137,8 @@ async function readStatusNow(): Promise<SchedulerStatus> {
   return status;
 }
 
-type Lifting = { scope: HoldScope; label: string; requests: HoldRequest[]; sig: string };
-const liftSig = (t: HoldTarget) => JSON.stringify([t.held, t.label, t.lift]);
+type HoldConfirm = { kind: "lift" | "place"; scope: HoldScope; label: string; requests: HoldRequest[]; sig: string };
+const holdSig = (t: HoldTarget) => JSON.stringify([t.held, t.label, t.place, t.lift]);
 const requestTargetKey = (r: HoldRequest) => (r.body.workId ? `w:${r.body.workId}` : `p:${r.body.project ?? ""}`);
 function changedHoldTargets(prev: HoldRequest[], next: HoldRequest[]): HoldRequest[] {
   if (prev.length !== next.length) return [];
@@ -159,14 +159,14 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
   request: { busy: boolean; pending: RefObject<boolean>; setBusy: (busy: boolean) => void };
 }) {
   const { busy, pending, setBusy } = request;
-  const [lifting, setLifting] = useState<Lifting | null>(null);
+  const [confirm, setConfirm] = useState<HoldConfirm | null>(null);
   const [error, setError] = useState<string | null>(null);
   const buttons = useRef<Partial<Record<HoldScope, HTMLButtonElement | null>>>({});
-  const keep = useRef<HTMLButtonElement | null>(null);
+  const cancelBtn = useRef<HTMLButtonElement | null>(null);
   const holdRef = useRef<HTMLDivElement | null>(null);
 
   const refocus = useRef<HoldScope | null>(null);
-  useEffect(() => { if (lifting) keep.current?.focus(); }, [lifting]);
+  useEffect(() => { if (confirm) cancelBtn.current?.focus(); }, [confirm]);
   // The busy state disables the focused button, which drops focus to BODY: once it is enabled again, put focus back on it.
   useEffect(() => {
     if (busy || !refocus.current) return;
@@ -176,11 +176,11 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
   }, [busy]);
   // The confirmation is about the target and hold it opened on. If the selection, project or held state moves, it closes.
   useEffect(() => {
-    if (!lifting) return;
-    const next = targets[lifting.scope];
-    if (liftSig(next) === lifting.sig) return;
-    if (next.held) {
-      const changed = changedHoldTargets(lifting.requests, next.lift);
+    if (!confirm) return;
+    const next = targets[confirm.scope];
+    if (holdSig(next) === confirm.sig) return;
+    if (confirm.kind === "lift" && next.held) {
+      const changed = changedHoldTargets(confirm.requests, next.lift);
       if (changed.length) {
         const reason = changed.map(r => next.holdReasons?.[requestTargetKey(r)]).find(Boolean) || next.holdReason || "";
         setError(reason
@@ -188,14 +188,14 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
           : "The hold changed before you confirmed. Review the new hold before resuming.");
       }
     }
-    setLifting(null);
-    if (document.activeElement && keep.current?.parentElement?.contains(document.activeElement)) {
-      buttons.current[lifting.scope]?.focus();
+    setConfirm(null);
+    if (document.activeElement && cancelBtn.current?.parentElement?.contains(document.activeElement)) {
+      buttons.current[confirm.scope]?.focus();
     }
-  }, [lifting, targets]);
-  const closeLift = () => {
-    const scope = lifting?.scope;
-    setLifting(null);
+  }, [confirm, targets]);
+  const closeConfirm = () => {
+    const scope = confirm?.scope;
+    setConfirm(null);
     if (scope) buttons.current[scope]?.focus();
   };
   const run = async (scope: HoldScope, requests: HoldRequest[], verb: string) => {
@@ -221,34 +221,48 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
   };
   return (
     <div ref={holdRef} className="shell-v2-hold" role="group" aria-label="Hold" data-testid="shell-v2-hold"
-      onKeyDown={event => { if (event.key === "Escape" && lifting) { event.stopPropagation(); closeLift(); } }}>
+      data-project-held={targets.all.held || undefined}
+      onKeyDown={event => { if (event.key === "Escape" && confirm) { event.stopPropagation(); closeConfirm(); } }}>
       {placement !== "transport" && <span className="shell-v2-hold-title" aria-hidden="true">Hold</span>}
+      {placement === "transport" && targets.all.held && <span className="shell-v2-held-badge" data-testid="shell-v2-held-badge" role="status">Held</span>}
       {SCOPES.map(({ scope, noun }) => {
         if ((placement === "transport" && scope !== "all") || (placement === "card" && scope !== "card") || (placement === "menu" && scope === "all")) return null;
         const t = targets[scope];
         const lane = scope === "lane";
         const name = t.held ? `Lift hold: ${noun}` : lane ? "Hold lane cards now" : `Hold ${noun}`;
+        const isConfirming = confirm?.scope === scope;
+        const needsPlaceConfirm = scope === "all" && !t.held;
         return (
           <button type="button" key={scope} ref={node => { buttons.current[scope] = node; }} className={placement === "card" ? "boring-decision-choice shell-v2-hold-button" : "shell-v2-hold-button"}
             data-testid={`shell-v2-hold-${scope}`} data-held={t.held || undefined} aria-pressed={t.held}
-            aria-label={`${name} (${t.label})`} aria-expanded={t.held ? lifting?.scope === scope : undefined}
+            aria-label={`${name} (${t.label})`} aria-expanded={t.held || needsPlaceConfirm ? isConfirming : undefined}
             title={t.disabled ?? (t.held ? `${t.label} is held. Lifting asks first.`
-              : lane ? `Holds the cards in ${t.label} that exist right now. Work queued later is not held.` : `Hold ${t.label} now`)}
+              : lane ? `Holds the cards in ${t.label} that exist right now. Work queued later is not held.`
+                : scope === "all" ? `Hold ${t.label} (asks first)` : `Hold ${t.label} now`)}
             disabled={!!t.disabled || busy}
-            // Placing is instant. Lifting opens the confirmation below, bound to what it shows.
+            // Lifting always asks first. Project-wide Hold ("all") also asks first.
             onClick={() => (t.held
-              ? setLifting(lifting?.scope === scope ? null : { scope, label: t.label, requests: t.lift, sig: liftSig(t) })
-              : void run(scope, t.place, "Hold"))}>
+              ? setConfirm(isConfirming ? null : { kind: "lift", scope, label: t.label, requests: t.lift, sig: holdSig(t) })
+              : needsPlaceConfirm
+                ? setConfirm(isConfirming ? null : { kind: "place", scope, label: t.label, requests: t.place, sig: holdSig(t) })
+                : void run(scope, t.place, "Hold"))}>
             {placement === "transport" || placement === "card" ? <><span aria-hidden="true">{t.held ? "▶" : "❚❚"}</span> {t.held ? "Resume" : "Hold"}</>
               : <>{t.held ? `${noun} held` : noun}{scope === "card" && !t.disabled && <span className="shell-v2-hold-name" data-testid="shell-v2-hold-card-name">: {t.label}</span>}</>}
           </button>
         );
       })}
-      {lifting && (
-        <div className="shell-v2-lift" role="alertdialog" aria-label={`Lift hold on ${lifting.label}`} data-testid="shell-v2-lift-confirm">
-          <span>Lift the hold on {lifting.label}? Work can start again.</span>
-          <button type="button" data-testid="shell-v2-lift-yes" onClick={() => { const l = lifting; closeLift(); void run(l.scope, l.requests, "Lift"); }}>Lift hold</button>
-          <button type="button" ref={keep} data-testid="shell-v2-lift-no" onClick={closeLift}>Keep held</button>
+      {confirm?.kind === "lift" && (
+        <div className="shell-v2-lift" role="alertdialog" aria-label={`Lift hold on ${confirm.label}`} data-testid="shell-v2-lift-confirm">
+          <span>Lift the hold on {confirm.label}? Work can start again.</span>
+          <button type="button" data-testid="shell-v2-lift-yes" onClick={() => { const c = confirm; closeConfirm(); void run(c.scope, c.requests, "Lift"); }}>Lift hold</button>
+          <button type="button" ref={cancelBtn} data-testid="shell-v2-lift-no" onClick={closeConfirm}>Keep held</button>
+        </div>
+      )}
+      {confirm?.kind === "place" && (
+        <div className="shell-v2-lift" role="alertdialog" aria-label={`Hold all work on ${confirm.label}`} data-testid="shell-v2-hold-confirm">
+          <span>Hold all work on {confirm.label}? Active work will pause until you resume.</span>
+          <button type="button" data-testid="shell-v2-hold-yes" onClick={() => { const c = confirm; closeConfirm(); void run(c.scope, c.requests, "Hold"); }}>Hold all</button>
+          <button type="button" ref={cancelBtn} data-testid="shell-v2-hold-no" onClick={closeConfirm}>Cancel</button>
         </div>
       )}
       {error && <span className="shell-v2-hold-error" role="alert">{error}</span>}
