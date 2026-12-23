@@ -1,6 +1,9 @@
-// The look switch (vs.skin). The new look is the default: only an explicit "off" brings back the old one.
-// No imports, so prefs.ts can use it. index.html repeats readSkin's rule before first paint
+// The look switch (vs.skin). On desktop the new look is the default: only an explicit "off" brings back the old one.
+// On phones the old look is the default: only an explicit "final-mock" turns the new one on.
+// Imports nothing but phoneShell.ts, so prefs.ts can use it. index.html repeats readSkin's rule before first paint
 // (test/shell-v2-mock-skin-switch.test.mjs keeps the two in sync).
+
+import { isAndroidUserAgent, isPhoneShell } from "./phoneShell.ts";
 
 export const SKIN_KEY = "vs.skin";
 export const SKIN_VALUE = "final-mock";
@@ -10,10 +13,14 @@ export const SKIN_EVENT = "vs:skin-changed";
 /** The last choice made here when storage refused it, so the switch still works in this tab. */
 let unsaved: boolean | null = null;
 
-/** The saved choice alone. Unset, unknown or unreadable means the new look. */
+/** The saved choice. Unset, unknown or unreadable means the new look on desktop and the old one on phones. */
 export function readSkinChoice(): boolean {
   if (unsaved !== null) return unsaved;
-  try { return localStorage.getItem(SKIN_KEY) !== SKIN_OFF_VALUE; } catch { return true; }
+  let saved: string | null = null;
+  try { saved = localStorage.getItem(SKIN_KEY); } catch { /* unreadable counts as unset */ }
+  if (saved === SKIN_VALUE) return true;
+  if (saved === SKIN_OFF_VALUE) return false;
+  return typeof window === "undefined" || !isPhoneShell(isAndroidUserAgent(), window.innerWidth);
 }
 
 /** Whether the new look is on. Psycho mode (html[data-vibe="fun"]) keeps its own look whatever is saved. */

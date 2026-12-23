@@ -2,13 +2,7 @@ import { gridPinsForSquad, quickBugsChipState, resolveQuickBugsLane, type Pin } 
 import type { Member, TeamView } from "./teams.ts";
 // E1 (docs/PLAN_ANDROID_END_STATE.md Phase 2): pure rules for the strict phone cockpit. No React, no DOM: test/phone-cockpit.test.mjs imports this directly.
 
-/** Phone viewport cutoff; matches the existing `@media (max-width: 600px)` mobile rules in styles.css. */
-export const PHONE_MAX_WIDTH = 600;
-
-/** The cockpit mounts instead of the desktop shell on the Android APK/WebView or on a phone-width viewport. */
-export function isPhoneShell(isAndroidUa: boolean, viewportWidth: number): boolean {
-  return isAndroidUa || (viewportWidth > 0 && viewportWidth <= PHONE_MAX_WIDTH);
-}
+export { isPhoneShell, PHONE_MAX_WIDTH } from "./phoneShell.ts";
 
 export type PhoneSurface = "overlord" | "riffbot" | "bugs" | "buddy" | "decide";
 

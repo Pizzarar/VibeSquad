@@ -92,11 +92,21 @@ test("blocked storage still gets the new look, and the switch works in this tab"
   });
 });
 
-test("index.html pre-paint script agrees with skin.ts for every saved value, vibe and blocked storage", () => {
+test("index.html pre-paint script agrees with skin.ts for every saved value, vibe, screen and blocked storage", () => {
   const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
   const code = /<script>([\s\S]*?)<\/script>/.exec(html)[1];
   const blocked = Symbol("blocked");
-  for (const vibe of [null, "boring", "fun"]) {
+  const DESKTOP = "Mozilla/5.0 (X11; Linux x86_64)", ANDROID = "Mozilla/5.0 (Linux; Android 15; Pixel 9)";
+  const screens = [
+    { width: 1440, ua: DESKTOP, phone: false },
+    { width: 601, ua: DESKTOP, phone: false },
+    { width: 600, ua: DESKTOP, phone: true },
+    { width: 390, ua: DESKTOP, phone: true },
+    { width: 1, ua: DESKTOP, phone: true },
+    { width: 0, ua: DESKTOP, phone: false },
+    { width: 1280, ua: ANDROID, phone: true },
+  ];
+  for (const { width, ua, phone } of screens) for (const vibe of [null, "boring", "fun"]) {
     for (const val of [null, "", "other", "final-mock", "off", blocked]) {
       const localStorage = { getItem: (k) => {
         if (k === "vs.skin") { if (val === blocked) throw new Error("denied"); return val; }
@@ -104,17 +114,20 @@ test("index.html pre-paint script agrees with skin.ts for every saved value, vib
         return k === "vs.vibeMigratedNormal" ? "1" : null;
       } };
       const documentElement = { dataset: {} };
+      const navigator = { userAgent: ua };
+      const window = { matchMedia: () => ({ matches: true }), innerWidth: width };
       vm.runInNewContext(code, {
         document: { documentElement },
         localStorage,
-        window: { matchMedia: () => ({ matches: true }) },
+        navigator,
+        window,
         matchMedia: () => ({ matches: true }),
       });
-      const label = `vibe=${vibe} skin=${String(val)}`;
-      const on = val !== "off" && vibe !== "fun";
+      const label = `width=${width} ua=${ua} vibe=${vibe} skin=${String(val)}`;
+      const on = (val === "final-mock" || (val !== "off" && !phone)) && vibe !== "fun";
       assert.equal(documentElement.dataset.vibe, vibe === "fun" ? "fun" : "boring", label);
       assert.equal(documentElement.dataset.skin, on ? "final-mock" : undefined, label);
-      assert.equal(withGlobals({ localStorage, document: { documentElement } }, readSkin), on, `skin.ts ${label}`);
+      assert.equal(withGlobals({ localStorage, navigator, window, document: { documentElement } }, readSkin), on, `skin.ts ${label}`);
     }
   }
 });

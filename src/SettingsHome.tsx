@@ -431,7 +431,7 @@ function LookToggle() {
     <div className="settings-row" data-setting-id="final-mock-skin">
       <div className="settings-row-text">
         <div className="settings-row-label">Look</div>
-        <div className="muted small">Choose the new look or go back to the old one. You can switch at any time. Psycho mode keeps its own look.</div>
+        <div className="muted small">Choose the new look or go back to the old one. You can switch at any time. Phones keep the old look unless you choose the new one there. Psycho mode keeps its own look.</div>
       </div>
       <div className="settings-row-control" data-testid="settings-final-mock-skin-toggle" role="group" aria-label="Look" style={{ display: "flex", gap: 6 }}>
         <button type="button" className={`btn small ${!on ? "on" : "ghost"}`} aria-pressed={!on} data-testid="settings-final-mock-skin-off" onClick={() => writeSkin(false)}>

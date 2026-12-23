@@ -542,12 +542,7 @@ export function needsPairing(remote: boolean, local: Get | null = browserStorage
   return remote && !readSession(local);
 }
 
-/** True when `ua` is an Android browser / WebView user-agent string (defaults to `navigator.userAgent`). */
-export function isAndroidUserAgent(
-  ua: string = typeof navigator !== "undefined" ? navigator.userAgent : "",
-): boolean {
-  return /Android/i.test(ua || "");
-}
+export { isAndroidUserAgent } from "./phoneShell.ts";
 
 export type RemoteErrorKind = "bad-input" | "unreachable" | "timeout" | "unknown";
 export type RemoteError = { kind: RemoteErrorKind; message: string };

@@ -51,7 +51,7 @@ import { BoringShellV2, CardResumeControl, usePlainAttribute, useSchedulerStatus
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
 import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, spendSummary } from "./shellV2Logic";
 import { writeSkin } from "./skin";
-import { useSkin, useSkinAttribute } from "./useSkin";
+import { useSkin } from "./useSkin";
 import { liveLaneState } from "./ShellV2PromiseTrack";
 import { blockedWorkNeeds, heldWorkNeeds } from "./ShellV2BuildTimelineStrip";
 import { useLaneStages } from "./LaneStageBadges";
@@ -604,7 +604,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const [projectOverview, setProjectOverview] = useState(false);
 
   usePlainAttribute();
-  useSkinAttribute();
   const skinOn = useSkin();
   const mockSingleBar = shellV2 && skinOn;
   // "Back to Classic" and "Use the old look" both remove the button that was pressed, so focus goes to the page instead.
