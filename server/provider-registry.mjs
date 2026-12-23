@@ -1200,21 +1200,43 @@ export function registryModeCeiling(row) {
 }
 
 /** Pure, so the browser and server can filter the same ladder. A hosted or
- * effort-suffixed variant also inherits restrictions on its base model and family. */
-export function routingMode(provider, model, { modes = {}, modelModes = {} } = {}) {
+ * effort-suffixed variant also inherits restrictions on its base model and family.
+ * When `effort` is supplied, only swap to the effort variant's row if an exact row
+ * exists on the same provider and pool; otherwise keep the original row/pool/ceiling
+ * and additionally check `modelModes[variantId]` (strictly stricter). */
+export function routingMode(provider, model, { modes = {}, modelModes = {} } = {}, effort = "") {
   const id = normalizeProviderFamily(provider);
   const runner = ROUTE_POOLS[id]?.runner ?? id;
-  const row = modeRow(model);
-  const pool = poolOfRun(runner, model) || row?.pool || id;
+  const modelId = String(model ?? "").trim().toLowerCase();
+  const baseRow = modeRow(model);
+  const variant = effort ? effortVariantModel(provider, model, effort) : model;
+  const variantId = String(variant ?? "").trim().toLowerCase();
+  const exactVariantRow = variantId && variantId !== modelId ? rowsById.get(variantId) : undefined;
+  const samePoolVariant = Boolean(
+    exactVariantRow && (
+      baseRow
+        ? exactVariantRow.provider === baseRow.provider && exactVariantRow.pool === baseRow.pool
+        : exactVariantRow.provider === runner && (!ROUTE_POOLS[id] || exactVariantRow.pool === id)
+    ),
+  );
+  const row = samePoolVariant ? exactVariantRow : baseRow;
+  const effectiveModel = samePoolVariant ? variant : model;
+  const effectiveId = String(effectiveModel ?? "").trim().toLowerCase();
+  const pool = poolOfRun(runner, effectiveModel) || row?.pool || id;
   const direct = ROUTE_POOLS[pool]?.direct;
-  // Effort-suffixed direct-provider rows (e.g. gemini-helium-high -> gemini-helium,
+  // Effort-suffixed rows on the same provider and pool (e.g. gemini-helium-high -> gemini-helium,
   // gemini-4-hydrogen-medium -> gemini-4-hydrogen) also inherit their base model's switch.
-  const bare = registryRow(String(row?.id ?? model).replace(/-(?:minimal|low|medium|high|xhigh|max)$/i, ""));
-  const family = lineageOfModel(model);
+  // Never cross provider/pool boundaries (e.g. direct-Claude claude-opus-5-5 must not block agy-claude).
+  const bareCandidate = registryRow(String(row?.id ?? effectiveModel).replace(/-(?:minimal|low|medium|high|xhigh|max)$/i, ""));
+  const bare = bareCandidate && (!row || (bareCandidate.provider === row.provider && bareCandidate.pool === row.pool))
+    ? bareCandidate
+    : undefined;
+  const family = lineageOfModel(effectiveModel);
   // A dedicated runner switch controls its own account, even if its name is also a model lineage.
   const familyMode = PROVIDERS[family]?.capPool ? undefined : modes[providerModeKey(family) || family];
   return strictest(registryModeCeiling(row), modes[id], modes[runner], modes[pool], modes[direct],
-    familyMode, modelModes[row?.id], modelModes[bare?.id]);
+    familyMode, effectiveId ? modelModes[effectiveId] : undefined, variantId ? modelModes[variantId] : undefined,
+    modelModes[row?.id], modelModes[bare?.id]);
 }
 
 /** Whether a model is blocked by an account region setting. */
@@ -1237,6 +1259,19 @@ export function splitThinkingSuffix(modelId) {
   const match = THINKING_SUFFIX_RE.exec(id);
   if (!match) return { base: id, effort: null };
   return { base: id.slice(0, match.index), effort: match[1].toLowerCase() };
+}
+
+/** Concrete effort-suffixed variant id that will launch on thinkingSuffixes providers (else `model`).
+ *  Only rewrites ids whose registry row belongs to the thinkingSuffixes runner (never e.g. opencode-go/qwen3.8-max). */
+export function effortVariantModel(provider, model, effort) {
+  if (!model || !effort) return model;
+  const id = normalizeProviderFamily(provider);
+  const runner = ROUTE_POOLS[id]?.runner ?? id;
+  if (!providerUsesThinkingSuffixes(runner)) return model;
+  const row = modeRow(model);
+  if (!row || row.provider !== runner) return model;
+  const { base } = splitThinkingSuffix(model);
+  return base ? `${base}-${String(effort).trim().toLowerCase()}` : model;
 }
 
 /** Resolve a base model line + effort to the concrete suffixed id offered by a thinkingSuffixes provider.
