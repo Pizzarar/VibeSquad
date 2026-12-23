@@ -30,6 +30,8 @@ export type CanvasProps = {
   diffs?: ReadonlyMap<string, string>;
   /** Every note per box id, joined into the badge `title` so the full text is one hover away. */
   diffNotes?: ReadonlyMap<string, readonly string[]>;
+  /** Dimmed background screenshot of the captured screen behind the grid. */
+  captureBgUrl?: string;
   onSelect: (id: string) => void; onDelete: (id: string) => void;
   onRect: (id: string, r: Rect, verb: "Moved" | "Resized") => void;
   onDraw: (r: Rect) => void; onDrop: (kind: GridKind, x: number, y: number) => void;
@@ -123,6 +125,16 @@ export default function WireframeCanvas(p: CanvasProps) {
           const [x, y] = cell(e); p.onDrop(kind, x, y);
         }}
       >
+        {p.captureBgUrl ? (
+          <img
+            className="wf-capture-bg"
+            data-testid="wf-capture-bg"
+            src={p.captureBgUrl}
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+          />
+        ) : null}
         {p.pockets.map((k, i) => (
           <div key={`${k.x},${k.y},${k.w},${k.h}`} className="wf-pkt" data-testid="wf-pocket" style={place(k, cols, rows)}>
             <span className="wf-xs">Empty {k.w}×{k.h}</span>
