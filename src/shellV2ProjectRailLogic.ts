@@ -45,3 +45,20 @@ export function nextRailIndex(key: string, index: number, length: number): numbe
   }
 }
 
+/** Jump to the Decision Desk at a specific ask (replaced by Desk5's decideLink.openDecideAt later). */
+export function jumpToAsk(askId?: string, onDecide?: () => void) {
+  if (typeof window === "undefined") return;
+  const hash = askId ? `#boring-decision-card-${askId}` : "";
+  if (onDecide) {
+    if (hash) window.history.replaceState(window.history.state ?? null, "", `${window.location.pathname}${window.location.search}${hash}`);
+    onDecide();
+    return;
+  }
+  const params = new URLSearchParams(window.location.search);
+  for (const key of ["team", "agent", "slot", "lane", "role", "tab", "room", "decisionProject"]) params.delete(key);
+  params.set("view", "decisions");
+  const search = params.toString();
+  window.history.pushState(null, "", `${window.location.pathname}${search ? `?${search}` : ""}${hash}`);
+  window.dispatchEvent(new PopStateEvent("popstate"));
+}
+

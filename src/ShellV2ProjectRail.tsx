@@ -8,7 +8,7 @@ import { setPref } from "./prefs";
 import { useTheme } from "./useBotFace";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { initials, inkFor } from "./pixel";
-import { nextRailIndex, type RailProject } from "./shellV2ProjectRailLogic";
+import { jumpToAsk, nextRailIndex, type RailProject } from "./shellV2ProjectRailLogic";
 import { railInitials } from "./shellV2RailInitials";
 import { UtilityIcon } from "./utilityIcons";
 import "./shellV2ProjectRail.css";
@@ -220,21 +220,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
 
   const openProjectInDecide = (projectId: string) => {
     const first = openDecisions.find(item => item.squad.toLowerCase() === projectId.toLowerCase());
-    const hash = first ? `#boring-decision-card-${first.id}` : "";
-    if (onDecide) {
-      if (typeof window !== "undefined" && hash) {
-        window.history.replaceState(window.history.state ?? null, "", `${window.location.pathname}${window.location.search}${hash}`);
-      }
-      onDecide();
-      return;
-    }
-    if (typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    for (const key of ["team", "agent", "slot", "lane", "role", "tab", "room", "decisionProject"]) params.delete(key);
-    params.set("view", "decisions");
-    const search = params.toString();
-    window.history.pushState(null, "", `${window.location.pathname}${search ? `?${search}` : ""}${hash}`);
-    window.dispatchEvent(new PopStateEvent("popstate"));
+    jumpToAsk(first?.id, onDecide);
   };
 
   const renderProject = (project: RailProject) => {

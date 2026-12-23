@@ -6,25 +6,11 @@ import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logi
 import { RIGHT_STACK_DECISION_LIMIT, rightStackDecisions } from "./shellV2RightStackLogic";
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
+import { jumpToAsk } from "./shellV2ProjectRailLogic";
 import { runningCopy, liveRunning, liveClaim, lastKnownCopy, type RunnerLink } from "./workingSignalLogic";
 import { UnknownNote, useRunnerLink } from "./WorkingSignal";
 
 const readViews = () => derived().views;
-
-function decideHref(needId?: string): string {
-  const params = new URLSearchParams(typeof window !== "undefined" ? window.location.search : "");
-  for (const key of ["team", "agent", "slot", "lane", "role", "tab", "room", "decisionProject"]) params.delete(key);
-  params.set("view", "decisions");
-  const search = params.toString();
-  const path = typeof window !== "undefined" ? window.location.pathname : "";
-  return `${path}${search ? `?${search}` : ""}${needId ? `#boring-decision-card-${needId}` : ""}`;
-}
-
-function jumpToDecide(needId?: string) {
-  if (typeof window === "undefined") return;
-  window.history.pushState(null, "", decideHref(needId));
-  window.dispatchEvent(new PopStateEvent("popstate"));
-}
 
 export type BuildFlowState = "active" | "queued" | "gated";
 export type BuildFlowNode = {
@@ -311,7 +297,7 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
 }) {
   const openDecide = (needId?: string) => {
     if (onOpenDecide) onOpenDecide(needId);
-    else jumpToDecide(needId);
+    else jumpToAsk(needId);
   };
   const flowRef = useRef<HTMLOListElement>(null);
   const tiles = flowTiles(model.nodes);
