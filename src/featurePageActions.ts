@@ -98,9 +98,11 @@ export async function sendParkRequests(requests: readonly HoldRequest[], fetcher
     try {
       const response = await fetcher(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       if (response.ok) { done += 1; continue; }
-      const detail = await response.json().catch(() => null) as { error?: string } | null;
-      const gone = path.endsWith("/unhold") ? "work is not held" : "work cannot be held";
-      if (response.status === 409 && detail?.error === gone) skipped += 1;
+      const detail = await response.json().catch(() => null) as { error?: string; code?: string } | null;
+      const gone = path.endsWith("/unhold")
+        ? detail?.code === "NOT_HELD" || detail?.error === "work is not held"
+        : detail?.error === "work cannot be held";
+      if (response.status === 409 && gone) skipped += 1;
       else failed.push(detail?.error || `request failed (${response.status})`);
     } catch (e) {
       failed.push(e instanceof Error ? e.message : String(e));
