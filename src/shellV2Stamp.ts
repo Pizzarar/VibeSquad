@@ -1,8 +1,10 @@
 // @art U7 weird layer: the ONE state-to-stamp mapping. A stamp only repeats what the read layer beside it already says.
-import { AUTHORIZED_WORK_PREFIX, type SchedulerWork } from "./shellV2Logic.ts";
+import { AUTHORIZED_WORK_PREFIX, type SchedulerPromise, type SchedulerWork } from "./shellV2Logic.ts";
 
 export const STAMPS = ["PROMISED", "HELD", "CROSS-CHECKED"] as const;
 export type Stamp = (typeof STAMPS)[number];
+/** The read-layer words that must stand beside each stamp: the art never says something the text does not. */
+export const STAMP_TEXT: Record<Stamp, string> = { PROMISED: "Promise approved", HELD: "On hold", "CROSS-CHECKED": "Passed review by another model family" };
 
 /** Any card, unit, inbox item or proposal row. Every field is optional: a missing one means "not known", never a guess. */
 export type StampItem = Partial<Pick<SchedulerWork, "workId" | "state" | "dispatch" | "writerProvenance">> & {
@@ -21,11 +23,16 @@ function crossChecked({ dispatch, writerProvenance }: StampItem): boolean {
   return writers.length > 0 && writers.every(writer => writer && writer !== reviewer);
 }
 
-/** HELD wins (it is what stops the card now), then CROSS-CHECKED, then PROMISED. Null when the client has no such fact. */
-export function stampFor(item: StampItem | null | undefined): Stamp | null {
+/**
+ * HELD wins (it is what stops the card now), then CROSS-CHECKED, then PROMISED. Null when the client has no such fact.
+ * `promises` is the scheduler's list of currently authorized Promises: a started card is PROMISED only while the server ties it to
+ * the authorized revision. The row's own authRevision is not used, because it outlives a revoked or replaced Promise.
+ */
+export function stampFor(item: StampItem | null | undefined, promises: readonly SchedulerPromise[] = []): Stamp | null {
   if (!item) return null;
   if (item.state === "held" || item.state === "parked") return "HELD";
   if (crossChecked(item)) return "CROSS-CHECKED";
-  if (item.authorizationState === "authorized" || item.workId?.startsWith(AUTHORIZED_WORK_PREFIX)) return "PROMISED";
+  if (item.authorizationState === "authorized" || item.workId?.startsWith(AUTHORIZED_WORK_PREFIX)
+    || promises.some(promise => !!item.workId && promise.workIds?.includes(item.workId))) return "PROMISED";
   return null;
 }
