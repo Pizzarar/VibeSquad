@@ -1,5 +1,5 @@
 // The new look is the default (src/skin.ts): what a real browser shows on a fresh start, after "Use the old look", in a second tab,
-// in Psycho mode, and while the page loads.
+// in Psycho mode, while the page loads, and on phones, which keep the old look.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -24,8 +24,8 @@ const SEEDED = `if (!localStorage.getItem("test.seeded")) { localStorage.setItem
 const init = (seed = "") => SEEDED.replace("SEED", seed) + WATCH;
 
 const session = (t, fn) => withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, ({ openPage, baseUrl }) =>
-  fn((seed) => openPage({ url: baseUrl + "/?demo=1&riff=1", initScript: init(seed), defaultTimeout: 10_000,
-    contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" } }), baseUrl));
+  fn((seed, width = 1440) => openPage({ url: baseUrl + "/?demo=1&riff=1", initScript: init(seed), defaultTimeout: 10_000,
+    contextOptions: { viewport: { width, height: 900 }, colorScheme: "dark" } }), baseUrl));
 
 const skinOf = (page) => page.evaluate(() => document.documentElement.dataset.skin ?? null);
 const savedOf = (page) => page.evaluate(() => [localStorage.getItem("vs.skin"), localStorage.getItem("vs.shell")]);
@@ -112,5 +112,42 @@ test("Psycho mode never gets the new look, and leaving it brings the new look ba
     await page.getByTestId("settings-nav-about").click();
     await page.getByTestId("settings-legacy-psycho-off").click();
     await assertNewLook(page);
+  });
+});
+
+test("a phone with nothing saved keeps the old look from the first paint", { skip }, async (t) => {
+  await session(t, async (open) => {
+    const { page } = await open("", 390);
+    await page.getByTestId("phone-cockpit").waitFor();
+    await page.waitForTimeout(500);
+    assert.deepEqual((await look(page)).skins, [null]);
+    assert.deepEqual(await savedOf(page), [null, null]);
+  });
+});
+
+test("a phone where the new look was chosen still gets it", { skip }, async (t) => {
+  await session(t, async (open) => {
+    const { page } = await open(`localStorage.setItem("vs.skin", "final-mock");`, 390);
+    await page.getByTestId("phone-cockpit").waitFor();
+    await page.waitForTimeout(500);
+    assert.deepEqual((await look(page)).skins, ["final-mock"]);
+  });
+});
+
+test("resizing across the phone width swaps the look with the layout, both ways", { skip }, async (t) => {
+  await session(t, async (open) => {
+    const { page } = await open();
+    await assertNewLook(page);
+    for (let i = 0; i < 2; i++) {
+      await page.setViewportSize({ width: 600, height: 900 });
+      await page.getByTestId("phone-cockpit").waitFor();
+      assert.equal(await skinOf(page), null);
+      await page.setViewportSize({ width: 601, height: 900 });
+      await page.getByTestId("phone-cockpit").waitFor({ state: "detached" });
+      await page.locator(".shell-v2-mock-topbar").waitFor({ state: "attached" });
+      assert.equal(await skinOf(page), "final-mock");
+    }
+    assert.deepEqual(await savedOf(page), [null, null], "resizing saves nothing");
+    assert.equal((await look(page)).oldBar, false, "the old desktop bar never shows on the way");
   });
 });

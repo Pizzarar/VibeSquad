@@ -42,6 +42,7 @@ test('index.html pre-paint script agrees with themeFromPrefsBlob', () => {
     for (const sysDark of [true, false]) {
       const documentElement = { dataset: {} };
       vm.runInNewContext(code, {
+        navigator: { userAgent: '' },
         document: { documentElement },
         localStorage: { getItem: (k) => (k === PREFS_KEY ? blob : null) },
         window: { matchMedia: () => ({ matches: sysDark }) },
@@ -80,6 +81,7 @@ test('index.html pre-paint script sets dataset.vibe like vibeFromPrefsBlob', () 
   for (const blob of [null, '{"app.vibe":"boring"}', '{"app.vibe":"fun"}', '{"app.vibe":"x"}', '{"app.theme":"dark"}', '{bad']) {
     const documentElement = { dataset: {} };
     vm.runInNewContext(code, {
+      navigator: { userAgent: '' },
       document: { documentElement },
       localStorage: { getItem: (k) => (k === PREFS_KEY ? blob : k === 'vs.vibeMigratedNormal' ? '1' : null) },
       window: { matchMedia: () => ({ matches: true }) },
@@ -89,6 +91,7 @@ test('index.html pre-paint script sets dataset.vibe like vibeFromPrefsBlob', () 
     // Before the one-time migration runs, a stored fun still paints Normal (no Psycho flash).
     const pre = { dataset: {} };
     vm.runInNewContext(code, {
+      navigator: { userAgent: '' },
       document: { documentElement: pre },
       localStorage: { getItem: (k) => (k === PREFS_KEY ? blob : null) },
       window: { matchMedia: () => ({ matches: true }) },
