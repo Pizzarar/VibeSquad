@@ -345,7 +345,7 @@ export function timelineLensMatch(lens: TimelineLens, card: TimelineCard): boole
   return !card.blocked && ["queued", "planned"].includes(card.status);
 }
 
-function useTimelineScheduler(projectId: string) {
+function useTimelineScheduler(projectId: string, includeProjectParam: boolean) {
   const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean; loadedAt: number | null; loading: boolean }>({ status: null, error: false, loadedAt: null, loading: true });
   const [attempt, setAttempt] = useState(0);
   // When this load cycle began: a first load that never answers is judged from this age, so it reaches Retry instead of loading forever.
@@ -357,7 +357,7 @@ function useTimelineScheduler(projectId: string) {
     const load = async () => {
       const at = ++revision;
       try {
-        const url = projectId ? `${SCHEDULER_STATUS_PATH}?project=${encodeURIComponent(projectId)}` : SCHEDULER_STATUS_PATH;
+        const url = includeProjectParam && projectId ? `${SCHEDULER_STATUS_PATH}?project=${encodeURIComponent(projectId)}` : SCHEDULER_STATUS_PATH;
         const response = await fetch(url, { cache: "no-store" });
         const status = response.ok ? parseSchedulerStatus(await response.json()) : null;
         if (!status) throw new Error("Could not load scheduler status");
@@ -374,7 +374,7 @@ function useTimelineScheduler(projectId: string) {
     const onChanged = () => void load();
     window.addEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
     return () => { current = false; window.clearInterval(timer); stopListening(); window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged); };
-  }, [projectId, attempt]);
+  }, [projectId, includeProjectParam, attempt]);
   return { ...state, startedAt, refresh: () => setAttempt(value => value + 1) };
 }
 
@@ -606,7 +606,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const finalMock = useFinalMockSkin();
   const inboxCards = useInboxCards();
   const view = useStationProject(project);
-  const scheduler = useTimelineScheduler(project);
+  const scheduler = useTimelineScheduler(project, finalMock);
   const pending = usePendingPromises(project ? [project] : []);
   const previewHits = useTimelineHits(project);
   const [overrides, setOverrides] = useState<TimelineOverrides>(() => readTimelineWaveOverrides(localStorageOrNull(), project));

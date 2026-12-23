@@ -22,6 +22,10 @@ html[data-skin="final-mock"] .fg-win {
   line-height: 1.35;
 }
 
+html[data-skin="final-mock"] .fg-win :where(button) {
+  font-family: inherit;
+}
+
 html[data-skin="final-mock"] .fg-ramp {
   flex: 0 0 auto;
 }
@@ -402,6 +406,9 @@ html[data-skin="final-mock"] .fg-bar-stub[data-cat="frozen"] {
 html[data-skin="final-mock"] .fg-bar-stub[data-cat="waiting"] {
   background: linear-gradient(90deg, rgba(255, 196, 108, 0.05) 0%, var(--amber, #ffc46c) 100%);
 }
+html[data-skin="final-mock"] .fg-bar-stub[data-cat="finished"] {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--muted, #b5a5d8) 12%, transparent) 0%, var(--muted, #b5a5d8) 100%);
+}
 
 html[data-skin="final-mock"] .fg-bar-dashed {
   position: absolute;
@@ -420,28 +427,30 @@ html[data-skin="final-mock"] .fg-bar-dashed[data-cat="planned"] { border-color: 
 
 html[data-skin="final-mock"] .fg-bar-label {
   position: absolute;
-  top: 14px;
-  padding: 0 6px;
-  margin-left: 6px;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  padding: 0 5px;
+  margin-left: 8px;
   font-size: 13px;
   font-weight: 500;
-  line-height: 20px;
+  line-height: 1.15;
+  max-height: 2.3em;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: break-word;
   color: var(--mock-body, #d9cde9);
-  background: var(--bg-future, #1a1130);
-  white-space: nowrap;
+  background: transparent;
+  width: fit-content;
+  max-width: calc(100% - 12px);
   pointer-events: none;
   z-index: 5;
 }
 
-html[data-skin="final-mock"] .fg-row[aria-pressed="true"] .fg-bar-label {
-  background: color-mix(in srgb, var(--violet, #9b72e8) 22%, var(--bg-future, #1a1130));
-}
-
-html[data-skin="final-mock"] .fg-bar-label[data-align="left"] {
-  margin-left: 0;
-  margin-right: 6px;
-  transform: translateX(-100%);
-  text-align: right;
+html[data-skin="final-mock"] .fg-bar-label[data-has-edge="true"] {
+  margin-left: 14px;
 }
 
 html[data-skin="final-mock"] .fg-bar-label[data-muted="true"] {
@@ -662,6 +671,18 @@ html[data-skin="final-mock"][data-plain="1"] .fg-bar-stub {
 
 /* Responsive adjustments for 1440px and narrower panes */
 @media (max-width: 1480px) {
+  html[data-skin="final-mock"] .fg-bar-label {
+    font-size: 11px;
+    line-height: 1.1;
+    max-height: 3.3em;
+    -webkit-line-clamp: 3;
+    padding: 0 3px;
+    margin-left: 4px;
+    right: 2px;
+  }
+  html[data-skin="final-mock"] .fg-bar-label[data-has-edge="true"] {
+    margin-left: 11px;
+  }
   html[data-skin="final-mock"] .fg-bottom {
     gap: 18px;
     padding: 12px 14px 14px;

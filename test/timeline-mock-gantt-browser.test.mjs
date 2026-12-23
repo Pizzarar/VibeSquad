@@ -13,6 +13,8 @@ const skip = browserSkipReason({ pw, exe });
 
 const SHOTS = process.env.FG_SHOTS || "";
 const REF_IMG = "/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/pdfpages/p02-1920.png";
+const REAL_STATUS_PATH = path.join(process.env.HOME || "", ".cache/vs-test-tmp/tl/status-live-1222.json");
+const DIST_FONTS_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../dist/fonts");
 
 // Fixed demo clock: 2026-12-22 8:36 PM EST (same clock as target mock p02-1920.png).
 const DEMO_NOW = etWallTimeToUtcMs(2026, 12, 22, 20, 36, 0);
@@ -345,6 +347,14 @@ async function openFixturePage(t, fixture, opts, body) {
         };
       `,
       routeHandlers: [
+        ["**/fonts/*.woff2", r => {
+          const fname = path.basename(new URL(r.request().url()).pathname);
+          const fpath = path.join(DIST_FONTS_DIR, fname);
+          if (fs.existsSync(fpath)) {
+            return r.fulfill({ status: 200, contentType: "font/woff2", body: fs.readFileSync(fpath) });
+          }
+          return r.continue();
+        }],
         ["**/api/teams", r => r.fulfill({ json: { teams: fixture.teams, folders: [] } })],
         [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
         ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
@@ -383,6 +393,7 @@ async function openFixturePage(t, fixture, opts, body) {
     });
 
     await page.getByTestId(skin ? "feature-gantt" : "feature-timeline").waitFor();
+    await page.evaluate(() => document.fonts.ready);
     await page.waitForTimeout(800);
     await body({ page, statusUrls, triageBodies });
     if (shot) {
@@ -392,12 +403,57 @@ async function openFixturePage(t, fixture, opts, body) {
   });
 }
 
-test("B2 final-mock Gantt: demo 10 rows, ?project= fetch, KPI filters (dim by color), keyboard selection, SVG deps, contrast, actions, screenshots", { skip, timeout: 120_000 }, async t => {
+test("B2 final-mock Gantt: demo 10 rows, B0 tokens, fonts, row order, labels, no Open agent, KPI filters, SVG deps, contrast, screenshots", { skip, timeout: 120_000 }, async t => {
   const demo = makeDemoFixture();
   const shot1920 = SHOTS ? path.join(SHOTS, "gantt-1920.png") : "";
   await openFixturePage(t, demo, { width: 1920, height: 1040, shot: shot1920 }, async ({ page, statusUrls, triageBodies }) => {
     // 1. Project passed to /__vibesquad/scheduler/status
     assert.ok(statusUrls.some(u => u.includes("project=vibesquad")), `expected project=vibesquad in ${JSON.stringify(statusUrls)}`);
+
+    // 1b. Items 1, 2, 3, 4: B0 Midnight Mall tokens, teal Now line, #b5a5d8 finished bar, purple surfaces, real fonts loaded
+    const themeCheck = await page.evaluate(async () => {
+      await document.fonts.ready;
+      const loaded = [...document.fonts].filter(f => f.status === "loaded").map(f => f.family.replace(/"/g, ""));
+      const nowEl = document.querySelector(".fg-axis-now");
+      const nowLine = document.querySelector(".fg-now-line");
+      const doneBar = document.querySelector('.fg-bar-solid[data-cat="finished"]');
+      const subbar = document.querySelector(".fg-subbar");
+      const chart = document.querySelector(".fg-chart-scroll");
+      const bottom = document.querySelector(".fg-bottom");
+      const future = document.querySelector(".fg-future-tint");
+      const kpiNum = document.querySelector(".fg-kpi-num");
+      const rowTitle = document.querySelector(".fg-row-title");
+      const rowBtn = document.querySelector(".fg-row");
+      return {
+        loaded: [...new Set(loaded)],
+        nowTextColor: nowEl && getComputedStyle(nowEl).color,
+        nowLineBg: nowLine && getComputedStyle(nowLine).backgroundColor,
+        nowLineW: nowLine && getComputedStyle(nowLine).width,
+        doneBarBg: doneBar && getComputedStyle(doneBar).backgroundColor,
+        subbarBg: subbar && getComputedStyle(subbar).backgroundColor,
+        chartBg: chart && getComputedStyle(chart).backgroundColor,
+        bottomBg: bottom && getComputedStyle(bottom).backgroundColor,
+        futureBg: future && getComputedStyle(future).backgroundColor,
+        kpiFont: kpiNum && getComputedStyle(kpiNum).fontFamily,
+        nowFont: nowEl && getComputedStyle(nowEl).fontFamily,
+        rowTitleFont: rowTitle && getComputedStyle(rowTitle).fontFamily,
+        rowBtnFont: rowBtn && getComputedStyle(rowBtn).fontFamily,
+      };
+    });
+    assert.ok(themeCheck.loaded.includes("DotGothic16"), `DotGothic16 should be loaded, got ${JSON.stringify(themeCheck.loaded)}`);
+    assert.ok(themeCheck.loaded.includes("Plus Jakarta Sans"), `Plus Jakarta Sans should be loaded, got ${JSON.stringify(themeCheck.loaded)}`);
+    assert.equal(themeCheck.nowTextColor, "rgb(79, 214, 207)", "Now text must be #4fd6cf");
+    assert.equal(themeCheck.nowLineBg, "rgb(79, 214, 207)", "Now line must be #4fd6cf");
+    assert.equal(themeCheck.nowLineW, "2px", "Now line must be 2px");
+    assert.equal(themeCheck.doneBarBg, "rgb(181, 165, 216)", "Finished bar must be #b5a5d8");
+    assert.equal(themeCheck.subbarBg, "rgb(51, 37, 92)", "Subbar must be #33255c");
+    assert.equal(themeCheck.chartBg, "rgb(33, 22, 61)", "Chart past half must be #21163d");
+    assert.equal(themeCheck.bottomBg, "rgb(33, 22, 61)", "Bottom panel must be #21163d");
+    assert.equal(themeCheck.futureBg, "rgb(26, 17, 48)", "Future tint must be #1a1130");
+    assert.match(themeCheck.kpiFont, /DotGothic16/);
+    assert.match(themeCheck.nowFont, /DotGothic16/);
+    assert.match(themeCheck.rowTitleFont, /Plus Jakarta Sans/);
+    assert.match(themeCheck.rowBtnFont, /Plus Jakarta Sans/);
 
     // 2. Decorative window icons hidden from assistive tech (never dead buttons)
     assert.equal(await page.locator(".mock-win-btns").getAttribute("aria-hidden"), "true");
@@ -411,27 +467,39 @@ test("B2 final-mock Gantt: demo 10 rows, ?project= fetch, KPI filters (dim by co
     assert.equal((await gantt.getByTestId("fg-kpi-planned").locator(".fg-kpi-num").innerText()).trim(), "3");
     assert.equal((await gantt.getByTestId("fg-kpi-finished").locator(".fg-kpi-num").innerText()).trim(), "1");
 
-    // 4. Demo shows the 10 rows and never leaks lane ids / agent ids
+    // 4. Item 5: exact row order (finished; moving + planned deps; waiting owner + planned deps; ready to try; frozen; remaining planned)
     const rows = gantt.getByTestId("fg-row");
     assert.equal(await rows.count(), 10, "demo fixture renders 10 rows");
+    const rowKeys = await rows.evaluateAll(els => els.map(e => e.getAttribute("data-feature")));
+    assert.equal(new Set(rowKeys).size, rowKeys.length, "each row appears once");
+    assert.deepEqual(rowKeys, [
+      "work:w-rail-group",
+      "work:w-layout",
+      "proposal:vibesquad:ui:prop-compact",
+      "next:ui:u-contrast",
+      "work:w-crash",
+      "next:rel:u-beta2",
+      "work:w-sprites",
+      "work:w-approve",
+      "work:w-verify-1440",
+      "work:w-team-actions",
+    ]);
     const chartText = await gantt.getByTestId("fg-chart-scroll").innerText();
-    assert.match(chartText, /Project rail folder grouping/);
-    assert.match(chartText, /Build page layout and station strip/);
-    assert.match(chartText, /Station icon contrast pass/);
-    assert.match(chartText, /Compact Timeline Feature Cards/);
-    assert.match(chartText, /Fix the drawer crash/);
-    assert.match(chartText, /Approve beta release channel/);
-    assert.match(chartText, /Version 0\.4\.1 beta 2/);
-    assert.match(chartText, /Verify card density at 1440px/);
-    assert.match(chartText, /Neon-noir sprites/);
-    assert.match(chartText, /Team actions/);
     assert.doesNotMatch(chartText, /rn-layout-rev|rn-crash-1|rn-frozen/);
+
+    // 4b. Item 6: demo moving rows are all under their fixture medians, so no Working pill; Frozen pill stays
+    assert.equal(await gantt.locator(".fg-pill:not([data-tone='frozen'])").count(), 0, "no Working pill when below median");
+    assert.equal(await gantt.locator('.fg-pill[data-tone="frozen"]').count(), 1, "Frozen pill stays");
+
+    // 4c. Item 7: all bar labels sit right of their bar, carry title, and do not overlap bars, edges, or viewport right edge
+    const labelCheck1920 = await checkLabelsAndOverlap(page);
+    assert.deepEqual(labelCheck1920, [], `1920px label overlap issues: ${JSON.stringify(labelCheck1920)}`);
 
     // 5. SVG dependency lines drawn for recorded dependencies
     const depPaths = gantt.locator('[data-testid="fg-deps-svg"] path');
     assert.ok((await depPaths.count()) >= 3, `expected >= 3 recorded dep lines, got ${await depPaths.count()}`);
 
-    // 6. Select a row with keyboard & verify inspector + Open feature inline detail
+    // 6. Select a row with keyboard & verify inspector + Item 8 (no Open agent button for moving row) + Open feature inline detail
     const layoutRow = gantt.locator('[data-feature="work:w-layout"]');
     await layoutRow.focus();
     await page.keyboard.press("Enter");
@@ -439,8 +507,20 @@ test("B2 final-mock Gantt: demo 10 rows, ?project= fetch, KPI filters (dim by co
     const selectedPanel = gantt.getByTestId("fg-selected");
     assert.match(await selectedPanel.innerText(), /Build page layout and station strip/);
     assert.match(await selectedPanel.innerText(), /Station icon contrast pass/);
+    assert.equal(await selectedPanel.getByRole("button", { name: "Open agent" }).count(), 0, "moving row must not show Open agent");
+    assert.equal(await selectedPanel.getByRole("button", { name: "Open feature" }).count(), 1, "moving row shows Open feature");
 
-    // Before taking the screenshot, keep layoutRow selected (matches p02-1920.png!)
+    // Verify waiting, ready-to-try, and frozen rows keep their action buttons
+    await gantt.locator('[data-feature="work:w-approve"]').click();
+    assert.equal(await selectedPanel.getByRole("button", { name: "Go to Decide" }).count(), 1);
+    await gantt.locator('[data-feature="work:w-verify-1440"]').click();
+    assert.equal(await selectedPanel.getByRole("button", { name: "Try it" }).count(), 1);
+    await gantt.locator('[data-feature="work:w-team-actions"]').click();
+    assert.equal(await selectedPanel.getByRole("button", { name: "Ask what happened" }).count(), 1);
+
+    // Re-select layoutRow cleanly for the screenshot (matches p02-1920.png!)
+    await layoutRow.click();
+    await layoutRow.focus();
     // Verify ArrowDown moves focus
     await page.keyboard.press("ArrowDown");
     const focusedFeature = await page.evaluate(() => document.activeElement?.getAttribute("data-feature"));
@@ -492,17 +572,165 @@ test("B2 final-mock Gantt: demo 10 rows, ?project= fetch, KPI filters (dim by co
   }
 });
 
-test("B2 final-mock Gantt: Unpark calls inbox triage and 1440x900 screenshot", { skip, timeout: 90_000 }, async t => {
+async function checkLabelsAndOverlap(page) {
+  return await page.evaluate(() => {
+    const issues = [];
+    const scroll = document.querySelector(".fg-chart-scroll");
+    if (!scroll) return ["missing .fg-chart-scroll"];
+    const sRect = scroll.getBoundingClientRect();
+    const docRight = document.documentElement.clientWidth;
+
+    const labels = [...document.querySelectorAll(".fg-bar-label")];
+    const bars = [...document.querySelectorAll(".fg-bar-solid, .fg-bar-stub, .fg-bar-dashed")];
+
+    for (const label of labels) {
+      if (label.getAttribute("data-align") === "left") {
+        issues.push(`label placed left: ${label.textContent}`);
+      }
+      if (!label.getAttribute("title")) {
+        issues.push(`label missing title: ${label.textContent}`);
+      }
+      const r = label.getBoundingClientRect();
+      if (r.right > sRect.right + 1 || r.right > docRight + 1) {
+        issues.push(`label overflows right edge: ${label.textContent} (${Math.round(r.right)} > ${Math.round(Math.min(sRect.right, docRight))})`);
+      }
+      for (const bar of bars) {
+        if (bar.closest(".fg-row") === label.closest(".fg-row")) {
+          const b = bar.getBoundingClientRect();
+          if (r.left < b.right - 1 && r.right > b.left + 1 && r.top < b.bottom - 1 && r.bottom > b.top + 1) {
+            issues.push(`label overlaps own bar: ${label.textContent}`);
+          }
+        }
+      }
+    }
+
+    // Check vertical/horizontal SVG segments inside label boxes
+    const cRect = document.querySelector(".fg-chart-inner")?.getBoundingClientRect();
+    const paths = [...document.querySelectorAll('[data-testid="fg-deps-svg"] path')];
+    if (cRect && paths.length) {
+      for (const p of paths) {
+        const nums = (p.getAttribute("d") || "").match(/-?[\d.]+/g)?.map(Number) ?? [];
+        for (let i = 0; i + 3 < nums.length; i += 2) {
+          const x1 = cRect.left + nums[i], y1 = cRect.top + nums[i + 1];
+          const x2 = cRect.left + nums[i + 2], y2 = cRect.top + nums[i + 3];
+          const sx1 = Math.min(x1, x2), sx2 = Math.max(x1, x2);
+          const sy1 = Math.min(y1, y2), sy2 = Math.max(y1, y2);
+          for (const label of labels) {
+            const r = label.getBoundingClientRect();
+            const hitX = sx2 > r.left + 1 && sx1 < r.right - 1;
+            const hitY = sy2 > r.top + 1 && sy1 < r.bottom - 1;
+            if (hitX && hitY) {
+              issues.push(`label overlaps dep line: "${label.textContent}" (${Math.round(r.left)}..${Math.round(r.right)}, ${Math.round(r.top)}..${Math.round(r.bottom)}) vs seg (${Math.round(sx1)}..${Math.round(sx2)}, ${Math.round(sy1)}..${Math.round(sy2)})`);
+            }
+          }
+        }
+      }
+    }
+    return issues;
+  });
+}
+
+test("B2 final-mock Gantt: Unpark calls inbox triage and 1440x900 label check & screenshot", { skip, timeout: 90_000 }, async t => {
   const demo = makeDemoFixture();
   const shot1440 = SHOTS ? path.join(SHOTS, "gantt-1440.png") : "";
   await openFixturePage(t, demo, { width: 1440, height: 900, shot: shot1440 }, async ({ page, triageBodies }) => {
     const gantt = page.getByTestId("feature-gantt");
+    const labelCheck1440 = await checkLabelsAndOverlap(page);
+    assert.deepEqual(labelCheck1440, [], `1440px label overlap issues: ${JSON.stringify(labelCheck1440)}`);
     await gantt.getByTestId("fg-ideas").getByRole("button", { name: "Unpark" }).click();
     await page.waitForTimeout(200);
     assert.equal(triageBodies.length, 1);
     assert.equal(triageBodies[0].action, "update");
     assert.equal(triageBodies[0].cardId, "i4");
     assert.equal(triageBodies[0].patch?.status, "accepted");
+  });
+});
+
+test("B2 final-mock Gantt: Working pill shows ONLY when elapsed > median (never when <= median or no median)", { skip, timeout: 90_000 }, async t => {
+  const lab = (lane, role, extra = {}) => ({ team: "vibesquad", lane, role, ...extra });
+  const historyUnits = [];
+  for (let i = 0; i < 6; i++) {
+    historyUnits.push({
+      unit: `h-short-${i}`,
+      feature: `Past short ${i}`,
+      kind: "short-kind",
+      writerStartAt: DEMO_NOW - (i + 3) * 24 * HR,
+      lastEventAt: DEMO_NOW - (i + 3) * 24 * HR + 40 * MIN,
+      landedAt: DEMO_NOW - (i + 3) * 24 * HR + 40 * MIN,
+      landedSha: `s${i}`,
+    });
+  }
+  const fixture = {
+    teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "ui", name: "UI" }] }],
+    agents: [
+      { cwd: "/workspace/project", id: "rn-overlord", provider: "gemini", title: "Overlord", status: "idle", labels: lab("hub", "lead") },
+      { cwd: "/workspace/project", id: "rn-long", provider: "claude", title: "Long", status: "running", updatedAt: iso(DEMO_NOW - MIN), labels: lab("ui", "worker") },
+      { cwd: "/workspace/project", id: "rn-ok", provider: "claude", title: "Ok", status: "running", updatedAt: iso(DEMO_NOW - MIN), labels: lab("ui", "worker") },
+      { cwd: "/workspace/project", id: "rn-nomed", provider: "claude", title: "NoMed", status: "running", updatedAt: iso(DEMO_NOW - MIN), labels: lab("ui", "worker") },
+      { cwd: "/workspace/project", id: "rn-err", provider: "claude", title: "Err", status: "error", updatedAt: iso(DEMO_NOW - 25 * MIN), lastActivityAt: iso(DEMO_NOW - 25 * MIN), labels: lab("ui", "worker") },
+    ],
+    work: [
+      { workId: "w-long", project: "vibesquad", lane: "ui", state: "active", kind: "short-kind", nextAction: "Over median task", dispatch: { attempts: [{ agentId: "rn-long", ts: iso(DEMO_NOW - 94 * MIN) }] } },
+      { workId: "w-ok", project: "vibesquad", lane: "ui", state: "active", kind: "short-kind", nextAction: "Under median task", dispatch: { attempts: [{ agentId: "rn-ok", ts: iso(DEMO_NOW - 35 * MIN) }] } },
+      { workId: "w-nomed", project: "vibesquad", lane: "ui", state: "active", kind: "rare-kind", nextAction: "No median task", dispatch: { attempts: [{ agentId: "rn-nomed", ts: iso(DEMO_NOW - 120 * MIN) }] } },
+      { workId: "w-err", project: "vibesquad", lane: "ui", state: "blocked", kind: "rare-kind", nextAction: "Frozen task", dispatch: { attempts: [{ agentId: "rn-err", ts: iso(DEMO_NOW - 60 * MIN) }] }, updatedAt: iso(DEMO_NOW - 25 * MIN) },
+    ],
+    laneNext: {},
+    promises: [],
+    proposals: [],
+    hits: [],
+    inbox: [],
+    history: { generatedAt: DEMO_NOW, units: historyUnits },
+  };
+
+  await openFixturePage(t, fixture, { width: 1440, height: 900 }, async ({ page }) => {
+    const gantt = page.getByTestId("feature-gantt");
+    assert.equal(await gantt.locator('[data-feature="work:w-long"] .fg-pill').innerText(), "Working 1h 34m");
+    assert.equal(await gantt.locator('[data-feature="work:w-ok"] .fg-pill').count(), 0);
+    assert.equal(await gantt.locator('[data-feature="work:w-nomed"] .fg-pill').count(), 0);
+    assert.match(await gantt.locator('[data-feature="work:w-err"] .fg-pill[data-tone="frozen"]').innerText(), /Frozen 25 min/);
+  });
+});
+
+test("B2 final-mock Gantt: real status-live-1222.json renders cleanly without overflow", { skip: skip || !fs.existsSync(REAL_STATUS_PATH), timeout: 90_000 }, async t => {
+  const realStatus = JSON.parse(fs.readFileSync(REAL_STATUS_PATH, "utf8"));
+  const laneIds = [...new Set([
+    "hub",
+    ...(realStatus.work ?? []).map(w => w.lane).filter(Boolean),
+    ...(realStatus.promises ?? []).map(p => p.lane).filter(Boolean),
+    ...Object.keys(realStatus.laneNext ?? {}).map(k => k.split("/")[1]).filter(Boolean),
+  ])];
+  const fixture = {
+    teams: [{ id: "vibesquad", name: "VibeSquad", lanes: laneIds.map(id => ({ id, name: id, hub: id === "hub" })) }],
+    agents: [{ cwd: "/workspace/project", id: "rn-overlord", provider: "gemini", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } }],
+    work: realStatus.work ?? [],
+    laneNext: realStatus.laneNext ?? {},
+    promises: realStatus.promises ?? [],
+    proposals: [],
+    hits: [],
+    inbox: [],
+    history: realStatus.history ?? null,
+  };
+  const shot = SHOTS ? path.join(SHOTS, "gantt-real-1920.png") : "";
+  await openFixturePage(t, fixture, { width: 1920, height: 1040, freezeNow: false, shot }, async ({ page }) => {
+    const gantt = page.getByTestId("feature-gantt");
+    const rowCount = await gantt.getByTestId("fg-row").count();
+    assert.ok(rowCount >= 10, `expected real data rows, got ${rowCount}`);
+    const overflow = await page.evaluate(() => {
+      const scroll = document.querySelector(".fg-chart-scroll");
+      const finishedStubs = [...document.querySelectorAll('.fg-bar-stub[data-cat="finished"]')].map(el => getComputedStyle(el).backgroundImage);
+      return {
+        docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        chartOverflowX: scroll ? scroll.scrollWidth > scroll.clientWidth + 1 : false,
+        finishedStubs,
+      };
+    });
+    assert.equal(overflow.docOverflow, false, "no horizontal page overflow on real data");
+    assert.equal(overflow.chartOverflowX, false, "no horizontal chart overflow on real data");
+    assert.ok(overflow.finishedStubs.length >= 2, "real data finished promises render stub bars");
+    assert.ok(overflow.finishedStubs.every(bg => bg !== "none"), `finished stub bars must be visible, got ${JSON.stringify(overflow.finishedStubs)}`);
+    const labelCheck = await checkLabelsAndOverlap(page);
+    assert.deepEqual(labelCheck, [], `real data label overlap issues: ${JSON.stringify(labelCheck)}`);
   });
 });
 
@@ -529,12 +757,28 @@ test("B2 final-mock Gantt: empty state shows quiet message and 0 dep lines", { s
   });
 });
 
-test("B2 final-mock Gantt: skin switch off keeps today's FeatureTimelineView unchanged", { skip, timeout: 90_000 }, async t => {
+test("B2 final-mock Gantt: skin switch off sends exact /scheduler/status without ?project=, flipping on adds ?project=", { skip, timeout: 90_000 }, async t => {
   const demo = makeDemoFixture();
   const shot = SHOTS ? path.join(SHOTS, "gantt-switch-off.png") : "";
-  await openFixturePage(t, demo, { skin: false, width: 1920, height: 1040, shot }, async ({ page }) => {
+  await openFixturePage(t, demo, { skin: false, width: 1920, height: 1040, shot: "" }, async ({ page, statusUrls }) => {
     assert.equal(await page.getByTestId("feature-gantt").count(), 0);
     await page.getByTestId("feature-timeline").waitFor();
     assert.ok(await page.getByTestId("fx-tile-now").isVisible());
+    assert.ok(statusUrls.length >= 1, "expected scheduler status request");
+    assert.ok(statusUrls.every(u => !new URL(u).search), `skin off must not send query params, got ${JSON.stringify(statusUrls)}`);
+    if (shot) {
+      fs.mkdirSync(path.dirname(shot), { recursive: true });
+      await page.screenshot({ path: shot });
+    }
+
+    // Flip skin switch on live and verify refetch includes ?project=vibesquad
+    await page.evaluate(() => {
+      localStorage.setItem("vs.skin", "final-mock");
+      document.documentElement.dataset.skin = "final-mock";
+      window.dispatchEvent(new CustomEvent("vs:skin-changed", { detail: { on: true } }));
+    });
+    await page.getByTestId("feature-gantt").waitFor();
+    await page.waitForTimeout(300);
+    assert.ok(statusUrls.some(u => new URL(u).search === "?project=vibesquad"), `expected ?project=vibesquad after live flip, got ${JSON.stringify(statusUrls)}`);
   });
 });

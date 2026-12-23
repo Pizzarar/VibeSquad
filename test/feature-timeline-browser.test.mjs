@@ -40,7 +40,7 @@ async function visit(t, { link = "connected", sched = "up", width = 1440, height
         ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
         ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad", ...extraTeams.map(x => x.id)] } })],
         ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
-        [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => sched === "down" ? r.fulfill({ status: 500, json: { error: "x" } }) : r.fulfill({ json: status })],
+        ["**/__vibesquad/scheduler/status", r => sched === "down" ? r.fulfill({ status: 500, json: { error: "x" } }) : r.fulfill({ json: status })],
         [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
         [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [
           { id: "i1", status: "accepted", text: "a", laneId: "desk", ts: NOW }, { id: "i2", status: "accepted", text: "b", laneId: "desk", ts: NOW },

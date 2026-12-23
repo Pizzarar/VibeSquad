@@ -31,7 +31,47 @@
   src: url("/fonts/dotgothic16-latin.woff2") format("woff2");
 }
 
-:root[data-skin="final-mock"] {
+/* Restore B0 Midnight Mall dark tokens under final-mock even when boring.css (html[data-vibe="boring"][data-theme="dark"]) is active. */
+:root[data-skin="final-mock"],
+html[data-vibe="boring"][data-skin="final-mock"],
+html[data-vibe="boring"][data-theme="dark"][data-skin="final-mock"] {
+  --bg: #140c26;
+  --navy: #140c26;
+  --well: #07040f;
+  --panel: #21163d;
+  --panel-hi: #33255c;
+  --panel-alt: #33255c;
+  --bg-elev: var(--panel);
+  --bg-card: var(--panel);
+  --bg-hover: var(--panel-hi);
+  --surface-0: var(--bg);
+  --surface-1: var(--panel);
+  --surface-2: var(--panel-hi);
+  --surface-3: var(--panel-hi);
+  --line: #54428a;
+  --border: var(--line);
+  --border-strong: var(--line);
+  --marble: #d9cde9;
+  --cyan: #4fd6cf;
+  --cyan-dim: #4fd6cf26;
+  --cyan-fill: #4fd6cf;
+  --accent: var(--cyan);
+  --violet: #9b72e8;
+  --violet-dim: #9b72e826;
+  --hot-pink: #ff68a8;
+  --amber: #ffc46c;
+  --emerald: #79dfa8;
+  --text: #f7f0ff;
+  --text-1: var(--text);
+  --muted: #b5a5d8;
+  --text-2: var(--muted);
+  --text-dim: var(--muted);
+  --text-muted: var(--muted);
+  --tb-1: #9b72e8;
+  --tb-2: #ff68a8;
+  --tb-3: #f1c2a2;
+  --on-pastel: #07040f;
+  --on-cyan-fill: #140c26;
   --bg-future: #1a1130;
   --planned: #b896f5;
   --edge-dim: #7d68b8;
@@ -59,7 +99,40 @@
   --mock-win-close-img: url("/ui/shell-v2/mock/win-btn-close-dark.png");
 }
 
-:root[data-skin="final-mock"][data-theme="light"] {
+:root[data-skin="final-mock"][data-theme="light"],
+html[data-vibe="boring"][data-theme="light"][data-skin="final-mock"] {
+  --bg: #e0d1dc;
+  --navy: #e0d1dc;
+  --well: #dccbd7;
+  --panel: #ebe0e8;
+  --panel-hi: #d6c2d0;
+  --panel-alt: #d6c2d0;
+  --bg-elev: var(--panel);
+  --bg-card: var(--panel);
+  --bg-hover: var(--panel-hi);
+  --surface-0: var(--bg);
+  --surface-1: var(--panel);
+  --surface-2: var(--panel-hi);
+  --surface-3: var(--panel-hi);
+  --line: #b092a7;
+  --border: var(--line);
+  --border-strong: var(--line);
+  --marble: #fffdfa;
+  --cyan: #3fa3a6;
+  --violet: #9a7fe0;
+  --hot-pink: #d63f88;
+  --amber: #f7bf5c;
+  --emerald: #2e9462;
+  --text: #2b1840;
+  --text-1: var(--text);
+  --muted: #574268;
+  --text-2: var(--muted);
+  --text-dim: var(--muted);
+  --text-muted: var(--muted);
+  --tb-1: #9a7fe0;
+  --tb-2: #ef8fbd;
+  --tb-3: #f6cdb2;
+  --on-pastel: #2b1840;
   --bg-future: color-mix(in srgb, var(--panel-hi) 45%, var(--bg));
   --planned: var(--violet-t);
   --edge-dim: #886b86;

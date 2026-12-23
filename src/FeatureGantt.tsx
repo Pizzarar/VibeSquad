@@ -27,7 +27,6 @@ export type GanttCategory = "moving" | "frozen" | "waiting" | "planned" | "finis
 export const GANTT_NOW_PCT = 46;
 export const GANTT_HOUR_PCT = 12.8;
 const PAST_SPAN_HOURS = GANTT_NOW_PCT / GANTT_HOUR_PCT;
-const LONG_RUNNING_MS = 30 * 60_000;
 const STUB_WIDTH_PCT = 6;
 const MAX_MASCOTS = 3;
 
@@ -253,21 +252,44 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
     });
   }
 
-  // Place planned dependents directly below their first visible blocker so elbow connectors stay short and legible.
+  // Place planned dependents directly below their blocker in the required order:
+  // finished; moving (each followed by its planned dependents); waiting on owner (each followed by its planned dependents);
+  // ready to try; frozen; remaining planned. Stable inside each group. A row appears once.
+  const finishedGroup = out.filter(r => r.category === "finished");
+  const movingGroup = out.filter(r => r.category === "moving");
+  const waitingOwnerGroup = out.filter(r => r.category === "waiting" && !r.isReadyToTry);
+  const readyToTryGroup = out.filter(r => r.category === "waiting" && r.isReadyToTry);
+  const frozenGroup = out.filter(r => r.category === "frozen");
+
   const placed = new Set<string>();
   const ordered: GanttRow[] = [];
-  for (const r of out) {
-    ordered.push(r);
-    for (const childKey of r.holdsUp) {
-      if (plannedMap.has(childKey) && !placed.has(childKey)) {
-        ordered.push(plannedMap.get(childKey)!);
-        placed.add(childKey);
+  const pushOnce = (row: GanttRow) => {
+    if (placed.has(row.key)) return;
+    placed.add(row.key);
+    ordered.push(row);
+  };
+  const pushPlannedDependents = (parent: GanttRow) => {
+    for (const childKey of parent.holdsUp) {
+      const child = plannedMap.get(childKey);
+      if (child && !placed.has(childKey)) {
+        pushOnce(child);
+        pushPlannedDependents(child);
       }
     }
+  };
+
+  for (const r of finishedGroup) pushOnce(r);
+  for (const r of movingGroup) {
+    pushOnce(r);
+    pushPlannedDependents(r);
   }
-  for (const [k, pr] of plannedMap.entries()) {
-    if (!placed.has(k)) ordered.push(pr);
+  for (const r of waitingOwnerGroup) {
+    pushOnce(r);
+    pushPlannedDependents(r);
   }
+  for (const r of readyToTryGroup) pushOnce(r);
+  for (const r of frozenGroup) pushOnce(r);
+  for (const pr of plannedMap.values()) pushOnce(pr);
   return ordered;
 }
 
@@ -458,7 +480,6 @@ export function FeatureGantt({
   onAskOverlord,
   onOpenDecide,
   onOpenTry,
-  onOpenAgent,
   problems,
   onRetry,
 }: FeatureGanttProps) {
@@ -542,10 +563,8 @@ export function FeatureGantt({
           const y1 = pRect.top - cRect.top + pRect.height / 2;
           const x1 = pBarRect.right - cRect.left;
           const active = selectedKey === parentKey || selectedKey === child.key;
-          const elbowX = x2 > x1 + 36 ? Math.max(x1 + 10, x2 - 22) : x1 + 10;
-          const d = x2 >= elbowX
-            ? `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y2.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`
-            : `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y2.toFixed(1)} L ${Math.max(0, x2).toFixed(1)} ${y2.toFixed(1)}`;
+          const elbowX = x1 + 8;
+          const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y2.toFixed(1)} L ${Math.max(0, x2).toFixed(1)} ${y2.toFixed(1)}`;
           nextEdges.push({ key: `${parentKey}->${child.key}`, d, active });
         }
       }
@@ -634,9 +653,6 @@ export function FeatureGantt({
     }
     if (row.category === "planned" && row.awaitingOwnerOk && onOpenDecide) {
       return <button type="button" className="mock-b1" onClick={onOpenDecide}>Go to Decide</button>;
-    }
-    if (row.category === "moving" && row.agentIds.length > 0 && onOpenAgent) {
-      return <button type="button" className="mock-b2" onClick={() => onOpenAgent(row.agentIds[0])}>Open agent</button>;
     }
     return null;
   };
@@ -769,7 +785,10 @@ export function FeatureGantt({
               const bar = barsByKey.get(row.key)!;
               const isSelected = selectedKey === row.key;
               const isDim = filter !== null && row.category !== filter;
-              const showWorkingPill = row.category === "moving" && row.startedAt !== null && now - row.startedAt >= LONG_RUNNING_MS;
+              const showWorkingPill = row.category === "moving"
+                && row.startedAt !== null
+                && row.estimate.medianMs !== null
+                && now - row.startedAt > row.estimate.medianMs;
               const showFrozenPill = row.category === "frozen" && row.frozenMs !== null;
               const badges = row.agentBadges.slice(0, MAX_MASCOTS);
               const extraBadges = Math.max(0, row.agentBadges.length - MAX_MASCOTS);
@@ -867,15 +886,14 @@ export function FeatureGantt({
                     )}
 
                     {bar.dashedLabel && bar.dashedLabelLeftPct !== null && (() => {
-                      const flipLeft = bar.dashedLeftPct !== null && bar.dashedWidthPct !== null
-                        && bar.dashedLeftPct + bar.dashedWidthPct >= 82 && bar.dashedLabel.length > 12;
-                      const labelLeft = flipLeft ? bar.dashedLeftPct! : bar.dashedLabelLeftPct;
+                      const hasOutgoingEdge = row.holdsUp.some(k => rowByKey.has(k));
                       return (
                         <span
                           className="fg-bar-label"
                           data-muted={bar.dashedLabelMuted || undefined}
-                          data-align={flipLeft ? "left" : undefined}
-                          style={{ left: `${labelLeft}%` }}
+                          data-has-edge={hasOutgoingEdge || undefined}
+                          style={{ left: `${bar.dashedLabelLeftPct}%` }}
+                          title={bar.dashedLabel}
                         >
                           {bar.dashedLabel}
                         </span>
