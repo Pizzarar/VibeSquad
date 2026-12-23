@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import { buildFeatureTimeline, featureName } from "./featureTimelineLogic";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import {
@@ -24,7 +24,8 @@ import {
 } from "./usageHelpers";
 import "./usageMock.css";
 
-const BAR_SEGMENTS = 28;
+const BAR_SEGMENTS = 25;
+const SCHEDULER_CAPS_PATH = "/__vibesquad/scheduler/caps";
 const MAX_FEATURE_ROWS = 8;
 
 const WINDOW_DISPLAY: Record<string, string> = {
@@ -329,10 +330,12 @@ function useSchedulerStatusForUsage(): SchedulerStatus | null {
   return status;
 }
 
-function SegmentedBar({ leftPct, tone, label, valueText }: { leftPct: number; tone: "low" | "warn" | "ok"; label: string; valueText: string }) {
-  const clamped = Math.max(0, Math.min(100, leftPct));
-  const rawFilled = Math.round((clamped / 100) * BAR_SEGMENTS);
-  const filled = clamped > 0 ? Math.max(1, rawFilled) : 0;
+/** Fills by what is used, as in the mock; the big number beside it says what is left. */
+function SegmentedBar({ usedPct, tone, label, valueText }: { usedPct: number; tone: "low" | "warn" | "ok"; label: string; valueText: string }) {
+  const clamped = Math.max(0, Math.min(100, usedPct));
+  const rounded = Math.round((clamped / 100) * BAR_SEGMENTS);
+  // Any use shows at least one block, and only a fully used limit fills them all.
+  const filled = clamped <= 0 ? 0 : clamped >= 100 ? BAR_SEGMENTS : Math.max(1, Math.min(BAR_SEGMENTS - 1, rounded));
   return (
     <div
       className={`usage-mock-segbar is-${tone}`}
@@ -350,8 +353,264 @@ function SegmentedBar({ leftPct, tone, label, valueText }: { leftPct: number; to
   );
 }
 
-function CostBarsSection({ title, totalUsd, rows, emptyText, testId }: {
+const usedText = (leftPct: number) => `${Math.round(100 - leftPct)}% used`;
+
+type CapLimit = Record<string, unknown>;
+type CapReading = { limit: CapLimit; capUsd: number | null; spentUsd: number | null };
+
+/** Exact amount for a cap: usdText rounds to whole dollars from $100 up, which would misstate what gets saved. */
+function exactUsd(n: number): string {
+  return `$${n.toLocaleString("en-US", { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 6 })}`;
+}
+
+/** "600", "$1,200.50" -> a positive number; anything else is null. */
+function parseCapUsd(text: string): number | null {
+  const t = text.trim();
+  if (!/^\$?(\d{1,3}(,\d{3})+|\d+)(\.\d{1,2})?$/.test(t)) return null;
+  const n = Number(t.replace(/[$,]/g, ""));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** The limits in a project's spendingLimit other than dollars, in words. */
+function otherLimitsText(limit: CapLimit): string {
+  const units: Record<string, string> = { maxTokens: "tokens", maxUnits: "units of work", maxMinutes: "minutes" };
+  return Object.entries(limit)
+    .filter(([k, v]) => k !== "maxUsd" && v !== null && v !== undefined)
+    .map(([k, v]) => {
+      if (typeof v === "number" && units[k]) return `${v.toLocaleString("en-US")} ${units[k]}`;
+      return k === "maxTier" ? `${v} model tier at most` : `${k} ${v}`;
+    })
+    .join(", ");
+}
+
+const limitKey = (limit: CapLimit) => JSON.stringify(Object.entries(limit).sort(([a], [b]) => a.localeCompare(b)));
+const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/\.+$/, "");
+
+async function errorText(res: Response): Promise<string> {
+  const body = await res.json().catch(() => null) as { error?: unknown } | null;
+  return typeof body?.error === "string" && body.error ? body.error : `the server answered ${res.status}`;
+}
+
+/** The project's whole limit as saved right now. Throws rather than guess: a wrong read would drop the other limits on save. */
+async function readProjectCap(projectId: string): Promise<CapReading> {
+  const res = await fetch(`${SCHEDULER_STATUS_PATH}?${new URLSearchParams({ project: projectId })}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(await errorText(res));
+  const entry = parseSchedulerStatus(await res.json())?.projects[projectId.toLowerCase()];
+  if (!entry) throw new Error("the server sent no limits for this project");
+  const raw: unknown = entry.spendingLimit ?? {};
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new Error("the saved limit could not be read");
+  const limit = raw as CapLimit;
+  const spent = (entry as { spend?: { usd?: unknown } }).spend?.usd;
+  return {
+    limit,
+    capUsd: typeof limit.maxUsd === "number" ? limit.maxUsd : null,
+    spentUsd: typeof spent === "number" && Number.isFinite(spent) ? spent : null,
+  };
+}
+
+const capText = (capUsd: number | null) => (capUsd === null ? "no dollar cap" : exactUsd(capUsd));
+
+/** A dollar amount to save, or null to remove the dollar cap. */
+type CapReview = { target: number | null; key: string };
+
+/**
+ * Set, change or remove one project's dollar cap. Nothing is sent until the second, explicit button. The caps route
+ * replaces the whole limit, so the save re-reads it first, carries every other field over, and stops if it changed.
+ */
+function CapPanel({ projectId, projectName, onClose }: { projectId: string; projectName: string; onClose: () => void }) {
+  const titleId = useId();
+  const inputId = useId();
+  const [reading, setReading] = useState<CapReading | null>(null);
+  const [draft, setDraft] = useState("");
+  const [review, setReview] = useState<CapReview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState<string | null>(null);
+  const pending = useRef(false);
+  const alive = useRef(true);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const backRef = useRef<HTMLButtonElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  const load = async () => {
+    setError(null);
+    try {
+      const next = await readProjectCap(projectId);
+      if (alive.current) setReading(next);
+    } catch (e) {
+      if (alive.current) setError(`Could not read the current cap: ${messageOf(e)}.`);
+    }
+  };
+  useEffect(() => {
+    alive.current = true;
+    closeRef.current?.focus();
+    void load();
+    return () => { alive.current = false; };
+    // The panel is keyed by project, so one load per mount is enough.
+  }, []);
+  const ready = reading !== null;
+  useEffect(() => { if (review) backRef.current?.focus(); else if (ready) inputRef.current?.focus(); }, [review, ready]);
+
+  const startReview = (target: number | null) => {
+    setError(null);
+    setSaved(null);
+    setReview({ target, key: globalThis.crypto?.randomUUID?.() ?? `cap-${Date.now()}-${Math.random().toString(36).slice(2)}` });
+  };
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const target = parseCapUsd(draft);
+    if (target === null) { setSaved(null); setError("Enter a dollar amount above zero, such as 250."); return; }
+    if (target === reading?.capUsd) { setSaved(null); setError(`The cap is already ${exactUsd(target)}.`); return; }
+    startReview(target);
+  };
+
+  const confirm = async () => {
+    if (pending.current || !review || !reading) return;
+    pending.current = true;
+    setBusy(true);
+    setError(null);
+    const { target, key } = review;
+    let sent = false;
+    try {
+      let fresh: CapReading;
+      try {
+        fresh = await readProjectCap(projectId);
+      } catch (e) {
+        if (alive.current) setError(`Nothing was changed. Could not re-check the current cap: ${messageOf(e)}.`);
+        return;
+      }
+      if (!alive.current) return; // closed before anything was sent
+      if (limitKey(fresh.limit) !== limitKey(reading.limit)) {
+        setReading(fresh);
+        setReview(null);
+        setError(`Nothing was changed. The limits were edited somewhere else and the cap is now ${capText(fresh.capUsd)}. Check it and try again.`);
+        return;
+      }
+      const { maxUsd: _old, ...rest } = fresh.limit;
+      const next: CapLimit = target === null ? rest : { ...rest, maxUsd: target };
+      let failure: string | null = null;
+      sent = true;
+      try {
+        const res = await fetch(SCHEDULER_CAPS_PATH, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ project: projectId, spendingLimit: Object.keys(next).length ? next : null, idempotencyKey: key }),
+        });
+        if (!res.ok) failure = await errorText(res);
+      } catch (e) {
+        failure = messageOf(e);
+      }
+      // Either way, say what is saved now rather than what was asked for.
+      const after = await readProjectCap(projectId).catch(() => null);
+      if (!alive.current) return;
+      if (after) setReading(after);
+      const landed = after !== null && limitKey(after.limit) === limitKey(next);
+      if (landed || (!failure && !after)) {
+        setDraft("");
+        setReview(null);
+        setSaved(target === null ? `The dollar cap on ${projectName} is removed.` : `${projectName} is now capped at ${exactUsd(target)}.`);
+        if (failure) setError(`It was saved, but the server also reported a problem: ${failure}.`);
+      } else if (!after) {
+        setError(`Could not confirm whether the cap was saved: ${failure}. Close this and open it again to check.`);
+      } else {
+        setError(`The cap was not saved: ${failure ?? "the server did not keep the change"}. It is still ${capText(after.capUsd)}.`);
+        if (limitKey(after.limit) !== limitKey(reading.limit)) setReview(null);
+      }
+    } finally {
+      pending.current = false;
+      if (alive.current) setBusy(false);
+      if (sent) window.dispatchEvent(new Event(SCHEDULER_CHANGED_EVENT));
+    }
+  };
+
+  const others = reading ? otherLimitsText(reading.limit) : "";
+  const stopsNow = review?.target != null && reading?.spentUsd != null && review.target <= reading.spentUsd;
+
+  return (
+    <section
+      className="usage-mock-cap"
+      aria-labelledby={titleId}
+      aria-busy={busy || (!reading && !error)}
+      data-testid="usage-mock-cap"
+      onKeyDown={(e) => { if (e.key === "Escape" && !busy) { e.stopPropagation(); onClose(); } }}
+    >
+      <div className="usage-mock-cap-head">
+        <h2 id={titleId} className="mock-px usage-mock-sec-title">Spending cap for {projectName}</h2>
+        <button ref={closeRef} type="button" className="mock-t usage-mock-cap-close" data-testid="usage-mock-cap-close" disabled={busy} onClick={onClose}>Close</button>
+      </div>
+      {reading ? (
+        <p className="usage-mock-cap-line" data-testid="usage-mock-cap-current">
+          <strong>{reading.capUsd === null ? "No dollar cap is set on this project." : `Current cap: ${exactUsd(reading.capUsd)}.`}</strong>
+          {reading.spentUsd !== null ? ` Spent so far: ${exactUsd(Math.round(reading.spentUsd * 100) / 100)}.` : ""}
+          {" The cap counts all spending ever recorded for the project, not one week."}
+          {others ? ` Other limits: ${others}.` : ""}
+        </p>
+      ) : error ? null : <p className="usage-mock-cap-line">Reading the current cap…</p>}
+
+      {!reading ? (
+        error ? <button type="button" className="mock-b2" data-testid="usage-mock-cap-retry" onClick={() => void load()}>Try again</button> : null
+      ) : review ? (
+        <div className="usage-mock-cap-review" data-testid="usage-mock-cap-review">
+          <p className="usage-mock-cap-line">
+            {review.target === null
+              ? `Remove the ${capText(reading.capUsd)} cap from ${projectName}?`
+              : `Change ${projectName} from ${capText(reading.capUsd)} to ${exactUsd(review.target)}?`}
+            {" "}
+            {review.target === null ? null : stopsNow
+              ? <strong className="usage-mock-cap-warn">It has already spent that much, so its running work will stop now.</strong>
+              : "Its work stops when spending reaches the cap."}
+            {others ? " Its other limits stay as they are." : ""}
+          </p>
+          <div className="usage-mock-cap-actions">
+            <button type="button" className="mock-b1" data-testid="usage-mock-cap-confirm" disabled={busy} onClick={() => void confirm()}>
+              {busy ? "Saving…" : review.target === null ? "Yes, remove the cap" : `Yes, set ${exactUsd(review.target)}`}
+            </button>
+            <button ref={backRef} type="button" className="mock-b2" data-testid="usage-mock-cap-back" disabled={busy} onClick={() => { setReview(null); setError(null); }}>Go back</button>
+          </div>
+        </div>
+      ) : (
+        <form className="usage-mock-cap-actions" onSubmit={onSubmit}>
+          <label htmlFor={inputId}>New cap in dollars</label>
+          <input
+            ref={inputRef}
+            id={inputId}
+            className="usage-mock-cap-input"
+            data-testid="usage-mock-cap-input"
+            inputMode="decimal"
+            autoComplete="off"
+            value={draft}
+            onChange={(e) => { setDraft(e.target.value); setError(null); }}
+          />
+          <button type="submit" className="mock-b1" data-testid="usage-mock-cap-review-btn">Review cap</button>
+          {reading.capUsd !== null && (
+            <button type="button" className="mock-b2" data-testid="usage-mock-cap-remove" onClick={() => startReview(null)}>Remove cap</button>
+          )}
+        </form>
+      )}
+      <p className="usage-mock-cap-line" role="status" data-testid="usage-mock-cap-saved">{saved}</p>
+      {error && <p className="usage-mock-cap-line usage-mock-cap-warn" role="alert" data-testid="usage-mock-cap-error">{error}</p>}
+    </section>
+  );
+}
+
+type UsagePeriod = "all" | "week";
+
+/** Last 7 days of spend per provider, from the usage feed already loaded. Null when the feed has no weekly figure. */
+function buildWeekCostRows(data: UsageData): { rows: CostBarItem[]; totalUsd: number } | null {
+  const known = (data.providers ?? []).filter((p) => typeof p.spend7dUsd === "number" && Number.isFinite(p.spend7dUsd));
+  if (known.length === 0) return null;
+  const rows = known
+    .filter((p) => p.spend7dUsd > 0)
+    .map((p) => ({ key: p.id, label: p.label, usd: p.spend7dUsd }))
+    .sort((a, b) => b.usd - a.usd || a.label.localeCompare(b.label));
+  return { rows, totalUsd: rows.reduce((s, r) => s + r.usd, 0) };
+}
+
+function CostBarsSection({ title, note, footnote, totalUsd, rows, emptyText, testId }: {
   title: string;
+  /** The period the figures cover. Always on screen, so a weekly view never passes off an all-time total. */
+  note: string;
+  footnote?: string;
   totalUsd: number | null;
   rows: CostBarItem[];
   emptyText: string;
@@ -362,6 +621,7 @@ function CostBarsSection({ title, totalUsd, rows, emptyText, testId }: {
     <section className="usage-mock-cost-section" data-testid={testId}>
       <div className="usage-mock-sec-head">
         <h2 className="mock-px usage-mock-sec-title">{title}</h2>
+        <span className="usage-mock-sec-note" data-testid={`${testId}-period`}>{note}</span>
         <span className="mock-rule" aria-hidden="true" />
         <span className="mock-px usage-mock-sec-total" data-testid={`${testId}-total`}>
           {totalUsd === null ? "—" : usdText(totalUsd)}
@@ -385,8 +645,14 @@ function CostBarsSection({ title, totalUsd, rows, emptyText, testId }: {
           })}
         </ul>
       )}
+      {footnote ? <p className="usage-mock-footnote">{footnote}</p> : null}
     </section>
   );
+}
+
+function closeAndRefocus(setOpen: (open: boolean) => void, button: RefObject<HTMLButtonElement | null>) {
+  setOpen(false);
+  button.current?.focus();
 }
 
 export function UsageMockView({
@@ -458,6 +724,12 @@ export function UsageMockView({
   );
   const projectCosts = useMemo(() => buildProjectCostRows(status, views), [status, views]);
 
+  const weekCosts = useMemo(() => buildWeekCostRows(data), [data]);
+  const [periodChoice, setPeriodChoice] = useState<UsagePeriod>("all");
+  const period: UsagePeriod = weekCosts ? periodChoice : "all";
+  const [capOpen, setCapOpen] = useState(false);
+  const capButtonRef = useRef<HTMLButtonElement>(null);
+
   const projectDisplayName = currentView?.team.name ?? (currentProjectId ? squadLabel(currentProjectId) : "Current project");
 
   const handleShiftWork = () => {
@@ -498,6 +770,41 @@ export function UsageMockView({
             ← Summary
           </button>
         ) : null}
+        {!detailsOpen && weekCosts ? (
+          <label className="usage-mock-squad-label">
+            <span className="usage-sr">Spending period</span>
+            <select
+              className="usage-mock-select"
+              data-testid="usage-mock-period"
+              aria-label="Spending period"
+              value={period}
+              onChange={(e) => setPeriodChoice(e.target.value === "week" ? "week" : "all")}
+            >
+              <option value="all">All time</option>
+              <option value="week">This week</option>
+            </select>
+          </label>
+        ) : null}
+        {!detailsOpen && currentProjectId ? (
+          <button
+            ref={capButtonRef}
+            type="button"
+            className="mock-t usage-mock-tb-btn"
+            data-testid="usage-mock-set-cap"
+            aria-expanded={capOpen}
+            onClick={() => setCapOpen((open) => !open)}
+          >
+            Set a cap
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className={`mock-t usage-mock-tb-btn${detailsOpen ? " is-active" : ""}`}
+          data-testid="usage-mock-routing"
+          onClick={() => onOpenTab("routing")}
+        >
+          Model routing
+        </button>
         {data.squads && data.squads.length > 0 && (
           <label className="usage-mock-squad-label">
             <span className="usage-sr">Squad filter</span>
@@ -515,14 +822,6 @@ export function UsageMockView({
             </select>
           </label>
         )}
-        <button
-          type="button"
-          className={`mock-t usage-mock-tb-btn${detailsOpen ? " is-active" : ""}`}
-          data-testid="usage-mock-routing"
-          onClick={() => onOpenTab("routing")}
-        >
-          Model routing
-        </button>
         <button
           type="button"
           className="mock-t usage-mock-tb-btn"
@@ -551,6 +850,14 @@ export function UsageMockView({
         </div>
       ) : (
         <>
+          {capOpen && currentProjectId ? (
+            <CapPanel
+              key={currentProjectId.toLowerCase()}
+              projectId={currentProjectId}
+              projectName={projectDisplayName}
+              onClose={() => closeAndRefocus(setCapOpen, capButtonRef)}
+            />
+          ) : null}
           <div
             className={`usage-mock-banner${urgentLimit ? ` is-${urgentLimit.tone}` : " is-none"}`}
             data-testid="usage-mock-banner"
@@ -604,13 +911,13 @@ export function UsageMockView({
                       {entry.hasFreshData ? (
                         <>
                           <SegmentedBar
-                            leftPct={entry.leftPct}
+                            usedPct={100 - entry.leftPct}
                             tone={entry.tone === "none" ? "ok" : entry.tone}
                             label={`${entry.providerLabel} ${entry.windowLabel}`}
-                            valueText={entry.leftText}
+                            valueText={`${usedText(entry.leftPct)}, ${entry.leftText}`}
                           />
                           <div className="usage-mock-limit-sub">
-                            {entry.resetText}
+                            {usedText(entry.leftPct)} · {entry.resetText}
                             {entry.etaText ? ` · ${entry.etaText}` : ""}
                           </div>
                         </>
@@ -626,18 +933,32 @@ export function UsageMockView({
             <div className="usage-mock-right">
               <CostBarsSection
                 title="Cost per feature"
+                note="All time"
                 totalUsd={featureCosts.totalUsd}
                 rows={featureCosts.rows}
                 emptyText={`No feature spend recorded yet for ${projectDisplayName}.`}
                 testId="usage-mock-feature-costs"
               />
-              <CostBarsSection
-                title="All projects"
-                totalUsd={projectCosts.totalUsd}
-                rows={projectCosts.rows}
-                emptyText="No project spend recorded yet."
-                testId="usage-mock-project-costs"
-              />
+              {period === "week" && weekCosts ? (
+                <CostBarsSection
+                  title="By provider"
+                  note={`Last 7 days, ${data.squad ? squadLabel(data.squad) : "all projects"}`}
+                  footnote="From the provider usage logs. Cost per feature is only recorded as an all-time total, so it does not change with the week."
+                  totalUsd={weekCosts.totalUsd}
+                  rows={weekCosts.rows}
+                  emptyText="No spend in the last 7 days."
+                  testId="usage-mock-week-costs"
+                />
+              ) : (
+                <CostBarsSection
+                  title="All projects"
+                  note="All time"
+                  totalUsd={projectCosts.totalUsd}
+                  rows={projectCosts.rows}
+                  emptyText="No project spend recorded yet."
+                  testId="usage-mock-project-costs"
+                />
+              )}
             </div>
           </div>
         </>
