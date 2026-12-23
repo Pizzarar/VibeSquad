@@ -758,7 +758,8 @@ type DecisionStoreState = {
 
 let storeState: DecisionStoreState = { items: [], loaded: false, updatedAt: null, loading: false, error: null, demoFallback: false };
 const storeSubs = new Set<() => void>();
-let inFlightFetch: Promise<void> | null = null;
+let feedEpoch = 0;
+let inFlightFetch: { promise: Promise<void>; epoch: number; abort: AbortController } | null = null;
 
 function setStore(next: Partial<DecisionStoreState>) {
   storeState = { ...storeState, ...next };
@@ -776,6 +777,7 @@ export function useOpenDecisions(): DecisionItem[] {
 
 export function resetDecisionStoreForTest() {
   storeState = { items: [], loaded: false, updatedAt: null, loading: false, error: null, demoFallback: false };
+  feedEpoch = 0;
   inFlightFetch = null;
   filterOverrides = null;
   decisionsTimeoutMs = DECISIONS_TIMEOUT_MS;
@@ -795,11 +797,22 @@ function raceTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
 
 type FeedRead = { ok: true; data: unknown } | { ok: false; status: number; body: { error?: string } };
 
+function invalidateInFlightDecisions(refresh: boolean): void {
+  feedEpoch++;
+  if (inFlightFetch) {
+    const stale = inFlightFetch;
+    inFlightFetch = null;
+    stale.abort.abort();
+  }
+  if (refresh) void refreshDecisions();
+}
+
 export async function refreshDecisions(): Promise<void> {
-  if (inFlightFetch) return inFlightFetch;
+  if (inFlightFetch && inFlightFetch.epoch === feedEpoch) return inFlightFetch.promise;
   if (typeof fetch !== "function") return;
   setStore({ loading: true });
   const abort = new AbortController();
+  const myEpoch = feedEpoch;
   // The whole request (headers AND body) sits under the timeout: a stalled body must end as "unknown" with a working Retry.
   const read = async (): Promise<FeedRead> => {
     const res = await fetch("/__vibesquad/decisions", { headers: { accept: "application/json" }, signal: abort.signal });
@@ -815,9 +828,11 @@ export async function refreshDecisions(): Promise<void> {
     error: null,
     demoFallback: true,
   });
-  inFlightFetch = (async () => {
+  const entry: { promise: Promise<void>; epoch: number; abort: AbortController } = { promise: Promise.resolve(), epoch: myEpoch, abort };
+  entry.promise = (async () => {
     try {
       const got = await raceTimeout(read(), decisionsTimeoutMs).catch((e) => { abort.abort(); throw e; });
+      if (myEpoch !== feedEpoch) return;
       if (!got.ok) {
         if (DEMO) { demoFallback(); return; }
         setStore({ loaded: true, loading: false, error: got.body?.error || `Could not load decisions (${got.status})` });
@@ -835,13 +850,15 @@ export async function refreshDecisions(): Promise<void> {
         return { ask: it?.ask ?? id, answer: it ? formatSentChoiceSummary(it, d.choice === "dismiss" ? { choice: "dismiss" } : d, Infinity) : draftTypedText(d) || d.choice };
       });
     } catch (e) {
+      if (myEpoch !== feedEpoch) return;
       if (DEMO) demoFallback();
       else setStore({ loaded: true, loading: false, error: String((e as Error)?.message ?? e) });
     } finally {
-      inFlightFetch = null;
+      if (inFlightFetch === entry) inFlightFetch = null;
     }
   })();
-  return inFlightFetch;
+  inFlightFetch = entry;
+  return entry.promise;
 }
 
 let decisionViewOpen = false;
@@ -1010,6 +1027,8 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
   if (storeState.demoFallback) {
     const closed = new Set(batch.map((b) => b.id));
     setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
+    clearDecisionDrafts(closed);
+    invalidateInFlightDecisions(false);
     return { ok: true, results: batch.map((b) => ({ id: b.id, choice: b.choice, status: b.choice === "dismiss" ? "dismissed" : "delivered" })) };
   }
   const res = await fetch("/__vibesquad/decisions/answer", {
@@ -1026,6 +1045,7 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
   if (closed.size > 0) {
     setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
     clearDecisionDrafts(closed);
+    invalidateInFlightDecisions(true);
   }
   return { ok: Boolean(body?.ok), results };
 }

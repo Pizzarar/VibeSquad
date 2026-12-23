@@ -1442,6 +1442,61 @@ test("Undo then Send again: exactly one POST", async (t) => {
   assert.equal(byId(d.render(), "boring-decision-send-btn")?.props.children, "Send", "m4: no 'Send 0 answers'");
 });
 
+test("review item 1: stale poll started before dispatchAnswerBatch cannot put an answered ask back; fresh read follows (and failure reads unknown)", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const a1 = ask("sp1", "Answered ask?");
+  const a2 = ask("sp2", "Still open ask?");
+  let getCount = 0;
+  let releaseStale;
+  const staleGate = new Promise((r) => { releaseStale = r; });
+  let freshFail = false;
+  let serverItems = [a1, a2];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url === "/__vibesquad/decisions") {
+      getCount++;
+      const n = getCount;
+      if (n === 2) {
+        // Stale poll: ignores abort signal and resolves late with the old snapshot.
+        await staleGate;
+        return { ok: true, status: 200, json: async () => ({ items: [a1, a2] }) };
+      }
+      if (freshFail) return { ok: false, status: 500, json: async () => ({ error: "Feed down" }) };
+      return { ok: true, status: 200, json: async () => ({ items: serverItems }) };
+    }
+    if (url === "/__vibesquad/decisions/answer") {
+      const body = JSON.parse(options.body);
+      const ids = new Set(body.answers.map((a) => a.id));
+      serverItems = serverItems.filter((i) => !ids.has(i.id));
+      return { ok: true, status: 200, json: async () => ({ ok: true, results: body.answers.map((a) => ({ id: a.id, choice: a.choice, status: "delivered" })) }) };
+    }
+    return { ok: true, json: async () => [] };
+  });
+  await M.refreshDecisions(); // GET #1: loads [a1, a2]
+  assert.deepEqual(M.useOpenDecisions().map((i) => i.id), ["sp1", "sp2"]);
+
+  const stalePoll = M.refreshDecisions(); // GET #2: hangs in flight
+  await settle(() => getCount === 2, 10);
+  // Any caller of dispatchAnswerBatch sends a1.
+  await M.dispatchAnswerBatch([{ id: "sp1", choice: "reply", text: "done" }]);
+  assert.deepEqual(M.useOpenDecisions().map((i) => i.id), ["sp2"], "sp1 removed immediately on send");
+  // Wait for the fresh read that must follow the send.
+  await settle(() => getCount >= 3, 20);
+  assert.ok(getCount >= 3, `expected a fresh GET after dispatchAnswerBatch, got ${getCount}`);
+  // Now the stale poll resolves late with [a1, a2].
+  releaseStale();
+  await stalePoll;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(M.useOpenDecisions().map((i) => i.id), ["sp2"], "stale poll must not put sp1 back, and sp2 stays open");
+  assert.equal(M.useDecisionRefreshError(), false);
+
+  // If the fresh read after a send fails, existing "unknown" behaviour stays.
+  freshFail = true;
+  await M.dispatchAnswerBatch([{ id: "sp2", choice: "reply", text: "done2" }]);
+  await settle(() => M.useDecisionRefreshError() === true, 20);
+  assert.equal(M.useDecisionRefreshError(), true, "failed fresh read after send leaves status unknown");
+});
+
 test("L1: a throw after the locks are claimed still releases them and ends sending", async (t) => {
   M.resetDecisionStoreForTest();
   t.after(() => M.resetDecisionStoreForTest());
