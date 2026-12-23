@@ -250,6 +250,76 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .shell-v2-chat-con
   line-height: 1.3;
 }
 
+/* Context meter and Tools: one slim line above the draft. */
+.shell-v2-chat-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-block-end: 5px;
+
+  > .btn { flex: none; min-height: 24px; margin-inline-start: auto; padding: 1px 10px; font-size: calc(var(--cockpit-chat-type, 13px) - 1px); }
+  > .btn[aria-expanded="true"] { background: var(--surface-3); color: var(--text); }
+}
+.shell-v2-chat-context {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: calc(var(--cockpit-chat-type, 13px) - 2px);
+
+  > .meter { flex: 1 1 0; min-width: 0; margin: 0; }
+  .meter-track { min-width: 24px; }
+  .meter-readout.meter-readout { color: var(--muted); font-size: inherit; letter-spacing: 0; }
+  .meter.warn .meter-readout.meter-readout { color: var(--st-attn); }
+  .meter.alert .meter-readout.meter-readout { color: var(--st-err); }
+  .meter.alert .meter-fill { animation: none; }
+}
+
+/* Tools opens over the messages; they stay laid out underneath, so the scroll position survives. */
+.shell-v2-right-chat .drawer-shell:has(> .chat-tools-panel) {
+  position: relative;
+
+  > :not(.chat-tools-panel) { visibility: hidden; }
+}
+.chat-tools-panel {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--panel);
+  outline: none;
+
+  > .boring-ctx-tabs.boring-ctx-tabs.boring-ctx-tabs { position: relative; flex: none; flex-wrap: wrap; padding-inline-end: 38px; }
+  .boring-ctx-tabs > .boring-ctx-collapse { position: absolute; inset: 4px 6px auto auto; }
+}
+/* Where the messages are hidden (narrow window, minimized chat) the panel brings its own height. */
+:is(.shell-v2-right-stack[data-compact] .shell-v2-right-chat, .shell-v2-right-chat[data-minimized]) .drawer-shell:has(> .chat-tools-panel) {
+  flex: none;
+  height: min(45dvh, 360px);
+}
+
+html[data-vibe="boring"] .shell-v2-right-chat .composer-row { container: one-chat-row / inline-size; }
+html[data-vibe="boring"] .shell-v2-right-chat .composer-row > :is(.boring-composer-icon, .composer-stop-btn, .composer-interrupt-btn) {
+  flex: none;
+  min-width: 34px;
+  min-height: 40px;
+  padding: 0 8px;
+}
+@container one-chat-row (max-width: 440px) {
+  .composer-interrupt-label { display: none; }
+}
+/* Mid-turn at the narrowest widths the turn buttons take their own line instead of squeezing the model name. */
+@container one-chat-row (max-width: 300px) {
+  html[data-vibe="boring"] .shell-v2-right-chat .composer-row:has(> .composer-stop-btn) > .shell-v2-chat-config-toggle { flex-basis: calc(100% - 39px); }
+  html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .composer-stop-btn { margin-inline-start: auto; }
+  html[data-vibe="boring"] .shell-v2-right-chat .composer .composer-row:has(> .composer-stop-btn) > .btn.shell-v2-chat-send { margin-inline-start: 0; }
+}
+
 .shell-v2-chat-config-toggle > span {
   min-width: 0;
   white-space: normal;

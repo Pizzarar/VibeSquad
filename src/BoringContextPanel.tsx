@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 export { WorkspaceEmpty } from "./shellV2Workspace";
 import type { PaseoAgent } from "./agentTypes";
 import { ChangesPanel } from "./ChangesPanel";
@@ -171,16 +171,23 @@ export function FeedTab({ teamId, laneId, scrollLabel, excludeMetrics = false }:
 }
 
 export type NoAgentAction = { need: string; label: string; disabled?: boolean; run: () => void };
-export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentAction }: { agent?: PaseoAgent; entries: Entry[]; teamId: string; laneId: string; noAgentAction?: NoAgentAction }) {
-  const [open, toggle] = useContextPanel();
+/** `overlay`: One Chat's Tools panel. The host owns open/close; it never touches the shared panel's saved state or its open events. */
+export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentAction, overlay }: { agent?: PaseoAgent; entries: Entry[]; teamId: string; laneId: string; noAgentAction?: NoAgentAction; overlay?: { id: string; onClose: () => void } }) {
+  const [sharedOpen, toggle] = useContextPanel();
+  const open = !!overlay || sharedOpen;
+  const isOverlay = !!overlay;
+  const selectedTab = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (isOverlay) selectedTab.current?.focus({ preventScroll: true }); }, [isOverlay]);
   const [tab, setTab] = useState<ContextTab>(() => {
+    if (isOverlay) return "Workers";
     const t = (() => { try { return localStorage.getItem(CONTEXT_TAB_KEY); } catch { return null; } })();
     return (CONTEXT_TABS as string[]).includes(t ?? "") ? (t as ContextTab) : "Workers";
   });
   const [target, setTarget] = useState<{ file: string | null; line: number | null; nonce: number }>({ file: null, line: null, nonce: 0 });
-  useEffect(() => { try { localStorage.setItem(CONTEXT_TAB_KEY, tab); } catch {} }, [tab]);
+  useEffect(() => { if (!isOverlay) try { localStorage.setItem(CONTEXT_TAB_KEY, tab); } catch {} }, [tab, isOverlay]);
   // openRightDockTab() (file links, Open in Changes, quick open) lands here in Normal mode.
   useEffect(() => {
+    if (isOverlay) return;
     const onOpen = (e: Event) => {
       const d = (e as CustomEvent<OpenRightDockDetail>).detail;
       if (!d) return;
@@ -200,7 +207,7 @@ export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentActi
     window.addEventListener("vs:open-right-dock", onOpen);
     window.addEventListener("vs:open-context-tab", onTab);
     return () => { window.removeEventListener("vs:open-right-dock", onOpen); window.removeEventListener("vs:open-context-tab", onTab); };
-  }, []);
+  }, [isOverlay]);
 
   const laneMembers = useLaneMembers(laneId);
   const badge = useMemo(() => {
@@ -226,14 +233,18 @@ export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentActi
       </aside>
     );
   return (
-    <aside className="boring-context-panel" data-testid="boring-context-panel" data-open="true" data-tab={tab} style={{ width: CONTEXT_PANEL_WIDTH }}>
+    <aside {...(overlay
+      ? { id: overlay.id, className: "chat-tools-panel", "data-testid": "chat-tools-panel", "aria-label": "Chat tools", tabIndex: -1 }
+      : { className: "boring-context-panel", "data-testid": "boring-context-panel", "data-open": "true", style: { width: CONTEXT_PANEL_WIDTH } })} data-tab={tab}>
       <div className="boring-ctx-tabs" role="tablist">
         {CONTEXT_TABS.map((t) => (
-          <button key={t} type="button" role="tab" aria-selected={tab === t} className={`boring-ctx-tab${tab === t ? " on" : ""}`} data-testid={`boring-context-tab-${t.toLowerCase()}`} onClick={() => setTab(t)}>
+          <button key={t} ref={tab === t ? selectedTab : undefined} type="button" role="tab" aria-selected={tab === t} className={`boring-ctx-tab${tab === t ? " on" : ""}`} data-testid={`boring-context-tab-${t.toLowerCase()}`} onClick={() => setTab(t)}>
             {t}
           </button>
         ))}
-        <button type="button" className="boring-ctx-collapse" data-testid="boring-context-toggle" aria-expanded title="Collapse context panel" onClick={toggle}>▶</button>
+        {overlay
+          ? <button type="button" className="boring-ctx-collapse" data-testid="chat-tools-close" aria-label="Close tools" title="Close tools (Esc)" onClick={overlay.onClose}>✕</button>
+          : <button type="button" className="boring-ctx-collapse" data-testid="boring-context-toggle" aria-expanded title="Collapse context panel" onClick={toggle}>▶</button>}
       </div>
       <div className="boring-ctx-body" data-testid="boring-context-body">
         {tab === "Workers" && <WorkersTab agent={agent} laneId={laneId} />}
