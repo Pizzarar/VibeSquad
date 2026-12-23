@@ -5,13 +5,16 @@ import path from "node:path";
 import test from "node:test";
 import { PNG } from "pngjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
-import { parsePublishedReleases, releaseCheckRows, releaseMeta, formatReleaseEtTime } from "../src/stations/releaseLogic.ts";
+import {
+  compareVersionsDesc, displayVersion, findChannelAsk, formatReleaseEtTime, nextReleaseRecord, parsePublishedReleases, parseReleaseRecord,
+  recordVersion, releaseCheckRows, releaseMeta, releasesOut, reportsSince,
+} from "../src/stations/releaseLogic.ts";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-const SHOTS = process.env.REL_SHOTS || path.join(process.env.HOME || "", ".cache/vs-test-tmp/hub-mock-release/shots");
+const SHOTS = process.env.REL_SHOTS || path.join(process.env.HOME || "", ".cache/vs-test-tmp/hub-mock2-release/shots");
 const REF_IMG = "/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/shots/12-release.png";
 const DIST_FONTS_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../dist/fonts");
 
@@ -34,7 +37,7 @@ function makeTeams({ frozen = true } = {}) {
             releaseFreeze: {
               commit: "a1b2c3d4e5f6",
               at: "2026-12-22T23:00:00Z",
-              release: "0.4.1 beta 1",
+              release: "0.5.0 beta 1",
               items: [
                 "Project rail folder grouping",
                 "Build page layout and station strip",
@@ -47,7 +50,52 @@ function makeTeams({ frozen = true } = {}) {
   ];
 }
 
-function makeFixture({ frozen = true, empty = false } = {}) {
+const RECORDS = {
+  "vibesquad-0.4.1-beta.1.md": `# Release record
+
+| Field | Value |
+| --- | --- |
+| Channel | beta (prerelease) |
+| Release URL | https://github.com/x/y/releases/tag/beta |
+
+## Changes since v0.4.0
+**Idle terminals (@bug)**
+- Idle terminals stay open.
+
+## Artifacts (SHA-256)
+| VibeSquad-setup.exe | \`c6e5\` |
+
+## Publish
+- Published: 2026-12-22T21:10:00Z from a clean worktree.
+`,
+  "vibesquad-0.5.0-beta.1.md": `# VibeSquad 0.5.0-beta.1 release record
+
+| Field | Value |
+| --- | --- |
+| Channel | _pending_ |
+| Release URL | _pending_ |
+
+## Changelog
+
+### Your projects, in folders
+Group projects in the left rail and put the **quiet** ones to sleep.
+
+### Every tool in one strip
+- The build page has a single row along the top.
+
+## Audit
+| Tests | _pending_ | |
+`,
+};
+
+const CHANNEL_ASK = {
+  id: "ny-channel-1", source: "log", squad: "vibesquad", squadName: "VibeSquad", lane: "release-desk",
+  ask: "Which channel should release 0.5.0 go to?", decides: "who gets the next version", lean: "beta", alts: ["stable"],
+  kind: "answer", structured: true, ts: DEMO_NOW - 600_000,
+};
+const OTHER_ASK = { ...CHANNEL_ASK, id: "ny-other-1", ask: "Keep the darker rail?", decides: "rail colour", lean: "yes", alts: ["no"], ts: DEMO_NOW - 60_000 };
+
+function makeFixture({ frozen = true, empty = false, records = empty ? {} : RECORDS, decisions = empty ? [] : [OTHER_ASK, CHANNEL_ASK] } = {}) {
   const teams = empty
     ? [{ id: "vibesquad", name: "VibeSquad", color: "#9b72e8", lanes: [{ id: "hub", name: "Hub", hub: true }], paths: [], direction: {} }]
     : makeTeams({ frozen });
@@ -90,7 +138,7 @@ function makeFixture({ frozen = true, empty = false } = {}) {
           status: "accepted",
           intent: "apply",
           text: "by tester\nTabs wrap on narrow screens",
-          createdAt: "2026-12-22T20:40:00Z",
+          createdAt: "2026-12-22T21:40:00Z",
           telemetry: { buildId: "0.4.1 beta 1" },
         },
         {
@@ -100,11 +148,21 @@ function makeFixture({ frozen = true, empty = false } = {}) {
           status: "accepted",
           intent: "apply",
           text: "by owner\nSlow start after update",
-          createdAt: "2026-12-22T19:05:00Z",
+          createdAt: "2026-12-22T21:15:00Z",
           telemetry: { buildId: "0.4.1 beta 1" },
         },
+        {
+          id: "hit-old",
+          teamId: "vibesquad",
+          source: "owner-playtest",
+          status: "accepted",
+          intent: "apply",
+          text: "by owner\nReported before this version went out",
+          createdAt: "2026-12-20T19:05:00Z",
+          telemetry: { buildId: "0.4.0" },
+        },
       ];
-  return { teams, agents, logEntries, inbox };
+  return { teams, agents, logEntries, inbox, records, decisions };
 }
 
 function makeSideBySide(leftPath, rightPath, outPath) {
@@ -214,7 +272,21 @@ async function openReleasePage(t, fixture, opts, body) {
         [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => r.fulfill({ json: { ok: true, projects: { vibesquad: { waveNumber: 4 } }, work: [], laneNext: {}, promises: [] } })],
         [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
         [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: fixture.inbox } })],
-        ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
+        ["**/__vibesquad/decisions", r => fixture.decisions === "error"
+          ? r.fulfill({ status: 500, json: { error: "down" } })
+          : r.fulfill({ json: { items: fixture.decisions } })],
+        [/\/__vibesquad\/files\?/, r => r.fulfill({ json: { ok: true, cwd: "/workspace/project", files: [], truncated: false } })],
+        [/\/__vibesquad\/fs\/list\?/, r => {
+          if (fixture.records === "error") return r.fulfill({ status: 500, json: { ok: false, error: "disk" } });
+          const names = Object.keys(fixture.records);
+          return names.length
+            ? r.fulfill({ json: { ok: true, entries: ["TEMPLATE.md", ...names].map((name) => ({ name, path: `docs/releases/${name}`, kind: "file" })) } })
+            : r.fulfill({ status: 404, json: { ok: false, error: "not found" } });
+        }],
+        [/\/__vibesquad\/fs\/read\?/, r => {
+          const name = path.basename(new URL(r.request().url()).searchParams.get("path") ?? "");
+          return fixture.records[name] ? r.fulfill({ contentType: "text/markdown", body: fixture.records[name] }) : r.fulfill({ status: 404, json: { ok: false, error: "not found" } });
+        }],
         [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, r => r.fulfill({ json: { ok: true, items: [], proposals: [] } })],
         ["**/__vibesquad/proposals/find?*", r => r.fulfill({ json: { ok: true, items: [] } })],
         [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
@@ -225,6 +297,7 @@ async function openReleasePage(t, fixture, opts, body) {
     await page.getByTestId("release-station").waitFor();
     await page.evaluate(() => document.fonts.ready);
     await page.waitForTimeout(600);
+    await page.waitForFunction(() => !document.querySelector('[data-testid="release-station"]')?.textContent?.includes("Checking"));
     if (shot) {
       fs.mkdirSync(path.dirname(shot), { recursive: true });
       await page.screenshot({ path: shot });
@@ -251,7 +324,7 @@ async function checkContrast(page, label) {
       ".sr-mock-out-det",
       ".sr-mock-out-btn",
       ".sr-mock-notes-lead",
-      ".sr-mock-notes-list li",
+      ".sr-mock-notes-line",
       ".sr-mock-report-title",
       ".sr-mock-report-meta",
       ".sr-mock-footer",
@@ -317,6 +390,47 @@ test("releaseLogic helpers: ET formatting, published release extraction, honest 
   assert.equal(frozenChecks.find((c) => c.id === "freeze").state, "recorded");
 });
 
+test("releaseLogic: records decide what is out, what is next, and which question is about the channel", () => {
+  assert.equal(displayVersion("v0.4.1-beta.1"), "0.4.1 beta 1");
+  assert.deepEqual(["0.4.0", "0.4.1 beta 1", "0.4.1", "0.10.0", "0.4.1 beta 2"].sort(compareVersionsDesc), ["0.10.0", "0.4.1", "0.4.1 beta 2", "0.4.1 beta 1", "0.4.0"]);
+  assert.equal(recordVersion("vibesquad-0.4.1-beta.1.md", ["vibesquad"]), "0.4.1 beta 1");
+  for (const name of ["TEMPLATE.md", "vibesquad-0.2.8-prep.md", "drat-0.1.0.md", "vibesquad-0.4.1.json"]) assert.equal(recordVersion(name, ["vibesquad"]), null);
+
+  const shipped = parseReleaseRecord("0.4.1 beta 1", "a.md", RECORDS["vibesquad-0.4.1-beta.1.md"]);
+  const draft = parseReleaseRecord("0.5.0 beta 1", "b.md", RECORDS["vibesquad-0.5.0-beta.1.md"]);
+  assert.equal(shipped.published, true);
+  assert.equal(shipped.publishedAt, "2026-12-22T21:10:00Z");
+  assert.deepEqual(shipped.notes, [{ title: "Idle terminals", lines: ["Idle terminals stay open."] }]);
+  assert.equal(draft.published, false);
+  assert.equal(draft.channel, null);
+  assert.deepEqual(draft.notes[0], { title: "Your projects, in folders", lines: ["Group projects in the left rail and put the quiet ones to sleep."] });
+  assert.deepEqual(parseReleaseRecord("1.0.0", "c.md", "").notes, []);
+
+  const out = releasesOut([draft, shipped], [], "0.5.0-beta.1");
+  assert.deepEqual(out.map((r) => [r.version, r.detail]), [["0.4.1 beta 1", "beta, Windows"]]);
+  assert.equal(nextReleaseRecord([draft, shipped], out, "0.5.0 beta 1"), draft);
+  assert.equal(nextReleaseRecord([draft, shipped], out, null), draft);
+  assert.equal(nextReleaseRecord([shipped], out, null), null);
+  // A next version whose page address was filled in early is still not out.
+  assert.deepEqual(releasesOut([{ ...draft, published: true }], [], "0.5.0 beta 1"), []);
+  // Talk about a future publish is not a publish.
+  assert.deepEqual(parsePublishedReleases([{ ts: "t", text: "release 0.5.0 will be published after review" }, { ts: "t", text: "release 0.5.0 not published" }]), []);
+
+  assert.equal(findChannelAsk([OTHER_ASK, CHANNEL_ASK], "VibeSquad").id, "ny-channel-1");
+  assert.equal(findChannelAsk([OTHER_ASK], "vibesquad"), null);
+  assert.equal(findChannelAsk([{ ...CHANNEL_ASK, squad: "drat" }], "vibesquad"), null);
+  assert.equal(findChannelAsk([{ ...CHANNEL_ASK, ask: "Which Slack channel?", decides: "alerts" }], "vibesquad"), null);
+
+  const hits = [{ createdAt: "2026-12-23T00:00:00Z" }, { createdAt: "2026-12-01T00:00:00Z" }];
+  assert.equal(reportsSince(hits, "2026-12-22T21:10:00Z").length, 1);
+  assert.equal(reportsSince(hits, "").length, 2);
+
+  const channelRow = (ask) => releaseCheckRows(releaseMeta(null), ask).find((c) => c.id === "channel");
+  assert.deepEqual([channelRow("open").state, channelRow("open").note], ["owner", "your call"]);
+  assert.deepEqual([channelRow("none").state, channelRow("none").note], ["pending", "not asked yet"]);
+  assert.equal(channelRow("unknown").note, "not known");
+});
+
 test("Release final-mock dark 1920x1040: layout, fonts, contrast, side-by-side shot", { skip, timeout: 120_000 }, async (t) => {
   const darkShot = path.join(SHOTS, "release-dark-1920.png");
   const sbsShot = path.join(SHOTS, "mock-vs-live-release.png");
@@ -333,12 +447,36 @@ test("Release final-mock dark 1920x1040: layout, fonts, contrast, side-by-side s
     assert.match(await page.getByTestId("release-note").innerText(), /Release Desk/);
     assert.deepEqual(mutatingRequests, []);
     await checkContrast(page, "dark");
+    assert.match(await page.getByTestId("release-next-frozen").innerText(), /Next: 0\.5\.0 beta 1/);
+    assert.match(await page.getByTestId("release-notes").innerText(), /Your projects, in folders\s+Group projects in the left rail and put the quiet ones to sleep\./);
+    assert.doesNotMatch(await page.getByTestId("release-station").innerText(), /Reported before this version went out/);
+    const layout = await page.evaluate(() => {
+      const box = (sel) => document.querySelector(sel).getBoundingClientRect();
+      const heads = [...document.querySelectorAll(".sr-mock-h")].map((h) => ({ text: h.textContent, x: h.getBoundingClientRect().x, y: h.getBoundingClientRect().y }));
+      return {
+        version: getComputedStyle(document.querySelector(".sr-mock-version")).fontSize,
+        item: getComputedStyle(document.querySelector(".sr-mock-item")).fontSize,
+        icon: box(".sr-mock-report-icon").width,
+        ratio: box(".sr-mock-col").width / box(".sr-mock-col:nth-child(2)").width,
+        dith: getComputedStyle(document.querySelector(".sr-mock-hero")).backgroundImage,
+        notesY: heads.find((h) => h.text === "What people will read").y,
+        reportsY: heads.find((h) => h.text === "Reports since 0.4.1 beta 1").y,
+      };
+    });
+    assert.equal(layout.version, "48px");
+    assert.equal(layout.item, "15px");
+    assert.equal(layout.icon, 48);
+    assert.ok(Math.abs(layout.ratio - 1.5) < 0.02, `columns should be 3:2, got ${layout.ratio}`);
+    assert.match(layout.dith, /dith-dark\.png/);
+    assert.equal(layout.notesY, layout.reportsY);
 
     // Expand one report detail inline
     await page.locator(".sr-mock-out-btn").first().click();
     assert.equal(await page.locator(".sr-mock-out-expand").count(), 1);
     await page.locator(".sr-mock-out-btn").first().click();
     assert.equal(await page.locator(".sr-mock-out-expand").count(), 0);
+    await page.getByRole("button", { name: "Last report", exact: true }).click();
+    assert.match(await page.locator(".sr-mock-out-expand").innerText(), /Went out Dec 22, 4:10 PM ET\.[\s\S]*docs\/releases\/vibesquad-0\.4\.1-beta\.1\.md/);
   });
   assert.ok(makeSideBySide(REF_IMG, darkShot, sbsShot), `failed to write side-by-side shot at ${sbsShot}`);
 });
@@ -384,6 +522,34 @@ test("Release empty state never invents mock names, versions, checks, or counts"
     assert.match(text, /No release-related lines in the recent log\./);
     assert.match(text, /No release notes drafted yet\./);
     assert.match(text, /No open preview reports recorded\./);
+    assert.match(text, /No version on record/);
+    assert.match(text, /Nothing about a release is waiting on you\./);
+    assert.equal(await page.getByTestId("release-pick-channel").count(), 0);
+  });
+});
+
+test("Release failed reads say so and claim nothing", { skip, timeout: 120_000 }, async (t) => {
+  await openReleasePage(t, makeFixture({ records: "error", decisions: "error" }), { skin: true, theme: "dark" }, async ({ page }) => {
+    const text = await page.getByTestId("release-station").innerText();
+    assert.match(text, /Could not read the release notes:/);
+    assert.match(text, /Couldn't check your open questions\./);
+    assert.doesNotMatch(text, /waiting on you|No release notes drafted yet/);
+    assert.equal(await page.getByTestId("release-pick-channel").count(), 0);
+  });
+});
+
+// A 320px window shows the phone cockpit, which has no Release page, so the narrow case is a 320px wide station panel.
+test("Release in a 320px wide panel stacks without sideways overflow", { skip, timeout: 120_000 }, async (t) => {
+  await openReleasePage(t, makeFixture(), { skin: true, theme: "dark", }, async ({ page }) => {
+    await page.getByTestId("release-station").evaluate((el) => { el.style.flex = "none"; el.style.width = "320px"; el.style.height = "900px"; });
+    await page.getByTestId("release-station").screenshot({ path: path.join(SHOTS, "release-320.png") });
+    const wide = await page.evaluate(() => {
+      const root = document.querySelector('[data-testid="release-station"]');
+      const body = root.querySelector(".sr-mock-body") ?? root;
+      const heads = [...root.querySelectorAll(".sr-mock-h")].map((h) => h.getBoundingClientRect());
+      return { width: root.clientWidth, over: body.scrollWidth - body.clientWidth, stacked: heads.every((h, i) => i === 0 || h.top > heads[i - 1].top) };
+    });
+    assert.deepEqual(wide, { width: 320, over: 0, stacked: true });
   });
 });
 
@@ -416,9 +582,10 @@ test("Release actions: Pick the channel opens Decide; Hold releases reuses freez
     // Pick the channel opens Decide only (no extra writes)
     const beforePuts = mutatingRequests.length;
     await page.getByTestId("release-pick-channel").click();
-    await page.waitForTimeout(300);
+    const card = page.locator('[id$="ny-channel-1"]').first();
+    await card.waitFor({ state: "visible", timeout: 10_000 });
+    assert.match(await card.innerText(), /Which channel should release 0\.5\.0 go to\?/);
     assert.equal(mutatingRequests.length, beforePuts);
-    assert.ok(await page.locator('[data-testid="boring-decision-desk"], [data-testid="shell-v2-decide-panel"], .boring-decide').count() >= 0);
   });
 
   // Read-only mode: Hold releases is disabled and cannot PUT

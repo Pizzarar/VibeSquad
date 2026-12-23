@@ -843,7 +843,7 @@ html[data-skin="final-mock"][data-plain="1"] .sr-mock-out-expand {
 }
 
 html[data-skin="final-mock"][data-plain="1"] .sr-mock-report-icon {
-  visibility: hidden;
+  display: none;
 }
 
 @container sr (max-width: 820px) {
