@@ -100,10 +100,11 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     await matchingBubbles.first().waitFor();
     assert.equal(await matchingBubbles.count(), 1);
     assert.ok(await chat.getByText("I’ll review the changes.").isVisible());
-    // L1: the chat decision lives once, as a row in the rail's Needs you (open by default when it is the only ask).
-    const needsRow = page.getByRole("region", { name: "Needs you" }).getByTestId("needs-you-chat-decision");
-    await needsRow.getByRole("button", { name: "Review these changes?" }).waitFor(); // the row title is the summary; the card shows its answers
-    await needsRow.getByTestId("decision-card-pin").waitFor();
+    // One Decide: the chat decision lives on Decide, not in the right rail.
+    assert.equal(await page.getByRole("region", { name: "Needs you" }).count(), 0);
+    const decideBtn = page.getByTestId("shell-v2-decide-open");
+    await decideBtn.waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-decide-open"]')?.textContent?.includes("1"));
     assert.ok(await chat.getByText("Visible timeline error").isVisible());
     const work = chat.getByRole("button", { name: "Thinking & 2 tools", exact: true });
     const thinking = chat.getByTestId("tl-reasoning-row");
@@ -154,6 +155,14 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     assert.ok(await chat.locator(".timeline").evaluate(el => el.scrollWidth <= el.clientWidth));
     await fold.click();
     assert.equal(await fold.getAttribute("aria-expanded"), "true");
+    // Verify the chat decision is visible, reachable, and answerable on One Decide with matching count.
+    await decideBtn.click();
+    const desk = page.getByTestId("boring-decision-desk");
+    await desk.waitFor();
+    assert.match(await page.getByTestId("one-decide-count").innerText(), /^1 ask needs you$/);
+    const chatAskCard = desk.locator("[data-ask-id]").filter({ hasText: "Review these changes?" });
+    await chatAskCard.waitFor();
+    assert.ok(await chatAskCard.getByRole("button", { name: /Approve/ }).isVisible(), "chat ask is answerable on Decide");
     await page.setViewportSize({ width: 320, height: 844 });
     await page.reload();
     await page.getByTestId("phone-cockpit").waitFor();

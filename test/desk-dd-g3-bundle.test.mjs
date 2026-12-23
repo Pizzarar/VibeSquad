@@ -42,15 +42,22 @@ const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const reactUrl = import.meta.resolve("react");
 const stub = (name, body) => writeFileSync(path.join(COMP_DIR, name), `import React from ${JSON.stringify(reactUrl)};\n${body}\n`);
 stub("ContextChip.mjs", "export const ContextChip = () => null;");
+stub("decideLink.mjs", `export const OPEN_DECIDE_EVENT = "vs:open-decide"; export const SHOW_DECIDE_EVENT = "vs:show-decide"; export const openDecideAt = () => {}; export const consumePendingDecideOpen = () => false; export const requestDecideHeadingFocus = () => {}; export const clearDecideTarget = () => {}; export const consumeDecideHeadingFocus = () => false; export const useDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 });`);
+stub("decideCounts.mjs", `export const computeDecideCounts = ({ decisions, decisionsKnown }) => ({ total: decisionsKnown ? decisions.length : null, byProject: new Map(), asleepCount: 0, asleepOldestTs: null, awakeDecisions: decisions, asleepDecisions: [] });`);
+stub("BoringInbox.mjs", `export const InboxChatDecisions = () => null; export const openNeedsYouRow = () => {};`);
+stub("DecisionCard.mjs", `export const DecisionCard = () => null;`);
+stub("pinActions.mjs", `export const dismissDecision = () => {}; export const dismissedVersion = () => 0; export const isDecisionDismissed = () => false; export const subscribeDismissed = () => () => {};`);
+stub("paseo.mjs", `export const clearNeedsYou = () => {}; export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => ({});`);
+stub("userName.mjs", `export const getDeviceRole = () => "owner"; export const getLocalReadOnly = () => false;`);
 stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
 stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null;");
 stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};");
 stub("chatContext.mjs", "export const openContextAnswer = () => {};");
-stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null;");
+stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null; export const encodeChatTransfer = () => '';");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
-stub("attentionItems.mjs", "export const formatAge = () => ''; export const isCountedAttention = (item) => item.kind !== 'finished'; export const withoutChatDecisionMirrors = (items) => items;");
-stub("etTime.mjs", "export const etDateTime = () => '';");
+stub("attentionItems.mjs", "export const formatAge = () => ''; export const isCountedAttention = (item) => item.kind !== 'finished'; export const matchesChatDecision = () => false; export const withoutChatDecisionMirrors = (items) => items;");
+stub("etTime.mjs", "export const etDateTime = () => ''; export const etClock = () => '';");
 stub("teams.mjs", "export const isHubLane = () => false;");
 stub("boringLocation.mjs", "export const laneCode = () => ''; export const laneDisplayName = (_t, id) => id;");
 stub("pins.mjs", "export const isHubPin = () => false; export const isLive = () => true; export const liveBuddyId = () => null; export const pinsForSquad = () => ({ pinned: [] }); export const quickBugsChipState = () => ({ pin: null, leadRunning: false, needsYou: 0 });");
@@ -69,6 +76,7 @@ writeFileSync(path.join(COMP_DIR, "inboxCardType.mjs"), transformSync("inboxCard
 const ddCode = transformSync("BoringDecisionDesk.tsx", readFileSync(path.join(REPO_ROOT, "src", "BoringDecisionDesk.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`)
+  .replace(/from "\.\.\/server\/token-flag-text\.mjs"/, `from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, "server", "token-flag-text.mjs")).href)}`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
 // Shared answer state (R9) lives in its own module; the desk imports it.
 writeFileSync(path.join(COMP_DIR, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(path.join(REPO_ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`));

@@ -116,14 +116,19 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     const missingColor = rail.getByRole("button", { name: /^Project 1,/ }).getByText("P1", { exact: true });
     assert.equal(await missingColor.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(185, 162, 255)");
 
-    // B1/B6: no Decide link in the cockpit rail and no Decide button in the cockpit header; the per-project badges carry the counts.
-    assert.equal(await rail.getByRole("link", { name: /^Decide/ }).count(), 0, "no Decide link in the cockpit rail");
+    // One Decide: cockpit rail has a Decide link and cockpit header has a Decide button, both carrying the awake portfolio total.
+    const railDecide = rail.getByTestId("shell-v2-rail-decide");
+    const headerDecide = page.getByTestId("shell-v2-decide-open");
+    assert.equal(await railDecide.count(), 1, "Decide link in the cockpit rail");
+    assert.equal(await headerDecide.count(), 1, "cockpit header has Decide button");
     assert.equal(await rail.getByRole("group", { name: "Cockpit utilities" }).count(), 0);
     const mainBadge = rail.locator('[data-rail-project="vibesquad"] .shell-v2-rail-badge');
     const mainCount = Number(await mainBadge.innerText());
-    assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0, "cockpit header has no Decide button (B6)");
-    const badgeTotal = (await rail.locator(".shell-v2-rail-badge").allInnerTexts()).reduce((sum, text) => sum + Number(text), 0);
-    assert.equal(badgeTotal, mainCount + 2, "per-project rail badges sum to the whole Needs-you count");
+    const projectBadges = rail.locator(".shell-v2-rail-project .shell-v2-rail-badge");
+    const badgeTotal = (await projectBadges.allInnerTexts()).reduce((sum, text) => sum + Number(text), 0);
+    assert.equal(badgeTotal, mainCount + 2, "per-project rail badges sum to the whole awake Needs-you count");
+    assert.equal((await railDecide.locator(".shell-v2-rail-badge").innerText()).trim(), String(badgeTotal), "rail Decide badge matches project badges");
+    assert.match(await headerDecide.innerText(), new RegExp(`\\b${badgeTotal}\\b`), "header Decide button matches project badges");
     // Compact round badges carry two-letter initials; the project name stays in the accessible name.
     const vsBadge = rail.locator('[data-rail-project="vibesquad"] [data-testid="rail-initials"]');
     assert.equal((await vsBadge.textContent())?.trim(), "VS");
@@ -329,7 +334,8 @@ test("rail marks, badges, sleep treatment and new project action stay legible in
     await active.waitFor();
     const sleep = rail.getByRole("button", { name: /^Sleep folder/ });
     await sleep.click();
-    const site = rail.getByRole("button", { name: /^Studio site, 1 need you, asleep$/ });
+    // One Decide: asleep project asks are uncounted on the project pill (shown in Decide's asleep fold instead).
+    const site = rail.getByRole("button", { name: /^Studio site, 0 need you, asleep$/ });
     await site.waitFor();
     const initial = rail.locator('[data-rail-project="escape"] .shell-v2-rail-initial');
     assert.equal(await initial.textContent(), "EF");
