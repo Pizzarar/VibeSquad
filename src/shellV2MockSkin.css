@@ -531,9 +531,13 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-wave {
   text-overflow: ellipsis;
   max-width: 22ch;
 }
-html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-wave::before {
-  content: "· ";
-  color: var(--line);
+html[data-vibe="boring"][data-skin="final-mock"][data-theme="light"] .shell-v2-mock-wave,
+html[data-vibe="boring"][data-skin="final-mock"][data-theme="light"] .shell-v2-mock-spend {
+  color: #3f2a52;
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-mock-wave,
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-mock-spend {
+  color: var(--text);
 }
 
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-project-popover {
@@ -676,9 +680,11 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-menu {
   top: calc(100% + 2px);
   right: 0;
   z-index: 40;
-  min-width: 248px;
-  max-height: 75vh;
-  overflow: auto;
+  min-width: 296px;
+  max-width: 340px;
+  max-height: calc(100vh - 60px);
+  overflow-x: hidden;
+  overflow-y: auto;
   display: grid;
   gap: 2px;
   padding: 6px;
@@ -714,8 +720,51 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-menu .shell
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-menu .shell-v2-station-tab > button[aria-pressed="true"] {
   background: var(--panel-hi);
 }
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-menu .shell-v2-station-tab[data-not-ready="true"] > button[id^="station-tab-"] {
+  align-items: flex-start;
+  color: var(--muted);
+  padding-top: 5px;
+  padding-bottom: 5px;
+  white-space: normal;
+  min-width: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-menu .shell-v2-station-tab[data-not-ready="true"] > button[id^="station-tab-"] .shell-v2-station-art,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-menu .shell-v2-station-tab[data-not-ready="true"] > button[id^="station-tab-"] .shell-v2-station-fallback {
+  margin-top: 2px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-menu .shell-v2-station-tab[data-not-ready="true"] > button[id^="station-tab-"]:hover,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-menu .shell-v2-station-tab[data-not-ready="true"] > button[aria-pressed="true"] {
+  color: var(--muted);
+  background: var(--panel-hi);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-tab-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-tab-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-tab-label {
+  font-weight: 600;
+  line-height: 1.25;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-tab-for {
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.25;
+  color: var(--muted);
+  white-space: normal;
+  overflow-wrap: break-word;
+}
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-not-ready {
   margin-left: auto;
+  flex: none;
   font-size: 11px;
   font-weight: 600;
   color: var(--muted);
@@ -923,6 +972,9 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-exposure .expose
   gap: 4px !important;
   font-size: 12px;
   white-space: nowrap;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-exposure .exposed-network-banner button {
+  color: #fff !important;
 }
 
 @media (max-width: 1440px) {

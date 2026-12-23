@@ -438,7 +438,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const renderTab = (item: StationTab, index: number, group: StationTab[], ids: string[], inMore = false) => {
     const descriptor = item.id === "try" && tryOpensPanel ? tryStationDescriptor : stations.find(entry => entry.id === item.id);
     const next = item.id !== "try" && item.id !== "direction" && !descriptor?.Body;
+    const mockNotReadyInMore = isMock && inMore && next;
     return <div key={item.id} className="shell-v2-station-tab" style={stationAccent(item.id)} data-station-id={item.id}
+      data-not-ready={mockNotReadyInMore ? "true" : undefined}
       data-drop-target={dropTarget === item.id ? "true" : undefined}
       onDragOver={event => {
         if (!draggedId || draggedId === item.id) return;
@@ -454,7 +456,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         setDropTarget(null);
       }}>
       <button type="button" id={`station-tab-${item.id}`} aria-pressed={!panelHidden && activeTabIdForUi === item.id}
-        aria-label={next ? (isMock ? `${item.label} (not ready)` : `${item.label}, Next`) : undefined} title={item.forLine} draggable
+        aria-label={mockNotReadyInMore ? `${item.label} (not ready) — ${item.forLine}` : next ? (isMock ? `${item.label} (not ready)` : `${item.label}, Next`) : undefined}
+        title={item.forLine} draggable
         onDragStart={event => {
           event.dataTransfer.effectAllowed = "move";
           event.dataTransfer.setData("application/x-vibesquad-station", item.id);
@@ -474,8 +477,20 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
           }
         }}>
         <StationArt item={item} size={isMock ? 16 : 20} />
-        <span>{item.label}</span>
-        {next && (isMock && inMore ? <span className="shell-v2-mock-not-ready">Not ready</span> : <i aria-hidden="true" />)}
+        {mockNotReadyInMore ? (
+          <span className="shell-v2-mock-tab-copy">
+            <span className="shell-v2-mock-tab-head">
+              <span className="shell-v2-mock-tab-label">{item.label}</span>
+              <span className="shell-v2-mock-not-ready">Not ready</span>
+            </span>
+            <span className="shell-v2-mock-tab-for">{item.forLine}</span>
+          </span>
+        ) : (
+          <>
+            <span>{item.label}</span>
+            {next && (isMock && inMore ? <span className="shell-v2-mock-not-ready">Not ready</span> : <i aria-hidden="true" />)}
+          </>
+        )}
       </button>
       {reordering && <span className="shell-v2-station-move">
         <button type="button" aria-label={`Move ${item.label} left`} disabled={index === 0}
@@ -555,7 +570,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
               <button type="button" className="shell-v2-mock-more-action shell-v2-station-reorder" aria-pressed={reordering}
                 data-testid="shell-v2-mock-reorder-btn"
                 onClick={() => setReordering(value => !value)}>
-                <span>{reordering ? "Done reordering" : "Reorder"}</span>
+                <span>{reordering ? "Done reordering" : "Reorder tabs"}</span>
               </button>
               {reordering && <button type="button" className="shell-v2-mock-more-action" aria-label="Reset station order" onClick={resetOrder}>Reset station order</button>}
             </div>

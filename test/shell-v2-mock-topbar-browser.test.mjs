@@ -137,6 +137,15 @@ test("Single 50px mock top bar across every Shell v2 page, More menu, Settings m
       assert.equal(await exposure.count(), 1, `${label}: LAN exposed warning must remain visible`);
       const inBar = await exposure.evaluate(el => !!el.closest(".shell-v2-mock-topbar"));
       assert.equal(inBar, true, `${label}: LAN exposed must be the compact pill in the top bar`);
+      const lanTitle = await exposure.getAttribute("title");
+      const lanAria = await exposure.getAttribute("aria-label");
+      assert.match(lanTitle || "", /100\.64\.0\.10/, `${label}: LAN pill title must include address`);
+      assert.match(lanAria || "", /100\.64\.0\.10/, `${label}: LAN pill aria-label must include address`);
+      const dismissBtn = page.getByTestId("dismiss-lan-banner-btn");
+      assert.equal(await dismissBtn.getAttribute("title"), "Hide this warning", `${label}: X button title must be 'Hide this warning'`);
+      assert.equal(await dismissBtn.getAttribute("aria-label"), "Hide this warning", `${label}: X button aria-label must be 'Hide this warning'`);
+      const xColor = await dismissBtn.evaluate(el => getComputedStyle(el).color);
+      assert.equal(xColor, "rgb(255, 255, 255)", `${label}: X button must be white for AA contrast on maroon`);
 
       const wave = page.getByTestId("shell-v2-mock-wave");
       if (expectWave) {
@@ -231,20 +240,53 @@ test("Single 50px mock top bar across every Shell v2 page, More menu, Settings m
     await page.getByTestId("shell-v2-station-panel").waitFor();
     assert.equal(await page.getByRole("button", { name: /Back to hub/i }).count(), 0);
 
-    // Verify More menu contents
+    // Verify More menu contents + Not ready second line & contrast + Reorder tabs label
     await page.getByTestId("shell-v2-mock-more-trigger").click();
     const moreMenu = page.getByTestId("shell-v2-mock-more-menu");
     await moreMenu.waitFor();
     const secondaryIds = await moreMenu.getByTestId("shell-v2-mock-secondary-tabs").locator(".shell-v2-station-tab").evaluateAll(nodes => nodes.map(n => n.dataset.stationId));
     assert.deepEqual(secondaryIds, ["release", "inbox", "squad", "playtest", "phone", "dials", "sound"]);
     for (const unbuilt of ["playtest", "phone", "dials", "sound"]) {
-      const badge = await moreMenu.locator(`#station-tab-${unbuilt} .shell-v2-mock-not-ready`).innerText();
+      const row = moreMenu.locator(`#station-tab-${unbuilt}`);
+      const badge = await row.locator(".shell-v2-mock-not-ready").innerText();
       assert.equal(badge.trim(), "Not ready", `${unbuilt} must be marked Not ready`);
+      const forLine = await row.locator(".shell-v2-mock-tab-for").innerText();
+      assert.ok(forLine.trim().length > 0, `${unbuilt} must show forLine as a second line`);
+      const opacity = await row.evaluate(el => getComputedStyle(el).opacity);
+      assert.equal(opacity, "1", `${unbuilt} must not use blanket row opacity`);
+      assert.equal(await row.isEnabled(), true, `${unbuilt} must stay clickable`);
+      const badgeInBounds = await moreMenu.evaluate((menu, id) => {
+        const badge = menu.querySelector(`#station-tab-${id} .shell-v2-mock-not-ready`);
+        const mr = menu.getBoundingClientRect();
+        const br = badge.getBoundingClientRect();
+        return br.right <= mr.right + 1 && br.left >= mr.left - 1;
+      }, unbuilt);
+      assert.equal(badgeInBounds, true, `${unbuilt} Not ready badge must stay inside More menu bounds`);
     }
     assert.equal(await moreMenu.getByTestId("shell-v2-mock-leave").isVisible(), true);
     assert.equal(await moreMenu.getByTestId("shell-v2-mock-return").isVisible(), true);
     assert.equal(await moreMenu.getByTestId("shell-v2-mock-search").isVisible(), true);
     assert.equal(await moreMenu.getByTestId("shell-v2-mock-reorder-btn").isVisible(), true);
+    assert.equal((await moreMenu.getByTestId("shell-v2-mock-reorder-btn").innerText()).trim(), "Reorder tabs");
+
+    // Wave pseudo-element stray dot removed
+    const waveBefore = await page.getByTestId("shell-v2-mock-wave").evaluate(el => getComputedStyle(el, "::before").content);
+    assert.ok(waveBefore === "none" || waveBefore === "", `wave must not render a stray dot before it (got ${waveBefore})`);
+
+    // Save More menu screenshot at 1920x1040 (dark)
+    await page.screenshot({ path: join(shotsDir, "more-dark-1920.png"), animations: "disabled" });
+
+    // Light More menu screenshot at 1920x1040
+    await page.evaluate(() => {
+      localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "light" }));
+      document.documentElement.setAttribute("data-theme", "light");
+    });
+    await page.waitForTimeout(150);
+    await page.screenshot({ path: join(shotsDir, "more-light-1920.png"), animations: "disabled" });
+    await page.evaluate(() => {
+      localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "dark" }));
+      document.documentElement.setAttribute("data-theme", "dark");
+    });
 
     // Search via Ctrl+K still works
     await page.keyboard.press("Escape");
@@ -296,7 +338,27 @@ test("Single 50px mock top bar across every Shell v2 page, More menu, Settings m
       return items.filter(el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().right > rightEdge + 1).map(el => el.textContent?.trim());
     });
     assert.deepEqual(clippedRight, [], `no top-bar items may be clipped at 1280px: ${clippedRight.join(", ")}`);
+
+    // At 1280px: short 'Keep building' visible text keeps full title & accessible name; hidden wave text lives on project switcher
+    const keepBtn = page.getByTestId("shell-v2-keep-building");
+    assert.equal((await keepBtn.innerText()).replace(/\s+/g, " ").trim(), "Keep building");
+    assert.match((await keepBtn.getAttribute("title")) || "", /Keep building while I.m away/);
+    assert.match((await keepBtn.getAttribute("aria-label")) || "", /Keep building while I.m away/);
+    const projBtn = page.getByTestId("shell-v2-project-switcher");
+    assert.match((await projBtn.getAttribute("title")) || "", /Wave 4/);
+    assert.match((await projBtn.getAttribute("aria-label")) || "", /Wave 4/);
+
     await page.screenshot({ path: join(shotsDir, "timeline-1280x720.png"), animations: "disabled" });
+
+    // More menu screenshot at 1280x720
+    await page.getByTestId("shell-v2-mock-more-trigger").click();
+    await page.getByTestId("shell-v2-mock-more-menu").waitFor();
+    await page.screenshot({ path: join(shotsDir, "more-dark-1280.png"), animations: "disabled" });
+    await page.keyboard.press("Escape");
+
+    // Verify LAN pill X dismiss still works
+    await page.getByTestId("dismiss-lan-banner-btn").click();
+    assert.equal(await page.getByTestId("exposed-network-banner").count(), 0, "dismissing LAN pill X must hide warning");
 
     // Wordmark goes Home
     await page.getByTestId("shell-v2-wordmark").click();
