@@ -4,7 +4,7 @@ import { focusOneChat } from "./prefillOverlordChat";
 import { armRiffChip, clearRiffChip, makeRiffChip, oneChatOnScreen, riffChipLabel } from "./mockRiffChip";
 import { oneChatFoldOn, type OneChatChip } from "./oneChatPrefill";
 import MockFrame from "./MockFrame";
-import { previousVersion, resolveSelected, type MockVersion } from "./mockArtifactView";
+import { isOutsideVersion, previousVersion, resolveSelected, type MockVersion } from "./mockArtifactView";
 
 export type MockArtifactPaneProps = {
   versions: MockVersion[];
@@ -54,6 +54,7 @@ export default function MockArtifactPane({ versions, selectedVersion, busy = fal
     focusOneChat();
   };
   const prev = current ? previousVersion(versions, current.version) : null;
+  const outside = isOutsideVersion(current);
 
   if (!current) {
     return (
@@ -71,12 +72,13 @@ export default function MockArtifactPane({ versions, selectedVersion, busy = fal
         <select data-testid="mock-version-picker" aria-label="Version" value={current.version} onChange={e => onSelect(Number(e.target.value))}>
           {versions.map(v => <option key={v.version} value={v.version}>{`v${v.version}`}</option>)}
         </select>
+        {outside ? <span className="mock-artifact-origin" data-testid="mock-origin-label">From outside</span> : null}
         <button type="button" data-testid="mock-undo" disabled={prev === null} onClick={() => prev !== null && onSelect(prev)}>Undo</button>
         <button type="button" data-testid="mock-pin" disabled={busy} onClick={() => onPin(current.version)}>Pin as layout spec</button>
       </div>
       {!scriptsAllowed ? (
         <div className="mock-artifact-inert" role="status" data-testid="mock-scripts-off">
-          <span>Model-written v{current.version}: preview without scripts.</span>
+          <span>{outside ? `From outside v${current.version}: preview without scripts.` : `Model-written v${current.version}: preview without scripts.`}</span>
           {onRunScripts ? <button type="button" data-testid="mock-run-scripts" onClick={() => onRunScripts(current.version)}>Run it</button> : null}
         </div>
       ) : null}

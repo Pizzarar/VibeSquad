@@ -136,3 +136,30 @@ test("H2: scripts:false gives an empty sandbox on the outer and inner frame, sam
   assert.match(on.props.srcDoc, /<iframe sandbox="allow-scripts" csp=/);
   assert.throws(() => buildMockShell("<p></p>", "T", "allow-scripts allow-same-origin"));
 });
+
+test("L2: full self-contained HTML page renders script-less with styles/markup intact and no allow-scripts", () => {
+  const fullPage = [
+    "<!DOCTYPE html>",
+    '<html lang="en">',
+    "<head>",
+    '  <meta charset="utf-8">',
+    "  <title>Claude Design</title>",
+    "  <style>body{background:#121212;color:#f5f5f5;font-family:sans-serif}.card{padding:16px}</style>",
+    "</head>",
+    "<body>",
+    '  <main class="card"><h1>Decide</h1><p>Static preview</p></main>',
+    "  <script>document.body.innerHTML = 'should not run';</script>",
+    "</body>",
+    "</html>",
+  ].join("\n");
+  const off = getMockFrameProps(fullPage, "Claude Design", { scripts: false });
+  assert.equal(off.ok, true);
+  assert.equal(off.props.sandbox, "");
+  assert.equal(off.props.csp, MOCK_CSP);
+  assert.doesNotMatch(off.props.srcDoc, /allow-scripts/);
+  assert.match(off.props.srcDoc, /<iframe sandbox="" csp=/);
+  assert.ok(off.props.mockDoc.startsWith(MOCK_PROLOGUE));
+  assert.equal(off.props.mockDoc.slice(MOCK_PROLOGUE.length), fullPage);
+  assert.ok(off.props.srcDoc.includes("background:#121212"));
+  assert.ok(off.props.srcDoc.includes("Static preview"));
+});

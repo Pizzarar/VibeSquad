@@ -15,11 +15,12 @@ const err = (e) => {
 };
 async function guard(fn) { try { return await fn(); } catch (e) { return err(e); } }
 
-export const createMockHandler = (project, { html, title, createdBy } = {}, options) =>
-  guard(async () => ok(await createMock(project, html, { title: title ?? null, createdBy: createdBy ?? null }, options), 201));
+// @Dra L2: pasted/imported HTML is always tagged createdBy "import" on the server; client-supplied createdBy is ignored.
+export const createMockHandler = (project, { html, title } = {}, options) =>
+  guard(async () => ok(await createMock(project, html, { title: title ?? null, createdBy: "import" }, options), 201));
 
-export const addVersionHandler = (project, id, { html, title, createdBy } = {}, options) =>
-  guard(async () => ok(await addMockVersion(project, id, html, { title: title ?? null, createdBy: createdBy ?? null }, options), 201));
+export const addVersionHandler = (project, id, { html, title } = {}, options) =>
+  guard(async () => ok(await addMockVersion(project, id, html, { title: title ?? null, createdBy: "import" }, options), 201));
 
 export const listVersionsHandler = (project, id, options) =>
   guard(async () => {

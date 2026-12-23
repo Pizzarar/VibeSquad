@@ -2591,7 +2591,8 @@ async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
     if (!playable.isValidProjectSlug(project)) return sendJson(res, 400, { ok: false, error: "INVALID_PROJECT", message: "Invalid project slug" });
     const o = { homeDir: opts.homeDir };
     // sanitizeBody strips `title` (an internal lane key), so take the mock title from the raw body; addVersion validates it.
-    const meta = { title: raw?.title, createdBy: "owner" };
+    // @Dra L2: pasted/imported HTML is always createdBy "import" on the server; never accept createdBy from the client.
+    const meta = { title: raw?.title, createdBy: "import" };
     // @Dra M3b fix2 L1: the owner closing the request (tab closed, fetch aborted) cancels the riff: the seat is cancelled and
     // archived, and nothing is saved. `close` on the response before it ended = the connection went away.
     const ctl = new AbortController();

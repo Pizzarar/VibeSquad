@@ -100,22 +100,45 @@ test("api client: urls, bodies, error mapping", async () => {
   await assert.rejects(getMock("game", "mock_x", 1, html), /Request failed \(502\)/);
 });
 
-// @Dra seat fix H2: per-version script gate (MockStation state).
+// @Dra seat fix H2 + L2: per-version script gate (MockStation state).
 import { approveRun, scriptsAllowed, versionKey } from "../src/mockStationLogic.ts";
-test("H2: owner versions run; seat/unknown versions wait for Run it on that exact version", () => {
+import { isOutsideVersion, previousVersion } from "../src/mockArtifactView.ts";
+test("H2+L2: import, legacy owner, seat, and unknown versions all wait for Run it on that exact version", () => {
   const none = new Set();
-  assert.equal(scriptsAllowed({ version: 1, createdBy: "owner" }, "mock_a", none), true, "pasted: unchanged behaviour");
+  assert.equal(scriptsAllowed({ version: 1, createdBy: "import" }, "mock_a", none), false, "pasted/imported: scripts off until Run it");
+  assert.equal(scriptsAllowed({ version: 1, createdBy: "owner" }, "mock_a", none), false, "legacy owner: indistinguishable from paste, fails closed");
   assert.equal(scriptsAllowed({ version: 2, createdBy: "seat" }, "mock_a", none), false);
   assert.equal(scriptsAllowed({ version: 3 }, "mock_a", none), false, "missing createdBy fails closed");
   assert.equal(scriptsAllowed({ version: 3, createdBy: null }, "mock_a", none), false);
   assert.equal(scriptsAllowed(null, "mock_a", none), false);
-  assert.equal(scriptsAllowed({ version: 1, createdBy: "owner" }, null, none), false);
-  const ok2 = approveRun(none, "mock_a", 2);
+  assert.equal(scriptsAllowed({ version: 1, createdBy: "import" }, null, none), false);
+  const ok1 = approveRun(none, "mock_a", 1);
   assert.equal(none.size, 0, "approveRun never mutates the old set");
-  assert.equal(scriptsAllowed({ version: 2, createdBy: "seat" }, "mock_a", ok2), true);
-  assert.equal(scriptsAllowed({ version: 4, createdBy: "seat" }, "mock_a", ok2), false, "approving v2 never runs v4");
-  assert.equal(scriptsAllowed({ version: 2, createdBy: "seat" }, "mock_b", ok2), false, "per artifact");
+  assert.equal(scriptsAllowed({ version: 1, createdBy: "import" }, "mock_a", ok1), true, "Run it approves that exact import version");
+  assert.equal(scriptsAllowed({ version: 1, createdBy: "owner" }, "mock_a", ok1), true, "Run it approves that exact legacy owner version");
+  assert.equal(scriptsAllowed({ version: 2, createdBy: "seat" }, "mock_a", ok1), false, "riff on approved import never inherits trust silently");
+  assert.equal(scriptsAllowed({ version: 2, createdBy: "import" }, "mock_a", ok1), false, "pasted v2 never inherits v1 approval");
+  assert.equal(scriptsAllowed({ version: 1, createdBy: "import" }, "mock_b", ok1), false, "per artifact");
   assert.equal(versionKey("mock_a", 2), "mock_a:v2");
+});
+test("L2: Undo from approved riff back to unapproved import/owner keeps scripts off", () => {
+  const versions = [
+    { version: 1, createdBy: "import" },
+    { version: 2, createdBy: "seat" },
+  ];
+  const approvedV2 = approveRun(new Set(), "mock_a", 2);
+  assert.equal(scriptsAllowed(versions[1], "mock_a", approvedV2), true);
+  const undoTarget = previousVersion(versions, 2);
+  assert.equal(undoTarget, 1);
+  assert.equal(scriptsAllowed(versions[0], "mock_a", approvedV2), false, "Undo to v1 does not inherit v2 approval");
+});
+test("L2: isOutsideVersion flags import and legacy owner, not seat or unknown", () => {
+  assert.equal(isOutsideVersion({ createdBy: "import" }), true);
+  assert.equal(isOutsideVersion({ createdBy: "owner" }), true);
+  assert.equal(isOutsideVersion({ createdBy: "seat" }), false);
+  assert.equal(isOutsideVersion({ createdBy: null }), false);
+  assert.equal(isOutsideVersion({}), false);
+  assert.equal(isOutsideVersion(null), false);
 });
 test("H2: MockStation wires the gate into the pane", async () => {
   const { readFileSync } = await import("node:fs");

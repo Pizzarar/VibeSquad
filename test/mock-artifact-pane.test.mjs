@@ -58,4 +58,21 @@ test("H2: scriptsAllowed=false renders a script-less frame and a Run it button; 
   const on = render({ versions, selectedVersion: 1, scriptsAllowed: true, onRunScripts: noop });
   assert.match(on, /data-scripts="on"/); assert.doesNotMatch(on, /mock-run-scripts/); assert.match(on, /sandbox="allow-scripts"/);
   assert.match(render({ versions, selectedVersion: 1 }), /data-scripts="off"/, "no prop: fail closed");
+  assert.doesNotMatch(off, /data-testid="mock-origin-label"/, "seat version is not labeled From outside");
+  assert.match(off, /Model-written v1/);
+});
+test("L2: import and legacy owner versions show From outside label and keep scripts off until Run it", () => {
+  for (const createdBy of ["import", "owner"]) {
+    const versions = [{ version: 1, html: "<!doctype html><html><body><p>ext</p><script>x()</script></body></html>", createdBy }];
+    const off = render({ versions, selectedVersion: 1, scriptsAllowed: false, onRunScripts: noop });
+    assert.match(off, /data-testid="mock-origin-label">From outside<\/span>/, createdBy);
+    assert.match(off, /From outside v1: preview without scripts\./, createdBy);
+    assert.match(off, /data-testid="mock-run-scripts"/, createdBy);
+    assert.match(off, /data-scripts="off"/, createdBy);
+    assert.doesNotMatch(off, /allow-scripts/, createdBy);
+    const on = render({ versions, selectedVersion: 1, scriptsAllowed: true, onRunScripts: noop });
+    assert.match(on, /data-testid="mock-origin-label">From outside<\/span>/, "label stays visible after Run it");
+    assert.match(on, /data-scripts="on"/, createdBy);
+    assert.doesNotMatch(on, /mock-run-scripts/, createdBy);
+  }
 });
