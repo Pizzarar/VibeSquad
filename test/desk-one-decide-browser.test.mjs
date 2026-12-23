@@ -158,6 +158,76 @@ test("One Decide: phone Needs you tab opens the same One Decide page", { skip, t
   });
 });
 
+test("One Decide: phone drafts on ordinary ask and chat ask survive switching tab and back", { skip, timeout: 120_000 }, async t => {
+  const overlordAgent = {
+    id: "rn-overlord-phone",
+    title: "Overlord",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/vibesquad",
+    labels: { team: "vibesquad", lane: "riffbot", role: "lead" },
+  };
+  const chatFence = "Need a call.\n\n```vs:decision\nsummary: Ship phone draft fix?\ndecides: Whether half-typed replies survive tab switches\ndo: Keep them\nalt: Drop them\n```\n";
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [ask("a1")] } })],
+        [/\/runner\/agents\/rn-overlord-phone\/timeline\?/, route => route.fulfill({
+          json: {
+            entries: [{ timestamp: "2026-12-22T15:00:00.000Z", seqStart: 1, item: { type: "assistant_message", text: chatFence } }],
+            hasOlder: false,
+          },
+        })],
+      ],
+      url: baseUrl + "/?riff=1&calm=1&team=vibesquad",
+      contextOptions: { viewport: { width: 390, height: 844 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.firstRunDone", "1");
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([overlordAgent])} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+    });
+    const needsTab = page.locator("#shell-v2-phone-tab-needs");
+    const chatTab = page.locator("#shell-v2-phone-tab-chat");
+    await needsTab.waitFor();
+    await needsTab.click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+
+    const ordinaryInput = page.getByTestId("boring-decision-input-a1");
+    await ordinaryInput.waitFor();
+    await ordinaryInput.fill("half-typed ordinary phone reply");
+
+    const chatInput = page.locator('[data-testid^="decide-chat-input-"]').first();
+    await chatInput.waitFor();
+    await chatInput.fill("half-typed chat phone reply");
+
+    // Switch to Chat tab (unmounts BoringDecisionDesk) and back to Needs tab
+    await chatTab.click();
+    await page.getByTestId("boring-decision-desk").waitFor({ state: "detached" });
+    await needsTab.click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+
+    assert.equal(await page.getByTestId("boring-decision-input-a1").inputValue(), "half-typed ordinary phone reply");
+    await page.locator('[data-testid^="decide-chat-input-"]').first().waitFor();
+    assert.equal(await page.locator('[data-testid^="decide-chat-input-"]').first().inputValue(), "half-typed chat phone reply");
+  });
+});
+
 test("One Decide: real asks come before proposals waiting, and failed proposals show em-dash", { skip, timeout: 120_000 }, async t => {
   await visit(t, { items: [ask("a1")], proposalsStatus: 503 }, async page => {
     await page.getByTestId("shell-v2-decide-open").click();

@@ -2097,6 +2097,7 @@ export function DecisionDeskWorkspace({ active, attention, centerTitle, children
 }
 
 const pendingOneDecideChatAsks = new Set<string>();
+const chatAskDrafts = new Map<string, string>();
 
 function OneDecideChatAskCard({
   projectId,
@@ -2113,7 +2114,15 @@ function OneDecideChatAskCard({
   offer: ChatDecisionState;
   targeted: boolean;
 }) {
-  const [reply, setReply] = useState("");
+  const [reply, setReplyState] = useState(() => chatAskDrafts.get(offer.id) ?? "");
+  useEffect(() => {
+    setReplyState(chatAskDrafts.get(offer.id) ?? "");
+  }, [offer.id]);
+  const setReply = (value: string) => {
+    if (value) chatAskDrafts.set(offer.id, value);
+    else chatAskDrafts.delete(offer.id);
+    setReplyState(value);
+  };
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const canAnswer = getDeviceRole() === "owner" && !getLocalReadOnly();
@@ -2127,6 +2136,7 @@ function OneDecideChatAskCard({
       await sendMessage(agentId, text);
       const agent = getPaseoState().agents.get(agentId);
       if (agent && ownerNeedsYouOf(agent)) await clearNeedsYou(agent, { optimistic: true }).catch(() => undefined);
+      setReply("");
       dismissDecision(offer.id);
     } catch (e) {
       setErr(`Could not send: ${(e as Error)?.message ?? e}`);
@@ -2138,6 +2148,7 @@ function OneDecideChatAskCard({
 
   const dismiss = () => {
     if (!canAnswer || pendingOneDecideChatAsks.has(offer.id)) return;
+    setReply("");
     dismissDecision(offer.id);
   };
 
