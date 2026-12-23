@@ -604,6 +604,7 @@ export type FeatureGanttProps = {
   onOpenDecide?: (target?: TimelineDecideTarget) => void;
   onOpenTry?: () => void;
   onOpenAgent?: (agentId: string) => void;
+  onOpenFeature?: (key: string) => void;
   problems?: readonly string[];
   onRetry?: () => void;
 };
@@ -620,6 +621,7 @@ export function FeatureGantt({
   onAskOverlord,
   onOpenDecide,
   onOpenTry,
+  onOpenFeature,
   problems,
   onRetry,
 }: FeatureGanttProps) {
@@ -1232,10 +1234,10 @@ export function FeatureGantt({
                   type="button"
                   className="mock-t"
                   data-testid="fg-open-feature"
-                  aria-expanded={detailOpen}
-                  onClick={() => setDetailOpen(v => !v)}
+                  aria-expanded={onOpenFeature ? undefined : detailOpen}
+                  onClick={() => (onOpenFeature ? onOpenFeature(selected.key) : setDetailOpen(v => !v))}
                 >
-                  {detailOpen ? "Hide detail" : "Open feature"}
+                  {!onOpenFeature && detailOpen ? "Hide detail" : "Open feature"}
                 </button>
               </div>
               {detailOpen && (

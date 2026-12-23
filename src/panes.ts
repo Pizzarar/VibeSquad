@@ -137,7 +137,7 @@ export const paneOfAgent = (id: string): Pane => paneIn(state, id) ?? state.acti
 type TabKind = {
   kind: string;
   prefix: string;
-  field: "screenId" | "artifactId" | "stationId";
+  field: "screenId" | "artifactId" | "stationId" | "featureKey";
 };
 
 const tabKinds = new Map<string, TabKind>();
@@ -152,13 +152,16 @@ export function resolveTabKind(id: string | null) {
     .find(({ prefix }) => id.startsWith(prefix));
   if (!route || id.length === route.prefix.length) return null;
   return { kind: route.kind, [route.field]: id.slice(route.prefix.length) } as {
-    kind: string; screenId?: string; artifactId?: string; stationId?: string;
+    kind: string; screenId?: string; artifactId?: string; stationId?: string; featureKey?: string;
   };
 }
 
 registerTabKind({ kind: "station", prefix: "station:", field: "stationId" });
+registerTabKind({ kind: "feature", prefix: "feature:", field: "featureKey" });
 registerTabKind({ kind: "wireframe", prefix: "wireframe:", field: "screenId" });
 registerTabKind({ kind: "wireframe", prefix: "wireframe:mock:", field: "artifactId" });
+
+export const featureTabId = (key: string) => `feature:${key}`;
 
 export function activeTabId(panes: PanesState) {
   return panes[panes.activePane === "right" && panes.split ? "rightActiveId" : "leftActiveId"];
