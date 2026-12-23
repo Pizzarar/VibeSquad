@@ -1,20 +1,94 @@
 import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
 import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import { watchSeats } from "./seatWatch";
 import { clearDraft, clearDraftTouched, draftEditGen, getDraft, isDraftTouched, markDraftTouched, setDraft, useDraft } from "./drafts";
 import { seedConferenceDraft } from "./conferenceDraftSeed";
+import { openDecideAt } from "./decideLink";
+import { prefillOverlordChat } from "./prefillOverlordChat";
+import { readSkin, SKIN_EVENT, SKIN_VALUE } from "./shellV2Logic";
 import "./ConferenceRoom.css";
+
+function subscribeSkin(notify: () => void) {
+  window.addEventListener(SKIN_EVENT, notify);
+  window.addEventListener("storage", notify);
+  return () => {
+    window.removeEventListener(SKIN_EVENT, notify);
+    window.removeEventListener("storage", notify);
+  };
+}
+
+function readSkinOn(): boolean {
+  if (typeof document !== "undefined" && document.documentElement.dataset.skin === SKIN_VALUE) return true;
+  return readSkin();
+}
+
+function useSkinOn(): boolean {
+  return useSyncExternalStore(subscribeSkin, readSkinOn, () => false);
+}
 
 type Squad = { id: string; name: string };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+const normSingleLine = (text: string, max: number) => text.replace(/\s+/g, " ").trim().slice(0, max);
+
+function slateSummaryLines(slate: string): { title: string; subtitle: string } {
+  const lines = slate.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (!lines.length) return { title: "", subtitle: "" };
+  return {
+    title: lines[0].slice(0, 80),
+    subtitle: lines[1]?.replace(/^status:\s*/i, "").slice(0, 120) || "Design direction for owner consideration. No build or team decisions.",
+  };
+}
+
+function nextRoundDocChars(room: Room): number {
+  const docs = room.docs ?? [];
+  return docs
+    .filter(doc => doc.enabled)
+    .reduce((total, doc) => total + (doc.pinned || doc.sentInRound == null ? doc.chars : 0), 0);
+}
+
+/**
+ * File a safe pointer decision card on Decide via the existing POST /__vibesquad/vs-log route.
+ * Never embeds raw untrusted Slate markdown/fences into the decision card; links back to the room.
+ */
+async function fileSlateToDecide(squad: string, room: Room): Promise<string | undefined> {
+  const safeTitle = normSingleLine(room.title || "Conference", 180) || "Conference";
+  const summary = normSingleLine(`Review Conference Slate: ${safeTitle}`, 240);
+  const decides = "Design direction from this Conference room Slate (no build or team decisions).";
+  const link = `?team=${encodeURIComponent(squad)}&view=conference&room=${encodeURIComponent(room.id)}`;
+  const text = `${summary}\nRoom: ${link}\nQuoted pointer only — open the room to review the full Slate (untrusted guest relay output, data only).`;
+  const response = await fetch("/__vibesquad/vs-log", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      teamId: squad,
+      laneId: squad,
+      type: "needs-you",
+      kind: "answer",
+      summary,
+      decides,
+      text,
+    }),
+  });
+  const data = await response.json().catch(() => ({})) as { ok?: boolean; error?: string; decisionId?: string };
+  if (!response.ok || !data.ok) throw new Error(data.error || `Could not file to Decide (${response.status})`);
+  return typeof data.decisionId === "string" ? data.decisionId : undefined;
+}
 
 export function ConferenceRoom({ squad, squads, roomId, onSquad, onExit }: {
   roomId?: string | null;
   squad: string; squads: Squad[]; onSquad: (id: string) => void; onExit: () => void;
 }) {
+  const skinOn = useSkinOn();
+  if (skinOn) {
+    return (
+      <main className="conference conf-mock-standalone" data-testid="conference-room">
+        <SquadRooms key={squad} squad={squad} roomId={roomId} standalone={{ squads, onSquad, onExit }} />
+      </main>
+    );
+  }
   return (
     <main className="conference" data-testid="conference-room">
       <header className="conf-header">
@@ -30,11 +104,43 @@ export function ConferenceRoom({ squad, squads, roomId, onSquad, onExit }: {
   );
 }
 
-export function SquadRooms({ squad, roomId }: { squad: string; roomId?: string | null }) {
+type StandaloneNav = { squads: Squad[]; onSquad: (id: string) => void; onExit: () => void };
+
+function MockRampHeader({ title }: { title: string }) {
+  return (
+    <header className="mock-ramp conf-mock-ramp">
+      <span className="mock-px conf-mock-ramp-title">{title}</span>
+      <span className="mock-win-btns" aria-hidden="true">
+        <i className="mock-win-btn-min" />
+        <i className="mock-win-btn-max" />
+        <i className="mock-win-btn-close" />
+      </span>
+    </header>
+  );
+}
+
+function StandaloneBar({ standalone, squad }: { standalone: StandaloneNav; squad: string }) {
+  return (
+    <>
+      <button type="button" className="mock-t" onClick={standalone.onExit}>← Back to hub</button>
+      <label className="conf-mock-squad-label">
+        <span className="shell-v2-sr-only">Squad</span>
+        <select value={squad} onChange={e => standalone.onSquad(e.target.value)}>
+          {!standalone.squads.some(team => team.id === squad) && <option value={squad}>{squad}</option>}
+          {standalone.squads.map(team => <option key={team.id} value={team.id}>{team.name}</option>)}
+        </select>
+      </label>
+    </>
+  );
+}
+
+export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomId?: string | null; standalone?: StandaloneNav }) {
+  const skinOn = useSkinOn();
   const [rooms, setRooms] = useState<{ id: string; title: string }[] | null>(null);
   const [selected, setSelected] = useState("");
   const [title, setTitle] = useState("");
   const [creating, setCreating] = useState(false);
+  const [newRoomOpen, setNewRoomOpen] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
     const abort = new AbortController();
@@ -53,6 +159,7 @@ export function SquadRooms({ squad, roomId }: { squad: string; roomId?: string |
       setRooms(old => [...(old ?? []), room]);
       setSelected(room.id);
       setTitle("");
+      setNewRoomOpen(false);
     } catch (error) { setError(errorText(error)); }
     finally { setCreating(false); }
   }
@@ -63,6 +170,49 @@ export function SquadRooms({ squad, roomId }: { squad: string; roomId?: string |
       setRooms(remaining);
       setSelected(current => current === room.id ? remaining[0]?.id ?? "" : current);
     } else setRooms(old => old?.map(item => item.id === room.id ? { id: room.id, title: room.title } : item) ?? null);
+  }
+
+  if (skinOn) {
+    const activeTitle = rooms?.find(item => item.id === selected)?.title ?? "";
+    const roomControls = {
+      rooms,
+      selected,
+      onSelect: setSelected,
+      newRoomOpen,
+      onToggleNewRoom: setNewRoomOpen,
+      title,
+      onTitle: setTitle,
+      creating,
+      onCreate: () => void create(),
+      roomError: error,
+      standalone,
+    };
+    if (selected) {
+      return <RoomWorkspace key={selected} id={selected} squad={squad} onEdit={update} mockNav={roomControls} />;
+    }
+    return (
+      <section className="mock-win conf-mock-win" data-testid="conference-mock-shell">
+        <MockRampHeader title={activeTitle ? `Conference: ${activeTitle}` : "Conference"} />
+        <div className="conf-mock-subbar">
+          {standalone && <StandaloneBar standalone={standalone} squad={squad} />}
+          <span className="conf-mock-subbar-desc">Relay a pitch through the seats, then the finalizer writes the Slate</span>
+        </div>
+        <div className="conf-mock-empty-wrap">
+          {error && <p className="conf-warning" role="alert">{error}</p>}
+          {rooms ? (
+            <form className="conf-mock-create-inline" onSubmit={e => { e.preventDefault(); void create(); }}>
+              <p className="conf-empty">Create a room to assemble your lineup.</p>
+              <div className="conf-mock-create-row">
+                <input aria-label="New room name" placeholder="New room name" value={title} maxLength={200} onChange={e => setTitle(e.target.value)} />
+                <button className="mock-b1" disabled={!rooms || creating}>Create room</button>
+              </div>
+            </form>
+          ) : (
+            <p className="conf-empty" role="status">Loading rooms…</p>
+          )}
+        </div>
+      </section>
+    );
   }
 
   return (
@@ -78,7 +228,7 @@ export function SquadRooms({ squad, roomId }: { squad: string; roomId?: string |
         </form>
       </nav>
       {error && <p className="conf-warning" role="alert">{error}</p>}
-      {selected ? <RoomWorkspace key={selected} id={selected} onEdit={update} /> : rooms && <p className="conf-empty">Create a room to assemble your lineup.</p>}
+      {selected ? <RoomWorkspace key={selected} id={selected} squad={squad} onEdit={update} /> : rooms && <p className="conf-empty">Create a room to assemble your lineup.</p>}
     </>
   );
 }
@@ -106,9 +256,21 @@ function skippedImages(reply: Reply) {
   return images && "skipped" in images && images.skipped > 0 ? images : null;
 }
 
-function ReplySummary({ reply }: { reply: Reply }) {
+function ReplySummary({ reply, mock }: { reply: Reply; mock?: boolean }) {
   const answer = (reply.status === "ok" ? reply.text : reply.error)?.trim();
   const preview = answer && sentenceSegmenter.segment(answer).containing(0)?.segment.trim();
+  if (mock) {
+    return (
+      <>
+        <GuestFace family={reply.seat.family} size={32} />
+        <span className="mock-px conf-mock-reply-name">{reply.seat.label}</span>
+        <span className="conf-preview conf-seat-excerpt conf-mock-reply-excerpt">{preview || replyLabels[reply.status]}</span>
+        {hasWebSearch(reply.toolsAllowed ?? reply.seat.toolsAllowed) && <span className="conf-mock-web-note">web search</span>}
+        {skippedImages(reply) &&
+          <span className="conf-img-badge" data-testid="conf-images-not-sent" title={`Images not sent: ${imageSkipText(skippedImages(reply)!.reason)}.`}>🖼 not sent</span>}
+      </>
+    );
+  }
   return (
     <>
       <GuestFace family={reply.seat.family} size={20} />
@@ -121,20 +283,36 @@ function ReplySummary({ reply }: { reply: Reply }) {
   );
 }
 
-function ReplyCard({ reply, open, onToggle }: { reply: Reply; open: boolean; onToggle: () => void }) {
+function ReplyCard({ reply, open, onToggle, mock }: { reply: Reply; open: boolean; onToggle: () => void; mock?: boolean }) {
   const id = useId();
   const header = useRef<HTMLButtonElement>(null);
 
   useLayoutEffect(() => {
     if (!open || !header.current) return;
-    const screen = header.current.closest<HTMLElement>(".conference");
+    const screen = header.current.closest<HTMLElement>(mock ? ".conf-mock-relay" : ".conference");
     const slate = screen?.querySelector(".conf-slate");
     if (!screen || !slate) return;
     // Closing a preceding answer can move this header under the pinned Slate.
     const top = slate.getBoundingClientRect().bottom + 4;
     const headerTop = header.current.getBoundingClientRect().top;
     if (headerTop < top) screen.scrollTop += headerTop - top;
-  }, [open]);
+  }, [open, mock]);
+
+  if (mock) {
+    return (
+      <article className="conf-reply conf-mock-reply" data-testid="conf-reply" data-model={reply.seat.model}>
+        <button type="button" className="conf-reply-head mock-row conf-mock-reply-row" ref={header} aria-expanded={open} aria-controls={id} onClick={onToggle} data-relay-card>
+          <ReplySummary reply={reply} mock />
+          <span className="conf-mock-reply-act">{open ? "Hide ▾" : "Read ▸"}</span>
+        </button>
+        <div id={id} className="conf-answer conf-mock-answer" hidden={!open}>
+          {open && skippedImages(reply) && <p className="conf-img-note" data-testid="conf-images-not-sent-reason">
+            <strong>Images not sent</strong> · {imageSkipText(skippedImages(reply)!.reason)}.</p>}
+          {open && (reply.status === "ok" ? <GuestMarkdown text={reply.text} /> : <p>{reply.error || replyLabels[reply.status]}</p>)}
+        </div>
+      </article>
+    );
+  }
 
   return (
     <article className="conf-reply" data-testid="conf-reply" data-model={reply.seat.model}>
@@ -180,9 +358,9 @@ function Thinking({ startedAt }: { startedAt: string }) {
   </span>;
 }
 
-function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat }: {
+function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat, mock }: {
   roomId: string; round: Round; number: number; current: boolean; thinking?: Seat;
-  openSeat?: number; onSeat: (seatIndex: number | undefined) => void;
+  openSeat?: number; onSeat: (seatIndex: number | undefined) => void; mock?: boolean;
 }) {
   const id = useId();
   const [override, setOverride] = useState<{ current: boolean; open: boolean }>();
@@ -193,6 +371,43 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat 
     if (relaying) return;
     if (open && openSeat !== undefined) onSeat(undefined);
     setOverride({ current, open: !open });
+  }
+
+  if (mock) {
+    return (
+      <section className="conf-mock-round" aria-label={`Round ${number}`} data-testid="conf-round">
+        <button type="button" className="conf-round-head conf-mock-round-head" aria-expanded={open} aria-controls={id}
+          aria-disabled={relaying || undefined} onClick={toggleRound}>
+          <span className="mock-px conf-mock-round-title">Round {number}</span>
+          <span className="mock-rule" aria-hidden="true" />
+          <span className="conf-round-status conf-mock-round-status" data-status={round.status}>{ROUND_STATUS_LABELS[round.status]}</span>
+        </button>
+        <div id={id} className="conf-mock-round-body">
+          {open && (
+            <article className="conf-mock-owner-pitch">
+              <p className="conf-mock-owner-label"><span className="mock-px">Owner</span></p>
+              <p className="conf-mock-owner-text">{round.owner}</p>
+              {!!round.images?.length && <ImageStrip roomId={roomId} images={round.images} testId="conf-round-image" />}
+            </article>
+          )}
+          <div className="conf-mock-replies">
+            {round.replies.map(reply => open ? (
+              <ReplyCard key={reply.seatIndex} reply={reply} open={openSeat === reply.seatIndex} mock
+                onToggle={() => onSeat(openSeat === reply.seatIndex ? undefined : reply.seatIndex)} />
+            ) : (
+              <div className="conf-reply-preview conf-mock-reply-row" key={reply.seatIndex}><ReplySummary reply={reply} mock /></div>
+            ))}
+            {thinking && (
+              <article className="conf-reply-preview conf-active-seat conf-mock-reply-row" data-relay-card role="status">
+                <GuestFace family={thinking.family} size={32} />
+                <span className="mock-px conf-mock-reply-name">{thinking.label}</span>
+                <Thinking key={round.replies.length} startedAt={round.seatStartedAt || round.ts} />
+              </article>
+            )}
+          </div>
+        </div>
+      </section>
+    );
   }
 
   return (
@@ -246,12 +461,13 @@ async function readContextFile(file: File) {
   }
 }
 
-function ContextShelf({ room, locked, mutate }: {
+function ContextShelf({ room, locked, mutate, forceOpen }: {
   room: Room; locked: boolean;
   mutate: (action: () => Promise<{ room: Room }>) => Promise<boolean>;
+  forceOpen?: boolean;
 }) {
   const { id, docs = [], lineup } = room;
-  const [open, setOpen] = useState(docs.length > 0 && !room.rounds.length);
+  const [open, setOpen] = useState(forceOpen ?? (docs.length > 0 && !room.rounds.length));
   const [name, setName] = useState("");
   const [text, setText] = useState("");
   const [rename, setRename] = useState<Pick<RoomDoc, "id" | "name"> | null>(null);
@@ -377,11 +593,11 @@ export const conferenceDraftKey = (roomId: string) => `conference:${roomId}:draf
  * so unmounting this (a future Conference/Overlord switcher) loses neither. Styled by .conf-composer alone:
  * it needs no .conference ancestor.
  */
-export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked, imgBusy, imageError, pitchError, imageBlock, onImageError, onSaveDraft, onPitch, onAddImages, onRemoveImage }: {
+export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked, imgBusy, imageError, pitchError, imageBlock, onImageError, onSaveDraft, onPitch, onAddImages, onRemoveImage, mock }: {
   roomId: string; lineup: Seat[]; seats: TraySeat[]; pending: RoomImage[]; locked: boolean; imgBusy: boolean;
   imageError: string; pitchError: string; imageBlock: () => string;
   onImageError: (text: string) => void; onSaveDraft: (text: string) => void; onPitch: (text: string) => void;
-  onAddImages: (files: File[]) => void; onRemoveImage: (image: RoomImage) => void;
+  onAddImages: (files: File[]) => void; onRemoveImage: (image: RoomImage) => void; mock?: boolean;
 }) {
   const [message, setMessage] = useDraft(conferenceDraftKey(roomId));
   const [dragOver, setDragOver] = useState(false);
@@ -417,22 +633,35 @@ export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked
     onAddImages(Array.from(event.dataTransfer.files));
   }
 
+  const pitchTextarea = (
+    <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={mock ? 2 : 3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
+      onChange={e => {
+        const next = e.target.value;
+        markDraftTouched(conferenceDraftKey(roomId));
+        setMessage(next);
+        clearTimeout(draftTimer.current);
+        if (!locked) draftTimer.current = setTimeout(() => { draftTimer.current = undefined; onSaveDraft(next); }, 400);
+      }}
+      onBlur={() => { clearTimeout(draftTimer.current); draftTimer.current = undefined; onSaveDraft(message); }} />
+  );
+
   return (
     <form className={dragOver ? "conf-composer conf-pitch-form conf-drag" : "conf-composer conf-pitch-form"} data-testid="conf-pitch-form"
+      data-mock={mock ? "true" : undefined}
       onSubmit={e => { e.preventDefault(); clearTimeout(draftTimer.current); draftTimer.current = undefined; onPitch(message); }}
       onPaste={pasteImages}
       onDragOver={e => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); if (!locked) setDragOver(true); } }}
       onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false); }}
       onDrop={dropImages}>
-      <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
-        onChange={e => {
-          const next = e.target.value;
-          markDraftTouched(conferenceDraftKey(roomId));
-          setMessage(next);
-          clearTimeout(draftTimer.current);
-          if (!locked) draftTimer.current = setTimeout(() => { draftTimer.current = undefined; onSaveDraft(next); }, 400);
-        }}
-        onBlur={() => { clearTimeout(draftTimer.current); draftTimer.current = undefined; onSaveDraft(message); }} />
+      {mock ? (
+        <div className="conf-mock-composer-row">
+          {pitchTextarea}
+          <div className="conf-mock-composer-btns">
+            <button type="button" className="conf-add-image mock-t" disabled={locked || imgBusy || imagesFull || !lineup.length} onClick={() => imagePicker.current?.click()}>Add image</button>
+            <button className="conf-primary mock-b1" disabled={locked || imgBusy || !lineup.length || !message.trim()}>Pitch to Conference</button>
+          </div>
+        </div>
+      ) : pitchTextarea}
       {!!pending.length && <ImageStrip roomId={roomId} images={pending} testId="conf-pending-image" removeDisabled={imgBusy} onRemove={locked ? undefined : image => onRemoveImage(image)} />}
       {blind.length > 0 && <p className="conf-hint" data-testid="conf-images-hint">
         Text and file names only (can't see images): <strong>{blind.map(seat => seat.label).join(", ")}</strong>
@@ -441,18 +670,35 @@ export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked
       {pitchError && <p id={pitchErrorId} className="conf-warning" role="alert">{pitchError}</p>}
       <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden data-testid="conf-image-input" aria-label="Add images"
         onChange={e => { onAddImages(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
-      <div className="conf-pitch-actions">
-        <button type="button" className="conf-add-image" disabled={locked || imgBusy || imagesFull || !lineup.length} onClick={() => imagePicker.current?.click()}>🖼 Add image</button>
-        {!!lineup.length && <span className="conf-hint conf-drop-cue" data-testid="conf-drop-cue">
-          {imagesFull ? `${pending.length} of ${MAX_ROOM_IMAGES} images · Remove one to add another`
-            : pending.length ? `${pending.length} of ${MAX_ROOM_IMAGES} images · Paste or drop images here` : "Paste or drop images here"}</span>}
-        <button className="conf-primary" disabled={locked || imgBusy || !lineup.length || !message.trim()}>Pitch to Conference</button>
-      </div>
+      {!mock && (
+        <div className="conf-pitch-actions">
+          <button type="button" className="conf-add-image" disabled={locked || imgBusy || imagesFull || !lineup.length} onClick={() => imagePicker.current?.click()}>🖼 Add image</button>
+          {!!lineup.length && <span className="conf-hint conf-drop-cue" data-testid="conf-drop-cue">
+            {imagesFull ? `${pending.length} of ${MAX_ROOM_IMAGES} images · Remove one to add another`
+              : pending.length ? `${pending.length} of ${MAX_ROOM_IMAGES} images · Paste or drop images here` : "Paste or drop images here"}</span>}
+          <button className="conf-primary" disabled={locked || imgBusy || !lineup.length || !message.trim()}>Pitch to Conference</button>
+        </div>
+      )}
     </form>
   );
 }
 
-function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => void }) {
+type MockNav = {
+  rooms: { id: string; title: string }[] | null;
+  selected: string;
+  onSelect: (id: string) => void;
+  newRoomOpen: boolean;
+  onToggleNewRoom: (open: boolean) => void;
+  title: string;
+  onTitle: (title: string) => void;
+  creating: boolean;
+  onCreate: () => void;
+  roomError: string;
+  standalone?: StandaloneNav;
+};
+
+function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: string; onEdit: (room: Room) => void; mockNav?: MockNav }) {
+  const skinOn = !!mockNav;
   const [room, setRoom] = useState<Room | null>(null);
   const roomGen = useRef(0);
   const [seats, setSeats] = useState<TraySeat[]>([]);
@@ -468,7 +714,14 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const imgLock = useRef(false);
   const [slateError, setSlateError] = useState("");
   const [slateDraft, setSlateDraft] = useState<string | null>(null);
-  const [slateOpen, setSlateOpen] = useState(() => !window.matchMedia("(max-width: 680px)").matches);
+  const [slateOpen, setSlateOpen] = useState(() => !skinOn && !window.matchMedia("(max-width: 680px)").matches);
+  const [contextOpen, setContextOpen] = useState(false);
+  const [pinning, setPinning] = useState(false);
+  const [pinnedTag, setPinnedTag] = useState("");
+  const [actionNotice, setActionNotice] = useState<{ text: string; error?: boolean } | null>(null);
+  const [takingToDecide, setTakingToDecide] = useState(false);
+  const [selectedSeat, setSelectedSeat] = useState<number | null>(null);
+  const roomMenuRef = useRef<HTMLDetailsElement>(null);
   const slateId = useId();
   const slatePanel = useRef<HTMLElement>(null);
   const relay = useRef<HTMLElement>(null);
@@ -530,13 +783,13 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
 
   function scrollToLatest() {
     const chat = relay.current;
-    const screen = chat?.closest<HTMLElement>(".conference");
+    const screen = skinOn ? chat : chat?.closest<HTMLElement>(".conference");
     const cards = chat?.querySelector("[data-testid=conf-round]:last-of-type")
       ?.querySelectorAll<HTMLElement>("[data-relay-card]");
     const newest = cards?.[cards.length - 1];
     if (!screen || !newest) return;
     const bounds = newest.getBoundingClientRect();
-    const top = Math.max(screen.getBoundingClientRect().top, slatePanel.current?.getBoundingClientRect().bottom ?? 0) + 8;
+    const top = Math.max(screen.getBoundingClientRect().top, skinOn ? 0 : (slatePanel.current?.getBoundingClientRect().bottom ?? 0)) + 8;
     const bottom = screen.getBoundingClientRect().bottom - 8;
     if (bounds.top < top) screen.scrollTop += bounds.top - top;
     else if (bounds.bottom > bottom) screen.scrollTop += Math.min(bounds.top - top, bounds.bottom - bottom);
@@ -564,7 +817,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   }, [running, roundId, replyCount]);
 
   useLayoutEffect(() => {
-    const screen = relay.current?.closest<HTMLElement>(".conference");
+    const screen = skinOn ? relay.current : relay.current?.closest<HTMLElement>(".conference");
     if (!running || !screen) return;
     const state = follow.current;
     state.scrollTop = screen.scrollTop;
@@ -577,7 +830,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     };
     screen.addEventListener("scroll", onScroll, { passive: true });
     return () => screen.removeEventListener("scroll", onScroll);
-  }, [running]);
+  }, [running, skinOn]);
 
   // The "wait for the round" refusal is about a lock that is over once the room unlocks.
   const unlocked = !(running || pitching || stopping || busy);
@@ -804,6 +1057,307 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
 
   const pending = room.pendingImages ?? [];
   const thinking = running && latest ? lineup[latest.replies.length] : undefined;
+
+  async function takeToDecide() {
+    if (!room || !canGraduate || takingToDecide) return;
+    setTakingToDecide(true);
+    setActionNotice(null);
+    setSlateError("");
+    try {
+      const decisionId = await fileSlateToDecide(squad, room);
+      openDecideAt(decisionId);
+      setActionNotice({ text: "Filed Slate pointer on Decide." });
+    } catch (err) {
+      const msg = errorText(err);
+      setSlateError(msg);
+      setActionNotice({ text: msg, error: true });
+    } finally {
+      setTakingToDecide(false);
+    }
+  }
+
+  function askOverlord() {
+    if (!room) return;
+    const targetId = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId;
+    if (!targetId) {
+      setActionNotice({ text: "No Overlord chat is open right now.", error: true });
+      return;
+    }
+    const spot = [
+      pinnedTag ? `Looking at: ${pinnedTag}` : "",
+      `Conference: ${room.title}`,
+      `Project: ${squad}`,
+      "Station: Conference",
+    ].filter(Boolean).join("\n") + "\n";
+    prefillOverlordChat(targetId, spot);
+    setActionNotice({ text: "Added to the Overlord chat draft. Nothing was sent." });
+  }
+
+  if (skinOn && mockNav) {
+    const activeSeatIndex = selectedSeat !== null && selectedSeat < lineup.length
+      ? selectedSeat
+      : (room.finalizer >= 0 && room.finalizer < lineup.length ? room.finalizer : (lineup.length ? lineup.length - 1 : -1));
+    const availableSeats = seats.filter(s => s.available || s.pending);
+    const unavailableSeats = seats.filter(s => !s.available && !s.pending);
+    const docsCount = (room.docs ?? []).length;
+    const slateSummary = slateSummaryLines(room.slate);
+    const freeCount = Math.max(0, MAX_LINEUP - lineup.length);
+    const nextChars = nextRoundDocChars(room);
+    const nextTokEstimate = docTokens(nextChars * lineup.length);
+    const closeRoomMenu = () => { if (roomMenuRef.current) roomMenuRef.current.open = false; };
+    const latestTotals = room.rounds.length > 0 ? summarizeUsage(room.rounds) : null;
+    const roomCostText = latestTotals && latestTotals.priced > 0
+      ? latestTotals.cost.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 })
+      : "";
+
+    return (
+      <section className="mock-win conf-mock-win" data-testid="conference-mock-shell">
+        <MockRampHeader title={`Conference: ${room.title}`} />
+
+        <div className="conf-mock-subbar">
+          {mockNav.standalone && <StandaloneBar standalone={mockNav.standalone} squad={squad} />}
+          <details ref={roomMenuRef} className="conf-mock-menu">
+            <summary className="mock-t" data-testid="conf-room-menu-btn">Room ▾</summary>
+            <div className="mock-win conf-mock-menu-pop" role="group" aria-label="Room actions">
+              {mockNav.rooms && mockNav.rooms.length > 1 && (
+                <div className="conf-mock-menu-rooms">
+                  {mockNav.rooms.map(item => (
+                    <button key={item.id} type="button" className="mock-t" aria-pressed={item.id === mockNav.selected}
+                      onClick={() => { closeRoomMenu(); mockNav.onSelect(item.id); }}>
+                      {item.title}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <button type="button" className="mock-t" disabled={locked} onClick={() => { closeRoomMenu(); mockNav.onToggleNewRoom(true); }}>New room…</button>
+              <button type="button" className="mock-t" disabled={locked} onClick={() => { closeRoomMenu(); setRename(room.title); }}>Rename</button>
+              <button type="button" className="mock-t" disabled={locked} onClick={() => {
+                closeRoomMenu();
+                if (window.confirm(`Archive “${room.title}”?`)) void edit({ archived: true });
+              }}>Archive</button>
+              <button type="button" className="mock-t" data-testid="conf-graduate-btn" disabled={!canGraduate}
+                onClick={() => { closeRoomMenu(); void graduate(); }}>Graduate to RiffBot</button>
+            </div>
+          </details>
+          <button type="button" className="mock-t" aria-expanded={contextOpen} data-testid="conf-context-toggle"
+            onClick={() => setContextOpen(open => !open)}>
+            Context{docsCount > 0 ? ` ${docsCount}` : ""} ▾
+          </button>
+          <button type="button" className="mock-t" aria-pressed={pinning} data-testid="conf-pin-hit"
+            onClick={() => { setPinning(p => !p); setActionNotice(null); }}>
+            {pinning ? "Click what’s wrong" : "Pin a hit"}
+          </button>
+          <button type="button" className="mock-t" data-testid="conf-ask-overlord" onClick={askOverlord}>
+            Ask Overlord
+          </button>
+          <span className="conf-mock-subbar-desc">Relay a pitch through the seats, then the finalizer writes the Slate</span>
+        </div>
+
+        {(mockNav.newRoomOpen || rename !== null || pinning || pinnedTag || graduated || actionNotice || error || mockNav.roomError) && (
+          <div className="conf-mock-banners">
+            {mockNav.newRoomOpen && (
+              <form className="conf-mock-inline-form" onSubmit={e => { e.preventDefault(); mockNav.onCreate(); }}>
+                <input autoFocus aria-label="New room name" placeholder="New room name" value={mockNav.title} maxLength={200} onChange={e => mockNav.onTitle(e.target.value)} />
+                <button className="mock-b1" disabled={!mockNav.rooms || mockNav.creating}>Create room</button>
+                <button type="button" className="mock-t" onClick={() => mockNav.onToggleNewRoom(false)}>Cancel</button>
+              </form>
+            )}
+            {rename !== null && (
+              <form className="conf-mock-inline-form" onSubmit={e => { e.preventDefault(); void edit({ title: rename.trim() }); }}>
+                <input autoFocus aria-label="Room name" maxLength={200} value={rename} onChange={e => setRename(e.target.value)} />
+                <button className="mock-b1" disabled={locked || !rename.trim()}>Save name</button>
+                <button type="button" className="mock-t" onClick={() => setRename(null)}>Cancel</button>
+              </form>
+            )}
+            {pinning && (
+              <div className="conf-mock-banner-note" data-testid="conf-pin-banner">
+                Click any seat, reply, Slate, or control below to pin it for Overlord.
+                <button type="button" className="mock-t" onClick={() => setPinning(false)}>Cancel</button>
+              </div>
+            )}
+            {!pinning && pinnedTag && (
+              <div className="conf-mock-banner-note" data-testid="conf-pinned-tag">
+                Pinned: <strong>{pinnedTag}</strong>
+                <button type="button" className="mock-t" onClick={askOverlord}>Ask Overlord</button>
+                <button type="button" className="mock-t" onClick={() => setPinnedTag("")}>Clear</button>
+              </div>
+            )}
+            {graduated && canGraduate && <span className="conf-mock-banner-ok" role="status" data-testid="conf-graduate-status">Sent to RiffBot</span>}
+            {actionNotice && <span className={actionNotice.error ? "conf-warning" : "conf-mock-banner-ok"} role={actionNotice.error ? "alert" : "status"} data-testid="conf-action-notice">{actionNotice.text}</span>}
+            {(error || mockNav.roomError) && <p className="conf-warning" role="alert">{error || mockNav.roomError}</p>}
+          </div>
+        )}
+
+        <div className="conf-mock-body" data-pinning={pinning || undefined} onClickCapture={event => {
+          if (!pinning || !(event.target instanceof Element)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const target = event.target.closest("[data-tag], [aria-label], button, a, [title]") ?? event.target;
+          const label = (target.getAttribute("data-tag") || target.getAttribute("aria-label")
+            || target.getAttribute("title") || target.textContent || room.title).trim().slice(0, 120) || room.title;
+          setPinnedTag(label);
+          setPinning(false);
+        }}>
+          <aside className="conf-mock-models" aria-label="Models">
+            <h3 className="mock-px conf-mock-models-title">Models</h3>
+            {seatsError && <p className="conf-warning conf-mock-models-err" role="alert">{seatsError}</p>}
+            {availableSeats.map(seat => {
+              const index = seats.indexOf(seat);
+              const enabled = seat.available && !locked && lineup.length < MAX_LINEUP;
+              return (
+                <button type="button" key={`${seat.provider}/${seat.model}`}
+                  className="mock-row conf-mock-model-row"
+                  data-testid="conf-seat"
+                  data-available={seat.available}
+                  data-pending={seat.pending ? "true" : undefined}
+                  aria-label={`Add ${seat.label}`}
+                  disabled={!enabled}
+                  draggable={enabled}
+                  onDragStart={e => { e.dataTransfer.effectAllowed = "copy"; e.dataTransfer.setData(trayDrag, String(index)); }}
+                  onClick={() => changeLineup(indices, seat)}>
+                  <span className="conf-mock-model-name">{seat.label}</span>
+                  {hasWebSearch(seat.toolsAllowed) && <span className="conf-mock-web-note">web</span>}
+                  {seat.pending && <span className="conf-mock-web-note" data-testid="conf-seat-reason" role="status">checking…</span>}
+                  <span className="conf-mock-add-cue" aria-hidden="true">Add</span>
+                </button>
+              );
+            })}
+            {unavailableSeats.length > 0 && (
+              <details className="conf-mock-unavail">
+                <summary className="mock-t conf-mock-unavail-sum">{unavailableSeats.length} unavailable ▾</summary>
+                <div className="conf-mock-unavail-list">
+                  {unavailableSeats.map(seat => (
+                    <div className="conf-mock-unavail-item" key={`${seat.provider}/${seat.model}`} data-testid="conf-seat" data-available="false">
+                      <span className="conf-mock-unavail-name">{seat.label}</span>
+                      {seat.reason && <small data-testid="conf-seat-reason">{seat.reason}</small>}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+          </aside>
+
+          <div className="conf-mock-main">
+            <section className="conf-mock-lineup" aria-label="Lineup" data-testid="conf-lineup" onDragOver={acceptDrop} onDrop={event => drop(event, lineup.length)}>
+              <ol className="conf-mock-seats">
+                {lineup.map((seat, i) => {
+                  const isFin = room.finalizer === i;
+                  const isSelected = activeSeatIndex === i;
+                  const roleText = isFin ? "Finalizer" : hasWebSearch(seat.toolsAllowed) ? "Web search on" : `Seat ${i + 1}`;
+                  return (
+                    <li key={i} className={isSelected ? "conf-mock-seat is-selected" : "conf-mock-seat"}
+                      data-testid="conf-lineup-seat" data-model={seat.model} draggable={!locked}
+                      onDragOver={acceptDrop} onDrop={event => drop(event, i)}
+                      onDragStart={e => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData(lineupDrag, String(i)); }}>
+                      <button type="button" className="conf-mock-seat-card" onClick={() => setSelectedSeat(i)} aria-pressed={isSelected}>
+                        <span className="conf-mock-sun">
+                          <GuestFace family={seat.family} size={128} />
+                        </span>
+                        <span className="mock-px conf-mock-seat-title">{i + 1} {seat.label}</span>
+                        <span className={isFin ? "conf-mock-seat-role is-fin" : "conf-mock-seat-role"}>{roleText}</span>
+                      </button>
+                      <div className="conf-mock-seat-actions">
+                        <button type="button" className="mock-t" disabled={locked || i === 0} aria-label={`Move seat ${i + 1} earlier`} onClick={() => { move(i, i - 1); setSelectedSeat(i - 1); }}>◀</button>
+                        <button type="button" className="mock-t" disabled={locked || i === lineup.length - 1} aria-label={`Move seat ${i + 1} later`} onClick={() => { move(i, i + 1); setSelectedSeat(i + 1); }}>▶</button>
+                        {!isFin && (
+                          <button type="button" className="mock-t" disabled={locked} aria-pressed={isFin} aria-label={`Make seat ${i + 1} the Finalizer`} onClick={() => void edit({ finalizer: i })}>Finalizer</button>
+                        )}
+                        <button type="button" className="mock-t" disabled={locked} aria-label={`Remove seat ${i + 1}`} onClick={() => { changeLineup(indices.filter(index => index !== i)); setSelectedSeat(null); }}>Remove</button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ol>
+              {freeCount > 0 && (
+                <p className="conf-mock-free" data-testid="conf-free-seats">
+                  <span className="mock-px-kpi conf-mock-free-num">{freeCount}</span>
+                  <span>{freeCount === 1 ? "seat free." : "seats free."} Click a model to sit it down.</span>
+                </p>
+              )}
+            </section>
+
+            <section className="conf-slate conf-mock-slate" ref={slatePanel} aria-label="Room Slate">
+              <div className="conf-mock-slate-bar">
+                <button type="button" className="mock-row conf-mock-slate-head" aria-expanded={slateOpen} aria-controls={slateId}
+                  onClick={() => setSlateOpen(o => !o)}>
+                  <span className="mock-px">Slate</span>
+                  <span className="conf-mock-slate-title">{room.slateFlagged ? "Finalizer warning" : (slateSummary.title || "No Slate yet")}</span>
+                  <span className="conf-mock-slate-sub">{room.slateFlagged ? "Finalizer did not return a valid slate block; previous slate kept" : slateSummary.subtitle}</span>
+                  <span className="conf-mock-slate-open">{slateOpen ? "Close ▴" : "Open ▾"}</span>
+                </button>
+                <button type="button" className="mock-b2 conf-mock-decide-btn" data-testid="conf-take-to-decide"
+                  disabled={!canGraduate || takingToDecide}
+                  title={!room.slate.trim() ? "No Slate yet" : slateDraft !== null && slateDraft !== room.slate ? "Save the Slate first" : "File a pointer card on Decide and open Decide"}
+                  onClick={() => void takeToDecide()}>
+                  Take to Decide
+                </button>
+              </div>
+              <div id={slateId} className="conf-mock-slate-drawer" hidden={!slateOpen}>
+                {room.slateFlagged && <p className="conf-warning">Finalizer did not return a valid slate block; previous slate kept</p>}
+                <form className="conf-mock-slate-form" onSubmit={e => { e.preventDefault(); if (slateDraft !== null) void edit({ slate: slateDraft }); }}>
+                  <textarea className="mock-well conf-mock-slate-area" aria-label="Room Slate" rows={5}
+                    aria-describedby={slateError ? `${slateId}-error` : undefined}
+                    value={slateDraft ?? room.slate} disabled={locked} onChange={e => setSlateDraft(e.target.value)} />
+                  {slateError && <p id={`${slateId}-error`} className="conf-warning" role="alert">{slateError}</p>}
+                  <div className="conf-mock-slate-save-row">
+                    <button className="mock-b2" disabled={locked || slateDraft === null || slateDraft === room.slate}>Save slate</button>
+                  </div>
+                </form>
+              </div>
+            </section>
+
+            {contextOpen && (
+              <div className="conf-mock-context-drawer" data-testid="conf-context-drawer">
+                <ContextShelf room={room} locked={locked} mutate={mutateDocs} forceOpen />
+              </div>
+            )}
+
+            <section ref={relay} className="conf-relay conf-mock-relay" aria-label="Relay chat">
+              <div className="conf-relay-head">
+                <h2>Relay Chat</h2>
+                <div className="conf-relay-actions">
+                  {running && <button type="button" data-testid="conf-stop" disabled={stopping} onClick={() => void stop()}>Stop</button>}
+                  {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="This round has no live relay (the server restarted)" onClick={() => void markInterrupted(latest.roundId)}>Mark interrupted</button>}
+                </div>
+              </div>
+              {room.rounds.length === 0 && (
+                <p className="conf-mock-empty-relay">No rounds yet. {lineup.length ? "Pitch below to run the seats." : "Click a model on the left to seat your lineup."}</p>
+              )}
+              {room.rounds.map((round, index) => (
+                <RoundCard key={round.roundId} roomId={id} round={round} number={index + 1} current={round === latest}
+                  thinking={round === latest ? thinking : undefined} mock
+                  openSeat={openReply && openReply.latestId === latest?.roundId && openReply.roundId === round.roundId ? openReply.seatIndex : undefined}
+                  onSeat={seatIndex => setOpenReply(seatIndex === undefined ? undefined : { latestId: latest?.roundId, roundId: round.roundId, seatIndex })} />
+              ))}
+              {running && showJump && <button type="button" className="conf-jump mock-b1" onClick={() => {
+                follow.current.paused = false;
+                setShowJump(false);
+                scrollToLatest();
+              }}>Jump to latest ↓</button>}
+            </section>
+
+            <footer className="conf-mock-composer-wrap">
+              <div className="mock-well conf-mock-composer-well">
+                <ConferencePitchComposer roomId={id} lineup={lineup} seats={seats} pending={pending} locked={locked} imgBusy={imgBusy}
+                  imageError={imageError} pitchError={pitchError} imageBlock={imageBlock} mock
+                  onImageError={setImageError} onSaveDraft={saveDraft} onPitch={message => void pitch(message)}
+                  onAddImages={files => void addImages(files)} onRemoveImage={image => void removeImage(image)} />
+              </div>
+              <p className="conf-mock-token-note" data-testid="conf-mock-token-note">
+                <span>Next round: about {nextTokEstimate} tokens across {lineup.length} {lineup.length === 1 ? "seat" : "seats"}</span>
+                {latestTotals && latestTotals.replies > 0 && (
+                  <span className="conf-mock-total-note">
+                    {latestTotals.tokens.toLocaleString()} tokens used{roomCostText ? ` · ${roomCostText}` : ""}
+                  </span>
+                )}
+              </p>
+            </footer>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <>
       <div className="conf-room-tools">
