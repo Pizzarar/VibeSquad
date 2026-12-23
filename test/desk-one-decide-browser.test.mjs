@@ -1139,7 +1139,9 @@ test("One Decide fix 1: cockpit Wireframe -> Decide hides panel with no tab pres
     assert.equal(await tryTab.getAttribute("aria-pressed"), "true", "with no station open, Try starts pressed");
 
     // Open Wireframe from cockpit strip and add unsaved work without blurring.
+    // Wireframe R2 opens on the "Pick a screen" mock picker when no screen is specified; switch to Boxes to draft.
     await wfTab.click();
+    await page.getByTestId("wf-view-boxes").click();
     await wf.waitFor();
     assert.equal(await wfTab.getAttribute("aria-pressed"), "true");
     await wf.locator(".wf-stamp").first().click();
@@ -1492,7 +1494,9 @@ test("One Decide 1a: leaving Decide after clicking Wireframe keeps Wireframe ope
     const wf = page.getByTestId("wireframe-station");
     await wfTab.waitFor();
 
+    // Wireframe R2 opens on the "Pick a screen" mock picker when no screen is specified; switch to Boxes to draft.
     await wfTab.click();
+    await page.getByTestId("wf-view-boxes").click();
     await wf.waitFor();
     await wf.locator(".wf-stamp").first().click();
     const titleInput = wf.locator('input[aria-label="Box title"]');
