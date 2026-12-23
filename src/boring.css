@@ -2704,8 +2704,11 @@ html[data-vibe="boring"] .boring-decision-banner-line.is-err::before { content: 
 html[data-vibe="boring"] .boring-decision-bar-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
-  flex-shrink: 0;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
 }
 html[data-vibe="boring"] .boring-decision-leans-btn,
 html[data-vibe="boring"] .boring-decision-undo-btn {
@@ -2728,6 +2731,8 @@ html[data-vibe="boring"] .boring-decision-send-btn {
   background: var(--accent);
   color: var(--on-accent);
   font: 700 13px/18px var(--sans);
+  min-width: 0;
+  max-width: 100%;
   font-variant-numeric: tabular-nums;
   min-width: 158px;
   cursor: pointer;
@@ -3043,9 +3048,10 @@ html[data-vibe="boring"] .boring-decision-asked-by {
 html[data-vibe="boring"] .boring-decision-bar { flex-wrap: wrap; }
 html[data-vibe="boring"] .boring-decision-bar-actions { flex-wrap: wrap; }
 html[data-vibe="boring"] .boring-decision-note-input {
-  flex: 0 1 auto;
-  width: clamp(200px, 18vw, 320px);
-  min-width: 160px;
+  flex: 1 1 160px;
+  width: clamp(140px, 18vw, 320px);
+  min-width: 0;
+  max-width: 100%;
   padding: 7px 11px;
   border: 1px solid var(--border-strong);
   border-radius: 7px;
