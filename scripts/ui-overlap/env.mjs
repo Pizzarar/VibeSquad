@@ -15,7 +15,7 @@ import {
   snapSafeTmpdir,
 } from "../../runner/browser-env.mjs";
 import { killTree } from "../orphan-guard.mjs";
-import { acquireBrowserSlot, BROWSER_SLOT_WAIT_MS, runWithSlotHeld, slotAlreadyHeld } from "./browser-slots.mjs";
+import { acquireBrowserSlot, BROWSER_SLOT_WAIT_MS, inTestContext, runWithSlotHeld, slotAlreadyHeld } from "./browser-slots.mjs";
 
 export { findBrowser, isSnapBrowser, SNAP_RUN_MAX_AGE_MS, snapSafeTmpdir } from "../../runner/browser-env.mjs";
 
@@ -405,6 +405,11 @@ export const DEFAULT_STEP_TIMEOUT_MS = 30_000;
 export const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
 export const DEFAULT_WORK_TIMEOUT_MS = 120_000;
 
+export function resolveWorkTimeoutMs({ workTimeoutMs, chromium } = {}) {
+  const isRealBrowser = typeof chromium?.name === "function";
+  return workTimeoutMs ?? (isRealBrowser && inTestContext() ? DEFAULT_WORK_TIMEOUT_MS : 0);
+}
+
 /**
  * Run `work` (a promise or thunk) under a hard deadline and optional AbortSignal, rejecting with an error
  * naming `label`. Late rejections after a timeout/abort are swallowed so they never crash the process.
@@ -598,9 +603,9 @@ export async function withBrowserSession({
     applySnapSafeTmpdir(exe);
     // Only a real Playwright BrowserType queues: the hang-guard tests inject fakes under 2s deadlines that a queue wait would eat.
     const isRealBrowser = typeof chromium?.name === "function";
-    const effectiveWorkTimeoutMs = workTimeoutMs ?? (isRealBrowser ? DEFAULT_WORK_TIMEOUT_MS : 0);
+    const effectiveWorkTimeoutMs = resolveWorkTimeoutMs({ workTimeoutMs, chromium });
     if (isRealBrowser) {
-      slot = await acquireBrowserSlot({ signal, waitMs: slotWaitMs, throwOnTimeout: true }); // outside any step(): queueing must not eat the launch/step/work deadlines
+      slot = await acquireBrowserSlot({ signal, waitMs: slotWaitMs }); // outside any step(): queueing must not eat the launch/step/work deadlines
     }
     if (effectiveWorkTimeoutMs > 0) {
       workController = new AbortController();

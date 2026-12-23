@@ -3,7 +3,7 @@
 // 8-10 browsers on one box starve each other: `context.newPage timed out after 30000ms`, `Target crashed`, composers measured
 // before layout settles. Every file passes alone. A slot is an O_EXCL file under a machine-wide dir, held from launch until the
 // browser disconnects/closes (or the owner pid dies), so the cap holds across processes. Soft by design: a wait that outlasts
-// BROWSER_SLOT_WAIT_MS proceeds without a slot rather than deadlocking a test that nests two sessions.
+// BROWSER_SLOT_WAIT_MS logs a warning and proceeds without a slot rather than failing or deadlocking (unless throwOnTimeout is set).
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -110,6 +110,9 @@ export async function acquireBrowserSlot({
     if (waitedMs >= waitMs) {
       if (throwOnTimeout) {
         throw new Error(`Timed out waiting for a browser slot after ${waitedMs}ms (limit ${waitMs}ms)`);
+      }
+      if (waitMs > 0) {
+        console.warn(`[browser-slots] timed out waiting for a browser slot after ${waitedMs}ms (limit ${waitMs}ms); proceeding without a slot`);
       }
       return noop;
     }
