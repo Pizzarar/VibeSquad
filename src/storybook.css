@@ -489,7 +489,8 @@ html[data-skin="final-mock"] .sb-root {
   --sb-warn: var(--amber, #ffc46c);
   --sb-ok: var(--emerald, #79dfa8);
   --sb-violet: var(--violet, #9b72e8);
-  --sb-edge-dim: var(--edge-dim, #7d68b8);
+  --sb-edge: var(--line, #54428a);
+  --sb-edge-dim: var(--panel-hi, #33255c);
   --sb-dot: var(--panel-hi, #33255c);
   --sb-pink-text: var(--hot-pink, #ff68a8);
   --sb-amber-text: var(--amber, #ffc46c);
@@ -501,6 +502,8 @@ html[data-skin="final-mock"] .sb-root {
 
 /* Pastel Morning light theme contrast overrides (>= 4.5:1 across --panel, --bg-future, --panel-hi). */
 html[data-skin="final-mock"][data-theme="light"] .sb-root {
+  --sb-edge: var(--edge-dim, #8d6f9a);
+  --sb-edge-dim: var(--line, #b092a7);
   --sb-dot: var(--line, #b092a7);
   --sb-pink-text: #9c1d5b;
   --sb-amber-text: #754a00;
@@ -711,9 +714,8 @@ html[data-skin="final-mock"] .sb-mock-cast-btn {
 }
 
 html[data-skin="final-mock"] .sb-mock-cast-btn[aria-pressed="true"] {
-  background: var(--sb-panel2);
-  color: var(--sb-text);
-  box-shadow: inset 0 -2px 0 var(--sb-accent);
+  background: var(--sb-violet);
+  color: var(--mock-ink, #07040f);
 }
 
 html[data-skin="final-mock"] .sb-mock-portrait-sm,
@@ -765,13 +767,13 @@ html[data-skin="final-mock"] .sb-mock-edges {
 
 html[data-skin="final-mock"] .sb-mock-edge {
   fill: none;
-  stroke: var(--sb-violet);
-  stroke-width: 1.5;
+  stroke: var(--sb-edge);
+  stroke-width: 2;
 }
 
 html[data-skin="final-mock"] .sb-mock-edge[data-tone="active"] {
   stroke: var(--sb-accent);
-  stroke-width: 2.5;
+  stroke-width: 4;
 }
 
 html[data-skin="final-mock"] .sb-mock-edge[data-tone="broken"] {
@@ -824,7 +826,7 @@ html[data-skin="final-mock"] .sb-mock-node[data-tone="ending"] {
 html[data-skin="final-mock"] .sb-mock-node[data-tone="dim"] {
   background: var(--sb-future);
   color: var(--sb-text2);
-  box-shadow: inset 0 0 0 2px var(--sb-edge-dim);
+  box-shadow: inset 0 0 0 2px var(--sb-line);
 }
 
 html[data-skin="final-mock"] .sb-mock-node-title {

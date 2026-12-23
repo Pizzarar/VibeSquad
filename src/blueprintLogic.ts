@@ -229,7 +229,7 @@ export function zoomViewport(view: Viewport, factor: number, anchor: Point, stag
   }, stage, graph);
 }
 
-const FLOW_CARD = { width: 160, height: 56 };
+const FLOW_CARD = { width: 156, height: 48 };
 const FLOW_COL_GAP = 68;
 const FLOW_PADDING = 36;
 const FLOW_TOP = 36;
@@ -614,5 +614,28 @@ export function layoutBlueprintFlow(
     width: FLOW_PADDING * 2 + contentWidth,
     height: contentBottom + FLOW_PADDING,
     startId: built[0]?.start.id,
+  };
+}
+
+export const FLOW_COL_STEP = FLOW_CARD.width + FLOW_COL_GAP;
+
+/** Spreads a flow layout over the canvas it has, cards unchanged. A map too big for the canvas is left alone. */
+export function spreadBlueprintFlow<T extends Size & { placements: Map<string, Placement> }>(layout: T, stage: Size): T & { colStep: number } {
+  const grow = (size: number, room: number, card: number) => {
+    const span = size - FLOW_PADDING * 2 - card;
+    // Just under the canvas size, so fitting it never shrinks the cards.
+    const target = Math.min(size * 2.2, room * 0.95);
+    return span > 0 && target > size ? (target - FLOW_PADDING * 2 - card) / span : 1;
+  };
+  const fits = layout.width <= stage.width * 0.95 && layout.height <= stage.height * 0.95;
+  const kx = fits ? grow(layout.width, stage.width, FLOW_CARD.width) : 1;
+  const ky = fits ? grow(layout.height, stage.height, FLOW_CARD.height) : 1;
+  const spread = (at: number, k: number) => FLOW_PADDING + (at - FLOW_PADDING) * k;
+  return {
+    ...layout,
+    placements: new Map([...layout.placements].map(([id, box]) => [id, { ...box, x: spread(box.x, kx), y: spread(box.y, ky) }])),
+    width: layout.width + (layout.width - FLOW_PADDING * 2 - FLOW_CARD.width) * (kx - 1),
+    height: layout.height + (layout.height - FLOW_PADDING * 2 - FLOW_CARD.height) * (ky - 1),
+    colStep: FLOW_COL_STEP * kx,
   };
 }

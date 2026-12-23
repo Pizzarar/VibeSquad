@@ -422,8 +422,8 @@ html[data-skin="final-mock"] .bp-root .bp-notice[role="alert"] {
 
 /* Dot-grid canvas */
 html[data-skin="final-mock"] .bp-root .bp-stage {
-  background-color: var(--bp-bg);
-  background-image: radial-gradient(var(--bp-dot) 1.25px, transparent 1.25px);
+  background-color: var(--bg-future, #1a1130);
+  background-image: radial-gradient(var(--bp-dot) 1px, transparent 1px);
   background-size: 20px 20px;
 }
 
@@ -449,7 +449,7 @@ html[data-skin="final-mock"] .bp-root .bp-layer {
 html[data-skin="final-mock"] .bp-root .bp-node {
   border-radius: 0;
   border: 2px solid var(--bp-ok-border);
-  background: var(--bp-bg);
+  background: var(--bp-panel);
   color: var(--bp-ink);
   box-shadow: none;
   align-items: center;
@@ -477,9 +477,18 @@ html[data-skin="final-mock"] .bp-root .bp-node .bp-badges {
   border: 0;
 }
 
-html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="dead"],
-html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="issue"] {
+html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="dead"] {
   border-color: var(--bp-dead-border);
+}
+
+/* Reachable, but something on it is not connected */
+html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="issue"] {
+  border-color: var(--bp-issue);
+}
+
+html[data-skin="final-mock"] .bp-root .bp-node[data-dim]:not([aria-pressed="true"]) {
+  border-color: var(--bp-line);
+  color: var(--bp-muted);
 }
 
 html[data-skin="final-mock"] .bp-root .bp-node:hover {
@@ -493,12 +502,17 @@ html[data-skin="final-mock"] .bp-root .bp-node[aria-pressed="true"] {
   box-shadow: none;
 }
 
-html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="dead"][aria-pressed="true"],
-html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="issue"][aria-pressed="true"] {
+html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="dead"][aria-pressed="true"] {
   background: var(--bp-dead-fill);
   border-color: var(--bp-dead-fill);
   color: var(--bp-dead-on);
   box-shadow: none;
+}
+
+html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="issue"][aria-pressed="true"] {
+  background: var(--bp-issue);
+  border-color: var(--bp-issue);
+  color: var(--bp-dead-on);
 }
 
 html[data-skin="final-mock"] .bp-root .bp-node:is([data-rewire-source], [data-rewire-target]) {
@@ -532,13 +546,13 @@ html[data-skin="final-mock"] .bp-root .bp-edge-target:is([data-state="active"], 
 
 /* Right detail column (always visible under final-mock) */
 html[data-skin="final-mock"] .bp-root .bp-mock-inspector {
-  flex: 0 0 clamp(240px, 23vw, 320px);
+  flex: 0 0 clamp(240px, 23vw, 300px);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   gap: 16px;
   padding: 18px 20px 14px;
-  border-left: 2px solid var(--bp-control);
+  border-left: 0;
   background: var(--bp-panel);
   color: var(--bp-ink);
 }
@@ -559,8 +573,9 @@ html[data-skin="final-mock"] .bp-root .bp-mock-inspector-head {
 
 html[data-skin="final-mock"] .bp-root .bp-mock-inspector-head h2 {
   margin: 0;
-  font-size: 20px;
-  font-weight: 700;
+  font-family: "DotGothic16", monospace;
+  font-size: 24px;
+  font-weight: 400;
   line-height: 1.25;
   color: var(--bp-ink);
 }
@@ -583,7 +598,7 @@ html[data-skin="final-mock"] .bp-root button.bp-mock-close:hover {
 
 html[data-skin="final-mock"] .bp-root .bp-mock-desc {
   margin: 0;
-  font-size: 13px;
+  font-size: 15px;
   line-height: 1.45;
   color: var(--bp-body);
 }

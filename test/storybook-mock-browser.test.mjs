@@ -430,6 +430,42 @@ test("B10 Storybook final-mock dark 1920x1040: layout, Follow filter, playthroug
       await comp.close();
     }
 
+    // The map fills the page, choices read left to right, endings line up last, no line runs through a scene
+    const mapShape = await page.evaluate(() => {
+      const map = document.querySelector(".sb-mock-map");
+      const inner = document.querySelector(".sb-mock-map-inner").getBoundingClientRect();
+      const nodes = [...document.querySelectorAll(".sb-mock-node")].map(el => {
+        const r = el.getBoundingClientRect();
+        return { id: el.dataset.testid.slice("sb-mock-node-".length), l: r.left - inner.left, r: r.right - inner.left, t: r.top - inner.top, b: r.bottom - inner.top };
+      });
+      const crossed = [];
+      for (const edge of document.querySelectorAll(".sb-mock-edge")) {
+        const total = edge.getTotalLength();
+        for (let at = 3; at < total - 3; at += 3) {
+          const p = edge.getPointAtLength(at);
+          const hit = nodes.find(n => p.x > n.l + 1 && p.x < n.r - 1 && p.y > n.t + 1 && p.y < n.b - 1);
+          if (hit) { crossed.push(hit.id); break; }
+        }
+      }
+      return {
+        scrolls: map.scrollWidth > map.clientWidth + 1,
+        used: inner.width / map.clientWidth,
+        left: Object.fromEntries(nodes.map(n => [n.id, Math.round(n.l)])),
+        crossed,
+        portraits: new Set([...document.querySelectorAll(".sb-mock-portrait-sm")].map(i => i.src)).size,
+      };
+    });
+    assert.equal(mapShape.scrolls, false);
+    assert.ok(mapShape.used > 0.95, `map uses only ${mapShape.used} of its width`);
+    assert.deepEqual(mapShape.crossed, []);
+    const col = mapShape.left;
+    assert.ok(col.dock < col.bilge && col.bilge < col.office && col.office < col.vault && col.vault < col.hidden_dock && col.hidden_dock < col.sealroom && col.sealroom < col.end_map, JSON.stringify(col));
+    assert.equal(col.end_map, col.end_ash);
+    assert.equal(col.end_map, col.drift);
+    assert.equal(mapShape.portraits, 6, "each cast member has their own portrait");
+    assert.match(await page.getByTestId("sb-mock-breaks").textContent() || "", /Keeper breaks character/);
+    assert.equal(await page.locator(".sb-mock-edge[data-tone='active']").count(), 0, "nothing is lit before a choice is played");
+
     // 1. Follow cast filter dims by color, NOT opacity
     const keeperBtn = page.getByTestId("sb-mock-follow-keeper");
     await keeperBtn.click();
@@ -446,6 +482,7 @@ test("B10 Storybook final-mock dark 1920x1040: layout, Follow filter, playthroug
     await page.getByTestId("sb-mock-choice-0").click(); // Night arrival -> Customs desk ("Carried the ledger")
     assert.match(await page.getByTestId("sb-mock-trail").textContent() || "", /Night arrival, then Customs desk/);
     assert.match(await page.getByTestId("sb-mock-flags").textContent() || "", /Carried the ledger/);
+    assert.equal(await page.locator(".sb-mock-edge[data-tone='active']").count(), 1, "the played choice is lit");
     assert.match(await page.getByTestId("sb-mock-flags-note").textContent() || "", /What the game remembers so far/);
 
     await page.getByTestId("sb-mock-choice-0").click(); // Customs desk -> Locked archive ("Stamped manifest")

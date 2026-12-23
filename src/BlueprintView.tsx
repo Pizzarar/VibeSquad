@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type
 import { closeBlueprint, useBlueprintTarget } from "./blueprintNavigation";
 import {
   blueprintMap, centerViewport, clampViewport, edgePath, filterBlueprint, fitViewport, healthLabels, indexBlueprint, issueLabel, nodeBadges,
-  layoutBlueprint, layoutBlueprintFlow, summarizeHealth, zoomViewport,
+  FLOW_COL_STEP, layoutBlueprint, layoutBlueprintFlow, spreadBlueprintFlow, summarizeHealth, zoomViewport,
   type BlueprintEdge, type BlueprintGraph, type BlueprintNode, type HealthFilter, type Viewport,
 } from "./blueprintLogic";
 import { dispatchBlueprintRewire, resolveBlueprintTargets } from "./blueprintDispatch";
@@ -46,8 +46,7 @@ function orthogonalEdgePath(
   from: PlacedBox,
   to: PlacedBox,
   ordinal = 0,
-  allPlacements?: readonly PlacedBox[],
-) {
+  allPlacements?: readonly PlacedBox[], colStep = FLOW_COL_STEP) {
   const sy = from.y + from.height / 2;
   const ty = to.y + to.height / 2;
   if (from === to) {
@@ -77,7 +76,7 @@ function orthogonalEdgePath(
   const sx = dir === 1 ? from.x + from.width : from.x;
   const tx = dir === 1 ? to.x : to.x + to.width;
   const spanX = Math.abs(to.x - from.x);
-  if (spanX <= 260) {
+  if (spanX <= colStep + 32) {
     const midX = (sx + tx) / 2;
     return Math.abs(sy - ty) < 1
       ? `M ${sx} ${sy} H ${tx}`
@@ -161,7 +160,7 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
     const description = edge
       ? `${index.nodes.get(edge.from)?.label ?? edge.from} to ${index.nodes.get(edge.to)?.label ?? edge.to}`
       : node
-        ? (issues[0]?.message ?? problemControls[0]?.issues[0]?.message ?? node.route ?? locationLabel(node))
+        ? (badges.includes(healthLabels.dead) ? "Nothing in the app leads to this screen." : issues[0]?.message ?? problemControls[0]?.issues[0]?.message ?? node.route ?? locationLabel(node))
         : "Select a screen or connection to inspect it.";
 
     return (
@@ -521,13 +520,15 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const targetSourceId = pickingTarget ? rewire.source.id : undefined;
   const eligibleNodes = useMemo(() => data.nodes.filter((node) => node.kind !== "control" && node.id !== targetSourceId),
     [data, targetSourceId]);
+  // Dead ends light up in place, so you still see where they sit.
+  const highlightDead = skinOn && health === "dead" && !pickingTarget && !chosenTarget;
   const map = useMemo(
     () => pickingTarget
       ? blueprintMap(eligibleNodes, index, "all", "", false)
-      : blueprintMap(data.nodes, index, chosenTarget ? "all" : health, chosenTarget ? "" : search, showControls),
-    [data, eligibleNodes, index, health, search, showControls, pickingTarget, chosenTarget],
+      : blueprintMap(data.nodes, index, chosenTarget || highlightDead ? "all" : health, chosenTarget ? "" : search, showControls),
+    [data, eligibleNodes, index, health, search, showControls, pickingTarget, chosenTarget, highlightDead],
   );
-  const layout = useMemo(() => {
+  const flow = useMemo(() => {
     if (!skinOn) return layoutBlueprint(map.nodes);
     const mappedEdges: { from: string; to: string }[] = [];
     for (const edge of data.edges) {
@@ -543,6 +544,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     }
     return layoutBlueprintFlow(map.nodes, mappedEdges, deadIds);
   }, [data.edges, index.issues, map, skinOn]);
+  const layout = useMemo(() => skinOn ? spreadBlueprintFlow(flow, stage) : { ...flow, colStep: undefined }, [flow, skinOn, stage]);
   const edges = useMemo(() => {
     if (pickingTarget) return [];
     const allPlacements = skinOn ? [...layout.placements.values()] : undefined;
@@ -550,23 +552,25 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       const from = layout.placements.get(map.endpoints.get(edge.from) ?? "");
       const to = layout.placements.get(map.endpoints.get(edge.to) ?? "");
       if (!from || !to || (from === to && (edge.from !== from.node.id || edge.to !== to.node.id))) return [];
-      const path = skinOn ? orthogonalEdgePath(from, to, ordinal, allPlacements) : edgePath(from, to, ordinal);
+      const path = skinOn ? orthogonalEdgePath(from, to, ordinal, allPlacements, layout.colStep) : edgePath(from, to, ordinal);
       return [{ edge, from: from.node.id, to: to.node.id, path }];
     });
   }, [data, layout, map, pickingTarget, skinOn]);
   const screenSummary = useMemo(() => {
     const screens = data.nodes.filter((node) => node.kind === "screen");
     let deadEnds = 0;
-    let working = 0;
+    let toCheck = 0;
     for (const screen of screens) {
       const badges = nodeBadges(screen, index.issues.get(screen.id) ?? []);
-      const hasIssue = badges.length > 0;
-      if (hasIssue) deadEnds++;
-      else working++;
+      if (badges.includes(healthLabels.dead)) deadEnds++;
+      else if (badges.length > 0) toCheck++;
     }
-    const deadLabel = `${deadEnds} ${deadEnds === 1 ? "dead end" : "dead ends"}`;
-    const workingLabel = `${working} working ${working === 1 ? "screen" : "screens"}`;
-    return `${deadLabel}, ${workingLabel}`;
+    const working = screens.length - deadEnds - toCheck;
+    return [
+      `${deadEnds} ${deadEnds === 1 ? "dead end" : "dead ends"}`,
+      ...(toCheck ? [`${toCheck} to check`] : []),
+      `${working} working ${working === 1 ? "screen" : "screens"}`,
+    ].join(", ");
   }, [data.nodes, index]);
   useLayoutEffect(() => {
     if (!skinOn || !graph || pickingTarget || autoSelectedFor.current === projectId) return;
@@ -713,8 +717,10 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     }
   }
   const active = hovered ?? (selectionVisible ? selected : undefined);
+  const activeHasEdge = active && edges.some(({ edge, from, to }) => active.id === edge.id || [from, to, edge.from, edge.to].includes(active.id));
   const edgeState = (edge: BlueprintEdge, from: string, to: string) => {
-    if (!active) return "idle";
+    if (highlightDead && !hovered) return "dim";
+    if (!active || (skinOn && !activeHasEdge)) return "idle";
     const matches = active.kind === "edge" ? active.id === edge.id
       : [from, to, edge.from, edge.to].includes(active.id);
     return matches ? "active" : "dim";
@@ -738,7 +744,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     <div className="bp-toolbar bp-mock-toolbar">
       <button type="button" className="mock-t" disabled={pickingTarget} aria-pressed={health === "dead"}
         onClick={() => { setHealth(health === "dead" ? "all" : "dead"); setHovered(undefined); moveCamera(); }}>
-        {health === "dead" ? "Show all screens" : "Show dead ends"}
+        {health === "dead" ? "Show everything" : "Show dead ends"}
       </button>
       <button type="button" className="mock-t" onClick={() => moveCamera(fitViewport(stage, layout))}>Fit</button>
       <button type="button" className="mock-t" aria-busy={busy} disabled={busy} onClick={refresh}>Rebuild map</button>
@@ -894,13 +900,17 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
               return (
                 <button key={node.id} type="button" className="bp-node" aria-pressed={selected?.kind === "node" && selected.id === node.id}
                   data-bp-health={bpHealth}
+                  data-dim={highlightDead && !badges.includes(healthLabels.dead) || undefined}
                   data-rewire-source={sourceId === node.id || undefined}
                   data-rewire-target={chosenTarget === node.id || undefined}
                   aria-disabled={composing || undefined} tabIndex={composing ? -1 : undefined}
                   style={{ left: x, top: y, width, height }} onClick={(event) => {
                     if (composing) return;
                     activate({ kind: "node", id: node.id }, event.detail === 0, node);
-                    if (!pickingTarget) {
+                    const left = view.x + x * view.scale;
+                    const top = view.y + y * view.scale;
+                    const inView = left >= 0 && top >= 0 && left + width * view.scale <= stage.width && top + height * view.scale <= stage.height;
+                    if (!pickingTarget && !(skinOn && inView)) {
                       setCamera(view);
                       setCenter(node.id);
                     }

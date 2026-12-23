@@ -343,6 +343,46 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     assert.ok(domLayout.dials.y > domLayout.feature.y + domLayout.feature.h);
     assert.ok(domLayout.sound.y > domLayout.feature.y + domLayout.feature.h);
 
+    // The map uses the canvas, clicking a visible screen does not move it, and each toolbar button really acts
+    const spread = await root.evaluate(() => {
+      const stage = document.querySelector(".bp-stage").getBoundingClientRect();
+      const boxes = [...document.querySelectorAll(".bp-node")].map((el) => el.getBoundingClientRect());
+      return {
+        inside: boxes.every((b) => b.left >= stage.left && b.right <= stage.right && b.top >= stage.top && b.bottom <= stage.bottom),
+        tall: (Math.max(...boxes.map((b) => b.bottom)) - Math.min(...boxes.map((b) => b.top))) / stage.height,
+        cardHeight: boxes[0].height,
+      };
+    });
+    assert.ok(spread.inside);
+    assert.ok(spread.tall > 0.75, `map uses only ${spread.tall} of the canvas height`);
+    assert.equal(spread.cardHeight, 48, "fitting must not shrink the cards");
+    const transform = () => root.locator(".bp-map").evaluate((el) => el.style.transform);
+    const fitted = await transform();
+    await root.locator(".bp-node").filter({ hasText: "Soundboard" }).click();
+    await root.locator(".bp-node").filter({ hasText: "Playtest" }).click();
+    assert.equal(await transform(), fitted);
+    assert.equal(await root.locator('.bp-node[data-bp-health="dead"]').count(), 3);
+    assert.equal(await root.locator('.bp-node[data-bp-health="issue"]').count(), 1);
+    await toolbar.getByRole("button", { name: "Show dead ends" }).click();
+    assert.equal(await root.locator(".bp-node").count(), 10);
+    assert.equal(await root.locator(".bp-node[data-dim]").count(), 7);
+    await toolbar.getByRole("button", { name: "Show everything" }).click();
+    assert.equal(await root.locator(".bp-node[data-dim]").count(), 0);
+    const stageBox = await root.locator(".bp-stage").boundingBox();
+    await page.mouse.move(stageBox.x + 200, stageBox.y + 200);
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, 400);
+    await page.keyboard.up("Control");
+    await page.waitForFunction((was) => document.querySelector(".bp-map").style.transform !== was, fitted);
+    await toolbar.getByRole("button", { name: "Fit" }).click();
+    assert.equal(await transform(), fitted);
+    const [rescan] = await Promise.all([
+      page.waitForRequest((request) => request.url().includes("/__vibesquad/blueprint/graph")),
+      toolbar.getByRole("button", { name: "Rebuild map" }).click(),
+    ]);
+    assert.equal(new URL(rescan.url()).searchParams.get("refresh"), "1");
+    await toolbar.getByText("Live map of VibeSquad").waitFor();
+
     // Force dark theme right before contrast check & shot (in case app init reset dataset.theme)
     await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
     await page.waitForTimeout(100);
@@ -366,11 +406,13 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     await inspector.getByText("src/Playtest.tsx:14", { exact: true }).first().waitFor();
     await inspector.getByRole("button", { name: "Hide details" }).click();
 
-    // Verify Show dead ends filters down to dead screens (3)
+    // Show dead ends keeps the map in place and leaves only the 3 dead screens lit (as in the approved mock)
     await toolbar.getByRole("button", { name: "Show dead ends" }).click();
-    assert.equal(await root.locator(".bp-node").count(), 3);
-    await toolbar.getByRole("button", { name: "Show all screens" }).click();
     assert.equal(await root.locator(".bp-node").count(), 10);
+    assert.equal(await root.locator(".bp-node:not([data-dim])").count(), 3);
+    assert.equal(await root.locator('.bp-node:not([data-dim])[data-bp-health="dead"]').count(), 3);
+    await toolbar.getByRole("button", { name: "Show everything" }).click();
+    assert.equal(await root.locator(".bp-node:not([data-dim])").count(), 10);
     await toolbar.getByRole("button", { name: "Fit" }).click();
 
     // Verify Light theme readability + screenshot
