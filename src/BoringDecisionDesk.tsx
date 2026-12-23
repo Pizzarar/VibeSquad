@@ -3260,7 +3260,7 @@ export function BoringDecisionDesk({
                 {pills.awake.map((p) => {
                   const hiddenCount = !p.active ? (hiddenStaged.bySquad[p.squadId.toLowerCase()] ?? 0) : 0;
                   const pillKey = p.squadId.toLowerCase();
-                  const pillCount = decideCounts.byProject.has(pillKey) ? decideCounts.byProject.get(pillKey)! : p.openCount;
+                  const pillCount = decideCounts.byProject.get(pillKey) ?? 0;
                   return (
                     <button
                       key={p.squadId}
@@ -3382,6 +3382,12 @@ export function BoringDecisionDesk({
               <span data-testid="boring-decision-empty-checking">Checking for proposals…</span>
             ) : proposalStatus === "error" ? (
               <span data-testid="boring-decision-empty-unchecked">{"No open decisions, but we couldn't check proposals."}</span>
+            ) : waitingProposals > 0 || hiddenProposals > 0 ? (
+              <span data-testid="boring-decision-empty-proposals">
+                {waitingProposals > 0
+                  ? `${waitingProposals} ${waitingProposals === 1 ? "proposal is" : "proposals are"} waiting below.`
+                  : `${hiddenProposals} ${hiddenProposals === 1 ? "proposal is" : "proposals are"} waiting in projects hidden by the filter.`}
+              </span>
             ) : (
               "No open decisions right now. Lanes are running on their own."
             )}

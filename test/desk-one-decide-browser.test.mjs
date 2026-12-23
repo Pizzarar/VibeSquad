@@ -1348,3 +1348,51 @@ test("One Decide fix 5: chat ask card shows Sending… while send is in flight",
     await card.waitFor({ state: "detached", timeout: 5_000 });
   });
 });
+
+test("One Decide 1a: leaving Decide after clicking Wireframe keeps Wireframe open with draft intact instead of switching to Try", { skip, timeout: 120_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&calm=1&team=vibesquad",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.theme", "dark");`,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { localAccess: "owner" } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [ask("k1a")] } })],
+        ["**/wireframe*", route => route.fulfill({ status: 503, json: { error: "offline" } })],
+      ],
+    });
+    const wfTab = page.locator("#station-tab-wireframe");
+    const tryTab = page.locator("#station-tab-try");
+    const wf = page.getByTestId("wireframe-station");
+    await wfTab.waitFor();
+
+    await wfTab.click();
+    await wf.waitFor();
+    await wf.locator(".wf-stamp").first().click();
+    const titleInput = wf.locator('input[aria-label="Box title"]');
+    await titleInput.waitFor();
+    await titleInput.fill("Keep across return");
+    await page.waitForTimeout(100);
+
+    // Open Decide: no station tab reads as pressed, Wireframe is hidden.
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    const pressedOverWf = await page.evaluate(() =>
+      [...document.querySelectorAll('[id^="station-tab-"]')].filter(e => e.getAttribute("aria-pressed") === "true").map(e => e.id),
+    );
+    assert.deepEqual(pressedOverWf, [], "no station pressed while Decide hides Wireframe");
+    assert.equal(await wf.isVisible(), false, "Wireframe hidden while Decide is open");
+
+    // Click Wireframe while on Decide, then go back (browser Back) to return from Decide.
+    await wfTab.click();
+    await wf.waitFor({ state: "visible" });
+    await page.goBack();
+    await wf.waitFor({ state: "visible" });
+    assert.equal(await wfTab.getAttribute("aria-pressed"), "true", "leaving Decide keeps Wireframe selected, not Try");
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "false");
+    assert.equal(await wf.locator('input[aria-label="Box title"]').inputValue(), "Keep across return", "draft stays intact");
+  });
+});

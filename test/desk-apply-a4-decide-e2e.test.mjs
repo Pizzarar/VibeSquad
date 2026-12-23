@@ -234,15 +234,17 @@ test("A4 fix2: summary and pills never say all clear while proposals wait", { ti
     const summary = page.getByTestId("boring-decision-summary");
     assert.equal(await summary.textContent(), "No open decisions · 3 proposals waiting");
     assert.doesNotMatch(await summary.textContent(), /All clear/);
-    assert.equal(await pillCount(page, "efi"), 2);
-    assert.equal(await pillCount(page, "site"), 1);
+    assert.doesNotMatch(await page.getByTestId("boring-decision-empty").textContent(), /Lanes are running/);
+    // Awake pills show open ask counts (decideCounts.byProject), excluding proposals; proposal counts live on the proposals section.
+    assert.equal(await pillCount(page, "efi"), 0);
+    assert.equal(await pillCount(page, "site"), 0);
     const c = await count(page);
     assert.equal(c.header, 3);
-    assert.equal(await pillCount(page, "efi") + await pillCount(page, "site"), c.header, "pills sum to header");
+    assert.equal(c.groups.reduce((a, b) => a + b, 0), c.header, "proposal group counts sum to header");
     await page.getByTestId("boring-decision-pill-efi").click();  // hide efi: summary follows the tab
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
     assert.equal(await summary.textContent(), "No open decisions · 1 proposal waiting · 2 waiting in projects hidden by the filter");
-    assert.equal(await pillCount(page, "efi"), 2, "hidden project pill still shows its work");
+    assert.equal(await pillCount(page, "efi"), 0, "hidden awake project pill still shows its ask count");
     await page.screenshot({ path: path.join(SHOTS, "fix2-summary-601x844.png") });
     state.proposals.efi = []; state.proposals.site = [];
     await page.getByTestId("boring-proposals-waiting-refresh").click();
@@ -275,7 +277,8 @@ test("A4 fix3: authorized card drops from header, group and pill counts at once;
     assert.ok(await done.locator('[data-proposal-id="prop-aaaa0001"]').isVisible());
     assert.equal(await page.locator('[data-testid="boring-proposals-waiting-row"] [data-proposal-id="prop-aaaa0001"]').count(), 0, "not under waiting");
     assert.deepEqual(c.groups.slice().sort(), [1, 1]);
-    assert.equal(await pillCount(page, "efi"), 1);
+    assert.equal(await page.getByTestId("boring-proposals-waiting-group-count-efi").textContent(), "1");
+    assert.equal(await pillCount(page, "efi"), 0, "awake pill tracks asks, not proposals");
     assert.equal(await page.getByTestId("boring-decision-summary").textContent(), "No open decisions · 2 proposals waiting");
     await page.screenshot({ path: path.join(SHOTS, "fix3-authorized-1440x900.png") });
   } finally { await context.close(); }

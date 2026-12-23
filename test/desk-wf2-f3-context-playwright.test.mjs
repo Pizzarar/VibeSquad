@@ -233,7 +233,9 @@ test("a queued reply while the agent is running keeps its pinned question open",
       await header.getByRole("button", { name: "More actions" }).click();
       await page.getByTestId("drawer-reload-agent-btn").click();
       await pin.waitFor({ state: "visible" });
-      assert.equal(await page.getByRole("button", { name: "Answer in context" }).count(), 1);
+      assert.equal(await page.getByRole("button", { name: "Answer in context" }).count(), 0);
+      const askId = await pin.getAttribute("data-ask-id");
+      assert.equal(await pin.getByTestId(`decision-jump-${askId}`).count(), 1);
     } finally {
       await context.close();
     }

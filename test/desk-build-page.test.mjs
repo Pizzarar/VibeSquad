@@ -86,7 +86,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.equal(await grid.getByTestId("shell-v2-track").count(), 0);
     assert.equal(await grid.getByTestId("shell-v2-inspector").count(), 0);
     assert.equal(await grid.getByTestId("shell-v2-try-monitor").count(), 0);
-    assert.equal(await chat.getByRole("region", { name: "Needs you" }).count(), 1, "the rail Needs you is the one Needs-you surface, also on Build");
+    assert.equal(await chat.getByRole("region", { name: "Needs you" }).count(), 0, "One Decide: no Needs you region in the rail");
     assert.equal(await chat.locator('section[aria-label="Bugs hits"]').isVisible(), false);
     assert.doesNotMatch(await overview.innerText(), /Backlog|Usage|Settings|raw log/i);
 
@@ -103,8 +103,8 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.match(presenceText, /[1-9]\d* (?:agents? running|lanes? building)/);
     assert.doesNotMatch(presenceText, /\b0 building|lanes idle/);
 
-    assert.equal(await page.getByTestId("shell-v2-build-needs").count(), 0, "no second gates bar: the rail is the one Needs you");
-    await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).getByText(decision.ask, { exact: true }).waitFor();
+    assert.equal(await page.getByTestId("shell-v2-build-needs").count(), 0, "no second gates bar: Decide is the one Needs you");
+    assert.equal(await page.getByTestId("shell-v2-decide-open").innerText(), "Decide\n1");
     const brokenIcon = gated.locator("img.shell-v2-build-icon-dark");
     assert.equal(await brokenIcon.getAttribute("src"), "/ui/station-icons-b/broken-link-20-dark.png");
     assert.match(await brokenIcon.getAttribute("srcset"), /broken-link-20-dark@2x\.png 2x/);
@@ -137,7 +137,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.ok(mintRatio >= 4.5, `shipped text contrast ${mintRatio}`);
 
     assert.equal(await timeline.locator("header").getByRole("button", { name: /gated.*Needs you/i }).count(), 0, "no gated pill in the flow header");
-    await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).waitFor();
+    assert.equal(await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).count(), 0, "One Decide: no Needs you in rail");
 
     const shots = process.env.VS_TEST_BUILD_SHOTS;
     if (shots) await page.screenshot({ path: join(shots, "build-active-dark-2560x1369.png"), animations: "disabled" });
@@ -216,23 +216,14 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
       assert.ok(ready.y + ready.height <= height, `${width}px shows Active / Ready above the fold`);
     }
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.getByTestId("shell-v2-needs-chip").click();
-    const railNeeds = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" });
-    await railNeeds.waitFor();
-    // Every gated row the Build page counts can be reached in the rail's Needs you list (scrolling it if needed).
-    const reached = await railNeeds.locator("[data-need-id]").evaluateAll(rows => rows.map(row => row.getAttribute("data-need-id")));
-    assert.ok(reached.length >= needCount, `rail lists all ${needCount} gated rows (and attention rows): ${reached}`);
-    assert.equal(new Set(reached).size, reached.length, "each row once");
-    for (let index = 0; index < reached.length; index++) {
-      await railNeeds.locator("[data-need-id]").nth(index).scrollIntoViewIfNeeded();
-      assert.ok(await railNeeds.locator("[data-need-id]").nth(index).isVisible(), `gated row ${index} is reachable`);
-    }
+    assert.equal(await page.getByTestId("shell-v2-needs-chip").count(), 0, "One Decide: Decide button replaces needs chip");
+    assert.equal(await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).count(), 0, "One Decide: no Needs you in rail");
     await timeline.locator(".shell-v2-build-flow[data-more-after]").waitFor();
     await flow.evaluate(node => { node.scrollLeft = node.scrollWidth; });
     await timeline.locator(".shell-v2-build-flow[data-more-before]:not([data-more-after])").waitFor();
-    assert.ok(await page.getByTestId("shell-v2-needs-chip").isVisible());
-    await page.getByTestId("shell-v2-needs-chip").click();
-    assert.ok(await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).locator("[data-need-id]").first().isVisible(), "chip reveals the rail's gated rows");
+    assert.ok(await page.getByTestId("shell-v2-decide-open").isVisible());
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decisions-view").waitFor();
     await page.goto(buildUrl);
     await flow.getByTestId("shell-v2-build-node-gated").first().waitFor();
 

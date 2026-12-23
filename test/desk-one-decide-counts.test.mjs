@@ -62,3 +62,40 @@ test("openDecideAt: sets and clears target askId with monotonic seq", () => {
   assert.equal(t2.askId, null);
   assert.equal(t2.seq, s0 + 2);
 });
+
+test("computeDecideCounts: orphan decision suppressed as chat mirror is omitted from byProject (pill falls back to 0, not p.openCount)", () => {
+  const counts = computeDecideCounts({
+    decisions: [
+      { id: "orphan-mirror", squad: "orphan-proj", lane: "desk", ask: "Mirror", kind: "yesno", sourceRef: "ref-orphan", ts: 3000 },
+    ],
+    views: [makeView("vibesquad")],
+    folders: [],
+    chatOffersByProject: new Map([
+      ["orphan-proj", [
+        { id: "c-orphan", summary: "Chat orphan", action: "Do it", alternatives: [], answered: false, riffLane: null, sourceRef: "ref-orphan" },
+      ]],
+    ]),
+    decisionsKnown: true,
+  });
+  assert.equal(counts.awakeDecisions.length, 0, "mirror suppressed");
+  assert.equal(counts.byProject.get("orphan-proj"), 1, "only the unanswered chat ask counts, not mirror + chat");
+});
+
+test("computeDecideCounts: orphan project whose sole decision is suppressed by another project key is absent from byProject", () => {
+  const counts = computeDecideCounts({
+    decisions: [
+      { id: "orphan-mirror", squad: "orphan-proj", lane: "desk", ask: "Mirror", kind: "yesno", sourceRef: "ref-orphan", ts: 3000 },
+    ],
+    views: [makeView("vibesquad")],
+    folders: [],
+    chatOffersByProject: new Map([
+      ["orphan-proj", [
+        { id: "c-orphan-answered", summary: "Answered chat orphan", action: "Do it", alternatives: [], answered: true, riffLane: null, sourceRef: "ref-orphan" },
+      ]],
+    ]),
+    decisionsKnown: true,
+  });
+  assert.equal(counts.awakeDecisions.length, 0, "mirror suppressed even when chat offer is answered");
+  assert.equal(counts.byProject.has("orphan-proj"), false, "absent from byProject -> awake pill must render 0, not p.openCount");
+  assert.equal(counts.byProject.get("orphan-proj") ?? 0, 0);
+});

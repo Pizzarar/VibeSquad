@@ -124,9 +124,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       setHiddenByDecide(true);
     } else if (!decisionView && prev) {
       setHiddenByDecide(false);
-      if (resolveTabKind(routeId) || selection) setSelection({ id: "try", routeId });
+      if (!cockpit && hiddenByDecide && (resolveTabKind(routeId) || selection)) setSelection({ id: "try", routeId });
     }
-  }, [decisionView, routeId, selection, setHiddenByDecide, setSelection]);
+  }, [decisionView, routeId, selection, hiddenByDecide, cockpit, setHiddenByDecide, setSelection]);
   useLayoutEffect(() => {
     const onShowDecide = () => setHiddenByDecide(true);
     window.addEventListener(SHOW_DECIDE_EVENT, onShowDecide);
