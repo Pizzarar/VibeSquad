@@ -25,6 +25,7 @@ import { FiveLeads, SpriteSheet } from "./demo";
 import "./styles.css";
 import "./boring.css";
 import "./boring-fonts.css";
+import "./shellV2MockSkin.css";
 import "./mockStation.css";
 
 // ?cast=1 shows the whole cast for art review; it needs no daemon.

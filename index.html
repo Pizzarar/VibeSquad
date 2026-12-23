@@ -15,6 +15,7 @@
         var dark = !window.matchMedia || matchMedia("(prefers-color-scheme: dark)").matches;
         document.documentElement.dataset.theme = p === "dark" || p === "light" ? p : dark ? "dark" : "light";
         document.documentElement.dataset.vibe = v === "fun" ? "fun" : "boring";
+        try { if (localStorage.getItem("vs.skin") === "final-mock") document.documentElement.dataset.skin = "final-mock"; } catch (e) {}
       })();
     </script>
     <title>VibeSquad</title>
