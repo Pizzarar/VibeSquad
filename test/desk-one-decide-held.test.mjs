@@ -118,12 +118,13 @@ async function openMockPage(t, {
   height = 900,
   initExtra = "",
   readOnly = false,
+  skin = true,
 }, body) {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + path,
       contextOptions: { viewport: { width, height } },
-      initScript: `${FIXED_CLOCK_INIT}localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");${initExtra}
+      initScript: `${FIXED_CLOCK_INIT}localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");${skin ? 'localStorage.setItem("vs.skin","final-mock");' : 'localStorage.removeItem("vs.skin");'}localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");${initExtra}
         window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); },0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],
@@ -184,7 +185,7 @@ test("M1 desktop: On hold section shows row fields, keeps counts/badges unchange
     }),
     blockedWork("w-blocked-1", "alpha", "main", "Blocked deploy"),
   ];
-  await openMockPage(t, { items, agents, work }, async (page) => {
+  await openMockPage(t, { items, agents, work, skin: false }, async (page) => {
     const heldSec = page.getByTestId("decide-held-work");
     await heldSec.waitFor({ timeout: 10_000 });
     assert.equal(await page.getByTestId("decide-held-work-count").innerText(), "1", "exact matching resume ask excluded; unrelated ask keeps held row visible");
@@ -218,6 +219,49 @@ test("M1 desktop: On hold section shows row fields, keeps counts/badges unchange
       assert.ok(order[i] >= order[i - 1], `section ${i} must appear after section ${i - 1}: ${JSON.stringify(order)}`);
     }
   });
+
+  // Final-mock skin ON: strict equivalents (single title bar, left-list section order, badges unchanged).
+  // Note: the new <select> project filter does not render a per-project count badge.
+  await openMockPage(t, { items, agents, work, skin: true }, async (page) => {
+    const heldSec = page.getByTestId("decide-held-work");
+    await heldSec.waitFor({ timeout: 10_000 });
+    assert.equal(await page.getByTestId("decide-held-work-count").innerText(), "1", "skin-on: exact matching resume ask excluded; unrelated ask keeps held row visible");
+    assert.equal(await page.getByTestId("decide-held-held:w-held-dup").count(), 0);
+    const row = page.getByTestId("decide-held-held:w-held-1");
+    const rowText = await row.innerText();
+    assert.match(rowText, /Paused export job/);
+    assert.match(rowText, /Alpha/);
+    assert.match(rowText, /Main/);
+    assert.match(rowText, /Waiting for owner review/);
+    assert.match(rowText, /12m/);
+    assert.match(await page.getByTestId("decide-held-work-note").innerText(), /Not counted above/);
+
+    assert.equal(await page.getByTestId("shell-v2-station-ramp").count(), 1, "skin-on: single shared title bar");
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "Decide: 2 waiting");
+    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /(?<!\d)2(?!\d)/);
+    assert.equal(await page.getByTestId("shell-v2-rail-decide").count(), 0, "skin-on: separate rail Decide link is hidden in mock rail");
+    assert.equal(await page.locator('[data-rail-project="alpha"] .shell-v2-rail-badge').innerText(), "2", "skin-on: rail alpha tile badge matches asks + proposals");
+    const alphaOption = page.getByTestId("decide-mock-project-filter").locator('option[value="alpha"]');
+    assert.equal(await alphaOption.count(), 1, "skin-on: alpha option present in project filter");
+    assert.equal(await page.title(), "(2) VibeSquad");
+
+    const queueOrder = await page.evaluate(() => {
+      const queue = document.querySelector('[data-testid="decide-mock-queue"]');
+      const ids = ["decide-mock-questions", "decide-waiting-in-chat", "decide-held-work", "decide-blocked-work"];
+      return {
+        items: ids.map((id) => {
+          const el = queue?.querySelector(`[data-testid="${id}"]`);
+          return { id, inQueue: Boolean(el), top: el ? el.getBoundingClientRect().top : -1 };
+        }),
+        moreInFocus: Boolean(document.querySelector('[data-testid="decide-mock-focus"] [data-testid="decide-more-fold"]')),
+      };
+    });
+    assert.ok(queueOrder.items.every((x) => x.inQueue && x.top >= 0), `skin-on: all left-list sections present: ${JSON.stringify(queueOrder)}`);
+    for (let i = 1; i < queueOrder.items.length; i++) {
+      assert.ok(queueOrder.items[i].top >= queueOrder.items[i - 1].top, `skin-on: ${queueOrder.items[i].id} must appear after ${queueOrder.items[i - 1].id}: ${JSON.stringify(queueOrder)}`);
+    }
+    assert.ok(queueOrder.moreInFocus, "skin-on: More fold (Standing waivers / Live status) present in focus column");
+  });
 });
 
 test("M1 desktop: On hold caps at 5 rows with Show more, handles asleep projects, and keeps badges unchanged", { skip, timeout: 120_000 }, async (t) => {
@@ -226,7 +270,7 @@ test("M1 desktop: On hold caps at 5 rows with Show more, handles asleep projects
     ...Array.from({ length: 7 }, (_, i) => heldWork(`w-h${i + 1}`, "alpha", "main", `Held alpha ${i + 1}`, `Reason ${i + 1}`, i + 2)),
     heldWork("w-sleep-h1", "sleepy", "nap", "Sleepy held task", "Asleep hold", 15),
   ];
-  await openMockPage(t, { items: [], agents, work }, async (page) => {
+  await openMockPage(t, { items: [], agents, work, skin: false }, async (page) => {
     const heldSec = page.getByTestId("decide-held-work");
     await heldSec.waitFor({ timeout: 10_000 });
     assert.equal(await page.getByTestId("decide-held-work-count").innerText(), "7");
@@ -248,6 +292,31 @@ test("M1 desktop: On hold caps at 5 rows with Show more, handles asleep projects
     await page.getByTestId("decide-held-held:w-sleep-h1").waitFor({ timeout: 5_000 });
     assert.equal(await page.getByTestId("decide-held-work-count").innerText(), "8");
     assert.equal(await page.getByTestId("one-decide-count").innerText(), "0 asks need you");
+  });
+
+  // Final-mock skin ON: strict equivalents.
+  await openMockPage(t, { items: [], agents, work, skin: true }, async (page) => {
+    const heldSec = page.getByTestId("decide-held-work");
+    await heldSec.waitFor({ timeout: 10_000 });
+    assert.equal(await page.getByTestId("decide-held-work-count").innerText(), "7");
+    assert.equal(await heldSec.locator('[data-row-type="held"]').count(), 5);
+    await page.getByTestId("decide-held-work-more").click();
+    assert.equal(await heldSec.locator('[data-row-type="held"]').count(), 7);
+    assert.equal(await page.getByTestId("decide-held-work-more").innerText(), "Show fewer");
+
+    assert.equal(await page.getByTestId("decide-held-held:w-sleep-h1").count(), 0);
+    const scope = page.getByTestId("decide-asleep-scope");
+    await scope.waitFor({ timeout: 10_000 });
+    assert.match(await scope.innerText(), /1 held item in asleep projects not shown/);
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "Decide: 0 waiting");
+    assert.equal(await page.getByTestId("shell-v2-decide-open").innerText(), "Decide");
+    assert.equal(await page.getByTestId("shell-v2-rail-decide").count(), 0, "skin-on: separate rail Decide link is hidden in mock rail");
+    assert.equal(await page.locator('[data-rail-project] .shell-v2-rail-badge').count(), 0, "skin-on: no numeric rail badges when 0 asks need you");
+
+    await page.getByTestId("decide-show-asleep").click();
+    await page.getByTestId("decide-held-held:w-sleep-h1").waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByTestId("decide-held-work-count").innerText(), "8");
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "Decide: 0 waiting");
   });
 });
 
@@ -534,25 +603,28 @@ test("F2 desktop: successful Resume moves focus to next row, prev row, On hold h
     assert.deepEqual(await activeInfo(), { tag: "H2", text: "On hold", row: null });
   });
 
-  // 4. Final row leaves and On hold section unmounts -> focus moves to Decide heading.
-  let singleWork = [heldWork("w-f2-only", "alpha", "main", "Only held", "Last item", 5)];
-  await openMockPage(t, {
-    items: [],
-    agents,
-    getWork: () => singleWork,
-    onUnhold: async (r, payload) => {
-      singleWork = [];
-      await r.fulfill({ json: { ok: true, work: { workId: payload.workId, state: "queued" } } });
-    },
-  }, async (page) => {
-    const only = page.getByTestId("decide-held-held:w-f2-only");
-    await only.waitFor({ timeout: 10_000 });
-    await only.getByRole("button", { name: /Lift hold: Card/ }).click();
-    await only.getByTestId("shell-v2-lift-yes").click();
-    await page.getByTestId("decide-held-work").waitFor({ state: "detached", timeout: 10_000 });
-    const active = await page.evaluate(() => ({ tag: document.activeElement?.tagName, text: document.activeElement?.textContent?.trim() }));
-    assert.deepEqual(active, { tag: "H1", text: "Decide" });
-  });
+  // 4. Final row leaves and On hold section unmounts -> focus moves to Decide heading (both skins).
+  for (const [skin, expectedText] of [[false, "Decide"], [true, "Decide: 0 waiting"]]) {
+    let singleWork = [heldWork("w-f2-only", "alpha", "main", "Only held", "Last item", 5)];
+    await openMockPage(t, {
+      items: [],
+      agents,
+      skin,
+      getWork: () => singleWork,
+      onUnhold: async (r, payload) => {
+        singleWork = [];
+        await r.fulfill({ json: { ok: true, work: { workId: payload.workId, state: "queued" } } });
+      },
+    }, async (page) => {
+      const only = page.getByTestId("decide-held-held:w-f2-only");
+      await only.waitFor({ timeout: 10_000 });
+      await only.getByRole("button", { name: /Lift hold: Card/ }).click();
+      await only.getByTestId("shell-v2-lift-yes").click();
+      await page.getByTestId("decide-held-work").waitFor({ state: "detached", timeout: 10_000 });
+      const active = await page.evaluate(() => ({ tag: document.activeElement?.tagName, text: document.activeElement?.textContent?.trim() }));
+      assert.deepEqual(active, { tag: "H1", text: expectedText });
+    });
+  }
 });
 
 test("F2 desktop: successful Resume does not steal focus from a text box focused while in flight", { skip, timeout: 120_000 }, async (t) => {

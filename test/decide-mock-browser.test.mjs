@@ -459,7 +459,7 @@ test("Decide final-mock: layout, lean box, See it, The feature, Go with all N pi
 
     // 6. Dark theme WCAG >= 4.5:1 contrast check
     const darkContrast = await measureContrast(page, [
-      ".bdd-mock-ramp-title",
+      ".shell-v2-station-ramp-title",
       ".bdd-mock-toolbar-note",
       ".bdd-mock-q-title",
       ".bdd-mock-q-sub",
@@ -520,7 +520,7 @@ test("Decide final-mock: light theme contrast & screenshot, plain fallback, skin
     await page.screenshot({ path: lightShot, fullPage: false });
 
     const lightContrast = await measureContrast(page, [
-      ".bdd-mock-ramp-title",
+      ".shell-v2-station-ramp-title",
       ".bdd-mock-toolbar-note",
       ".bdd-mock-q-title",
       ".bdd-mock-q-sub",
@@ -541,9 +541,9 @@ test("Decide final-mock: light theme contrast & screenshot, plain fallback, skin
     await page.getByTestId("decide-mock-win").waitFor();
     await page.waitForTimeout(200);
     const plainCheck = await page.evaluate(() => {
-      const win = document.querySelector(".bdd-mock-win");
+      const win = document.querySelector(".bdd-mock-frame");
       const rule = document.querySelector(".mock-rule");
-      const title = document.querySelector(".bdd-mock-ramp-title");
+      const title = document.querySelector(".shell-v2-station-ramp-title");
       return {
         dataPlain: document.documentElement.dataset.plain,
         winBorderImage: win ? getComputedStyle(win).borderImageSource : "",

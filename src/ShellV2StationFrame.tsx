@@ -1,4 +1,4 @@
-import { createContext, type ReactNode, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createContext, type ReactNode, type Ref, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { UnknownNote, useRunnerLink, useStationSchedulerFresh } from "./WorkingSignal";
 import { DEMO } from "./demoFlag";
@@ -102,11 +102,14 @@ function useStationFrameState() {
 /** Shared final-mock window chrome (.mock-win + .mock-ramp + optional 34px .shell-v2-station-subbar)
  *  for top-level views outside ShellV2StationFrame (such as Home). Children use useStationMockFrame,
  *  useStationFrameTitle, and StationSubbar just like stations. */
-export function MockWindowFrame({ title, testId, className, heading, children }: {
+export function MockWindowFrame({ title, testId, className, heading, headingTestId, headingTabIndex, headingRef, children }: {
   title: string;
   testId?: string;
   className?: string;
   heading?: boolean;
+  headingTestId?: string;
+  headingTabIndex?: number;
+  headingRef?: Ref<HTMLHeadingElement>;
   children: ReactNode;
 }) {
   const { titleOverrides, setSubbarSlot, subbarCount, frameApi } = useStationFrameState();
@@ -119,7 +122,7 @@ export function MockWindowFrame({ title, testId, className, heading, children }:
     >
       <header className="shell-v2-station-header mock-ramp" data-testid="shell-v2-station-ramp">
         {heading
-          ? <h1 className="mock-px shell-v2-station-ramp-title">{activeRampTitle}</h1>
+          ? <h1 ref={headingRef} tabIndex={headingTabIndex} data-testid={headingTestId} className="mock-px shell-v2-station-ramp-title">{activeRampTitle}</h1>
           : <span className="mock-px shell-v2-station-ramp-title">{activeRampTitle}</span>}
         <span className="mock-win-btns" aria-hidden="true">
           <span className="mock-win-btn-min" />

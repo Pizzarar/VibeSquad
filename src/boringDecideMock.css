@@ -4,8 +4,42 @@
  * from src/shellV2MockSkin.css without editing it.
  */
 
+/* Hide the outer "Decide" column header bar when final-mock renders its own window title bar.
+ * Visually hidden so aria-labelledby="shell-v2-center-title" and any assistive lookup stay valid.
+ */
+html[data-skin="final-mock"] .shell-v2-center:has(.bdd-mock-frame) > .shell-v2-column-header,
+html[data-skin="final-mock"] .shell-v2-center:has(.is-mock-decide) > .shell-v2-column-header {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Drop the outer rounded shell-v2-center box when Decide sits inside the shared final-mock window frame. */
+html[data-vibe="boring"][data-skin="final-mock"] .boring-decision-desk.shell-v2-workspace:has(.bdd-mock-frame),
+html[data-vibe="boring"][data-skin="final-mock"] .boring-decision-desk.shell-v2-workspace:has(.is-mock-decide) {
+  padding: 0;
+  gap: 0;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-center:has(.bdd-mock-frame),
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-center:has(.is-mock-decide) {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+  overflow: visible;
+}
+
 html[data-vibe="boring"][data-skin="final-mock"] .boring-dashboard-wrap.boring-decision-wrap:has(.bdd-mock-win),
-html[data-skin="final-mock"] .boring-decision-wrap:has(.bdd-mock-win) {
+html[data-vibe="boring"][data-skin="final-mock"] .boring-dashboard-wrap.boring-decision-wrap:has(> .bdd-mock-frame),
+html[data-skin="final-mock"] .boring-decision-wrap:has(.bdd-mock-win),
+html[data-skin="final-mock"] .boring-decision-wrap:has(> .bdd-mock-frame) {
   max-width: none;
   width: 100%;
   height: 100%;
@@ -16,6 +50,22 @@ html[data-skin="final-mock"] .boring-decision-wrap:has(.bdd-mock-win) {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-win.bdd-mock-frame {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-win.bdd-mock-frame > .shell-v2-station-header.mock-ramp > h1.shell-v2-station-ramp-title {
+  margin: 0;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-win.bdd-mock-frame > .shell-v2-station-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
 }
 
 html[data-vibe="boring"][data-skin="final-mock"] .boring-decision-desk.is-mock-decide,
@@ -75,6 +125,17 @@ html[data-skin="final-mock"] .bdd-mock-toolbar {
   padding: 3px 10px;
   background: var(--panel-hi);
   border-bottom: 1px solid var(--line);
+}
+
+html[data-skin="final-mock"] .shell-v2-station-subbar-slot .bdd-mock-toolbar {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  padding: 0 4px 0 0;
+  background: transparent;
+  border-bottom: 0;
+  flex-wrap: nowrap;
 }
 
 html[data-skin="final-mock"] .bdd-mock-toolbar-left {
@@ -1153,6 +1214,7 @@ html[data-skin="final-mock"][data-plain="1"] .bdd-mock-lean-box {
 }
 
 html[data-skin="final-mock"][data-plain="1"] .bdd-mock-ramp-title,
+html[data-skin="final-mock"][data-plain="1"] .shell-v2-station-panel.mock-win.bdd-mock-frame .shell-v2-station-ramp-title,
 html[data-skin="final-mock"][data-plain="1"] .bdd-mock-section-title {
   text-shadow: none;
 }

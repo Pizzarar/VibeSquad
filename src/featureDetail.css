@@ -2,6 +2,18 @@
  * Strictly scoped under html[data-skin="final-mock"]. When the skin switch is off, nothing here applies.
  */
 
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-win.fd-mock-frame {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-win.fd-mock-frame > .shell-v2-station-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+
 html[data-skin="final-mock"] .fd-win {
   display: flex;
   flex-direction: column;
@@ -40,6 +52,15 @@ html[data-skin="final-mock"] .fd-subbar {
   flex: 0 0 auto;
   background: var(--panel-hi, #33255c);
   border-bottom: 1px solid var(--line, #54428a);
+}
+
+html[data-skin="final-mock"] .shell-v2-station-subbar-slot .fd-subbar {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  padding: 0 8px 0 2px;
+  background: transparent;
+  border-bottom: 0;
 }
 
 html[data-skin="final-mock"] .fd-subbar-left {

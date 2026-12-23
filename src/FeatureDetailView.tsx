@@ -18,6 +18,7 @@ import {
   SCHEDULER_STATUS_PATH,
   type SchedulerStatus,
 } from "./shellV2Logic.ts";
+import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame.tsx";
 import "./featureDetail.css";
 
 export { buildFeatureDetailModel, FEATURE_STAGES } from "./featureDetailLogic.ts";
@@ -97,6 +98,7 @@ export function FeatureDetailView({
   onOpenTry?: () => void;
   onOpenAgent?: (agentId: string) => void;
 }) {
+  const inMockFrame = useStationMockFrame();
   const view = useStationProject(project);
   const scheduler = useFeatureScheduler(project);
   const pending = usePendingPromises(project ? [project] : []);
@@ -263,23 +265,9 @@ export function FeatureDetailView({
   const hasRight = rightSections.length > 0;
   const loading = scheduler.loading && !scheduler.status;
   const rampTitle = model.found ? `Feature: ${model.title}` : `Feature${projectName ? `: ${projectName}` : ""}`;
+  useStationFrameTitle(inMockFrame ? rampTitle : null);
 
-  return (
-    <section
-      className="fd-win mock-win"
-      data-testid="feature-detail"
-      data-feature-key={featureKey}
-      aria-label={rampTitle}
-    >
-      <div className="mock-ramp fd-ramp">
-        <span className="mock-px fd-ramp-title" title={rampTitle}>{rampTitle}</span>
-        <div className="mock-win-btns" aria-hidden="true">
-          <span className="mock-win-btn-min" />
-          <span className="mock-win-btn-max" />
-          <span className="mock-win-btn-close" />
-        </div>
-      </div>
-
+  const subbar = (
       <div className="fd-subbar">
         <div className="fd-subbar-left">
           <button
@@ -305,6 +293,30 @@ export function FeatureDetailView({
           <span className="fd-wave" data-testid="fd-wave">Wave {model.waveNumber}</span>
         )}
       </div>
+  );
+
+  return (
+    <section
+      className={inMockFrame ? "fd-win" : "fd-win mock-win"}
+      data-testid="feature-detail"
+      data-feature-key={featureKey}
+      aria-label={rampTitle}
+    >
+      {inMockFrame ? (
+        <StationSubbar ownActions>{subbar}</StationSubbar>
+      ) : (
+        <>
+          <div className="mock-ramp fd-ramp">
+            <span className="mock-px fd-ramp-title" title={rampTitle}>{rampTitle}</span>
+            <div className="mock-win-btns" aria-hidden="true">
+              <span className="mock-win-btn-min" />
+              <span className="mock-win-btn-max" />
+              <span className="mock-win-btn-close" />
+            </div>
+          </div>
+          {subbar}
+        </>
+      )}
 
       <div className="fd-body">
         {loading && !model.found ? (

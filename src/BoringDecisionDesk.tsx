@@ -1,6 +1,6 @@
 import { ContextChip } from "./ContextChip";
 import { encodeChatTransfer, messageSource } from "./contextChipLogic";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode, type RefObject } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
 import { isClosedMirrorRef, offerSourceRefAmbiguity, resetClosedMirrorsForTest, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
@@ -2731,6 +2731,7 @@ export function BoringDecisionDesk({
   moreOnly = false,
   cardsOnly = false,
   slideConfirm = false,
+  mockFrame,
 }: {
   views: TeamView[];
   folders?: FolderDef[];
@@ -2761,6 +2762,12 @@ export function BoringDecisionDesk({
   cardsOnly?: boolean;
   /** Confirm destructive owner actions with a slide control (phone). */
   slideConfirm?: boolean;
+  /** Shared final-mock window frame adapter (title bar + portaled subbar + focusable H1 ref). */
+  mockFrame?: {
+    Subbar: ComponentType<{ ownActions?: boolean; children: ReactNode }>;
+    onTitle: (title: string | null) => void;
+    headingRef: RefObject<HTMLHeadingElement | null>;
+  };
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
@@ -2768,6 +2775,7 @@ export function BoringDecisionDesk({
   const isOneDecide = !cardsOnly && !moreOnly && !embedded;
   const mockSkin = useFinalMockSkin();
   const useMockLayout = isOneDecide && mockSkin;
+  const inMockFrame = useMockLayout && Boolean(mockFrame);
   const mockTheme = useMockTheme();
   const [mockSort, setMockSort] = useState<"oldest" | "newest">("oldest");
   const [mockFocusKey, setMockFocusKey] = useState<string | null>(null);
@@ -2919,8 +2927,8 @@ export function BoringDecisionDesk({
   const moreOpenRef = useRef(false);
   useEffect(() => {
     if (!isOneDecide) return;
-    if (consumeDecideHeadingFocus()) decideHeadingRef.current?.focus({ preventScroll: true });
-  }, [isOneDecide, decideTarget.focusHeadingSeq]);
+    if (consumeDecideHeadingFocus()) ((inMockFrame ? mockFrame?.headingRef.current : null) ?? decideHeadingRef.current)?.focus({ preventScroll: true });
+  }, [isOneDecide, decideTarget.focusHeadingSeq, inMockFrame, mockFrame]);
   useEffect(() => {
     if (!isOneDecide || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
     const onLiftError = (event: Event) => {
@@ -3282,8 +3290,8 @@ export function BoringDecisionDesk({
     for (const id of pending.nextIds) if (focusRow(id)) return;
     for (const id of pending.prevIds) if (focusRow(id)) return;
     if (heldHeadingRef.current) { heldHeadingRef.current.focus(); return; }
-    decideHeadingRef.current?.focus();
-  }, [visibleHeldWork, heldWorkUnknown]);
+    ((inMockFrame ? mockFrame?.headingRef.current : null) ?? decideHeadingRef.current)?.focus();
+  }, [visibleHeldWork, heldWorkUnknown, inMockFrame, mockFrame]);
   const visibleWaitingInChat = useMemo(
     () => waitingInChat.filter((r) => visibleIds.has(r.teamId.toLowerCase())),
     [waitingInChat, visibleIds],
@@ -5100,26 +5108,14 @@ export function BoringDecisionDesk({
     </details>
   );
 
-  return (
-    <div className={`boring-decision-desk${wide && !isOneDecide ? " is-wide" : ""}${useMockLayout ? " is-mock-decide" : ""}`} data-testid="boring-decision-desk" data-answer-surface={moreOnly ? undefined : cardsOnly ? "column" : "queue"}>
-      {isOneDecide && views.flatMap((v) =>
-        chatAskMembersForView(v).map((member) => (
-          <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatOffers} onStatus={noteChatStatus} />
-        )),
-      )}
-      {useMockLayout && (
-        <div className="mock-win bdd-mock-win" data-testid="decide-mock-win">
-          <div className="mock-ramp bdd-mock-ramp">
-            <h1 className="bdd-mock-ramp-title" ref={decideHeadingRef} tabIndex={-1} data-testid="one-decide-count">
-              {decideCounts.total === null ? "Decide: — unknown" : `Decide: ${decideCounts.total} waiting`}
-            </h1>
-            <div className="mock-win-btns" aria-hidden="true">
-              <span className="mock-win-btn-min" />
-              <span className="mock-win-btn-max" />
-              <span className="mock-win-btn-close" />
-            </div>
-          </div>
+  const mockRampTitle = decideCounts.total === null ? "Decide: — unknown" : `Decide: ${decideCounts.total} waiting`;
+  useLayoutEffect(() => {
+    if (!inMockFrame || !mockFrame) return;
+    mockFrame.onTitle(mockRampTitle);
+    return () => { mockFrame.onTitle(null); };
+  }, [inMockFrame, mockFrame, mockRampTitle]);
 
+  const mockToolbar = (
           <div className="bdd-mock-toolbar" role="toolbar" aria-label="Decide controls">
             <div className="bdd-mock-toolbar-left">
               <span className="bdd-mock-select-wrap">
@@ -5183,6 +5179,34 @@ export function BoringDecisionDesk({
               <span className="bdd-mock-toolbar-note">Questions are only answered here</span>
             </div>
           </div>
+  );
+
+  return (
+    <div className={`boring-decision-desk${wide && !isOneDecide ? " is-wide" : ""}${useMockLayout ? " is-mock-decide" : ""}`} data-testid="boring-decision-desk" data-answer-surface={moreOnly ? undefined : cardsOnly ? "column" : "queue"}>
+      {isOneDecide && views.flatMap((v) =>
+        chatAskMembersForView(v).map((member) => (
+          <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatOffers} onStatus={noteChatStatus} />
+        )),
+      )}
+      {useMockLayout && (
+        <div className={inMockFrame ? "bdd-mock-win" : "mock-win bdd-mock-win"} data-testid={inMockFrame ? undefined : "decide-mock-win"}>
+          {inMockFrame && mockFrame ? (
+            <mockFrame.Subbar ownActions>{mockToolbar}</mockFrame.Subbar>
+          ) : (
+            <>
+              <div className="mock-ramp bdd-mock-ramp">
+                <h1 className="bdd-mock-ramp-title" ref={decideHeadingRef} tabIndex={-1} data-testid="one-decide-count">
+                  {mockRampTitle}
+                </h1>
+                <div className="mock-win-btns" aria-hidden="true">
+                  <span className="mock-win-btn-min" />
+                  <span className="mock-win-btn-max" />
+                  <span className="mock-win-btn-close" />
+                </div>
+              </div>
+              {mockToolbar}
+            </>
+          )}
 
           {hasHiddenAsleep && asleepHiddenScope}
           {!hasHiddenAsleep && anyAsleepShown && asleepShownNote}

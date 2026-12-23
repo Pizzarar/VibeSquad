@@ -8,6 +8,7 @@ import type { NeedsYouRow } from "./BoringInbox";
 // Flipping it reads and writes one localStorage key.
 import { Children, cloneElement, isValidElement, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
 import { openShellStation, ShellV2StationStrip, type MockBarChrome } from "./ShellV2StationStrip";
+import { MockWindowFrame } from "./ShellV2StationFrame";
 import { activeTabId, getPanes, openAgent, resolveTabKind, subscribePanes } from "./panes";
 import { FeatureDetailView } from "./FeatureDetailView";
 import { stationTabs } from "./stations/catalog";
@@ -1037,8 +1038,14 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} right={right}
         station={featureRouteActive && activeRoute?.featureKey
-          ? <FeatureDetailView project={project.id} projectName={project.name} featureKey={activeRoute.featureKey}
-              onBack={() => openAgent("station:timeline")} onOpenTry={() => openAgent("station:try")} onOpenAgent={id => openAgent(id)} />
+          ? <MockWindowFrame
+              title={`Feature${project.name ? `: ${project.name}` : ""}`}
+              testId="feature-detail-frame"
+              className="fd-mock-frame"
+            >
+              <FeatureDetailView project={project.id} projectName={project.name} featureKey={activeRoute.featureKey}
+                onBack={() => openAgent("station:timeline")} onOpenTry={() => openAgent("station:try")} onOpenAgent={id => openAgent(id)} />
+            </MockWindowFrame>
           : station}
         stationId={featureRouteActive ? "feature" : stationId}
         rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}

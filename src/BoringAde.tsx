@@ -46,7 +46,7 @@ import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { openShellStation } from "./ShellV2StationStrip";
-import { MockWindowFrame } from "./ShellV2StationFrame";
+import { MockWindowFrame, StationSubbar } from "./ShellV2StationFrame";
 import { BoringShellV2, CardResumeControl, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
 import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, readSkin, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, SKIN_EVENT, spendSummary } from "./shellV2Logic";
@@ -1508,9 +1508,15 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     : [];
   const heldWorkUnknown = shellV2 && owner && allViews.length > 0 && (!schedulerFeed.status || schedulerFeed.error);
   const [doneLogRev, setDoneLogRev] = useState(0);
-  const decisionDesk = (
-    <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
+  const decideHeadingRef = useRef<HTMLHeadingElement>(null);
+  const [decideRampTitle, setDecideRampTitle] = useState<string | null>(null);
+  const decideMockFrame = useMemo(
+    () => ({ Subbar: StationSubbar, onTitle: setDecideRampTitle, headingRef: decideHeadingRef }),
+    [],
+  );
+  const decisionDeskInner = (
       <BoringDecisionDesk views={allViews} folders={folders} scope={decisionScope} key={decisionProject ?? ""}
+        mockFrame={mockSingleBar ? decideMockFrame : undefined}
         doneSlot={<BoringInbox views={awakeViews} rows={inboxRows} now={now} onOpen={openNeedsYou} refreshKey={doneLogRev} showEveryRow doneOnly />}
         onLogChanged={() => setDoneLogRev((n) => n + 1)}
         waitingInChat={waitingInChat}
@@ -1540,6 +1546,22 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         }}
         onOpenNeedsRow={openNeedsYou}
         inWorkspace={workspace} now={now} onOpenAgent={openAgentIn} onOpenProject={id => { onSelectSquad(id); setMode("project"); }} />
+  );
+  const decisionDesk = (
+    <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
+      {mockSingleBar ? (
+        <MockWindowFrame
+          title={decideRampTitle ?? "Decide"}
+          testId="decide-mock-win"
+          className="bdd-mock-frame"
+          heading
+          headingTestId="one-decide-count"
+          headingTabIndex={-1}
+          headingRef={decideHeadingRef}
+        >
+          {decisionDeskInner}
+        </MockWindowFrame>
+      ) : decisionDeskInner}
     </div>
   );
   const wrapWorkspace = (content: ReactNode) => (

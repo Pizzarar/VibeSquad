@@ -453,14 +453,18 @@ test("B3 Feature page browser: open from Timeline, Ask Overlord prefill, no fake
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "feature-1920-plain.png") });
     await page.evaluate(() => { delete document.documentElement.dataset.plain; });
 
+    const frame = page.getByTestId("feature-detail-frame");
+    assert.equal(await frame.getByTestId("shell-v2-station-ramp").count(), 1, "single shared title bar");
+    assert.equal(await frame.getByTestId("shell-v2-station-subbar").count(), 1, "single shared toolbar");
+
     // Ask Overlord prefills chat without sending
-    await detail.getByTestId("fd-ask-overlord").click();
+    await frame.getByTestId("fd-ask-overlord").click();
     await page.waitForTimeout(300);
     const draftVal = await page.locator("#shell-v2-overlord-chat .composer textarea").inputValue();
     assert.match(draftVal, /About "/, "Ask Overlord should prefill chat composer");
 
     // Back to Timeline works
-    await detail.getByTestId("fd-back").click();
+    await frame.getByTestId("fd-back").click();
     await page.getByTestId("feature-gantt").waitFor();
 
     // Skin off: FeatureTimelineView does NOT show fx-open-feature
