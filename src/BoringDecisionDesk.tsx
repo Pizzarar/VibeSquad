@@ -2516,6 +2516,11 @@ export function BoringDecisionDesk({
         ?? document.querySelector<HTMLElement>(`[data-ask-id="${CSS.escape(resolvedId)}"]`))
       : null;
     if (el) {
+      const deferredFold = el.closest('[data-testid="boring-decision-deferred"]');
+      if (deferredFold && !deferredFold.hasAttribute("open")) {
+        setDeferredOpen(true);
+        return;
+      }
       if (handledTargetSeq.current !== decideTarget.seq) {
         handledTargetSeq.current = decideTarget.seq;
         el.scrollIntoView?.({ block: "center", behavior: "smooth" });

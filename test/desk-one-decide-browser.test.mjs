@@ -609,3 +609,387 @@ test("One Decide over wireframe tab: unsaved wireframe work survives opening Dec
     assert.equal(await titleInput.inputValue(), "Unsaved draft title", "unblurred in-memory title survives");
   });
 });
+
+test("One Decide: jump from worker chat and Buddy chat opens Decide on that exact ask with options and lean", { skip, timeout: 120_000 }, async t => {
+  const overlord = {
+    id: "rn-overlord-ab",
+    title: "Overlord",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/project",
+    labels: { team: "vibesquad", lane: "hub", role: "lead" },
+  };
+  const buddy = {
+    id: "rn-buddy-ab",
+    title: "Buddy",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/project",
+    labels: { team: "vibesquad", lane: "desk", role: "brainstorm" },
+  };
+  const worker = {
+    id: "rn-worker-ab",
+    title: "Worker Bee",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/project",
+    labels: { team: "vibesquad", lane: "desk", role: "worker" },
+  };
+  const cases = [
+    {
+      label: "worker",
+      agent: worker,
+      summary: "Ship worker retry change?",
+      decides: "Whether the worker retries transient timeouts",
+      lean: "Retry once with backoff",
+      alt: "Fail fast immediately",
+      ts: "2026-12-22T20:10:00.000Z",
+    },
+    {
+      label: "Buddy",
+      agent: buddy,
+      summary: "Keep Buddy brief format?",
+      decides: "Whether Buddy keeps the compact brief layout",
+      lean: "Keep compact layout",
+      alt: "Expand inline notes",
+      ts: "2026-12-22T20:20:00.000Z",
+    },
+  ];
+  const registry = {
+    teams: [{ id: "vibesquad", name: "VibeSquad", color: "#8b5cf6", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "desk", name: "Desk" }] }],
+    folders: [],
+  };
+
+  for (const c of cases) {
+    const entries = [
+      {
+        item: {
+          type: "assistant_message",
+          text: `\`\`\`vs:decision\nsummary: ${c.summary}\ndecides: ${c.decides}\ndo: ${c.lean}\nalt: ${c.alt}\n\`\`\``,
+        },
+        timestamp: c.ts,
+        seqStart: 1,
+      },
+    ];
+    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+      const { page } = await openPage({
+        contextOptions: { viewport: { width: 1440, height: 900 } },
+        initScript: `
+          localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.shell", "v2");
+          localStorage.setItem("vs.theme", "dark");
+          localStorage.setItem("vs.firstRunDone", "1");
+          localStorage.setItem("vs.panes.v1", JSON.stringify({ leftTabs: [${JSON.stringify(c.agent.id)}], rightTabs: [], leftActiveId: ${JSON.stringify(c.agent.id)}, rightActiveId: null, split: false, activePane: "left" }));
+          window.EventSource = class {
+            constructor() {
+              setTimeout(() => {
+                this.onopen?.();
+                this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([overlord, buddy, worker])} }) });
+              }, 0);
+            }
+            close() {}
+          };
+        `,
+        routeHandlers: [
+          ["**/api/teams", route => route.fulfill({ json: registry })],
+          ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+          ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+          ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+          ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+          [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+          [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+          ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+          ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [] } })],
+          [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({
+            json: { entries: route.request().url().includes(c.agent.id) ? entries : [], hasOlder: false },
+          })],
+        ],
+        url: `${baseUrl}/?team=vibesquad&calm=1&agent=${encodeURIComponent(c.agent.id)}`,
+      });
+
+      await page.getByTestId("shell-v2-frame").waitFor();
+      const chatCard = page.getByTestId("decision-card-inline").filter({ hasText: c.summary });
+      await chatCard.waitFor({ timeout: 10_000 });
+      const askId = await chatCard.getAttribute("data-ask-id");
+      assert.ok(askId, `${c.label} chat jump row carries ask id`);
+
+      await chatCard.getByTestId(`decision-jump-${askId}`).click();
+      await page.getByTestId("boring-decision-desk").waitFor();
+      const targetCard = page.locator(`[data-ask-id="${askId}"][data-targeted="true"]`);
+      await targetCard.waitFor({ timeout: 10_000 });
+      assert.equal(await targetCard.isVisible(), true, `${c.label} ask is visible and highlighted`);
+      assert.match(await targetCard.innerText(), new RegExp(c.decides));
+      const leanBtn = page.getByTestId(`decide-chat-lean-${askId}`);
+      assert.equal(await leanBtn.isVisible(), true, `${c.label} ask lean button visible`);
+      assert.match(await leanBtn.innerText(), new RegExp(c.lean));
+      const altBtn = page.getByTestId(`decide-chat-alt-${askId}-0`);
+      assert.equal(await altBtn.isVisible(), true, `${c.label} ask alt option visible`);
+      assert.match(await altBtn.innerText(), new RegExp(c.alt));
+    });
+  }
+});
+
+test("One Decide: jumping to an ask in an asleep project reveals and highlights it", { skip, timeout: 120_000 }, async t => {
+  const sleepyWorker = {
+    id: "rn-sleepy-worker",
+    title: "Sleepy Worker",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/sleepy",
+    labels: { team: "sleepy", lane: "desk", role: "worker" },
+  };
+  const chatEntries = [
+    {
+      item: {
+        type: "assistant_message",
+        text: "```vs:decision\nsummary: Asleep ask s1\ndecides: Whether sleepy project ships s1\ndo: Ship s1\nalt: Hold s1\n```",
+      },
+      timestamp: "2026-12-22T20:30:00.000Z",
+      seqStart: 1,
+    },
+  ];
+  let mirroredId = "";
+  const buildItems = () => [
+    ask("a1", "vibesquad", { ask: "Awake ask a1" }),
+    ask("s1", "sleepy", { ask: "Asleep ask s1", sourceIds: mirroredId ? [mirroredId] : undefined }),
+  ];
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.firstRunDone", "1");
+        localStorage.setItem("vs.panes.v1", JSON.stringify({ leftTabs: ["rn-sleepy-worker"], rightTabs: [], leftActiveId: "rn-sleepy-worker", rightActiveId: null, split: false, activePane: "left" }));
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([sleepyWorker])} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: buildItems() } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({
+          json: { entries: route.request().url().includes("rn-sleepy-worker") ? chatEntries : [], hasOlder: false },
+        })],
+      ],
+      url: baseUrl + "/?team=sleepy&calm=1&agent=rn-sleepy-worker",
+    });
+    await page.getByTestId("shell-v2-frame").waitFor();
+    const chatCard = page.getByTestId("decision-card-inline").filter({ hasText: "Asleep ask s1" });
+    await chatCard.waitFor({ timeout: 10_000 });
+    mirroredId = await chatCard.getAttribute("data-ask-id");
+    assert.ok(mirroredId, "sleepy worker chat card has ask id");
+
+    await chatCard.getByTestId(`decision-jump-${mirroredId}`).click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.getByTestId("boring-decision-refresh").click();
+    const targetCard = page.locator('[data-ask-id="s1"][data-targeted="true"]');
+    await targetCard.waitFor({ timeout: 10_000 });
+    assert.equal(await targetCard.isVisible(), true, "asleep project ask is visible and highlighted");
+    assert.match(await page.getByTestId("boring-decision-pill-sleepy").getAttribute("class") ?? "", /\bon\b/, "sleepy pill turned on");
+    assert.equal(await page.getByTestId("decide-asleep-scope").count(), 0, "asleep scope banner cleared after reveal");
+  });
+});
+
+test("One Decide: jumping to an ask excluded by project filter reveals and highlights it", { skip, timeout: 120_000 }, async t => {
+  const vsWorker = {
+    id: "rn-vs-worker",
+    title: "VS Worker",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/vibesquad",
+    labels: { team: "vibesquad", lane: "desk", role: "worker" },
+  };
+  const chatEntries = [
+    {
+      item: {
+        type: "assistant_message",
+        text: "```vs:decision\nsummary: Filtered ask a1\ndecides: Whether filtered ask a1 reveals\ndo: Reveal a1\nalt: Leave hidden\n```",
+      },
+      timestamp: "2026-12-22T20:35:00.000Z",
+      seqStart: 1,
+    },
+  ];
+  let mirroredId = "";
+  const buildItems = () => [
+    ask("a1", "vibesquad", { ask: "Filtered ask a1", sourceIds: mirroredId ? [mirroredId] : undefined }),
+    ask("o1", "other", { ask: "Other ask o1" }),
+  ];
+  const registryWithOther = {
+    ...REGISTRY_WITH_ASLEEP,
+    teams: [
+      ...REGISTRY_WITH_ASLEEP.teams,
+      { id: "other", name: "Other Project", color: "#22aa88", paths: [], lanes: [] },
+    ],
+  };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registryWithOther })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: buildItems() } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({
+          json: { entries: route.request().url().includes("rn-vs-worker") ? chatEntries : [], hasOlder: false },
+        })],
+      ],
+      url: baseUrl + "/?team=vibesquad&calm=1&agent=rn-vs-worker",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.firstRunDone", "1");
+        localStorage.setItem("vs.panes.v1", JSON.stringify({ leftTabs: ["rn-vs-worker"], rightTabs: [], leftActiveId: "rn-vs-worker", rightActiveId: null, split: false, activePane: "left" }));
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([vsWorker])} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+    });
+    await page.getByTestId("shell-v2-frame").waitFor();
+    const chatCard = page.getByTestId("decision-card-inline").filter({ hasText: "Filtered ask a1" });
+    await chatCard.waitFor({ timeout: 10_000 });
+    mirroredId = await chatCard.getAttribute("data-ask-id");
+    assert.ok(mirroredId, "vs worker chat card has ask id");
+
+    // Open Decide, refresh so a1 carries sourceIds=[mirroredId], then exclude vibesquad via filter pill.
+    await page.getByTestId("boring-decisions-nav").click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.getByTestId("boring-decision-refresh").click();
+    await page.locator('[data-ask-id="a1"]').waitFor();
+    await page.getByTestId("boring-decision-pill-vibesquad").click();
+    await page.locator('[data-ask-id="a1"]').waitFor({ state: "detached" });
+
+    // Return to the worker chat (filter override persists in localStorage) and jump back to a1.
+    await page.goto(baseUrl + "/?team=vibesquad&calm=1&agent=rn-vs-worker");
+    await page.getByTestId("shell-v2-frame").waitFor();
+    await chatCard.waitFor({ timeout: 10_000 });
+    await chatCard.getByTestId(`decision-jump-${mirroredId}`).click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    const targetCard = page.locator('[data-ask-id="a1"][data-targeted="true"]');
+    await targetCard.waitFor({ timeout: 10_000 });
+    assert.equal(await targetCard.isVisible(), true, "filtered-out ask is visible and highlighted");
+    assert.match(await page.getByTestId("boring-decision-pill-vibesquad").getAttribute("class") ?? "", /\bon\b/, "vibesquad pill turned back on");
+  });
+});
+
+test("One Decide: jumping to an ask in Deferred expands Deferred and highlights it", { skip, timeout: 120_000 }, async t => {
+  const now = Date.now();
+  const items = [
+    ask("d1", "vibesquad", { kind: "answer", ask: "Older creative d1", lean: undefined, alts: undefined, ts: now - 120_000 }),
+    ask("d2", "vibesquad", { kind: "answer", ask: "Deferred creative d2", lean: undefined, alts: undefined, ts: now - 60_000 }),
+  ];
+  await visit(t, { items, path: "/?demo=1&riff=1&calm=1", shell: "classic" }, async page => {
+    await page.getByRole("button", { name: "Home", exact: true }).click();
+    await page.getByTestId("boring-home-view").waitFor();
+    await page.getByRole("button", { name: "Deferred creative d2" }).click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    const deferredFold = page.getByTestId("boring-decision-deferred");
+    await deferredFold.waitFor();
+    const targetCard = page.locator('[data-ask-id="d2"][data-targeted="true"]');
+    await targetCard.waitFor({ timeout: 10_000 });
+    assert.equal(await deferredFold.getAttribute("open"), "", "Deferred <details> must be open");
+    assert.equal(await targetCard.isVisible(), true, "Deferred ask is visible and highlighted");
+  });
+});
+
+test("One Decide: gone notice stays hidden while data is loading and appears once loaded data shows the ask missing", { skip, timeout: 120_000 }, async t => {
+  const overlord = {
+    id: "rn-overlord-load",
+    title: "Overlord",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/project",
+    labels: { team: "vibesquad", lane: "hub", role: "lead" },
+  };
+  const registry = {
+    teams: [{ id: "vibesquad", name: "VibeSquad", color: "#8b5cf6", lanes: [{ id: "hub", name: "Hub", hub: true }] }],
+    folders: [],
+  };
+  let decisionsCalls = 0;
+  let timelineRequested = false;
+  let releaseTimeline;
+  const timelineGate = new Promise(resolve => { releaseTimeline = resolve; });
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "classic");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.firstRunDone", "1");
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([overlord])} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => {
+          decisionsCalls++;
+          const items = decisionsCalls === 1 ? [ask("a-gone", "vibesquad", { ask: "Ask gone on refresh" })] : [];
+          return route.fulfill({ json: { items } });
+        }],
+        [/\/runner\/agents\/rn-overlord-load\/timeline\?/, async route => {
+          timelineRequested = true;
+          await timelineGate;
+          await route.fulfill({ json: { entries: [], hasOlder: false } });
+        }],
+      ],
+      url: baseUrl + "/?riff=1&calm=1&team=vibesquad",
+    });
+
+    await page.getByRole("button", { name: "Home", exact: true }).click();
+    await page.getByTestId("boring-home-view").waitFor();
+    await page.getByRole("button", { name: "Ask gone on refresh" }).click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.getByTestId("boring-decision-refresh").click();
+    await page.waitForTimeout(500);
+
+    assert.equal(timelineRequested, true, "delayed timeline response was actually requested and held");
+    assert.equal(await page.getByTestId("decide-ask-gone-notice").count(), 0, "gone notice must not appear while chat timeline is still loading");
+
+    releaseTimeline();
+    await page.getByTestId("decide-ask-gone-notice").waitFor({ timeout: 10_000 });
+    assert.equal(await page.getByTestId("decide-ask-gone-notice").isVisible(), true, "gone notice appears once loaded data shows the ask is missing");
+  });
+});
