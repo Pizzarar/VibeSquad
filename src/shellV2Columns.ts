@@ -1,5 +1,5 @@
 // Cockpit column widths (L1). The 66px project rail is fixed; the chat column is owner-resizable and the center takes the rest.
-// Default: chat 26% of the cockpit (never below 260px, never wider than the center). Saved widths live per device.
+// Default: chat 25% of the cockpit (never below 260px, never wider than the center). Saved widths live per device.
 // The Promise track column was removed 12-22 (ny-bc1d0fce477c16b12c24): its width went to the center and chat. A width saved under the
 // old track key (vs.desk.cols.track) is never read, so an old saved layout loads with no gap.
 export const COCKPIT_RAIL = 66;
@@ -8,7 +8,7 @@ const GAP = 6;
 const PAD = 12;
 export const CENTER_MIN = 360;
 export const CHAT_MIN = 260;
-export const CHAT_FRACTION = 0.26;
+export const CHAT_FRACTION = 0.25;
 export const CHAT_KEY = "vs.cockpitChatWidth.v2"; // versioned: a narrow width saved under the old key must not defeat the default
 
 export type ColumnPrefs = { chat: number | null };

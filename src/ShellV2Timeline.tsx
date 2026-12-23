@@ -17,7 +17,7 @@ import { openAgent } from "./panes";
 import { ApprovalDialog, usePendingPromises } from "./ShellV2PromiseTrack";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import {
-  cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, SCHEDULER_STATUS_PATH,
+  cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, publishShellCard, SCHEDULER_STATUS_PATH,
   type CockpitSlot, type ProposedSlot, type SchedulerStatus, type SchedulerWork,
 } from "./shellV2Logic";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -633,6 +633,9 @@ export function ShellV2Timeline({ project }: { project: string }) {
   }, [toast]);
 
   const selectedCard = selection.kind === "card" ? model.cards.find(card => card.id === selection.id) : undefined;
+  // The picked scheduled card becomes the shell's selected card (Hold card / Lift target), the route the removed track column was.
+  const selectedWorkId = selectedCard && selectedCard.slot.state !== "proposed" ? selectedCard.slot.work.workId : null;
+  useEffect(() => { if (selectedWorkId) publishShellCard(selectedWorkId); }, [selectedWorkId]);
   const selectedSpace = selection.kind === "space" ? model.spaces.find(space => same(space.id, selection.id))
     : selectedCard ? model.spaces.find(space => same(space.id, selectedCard.spaceId)) : undefined;
   const effectiveSelection: TimelineSelection = selection.kind === "card" && !selectedCard || selection.kind === "space" && !selectedSpace

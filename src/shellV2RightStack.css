@@ -182,7 +182,7 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 @media (min-width: 1091px) {
   html[data-vibe="boring"] .boring-app[data-shell="v2"] {
     /* One Chat rail: about a quarter of the window (same default as the cockpit grid). */
-    --shell-v2-right-width: max(260px, 26%);
+    --shell-v2-right-width: max(260px, 25%);
   }
   html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) {
     grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr) var(--shell-v2-right-width);

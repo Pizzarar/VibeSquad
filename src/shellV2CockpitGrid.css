@@ -29,11 +29,11 @@ html[data-vibe="boring"][data-theme="light"] .shell-v2-cockpit-grid {
 /* The chat width comes from useCockpitColumns (--cockpit-chat-width); the fallback only covers the frame before it measures.
    No Promise track column on any station (removed 12-22, its list is Timeline's Coming): rail, workspace, splitter, chat. */
 html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build]) {
-  grid-template-columns: 66px minmax(0, 1fr) 12px var(--cockpit-chat-width, max(260px, 26vw));
+  grid-template-columns: 66px minmax(0, 1fr) 12px var(--cockpit-chat-width, max(260px, 25vw));
   grid-template-rows: minmax(0, 1fr);
 }
 html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] {
-  grid-template-columns: 66px minmax(0, 1fr) 12px var(--cockpit-chat-width, max(260px, 26vw));
+  grid-template-columns: 66px minmax(0, 1fr) 12px var(--cockpit-chat-width, max(260px, 25vw));
   grid-template-rows: 140px minmax(0, 1fr);
 }
 .shell-v2-rail-slot {

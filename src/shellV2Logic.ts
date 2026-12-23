@@ -11,6 +11,12 @@ export type ShellMode = "classic" | "v2";
 export const SHELL_KEY = "vs.shell";
 export const PLAIN_KEY = "vs.plain";
 export const SHELL_EVENT = "vs:shell-changed";
+/** A surface picked a scheduled card (detail.workId). The shell makes it the selected card, the one Hold card / Lift act on.
+ *  The removed Promise track column used to set it; since 12-22 the Timeline board publishes it (idea-3140). */
+export const SHELL_SELECT_CARD_EVENT = "vs:shell-select-card";
+export function publishShellCard(workId: string) {
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(SHELL_SELECT_CARD_EVENT, { detail: { workId } }));
+}
 export const PLAIN_EVENT = "vs:plain-changed";
 export const SCHEDULER_STATUS_PATH = "/__vibesquad/scheduler/status";
 
@@ -510,7 +516,7 @@ export function holdTargets(status: SchedulerStatus | null, o: {
     card: {
       scope: "card", label: card ? card.nextAction?.trim() || card.workId : "card", held: card?.state === "held",
       disabled: loading ?? (o.workId?.startsWith(AUTHORIZED_WORK_PREFIX) ? "No work started yet"
-        : !card ? "Select a card on the Promise track first"
+        : !card ? "Select a card on the Timeline first"
         : card.state !== "held" && !HOLDABLE.includes(card.state) ? `A ${card.state} card cannot be held` : null),
       place: card ? [hold({ workId: card.workId, reason: "Hold card (Shell v2)" })] : [],
       lift: card ? [unhold({ workId: card.workId, reason: "Lift card hold (Shell v2)" })] : [],

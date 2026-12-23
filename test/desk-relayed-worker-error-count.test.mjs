@@ -38,7 +38,8 @@ test("every Timeline surface passes the roster (no bare countsAsNeedsYou callbac
     "timelineBoardLogic.ts": /countsAsNeedsYou\(m, rosterMembers\)/,
     "ShellV2Timeline.tsx": /live\.filter\(member => countsAsNeedsYou\(member, members\)\)/,
     "ShellV2BuildTimelineStrip.tsx": /countsAsNeedsYou\(member, laneView\.members\)/,
-    "ShellV2PromiseTrack.tsx": /live\.some\(\(member\) => countsAsNeedsYou\(member, members\)\)[\s\S]*live\.filter\(\(member\) => countsAsNeedsYou\(member, members\)\)/,
+    // The track column is gone (12-22); its lane-state helper (Selected card, BoringAde) still counts with the roster.
+    "ShellV2PromiseTrack.tsx": /live\.some\(\(member\) => countsAsNeedsYou\(member, members\)\)/,
     "PinGrid.tsx": /members\.filter\(\(m\) => countsAsNeedsYou\(m, members\)\)/,
   };
   for (const [file, re] of Object.entries(sites)) {

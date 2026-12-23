@@ -135,7 +135,7 @@ test("the Promise track keeps one stationary segment per card and jumps to block
 test("Hold Card, Lane and All use the existing scheduler hold and unhold routes", () => {
   const HOLD = "/__vibesquad/scheduler/hold", UNHOLD = "/__vibesquad/scheduler/unhold";
   const none = holdTargets(status, { projectId: "studio", projectName: "Studio", laneId: null, workId: null });
-  assert.equal(none.card.disabled, "Select a card on the Promise track first");
+  assert.equal(none.card.disabled, "Select a card on the Timeline first");
   assert.equal(none.lane.disabled, "Open a lane or select a card first");
   assert.equal(none.all.disabled, null);
   assert.deepEqual(none.all.place, [{ path: HOLD, body: { project: "studio", reason: "Hold all (Shell v2)" } }]);
@@ -161,7 +161,7 @@ test("Hold Card, Lane and All use the existing scheduler hold and unhold routes"
 
   assert.equal(holdTargets(status, { projectId: "studio", laneId: "nope", workId: "w1" }).lane.disabled, "No scheduled work in nope to hold");
   assert.equal(holdTargets(status, { projectId: "studio", laneId: null, workId: "w1" }).card.disabled, "A done card cannot be held");
-  assert.equal(holdTargets(status, { projectId: "studio", laneId: null, workId: "o1" }).card.disabled, "Select a card on the Promise track first");
+  assert.equal(holdTargets(status, { projectId: "studio", laneId: null, workId: "o1" }).card.disabled, "Select a card on the Timeline first");
   assert.equal(holdTargets(status, { projectId: "other", laneId: null, workId: null }).all.held, true);
   assert.equal(holdTargets(status, { projectId: null, laneId: null, workId: null }).all.disabled, "Open a project to hold all of its work");
   assert.equal(holdTargets(null, { projectId: "studio", laneId: null, workId: null }).all.disabled, "Scheduler status is not loaded");

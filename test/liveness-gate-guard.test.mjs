@@ -6,7 +6,9 @@ import test from "node:test";
 // idea-3221: source-level guard. A cockpit liveness surface must read roster-derived "running / building / working" values through
 // the one gate in src/workingSignalLogic.ts (liveClaim / liveRunning / liveProjectState / lastKnownText) or the shared <WorkingSignal>.
 // Line-based on purpose: each rule names the exact shape it forbids, and the self-check below proves the rules can fail.
-const FILES = ["ShellV2ProjectRail.tsx", "BoringShellV2.tsx", "ShellV2Timeline.tsx", "TimelineBoardView.tsx", "ShellV2BuildTimelineStrip.tsx", "ShellV2PromiseTrack.tsx", "ShellV2StationFrame.tsx"];
+const FILES = ["ShellV2ProjectRail.tsx", "BoringShellV2.tsx", "ShellV2Timeline.tsx", "TimelineBoardView.tsx", "ShellV2BuildTimelineStrip.tsx", "ShellV2StationFrame.tsx"];
+// ShellV2PromiseTrack.tsx left the list 12-22 (idea-3140): the track column is gone and the file renders no liveness copy; its lane-state
+// helper (liveLaneState) only computes a state word for BoringAde (not a gated surface in this list; card to @bug if it should be).
 const GATE = /\b(liveClaim|liveRunning|liveProjectState|lastKnownText|lastKnownCopy|useRunnerLink)\b|<WorkingSignal\b|<LiveProjectState\b|<StatusUnknownState\b/;
 // Specific tokens only: a bare `gate` / `link` / `live` word is not a runner-link check.
 const LINK_NEAR = /\b(runnerLink|useRunnerLink|isLive|stale|liveClaim|liveRunning|lastKnownText|lastKnownCopy)\b|\bgate\.(known|note)\b|\blink\s*[!=]==|!live\b|\blive\s*[?&]/;

@@ -47,7 +47,7 @@ import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
-import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, spendSummary } from "./shellV2Logic";
+import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, spendSummary } from "./shellV2Logic";
 import { explorationStages, liveLaneState } from "./ShellV2PromiseTrack";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
@@ -1349,6 +1349,15 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   };
   const cockpit = shellV2 && !!shellProject && !opening && mode === "project" && !projectOverview && overviewTab === "overview"
     && shellProject.id !== UNASSIGNED.id;
+  // A card picked on the Timeline board is the selected card (the removed Promise track column used to set it, idea-3140).
+  useEffect(() => {
+    const onCard = (e: Event) => {
+      const workId = (e as CustomEvent<{ workId?: unknown }>).detail?.workId;
+      if (typeof workId === "string" && workId) setShellCardId(workId);
+    };
+    window.addEventListener(SHELL_SELECT_CARD_EVENT, onCard);
+    return () => window.removeEventListener(SHELL_SELECT_CARD_EVENT, onCard);
+  }, []);
   const exploration = parseExploringLaneKey(shellCardId);
   const isExploration = exploration !== null;
   const explorationViews = liveTrack && !shellProject ? awakeViews : allViews;
