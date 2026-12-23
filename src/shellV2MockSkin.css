@@ -1706,3 +1706,13 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-tabs-slot {
     white-space: normal;
   }
 }
+
+/* The window bar already says "While you were away"; keep the heading for screen readers only. */
+html[data-vibe="boring"][data-skin="final-mock"] .return-mock-frame .return-view-header > h1 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
