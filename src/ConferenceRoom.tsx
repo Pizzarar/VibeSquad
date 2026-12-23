@@ -106,6 +106,34 @@ export function ConferenceRoom({ squad, squads, roomId, onSquad, onExit }: {
 
 type StandaloneNav = { squads: Squad[]; onSquad: (id: string) => void; onExit: () => void };
 
+function MockRampHeader({ title }: { title: string }) {
+  return (
+    <header className="mock-ramp conf-mock-ramp">
+      <span className="mock-px conf-mock-ramp-title">{title}</span>
+      <span className="mock-win-btns" aria-hidden="true">
+        <i className="mock-win-btn-min" />
+        <i className="mock-win-btn-max" />
+        <i className="mock-win-btn-close" />
+      </span>
+    </header>
+  );
+}
+
+function StandaloneBar({ standalone, squad }: { standalone: StandaloneNav; squad: string }) {
+  return (
+    <>
+      <button type="button" className="mock-t" onClick={standalone.onExit}>← Back to hub</button>
+      <label className="conf-mock-squad-label">
+        <span className="shell-v2-sr-only">Squad</span>
+        <select value={squad} onChange={e => standalone.onSquad(e.target.value)}>
+          {!standalone.squads.some(team => team.id === squad) && <option value={squad}>{squad}</option>}
+          {standalone.squads.map(team => <option key={team.id} value={team.id}>{team.name}</option>)}
+        </select>
+      </label>
+    </>
+  );
+}
+
 export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomId?: string | null; standalone?: StandaloneNav }) {
   const skinOn = useSkinOn();
   const [rooms, setRooms] = useState<{ id: string; title: string }[] | null>(null);
@@ -164,27 +192,9 @@ export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomI
     }
     return (
       <section className="mock-win conf-mock-win" data-testid="conference-mock-shell">
-        <header className="mock-ramp conf-mock-ramp">
-          <span className="mock-px conf-mock-ramp-title">{activeTitle ? `Conference: ${activeTitle}` : "Conference"}</span>
-          <span className="mock-win-btns" aria-hidden="true">
-            <i className="mock-win-btn-min" />
-            <i className="mock-win-btn-max" />
-            <i className="mock-win-btn-close" />
-          </span>
-        </header>
+        <MockRampHeader title={activeTitle ? `Conference: ${activeTitle}` : "Conference"} />
         <div className="conf-mock-subbar">
-          {standalone && (
-            <>
-              <button type="button" className="mock-t" onClick={standalone.onExit}>← Back to hub</button>
-              <label className="conf-mock-squad-label">
-                <span className="shell-v2-sr-only">Squad</span>
-                <select value={squad} onChange={e => standalone.onSquad(e.target.value)}>
-                  {!standalone.squads.some(team => team.id === squad) && <option value={squad}>{squad}</option>}
-                  {standalone.squads.map(team => <option key={team.id} value={team.id}>{team.name}</option>)}
-                </select>
-              </label>
-            </>
-          )}
+          {standalone && <StandaloneBar standalone={standalone} squad={squad} />}
           <span className="conf-mock-subbar-desc">Relay a pitch through the seats, then the finalizer writes the Slate</span>
         </div>
         <div className="conf-mock-empty-wrap">
@@ -623,6 +633,18 @@ export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked
     onAddImages(Array.from(event.dataTransfer.files));
   }
 
+  const pitchTextarea = (
+    <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={mock ? 2 : 3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
+      onChange={e => {
+        const next = e.target.value;
+        markDraftTouched(conferenceDraftKey(roomId));
+        setMessage(next);
+        clearTimeout(draftTimer.current);
+        if (!locked) draftTimer.current = setTimeout(() => { draftTimer.current = undefined; onSaveDraft(next); }, 400);
+      }}
+      onBlur={() => { clearTimeout(draftTimer.current); draftTimer.current = undefined; onSaveDraft(message); }} />
+  );
+
   return (
     <form className={dragOver ? "conf-composer conf-pitch-form conf-drag" : "conf-composer conf-pitch-form"} data-testid="conf-pitch-form"
       data-mock={mock ? "true" : undefined}
@@ -633,31 +655,13 @@ export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked
       onDrop={dropImages}>
       {mock ? (
         <div className="conf-mock-composer-row">
-          <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={2} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
-            onChange={e => {
-              const next = e.target.value;
-              markDraftTouched(conferenceDraftKey(roomId));
-              setMessage(next);
-              clearTimeout(draftTimer.current);
-              if (!locked) draftTimer.current = setTimeout(() => { draftTimer.current = undefined; onSaveDraft(next); }, 400);
-            }}
-            onBlur={() => { clearTimeout(draftTimer.current); draftTimer.current = undefined; onSaveDraft(message); }} />
+          {pitchTextarea}
           <div className="conf-mock-composer-btns">
             <button type="button" className="conf-add-image mock-t" disabled={locked || imgBusy || imagesFull || !lineup.length} onClick={() => imagePicker.current?.click()}>Add image</button>
             <button className="conf-primary mock-b1" disabled={locked || imgBusy || !lineup.length || !message.trim()}>Pitch to Conference</button>
           </div>
         </div>
-      ) : (
-        <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
-          onChange={e => {
-            const next = e.target.value;
-            markDraftTouched(conferenceDraftKey(roomId));
-            setMessage(next);
-            clearTimeout(draftTimer.current);
-            if (!locked) draftTimer.current = setTimeout(() => { draftTimer.current = undefined; onSaveDraft(next); }, 400);
-          }}
-          onBlur={() => { clearTimeout(draftTimer.current); draftTimer.current = undefined; onSaveDraft(message); }} />
-      )}
+      ) : pitchTextarea}
       {!!pending.length && <ImageStrip roomId={roomId} images={pending} testId="conf-pending-image" removeDisabled={imgBusy} onRemove={locked ? undefined : image => onRemoveImage(image)} />}
       {blind.length > 0 && <p className="conf-hint" data-testid="conf-images-hint">
         Text and file names only (can't see images): <strong>{blind.map(seat => seat.label).join(", ")}</strong>
@@ -1108,28 +1112,10 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
 
     return (
       <section className="mock-win conf-mock-win" data-testid="conference-mock-shell">
-        <header className="mock-ramp conf-mock-ramp">
-          <span className="mock-px conf-mock-ramp-title">Conference: {room.title}</span>
-          <span className="mock-win-btns" aria-hidden="true">
-            <i className="mock-win-btn-min" />
-            <i className="mock-win-btn-max" />
-            <i className="mock-win-btn-close" />
-          </span>
-        </header>
+        <MockRampHeader title={`Conference: ${room.title}`} />
 
         <div className="conf-mock-subbar">
-          {mockNav.standalone && (
-            <>
-              <button type="button" className="mock-t" onClick={mockNav.standalone.onExit}>← Back to hub</button>
-              <label className="conf-mock-squad-label">
-                <span className="shell-v2-sr-only">Squad</span>
-                <select value={squad} onChange={e => mockNav.standalone!.onSquad(e.target.value)}>
-                  {!mockNav.standalone.squads.some(team => team.id === squad) && <option value={squad}>{squad}</option>}
-                  {mockNav.standalone.squads.map(team => <option key={team.id} value={team.id}>{team.name}</option>)}
-                </select>
-              </label>
-            </>
-          )}
+          {mockNav.standalone && <StandaloneBar standalone={mockNav.standalone} squad={squad} />}
           <details ref={roomMenuRef} className="conf-mock-menu">
             <summary className="mock-t" data-testid="conf-room-menu-btn">Room ▾</summary>
             <div className="mock-win conf-mock-menu-pop" role="group" aria-label="Room actions">

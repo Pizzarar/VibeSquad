@@ -383,6 +383,35 @@ html[data-skin="final-mock"] .conference.conf-mock-standalone {
   font-size: 14px;
   line-height: 1.5;
   color: var(--text);
+  /* Sync legacy --conf-* variables to active final-mock theme (even when data-theme is unset). */
+  --conf-ink: var(--text);
+  --conf-muted: var(--muted);
+  --conf-border: var(--line);
+  --conf-paper: var(--panel);
+  --conf-canvas: var(--bg);
+  --conf-control: var(--panel);
+  --conf-hover: var(--panel-hi);
+  --conf-disabled: var(--panel-hi);
+  --conf-disabled-ink: var(--muted);
+  --conf-divider: var(--line);
+  --conf-badge: var(--panel-hi);
+  --conf-chip: var(--panel-hi);
+  --conf-pitch: var(--bg-future);
+  --conf-code: var(--bg);
+  --conf-accent: var(--cyan);
+  --conf-primary-bg: var(--cyan);
+  --conf-primary-ink: var(--mock-ink-btn);
+  --conf-warning-bg: #462c24;
+  --conf-warning-ink: #ffd3a3;
+}
+html[data-skin="final-mock"][data-theme="light"] .shell-v2-station-body > .conference,
+html[data-skin="final-mock"][data-theme="light"] .conference.conf-mock-standalone {
+  --conf-accent: var(--violet-t);
+  --conf-primary-bg: var(--cyan-fill);
+  --conf-primary-ink: var(--on-cyan-fill);
+  --conf-disabled-ink: #3f2a52;
+  --conf-warning-bg: #fff0cb;
+  --conf-warning-ink: #633106;
 }
 html[data-skin="final-mock"] .conference.conf-mock-standalone {
   position: fixed;
@@ -683,12 +712,11 @@ html[data-skin="final-mock"] .conf-mock-lineup {
   overflow-y: hidden;
   background-color: var(--panel);
   background-image:
-    linear-gradient(180deg, transparent 0%, transparent 56%, rgba(155, 114, 232, 0.16) 76%, rgba(51, 37, 92, 0.72) 100%),
-    repeating-linear-gradient(90deg, rgba(155, 114, 232, 0.14) 0 4px, transparent 4px 8px),
-    repeating-linear-gradient(0deg, rgba(155, 114, 232, 0.08) 0 4px, transparent 4px 8px);
-  background-size: 100% 100%, 100% 24px, 100% 24px;
-  background-position: 0 0, 0 100%, 0 100%;
-  background-repeat: no-repeat, repeat-x, repeat-x;
+    linear-gradient(180deg, transparent 0%, transparent 58%, rgba(155, 114, 232, 0.14) 80%, rgba(51, 37, 92, 0.56) 100%),
+    repeating-linear-gradient(90deg, rgba(155, 114, 232, 0.08) 0 2px, transparent 2px 4px);
+  background-size: 100% 100%, 100% 16px;
+  background-position: 0 0, 0 100%;
+  background-repeat: no-repeat, repeat-x;
 }
 html[data-skin="final-mock"] .conf-mock-seats {
   list-style: none;
@@ -972,7 +1000,7 @@ html[data-skin="final-mock"] .conf-mock-round-body {
 }
 html[data-skin="final-mock"] .conf-mock-owner-pitch {
   max-width: 78ch;
-  padding: 0 8px;
+  padding: 0;
 }
 html[data-skin="final-mock"] .conf-mock-owner-label {
   margin: 0 0 6px;
@@ -993,8 +1021,7 @@ html[data-skin="final-mock"] .conf-mock-replies {
 html[data-skin="final-mock"] .conf-mock-reply {
   margin: 0;
 }
-html[data-skin="final-mock"] .conf-mock-win button.conf-mock-reply-row,
-html[data-skin="final-mock"] .conf-mock-reply-row {
+html[data-skin="final-mock"] .conf-mock-win button.conf-mock-reply-row {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -1149,9 +1176,8 @@ html[data-skin="final-mock"][data-theme="light"] .conf-mock-banner-ok {
 }
 html[data-skin="final-mock"][data-theme="light"] .conf-mock-lineup {
   background-image:
-    linear-gradient(180deg, transparent 0%, transparent 56%, rgba(154, 127, 224, 0.14) 76%, rgba(214, 194, 208, 0.8) 100%),
-    repeating-linear-gradient(90deg, rgba(154, 127, 224, 0.14) 0 4px, transparent 4px 8px),
-    repeating-linear-gradient(0deg, rgba(154, 127, 224, 0.08) 0 4px, transparent 4px 8px);
+    linear-gradient(180deg, transparent 0%, transparent 58%, rgba(154, 127, 224, 0.12) 80%, rgba(214, 194, 208, 0.72) 100%),
+    repeating-linear-gradient(90deg, rgba(154, 127, 224, 0.08) 0 2px, transparent 2px 4px);
 }
 html[data-skin="final-mock"][data-theme="light"] .conf-mock-sun {
   background:
@@ -1163,6 +1189,10 @@ html[data-skin="final-mock"][data-theme="light"] .conf-mock-seat.is-selected .co
 }
 html[data-skin="final-mock"][data-theme="light"] .conf-mock-composer-btns button.conf-primary:not(:disabled) {
   color: var(--on-cyan-fill);
+}
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-composer-btns button.conf-primary:disabled,
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-decide-btn:disabled {
+  color: #3f2a52;
 }
 
 /* Plain mode fallback (html[data-plain="1"]): clean 1px borders, no dither/halos/gradients */

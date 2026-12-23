@@ -176,6 +176,52 @@ function contrastRatio(fg, bg) {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
+const CONTRAST_SELECTORS = [
+  ".conf-mock-subbar-desc",
+  ".conf-mock-models-title",
+  ".conf-mock-model-name",
+  ".conf-mock-unavail-sum",
+  ".conf-mock-seat-title",
+  ".conf-mock-seat-role",
+  ".conf-mock-seat-role.is-fin",
+  ".conf-mock-free",
+  ".conf-mock-slate-title",
+  ".conf-mock-slate-sub",
+  ".conf-mock-slate-open",
+  ".conf-mock-round-status",
+  ".conf-mock-owner-text",
+  ".conf-mock-reply-name",
+  ".conf-mock-reply-excerpt",
+  ".conf-mock-composer-btns button.conf-primary",
+  ".conf-mock-token-note",
+];
+
+async function assertContrast(page, label, selectors, fallbackBg) {
+  const rows = await page.evaluate(([sels, fb]) => {
+    const sample = (sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      let bgEl = el;
+      let bg = getComputedStyle(bgEl).backgroundColor;
+      while (bgEl && (bg === "rgba(0, 0, 0, 0)" || bg === "transparent")) {
+        bgEl = bgEl.parentElement;
+        bg = bgEl ? getComputedStyle(bgEl).backgroundColor : fb;
+      }
+      return { sel, color: getComputedStyle(el).color, bg };
+    };
+    return sels.map(sample).filter(Boolean);
+  }, [selectors, fallbackBg]);
+  assert.ok(rows.length > 0, `${label}: expected contrast samples`);
+  for (const row of rows) {
+    const fg = parseRgb(row.color);
+    const bg = parseRgb(row.bg);
+    if (fg && bg) {
+      const cr = contrastRatio(fg, bg);
+      assert.ok(cr >= 4.5, `${label} contrast ${row.sel}: ${cr.toFixed(2)} (${row.color} on ${row.bg})`);
+    }
+  }
+}
+
 async function openConference(page) {
   await page.getByTestId("shell-v2-frame").waitFor();
   const projectBtn = page.getByRole("button", { name: "VibeSquad", exact: true });
@@ -237,39 +283,7 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     await page.screenshot({ path: darkShot });
 
     // Verify dark contrast on key text elements (>=4.5:1)
-    const darkChecks = await page.evaluate(() => {
-      const sample = (sel) => {
-        const el = document.querySelector(sel);
-        if (!el) return null;
-        let bgEl = el;
-        let bg = getComputedStyle(bgEl).backgroundColor;
-        while (bgEl && (bg === "rgba(0, 0, 0, 0)" || bg === "transparent")) {
-          bgEl = bgEl.parentElement;
-          bg = bgEl ? getComputedStyle(bgEl).backgroundColor : "rgb(33, 22, 61)";
-        }
-        return { sel, color: getComputedStyle(el).color, bg };
-      };
-      return [
-        sample(".conf-mock-models-title"),
-        sample(".conf-mock-model-name"),
-        sample(".conf-mock-seat-title"),
-        sample(".conf-mock-seat-role.is-fin"),
-        sample(".conf-mock-slate-title"),
-        sample(".conf-mock-slate-sub"),
-        sample(".conf-mock-round-status"),
-        sample(".conf-mock-owner-text"),
-        sample(".conf-mock-reply-excerpt"),
-        sample(".conf-mock-token-note"),
-      ].filter(Boolean);
-    });
-    for (const row of darkChecks) {
-      const fg = parseRgb(row.color);
-      const bg = parseRgb(row.bg);
-      if (fg && bg) {
-        const cr = contrastRatio(fg, bg);
-        assert.ok(cr >= 4.5, `dark contrast ${row.sel}: ${cr.toFixed(2)} (${row.color} on ${row.bg})`);
-      }
-    }
+    await assertContrast(page, "dark", CONTRAST_SELECTORS, "rgb(33, 22, 61)");
 
     // Light theme screenshot + contrast check
     await page.evaluate(() => {
@@ -280,39 +294,17 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     const lightShot = join(shotsDir, "conference-light-1920x1040.png");
     await page.screenshot({ path: lightShot });
 
-    const lightChecks = await page.evaluate(() => {
-      const sample = (sel) => {
-        const el = document.querySelector(sel);
-        if (!el) return null;
-        let bgEl = el;
-        let bg = getComputedStyle(bgEl).backgroundColor;
-        while (bgEl && (bg === "rgba(0, 0, 0, 0)" || bg === "transparent")) {
-          bgEl = bgEl.parentElement;
-          bg = bgEl ? getComputedStyle(bgEl).backgroundColor : "rgb(235, 224, 232)";
-        }
-        return { sel, color: getComputedStyle(el).color, bg };
-      };
-      return [
-        sample(".conf-mock-models-title"),
-        sample(".conf-mock-model-name"),
-        sample(".conf-mock-seat-title"),
-        sample(".conf-mock-seat-role.is-fin"),
-        sample(".conf-mock-slate-title"),
-        sample(".conf-mock-slate-sub"),
-        sample(".conf-mock-round-status"),
-        sample(".conf-mock-owner-text"),
-        sample(".conf-mock-reply-excerpt"),
-        sample(".conf-mock-token-note"),
-      ].filter(Boolean);
-    });
-    for (const row of lightChecks) {
-      const fg = parseRgb(row.color);
-      const bg = parseRgb(row.bg);
-      if (fg && bg) {
-        const cr = contrastRatio(fg, bg);
-        assert.ok(cr >= 4.5, `light contrast ${row.sel}: ${cr.toFixed(2)} (${row.color} on ${row.bg})`);
-      }
-    }
+    await assertContrast(page, "light", CONTRAST_SELECTORS, "rgb(235, 224, 232)");
+
+    // Context drawer inherits skin tokens in both light and dark (even if data-theme is unset)
+    await page.getByTestId("conf-context-toggle").click();
+    await page.getByTestId("conf-context-drawer").waitFor();
+    await assertContrast(page, "light-context", [".conf-context-meta", ".conf-docs li strong"], "rgb(235, 224, 232)");
+    await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+    await page.waitForTimeout(150);
+    await assertContrast(page, "default-dark-context", [".conf-context-meta", ".conf-docs li strong"], "rgb(26, 17, 48)");
+    await page.getByTestId("conf-context-toggle").click();
+    assert.equal(await page.getByTestId("conf-context-drawer").count(), 0);
 
     // Back to dark for plain-mode check
     await page.evaluate(() => {
@@ -324,6 +316,8 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     await page.screenshot({ path: plainShot });
     const plainLineupBg = await page.locator(".conf-mock-lineup").evaluate(el => getComputedStyle(el).backgroundImage);
     assert.equal(plainLineupBg, "none", "plain mode must remove lineup gradient/dither");
+    const plainWellBorder = await page.locator(".conf-mock-composer-well").evaluate(el => getComputedStyle(el).borderTopWidth);
+    assert.equal(plainWellBorder, "1px", "plain mode must fall back to 1px border on composer well");
     await page.evaluate(() => { delete document.documentElement.dataset.plain; });
 
     // Side-by-side composite (mock left vs ours right)
@@ -357,27 +351,22 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     assert.equal(state.roomPatches.length >= 1, true, "moving seat must patch room lineup");
     assert.equal(state.room.lineup[1].model, "codex-d");
 
-    // 3. Context drawer toggle
-    await page.getByTestId("conf-context-toggle").click();
-    await page.getByTestId("conf-context-drawer").waitFor();
-    await page.getByTestId("conf-context-toggle").click();
-    assert.equal(await page.getByTestId("conf-context-drawer").count(), 0);
-
-    // 4. Pin a hit captures element label (and does not trigger button action)
+    // 3. Pin a hit captures element label (and does not trigger button action)
     await page.getByTestId("conf-pin-hit").click();
     await page.getByTestId("conf-pin-banner").waitFor();
     await page.getByTestId("conf-lineup-seat").first().click();
     await page.getByTestId("conf-pinned-tag").waitFor();
     assert.match(await page.getByTestId("conf-pinned-tag").innerText(), /Model Alpha/);
 
-    // 5. Pitch to Conference sends round
+    // 4. Pitch to Conference sends round (and enabled button stays readable)
     await page.getByLabel("Pitch").fill("Follow-up pitch text");
+    assert.equal(await page.getByRole("button", { name: "Pitch to Conference", exact: true }).isDisabled(), false);
     await page.getByRole("button", { name: "Pitch to Conference", exact: true }).click();
     await page.waitForTimeout(150);
     assert.equal(state.pitches.length, 1);
     assert.equal(state.pitches[0].message, "Follow-up pitch text");
 
-    // 6. Take to Decide files pointer via POST /__vibesquad/vs-log and jumps to Decide (never answers inline)
+    // 5. Take to Decide files pointer via POST /__vibesquad/vs-log and jumps to Decide (never answers inline)
     await page.getByTestId("conf-take-to-decide").click();
     await page.waitForTimeout(250);
     assert.equal(state.vsLogPosts.length, 1, "Take to Decide must file via /__vibesquad/vs-log");
