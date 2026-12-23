@@ -2280,6 +2280,7 @@ export function App() {
         onSquad={onTeam}
         ownerCanFlip={ownerConfirmed && deviceRole === "owner" && !localReadOnly}
         runnerConn={runnerConn}
+        navGen={navGen}
         onSuccessor={paneSuccessor}
         onHandoffCreated={selectAgent}
         onSpinUp={onSpinUpPin}

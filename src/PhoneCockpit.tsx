@@ -18,7 +18,7 @@ import { getLastBrainstormProfile, setLastBrainstormProfile } from "./pinActions
 import { providerSpec } from "./pixel";
 import { drawerSpawnWhy, spawnReasonLabel } from "./roleSpawn";
 import { setPref, usePref } from "./prefs";
-import { setBoringShownAgent } from "./pinFocus";
+import { setBoringLandedGen, setBoringShownAgent } from "./pinFocus";
 import { isAndroidUserAgent } from "./remoteSession";
 import {
   defaultSurface,
@@ -70,6 +70,8 @@ type Props = {
   onSquad: (id: string) => void;
   ownerCanFlip?: boolean;
   runnerConn: RunnerConn;
+  /** Bumped by App on each popstate so PhoneCockpit can hold URL sync until it lands the pop. */
+  navGen?: number;
   /** Top-right 🐞 Log Bug pill. E3 passes PhoneBugSheet's trigger here. */
   bugSlot?: ReactNode;
   onConference?: () => void;
@@ -225,7 +227,7 @@ function useHostStatus(open: boolean): HostStatus | null {
 
 const NO_FOLDERS: FolderDef[] = [];
 
-export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, rosterLoaded = true, view, onSquad, ownerCanFlip, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
+export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, rosterLoaded = true, view, onSquad, ownerCanFlip, runnerConn, navGen = 0, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   useDecisionRefresh();
   const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
@@ -320,13 +322,26 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const brainstormProfile = (lane: string) =>
     selectCoordinator(coordinatorSwitchChoices(profilesState, "brainstorm", lane), undefined, defaultProv)?.name;
 
+  const workerAgentIdRef = useRef<string | null>(workerAgentId);
+  workerAgentIdRef.current = workerAgentId;
+  const navGen0 = useRef(navGen);
+  const [landedGen, setLandedGen] = useState(navGen);
+
   // Mirror the opened worker chat to App's URL sync so ?team=&agent= stays intact and Back works.
   useEffect(() => {
     if (!shellV2) return;
     setBoringShownAgent(workerAgentId);
   }, [shellV2, workerAgentId]);
+  useEffect(() => {
+    if (!shellV2 || !navGen || navGen === navGen0.current) return;
+    setLandedGen(navGen);
+  }, [shellV2, navGen]);
+  useEffect(() => {
+    setBoringLandedGen(shellV2 ? landedGen : undefined);
+  }, [shellV2, landedGen]);
   useEffect(() => () => {
     setBoringShownAgent(undefined);
+    setBoringLandedGen(undefined);
   }, []);
 
   // Keep phone worker chat in sync with browser Back/Forward.
@@ -340,8 +355,9 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         setUtilityTab(null);
         setWorkerAgentId(nextAgent);
         setWorkerTeamParam(nextTeam);
+        setWorkerFromDecide(Boolean(history.state?.phoneWorkerFromDecide));
         setSurface((cur) => (cur === "decide" ? "overlord" : cur));
-      } else if (workerAgentId) {
+      } else if (workerAgentIdRef.current) {
         setWorkerAgentId(null);
         setWorkerTeamParam(null);
         setBoringShownAgent(null);
@@ -354,7 +370,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [shellV2, workerAgentId]);
+  }, [shellV2]);
 
   const requestedTeamKnown = !workerTeamParam || views.some((v) => v.team.id.toLowerCase() === workerTeamParam.toLowerCase());
   const waitingForTeams = Boolean(shellV2 && workerAgentId && !teamsLoaded);
@@ -392,7 +408,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       params.set("agent", agentId);
       params.delete("view");
       const next = `${location.pathname}?${params.toString()}${location.hash}`;
-      history.pushState(null, "", next);
+      history.pushState(fromDecide ? { phoneWorkerFromDecide: true } : null, "", next);
     }
     if (view?.team.id !== teamId) onSquad(teamId);
     setSurface((cur) => (cur === "decide" ? "overlord" : cur));
