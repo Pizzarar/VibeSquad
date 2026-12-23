@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import type { DecisionOffer } from "./decisionLogic";
 
 export const OPEN_DECIDE_EVENT = "vs:open-decide";
+export const SHOW_DECIDE_EVENT = "vs:show-decide";
 
 export type DecideTargetChatAsk = {
   agentId: string;

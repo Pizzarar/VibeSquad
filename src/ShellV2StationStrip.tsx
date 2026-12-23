@@ -2,6 +2,8 @@ import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, t
 import { createPortal } from "react-dom";
 import { bustUrl } from "./boringBusts";
 import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
+import { useBoringDecisionView } from "./BoringDecisionDesk";
+import { SHOW_DECIDE_EVENT } from "./decideLink";
 import type { NeedsYouRow } from "./BoringInbox";
 import type { useDirectionQueue } from "./ShellV2DirectionQueue";
 import { ShellV2StationFrame } from "./ShellV2StationFrame";
@@ -102,11 +104,30 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
 
   const routeId = useSyncExternalStore(subscribePanes, readActiveTab, () => null);
   const route = resolveTabKind(routeId);
+  const decisionView = useBoringDecisionView();
+  const [hiddenByDecide, setHiddenByDecide] = useState(decisionView);
   const [selection, setSelection] = useState<{ id: string; routeId: string | null }>();
   if (selection && selection.routeId !== routeId) setSelection(undefined);
+  const wasDecision = useRef(decisionView);
+  useLayoutEffect(() => {
+    const prev = wasDecision.current;
+    wasDecision.current = decisionView;
+    if (decisionView && !prev) {
+      setHiddenByDecide(true);
+    } else if (!decisionView && prev) {
+      setHiddenByDecide(false);
+      if (resolveTabKind(routeId)) setSelection({ id: "try", routeId });
+    }
+  }, [decisionView, routeId]);
+  useLayoutEffect(() => {
+    const onShowDecide = () => setHiddenByDecide(true);
+    window.addEventListener(SHOW_DECIDE_EVENT, onShowDecide);
+    return () => window.removeEventListener(SHOW_DECIDE_EVENT, onShowDecide);
+  }, []);
   useLayoutEffect(() => {
     if (!directionRequested || !direction.canDecide || cockpit) return;
     setSelection({ id: "direction", routeId });
+    setHiddenByDecide(false);
     onDirectionOpened();
   }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit]);
   const [host, setHost] = useState<Element | null>(null);
@@ -115,6 +136,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const stations = getStations();
   const station = stations.find(item => item.id === tab.id);
   const open = tab.id !== "try";
+  const panelHidden = open && hiddenByDecide && !cockpit;
 
   const focusTab = useCallback((id: string) => {
     strip.current?.querySelector<HTMLButtonElement>(`#station-tab-${id}`)?.focus();
@@ -133,7 +155,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   }, [open, cockpit]);
 
   useLayoutEffect(() => {
-    if (!open && !collapsed && !cockpit) return;
+    if ((!open || panelHidden) && !collapsed && !cockpit) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
@@ -192,7 +214,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         setDraggedId(null);
         setDropTarget(null);
       }}>
-      <button type="button" id={`station-tab-${item.id}`} aria-pressed={tab.id === item.id}
+      <button type="button" id={`station-tab-${item.id}`} aria-pressed={!panelHidden && tab.id === item.id}
         aria-label={next ? `${item.label}, Next` : undefined} title={item.forLine} draggable
         onDragStart={event => {
           event.dataTransfer.effectAllowed = "move";
@@ -203,6 +225,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         onDragEnd={() => { setDraggedId(null); setDropTarget(null); }}
         onClick={() => {
           setSelection({ id: item.id, routeId });
+          setHiddenByDecide(false);
           const details = disclosure.current;
           if (moreRef.current) moreRef.current.open = false;
           if (details) {
@@ -222,7 +245,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       </span>}
     </div>;
   };
-  const moreActive = moreTabs.some(item => item.id === tab.id);
+  const moreActive = !panelHidden && moreTabs.some(item => item.id === tab.id);
   // Arrow keys walk every visible station button plus the More summary, in DOM order.
   const walkStrip = (event: ReactKeyboardEvent<HTMLElement>) => {
     const root = event.currentTarget.closest<HTMLElement>(".shell-v2-station-scroll");
@@ -271,6 +294,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const panel = open ? <ShellV2StationFrame
     key={JSON.stringify([project?.id, tab.id, routeId])} tab={tab} station={station}
     project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner} hideTitle={cockpit}
+    hidden={panelHidden}
     screenId={tab.id === route?.kind ? route?.screenId : undefined}
     artifactId={tab.id === route?.kind ? route?.artifactId : undefined} /> : null;
 

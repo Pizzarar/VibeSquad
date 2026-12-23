@@ -16,7 +16,7 @@ import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
 import { demoLog, type FeedEntry } from "./demo";
 import { DEMO } from "./demoFlag";
 import { IdeaInbox, refreshInboxCards, useFocusedInboxCard, useInboxCards } from "./IdeaInbox";
-import { activeTabId, clearRightPane, closeTab, collapseSplit, getPanes, openAgent, openAgentInTab, resolveTabKind, setActivePane, toggleSplit, usePanes } from "./panes";
+import { clearRightPane, closeTab, collapseSplit, getPanes, openAgent, openAgentInTab, resolveTabKind, setActivePane, toggleSplit, usePanes } from "./panes";
 import { sendMessage, usePaseo } from "./paseo";
 import { createQuickBugsPin } from "./pinActions";
 import { setBoringLandedGen, setBoringScreenKeys, setBoringShownAgent, spinUpPin } from "./pinFocus";
@@ -57,7 +57,7 @@ import { BoringHome } from "./BoringHome";
 import * as DecisionDesk from "./BoringDecisionDesk";
 import { applyAllPreset } from "./decisionFilter";
 import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionKnown, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
-import { OPEN_DECIDE_EVENT } from "./decideLink";
+import { OPEN_DECIDE_EVENT, SHOW_DECIDE_EVENT } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
 
 export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirstLaunchVibePicker } from "./FirstRunModal";
@@ -1423,17 +1423,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const inboxRows = shownDecisionProject ? withoutDecisionAskers(decisionScope.visibleItems) : portfolioAttention;
   const stoppedAgents = attentionRows.filter(({ item }) => item.kind === "error");
   const openOneDecide = (projectId: string | null = null) => {
-    const active = activeTabId(getPanes());
-    if (active && resolveTabKind(active)) closeTab(active);
     setDecisionProject(projectId);
     setProjectOverview(false);
     setMode("decisions");
+    window.dispatchEvent(new Event(SHOW_DECIDE_EVENT));
   };
-  useEffect(() => {
-    if (mode !== "decisions") return;
-    const active = activeTabId(getPanes());
-    if (active && resolveTabKind(active)) closeTab(active);
-  }, [mode]);
   useEffect(() => {
     const onOpenDecide = () => openOneDecide();
     window.addEventListener(OPEN_DECIDE_EVENT, onOpenDecide);

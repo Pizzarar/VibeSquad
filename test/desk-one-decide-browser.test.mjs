@@ -25,7 +25,7 @@ const REGISTRY_WITH_ASLEEP = {
   folders: [{ name: "Sleep", asleep: true }],
   teams: [
     ...TEAMS_REGISTRY.teams,
-    { id: "sleepy", name: "Sleepy Project", color: "#556677", folder: "Sleep", lanes: [] },
+    { id: "sleepy", name: "Sleepy Project", color: "#556677", folder: "Sleep", paths: [], lanes: [] },
   ],
 };
 
@@ -396,5 +396,216 @@ test("One Decide: no answer buttons exist outside Decide, chat jump lands on the
     await openChatBtn.click();
     await page.waitForTimeout(200);
     assert.equal(await page.locator('form[aria-label="Answer in context"]').count(), 0, "Open chat does not mount ContextAnswerForm");
+  });
+});
+
+test("One Decide over station tab: Decide button and chat jump show Decide, keep the tab, toggle back to station, reopen Decide, and leave cleanly to Home", { skip, timeout: 120_000 }, async t => {
+  const overlord = {
+    id: "rn-overlord-st",
+    title: "Overlord",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/project",
+    labels: { team: "vibesquad", lane: "riffbot", role: "lead" },
+  };
+  const chatEntries = [
+    {
+      item: {
+        type: "assistant_message",
+        text: "```vs:decision\nsummary: Open Decide from chat over Usage?\ndecides: Whether chat jump brings Decide forward over a station tab\ndo: Show Decide\nalt: Stay hidden\n```",
+      },
+      timestamp: "2026-12-22T20:00:00.000Z",
+      seqStart: 1,
+    },
+  ];
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.firstRunDone", "1");
+        if (!sessionStorage.getItem("seeded-st")) {
+          sessionStorage.setItem("seeded-st", "1");
+          localStorage.setItem("vs.panes.v1", JSON.stringify({ leftTabs: ["station:usage"], rightTabs: [], leftActiveId: "station:usage", rightActiveId: null, split: false, activePane: "left" }));
+        }
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: [${JSON.stringify(overlord)}] }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [ask("a1")] } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({ json: { entries: chatEntries, hasOlder: false } })],
+      ],
+      url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Ausage",
+    });
+
+    const strip = page.getByTestId("shell-v2-station-strip");
+    const usageTab = page.locator("#station-tab-usage");
+    const usagePanel = page.getByTestId("shell-v2-station-panel").and(page.getByRole("region", { name: "Usage", exact: true }));
+    const decideDesk = page.getByTestId("boring-decision-desk");
+
+    await usagePanel.waitFor();
+    assert.equal(await usagePanel.isVisible(), true, "station:usage panel starts visible");
+    assert.equal(await usageTab.getAttribute("aria-pressed"), "true");
+
+    // 1. Chat jump while station:usage is open brings Decide forward and targets the chat ask.
+    const chatCard = page.getByTestId("decision-card-inline");
+    await chatCard.waitFor({ timeout: 10_000 });
+    const askId = await chatCard.getAttribute("data-ask-id");
+    assert.ok(askId, "chat jump row carries ask id");
+    await page.getByTestId(`decision-jump-${askId}`).click();
+    await decideDesk.waitFor();
+    assert.equal(await decideDesk.isVisible(), true, "Decide is visible after chat jump over station");
+    assert.equal(await usagePanel.isVisible(), false, "station panel is hidden while Decide is shown");
+    assert.equal(await usageTab.isVisible(), true, "Usage tab stays in the station strip");
+    assert.equal(await usageTab.getAttribute("aria-pressed"), "false");
+    const panesAfterJump = await page.evaluate(() => JSON.parse(localStorage.getItem("vs.panes.v1") || "{}"));
+    assert.ok(panesAfterJump.leftTabs?.includes("station:usage"), "station:usage stays in saved leftTabs");
+    assert.equal(panesAfterJump.leftActiveId, "station:usage", "station:usage stays active in saved panes");
+
+    // 2. Clicking the station tab while on Decide shows that station again.
+    await usageTab.click();
+    await page.waitForFunction(() => {
+      const p = document.querySelector('[data-testid="shell-v2-station-panel"]');
+      return p && !p.hasAttribute("hidden");
+    });
+    assert.equal(await usagePanel.isVisible(), true, "clicking Usage tab while on Decide shows Usage");
+    assert.equal(await decideDesk.isVisible(), false, "Decide is hidden while Usage station is shown");
+    assert.equal(await usageTab.getAttribute("aria-pressed"), "true");
+
+    // 3. Opening Decide again (header Decide button) while already in mode=decisions brings Decide back.
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.waitForFunction(() => {
+      const p = document.querySelector('[data-testid="shell-v2-station-panel"]');
+      return !p || p.hasAttribute("hidden");
+    });
+    assert.equal(await decideDesk.isVisible(), true, "clicking Decide again brings Decide back over station");
+    assert.equal(await usagePanel.isVisible(), false, "station panel is hidden again");
+
+    // 4. Leaving Decide for Home shows Home (the hidden station does not jump back over Home).
+    await page.getByRole("button", { name: "Home", exact: true }).click();
+    await page.getByTestId("boring-home-view").waitFor();
+    assert.equal(await page.getByTestId("boring-home-view").isVisible(), true, "Home is visible after leaving Decide");
+    assert.equal(await usagePanel.isVisible(), false, "station panel does not pop back over Home");
+  });
+});
+
+test("One Decide over station tab: direct ?view=decisions shows Decide and reload keeps saved station tab", { skip, timeout: 120_000 }, async t => {
+  const savedPanes = JSON.stringify({
+    leftTabs: ["station:usage"],
+    rightTabs: [],
+    leftActiveId: "station:usage",
+    rightActiveId: null,
+    split: false,
+    activePane: "left",
+  });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&calm=1&view=decisions",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.theme", "dark");
+        if (!sessionStorage.getItem("seeded-panes")) {
+          sessionStorage.setItem("seeded-panes", "1");
+          localStorage.setItem("vs.panes.v1", ${JSON.stringify(savedPanes)});
+        }
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { localAccess: "owner" } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [ask("a1")] } })],
+      ],
+    });
+    const decideDesk = page.getByTestId("boring-decision-desk");
+    const usagePanel = page.getByTestId("shell-v2-station-panel").and(page.getByRole("region", { name: "Usage", exact: true }));
+    await decideDesk.waitFor();
+    assert.equal(await decideDesk.isVisible(), true, "direct ?view=decisions shows Decide over saved station:usage");
+    assert.equal(await usagePanel.isVisible(), false, "station panel is hidden on direct ?view=decisions");
+
+    // Reload keeps the saved station tab in vs.panes.v1 and still shows Decide.
+    await page.reload();
+    await decideDesk.waitFor();
+    assert.equal(await decideDesk.isVisible(), true, "Decide stays visible after reload");
+    const panesAfterReload = await page.evaluate(() => JSON.parse(localStorage.getItem("vs.panes.v1") || "{}"));
+    assert.deepEqual(panesAfterReload.leftTabs, ["station:usage"], "reload keeps station:usage in leftTabs");
+    assert.equal(panesAfterReload.leftActiveId, "station:usage", "reload keeps station:usage as leftActiveId");
+    assert.equal(await page.locator("#station-tab-usage").isVisible(), true, "Usage tab stays in the strip after reload");
+  });
+});
+
+test("One Decide over wireframe tab: unsaved wireframe work survives opening Decide and returning", { skip, timeout: 120_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&calm=1&team=vibesquad&agent=wireframe%3Asettings",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.theme", "dark");
+        if (!sessionStorage.getItem("seeded-wf")) {
+          sessionStorage.setItem("seeded-wf", "1");
+          localStorage.setItem("vs.panes.v1", JSON.stringify({ leftTabs: ["wireframe:settings"], rightTabs: [], leftActiveId: "wireframe:settings", rightActiveId: null, split: false, activePane: "left" }));
+        }
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { localAccess: "owner" } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [ask("a1")] } })],
+        ["**/wireframe*", route => route.fulfill({ status: 503, json: { error: "offline" } })],
+      ],
+    });
+    const wf = page.getByTestId("wireframe-station");
+    const wfTab = page.locator("#station-tab-wireframe");
+    const decideDesk = page.getByTestId("boring-decision-desk");
+    await wf.waitFor();
+    assert.equal(await wf.isVisible(), true, "wireframe station starts visible");
+
+    // Add a box and edit its title without blurring (pure in-memory React/DOM state, unsaved to server).
+    await wf.locator(".wf-stamp").first().click();
+    const titleInput = wf.locator('input[aria-label="Box title"]');
+    await titleInput.waitFor();
+    await titleInput.fill("Unsaved draft title");
+    assert.match(await wf.locator(".wf-view.on em").innerText(), /1 box/);
+
+    // Open Decide via header Decide button.
+    await page.getByTestId("shell-v2-decide-open").click();
+    await decideDesk.waitFor();
+    assert.equal(await decideDesk.isVisible(), true, "Decide is visible over wireframe");
+    assert.equal(await wf.isVisible(), false, "wireframe panel is hidden while Decide is open");
+    const panesOnDecide = await page.evaluate(() => JSON.parse(localStorage.getItem("vs.panes.v1") || "{}"));
+    assert.ok(panesOnDecide.leftTabs?.includes("wireframe:settings"), "wireframe:settings stays in saved leftTabs");
+    assert.equal(panesOnDecide.leftActiveId, "wireframe:settings", "wireframe:settings stays active in saved panes");
+
+    // Return to Wireframe from the station strip while on Decide.
+    await wfTab.click();
+    await page.waitForFunction(() => {
+      const p = document.querySelector('[data-testid="shell-v2-station-panel"]');
+      return p && !p.hasAttribute("hidden");
+    });
+    assert.equal(await wf.isVisible(), true, "wireframe station is visible again");
+    assert.match(await wf.locator(".wf-view.on em").innerText(), /1 box/, "added wireframe box survives");
+    assert.equal(await titleInput.inputValue(), "Unsaved draft title", "unblurred in-memory title survives");
   });
 });

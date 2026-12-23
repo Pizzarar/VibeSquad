@@ -20,7 +20,7 @@ import { getDeviceRole, getLocalReadOnly, useLocalReadOnly } from "./userName";
 const pending = new Set<string>();
 const LANE_ASK = "Review this part of the station and draft a Promise for owner approval before building.";
 
-export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner, hideTitle }: {
+export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner, hideTitle, hidden }: {
   tab: StationTab;
   station?: StationDescriptor;
   project: string;
@@ -30,6 +30,8 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   owner: boolean;
   /** Cockpit: the strip already names the station, so the panel header drops its own title. */
   hideTitle?: boolean;
+  /** Keep the station mounted (preserving unsaved state such as Wireframe drafts) while Decide is shown. */
+  hidden?: boolean;
 }) {
   const view = useStationProject(project);
   const [pin, setPin] = useState(false);
@@ -109,7 +111,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   }
 
   return (
-    <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" data-looking-at={lookingAt} aria-labelledby={`station-tab-${tab.id}`}>
+    <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" data-looking-at={lookingAt} hidden={hidden || undefined} aria-labelledby={`station-tab-${tab.id}`}>
       <header className="shell-v2-station-header">
         <img src={bustUrl(tab.role)} alt="" width={24} height={24} title={agentName || undefined} />
         {!hideTitle && <strong>{label}</strong>}
