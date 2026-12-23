@@ -78,8 +78,13 @@ export type SchedulerWork = {
   retired?: { outcome?: string; reason?: string | null; ts?: string } | null;
   writerProvenance?: { sha?: string; family?: string | null }[];
   promiseRef?: string | null; nextAction?: string | null; spend?: Amounts; spendingLimit?: Limit;
+  /** Recorded dependency ids (work ids or proposal refs). Already sent verbatim by /scheduler/status. */
+  dependencies?: string[];
+  /** Optional deadline timestamp recorded on the work item. */
+  deadlineAt?: string | null;
   /** Free text, often empty. Set when work is blocked. */
-  blockReason?: string | null; updatedAt?: string; publish?: { finishedAt?: string } | null;
+  blockReason?: string | null; createdAt?: string; updatedAt?: string; resumedAt?: string | null;
+  publish?: { state?: string; sha?: string; startedAt?: string; finishedAt?: string } | null;
   /** Scheduler history. A hold or park writes one with actor "scheduler", ts = heldAt/parkedAt and the reason as its summary. */
   checkpoints?: { ts?: string; summary?: string; actor?: string }[]; heldAt?: string; parkedAt?: string;
 };
@@ -93,11 +98,13 @@ export type SchedulerProject = {
 export type SchedulerPromise = {
   project: string; lane: string; proposalId: string; title?: string; revision?: number; authorizedAt?: string;
   kind?: string; spendingLimit?: Limit; deadlineAt?: string | null; state?: string; workIds?: string[];
+  /** Optional recorded dependency ids passed through read-only from the proposal/promise store. */
+  dependencies?: string[]; dependsOn?: string[];
   /** idea-3479: a lead's landing stamp on this revision ("landed" | "part-landed"), with its merge commit. */
   landing?: string; landedSha?: string; landedAt?: string;
 };
 /** Optional read model: next open units per lane, keyed "<project>/<lane>" (docs/lanes/<lane>/TASKS.json), capped server-side. */
-export type SchedulerLaneNextUnit = { id: string; goal: string; status: string };
+export type SchedulerLaneNextUnit = { id: string; goal: string; status: string; dependsOn?: string[] };
 /** Optional read model: blocked units per lane, keyed like laneNext, capped at 10; laneBlockedTotal holds the uncapped count per key. */
 export type SchedulerLaneBlockedUnit = { id: string; goal: string; reason: string; needsOwner?: boolean };
 export type SchedulerStatus = {

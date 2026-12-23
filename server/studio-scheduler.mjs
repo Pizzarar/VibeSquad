@@ -283,11 +283,17 @@ function listPromises(cfg, work, opts) {
         const workIds = work
           .filter(w => w.state !== "done" && w.promiseRef === `proposal:${p.id}` && w.authRevision != null && String(w.authRevision) === String(revision) && registryNames(cfg, w).row === t && same(registryNames(cfg, w).lane, l.id))
           .map(w => w.workId);
+        // Read-only pass-through of recorded dependency ids (never stored or synthesized here).
+        const depsSrc = Array.isArray(p.promise?.dependencies) ? p.promise.dependencies
+          : Array.isArray(p.promise?.dependsOn) ? p.promise.dependsOn
+          : Array.isArray(p.dependsOn) ? p.dependsOn : [];
+        const dependencies = depsSrc.filter(d => typeof d === "string" && d.trim()).map(d => d.trim());
         out.push({
           project: t.id, lane: l.id, proposalId: p.id, title: p.title ?? null,
           revision, authorizedAt: p.buildAuthorization?.authorizedAt ?? null,
           kind: r.kind ?? p.promise.kind ?? null, spendingLimit: r.spendingLimit ?? p.promise.spendingLimit ?? null,
           deadlineAt: r.deadlineAt ?? p.promise.deadlineAt ?? null,
+          ...(dependencies.length ? { dependencies } : {}),
           // idea-3479: an explicit lead stamp on this authorized revision. "landed" wins over live rows (the lead said done);
           // live work under "part-landed" stays in-progress and carries the landing fields.
           ...promiseState(workIds, currentLanding(p)), workIds,
@@ -306,7 +312,13 @@ function listLaneNext(cfg, opts) {
     try {
       const dir = String(l.id || "vibesquad").trim().replace(/[^A-Za-z0-9_-]+/g, "-") || "vibesquad";
       const units = readOpenUnitsSync(join(base, "docs", "lanes", dir, "TASKS.json"), base, nextUnitsOf).slice(0, LANE_NEXT_CAP)
-        .map(u => ({ id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo") }));
+        .map(u => {
+          const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter(d => typeof d === "string" && d.trim()).map(d => d.trim()) : [];
+          return {
+            id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo"),
+            ...(dependsOn.length ? { dependsOn } : {}),
+          };
+        });
       if (units.length) out[`${t.id}/${l.id}`] = units;
     } catch { /* bad lane path: omitted */ }
   }
