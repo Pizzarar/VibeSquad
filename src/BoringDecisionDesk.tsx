@@ -3,6 +3,7 @@ import { encodeChatTransfer, messageSource } from "./contextChipLogic";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
+import { isClosedMirrorRef, resetClosedMirrorsForTest, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
 import { cardTypeLabel } from "./inboxCardType";
 import { CardPayloadLine } from "./CardPayloadLine";
 import { formatAge, matchesChatDecision } from "./attentionItems";
@@ -26,7 +27,7 @@ import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
-  answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearChatAskDraft, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, getChatAskDraft, getDecisionNote, isLockedBy, lockDecisionAsks, markDraftGone, migrateLegacyChatAskDrafts, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, setChatAskDraft, setDecisionNote, takeUnshownNotices,
+  answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearChatAskDraft, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, getChatAskDraft, getDecisionDrafts, getDecisionNote, isLockedBy, lockDecisionAsks, markDraftGone, migrateLegacyChatAskDrafts, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, setChatAskDraft, setDecisionNote, takeUnshownNotices,
   unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useChatAskDraft, useDecisionDrafts, useDecisionNote, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerSurfaceKind, type StagedChoice,
 } from "./decisionDrafts";
@@ -787,12 +788,28 @@ type DecisionStoreState = {
 };
 
 let storeState: DecisionStoreState = { items: [], loaded: false, updatedAt: null, loading: false, error: null, demoFallback: false };
+const seenDecisionItems = new Map<string, DecisionItem>();
 const storeSubs = new Set<() => void>();
 let feedEpoch = 0;
 let inFlightFetch: { promise: Promise<void>; epoch: number; abort: AbortController } | null = null;
 
+function rememberDecisionItems(items: readonly DecisionItem[]): void {
+  const { drafts, locked } = getDecisionDrafts();
+  const open = new Set(items.map((i) => i.id));
+  for (const item of items) seenDecisionItems.set(item.id, item);
+  for (const id of [...seenDecisionItems.keys()]) {
+    if (!open.has(id) && !(id in drafts) && !locked.has(id)) seenDecisionItems.delete(id);
+  }
+}
+
+function describeGoneDraft(id: string, d: StagedChoice, fallback?: ReadonlyMap<string, DecisionItem>): { ask: string; answer: string } {
+  const it = fallback?.get(id) ?? seenDecisionItems.get(id);
+  return { ask: it?.ask ?? id, answer: it ? formatGoneChoiceSummary(it, d.choice === "dismiss" ? { choice: "dismiss" } : d) : draftTypedText(d) || d.choice };
+}
+
 function setStore(next: Partial<DecisionStoreState>) {
   storeState = { ...storeState, ...next };
+  if (next.items) rememberDecisionItems(next.items);
   for (const f of storeSubs) f();
 }
 
@@ -807,11 +824,13 @@ export function useOpenDecisions(): DecisionItem[] {
 
 export function resetDecisionStoreForTest() {
   storeState = { items: [], loaded: false, updatedAt: null, loading: false, error: null, demoFallback: false };
+  seenDecisionItems.clear();
   feedEpoch = 0;
   inFlightFetch = null;
   filterOverrides = null;
   decisionsTimeoutMs = DECISIONS_TIMEOUT_MS;
   resetDecisionDraftsForTest();
+  resetClosedMirrorsForTest();
 }
 
 /** The decisions feed answers in milliseconds; past this it counts as down. */
@@ -875,10 +894,7 @@ export async function refreshDecisions(): Promise<void> {
       const before = new Map(storeState.items.map((i) => [i.id, i]));
       setStore({ items, loaded: true, everOk: true, updatedAt: Date.now(), loading: false, error: null, demoFallback: false });
       // H1: a draft whose ask left the feed is never dropped silently (typed text stays, with a notice).
-      pruneDecisionDrafts(new Set(items.map((i) => i.id)), (id, d) => {
-        const it = before.get(id);
-        return { ask: it?.ask ?? id, answer: it ? formatGoneChoiceSummary(it, d.choice === "dismiss" ? { choice: "dismiss" } : d) : draftTypedText(d) || d.choice };
-      });
+      pruneDecisionDrafts(new Set(items.map((i) => i.id)), (id, d) => describeGoneDraft(id, d, before));
     } catch (e) {
       if (myEpoch !== feedEpoch) return;
       if (DEMO) demoFallback();
@@ -927,9 +943,13 @@ export function useDecisionRefreshError(): boolean {
   return useSyncExternalStore(subscribeStore, () => Boolean(storeState.error), () => false);
 }
 
+const deferredOpeners = new WeakMap<HTMLDetailsElement, () => void>();
+
 /** Scroll to (and focus) the answerable card for an ask; opens its Deferred fold if needed. */
 export function jumpToAnswerColumnCard(itemId: string): void {
-  revealDecisionCard(`${DECISION_CARD_ID_PREFIX}${itemId}`, () => {});
+  revealDecisionCard(`${DECISION_CARD_ID_PREFIX}${itemId}`, (fold) => {
+    if (fold) deferredOpeners.get(fold)?.();
+  });
 }
 
 /** A decisions load has completed (success or failure). Until then no surface may claim "all clear". */
@@ -1058,6 +1078,19 @@ function isUnknownOrClosedError(err: string | undefined): boolean {
   return Boolean(err && err.trim().toLowerCase() === "unknown or closed decision id");
 }
 
+/** True when a 409 error says the ask was already answered (never matches an in-flight "being sent" conflict). */
+function isAlreadyAnsweredError(err: string | undefined): boolean {
+  return Boolean(err && /\balready answered\b/i.test(err) && !/\bbeing sent\b/i.test(err));
+}
+
+function closeAlreadyAnswered(ids: Iterable<string>): void {
+  const closed = new Set(ids);
+  if (closed.size === 0) return;
+  setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
+  clearDecisionDrafts(closed);
+  invalidateInFlightDecisions(true);
+}
+
 export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = ""): Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }> {
   if (storeState.demoFallback) {
     const closed = new Set(batch.map((b) => b.id));
@@ -1073,7 +1106,29 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
     body: JSON.stringify(buildAnswerRequestBody(batch, note)),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) return { ok: false, results: [], error: body?.error || `Answer request failed (${res.status})` };
+  if (!res.ok) {
+    if (res.status === 409) {
+      if (Array.isArray(body?.results) && body.results.length > 0) {
+        const results = body.results as AnswerResultItem[];
+        const closed = results.filter((r) => r.status === "delivered" || r.status === "dismissed" || r.already).map((r) => r.id);
+        const resolved = results.filter((r) => r.status === "delivered" || r.status === "dismissed").map((r) => r.id);
+        if (closed.length > 0) closeAlreadyAnswered(closed);
+        if (resolved.length > 0) clearAnswerNoticesForAsks(resolved);
+        return { ok: false, results };
+      }
+      if (isAlreadyAnsweredError(body?.error)) {
+        const target = typeof body?.id === "string" ? batch.find((b) => b.id === body.id) : batch.length === 1 ? batch[0] : undefined;
+        if (target) {
+          closeAlreadyAnswered([target.id]);
+          return {
+            ok: false,
+            results: [{ id: target.id, choice: target.choice, status: "rejected", already: true, error: body?.error || "already answered" }],
+          };
+        }
+      }
+    }
+    return { ok: false, results: [], error: body?.error || `Answer request failed (${res.status})` };
+  }
   const results = Array.isArray(body?.results) ? (body.results as AnswerResultItem[]) : [];
   // L4: a 200 that says ok:false and reports no answer took nothing: a request-level failure, so every draft is kept.
   if (!body?.ok && results.length === 0) return { ok: false, results: [], error: body?.error || "The server did not take the answers" };
@@ -1105,7 +1160,12 @@ export async function requestOverrideGrant(item: DecisionItem): Promise<{ ok: bo
     body: JSON.stringify(grantOverrideRequestBody(item)),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) return { ok: false, error: body?.error || `Grant request failed (${res.status})` };
+  if (!res.ok) {
+    if (res.status === 409 && isAlreadyAnsweredError(body?.error)) {
+      closeAlreadyAnswered([item.id]);
+    }
+    return { ok: false, error: body?.error || `Grant request failed (${res.status})` };
+  }
   if (body?.ok) setStore({ items: storeState.items.filter((i) => i.id !== item.id) });
   return {
     ok: Boolean(body?.ok), ref: body?.grant?.ref, expiresAt: body?.grant?.expiresAt,
@@ -1959,11 +2019,11 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
 }
 
 
-function revealDecisionCard(id: string, openDeferred: () => void): HTMLElement | null {
+function revealDecisionCard(id: string, openDeferred: (fold?: HTMLDetailsElement) => void): HTMLElement | null {
   const card = document.getElementById(id);
   const fold = card?.closest<HTMLDetailsElement>("details.boring-decision-deferred");
   if (fold) {
-    openDeferred();
+    openDeferred(fold);
     fold.open = true; // Give the card a layout box before scrolling or focusing it.
   }
   card?.scrollIntoView?.({ block: "center", behavior: "smooth" });
@@ -1987,11 +2047,25 @@ export function refocusAfterClose(candidates: readonly FocusCandidate[]): void {
     }
   }, 0);
 }
-/** Where focus goes when the last notice or bar message closes: the bar status, else the page's main region. */
+const visibleEl = (selector: string): HTMLElement | null => {
+  const el = document.querySelector<HTMLElement>(selector);
+  if (!el || !el.isConnected || el.closest("[hidden]")) return null;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 ? el : null;
+};
+/** Where focus goes when the last notice or bar message closes: the bar status, desktop main, or a labelled phone target (never bare phone-cockpit when one exists, never a text field). */
 const pageFallbackFocus = (from: Element | null): FocusCandidate[] => [
   () => document.querySelector<HTMLElement>('[data-testid="boring-decision-bar-status"]'),
   from?.closest<HTMLElement>("main") ?? null,
   () => document.querySelector<HTMLElement>("main"),
+  () => visibleEl('[data-testid="phone-back-decide"]'),
+  () => visibleEl('[data-testid="phone-back-overlord"]'),
+  () => visibleEl(".boring-one-decide-title"),
+  () => visibleEl('.shell-v2-phone-chat-tabs [role="tab"][aria-selected="true"]'),
+  () => visibleEl('.phone-tabs [role="tab"][aria-selected="true"]'),
+  () => visibleEl('.shell-v2-phone-tabs [role="tab"][aria-selected="true"]'),
+  from?.closest<HTMLElement>('[data-testid="phone-cockpit"]') ?? null,
+  () => document.querySelector<HTMLElement>('[data-testid="phone-cockpit"]'),
 ];
 /**
  * UX Major 2: a new warning (an ask closed while the owner typed in it, or rejected as closed after Send left focus on
@@ -2056,9 +2130,38 @@ export function AnswerNoticeList({ token, className = "boring-decision-notices" 
 export function AnswerNoticeDock() {
   const notices = useAnswerNotices();
   const hosted = useHasNoticeHost();
+  const dockRef = useRef<HTMLElement | null>(null);
+  const [overflows, setOverflows] = useState(false);
+  useEffect(() => {
+    const el = dockRef.current;
+    if (hosted || !el || notices.length <= 1) {
+      setOverflows(false);
+      return;
+    }
+    const measure = () => setOverflows(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+    ro?.observe(el);
+    for (const child of el.children) ro?.observe(child);
+    window.addEventListener("resize", measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [hosted, notices.length]);
   if (hosted || notices.length === 0) return null;
   return (
-    <section className="boring-decision-notice-dock" data-testid="answer-notice-dock" aria-label="Answer notices">
+    <section
+      ref={dockRef}
+      className={`boring-decision-notice-dock${overflows ? " is-scrollable" : ""}`}
+      data-testid="answer-notice-dock"
+      aria-label="Answer notices"
+    >
+      {notices.length > 1 && (
+        <div className="boring-decision-notice-head" data-testid="answer-notice-count">
+          {notices.length} notices{overflows ? " · Scroll for more" : ""}
+        </div>
+      )}
       <AnswerNoticeItems notices={notices} className="boring-decision-notices" testId="answer-notices" />
     </section>
   );
@@ -2445,7 +2548,6 @@ export function BoringDecisionDesk({
   const note = useDecisionNote();
   const setNote = setDecisionNote;
   const trimmedNote = note.trim();
-  const [logsByTeam, setLogsByTeam] = useState<Record<string, FeedEntry[]>>({});
   const [logRev, setLogRev] = useState(0);
   const onLogChangedRef = useRef(onLogChanged);
   onLogChangedRef.current = onLogChanged;
@@ -2509,29 +2611,14 @@ export function BoringDecisionDesk({
     return () => setBoringDecisionView(false);
   }, [embedded]);
 
-  // Load per-Squad logs for the live status strip (refetches when logRev bumps after sending).
-  useEffect(() => {
-    if (typeof fetch !== "function" || views.length === 0) return;
-    let live = true;
-    void Promise.all(
-      views.map(async (v) => {
-        try {
-          const res = await fetch(`/__vibesquad/log?team=${encodeURIComponent(v.team.id)}`);
-          if (res.ok) {
-            const rows = await res.json();
-            if (Array.isArray(rows)) return [v.team.id, rows as FeedEntry[]] as const;
-          }
-        } catch {}
-        return [v.team.id, DEMO ? demoLog() : []] as const;
-      }),
-    ).then((pairs) => {
-      if (!live) return;
-      const next: Record<string, FeedEntry[]> = {};
-      for (const [id, rows] of pairs) next[id] = rows;
-      setLogsByTeam(next);
-    });
-    return () => { live = false; };
-  }, [teamKey, logRev]);
+  // Load per-Squad logs into the shared store for the live status strip and closed-mirror checks
+  // (deduped with useCockpitAttention; refetches when logRev bumps after sending or changing waivers).
+  const teamIds = useMemo(() => (teamKey ? teamKey.split("|") : []), [teamKey]);
+  const logsByTeam = useTeamLogs(teamIds, {
+    enabled: teamIds.length > 0,
+    refreshKey: logRev,
+    demoFallback: DEMO ? demoLog : undefined,
+  });
 
   // Clean up timers on unmount. A send still in its undo window goes out now, once: the owner pressed Send, and the Undo
   // bar that could stop it is gone. It keeps this surface's lock, so no other surface can send it again; anything it
@@ -2576,7 +2663,6 @@ export function BoringDecisionDesk({
   }, []);
   const decideTarget = useDecideTarget();
   const rememberedChatAsks = useRememberedChatAsks();
-  const seenLoggedMirrorsRef = useRef<Map<string, Set<string>>>(new Map());
   const decideHeadingRef = useRef<HTMLHeadingElement>(null);
   const heldSectionRef = useRef<HTMLElement>(null);
   const heldHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -2598,42 +2684,7 @@ export function BoringDecisionDesk({
   }, [isOneDecide]);
   // Track message sourceRefs belonging to logged needs-you entries so a closed logged mirror never reappears as a
   // second answerable chat card when the chat transcript still contains the original fence.
-  const closedMirrorRefsByProject = useMemo(() => {
-    if (!store.loaded || store.error) return new Map<string, Set<string>>();
-    const openByProject = new Map<string, Set<string>>();
-    for (const item of store.items) {
-      if (!item.sourceRef) continue;
-      const proj = item.squad.toLowerCase();
-      const set = openByProject.get(proj) ?? new Set<string>();
-      set.add(item.sourceRef);
-      openByProject.set(proj, set);
-      const seen = seenLoggedMirrorsRef.current.get(proj) ?? new Set<string>();
-      seen.add(item.sourceRef);
-      seenLoggedMirrorsRef.current.set(proj, seen);
-    }
-    const closed = new Map<string, Set<string>>();
-    const markClosed = (proj: string, ref: string) => {
-      if (openByProject.get(proj)?.has(ref)) return;
-      const set = closed.get(proj) ?? new Set<string>();
-      set.add(ref);
-      closed.set(proj, set);
-    };
-    for (const [proj, refs] of seenLoggedMirrorsRef.current) {
-      for (const ref of refs) markClosed(proj, ref);
-    }
-    for (const [teamId, entries] of Object.entries(logsByTeam)) {
-      const proj = teamId.toLowerCase();
-      for (const e of entries) {
-        if ((e as { type?: string })?.type !== "needs-you") continue;
-        const refs = (e as { refs?: unknown }).refs;
-        if (!Array.isArray(refs)) continue;
-        for (const r of refs) {
-          if (typeof r === "string" && r.startsWith("message:")) markClosed(proj, r);
-        }
-      }
-    }
-    return closed;
-  }, [store.loaded, store.error, store.items, logsByTeam]);
+  const closedMirrorRefsByProject = useClosedMirrorRefs(store.loaded && !store.error, store.items, logsByTeam);
   const chatCollection = useMemo(() => {
     // First collect every (scope, baseId) across live and remembered asks so legacy unscoped dismissals never hide
     // two projects' asks when the saved id cannot tell them apart.
@@ -2667,7 +2718,7 @@ export function BoringDecisionDesk({
       const proj = projectId.toLowerCase();
       const canonicalId = scopedChatAskId(rawOffer.id, proj);
       const baseId = parseScopedChatAskId(canonicalId).baseId;
-      const closedMirror = Boolean(rawOffer.sourceRef && closedMirrorRefsByProject.get(proj)?.has(rawOffer.sourceRef));
+      const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, proj, rawOffer.sourceRef);
       const answered = rawOffer.answered || closedMirror || isDecisionDismissed(canonicalId, [], {
         allowLegacyBase: !ambiguousBaseIds.has(baseId),
         sourceRef: rawOffer.sourceRef,
@@ -2841,7 +2892,7 @@ export function BoringDecisionDesk({
         const observed = chatOffersByProject.get(proj)?.find((o) =>
           o.id === canonicalId && (!saved.offer.sourceRef || !o.sourceRef || o.sourceRef === saved.offer.sourceRef),
         );
-        const closedMirror = Boolean(saved.offer.sourceRef && closedMirrorRefsByProject.get(proj)?.has(saved.offer.sourceRef));
+        const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, proj, saved.offer.sourceRef);
         const dismissed = isDecisionDismissed(canonicalId, [], {
           allowLegacyBase: !chatCollection.ambiguousBaseIds.has(baseId),
           sourceRef: saved.offer.sourceRef,
@@ -2883,7 +2934,7 @@ export function BoringDecisionDesk({
           forgetAskSend(key);
           continue;
         }
-        if (parsed.scope && sourceRef && closedMirrorRefsByProject.get(parsed.scope)?.has(sourceRef)) {
+        if (parsed.scope && isClosedMirrorRef(closedMirrorRefsByProject, parsed.scope, sourceRef)) {
           forgetAskSend(key);
           continue;
         }
@@ -3291,17 +3342,21 @@ export function BoringDecisionDesk({
       else pushAnswerNotice(`elsewhere:${ids[0] ?? ""}`, NOT_SENT_ELSEWHERE_TEXT, "warn", ids); // the bar is gone: the dock says why
       return;
     }
-    endUndoWindow(ids);
-    heldRef.current = ids;
+    let pruneFallback: Map<string, DecisionItem> | undefined;
     // L1: from here on the locks are held, so everything (state updates included) sits inside the try and its finally
     // releases them and `sending`, whatever throws.
     try {
+      endUndoWindow(ids);
+      heldRef.current = ids;
       setSending(true);
       setProgress(toSend.length > ANSWER_CHUNK_SIZE ? { sent: 0, total: toSend.length } : null);
       setBanner(null);
       setBannerOpen(false);
       setLastSent(null); // a send that errors must never expose the previous batch's details
-      const itemsById = new Map(store.items.map((i) => [i.id, i]));
+      const itemsById = new Map<string, DecisionItem>(seenDecisionItems);
+      for (const i of store.items) itemsById.set(i.id, i);
+      for (const i of storeState.items) itemsById.set(i.id, i);
+      pruneFallback = itemsById;
       const payloadById = new Map(toSend.map((b) => [b.id, b]));
       const res = await sendAnswersInChunks(toSend, (chunk) => dispatchAnswerBatch(chunk, noteToSend), (sent, total) => setProgress({ sent, total }));
       if (res.error && res.results.length === 0) {
@@ -3411,6 +3466,10 @@ export function BoringDecisionDesk({
       heldRef.current = [];
       setSending(false);
       setProgress(null);
+      // Drafts left behind after a failed/unconfirmed send whose ask already left the feed are pruned right away instead of waiting for the next 15s poll.
+      if (storeState.everOk && !storeState.error && ids.some((id) => id in getDecisionDrafts().drafts)) {
+        pruneDecisionDrafts(new Set(storeState.items.map((i) => i.id)), (id, d) => describeGoneDraft(id, d, pruneFallback));
+      }
     }
   };
 
@@ -3527,7 +3586,15 @@ export function BoringDecisionDesk({
       ? `${hiddenAsleepParts[0]} and ${hiddenAsleepParts[1]}`
       : `${hiddenAsleepParts.slice(0, -1).join(", ")} and ${hiddenAsleepParts[hiddenAsleepParts.length - 1]}`;
   const hiddenAsleepOldest = [
-    ...(decideCounts.asleepOldestTs ? [{ ts: decideCounts.asleepOldestTs, label: "ask" }] : []),
+    ...decideCounts.asleepDecisions.flatMap((item) =>
+      hiddenAsleepIds.has(item.squad.toLowerCase()) && Number.isFinite(item.ts) && item.ts > 0 ? [{ ts: item.ts, label: "ask" }] : []),
+    ...[...(decideCounts.unloggedChatOffersByProject?.entries() ?? [])].flatMap(([projectId, offers]) =>
+      hiddenAsleepIds.has(projectId.toLowerCase())
+        ? offers.flatMap((offer) => {
+          const ts = Date.parse(messageSource(offer.sourceRef)?.timestamp ?? "");
+          return Number.isFinite(ts) && ts > 0 ? [{ ts, label: "ask" }] : [];
+        })
+        : []),
     ...hiddenAsleepWaitingRows.flatMap((r) => (Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "waiting" }] : [])),
     ...hiddenAsleepStoppedRows.flatMap((r) => (Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "stopped" }] : [])),
     ...hiddenAsleepHeldRows.flatMap((r) => (r.since && Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "held" }] : [])),
@@ -3983,7 +4050,7 @@ export function BoringDecisionDesk({
       {isOneDecide && hasHiddenAsleep && (
         <div className="boring-one-decide-scope" data-testid="decide-asleep-scope">
           {anyAsleepShown ? "Heading counts awake projects only" : "Awake projects only"} · {hiddenAsleepSummary} in {anyAsleepShown ? "other " : ""}asleep projects not shown
-          {!anyAsleepShown && hiddenAsleepOldest ? ` (oldest ${hiddenAsleepOldest.label} ${formatAge(hiddenAsleepOldest.ts, now)})` : ""} ·{" "}
+          {hiddenAsleepOldest ? ` (oldest ${hiddenAsleepOldest.label} ${formatAge(hiddenAsleepOldest.ts, now)})` : ""} ·{" "}
           <button type="button" className="boring-decision-offscreen-link" data-testid="decide-show-asleep" onClick={() => {
             const firstHidden = hiddenAsleepPills.find((p) => asleepAskCount(p.squadId) > 0) ?? hiddenAsleepPills[0];
             if (firstHidden) setRevealSquad(firstHidden.squadId);
@@ -4105,7 +4172,12 @@ export function BoringDecisionDesk({
         )}
         {renderSquadFeed(squadFeed)}
         {deferred.length > 0 && (
-          <details className="boring-decision-deferred" data-testid="boring-decision-deferred" open={deferredOpen || stagedDeferred}>
+          <details
+            ref={(el) => { if (el) deferredOpeners.set(el, () => setDeferredOpen(true)); }}
+            className="boring-decision-deferred"
+            data-testid="boring-decision-deferred"
+            open={deferredOpen || stagedDeferred}
+          >
             <summary
               className="boring-decision-section-head boring-decision-deferred-summary"
               aria-labelledby="boring-decision-deferred-title"

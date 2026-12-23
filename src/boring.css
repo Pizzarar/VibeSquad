@@ -2622,6 +2622,7 @@ html[data-vibe="boring"] .boring-decision-notice-dock { flex: none; position: re
   border-block-start: 1px solid var(--border); background: var(--surface-1); }
 html[data-vibe="boring"] .boring-decision-notice-dock .boring-decision-notices { margin: 0; }
 html[data-vibe="boring"] .boring-main > .boring-decision-notice-dock { padding-block-end: max(6px, env(safe-area-inset-bottom)); }
+html[data-vibe="boring"] .boring-decision-notice-head { display: none; }
 
 /* Off-screen strip */
 html[data-vibe="boring"] .boring-decision-offscreen {

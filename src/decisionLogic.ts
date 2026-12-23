@@ -330,14 +330,15 @@ export const approvalText = (d: Pick<Decision, "action">): string => `Approved: 
 export const alternativeText = (alt: string): string => `Not the recommended fix. Do this instead: ${alt}`;
 
 /** Cap explicit and legacy answer questions among the open cards in the current feed. */
-export function splitCreativeQuestions<T extends { squad: string; kind?: string; lean?: string; ts: number }>(
+export function splitCreativeQuestions<T extends { squad: string; kind?: string; lean?: string; ts: number; reviewOverrideAsk?: boolean; action?: unknown }>(
   items: readonly T[],
 ): { prominent: T[]; deferred: T[] } {
   const prominent: T[] = [];
   const deferred: T[] = [];
   const projects = new Set<string>();
   for (const item of [...items].sort((a, b) => a.ts - b.ts)) {
-    const creative = item.kind === "answer" || (!item.kind && !item.lean?.trim());
+    const grantAsk = item.reviewOverrideAsk === true && !item.action;
+    const creative = !grantAsk && (item.kind === "answer" || (!item.kind && !item.lean?.trim()));
     if (!creative) {
       prominent.push(item);
       continue;

@@ -37,6 +37,8 @@ import {
   getTeams,
   hasServerTeamsSnapshot,
   isExampleTeams,
+  refreshTeams,
+  teamsErrorNow,
   teamsSettledNow,
   leadLadderFor,
   matchesSearch,
@@ -2275,11 +2277,14 @@ export function App() {
         views={sidebarViews}
         folders={getFolders()}
         teamsLoaded={teamsSettledNow()}
+        teamsError={teamsErrorNow()}
+        onRetryTeams={refreshTeams}
         rosterLoaded={rosterLoaded}
         view={view}
         onSquad={onTeam}
         ownerCanFlip={ownerConfirmed && deviceRole === "owner" && !localReadOnly}
         runnerConn={runnerConn}
+        navGen={navGen}
         onSuccessor={paneSuccessor}
         onHandoffCreated={selectAgent}
         onSpinUp={onSpinUpPin}

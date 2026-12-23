@@ -6511,7 +6511,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-more.phone-settings-btn { flex: none; padding-inline: 8px; font-size: 0.875rem; }
 .phone-squad-pill {
   min-width: 0;
-  min-height: 40px;
+  min-height: 44px;
   flex: 0 1 auto;
   max-width: 55%;
   padding: 0 14px;
@@ -6641,7 +6641,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-cockpit[data-vibe="boring"] .phone-bar { box-shadow: none; }
 .phone-cockpit[data-vibe="boring"] .phone-tab.on { border-top-color: var(--text); }
 .phone-back-pill {
-  min-height: 40px;
+  min-height: 44px;
   padding: 0 14px;
   border: 1px solid var(--violet);
   border-radius: 999px;
@@ -6655,6 +6655,10 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-chat { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .phone-chat > * { flex: 1; min-height: 0; }
 .phone-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center; color: var(--muted); }
+.phone-empty p { margin: 0; }
+.phone-empty .btn { min-height: 44px; min-width: 44px; padding: 0 18px; }
+.phone-teams-error { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 0.875rem; }
+.phone-teams-error .btn { min-height: 44px; min-width: 44px; padding: 0 14px; flex: none; }
 .phone-tabs { display: flex; background: var(--panel); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
 .phone-tab {
   flex: 1 1 auto; /* @bug idea-945: size to content so "Overlord" + badge never ellipsizes (was equal flex:1) */
@@ -7493,3 +7497,23 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 
 /* Park on a One Chat that already has a draft: brief ring so the focus is not silent. */
 .composer textarea[data-park-flash="1"] { outline: 2px solid var(--accent, #6aa9ff); outline-offset: 1px; }
+
+/* idea-3541 (3): phone-width notices keep >=44px Close targets, give text full width above the button,
+   and cap stacked docks with a sticky count/scroll cue. Desktop layout stays unchanged.
+   Kept in styles.css (not boring.css) so boring.css stays free of new @media blocks; `body` raises
+   specificity above boring.css's base rules because styles.css loads first. */
+@media (max-width: 600px) {
+  html[data-vibe="boring"] body .boring-decision-notices > li { flex-wrap: wrap; align-items: center; }
+  html[data-vibe="boring"] body .boring-decision-notices > li > .boring-decision-notice-text { flex: 1 1 calc(100% - 24px); }
+  html[data-vibe="boring"] body .boring-decision-notices > li > button { min-height: 44px; min-width: 44px; margin-inline-start: auto; padding: 8px 14px; }
+  html[data-vibe="boring"] body .boring-decision-notice-dock { max-height: max(30vh, 10rem); }
+  html[data-vibe="boring"] body .boring-decision-notice-dock.is-scrollable { box-shadow: inset 0 -10px 10px -10px var(--text-3); }
+  html[data-vibe="boring"] body .boring-decision-notice-head {
+    display: flex; align-items: center; justify-content: space-between;
+    position: sticky; top: -6px; z-index: 1;
+    margin: -6px 0 4px; padding: 4px 0;
+    border-block-end: 1px solid var(--border);
+    background: var(--surface-1); color: var(--text-2);
+    font: 600 11px/16px var(--sans);
+  }
+}

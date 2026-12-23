@@ -75,7 +75,7 @@ const heldWork = (workId, ageMin) => {
   };
 };
 
-async function assertOldestLabel(t, { items = [], agents = [], work = [] }, expectedRe) {
+async function assertOldestLabel(t, { items = [], agents = [], work = [], timelineByAgent = {}, registry = REGISTRY, setup }, expectedRe) {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: `${baseUrl}/?riff=1&calm=1&team=alpha&view=decisions`,
@@ -83,7 +83,7 @@ async function assertOldestLabel(t, { items = [], agents = [], work = [] }, expe
       initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
         window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify([lead("alpha"), lead("sleepy"), ...agents])}})}); },0);} close(){} };`,
       routeHandlers: [
-        ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],
+        ["**/api/teams", (r) => r.fulfill({ json: registry })],
         ["**/api/auth/status", (r) => r.fulfill({ json: { localAccess: "owner", role: "owner" } })],
         ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
         ["**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
@@ -93,10 +93,15 @@ async function assertOldestLabel(t, { items = [], agents = [], work = [] }, expe
         ["**/__vibesquad/scheduler/status*", (r) => r.fulfill({ json: { ok: true, projects: { alpha: { currentWave: 1, kickoffCount: 0, held: false }, sleepy: { currentWave: 1, kickoffCount: 0, held: false } }, work } })],
         ["**/__vibesquad/proposals/find*", (r) => r.fulfill({ json: { ok: true, items: [] } })],
         ["**/__vibesquad/decisions", (r) => r.fulfill({ json: { items } })],
-        [/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: [], hasOlder: false } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, (r) => {
+          const m = /\/runner\/agents\/([^/]+)\/timeline/.exec(r.request().url());
+          const id = m ? decodeURIComponent(m[1]) : "";
+          return r.fulfill({ json: { entries: timelineByAgent[id] ?? [], hasOlder: false } });
+        }],
         [/\/runner\/agents\/[^/]+\/input$/, (r) => r.fulfill({ json: { ok: true } })],
       ],
     });
+    if (setup) await setup(page);
     const scope = page.getByTestId("decide-asleep-scope");
     await scope.waitFor({ timeout: 10_000 });
     assert.match(await scope.innerText(), expectedRe);
@@ -127,4 +132,30 @@ test("L6 asleep banner names oldest item across ask, waiting, stopped, and held 
     agents: [waitingWorker("rn-w", 10), stoppedWorker("rn-s", 15)],
     work: [heldWork("w-h", 35)],
   }, /\(oldest held \d+m\)/);
+});
+
+test("idea-3596: chat-only asleep project shows oldest ask age; shown asleep project is excluded", { skip, timeout: 120_000 }, async (t) => {
+  const chatTs = iso(NOW - 22 * 60_000);
+  const chatFence = "```vs:decision\nsummary: Sleepy chat ask?\ndecides: Whether sleepy proceeds\ndo: Proceed\nalt: Wait\n```";
+  await assertOldestLabel(t, {
+    agents: [{ id: "rn-sleep-chat", title: "sleepy · nap · chat", status: "idle", provider: "codex", cwd: "/workspace/sleepy", updatedAt: chatTs, labels: { team: "sleepy", lane: "nap", role: "worker" } }],
+    timelineByAgent: { "rn-sleep-chat": [{ timestamp: chatTs, seqStart: 1, item: { type: "assistant_message", text: chatFence } }] },
+  }, /\(oldest ask 2[23]m\)/);
+
+  const twoAsleepRegistry = {
+    folders: [{ name: "Sleep", asleep: true }],
+    teams: [
+      ...REGISTRY.teams,
+      { id: "dozy", name: "Dozy", color: "#445566", folder: "Sleep", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "nap", name: "Nap" }] },
+    ],
+  };
+  await assertOldestLabel(t, {
+    registry: twoAsleepRegistry,
+    items: [ask("s-old", 50), { ...ask("d-new", 12), squad: "dozy" }],
+    agents: [lead("dozy")],
+    setup: async (page) => {
+      await page.getByTestId("boring-decision-pill-sleepy").click();
+      await page.getByTestId("boring-decision-squad-sleepy").waitFor({ timeout: 5_000 });
+    },
+  }, /\(oldest ask 1[23]m\)/);
 });

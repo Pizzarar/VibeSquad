@@ -1188,7 +1188,9 @@ export function CommandPaletteHost(props: {
     const recipients = paletteRecipients(props.views, props.members);
     const destination = resolvePaletteDestination(target, recipients);
     // F13: an ask is drafted in the One Chat of the object's project. Decision replies still go to the Decision Desk.
-    const projectId = target.squadId ?? props.members.find((m) => m.agent.id === bound.agentId)?.team.id ?? null;
+    // An agent in UNASSIGNED has no project page or Overlord of its own, so resolve to the fallback chat's project (e.g. hub).
+    const rawProjectId = target.squadId ?? props.members.find((m) => m.agent.id === bound.agentId)?.team.id ?? null;
+    const projectId = rawProjectId === UNASSIGNED.id ? null : rawProjectId;
     const chat = destination?.kind === "send" ? resolveRightChatTarget(props.views, projectId) : null;
     return { target, recipients, destination, chat: chat?.agent ? { agentId: chat.agent.id, label: chat.label, projectId: projectId ?? chat.view.team.id } : null };
   }, [bound, cards, decisions, props.views, props.members]);
@@ -1196,6 +1198,12 @@ export function CommandPaletteHost(props: {
   const currentDraft = (): { agentId: string; label: string; projectId: string } | null => (boundRouting?.chat && paletteFoldOn() && oneChatOnScreen() ? boundRouting.chat : null);
   const draftNow = currentDraft();
   const recipientPreview = draftNow ? `Draft to ${draftNow.label} (not sent)${q.trim() ? " · Enter to draft" : ""}` : boundRouting?.destination?.recipientName;
+
+  const openDraftProject = (projectId: string) => {
+    // Through the URL, like the Decision Desk jump: onTeam alone leaves an open lane chat (and its project's One Chat) on screen.
+    history.pushState(null, "", `${location.pathname}${serializeUrlState({ team: projectId, agent: null }, location.search)}${location.hash}`);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  };
 
   const submitAsk = async () => {
     if (!bound || pending.current || !q.trim()) return;
@@ -1208,11 +1216,7 @@ export function CommandPaletteHost(props: {
     const draft = currentDraft();
     if (route.kind === "send" && draft) {
       setMode(null);
-      draftInOneChat(draft.agentId, draftContextPrefix(bound.kind, bound.label) + route.text, () => {
-        // Through the URL, like the Decision Desk jump: onTeam alone leaves an open lane chat (and its project's One Chat) on screen.
-        history.pushState(null, "", `${location.pathname}${serializeUrlState({ team: draft.projectId, agent: null }, location.search)}${location.hash}`);
-        window.dispatchEvent(new PopStateEvent("popstate"));
-      });
+      draftInOneChat(draft.agentId, draftContextPrefix(bound.kind, bound.label) + route.text, () => openDraftProject(draft.projectId));
       return;
     }
     // Cockpit guard: with the fold on but no One Chat on screen, the cockpit grid still never sends from the palette, it only stages a draft.
@@ -1226,6 +1230,9 @@ export function CommandPaletteHost(props: {
         return;
       }
       prefillOverlordChat(chat.agentId, draftContextPrefix(bound.kind, bound.label) + route.text);
+      if (parseUrlState(location.search).team?.toLowerCase() !== chat.projectId.toLowerCase()) {
+        openDraftProject(chat.projectId);
+      }
       setQ("");
       setFeedback({ text: `Added to the ${chat.label} chat draft. Nothing was sent.` });
       return;
