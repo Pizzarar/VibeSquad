@@ -993,3 +993,126 @@ test("One Decide: gone notice stays hidden while data is loading and appears onc
     assert.equal(await page.getByTestId("decide-ask-gone-notice").isVisible(), true, "gone notice appears once loaded data shows the ask is missing");
   });
 });
+
+test("One Decide: unlogged Overlord and hub-fallback vs:decision offers appear on Decide opened directly with equal counts", { skip, timeout: 120_000 }, async t => {
+  const hubOverlord = {
+    id: "rn-hub-overlord-7",
+    title: "Overlord",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/vibesquad",
+    labels: { team: "vibesquad", lane: "hub", role: "lead" },
+  };
+  const alphaOverlord = {
+    id: "rn-alpha-overlord-7",
+    title: "Overlord",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/alpha",
+    labels: { team: "alpha", lane: "hub", role: "lead" },
+  };
+  const registry = {
+    teams: [
+      { id: "vibesquad", name: "VibeSquad", color: "#8b5cf6", lanes: [{ id: "hub", name: "Hub", hub: true }] },
+      { id: "alpha", name: "Alpha", color: "#22c55e", lanes: [{ id: "hub", name: "Hub", hub: true }] },
+      // beta has no Overlord of its own, so its right-stack chat falls back to the hub Overlord.
+      { id: "beta", name: "Beta", color: "#f59e0b", lanes: [{ id: "work", name: "Work" }] },
+    ],
+    folders: [],
+  };
+  const timelines = {
+    [alphaOverlord.id]: [{
+      item: {
+        type: "assistant_message",
+        text: "```vs:decision\nsummary: Alpha Overlord unlogged offer?\ndecides: Whether Alpha ships now\ndo: Ship Alpha\nalt: Hold Alpha\n```",
+      },
+      timestamp: "2026-12-22T20:10:00.000Z",
+      seqStart: 1,
+    }],
+    [hubOverlord.id]: [{
+      item: {
+        type: "assistant_message",
+        text: "```vs:decision\nsummary: Hub fallback offer for Beta?\ndecides: Whether Beta takes the hub plan\ndo: Use hub plan\nalt: Keep local plan\n```",
+      },
+      timestamp: "2026-12-22T20:20:00.000Z",
+      seqStart: 1,
+    }],
+  };
+  const parseNum = (text, re) => {
+    const m = text.match(re);
+    assert.ok(m, `expected number matching ${re} in ${JSON.stringify(text)}`);
+    return Number(m[1]);
+  };
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.firstRunDone", "1");
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([hubOverlord, alphaOverlord])} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [ask("d1", "beta", { ask: "Beta logged decision" })] } })],
+        [/\/runner\/agents\/([^/]+)\/timeline\?/, route => {
+          const match = new URL(route.request().url()).pathname.match(/\/runner\/agents\/([^/]+)\/timeline/);
+          const id = match ? decodeURIComponent(match[1]) : "";
+          return route.fulfill({ json: { entries: timelines[id] ?? [], hasOlder: false } });
+        }],
+      ],
+      url: baseUrl + "/?riff=1&calm=1&team=beta&view=decisions",
+    });
+
+    await page.getByTestId("shell-v2-frame").waitFor();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    const chatAsks = page.getByTestId("decide-chat-asks");
+    await chatAsks.getByText("Alpha Overlord unlogged offer?").waitFor({ timeout: 10_000 });
+    await chatAsks.getByText("Hub fallback offer for Beta?").waitFor({ timeout: 10_000 });
+    await page.locator('[data-ask-id="d1"]').waitFor({ timeout: 10_000 });
+
+    const headerText = await page.getByTestId("shell-v2-decide-open").innerText();
+    const navText = await page.getByTestId("boring-decisions-nav-count").innerText();
+    const railText = await page.getByTestId("shell-v2-rail-decide").innerText();
+    const headingText = await page.getByTestId("one-decide-count").innerText();
+
+    const headerCount = parseNum(headerText, /(\d+)/);
+    const navCount = parseNum(navText, /(\d+)/);
+    const railCount = parseNum(railText, /(\d+)/);
+    const headingCount = parseNum(headingText, /^(\d+)\s+asks?\s+need/);
+
+    // Count all visible cards plus any cards tucked inside Deferred.
+    const asksShown = await page.evaluate(() => {
+      const ids = new Set();
+      document.querySelectorAll("[data-ask-id]").forEach((el) => {
+        const id = el.getAttribute("data-ask-id");
+        if (id) ids.add(id);
+      });
+      return ids.size;
+    });
+
+    assert.equal(await chatAsks.locator("[data-ask-id]").count(), 2, "both unlogged Overlord offers render as cards");
+    assert.equal(asksShown, 3, "2 unlogged offers + 1 logged decision shown");
+    assert.equal(headerCount, asksShown, `header badge (${headerText}) should equal asks shown (${asksShown})`);
+    assert.equal(navCount, asksShown, `top nav badge (${navText}) should equal asks shown (${asksShown})`);
+    assert.equal(railCount, asksShown, `rail badge (${railText}) should equal asks shown (${asksShown})`);
+    assert.equal(headingCount, asksShown, `page heading (${headingText}) should equal asks shown (${asksShown})`);
+  });
+});
