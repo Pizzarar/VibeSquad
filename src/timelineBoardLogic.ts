@@ -35,6 +35,8 @@ export type BoardItem = {
   reason?: string;
   /** Blocked only: the machine reason code (e.g. PROMISE_UNAUTHORIZED) when the scheduler recorded one (idea-3420). */
   reasonCode?: string;
+  /** Blocked work only: the unit stopped with a needs-owner record but is not held, so there is nothing to answer (waitsOn stays "other"). */
+  stopped?: true;
   /** Blocked only: the original text when `reason` is a plain-language summary of a raw error. */
   rawReason?: string;
   reasonRecorded?: boolean;
@@ -271,7 +273,8 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
       const parsed = reasonOf(text);
       const coded = parsed.reasonRecorded && !parsed.rawReason ? codeReason(text) : {};
       items.push({ ...base, key: slot.key, bucket: "blocked", source: "work", ...parsed, ...coded,
-        waitsOn: slotState === "held" || (rec?.waitsOwner ?? false) ? "owner" : "other" });
+        // Only held work waits on the owner. A stopped row whose record says needs-owner (PROMISE_UNAUTHORIZED) has nothing to answer.
+        waitsOn: slotState === "held" ? "owner" : "other", ...(slotState !== "held" && rec?.waitsOwner ? { stopped: true } : {}) });
     } else if (w.workId.startsWith("promise:")) {
       coming.push({ ...base, key: slot.key, bucket: "coming", source: "promise", rank: comingRank.promise });
     } else {

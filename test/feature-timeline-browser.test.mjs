@@ -26,14 +26,14 @@ const WORK = [
 const LANE_NEXT = { "vibesquad/desk": [{ id: "unit-a", goal: "Coming tile list", status: "todo" }, { id: "unit-b", goal: "Ideas footer polish", state: "ready" }] };
 const PROPOSALS = [{ id: "prop-1", teamId: "vibesquad", title: "Lane-free detail pane", status: "pending", createdAt: new Date(NOW - 3600_000).toISOString() }];
 
-async function visit(t, { link = "connected", sched = "up", width = 1440, height = 900, theme = "light", init = "", shot = "", coming = true, promises = [], work = [], find = [] }, body) {
+async function visit(t, { link = "connected", sched = "up", width = 1440, height = 900, theme = "light", init = "", shot = "", coming = true, promises = [], work = [], find = [], agents = [] }, body) {
   const events = link === "none" ? [] : [{ kind: link }];
   const status = { projects: { vibesquad: { waveNumber: 1 } }, work: [...WORK, ...work], laneNext: coming ? LANE_NEXT : {}, promises };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: theme },
       initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");${init}
-        window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); ${JSON.stringify(events)}.forEach(e => this.onmessage({data:JSON.stringify(e)})); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(AGENTS)}})});},0);} close(){} };`,
+        window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); ${JSON.stringify(events)}.forEach(e => this.onmessage({data:JSON.stringify(e)})); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify([...AGENTS, ...agents])}})});},0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", r => r.fulfill({ json: { teams, folders: [] } })],
         [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
@@ -279,5 +279,80 @@ test("keyboard and focus: tiles by arrows/Home/End, Quiet by Space, detail opens
     await dismiss.focus(); await page.keyboard.press("Enter");
     await page.waitForTimeout(200);
     assert.ok(await page.evaluate(() => !!document.activeElement?.closest('[data-testid="feature-timeline"]')), "focus stays in the Timeline after Dismiss");
+  });
+});
+
+// Round 2 (Desk174 M1/M2, desk175 Major 1 + minors).
+const MIXED = [
+  { ...base, id: "rn-mix-run", title: "Bug2 · shared run", status: "running", labels: lab("bug", "worker", { feature: "Shared feature" }) },
+  { ...base, id: "rn-mix-err", title: "Bug3 · shared err", status: "error", lastError: "Mixed agent crashed", labels: lab("bug", "worker", { feature: "Shared feature", job: "shared-err" }) },
+  { ...base, id: "rn-twin-1", title: "Bug4 · twin one", status: "error", lastError: "Twin one failed", labels: lab("bug", "worker", { feature: "Twin errors" }) },
+  { ...base, id: "rn-twin-2", title: "Bug5 · twin two", status: "error", lastError: "Twin two failed", labels: lab("bug", "worker", { feature: "Twin errors" }) },
+];
+
+test("M1/M2: a running row shows its errored agent with its own Dismiss; two errors in one row go one at a time", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { agents: MIXED }, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    const mixed = fx.locator(".fx-row", { has: page.locator(".fx-name", { hasText: /^Shared feature$/ }) });
+    assert.equal(await mixed.getAttribute("data-st"), "run", "a running agent keeps the row running");
+    const line = mixed.getByTestId("fx-agent-error");
+    assert.equal(await line.count(), 1, "the errored agent shows on the running row");
+    assert.match(await line.innerText(), /Shared err stopped with an error: Mixed agent crashed/);
+    assert.equal(await line.getByTestId("fx-open-agent").count(), 1);
+    await line.getByTestId("fx-dismiss").click();
+    await page.waitForTimeout(300);
+    assert.equal(await mixed.count(), 1, "the row stays: its running agent is still there");
+    assert.equal(await mixed.getByTestId("fx-agent-error").count(), 0);
+    const twin = fx.locator(".fx-row", { has: page.locator(".fx-name", { hasText: /^Twin errors$/ }) });
+    assert.equal(await twin.getByTestId("fx-dismiss").count(), 2, "one Dismiss per errored agent");
+    await twin.getByTestId("fx-dismiss").first().click();
+    await page.waitForTimeout(300);
+    assert.equal(await twin.count(), 1, "the other error keeps the row");
+    assert.match(await twin.getByTestId("fx-agent-error").innerText(), /Twin two failed/);
+    assert.ok(await page.evaluate(() => !!document.activeElement?.closest(".fx-row")), "focus stays on the row");
+    await twin.getByTestId("fx-dismiss").click();
+    await page.waitForTimeout(300);
+    assert.equal(await twin.count(), 0, "nothing left to show: the row goes");
+  });
+});
+
+test("Major 1: Esc with a row detail open closes the detail and refocuses its row; the next Esc closes the station as before", { skip, timeout: 90_000 }, async t => {
+  await visit(t, {}, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    const name = fx.locator(".fx-row .fx-name").first();
+    const key = await name.evaluate(el => el.closest(".fx-row").getAttribute("data-feature"));
+    await name.focus(); await page.keyboard.press("Enter");
+    await fx.getByTestId("fx-detail").waitFor();
+    // Esc from inside the detail too: focus a detail button first.
+    await fx.getByTestId("fx-detail").getByRole("button", { name: "Ask about this" }).focus();
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+    assert.equal(await fx.getByTestId("fx-detail").count(), 0, "Esc closes the detail");
+    assert.equal(await page.getByTestId("feature-timeline").count(), 1, "the Timeline stays open");
+    assert.equal(await page.evaluate(() => document.activeElement?.closest(".fx-row")?.getAttribute("data-feature")), key, "focus back on its row");
+    // Esc from the row name with the detail open.
+    await page.keyboard.press("Enter");
+    await fx.getByTestId("fx-detail").waitFor();
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+    assert.equal(await fx.getByTestId("fx-detail").count(), 0);
+    assert.equal(await page.getByTestId("feature-timeline").count(), 1);
+    // No detail open: Esc is the station strip's again (it leaves the Timeline station).
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector('[data-testid="feature-timeline"]'), null, { timeout: 5000 });
+  });
+});
+
+test("minors: Needs-you caption visible, Done reads 'not tracked' (not a dash), no 'Next up' on Coming rows, Quiet header only", { skip, timeout: 90_000 }, async t => {
+  await visit(t, {}, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    assert.match(await fx.getByTestId("fx-needs-caption").innerText(), /^Features only\. .*Needs you/);
+    assert.equal((await fx.getByTestId("fx-tile-done").locator("b").innerText()).trim(), "not tracked");
+    const text = await fx.getByTestId("fx-list").innerText();
+    assert.doesNotMatch(text, /Everything else/i);
+    const quiet = fx.getByTestId("fx-quiet").locator("> button");
+    if (await quiet.count()) { await quiet.click(); assert.equal(await fx.locator(".fx-qsum").count(), 0, "no stray summary line"); }
+    await fx.getByTestId("fx-tile-coming").click();
+    for (const row of await fx.getByTestId("fx-coming-row").allInnerTexts()) assert.doesNotMatch(row, /next up/i, row);
   });
 });
