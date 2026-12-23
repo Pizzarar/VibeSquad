@@ -158,14 +158,15 @@ test("phone Needs you matches desktop and Try retries into an empty state", { sk
       await panel.locator(`[data-row-type="${kind}"]`).getByText(ask, { exact: true }).waitFor();
     }
     // One Decide: phone Needs you opens the same One Decide page with the full awake portfolio total and rows.
+    const askRows = panel.locator('[data-row-type]:not([data-row-type="waiting-in-chat"]):not([data-row-type="blocked"])');
     const vsPill = page.getByTestId("boring-decision-pill-vibesquad");
     await vsPill.waitFor();
-    assert.equal(await panel.locator("[data-row-type]").count(), Number(count), "All shows every row matching the Decide count");
+    assert.equal(await askRows.count(), Number(count), "All shows every row matching the Decide count");
     // Toggling the Vibesquad pill off hides its 5 rows; clicking All restores all rows.
     await vsPill.click();
-    assert.equal(await panel.locator("[data-row-type]").count(), Number(count) - 5, "toggling vibesquad pill off hides its 5 demo rows");
+    assert.equal(await askRows.count(), Number(count) - 5, "toggling vibesquad pill off hides its 5 demo rows");
     await page.getByTestId("boring-decision-preset-all").click();
-    assert.equal(await panel.locator("[data-row-type]").count(), Number(count), "All restores every row matching the Decide count");
+    assert.equal(await askRows.count(), Number(count), "All restores every row matching the Decide count");
     await phone.getByRole("tab", { name: "Try", exact: true }).click();
     await phone.getByText("Playable results are unavailable.", { exact: false }).waitFor();
     digestFails = false;
@@ -180,7 +181,7 @@ test("phone Needs you matches desktop and Try retries into an empty state", { sk
     await decide.click();
     // One Decide: with no open logged decisions or chat asks, demo stopped/errored agents are not counted.
     await page.getByTestId("one-decide-count").waitFor();
-    assert.equal(await panel.locator("[data-row-type]").count(), 0);
+    assert.equal(await askRows.count(), 0);
     assert.match(await page.getByTestId("one-decide-count").innerText(), /^0 asks need you$/);
     assert.equal(await decide.locator(".shell-v2-decide-count").count(), 0);
   });
@@ -220,10 +221,11 @@ test("phone Needs you badge counts open asks and project pill counts asks plus w
     await panel.locator('[data-row-type="yesno"]').getByText(decisions[1].ask, { exact: true }).waitFor();
     const proposals = panel.getByTestId("boring-proposals-waiting-row");
     await proposals.getByText(pending.proposal.title, { exact: true }).waitFor();
-    // One Decide: Decide badge counts open asks (2 decisions), not waiting proposals (1); waiting proposals appear in their own section on Decide and are included in the project pill (3).
-    const rendered = await panel.locator("[data-row-type]").or(proposals).count();
+    // One Decide R2: badge and project pill share one unified count (2 decisions + 1 waiting proposal = 3); Waiting in chat/Blocked work stay outside.
+    const askRows = panel.locator('[data-row-type]:not([data-row-type="waiting-in-chat"]):not([data-row-type="blocked"])');
+    const rendered = await askRows.or(proposals).count();
     assert.equal(rendered, 3);
-    assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), "2");
+    assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), "3");
     assert.equal(await panel.getByTestId("boring-decision-pill-vibesquad").locator(".boring-decision-pill-count").innerText(), "3");
   });
 });
