@@ -189,7 +189,7 @@ function ideaTitle(card: InboxCard): string {
 }
 
 function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
-  const { timeline, rows: tMap, finishedRows, todayStartEtMs } = timing;
+  const { timeline, rows: tMap, finishedRows, landedTodayRows, todayStartEtMs } = timing;
   const out: GanttRow[] = [];
   const seen = new Set<string>();
 
@@ -246,7 +246,7 @@ function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
   };
 
   // 1. Finished rows with owner-readable names (recent / today first).
-  const sortedFinished = [...finishedRows].sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0));
+  const sortedFinished = [...finishedRows, ...landedTodayRows].sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0));
   for (const fr of sortedFinished) {
     if (seen.has(fr.key)) continue;
     seen.add(fr.key);
@@ -652,9 +652,10 @@ export function FeatureGantt({
       frozen: allRows.filter(r => r.category === "frozen").length,
       waiting: allRows.filter(r => r.category === "waiting" && !r.isIdle).length,
       planned: allRows.filter(r => r.category === "planned").length,
-      finished: timing.finishedToday,
+      // Count the rows the owner can see, so "finished today" never promises more than the list shows.
+      finished: allRows.filter(r => r.category === "finished" && r.endedAt !== null && r.endedAt >= timing.todayStartEtMs && r.endedAt <= now).length,
     };
-  }, [known, allRows, timing.finishedToday]);
+  }, [known, allRows, timing.todayStartEtMs, now]);
 
   const hasFutureEstimate = useMemo(() => allRows.some(r =>
     r.estimate.bucket === "under an hour" || r.estimate.bucket === "tonight" || r.estimate.bucket === "this week",

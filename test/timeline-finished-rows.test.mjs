@@ -33,3 +33,30 @@ test("same-named finished features without a recorded link, or with different la
   const other = { ...work, publish: { ...work.publish, sha: "fff9999" } };
   assert.equal(build({ work: [other], promises: [promise], units: [unit] }).finishedRows.length, 2);
 });
+
+test("features landed today that only history knows get one row each", () => {
+  const land = (unit, feature, minsAgo, sha) => ({ unit, workId: null, feature, writerStartAt: end - 3_600_000, lastEventAt: end - minsAgo * 60_000, landedAt: end - minsAgo * 60_000, landedSha: sha });
+  const t = build({ units: [
+    land("search-a", "Search as the front page", 50, "aaa1111"),
+    land("search-b", "Search as front page", 10, "bbb2222"), // same feature, reworded
+    land("wire-r2", "Wireframe", 5, "ccc3333"),
+    land("wire-r2", "Wireframe: mock and build", 40, "ddd4444"), // same unit landed twice
+    land("hub-x", "VibeSquad", 3, "eee5555"), // the project is not a feature
+    land("no-name", null, 2, "fff6666"),
+    land("old-one", "Landed yesterday", 60 * 30, "abc7777"),
+  ] });
+  assert.deepEqual(t.landedTodayRows.map(r => r.name).sort(), ["Search as front page", "Wireframe"]);
+  const row = t.landedTodayRows.find(r => r.name === "Wireframe");
+  assert.equal(row.endedAt, end - 5 * 60_000);
+  assert.equal(t.rows[row.key].startedAt, end - 3_600_000);
+});
+
+test("a feature that landed a part today and is still being built stays one moving row", () => {
+  const worker = { agent: { id: "w1", status: "running", title: null, createdAt: iso(end), updatedAt: iso(now), labels: { feature: "Search page" }, cwd: "/x" }, kind: "worker", agentType: "implement", attention: null };
+  const t = buildFeatureTimelineTiming({
+    status: { projects: {}, work: [], promises: [] }, projectId: "vibesquad", pending: [], now,
+    views: [{ team: views[0].team, lanes: [{ lane: views[0].team.lanes[0], members: [worker] }] }],
+    history: { generatedAt: now, units: [{ unit: "search-a", feature: "Search page", writerStartAt: end - 1000, lastEventAt: end, landedAt: end, landedSha: "aaa1111" }] },
+  });
+  assert.deepEqual([t.timeline.shown.map(r => r.name), t.landedTodayRows.length], [["Search page"], 0]);
+});
