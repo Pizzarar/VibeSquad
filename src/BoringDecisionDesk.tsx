@@ -2519,6 +2519,10 @@ export function BoringDecisionDesk({
   const [flashSquadId, setFlashSquadId] = useState<string | null>(null);
   const flashSquadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [stoppedOpen, setStoppedOpen] = useState(false);
+  const [waitingAllOpen, setWaitingAllOpen] = useState(false);
+  const [blockedAllOpen, setBlockedAllOpen] = useState(false);
+  const WAITING_IN_CHAT_VISIBLE = 5;
+  const BLOCKED_WORK_VISIBLE = 5;
   const visibleWaitingInChat = useMemo(
     () => waitingInChat.filter((r) => visibleIds.has(r.teamId.toLowerCase()) || decideTarget.askId === `attention:${r.item.id}`),
     [waitingInChat, visibleIds, decideTarget.askId],
@@ -2642,6 +2646,9 @@ export function BoringDecisionDesk({
         const proj = matchedRow.teamId.toLowerCase();
         if (!visibleIds.has(proj)) {
           updateOverrides({ ...overrides, [proj]: true });
+        } else {
+          const idx = visibleWaitingInChat.findIndex((r) => `attention:${r.item.id}` === askId);
+          if (idx >= WAITING_IN_CHAT_VISIBLE && !waitingAllOpen) setWaitingAllOpen(true);
         }
         return;
       }
@@ -2659,11 +2666,16 @@ export function BoringDecisionDesk({
       }
       if (proposalStatus === "loading") return;
     }
-    if (blockedWork.some((b) => b.id === askId) || (askId.startsWith("blocked:") && blockedWorkUnknown)) return;
+    const blockedIdx = blockedWork.findIndex((b) => b.id === askId);
+    if (blockedIdx >= 0) {
+      if (blockedIdx >= BLOCKED_WORK_VISIBLE && !blockedAllOpen) setBlockedAllOpen(true);
+      return;
+    }
+    if (askId.startsWith("blocked:") && blockedWorkUnknown) return;
     if (!store.loaded || store.error || !allChatsLoaded || anyChatError) return;
     setTargetedAskId(null);
     setAskGoneNotice(true);
-  }, [isOneDecide, decideTarget.askId, decideTarget.seq, store.loaded, store.error, store.items, chatAsks, waitingInChat, stoppedAgents, stoppedOpen, proposalStatus, blockedWork, blockedWorkUnknown, visibleIds, pills.all, overrides, updateOverrides, deferredOpen, allChatsLoaded, anyChatError]);
+  }, [isOneDecide, decideTarget.askId, decideTarget.seq, store.loaded, store.error, store.items, chatAsks, waitingInChat, visibleWaitingInChat, waitingAllOpen, stoppedAgents, stoppedOpen, proposalStatus, blockedWork, blockedAllOpen, blockedWorkUnknown, visibleIds, pills.all, overrides, updateOverrides, deferredOpen, allChatsLoaded, anyChatError]);
 
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
@@ -3694,7 +3706,7 @@ export function BoringDecisionDesk({
             Not counted above · answer in that worker&apos;s chat.
           </p>
           <div className="boring-decision-offscreen-list">
-            {visibleWaitingInChat.map((row) => {
+            {(waitingAllOpen ? visibleWaitingInChat : visibleWaitingInChat.slice(0, WAITING_IN_CHAT_VISIBLE)).map((row) => {
               const askId = `attention:${row.item.id}`;
               return (
                 <div key={askId} id={`${DECISION_CARD_ID_PREFIX}${askId}`} tabIndex={-1}
@@ -3721,6 +3733,17 @@ export function BoringDecisionDesk({
               );
             })}
           </div>
+          {visibleWaitingInChat.length > WAITING_IN_CHAT_VISIBLE && (
+            <button
+              type="button"
+              className="boring-idle-toggle"
+              data-testid="decide-waiting-in-chat-more"
+              aria-expanded={waitingAllOpen}
+              onClick={() => setWaitingAllOpen((v) => !v)}
+            >
+              {waitingAllOpen ? "Show fewer" : `Show ${visibleWaitingInChat.length - WAITING_IN_CHAT_VISIBLE} more`}
+            </button>
+          )}
         </section>
       )}
 
@@ -3737,26 +3760,39 @@ export function BoringDecisionDesk({
             Nothing to answer here — waiting on work or a lane to unblock.
           </p>
           {blockedWork.length > 0 ? (
-            <div className="boring-decision-offscreen-list">
-              {blockedWork.map((need) => (
-                <div key={need.id} id={`${DECISION_CARD_ID_PREFIX}${need.id}`} tabIndex={-1}
-                  className={`boring-decision-offscreen-row is-neutral${targetedAskId === need.id ? " is-flash" : ""}`}
-                  data-ask-id={need.id} data-need-id={need.id} data-targeted={targetedAskId === need.id || undefined}
-                  data-testid={`decide-blocked-${need.id}`} data-row-type="blocked">
-                  <div className="boring-decision-offscreen-main">
-                    <div className="boring-decision-card-meta">
-                      <span className="boring-decision-offscreen-squad">{need.projectName || "Blocked"}</span>
-                      <span className="boring-decision-lane-pill">{need.laneName}</span>
+            <>
+              <div className="boring-decision-offscreen-list">
+                {(blockedAllOpen ? blockedWork : blockedWork.slice(0, BLOCKED_WORK_VISIBLE)).map((need) => (
+                  <div key={need.id} id={`${DECISION_CARD_ID_PREFIX}${need.id}`} tabIndex={-1}
+                    className={`boring-decision-offscreen-row is-neutral${targetedAskId === need.id ? " is-flash" : ""}`}
+                    data-ask-id={need.id} data-need-id={need.id} data-targeted={targetedAskId === need.id || undefined}
+                    data-testid={`decide-blocked-${need.id}`} data-row-type="blocked">
+                    <div className="boring-decision-offscreen-main">
+                      <div className="boring-decision-card-meta">
+                        <span className="boring-decision-offscreen-squad">{need.projectName || "Blocked"}</span>
+                        <span className="boring-decision-lane-pill">{need.laneName}</span>
+                      </div>
+                      <div className="boring-decision-ask">{need.title}</div>
+                      {need.reason && <div className="boring-decision-decides">{need.reason}</div>}
                     </div>
-                    <div className="boring-decision-ask">{need.title}</div>
-                    {need.reason && <div className="boring-decision-decides">{need.reason}</div>}
+                    <div className="boring-decision-offscreen-actions">
+                      <button type="button" className="boring-decision-choice" onClick={() => onOpenLane?.(need.laneId, need.projectId)}>Open lane</button>
+                    </div>
                   </div>
-                  <div className="boring-decision-offscreen-actions">
-                    <button type="button" className="boring-decision-choice" onClick={() => onOpenLane?.(need.laneId, need.projectId)}>Open lane</button>
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+              {blockedWork.length > BLOCKED_WORK_VISIBLE && (
+                <button
+                  type="button"
+                  className="boring-idle-toggle"
+                  data-testid="decide-blocked-work-more"
+                  aria-expanded={blockedAllOpen}
+                  onClick={() => setBlockedAllOpen((v) => !v)}
+                >
+                  {blockedAllOpen ? "Show fewer" : `Show ${blockedWork.length - BLOCKED_WORK_VISIBLE} more`}
+                </button>
+              )}
+            </>
           ) : (
             <div className="boring-decision-empty" data-testid="decide-blocked-work-unknown">
               Status unknown: cannot tell what work is blocked.

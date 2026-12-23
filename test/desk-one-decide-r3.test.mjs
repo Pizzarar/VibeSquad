@@ -238,3 +238,59 @@ test("F3: clicking asleep pill removes not-shown banner, explains awake heading 
     assert.equal(await page.getByTestId("boring-decision-squad-sleepy").count(), 0, "Hide asleep hides the asleep group again");
   });
 });
+
+test("F4: Waiting in chat and Blocked work cap at 5 rows with Show N more, and Build jump expands hidden row", { skip, timeout: 120_000 }, async (t) => {
+  const now = Date.now();
+  const agents = [
+    lead("alpha"),
+    ...Array.from({ length: 8 }, (_, i) => worker(`rn-w${i}`, "alpha", "main", `Worker wait ${i}`, {
+      title: `Main · wait ${i}`,
+      updatedAt: new Date(now - (10 - i) * 60_000).toISOString(),
+    })),
+  ];
+  const work = Array.from({ length: 8 }, (_, i) => ({
+    workId: `w-blk-${i}`,
+    project: "alpha",
+    lane: "main",
+    wave: 1,
+    state: "blocked",
+    nextAction: `Blocked item ${i}`,
+    promiseRef: `proposal:pb-${i}`,
+  }));
+
+  await openMockPage(t, { items: [ask("a1", "alpha")], agents, work, path: "/?riff=1&calm=1&team=alpha&view=decisions" }, async (page) => {
+    await page.getByTestId("decide-waiting-in-chat").waitFor({ timeout: 10_000 });
+    assert.equal(await page.getByTestId("decide-waiting-in-chat-count").innerText(), "8");
+    assert.equal(await page.locator('[data-row-type="waiting-in-chat"]').count(), 5);
+    assert.match(await page.getByTestId("decide-waiting-in-chat-more").innerText(), /Show 3 more/);
+
+    assert.equal(await page.getByTestId("decide-blocked-work-count").innerText(), "8");
+    assert.equal(await page.locator('[data-row-type="blocked"]').count(), 5);
+    assert.match(await page.getByTestId("decide-blocked-work-more").innerText(), /Show 3 more/);
+
+    await page.getByTestId("decide-waiting-in-chat-more").click();
+    assert.equal(await page.locator('[data-row-type="waiting-in-chat"]').count(), 8);
+    await page.getByTestId("decide-blocked-work-more").click();
+    assert.equal(await page.locator('[data-row-type="blocked"]').count(), 8);
+  });
+
+  // Build jump to hidden Waiting row (#7 -> newest) auto-expands the list.
+  await openMockPage(t, { items: [ask("a1", "alpha")], agents, work, path: "/?riff=1&calm=1&team=alpha" }, async (page) => {
+    const workerTile = page.getByTestId("shell-v2-build-node-gated").filter({ hasText: "Worker wait 7" }).locator("button");
+    await workerTile.waitFor({ timeout: 10_000 });
+    await workerTile.click();
+    const row = page.getByTestId("decide-waiting-in-chat-rn-w7");
+    await row.waitFor({ timeout: 10_000 });
+    assert.equal(await row.getAttribute("data-targeted"), "true", "hidden waiting row is expanded and targeted");
+  });
+
+  // Build jump to hidden Blocked row (#7) auto-expands the list.
+  await openMockPage(t, { items: [ask("a1", "alpha")], agents, work, path: "/?riff=1&calm=1&team=alpha" }, async (page) => {
+    const blkTile = page.getByTestId("shell-v2-build-node-gated").filter({ hasText: "Blocked item 7" }).locator("button");
+    await blkTile.waitFor({ timeout: 10_000 });
+    await blkTile.click();
+    const row = page.getByTestId("decide-blocked-blocked:w-blk-7");
+    await row.waitFor({ timeout: 10_000 });
+    assert.equal(await row.getAttribute("data-targeted"), "true", "hidden blocked row is expanded and targeted");
+  });
+});
