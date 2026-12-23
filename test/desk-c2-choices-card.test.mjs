@@ -32,17 +32,25 @@ stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => 
 stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null;");
 stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};");
 stub("chatContext.mjs", "export const openContextAnswer = () => {};");
-stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null;");
+stub("contextChipLogic.mjs", "export const encodeChatTransfer = (s) => s; export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null;");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
-stub("attentionItems.mjs", `export const formatAge = () => "1m"; export const isCountedAttention = () => true; export const withoutChatDecisionMirrors = (rows) => rows;`);
+stub("attentionItems.mjs", `export const formatAge = () => "1m"; export const isCountedAttention = () => true; export const matchesChatDecision = () => false; export const withoutChatDecisionMirrors = (rows) => rows;`);
 stub("shellV2RightStackLogic.mjs", "export const rightStackDecisions = () => [];");
-stub("etTime.mjs", "export const etDateTime = () => '';");
+stub("etTime.mjs", "export const etClock = () => ''; export const etDateTime = () => '';");
 writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = () => false; export const isTeamAsleep = (t, cfg) => Boolean((cfg.folders || []).find((f) => f.name === t.folder)?.asleep); export const refreshTeams = async () => true;`);
 writeFileSync(join(dir, "boringLocation.mjs"), transformSync("boringLocation.ts", readFileSync(join(ROOT, "src", "boringLocation.ts"), "utf8"), { lang: "ts" }).code.replace("./teams.ts", "./teams.mjs"));
 stub("pins.mjs", `export const isHubPin = () => false; export const pinsForSquad = () => ({ pinned: [], done: [] }); export const isLive = () => false; export const liveBuddyId = () => null; export const quickBugsChipState = () => ({ pin: null, leadRunning: false, needsYou: 0 });`);
 stub("skyZonesLogic.mjs", "export const skyZonesFor = (v) => v.zones;");
 stub("ui.mjs", `export const cleanTitle = (t) => String(t ?? "").trim();`);
+stub("decideLink.mjs", `export const OPEN_DECIDE_EVENT = "vs:open-decide"; export const SHOW_DECIDE_EVENT = "vs:show-decide"; export const requestDecideHeadingFocus = () => {}; export const consumeDecideHeadingFocus = () => false; export const consumePendingDecideOpen = () => false; export const openDecideAt = () => {}; export const clearDecideTarget = () => {}; export const useDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 });`);
+stub("decideCounts.mjs", `export const computeDecideCounts = () => ({ total: 0, byProject: new Map(), asleepCount: 0, asleepOldestTs: null, awakeDecisions: [], asleepDecisions: [] });`);
+stub("BoringInbox.mjs", `export const BoringInbox = () => null; export const InboxChatDecisions = () => null; export const needsYouReason = () => ""; export const needsYouRows = () => []; export const openNeedsYouRow = () => {};`);
+stub("DecisionCard.mjs", ``);
+stub("pinActions.mjs", `export const dismissDecision = () => {}; export const dismissedVersion = () => 0; export const isDecisionDismissed = () => false; export const subscribeDismissed = () => () => {};`);
+stub("paseo.mjs", `export const clearNeedsYou = async () => {}; export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => {};`);
+stub("userName.mjs", `export const getDeviceRole = () => "owner"; export const getLocalReadOnly = () => false;`);
+stub("token-flag-text.mjs", `export const ownerNeedsYouOf = () => false;`);
 writeFileSync(join(dir, "boringFolders.mjs"), transformSync("boringFolders.ts", readFileSync(join(ROOT, "src", "boringFolders.ts"), "utf8"), { lang: "ts" }).code.replace("./teams.ts", "./teams.mjs"));
 writeFileSync(join(dir, "decisionFilter.mjs"), transformSync("decisionFilter.ts", readFileSync(join(ROOT, "src", "decisionFilter.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 
@@ -54,6 +62,7 @@ const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
 const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
+  .replace(/from "\.\.\/server\/token-flag-text\.mjs"/, `from "./token-flag-text.mjs"`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
 // Shared answer state (R9) lives in its own module; the desk imports it.
 writeFileSync(join(dir, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(join(ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
