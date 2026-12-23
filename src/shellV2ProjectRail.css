@@ -469,6 +469,16 @@ html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-badge { top: -5
 html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-folder-tile { border-radius: 50%; }
 html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-plus summary,
 html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-gear { width: 40px; height: 40px; border-radius: 50%; }
+/* Anchor the cockpit skin-off Decide link badge to the link itself so it never escapes to <main>'s top-right edge. */
+html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] > a[data-testid="shell-v2-rail-decide"] {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] > a[data-testid="shell-v2-rail-decide"] > .shell-v2-rail-badge {
+  position: static;
+}
 /* The open + menu must paint above the station frame to its right. */
 html[data-vibe="boring"] .shell-v2-rail-slot:has(.shell-v2-rail-plus[open]) { position: relative; z-index: 30; }
 html[data-vibe="boring"] .shell-v2-home-rail:has(.shell-v2-rail-plus[open]) { z-index: 30; }

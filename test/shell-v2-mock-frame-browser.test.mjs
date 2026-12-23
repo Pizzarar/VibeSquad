@@ -116,6 +116,18 @@ test("B1 frame with skin OFF is unchanged (no mock ramp/vbar/Full size)", { skip
     assert.equal(borderRadius, "50%", "skin OFF cockpit rail keeps circular tiles");
     assert.equal(await page.locator(".shell-v2-rail-gear").innerText().then(s => s.trim()), "⚙", "skin OFF cockpit rail keeps gear icon");
     assert.equal(await page.getByRole("button", { name: "Minimize chat" }).count(), 1, "skin OFF keeps Minimize chat button");
+    // Regression: skin OFF cockpit Decide badge must stay anchored inside the 66px rail, never clip at viewport right edge (x~1269).
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.waitForTimeout(100);
+    const skinOffBadges = await page.evaluate(() => [...document.querySelectorAll(".shell-v2-rail-badge")].map(el => {
+      const r = el.getBoundingClientRect();
+      return { text: el.textContent?.trim(), left: Math.round(r.left), right: Math.round(r.right), vw: window.innerWidth };
+    }));
+    for (const b of skinOffBadges) {
+      assert.ok(b.left >= 0 && b.right <= 80 && b.right <= b.vw, `skin OFF rail badge "${b.text}" should stay inside left rail, got ${JSON.stringify(b)}`);
+    }
+    await page.setViewportSize({ width: 1920, height: 1040 });
+    await page.waitForTimeout(100);
     await page.screenshot({ path: join(shotsDir, "frame-skin-off-1920.png") });
   });
 });
@@ -236,6 +248,15 @@ test("B1 frame with skin ON: rail, .win/.ramp, .vbar + Full size, splitter resiz
     assert.equal(await rail.isVisible(), true, "Full size keeps 66px project rail visible");
     const fullChatW = await page.locator("#shell-v2-overlord-chat").evaluate(el => Math.round(el.getBoundingClientRect().width));
     assert.ok(fullChatW > 1700, `Full size chat should fill right of rail, got ${fullChatW}`);
+    const fullAlign = await page.evaluate(() => {
+      const tl = document.querySelector(".shell-v2-right-chat .timeline");
+      const user = tl?.querySelector(".tl-user")?.getBoundingClientRect();
+      const tool = tl?.querySelector(".shell-v2-chat-tool, .tl-tool")?.getBoundingClientRect();
+      return { userLeft: user ? Math.round(user.left) : null, toolLeft: tool ? Math.round(tool.left) : null };
+    });
+    assert.ok(fullAlign.userLeft !== null && fullAlign.toolLeft !== null && Math.abs(fullAlign.userLeft - fullAlign.toolLeft) <= 2,
+      `Full size tool rows must align with the centered 820px column, got ${JSON.stringify(fullAlign)}`);
+    await page.mouse.move(10, 10);
     await fullToggle.blur();
     await page.screenshot({ path: join(shotsDir, "frame-chat-full-dark-1920.png") });
 
@@ -296,6 +317,32 @@ test("B1 frame with skin ON: rail, .win/.ramp, .vbar + Full size, splitter resiz
     assert.equal(plainCheck.chatBorderW, "1px", "plain mode uses 1px solid border");
     assert.equal(plainCheck.tileClip, "none", "plain mode removes clip-path on rail tiles");
     await page.screenshot({ path: join(shotsDir, "frame-timeline-plain-1920.png") });
+
+    // 10. 1280x720 dark check: zero clipped rail badges, 50px top bar, 66px rail, 28px vbar
+    await page.evaluate(() => {
+      document.documentElement.removeAttribute("data-plain");
+      document.documentElement.setAttribute("data-theme", "dark");
+    });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.waitForTimeout(200);
+    const small = await page.evaluate(() => {
+      const vw = window.innerWidth;
+      const top = document.querySelector("[data-testid='shell-v2-frame']")?.getBoundingClientRect();
+      const railEl = document.querySelector(".shell-v2-project-rail")?.getBoundingClientRect();
+      const vbarEl = document.querySelector("[data-testid='shell-v2-chat-vbar']")?.getBoundingClientRect();
+      const badges = [...document.querySelectorAll(".shell-v2-rail-badge")].map(el => {
+        const r = el.getBoundingClientRect();
+        return { text: el.textContent?.trim(), left: Math.round(r.left), right: Math.round(r.right), clipped: r.left < 0 || r.right > vw };
+      });
+      return { topH: Math.round(top?.height ?? 0), railW: Math.round(railEl?.width ?? 0), vbarH: Math.round(vbarEl?.height ?? 0), badges };
+    });
+    assert.equal(small.topH, 50, "1280x720 top bar should be 50px");
+    assert.equal(small.railW, 66, "1280x720 rail should be 66px");
+    assert.equal(small.vbarH, 28, "1280x720 chat vbar should be 28px");
+    for (const b of small.badges) {
+      assert.equal(b.clipped, false, `1280x720 rail badge "${b.text}" must not clip: ${JSON.stringify(b)}`);
+    }
+    await page.screenshot({ path: join(shotsDir, "frame-timeline-dark-1280.png") });
 
     assert.equal(webFontRequests.length, 0, `no web font requests allowed, got: ${webFontRequests.join(", ")}`);
   });
