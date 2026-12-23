@@ -145,3 +145,29 @@ test("POST /agents/:id/input to a parked worker whose tree was swept answers 410
   assert.equal(body.error, `worktree removed: ${wt}`);
   assert.deepEqual(starts, []);
 });
+
+test("backend: a wake refused 409 WORKTREE_CLEANUP_BUSY is retried (input and resume); 410 and other 409s are not", async () => {
+  const { RunnerBackend } = await import("../server/backend/runner-backend.mjs");
+  const busy = () => Object.assign(new Error(WORKTREE_CLEANUP_BUSY), { status: 409 });
+  const calls = [];
+  let answers = [];
+  const client = { async request(method, p) { calls.push(p); const a = answers.shift(); if (a instanceof Error) throw a; return typeof a === "function" ? a() : a; } };
+  const backend = new RunnerBackend({ client, buildPrefix: async () => "" });
+  answers = [busy(), busy(), { ok: true, queued: false }];
+  assert.deepEqual(await backend.sendAgentPrompt("rn-aaaaaaaaaaaa", "hi"), { ok: true, queued: false });
+  assert.equal(calls.filter((p) => p.endsWith("/input")).length, 3);
+  calls.length = 0;
+  answers = [Object.assign(new Error("worktree removed: /x"), { status: 410 })];
+  await assert.rejects(() => backend.sendAgentPrompt("rn-aaaaaaaaaaaa", "hi"), (err) => err.status === 410);
+  assert.equal(calls.length, 1, "410 is final");
+  calls.length = 0;
+  const closed = { agent: { id: "rn-aaaaaaaaaaaa", status: "closed", archivedAt: null } };
+  backend.fetchAgent = async () => closed;
+  answers = [busy(), { ok: true }];
+  await backend.refreshAgent("rn-aaaaaaaaaaaa");
+  assert.equal(calls.filter((p) => p.endsWith("/resume")).length, 2, "resume retried once past the busy lock");
+  calls.length = 0;
+  answers = [Object.assign(new Error("agent cannot be resumed"), { status: 409 })];
+  assert.equal(await backend.refreshAgent("rn-aaaaaaaaaaaa"), closed.agent, "a not-resumable 409 is not retried");
+  assert.equal(calls.length, 1);
+});

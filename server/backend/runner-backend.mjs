@@ -1668,7 +1668,8 @@ export class RunnerBackend {
       // No revive (an archived worker is not in a turn) and no retry: a steer-only input never brings an agent back.
       return await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, body, as);
     }
-    const post = () => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, body, as);
+    // idea-3484b: a wake while the worktree sweep holds the run lock gets 409 WORKTREE_CLEANUP_BUSY before any write: retried.
+    const post = () => retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, body, as));
     // A worker closed by the done-report path (role=worker + vs.auto-archived) is archived but resumable: a follow-up brings it back
     // first, because the runner refuses to resume an archived agent. Retired leads / Buddies and manually archived agents are never revived.
     // The unarchive is the gated step (an agent caller needs unarchive rights on the worker: its lead, its parent, the Overlord);
@@ -1867,7 +1868,7 @@ export class RunnerBackend {
     const agent = (await this.fetchAgent(id)).agent;
     if (agent.status !== "closed" || agent.archivedAt) return agent;
     try {
-      await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/resume`, {}, asCaller(opts));
+      await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/resume`, {}, asCaller(opts))); // idea-3484b
     } catch (err) {
       if (err?.status === 409) return agent; // not resumable (exited, no session): the caller replaces it
       throw err; // runner down / agent cap / IPC failure: surface it, don't replace a resumable Buddy
