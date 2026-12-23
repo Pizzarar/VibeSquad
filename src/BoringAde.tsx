@@ -1630,6 +1630,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings} onSuccessor={onSuccessor}
         onHome={owner ? () => setMode("home") : undefined}
         onSearch={() => openOverlay("palette")}
+        onSearchChats={() => openOverlay("search")}
+        onShortcuts={() => openOverlay("shortcuts")}
+        crunchTeamId={view?.team.id ?? null}
         onLeave={ownerCanLeave ? trigger => openShellDialog("leave", trigger) : undefined}
         onReturn={owner ? trigger => openShellDialog("return", trigger) : undefined}
         exposure={cockpit || mockSingleBar ? exposure : undefined}
@@ -1691,6 +1694,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           <i className="boring-sky-grain" />
         </div>
         {mockSingleBar ? bannerItems.filter(banner => banner !== exposure) : banners}
+        {(!mockSingleBar || mode === "chat") && (
         <header className="boring-topbar" data-testid="boring-topbar" data-home={homeView || undefined}>
           <div className="boring-topbar-lead">
             {view && mode !== "decisions" && mode !== "usage" && mode !== "return" && mode !== "home" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
@@ -1718,12 +1722,16 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           )}
           <div className="boring-topbar-actions">
             {!shellV2 && laneFlip}
-            <button type="button" className="boring-switch-pill" data-testid="boring-global-search-btn" title="Search all chats" aria-label="Search chats" onClick={() => openOverlay("search")}>
-              <UtilityIcon kind="search-chats" className="boring-action-icon" /><span className="boring-action-label">Search chats</span>
-            </button>
-            <button type="button" className="boring-switch-pill" data-testid="boring-shortcuts-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => openOverlay("shortcuts")}>
-              <span className="boring-action-label">Shortcuts</span> <kbd className="boring-kbd">?</kbd>
-            </button>
+            {!mockSingleBar && (
+              <>
+                <button type="button" className="boring-switch-pill" data-testid="boring-global-search-btn" title="Search all chats" aria-label="Search chats" onClick={() => openOverlay("search")}>
+                  <UtilityIcon kind="search-chats" className="boring-action-icon" /><span className="boring-action-label">Search chats</span>
+                </button>
+                <button type="button" className="boring-switch-pill" data-testid="boring-shortcuts-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => openOverlay("shortcuts")}>
+                  <span className="boring-action-label">Shortcuts</span> <kbd className="boring-kbd">?</kbd>
+                </button>
+              </>
+            )}
             {mode === "chat" && (agent || panes.split) && (
               dormantSlot && panes.split ? (
                 <button type="button" className="boring-switch-pill" data-testid="boring-split-toggle" aria-pressed={false} title="Return to your parked split panes" onClick={() => {
@@ -1745,9 +1753,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
               </button>
             )}
             {/* Last, so it stays put when Split/Details appear with an open agent (UX R26 n1). */}
-            {view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="boring" showSquad={mode === "decisions" || mode === "usage"} />}
+            {!mockSingleBar && view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="boring" showSquad={mode === "decisions" || mode === "usage"} />}
           </div>
         </header>
+        )}
         {asleepBar}
         {opening && (
           <div className="boring-opening" data-testid="boring-opening" role="status">Opening agent…</div>

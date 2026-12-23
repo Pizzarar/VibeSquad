@@ -527,6 +527,13 @@ html[data-skin="final-mock"] .fg-mascot-more {
   margin-left: 2px;
 }
 
+/* Light theme: --text and --mock-ink are both #2b1840, so keep non-frozen pills light-backed (>= 15:1). */
+html[data-skin="final-mock"][data-theme="light"] .fg-pill:not([data-tone="frozen"]),
+html[data-skin="final-mock"][data-theme="light"] .fg-mascot-more {
+  background: var(--marble, #fffdfa);
+  color: var(--mock-ink, #2b1840);
+}
+
 html[data-skin="final-mock"] .fg-empty-chart {
   margin: 0;
   padding: 28px 18px;

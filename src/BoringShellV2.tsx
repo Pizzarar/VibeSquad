@@ -29,6 +29,7 @@ import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
 import { projectRailItems } from "./shellV2ProjectRailLogic";
 import { ShellV2RightStack } from "./ShellV2RightStack";
+import { CrunchToggle } from "./CrunchToggle";
 
 const subscribeShell = (notify: () => void) => {
   window.addEventListener(SHELL_EVENT, notify);
@@ -160,13 +161,15 @@ function changedHoldTargets(prev: HoldRequest[], next: HoldRequest[]): HoldReque
   return changed;
 }
 
-export function HoldControls({ targets, resolve, onDone, placement, request }: {
+export function HoldControls({ targets, resolve, onDone, placement, request, closeConfirmRef, onConfirmOpen }: {
   targets: Record<HoldScope, HoldTarget>;
   /** Recomputes the targets from a fresh scheduler read. */
   resolve: (status: SchedulerStatus) => Record<HoldScope, HoldTarget>;
   onDone: () => void;
   placement?: "transport" | "menu" | "card";
   request: { busy: boolean; pending: RefObject<boolean>; setBusy: (busy: boolean) => void };
+  closeConfirmRef?: RefObject<(() => void) | null>;
+  onConfirmOpen?: () => void;
 }) {
   const { busy, pending, setBusy } = request;
   const [confirm, setConfirm] = useState<HoldConfirm | null>(null);
@@ -208,6 +211,11 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
     setConfirm(null);
     if (scope) buttons.current[scope]?.focus();
   };
+  if (closeConfirmRef) {
+    closeConfirmRef.current = () => {
+      setConfirm(null);
+    };
+  }
   const run = async (scope: HoldScope, requests: HoldRequest[], verb: string) => {
     if (pending.current) return;
     pending.current = true;
@@ -252,9 +260,17 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
             disabled={!!t.disabled || busy}
             // Lifting always asks first. Project-wide Hold ("all") also asks first.
             onClick={() => (t.held
-              ? setConfirm(isConfirming ? null : { kind: "lift", scope, label: t.label, requests: t.lift, sig: holdSig(t) })
+              ? (() => {
+                if (isConfirming) { setConfirm(null); return; }
+                onConfirmOpen?.();
+                setConfirm({ kind: "lift", scope, label: t.label, requests: t.lift, sig: holdSig(t) });
+              })()
               : needsPlaceConfirm
-                ? setConfirm(isConfirming ? null : { kind: "place", scope, label: t.label, requests: t.place, sig: holdSig(t) })
+                ? (() => {
+                  if (isConfirming) { setConfirm(null); return; }
+                  onConfirmOpen?.();
+                  setConfirm({ kind: "place", scope, label: t.label, requests: t.place, sig: holdSig(t) });
+                })()
                 : void run(scope, t.place, "Hold"))}>
             {placement === "transport" || placement === "card" ? <><span aria-hidden="true">{t.held ? "▶" : "❚❚"}</span> {t.held ? "Resume" : "Hold"}</>
               : <>{t.held ? `${noun} held` : noun}{scope === "card" && !t.disabled && <span className="shell-v2-hold-name" data-testid="shell-v2-hold-card-name">: {t.label}</span>}</>}
@@ -397,7 +413,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onLeave, onReturn, exposure, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
+export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -407,6 +423,9 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   onSuccessor?: OpenSuccessor;
   onHome?: () => void;
   onSearch?: () => void;
+  onSearchChats?: () => void;
+  onShortcuts?: () => void;
+  crunchTeamId?: string | null;
   onLeave?: (trigger: HTMLButtonElement) => void;
   onReturn?: (trigger: HTMLButtonElement) => void;
   exposure?: ReactNode;
@@ -445,7 +464,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   const [projOpen, setProjOpen] = useState(false);
   const projRef = useRef<HTMLDivElement | null>(null);
   const projTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const closeMoreRef = useRef<(() => void) | null>(null);
+  const closeMoreRef = useRef<((opts?: { restoreFocus?: boolean }) => void) | null>(null);
+  const closeHoldConfirmRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (!projOpen) return;
     const onPointerDown = (event: Event) => {
@@ -537,6 +557,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   const resolvedExposure = exposure ?? cockpit?.exposure;
   const mockBar: MockBarChrome | undefined = skinOn ? {
     closeMoreRef,
+    onMoreOpen: () => closeHoldConfirmRef.current?.(),
     wordmark: (
       <button type="button" className="shell-v2-mock-wordmark mock-px" data-testid="shell-v2-wordmark" aria-label="VibeSquad Home"
         onClick={() => { openShellStation("__close__"); onHome?.(); }}>
@@ -590,6 +611,16 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
           <span>Search</span>
           <kbd className="boring-kbd" aria-hidden="true">Ctrl+K</kbd>
         </button>}
+        {onSearchChats && <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-search-chats"
+          onClick={() => { closeMoreRef.current?.(); onSearchChats(); }}>
+          <span>Search chats</span>
+        </button>}
+        {onShortcuts && <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-shortcuts"
+          aria-keyshortcuts="?" onClick={() => { closeMoreRef.current?.(); onShortcuts(); }}>
+          <span>Keyboard shortcuts</span>
+          <kbd className="boring-kbd" aria-hidden="true">?</kbd>
+        </button>}
+        {crunchTeamId && <CrunchToggle key={crunchTeamId} teamId={crunchTeamId} variant="boring" showSquad />}
       </>
     ),
     rightCluster: (
@@ -601,7 +632,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
           </div>
         )}
         {mockSpend && <span className="shell-v2-mock-spend" data-testid="shell-v2-mock-spend" title={`Spend: ${formatUsd(mockSpend.usd)}`}>{formatUsd(mockSpend.usd)}</span>}
-        {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="transport" />}
+        {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="transport"
+          closeConfirmRef={closeHoldConfirmRef} onConfirmOpen={() => closeMoreRef.current?.({ restoreFocus: false })} />}
         {owner && (project
           ? <KeepBuilding key={project.id} projectId={project.id} />
           : <button type="button" className="shell-v2-mock-keep-disabled" disabled title="Open a project first" aria-label="Keep building while I’m away">Keep building<span className="shell-v2-keep-detail"> while I’m away</span><span className="shell-v2-transport-switch" aria-hidden="true" /></button>)}
