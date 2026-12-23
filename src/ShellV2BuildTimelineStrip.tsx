@@ -6,13 +6,25 @@ import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logi
 import { RIGHT_STACK_DECISION_LIMIT, rightStackDecisions } from "./shellV2RightStackLogic";
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
-import { railRowId, revealRailNeedsYou } from "./shellV2CockpitNeeds";
 import { runningCopy, liveRunning, liveClaim, lastKnownCopy, type RunnerLink } from "./workingSignalLogic";
 import { UnknownNote, useRunnerLink } from "./WorkingSignal";
 
 const readViews = () => derived().views;
-/** Gated nodes the rail's Needs you already lists (decisions, blocked promises, proposals): their tiles open the rail row. */
-const railOwnsNode = (node: BuildFlowNode) => /^(decision|blocked|proposal):/.test(node.id);
+
+function decideHref(needId?: string): string {
+  const params = new URLSearchParams(typeof window !== "undefined" ? window.location.search : "");
+  for (const key of ["team", "agent", "slot", "lane", "role", "tab", "room", "decisionProject"]) params.delete(key);
+  params.set("view", "decisions");
+  const search = params.toString();
+  const path = typeof window !== "undefined" ? window.location.pathname : "";
+  return `${path}${search ? `?${search}` : ""}${needId ? `#boring-decision-card-${needId}` : ""}`;
+}
+
+function jumpToDecide(needId?: string) {
+  if (typeof window === "undefined") return;
+  window.history.pushState(null, "", decideHref(needId));
+  window.dispatchEvent(new PopStateEvent("popstate"));
+}
 
 export type BuildFlowState = "active" | "queued" | "gated";
 export type BuildFlowNode = {
@@ -295,8 +307,12 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
   model: BuildPageModel;
   onRefresh?: () => void;
   onOpenLane: (laneId: string) => void;
-  onOpenDecide?: () => void;
+  onOpenDecide?: (needId?: string) => void;
 }) {
+  const openDecide = (needId?: string) => {
+    if (onOpenDecide) onOpenDecide(needId);
+    else jumpToDecide(needId);
+  };
   const flowRef = useRef<HTMLOListElement>(null);
   const tiles = flowTiles(model.nodes);
   const link = useRunnerLink();
@@ -340,26 +356,26 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
       {tiles.map(tile => {
         if (tile.kind === "overflow") {
           return <li key="needs-overflow" data-state="gated" data-testid="shell-v2-build-node-gated">
-            <button type="button" title={`${tile.count} more waiting decisions are listed in the right rail`}
-              aria-label={`Open Needs you (${tile.count}) in the right rail`} onClick={() => revealRailNeedsYou()}>
+            <button type="button" title={`${tile.count} more waiting decisions — Open in Decide`}
+              aria-label={`Open in Decide (${tile.count})`} onClick={() => openDecide()}>
               <BuildStationIcon kind="broken-link" />
-              <span className="shell-v2-build-node-copy"><strong>Open Needs you ({tile.count})</strong></span>
+              <span className="shell-v2-build-node-copy"><strong>Open in Decide ({tile.count})</strong></span>
             </button>
           </li>;
         }
         const { node } = tile;
-        const rail = railOwnsNode(node);
-                return <li key={node.id} data-state={node.state} data-stale={node.state === "active" && (stale || model.loading) || undefined} data-unknown={node.state !== "gated" && model.unknown || undefined} data-testid={`shell-v2-build-node-${node.state}`}>
-        <button type="button" title={rail ? `${node.laneName} · ${node.title} — open it in the right rail` : `${node.laneName} · ${node.title} · ${node.label}`}
-          aria-label={rail ? `${node.laneName} · ${node.title} · Gated — open in the right rail`
-            : node.state === "gated" ? `${node.laneName} · ${node.title} · Gated — open Needs you` : `${node.laneName} · ${node.title} · ${node.label}`}
-          onClick={() => rail ? revealRailNeedsYou(railRowId(node.id)) : node.state === "gated" ? revealRailNeedsYou() : onOpenLane(node.laneId)}>
-          {node.state === "gated" ? <BuildStationIcon kind="broken-link" /> : <span className="shell-v2-build-node-dot" aria-hidden="true" />}
+        const gated = node.state === "gated";
+        const needId = node.id.startsWith("decision:") ? node.id.slice("decision:".length) : undefined;
+        return <li key={node.id} data-state={node.state} data-stale={node.state === "active" && (stale || model.loading) || undefined} data-unknown={!gated && model.unknown || undefined} data-testid={`shell-v2-build-node-${node.state}`}>
+        <button type="button" title={gated ? `${node.laneName} · ${node.title} — Open in Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
+          aria-label={gated ? `${node.laneName} · ${node.title} · Gated — Open in Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
+          onClick={() => gated ? openDecide(needId) : onOpenLane(node.laneId)}>
+          {gated ? <BuildStationIcon kind="broken-link" /> : <span className="shell-v2-build-node-dot" aria-hidden="true" />}
           <span className="shell-v2-build-node-copy">
             <span className="shell-v2-build-node-lane">{node.laneName}</span>
             <strong title={node.title}>{node.title}</strong>
           </span>
-          {node.state !== "gated" && <span className="shell-v2-build-node-state">{node.label}</span>}
+          <span className="shell-v2-build-node-state">{gated ? "Open in Decide" : node.label}</span>
         </button>
       </li>;
       })}

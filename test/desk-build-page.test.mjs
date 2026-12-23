@@ -94,7 +94,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     await timeline.getByTestId("shell-v2-build-node-queued").first().waitFor();
     const gated = timeline.getByTestId("shell-v2-build-node-gated").first();
     await gated.waitFor();
-    assert.match(await gated.getByRole("button").getAttribute("aria-label"), /Gated — open in the right rail/);
+    assert.match(await gated.getByRole("button").getAttribute("aria-label"), /Gated — Open in Decide/);
     assert.ok(await timeline.getByTestId("shell-v2-build-node-active").count() >= 1);
     assert.ok(await overview.locator(".shell-v2-build-slices li").count() >= 3);
     assert.equal(await page.getByTestId("shell-v2-build-presence").getAttribute("data-quiet"), null);
@@ -135,9 +135,6 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     const mintRatio = await textContrast(page, ".shell-v2-build-shipped > summary", ".shell-v2-build-shipped");
     assert.ok(mintRatio >= 4.5, `shipped text contrast ${mintRatio}`);
 
-    // A blocked promise is listed in the rail: its tile opens that row there. The pinned chip reveals the rail\'s Needs you.
-    await gated.getByRole("button").click();
-    await page.waitForFunction(() => document.activeElement?.closest('[data-need-id="blocked:owner-gate"]'));
     assert.equal(await timeline.locator("header").getByRole("button", { name: /gated.*Needs you/i }).count(), 0, "no gated pill in the flow header");
     await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).waitFor();
 
@@ -163,6 +160,10 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.equal(await chatToggle.evaluate(node => getComputedStyle(node, "::after").content), '"Needs you and Overlord chat"');
     await chatToggle.click();
     await chat.getByRole("region", { name: "Overlord chat" }).waitFor();
+
+    // Clicking a gated Build tile jumps to the Decide page.
+    await gated.getByRole("button").click();
+    await page.getByTestId("boring-decisions-view").waitFor();
   });
 });
 
