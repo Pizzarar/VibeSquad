@@ -448,7 +448,7 @@ test("G3 CSS & dismiss-only note contracts: G3 block sits before F1, scoped to .
   }
 
   const ddSrc = readFileSync(path.join(REPO_ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
-  assert.match(ddSrc, /if \(deliveredCount > 0\) setNote\(""\);/, "unsent note is preserved when a batch only dismisses");
+  assert.match(ddSrc, /if \(deliveredCount > 0 && noteToSend && getDecisionNote\(\)\.trim\(\) === noteToSend\) setNote\(""\);/, "unsent note is preserved when a batch only dismisses or a newer note was typed");
 
   liveAgents = [mkAgent("rn-desklead", "alpha", "desk", "lead")];
   const e = ny("rn-desklead", "desk", 10, "Dismiss-only ask");
