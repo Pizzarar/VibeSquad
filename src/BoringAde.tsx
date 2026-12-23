@@ -786,12 +786,14 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       setSelectedRole(role);
     }
   };
+  const pendingChatFocusRef = useRef<string | null>(null);
   const openAgentIn = (v: TeamView, agentId: string) => {
     if (v.team.id !== view?.team.id) onSelectSquad(v.team.id);
     const sel = boringSelectionForAgent(v, agentId);
     setSelectedLaneId(sel?.laneId ?? null);
     if (sel && sel.role !== "worker") setSelectedRole(sel.role);
     setSelectedWorkerId(sel?.role === "worker" ? agentId : null);
+    pendingChatFocusRef.current = agentId;
     setMode("chat");
     openHere(agentId);
   };
@@ -935,6 +937,19 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     agentId = (activeAgentId && agents.get(activeAgentId) ? activeAgentId : null) ?? (panes.split && panes.leftActiveId && agents.has(panes.leftActiveId) ? panes.leftActiveId : null) ?? zones.riffbot.member?.agent.id ?? zones.overlord.member?.agent.id ?? null;
   }
   const agent = agentId ? agents.get(agentId) : undefined;
+  useEffect(() => {
+    if (mode !== "chat" || !agent || pendingChatFocusRef.current !== agent.id) return;
+    pendingChatFocusRef.current = null;
+    const raf = requestAnimationFrame(() => {
+      const col = document.querySelector<HTMLElement>('[data-testid="boring-chat-column"]');
+      if (!col) return;
+      const target =
+        col.querySelector<HTMLElement>("textarea:not([disabled]), [contenteditable='true']")
+        ?? col.querySelector<HTMLElement>("button:not([disabled]), a[href], [tabindex]:not([tabindex='-1'])");
+      target?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [mode, agent?.id]);
   // R5-4: App's URL sync names the agent on screen: every way back to Overview or usage (project row, breadcrumb, drawer
   // close) drops ?agent=, and a lane's resolved Buddy/Lead or the hub fallback is named even when it is not the pane's tab.
   const stationAgent = shellV2 && resolveTabKind(activeAgentId) ? activeAgentId : null;

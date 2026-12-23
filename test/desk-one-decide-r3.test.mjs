@@ -335,3 +335,15 @@ test("F6: heading count uses calm token colour when 0 and attention amber when >
     assert.notEqual(colors.actual, colors.attn);
   });
 });
+
+test("F7: clicking Open chat on a Waiting row moves focus into the opened chat", { skip, timeout: 120_000 }, async (t) => {
+  const agents = [lead("alpha"), worker("rn-pick", "alpha", "review", "pick option A or B", { title: "Review · drawer" })];
+  await openMockPage(t, { items: [ask("a1", "alpha")], agents }, async (page) => {
+    await page.getByTestId("decide-waiting-in-chat-rn-pick").getByRole("button", { name: /Open chat/ }).click();
+    await page.getByTestId("boring-chat-column").waitFor({ timeout: 10_000 });
+    await page.waitForFunction(() => {
+      const col = document.querySelector('[data-testid="boring-chat-column"]');
+      return Boolean(col && document.activeElement && document.activeElement !== document.body && col.contains(document.activeElement));
+    }, { timeout: 5_000 });
+  });
+});
