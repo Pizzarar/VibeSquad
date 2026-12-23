@@ -38,19 +38,31 @@ test("ET formatting helpers format wall-clock times, hours, durations, and relat
   assert.equal(formatAgoShort(now - 10_000, now), "just now");
 });
 
-test("provider name helpers normalize recorded families and never invent unknown names", () => {
+test("provider name helpers reuse roleSpawn providerName, dedupe aliases, and keep unknown fallback", () => {
   assert.equal(formatProviderName("claude"), "Claude");
-  assert.equal(formatProviderName("anthropic-claude-4"), "Claude");
+  assert.equal(formatProviderName("antigravity-cli"), "Gemini");
+  assert.equal(formatProviderName("Antigravity-cli"), "Gemini");
   assert.equal(formatProviderName("gemini"), "Gemini");
-  assert.equal(formatProviderName("openai"), "GPT");
-  assert.equal(formatProviderName("codex"), "GPT");
-  assert.equal(formatProviderName("grok"), "Grok");
+  assert.equal(formatProviderName("codex"), "Codex");
+  assert.equal(formatProviderName("grok"), "Grok Build");
+  assert.equal(formatProviderName("opencode-go"), "OpenCode Go");
+  assert.equal(formatProviderName("opencode-xai"), "xAI API");
+  assert.equal(formatProviderName("OpenCode Go"), "OpenCode Go");
+  assert.equal(formatProviderName("xAI API"), "xAI API");
+  assert.equal(formatProviderName("anthropic-claude-4"), "Anthropic-claude-4");
+  assert.equal(formatProviderName("openai"), "Openai");
+  assert.equal(formatProviderName("unknown-cli"), "Unknown-cli");
   assert.equal(formatProviderName(""), "");
   assert.equal(formatProviderName(null), "");
   assert.equal(joinProviderNames([]), "");
   assert.equal(joinProviderNames(["Gemini"]), "Gemini");
-  assert.equal(joinProviderNames(["Claude", "Grok"]), "Claude and Grok");
-  assert.equal(joinProviderNames(["Claude", "Grok", "GPT"]), "Claude, Grok and GPT");
+  assert.equal(joinProviderNames(["antigravity-cli", "gemini"]), "Gemini");
+  assert.equal(joinProviderNames(["claude", "antigravity-cli", "codex"]), "Claude, Gemini and Codex");
+  assert.equal(joinProviderNames(["Claude", "grok"]), "Claude and Grok Build");
+  assert.equal(joinProviderNames(["Claude", "grok", "codex"]), "Claude, Grok Build and Codex");
+  assert.equal(joinProviderNames(["opencode-go", "OpenCode Go"]), "OpenCode Go");
+  assert.equal(joinProviderNames(["opencode-xai", "xAI API"]), "xAI API");
+  assert.equal(joinProviderNames(["unknown-cli", "Unknown-cli"]), "Unknown-cli");
 });
 
 test("buildFeatureTimelineTiming exposes recorded providers, checking phase, agent badges, and owner-readable finished rows", () => {
@@ -94,6 +106,28 @@ test("buildFeatureTimelineTiming exposes recorded providers, checking phase, age
               labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement" },
             },
           },
+          {
+            kind: "worker",
+            agentType: "review",
+            agent: {
+              id: "ag-agy",
+              provider: "antigravity-cli",
+              status: "running",
+              updatedAt: new Date(now - 60_000).toISOString(),
+              labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Review" },
+            },
+          },
+          {
+            kind: "worker",
+            agentType: "code",
+            agent: {
+              id: "ag-codex",
+              provider: "codex",
+              status: "running",
+              updatedAt: new Date(now - 60_000).toISOString(),
+              labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement" },
+            },
+          },
         ],
       },
     ]),
@@ -108,7 +142,12 @@ test("buildFeatureTimelineTiming exposes recorded providers, checking phase, age
         lane: "ui",
         state: "active",
         nextAction: "Build page layout and station strip",
-        dispatch: { attempts: [{ agentId: "ag-rev", ts: new Date(now - 2 * 3600_000).toISOString() }] },
+        dispatch: {
+          attempts: [
+            { agentId: "ag-rev", ts: new Date(now - 2 * 3600_000).toISOString() },
+            { agentId: "ag-agy", ts: new Date(now - 90 * 60_000).toISOString() },
+          ],
+        },
       },
       {
         workId: "w-build",
@@ -120,6 +159,7 @@ test("buildFeatureTimelineTiming exposes recorded providers, checking phase, age
           attempts: [
             { agentId: "ag-w1", ts: new Date(now - 90 * 60_000).toISOString() },
             { agentId: "ag-w2", ts: new Date(now - 80 * 60_000).toISOString() },
+            { agentId: "ag-codex", ts: new Date(now - 70 * 60_000).toISOString() },
           ],
         },
       },
@@ -153,7 +193,7 @@ test("buildFeatureTimelineTiming exposes recorded providers, checking phase, age
   assert.deepEqual(timing.rows["work:w-check"].providers, ["Gemini"]);
   assert.equal(timing.rows["work:w-check"].isChecking, true);
   assert.equal(timing.rows["work:w-check"].agentBadges[0].role, "reviewer");
-  assert.deepEqual(timing.rows["work:w-build"].providers, ["Claude", "Grok"]);
+  assert.deepEqual(timing.rows["work:w-build"].providers, ["Claude", "Grok Build", "Codex"]);
   assert.equal(timing.rows["work:w-build"].isChecking, false);
   assert.deepEqual(timing.rows["work:w-no-provider"].providers, []);
   assert.equal(timing.rows["work:w-check"].estimate.label, NO_GUESS_LABEL);

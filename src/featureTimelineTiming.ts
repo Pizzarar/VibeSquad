@@ -20,6 +20,7 @@ import type { PaseoAgent } from "./agentTypes";
 import { stalledReason } from "./attentionItems.ts";
 import { BORING_NEEDS_YOU_STALL_SECONDS } from "./boringHeaderStrip.ts";
 import { buildFeatureTimeline, featureName, workerWrites, type FeatureTimeline, type FeatureTimelineInput } from "./featureTimelineLogic.ts";
+import { PROVIDER_NAME, providerName } from "./roleSpawn.ts";
 import type { SchedulerPromise, SchedulerWork } from "./shellV2Logic.ts";
 import type { Member, TeamView } from "./teams.ts";
 
@@ -273,35 +274,30 @@ export function formatAgoShort(ts: number, now: number): string {
   return `${days}d ago`;
 }
 
-const PROVIDER_DISPLAY: Record<string, string> = {
-  claude: "Claude",
-  anthropic: "Claude",
-  gemini: "Gemini",
-  google: "Gemini",
-  gpt: "GPT",
-  openai: "GPT",
-  codex: "GPT",
-  grok: "Grok",
-  xai: "Grok",
-};
+const PROVIDER_DISPLAY_VALUES = new Set(Object.values(PROVIDER_NAME));
 
-/** Normalize a recorded provider/family name for display, or "" when absent/blank. Never invents one. */
+/** Normalize a recorded provider/family name for display using roleSpawn's providerName, or "" when absent/blank. */
 export function formatProviderName(raw: unknown): string {
   const t = clean(raw);
   if (!t) return "";
   const key = low(t);
-  if (PROVIDER_DISPLAY[key]) return PROVIDER_DISPLAY[key];
-  const base = key.split(/[-_\s:/]/)[0];
-  if (base && PROVIDER_DISPLAY[base]) return PROVIDER_DISPLAY[base];
+  const mapped = providerName(key);
+  if (mapped !== key) return mapped;
+  if (PROVIDER_DISPLAY_VALUES.has(t)) return t;
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
 
-/** Join provider names for status copy ("Claude", "Claude and Grok", "Claude, Grok and GPT"). */
+/** Join provider names for status copy ("Claude", "Claude and Grok Build", "Claude, Gemini and Codex"). */
 export function joinProviderNames(names: readonly string[]): string {
-  if (!names.length) return "";
-  if (names.length === 1) return names[0];
-  if (names.length === 2) return `${names[0]} and ${names[1]}`;
-  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  const shown: string[] = [];
+  for (const raw of names) {
+    const label = formatProviderName(raw);
+    if (label && !shown.includes(label)) shown.push(label);
+  }
+  if (!shown.length) return "";
+  if (shown.length === 1) return shown[0];
+  if (shown.length === 2) return `${shown[0]} and ${shown[1]}`;
+  return `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
 }
 
 /** Midnight ET (00:00:00) of the ET calendar date containing `now`. */
