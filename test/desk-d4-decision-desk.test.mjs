@@ -1271,7 +1271,7 @@ test("H1: a typed draft whose ask leaves the feed is kept and shown in a notice 
   st.open = [];
   await M.refreshDecisions();
   assert.deepEqual(M.getDecisionDrafts().drafts.h1, { choice: "reply", text: "Overview" }, "typed text is not dropped");
-  assert.deepEqual(goneNotices().map((n) => n.text), ['No longer open, your draft is kept here: Name the tab? · reply "Overview"']);
+  assert.deepEqual(goneNotices().map((n) => n.text), ['No longer open, your draft is saved and comes back if the ask reopens: Name the tab? · reply "Overview"']);
   assert.doesNotMatch(goneNotices()[0].text, /already answered/, "the feed only says the ask is gone, not answered");
   await M.refreshDecisions();
   assert.equal(goneNotices().length, 1, "the next poll does not stack a second notice");

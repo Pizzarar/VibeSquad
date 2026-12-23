@@ -89,7 +89,7 @@ const goneNoticeId = (id: string) => `gone:${id}`;
 /** "No longer open" notice for a draft whose ask left the feed (the feed does not say it was answered, so this never does). */
 export function goneDraftText(ask: string, answer: string, typed: boolean): string {
   return typed
-    ? `No longer open, your draft is kept here: ${ask} · ${answer}`
+    ? `No longer open, your draft is saved and comes back if the ask reopens: ${ask} · ${answer}`
     : `No longer open, your pick was dropped: ${ask} · ${answer}`;
 }
 /**

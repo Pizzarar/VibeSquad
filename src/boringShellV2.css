@@ -825,6 +825,7 @@ html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-reason:not(.expa
 
 /* UX R5 M2 (ported from e5ac4c708): the Direction-queue copy of an ask is a one-line jump row while the Needs-you column owns the controls. */
 html[data-vibe="boring"] .boring-decision-compact { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; }
-html[data-vibe="boring"] .boring-decision-compact .boring-decision-ask { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* UX R2 major 1: a long ask keeps to one ellipsised line inside the card; the jump button wraps under it, never out of the card. */
+html[data-vibe="boring"] .boring-decision-compact .boring-decision-ask { flex: 1 1 8rem; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 html[data-vibe="boring"] .boring-decision-compact { flex-wrap: wrap; }
 html[data-vibe="boring"] .boring-decision-compact .boring-decision-staged-mark { flex: 1 0 100%; font-size: 0.85em; color: var(--accent, var(--text-2)); }

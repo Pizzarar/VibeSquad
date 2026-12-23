@@ -192,7 +192,7 @@ test("a typed draft whose ask leaves the feed is shown with its text; it is back
     const notice = page.locator('[data-testid="answer-notice-gone:a4"]');
     await notice.waitFor({ timeout: 8000 });
     const text = await notice.innerText();
-    assert.match(text, /No longer open, your draft is kept here: Pick the release name\? · reply "Scarab Spring"/);
+    assert.match(text, /No longer open, your draft is saved and comes back if the ask reopens: Pick the release name\? · reply "Scarab Spring"/);
     assert.doesNotMatch(text, /already answered/);
     // The ask comes back: leave Decide and open it again (in-app; drafts live in memory).
     state.items = [item];

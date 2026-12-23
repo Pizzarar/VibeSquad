@@ -2686,6 +2686,16 @@ html[data-vibe="boring"] .boring-decision-undo-msg {
 }
 html[data-vibe="boring"] .boring-decision-banner.ok { color: var(--st-ok); font-weight: 600; }
 html[data-vibe="boring"] .boring-decision-banner.err { color: var(--st-err); font-weight: 600; }
+/* UX R2 minor 1: tone is never colour alone: a glyph leads each message, and a multi-part message has one line per part. */
+html[data-vibe="boring"] .boring-decision-banner.ok:not(:has(> .boring-decision-banner-lines))::before { content: "✓ "; content: "✓ " / ""; }
+html[data-vibe="boring"] .boring-decision-banner.err:not(:has(> .boring-decision-banner-lines))::before { content: "! "; content: "! " / ""; }
+html[data-vibe="boring"] .boring-decision-banner-lines { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+html[data-vibe="boring"] .boring-decision-banner-line { display: flex; gap: 6px; align-items: baseline; min-width: 0; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .boring-decision-banner-line::before { flex: none; font-weight: 700; }
+html[data-vibe="boring"] .boring-decision-banner-line.is-ok { color: var(--st-ok); }
+html[data-vibe="boring"] .boring-decision-banner-line.is-ok::before { content: "✓"; content: "✓" / ""; }
+html[data-vibe="boring"] .boring-decision-banner-line.is-err { color: var(--st-err); }
+html[data-vibe="boring"] .boring-decision-banner-line.is-err::before { content: "!"; content: "!" / ""; }
 html[data-vibe="boring"] .boring-decision-bar-actions {
   display: flex;
   align-items: center;

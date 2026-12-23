@@ -1875,13 +1875,64 @@ function revealDecisionCard(id: string, openDeferred: () => void): HTMLElement |
   return card;
 }
 
+type FocusCandidate = HTMLElement | null | undefined | (() => HTMLElement | null | undefined);
+/**
+ * Minor 2: a Close removed the focused control. Once the DOM settles, focus the first candidate still on the page, so
+ * focus never falls to the page body; nothing moves if focus already went somewhere else.
+ */
+export function refocusAfterClose(candidates: readonly FocusCandidate[]): void {
+  if (typeof document === "undefined") return;
+  setTimeout(() => {
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    for (const c of candidates) {
+      const el = typeof c === "function" ? c() : c;
+      if (el && el.isConnected) { el.focus({ preventScroll: true }); if (document.activeElement === el) return; }
+    }
+  }, 0);
+}
+/** Where focus goes when the last notice or bar message closes: the bar status, else the page's main region. */
+const pageFallbackFocus = (from: Element | null): FocusCandidate[] => [
+  () => document.querySelector<HTMLElement>('[data-testid="boring-decision-bar-status"]'),
+  from?.closest<HTMLElement>("main") ?? null,
+  () => document.querySelector<HTMLElement>("main"),
+];
+/**
+ * UX Major 2: a new warning (an ask closed while the owner typed in it) is shown where they look. Only when focus fell to
+ * the page body (the card they were in is gone): scroll it into view and focus it. If they are busy in another control,
+ * nothing moves under them; role=alert still announces it.
+ */
+export function revealFreshNotice(li: HTMLElement | null | undefined): boolean {
+  if (!li || typeof document === "undefined") return false;
+  const active = document.activeElement;
+  if (active && active !== document.body) return false;
+  li.scrollIntoView?.({ block: "nearest" });
+  li.focus?.({ preventScroll: true });
+  return true;
+}
 function AnswerNoticeItems({ notices, className, testId }: { notices: readonly AnswerNotice[]; className: string; testId: string }) {
+  const listRef = useRef<HTMLUListElement | null>(null);
+  const seen = useRef<ReadonlySet<number> | null>(null);
+  useEffect(() => {
+    const before = seen.current;
+    seen.current = new Set(notices.map((n) => n.key));
+    const fresh = notices.filter((n) => n.tone === "warn" && !before?.has(n.key));
+    if (fresh.length) revealFreshNotice(listRef.current?.querySelector<HTMLElement>(`[data-notice-key="${fresh[fresh.length - 1].key}"]`));
+  }, [notices]);
+  const close = (n: AnswerNotice, btn: HTMLElement) => {
+    const hadFocus = typeof document !== "undefined" && document.activeElement === btn;
+    const li = btn.closest("li");
+    const next = (li?.nextElementSibling ?? li?.previousElementSibling)?.querySelector<HTMLElement>("button") ?? null;
+    const fallback = pageFallbackFocus(li);
+    dismissAnswerNotice(n.key);
+    if (hadFocus) refocusAfterClose([next, ...fallback]);
+  };
   return (
-    <ul className={className} data-testid={testId} aria-label="Answer notices">
+    <ul ref={listRef} className={className} data-testid={testId} aria-label="Answer notices">
       {notices.map((n) => (
-        <li key={n.key} role={n.tone === "ok" ? "status" : "alert"} className={`is-${n.tone}`} data-testid={`answer-notice-${n.id}`}>
+        <li key={n.key} role={n.tone === "ok" ? "status" : "alert"} className={`is-${n.tone}`} data-testid={`answer-notice-${n.id}`} data-notice-key={n.key} tabIndex={-1}>
           <span className="boring-decision-notice-text">{n.text}</span>
-          <button type="button" className="boring-decision-pill-preset" aria-label={`Close: ${n.text}`} onClick={() => dismissAnswerNotice(n.key)}>Close</button>
+          <button type="button" className="boring-decision-pill-preset" aria-label={`Close: ${n.text}`} onClick={(e) => close(n, e.currentTarget)}>Close</button>
         </li>
       ))}
     </ul>
@@ -1954,6 +2005,12 @@ export function focusInBar(bar: HTMLElement | null, want: BarFocusTarget): boole
   if (!el) return false;
   el.focus({ preventScroll: true });
   return true;
+}
+
+type BannerLine = { tone: "ok" | "err"; text: string };
+/** A bar message: `text` is the whole message (aria-label, one-line case); `lines` keeps each part on its own line. */
+export function bannerOf(tone: "ok" | "err", lines: BannerLine[]): { tone: "ok" | "err"; text: string; lines: BannerLine[] } {
+  return { tone, text: lines.map((l) => l.text).join(" "), lines };
 }
 
 type PendingSend = {
@@ -2052,7 +2109,8 @@ export function BoringDecisionDesk({
   const [pending, setPending] = useState<PendingSend | null>(null);
   const [sending, setSending] = useState(false);
   const [progress, setProgress] = useState<{ sent: number; total: number } | null>(null);
-  const [banner, setBanner] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
+  /** `lines`: a banner with several messages (sent, not sent, already answered) shows one per line, each with its glyph. */
+  const [banner, setBanner] = useState<{ tone: "ok" | "err"; text: string; lines?: BannerLine[] } | null>(null);
   const [bannerOpen, setBannerOpen] = useState(false);
   const [sweepResult, setSweepResult] = useState<SweepResult | null>(null);
   const [waiverResult, setWaiverResult] = useState<WaiverResult | null>(null);
@@ -2283,6 +2341,13 @@ export function BoringDecisionDesk({
     });
   };
 
+  const closeBanner = (btn: HTMLElement) => {
+    const hadFocus = typeof document !== "undefined" && document.activeElement === btn;
+    const fallback = pageFallbackFocus(barRef.current);
+    setBanner(null);
+    if (hadFocus) refocusAfterClose([...fallback.slice(0, 1), () => barRef.current?.querySelector<HTMLElement>('[data-testid="boring-decision-send-btn"]:not(:disabled)'), ...fallback.slice(1)]);
+  };
+
   const executeBatch = (toSend: AnswerPayloadItem[], noteToSend = "") =>
     runExclusive(sendingRef, () => executeBatchInner(toSend, noteToSend));
   executeRef.current = executeBatch;
@@ -2313,7 +2378,7 @@ export function BoringDecisionDesk({
       if (res.error && res.results.length === 0) {
         // m3: say the answers were kept, with the same words as the shared notice.
         const kept = toSend.map((b) => notSentFailedText(itemsById.get(b.id), b, res.error!));
-        setBanner({ tone: "err", text: kept.join(" ") });
+        setBanner(bannerOf("err", kept.map((text) => ({ tone: "err", text }))));
         if (!mountedRef.current) toSend.forEach((b, i) => pushAnswerNotice(b.id, kept[i]));
         return;
       }
@@ -2363,7 +2428,11 @@ export function BoringDecisionDesk({
       setLastSent(okCount > 0 ? sentDetails : null);
       if (notSent.length > 0) {
         const head = okCount > 0 ? `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}. ` : "";
-        setBanner({ tone: "err", text: `${head}${notSent.join(" ")}${res.error ? ` ${res.error}` : failCount > 0 ? ` ${failCount} failed (kept open below).` : ""}` });
+        setBanner(bannerOf("err", [
+          ...(okCount > 0 ? [{ tone: "ok" as const, text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}.` }] : []),
+          ...notSent.map((text) => ({ tone: "err" as const, text })),
+          ...(res.error ? [{ tone: "err" as const, text: res.error }] : failCount > 0 ? [{ tone: "err" as const, text: `${failCount} failed (kept open below).` }] : []),
+        ]));
       } else if (res.error) {
         setBanner({ tone: "err", text: partialFailureText(okCount, toSend.length, res.unsent.length, failCount, res.error) });
       } else if (failCount > 0) setBanner({ tone: "err", text: okCount > 0 ? `Sent ${okCount}; ${failCount} failed (kept open below).` : `Not sent: ${failCount} failed (kept open below).` });
@@ -3037,11 +3106,13 @@ export function BoringDecisionDesk({
                 {banner ? (
                   <>
                     <span className={`boring-decision-banner ${banner.tone}`} data-testid="boring-decision-banner">
-                      {banner.text}
+                      {banner.lines && banner.lines.length > 1
+                        ? <span className="boring-decision-banner-lines">{banner.lines.map((l, i) => <span key={i} className={`boring-decision-banner-line is-${l.tone}`}>{l.text}</span>)}</span>
+                        : banner.text}
                     </span>
                     {/* m2: every bar message can be closed; Last sent details stay behind their toggle. */}
                     <button type="button" className="boring-decision-pill-preset" data-testid="boring-decision-banner-close"
-                      aria-label={`Close: ${banner.text}`} onClick={() => setBanner(null)}>Close</button>
+                      aria-label={`Close: ${banner.text}`} onClick={(e) => closeBanner(e.currentTarget)}>Close</button>
                   </>
                 ) : (
                   <span className="boring-decision-bar-hint">
