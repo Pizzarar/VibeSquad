@@ -3,7 +3,7 @@ import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh } from "./BoringDecisionDesk";
+import { AnswerNoticeDock, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
@@ -676,6 +676,8 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
             onOpen={id => { onSquad(id); pick("overlord"); }} />}
         </div>
       </div>
+      {/* idea-3424: answer notices (sent after Decide closed, no longer open), in flow above the bottom tabs */}
+      <AnswerNoticeDock />
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
         <ShellV2PhoneTabs active={activeTab === "Direction" ? "Needs" : activeTab} onPick={pickShellTab} needsCount={attention.total} />

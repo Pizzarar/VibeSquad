@@ -55,6 +55,8 @@ const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc, { lang: "tsx", jsx
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
+// Shared answer state (R9) lives in its own module; the desk imports it.
+writeFileSync(join(dir, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(join(ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
