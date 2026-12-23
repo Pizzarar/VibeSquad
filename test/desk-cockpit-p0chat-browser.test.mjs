@@ -89,7 +89,7 @@ test("right-stack Overlord composer gives the model and thinking controls room b
     await chooser;
     await more.click();
     const menu = page.getByRole("dialog", { name: "Composer controls" });
-    await menu.getByRole("button", { name: /Secure input/ }).waitFor();
+    await menu.getByRole("button", { name: "Secure Input" }).waitFor();
     assert.equal(await menu.getByRole("button", { name: /Attach|^Stop$|Interrupt/ }).count(), 0, "row buttons are not repeated in the menu");
     await page.keyboard.press("Escape");
     assert.ok(await send.evaluate(button => button.getBoundingClientRect().bottom <= window.innerHeight));

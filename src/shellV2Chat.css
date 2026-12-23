@@ -343,11 +343,16 @@ html[data-vibe="boring"] .shell-v2-right-chat .composer-row > :is(.boring-compos
   white-space: nowrap;
 }
 .shell-v2-chat-config-toggle > .shell-v2-chat-config-model { flex: 0 1 auto; }
-@container one-chat-row (max-width: 520px) {
+/* Cutoffs leave the model name at least 64px mid-turn, when Stop and Interrupt share its line. */
+@container one-chat-row (max-width: 560px) {
   .composer-interrupt-label, .shell-v2-chat-config-think > span { display: none; }
 }
-@container one-chat-row (max-width: 360px) {
+@container one-chat-row (max-width: 400px) {
   .shell-v2-chat-config-provider:not([data-staged]) { display: none; }
+}
+@container one-chat-row (300px < width <= 346px) {
+  html[data-vibe="boring"] .shell-v2-right-chat .composer-row > :is(.boring-composer-icon, .composer-stop-btn, .composer-interrupt-btn) { width: auto; min-width: 30px; padding: 0; }
+  html[data-vibe="boring"] .shell-v2-right-chat .composer-row > .shell-v2-chat-config-toggle { gap: 5px; padding-inline: 4px; }
 }
 /* Mid-turn at the narrowest widths the turn buttons take their own line, with room for the word; model and Send share the next. */
 @container one-chat-row (max-width: 300px) {
