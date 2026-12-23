@@ -3019,6 +3019,7 @@ html[data-vibe="boring"] .boring-decision-stopped-link[data-targeted="true"] { b
 html[data-vibe="boring"] .boring-one-decide-title-row { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; width: 100%; }
 html[data-vibe="boring"] .boring-one-decide-title { margin: 0; font-size: 22px; font-weight: 800; color: var(--text-1); }
 html[data-vibe="boring"] .boring-one-decide-count { font-size: 15px; font-weight: 700; color: var(--st-attn); }
+html[data-vibe="boring"] .boring-one-decide-count.is-zero { color: var(--text-3); }
 html[data-vibe="boring"] .boring-one-decide-actions { margin-left: auto; display: flex; align-items: center; gap: 10px; }
 html[data-vibe="boring"] .boring-one-decide-updated { font-size: 12px; color: var(--text-3); }
 html[data-vibe="boring"] .boring-one-decide-scope { font-size: 13px; color: var(--text-2); margin: 4px 0 12px; }

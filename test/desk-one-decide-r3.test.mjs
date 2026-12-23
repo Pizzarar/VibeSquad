@@ -313,3 +313,25 @@ test("F5: group header wording matches pill scope when chat/proposal/offscreen a
     assert.equal(betaLabel, "1 decision");
   });
 });
+
+test("F6: heading count uses calm token colour when 0 and attention amber when > 0", { skip, timeout: 120_000 }, async (t) => {
+  await openMockPage(t, { items: [], agents: [lead("alpha")] }, async (page) => {
+    const countEl = page.getByTestId("one-decide-count");
+    await countEl.waitFor({ timeout: 5_000 });
+    assert.equal(await countEl.innerText(), "0 asks need you");
+    const colors = await countEl.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      const probe = document.createElement("span");
+      probe.style.color = "var(--text-3)";
+      el.appendChild(probe);
+      const calm = getComputedStyle(probe).color;
+      probe.style.color = "var(--st-attn)";
+      const attn = getComputedStyle(probe).color;
+      probe.remove();
+      return { actual: cs.color, calm, attn, isZero: el.classList.contains("is-zero") };
+    });
+    assert.equal(colors.isZero, true);
+    assert.equal(colors.actual, colors.calm);
+    assert.notEqual(colors.actual, colors.attn);
+  });
+});

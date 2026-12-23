@@ -3354,7 +3354,7 @@ export function BoringDecisionDesk({
         {isOneDecide ? (
           <div className="boring-one-decide-title-row">
             <h1 className="boring-one-decide-title" ref={decideHeadingRef} tabIndex={-1}>Decide</h1>
-            <span className="boring-one-decide-count" data-testid="one-decide-count">
+            <span className={`boring-one-decide-count${decideCounts.total === 0 ? " is-zero" : ""}`} data-testid="one-decide-count">
               {decideCounts.total === null ? "Status unknown" : `${decideCounts.total} ${decideCounts.total === 1 ? "ask needs" : "asks need"} you`}
             </span>
             <div className="boring-one-decide-actions">
