@@ -33,7 +33,7 @@ test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clau
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "e8205c3dca0b5357c992f8a7d593047fcaa96d4d6dc5f5fbe8e68999240be77d"); // idea-3138 fu2 fix: lane-lead Routing note gets the vs.ui-phase=1 sentence; Overlord HUB line dropped. Before: d24d3604 (idea-3109: pack order only; per-profile prompts byte-identical to 94202ef7)
+  assert.equal(hash.digest("hex"), "c8cbaabc51be7837f1d36a50b80acd577007f3195907c965704d1f17a4c10050"); // idea-3396: lead-pack Full-suite slot line names the 2h background timeout. Before: e8205c3d (idea-3138 fu2 fix: lane-lead Routing note gets the vs.ui-phase=1 sentence; Overlord HUB line dropped. Before: d24d3604 (idea-3109: pack order only; per-profile prompts byte-identical to 94202ef7))
 });
 
 const eligible = {
