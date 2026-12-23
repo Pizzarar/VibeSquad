@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ART_DUET, ART_PAINTERS } from "../server/art-duet.mjs";
-import { assembleDarkroomSendPayload, resolveDarkroomTargets } from "../src/darkroomDispatch.ts";
+import { assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, batchTarget, resolveDarkroomTargets } from "../src/darkroomDispatch.ts";
 
 const context = { projectId: "studio", selectedAgentId: "buddy" };
 const agent = (id, profile, role = "worker") => ({
@@ -65,4 +65,26 @@ test("count and UTF-8 JSON limits preserve notes, account for the omission notic
   assert.throws(() => assembleDarkroomSendPayload(payload, { maxBytes: 1 }), /exceed/);
   const all = assembleDarkroomSendPayload(payload);
   assert.deepEqual(assembleDarkroomSendPayload(payload, { maxBytes: bytes(all) }), all);
+});
+
+test("one brief covers every missing slot and carries the place's look", () => {
+  const pilot = { title: "Night Pilot", kind: "cast", unit: "Alpha", brief: "Deck coat." };
+  const gate = { title: "North Gate" };
+  const look = { anchor: "art/clerk.png", palette: ["#111111", "#222222"] };
+  const text = assembleMissingBatchBrief([pilot, gate], look);
+  assert.match(text, /these 2 missing/);
+  assert.match(text, /Slot 1 of 2\nTitle: Night Pilot\nKind: cast\nUnit: Alpha\nDeck coat\./);
+  assert.match(text, /Slot 2 of 2\nTitle: North Gate\n\nMatch the style of: art\/clerk\.png\nPalette: #111111 #222222$/);
+  assert.equal(assembleMissingBatchBrief([gate], look), assembleMissingSlotBrief(gate, look));
+  assert.doesNotMatch(assembleMissingBatchBrief([pilot, gate]), /style of|Palette|undefined/);
+  assert.throws(() => assembleMissingBatchBrief([]), /Nothing is missing/);
+});
+
+test("a batch goes to the Art Agent, then the lead, then the Buddy, never another worker", () => {
+  const worker = agent("worker", "Implement");
+  const pick = (agents) => batchTarget(resolveDarkroomTargets(agents, { projectId: "studio", selectedAgentId: "worker" }))?.id;
+  assert.equal(pick([worker, buddy, lead, director]), "director");
+  assert.equal(pick([worker, buddy, lead]), "lead");
+  assert.equal(pick([worker, buddy]), "buddy");
+  assert.equal(pick([worker]), undefined);
 });

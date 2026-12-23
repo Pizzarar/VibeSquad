@@ -918,7 +918,11 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-missing-box {
   border: 2px dashed var(--dr-muted);
   color: var(--dr-muted);
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 400;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-missing-box[data-asked] {
+  border-color: var(--dr-active);
+  color: var(--dr-active);
 }
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-label {
   display: block;
@@ -926,9 +930,7 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-label {
   margin-top: 8px;
   font-size: 13px;
   line-height: 1.25;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-wrap:is(:hover, :focus-within) .dr-mock-tile-triage {
   opacity: 1;
@@ -953,7 +955,7 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-main .dr-board-card 
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-main .dr-board-open {
   background: transparent;
 }
-html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-main .dr-board-thumb {
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-main .dr-board-card .dr-board-thumb {
   background: var(--dr-bg);
 }
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-main .dr-board-thumb img {
@@ -1042,12 +1044,77 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-lineup-note {
   color: var(--dr-body);
 }
 
+/* "All together": every piece at one scale, on the place's own backdrop when it has one. */
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-together-wrap {
+  padding: 18px 20px;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-together {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  align-content: flex-end;
+  gap: 16px 20px;
+  min-height: 420px;
+  padding: 20px;
+  margin-bottom: 12px;
+  background: var(--dr-bg);
+  border-bottom: 4px solid var(--violet, #9b72e8);
+  overflow: hidden;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-together-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-together .dr-board-thumb {
+  width: auto;
+  height: auto;
+  aspect-ratio: auto;
+  background: transparent;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-together-backdrop .dr-board-thumb {
+  width: 100%;
+  height: 100%;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-together-backdrop img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  image-rendering: pixelated;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root button.dr-mock-together-item {
+  display: block;
+  max-width: 100%;
+  border: 0;
+  padding: 4px;
+  background: none;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root button.dr-mock-together-item img {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  zoom: var(--dr-scale, 1);
+  image-rendering: pixelated;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root button.dr-mock-together-item:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  outline: 2px solid var(--dr-active);
+  outline-offset: 0;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-together-item .dr-mock-missing-box {
+  width: 112px;
+  padding: 6px;
+  text-align: center;
+  overflow-wrap: anywhere;
+  background: var(--dr-bg);
+}
+
 /* Right inspector aside (Take compare + Style anchor/palette) */
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-aside {
   flex: 0 0 clamp(270px, 25%, 340px);
   padding: 18px 20px;
   background: var(--dr-future);
-  border-left: 1px solid var(--dr-line);
   overflow: auto;
   display: flex;
   flex-direction: column;
