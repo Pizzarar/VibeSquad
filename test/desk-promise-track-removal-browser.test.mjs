@@ -370,6 +370,8 @@ test("from the overview, pressing a station button shows that station over the o
 
 test("an unsaved Wireframe draft survives Project overview and back (Back to Cockpit, and the station button)", { skip, timeout: 90_000 }, async t => {
   await visit(t, { url: "/?team=vibesquad&focus=1&agent=station%3Awireframe", lanes: [DONE_LANE] }, async page => {
+    // Wireframe R2 opens on the "Pick a screen" mock picker when no screen is specified; switch to Boxes to draft.
+    await page.getByTestId("wf-view-boxes").click();
     const station = page.getByTestId("wireframe-station");
     await station.waitFor();
     const boxes = station.locator(".wf-box");

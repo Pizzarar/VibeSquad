@@ -28,7 +28,9 @@ export const riffMock = (project: string, id: string, instruction: string, spec?
   call<{ artifactId: string; version: number }>(`${BASE}/${encodeURIComponent(id)}/riff`, { project, instruction, spec, version }, f);
 
 // L1: list captured screens and start a mock from one.
-export const listUiPackScreens = async (project: string, f?: typeof fetch) =>
-  (await call<{ screens: UiPackScreen[] }>(`${BASE}/screens?project=${encodeURIComponent(project)}`, undefined, f)).screens;
+export const listUiPackScreens = async (project: string, f?: typeof fetch): Promise<UiPackScreen[]> => {
+  const res = await call<{ screens?: UiPackScreen[] }>(`${BASE}/screens?project=${encodeURIComponent(project)}`, undefined, f);
+  return Array.isArray(res.screens) ? res.screens : [];
+};
 export const createMockFromScreen = (project: string, screenId: string, f?: typeof fetch) =>
   call<{ artifactId: string; version: number; screenId?: string }>(`${BASE}/from-screen`, { project, screenId }, f);

@@ -9,8 +9,11 @@ import { resolveManagedScratchRoot } from "./scratch-paths.mjs";
 export const UI_PACK_DIR = ".ui-pack";
 export const MAX_MANIFEST_BYTES = 256 * 1024;
 export const MAX_PNG_BYTES = 8 * 1024 * 1024;
+export const MAX_PNG_DIMENSION = 16384;
+export const MAX_VIEWPORT_DIMENSION = 16384;
 const ENTRY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const SCREEN_ID_RE = /^[a-z][a-z0-9-]{0,63}$/;
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 const fail = (code, msg) => { throw new MockArtifactError(code, msg); };
 
@@ -72,16 +75,36 @@ function resolveSafePackFile(dir, relPath, { maxBytes, kind }) {
   const st = lstatSync(resolved, { throwIfNoEntry: false });
   if (!st) fail("SCREEN_NOT_FOUND", `Missing ${kind} file`);
   if (st.isSymbolicLink() || !st.isFile()) fail("INVALID_STORE_PATH", `Invalid ${kind} file`);
+  if (kind === "png" && path.extname(resolved).toLowerCase() !== ".png") {
+    fail("INVALID_STORE_PATH", "PNG entry must point to a .png file");
+  }
   if (st.size > maxBytes) fail("MOCK_TOO_LARGE", `${kind} file exceeds size cap (${st.size} > ${maxBytes})`);
   assertInsideRealDir(dir, resolved);
   return resolved;
+}
+
+function validateRegion(raw) {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    fail("INVALID_MANIFEST", "Invalid region entry in manifest");
+  }
+  const { id, title, kind, x, y, w, h } = raw;
+  if (typeof id !== "string" || !ENTRY_ID_RE.test(id)) fail("INVALID_MANIFEST", "Invalid region id in manifest");
+  if (typeof title !== "string" || !title.trim() || title.length > 80 || title.includes("\0")) {
+    fail("INVALID_MANIFEST", "Invalid region title in manifest");
+  }
+  if (typeof kind !== "string" || !ENTRY_ID_RE.test(kind)) fail("INVALID_MANIFEST", "Invalid region kind in manifest");
+  for (const n of [x, y, w, h]) {
+    if (typeof n !== "number" || !Number.isFinite(n)) fail("INVALID_MANIFEST", "Invalid region coordinates in manifest");
+  }
+  if (x < 0 || y < 0 || w <= 0 || h <= 0) fail("INVALID_MANIFEST", "Invalid region dimensions in manifest");
+  return { id, title: title.trim(), kind, x, y, w, h };
 }
 
 function validateEntry(raw) {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     fail("INVALID_MANIFEST", "Invalid ui-pack screen entry");
   }
-  const { id, screenId, name, theme, capturedAt, htmlFile, pngFile } = raw;
+  const { id, screenId, name, theme, capturedAt, htmlFile, pngFile, viewport, regions } = raw;
   if (typeof id !== "string" || !ENTRY_ID_RE.test(id)) fail("INVALID_MANIFEST", "Invalid screen entry id");
   const resolvedScreenId = screenId ?? id.toLowerCase().replace(/[^a-z0-9-]/g, "-");
   if (typeof resolvedScreenId !== "string" || !SCREEN_ID_RE.test(resolvedScreenId)) {
@@ -97,7 +120,25 @@ function validateEntry(raw) {
   if (typeof htmlFile !== "string" || !htmlFile.trim() || typeof pngFile !== "string" || !pngFile.trim()) {
     fail("INVALID_MANIFEST", "Missing htmlFile or pngFile in manifest");
   }
-  return { id, screenId: resolvedScreenId, name: name.trim(), theme, capturedAt, htmlFile, pngFile };
+  let validViewport;
+  if (viewport !== undefined) {
+    if (typeof viewport !== "object" || viewport === null || Array.isArray(viewport)
+      || typeof viewport.width !== "number" || !Number.isFinite(viewport.width) || viewport.width <= 0 || viewport.width > MAX_VIEWPORT_DIMENSION
+      || typeof viewport.height !== "number" || !Number.isFinite(viewport.height) || viewport.height <= 0 || viewport.height > MAX_VIEWPORT_DIMENSION) {
+      fail("INVALID_MANIFEST", "Invalid viewport in manifest");
+    }
+    validViewport = { width: viewport.width, height: viewport.height };
+  }
+  let validRegions;
+  if (regions !== undefined) {
+    if (!Array.isArray(regions) || regions.length > 32) fail("INVALID_MANIFEST", "Invalid regions in manifest");
+    validRegions = regions.map(validateRegion);
+  }
+  return {
+    id, screenId: resolvedScreenId, name: name.trim(), theme, capturedAt, htmlFile, pngFile,
+    ...(validViewport ? { viewport: validViewport } : null),
+    ...(validRegions ? { regions: validRegions } : null),
+  };
 }
 
 function readManifest(project, options) {
@@ -123,8 +164,10 @@ function readManifest(project, options) {
 export function listUiPackScreens(project, options) {
   const manifest = readManifest(project, options);
   if (!manifest) return [];
-  return manifest.screens.map(({ id, screenId, name, theme, capturedAt }) => ({
+  return manifest.screens.map(({ id, screenId, name, theme, capturedAt, viewport, regions }) => ({
     id, screenId, name, theme, capturedAt,
+    ...(viewport ? { viewport } : null),
+    ...(regions ? { regions } : null),
   }));
 }
 
@@ -149,5 +192,19 @@ export function readUiPackScreenHtml(project, id, options) {
 export function readUiPackScreenPng(project, id, options) {
   const { dir, entry } = findScreenEntry(project, id, options);
   const file = resolveSafePackFile(dir, entry.pngFile, { maxBytes: MAX_PNG_BYTES, kind: "png" });
-  return { entry, buffer: readFileSync(file) };
+  const buffer = readFileSync(file);
+  if (buffer.length < 24 || !buffer.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)) {
+    fail("INVALID_CONTENT", "Invalid PNG file");
+  }
+  const ihdrLen = buffer.readUInt32BE(8);
+  const ihdrType = buffer.subarray(12, 16).toString("ascii");
+  if (ihdrLen !== 13 || ihdrType !== "IHDR") {
+    fail("INVALID_CONTENT", "Invalid PNG header");
+  }
+  const width = buffer.readUInt32BE(16);
+  const height = buffer.readUInt32BE(20);
+  if (width === 0 || height === 0 || width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION) {
+    fail("INVALID_CONTENT", "Invalid PNG dimensions");
+  }
+  return { entry, buffer };
 }

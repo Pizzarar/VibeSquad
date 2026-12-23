@@ -2,6 +2,16 @@
 /** createdBy: "import" (pasted/imported), "snapshot" (captured screen), "seat" (model-written), or legacy "owner"; all require "Run it" before scripts run. */
 export type MockVersion = { version: number; title?: string | null; createdAt?: string; createdBy?: string | null; html?: string };
 
+export type UiPackRegion = {
+  id: string;
+  title: string;
+  kind: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+};
+
 export type UiPackScreen = {
   id: string;
   screenId: string;
@@ -9,6 +19,8 @@ export type UiPackScreen = {
   theme: "dark" | "light";
   capturedAt: string;
   pngUrl: string;
+  viewport?: { width: number; height: number };
+  regions?: UiPackRegion[];
 };
 
 /** Format a captured ISO timestamp into a short readable label in US Eastern time (R15). */

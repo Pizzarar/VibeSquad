@@ -61,11 +61,29 @@ test("with versions: renders selected version in MockFrame, toolbar, undo, save 
   assert.match(h, /data-testid="mock-open-chat"/);
 });
 
-test("busy disables pin and open-chat; error shown; missingLink shows plain banner with Start fresh", () => {
-  const h = render({ versions: [{ version: 1, html: "<p>x</p>", createdBy: "seat" }], selectedVersion: 1, busy: true, error: "boom" });
+test("busy disables pin, open-chat, and Previous mocks picker; error shown; missingLink shows plain banner with Start fresh", () => {
+  const h = render({
+    versions: [{ version: 1, html: "<p>x</p>", createdBy: "seat" }],
+    selectedVersion: 1,
+    currentArtifactId: "mock_a",
+    mockHistory: ["mock_a", "mock_b"],
+    onSelectHistoryMock: noop,
+    busy: true,
+    error: "boom",
+  });
   assert.match(h, /data-testid="mock-pin"[^>]*disabled/);
   assert.match(h, /data-testid="mock-open-chat"[^>]*disabled/);
+  assert.match(h, /data-testid="mock-history-picker"[^>]*disabled/);
   assert.match(h, /boom/);
+  const idle = render({
+    versions: [{ version: 1, html: "<p>x</p>", createdBy: "seat" }],
+    selectedVersion: 1,
+    currentArtifactId: "mock_a",
+    mockHistory: ["mock_a", "mock_b"],
+    onSelectHistoryMock: noop,
+    busy: false,
+  });
+  assert.doesNotMatch(idle, /data-testid="mock-history-picker"[^>]*disabled/);
   const missing = render({ missingLink: true, onClearMissingLink: noop });
   assert.match(missing, /data-testid="mock-missing-link"/);
   assert.match(missing, /data-testid="mock-clear-missing"/);
