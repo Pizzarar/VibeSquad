@@ -603,6 +603,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     }
   }, [shellV2]);
   const [shellCardId, setShellCardId] = useState<string | null>();
+  const [shellCardTitle, setShellCardTitle] = useState<{ workId: string; title: string } | null>(null);
   const [projectOverview, setProjectOverview] = useState(false);
 
   usePlainAttribute();
@@ -1413,11 +1414,17 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   // An explicit empty string or null clears the selection so Hold card never stays aimed at a previously picked card.
   useEffect(() => {
     const onCard = (e: Event) => {
-      const detail = (e as CustomEvent<{ workId?: unknown }>).detail;
+      const detail = (e as CustomEvent<{ workId?: unknown; title?: unknown }>).detail;
       if (!detail || !("workId" in detail)) return;
       const workId = detail.workId;
-      if (typeof workId === "string") setShellCardId(workId.trim() ? workId : null);
-      else if (workId === null) setShellCardId(null);
+      const title = typeof detail.title === "string" && detail.title.trim() ? detail.title.trim() : null;
+      if (typeof workId === "string" && workId.trim()) {
+        setShellCardId(workId);
+        setShellCardTitle(title ? { workId, title } : null);
+      } else if (typeof workId === "string" || workId === null) {
+        setShellCardId(null);
+        setShellCardTitle(null);
+      }
     };
     window.addEventListener(SHELL_SELECT_CARD_EVENT, onCard);
     return () => window.removeEventListener(SHELL_SELECT_CARD_EVENT, onCard);
@@ -1640,7 +1647,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam
           ? <DeskControllerFlip key={controllerTeam.id} team={controllerTeam} />
           : laneFlip} feed={schedulerFeed} workspace={workspace}
-        selected={mode === "decisions" ? null : selectedCard} work={mode === "decisions" ? null : selectedWork} setSelected={setShellCardId}
+        selected={mode === "decisions" ? null : selectedCard} work={mode === "decisions" ? null : selectedWork}
+        selectedTitle={mode === "decisions" || !selectedWork ? null : (shellCardTitle?.workId === selectedWork.workId ? shellCardTitle.title : null)}
+        setSelected={setShellCardId}
         cockpit={cockpit ? {
           mainRef, banners: <>{bannerItems.filter(banner => banner !== exposure)}{asleepBar}</>,
           exposure,

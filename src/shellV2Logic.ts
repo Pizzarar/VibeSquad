@@ -16,8 +16,11 @@ export const SHELL_EVENT = "vs:shell-changed";
 /** A surface picked a scheduled card (detail.workId). The shell makes it the selected card, the one Hold card / Lift act on.
  *  The removed Promise track column used to set it; since 12-22 the Timeline board publishes it (idea-3140). */
 export const SHELL_SELECT_CARD_EVENT = "vs:shell-select-card";
-export function publishShellCard(workId: string) {
-  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(SHELL_SELECT_CARD_EVENT, { detail: { workId } }));
+export function publishShellCard(workId: string, title?: string) {
+  if (typeof window !== "undefined") {
+    const cleanTitle = typeof title === "string" ? title.trim() : "";
+    window.dispatchEvent(new CustomEvent(SHELL_SELECT_CARD_EVENT, { detail: { workId, ...(cleanTitle ? { title: cleanTitle } : {}) } }));
+  }
 }
 export const PLAIN_EVENT = "vs:plain-changed";
 export const SKIN_EVENT = "vs:skin-changed";

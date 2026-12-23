@@ -786,29 +786,34 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const hasActivePick = (ganttActive || viewMode === "features") ? featurePick !== null
     : viewMode === "board" ? boardPick !== null
     : selection.kind !== "project";
+  const pickedFeatureName = pickedFeatureRow?.name;
   const lastPublishedWorkId = useRef<string | null | undefined>(undefined);
+  const lastPublishedTitle = useRef<string | undefined>(undefined);
   const lastProjectRef = useRef(project);
   useEffect(() => {
     if (lastProjectRef.current !== project) {
       lastProjectRef.current = project;
       lastPublishedWorkId.current = undefined;
+      lastPublishedTitle.current = undefined;
       setFeaturePick(null);
       setBoardPick(null);
       setSelection({ kind: "project" });
       return;
     }
     if (selectedWorkId) {
-      if (lastPublishedWorkId.current !== selectedWorkId) {
+      if (lastPublishedWorkId.current !== selectedWorkId || lastPublishedTitle.current !== pickedFeatureName) {
         lastPublishedWorkId.current = selectedWorkId;
-        publishShellCard(selectedWorkId);
+        lastPublishedTitle.current = pickedFeatureName;
+        publishShellCard(selectedWorkId, pickedFeatureName);
       }
       return;
     }
     if (lastPublishedWorkId.current !== null && (lastPublishedWorkId.current !== undefined || hasActivePick)) {
       lastPublishedWorkId.current = null;
+      lastPublishedTitle.current = undefined;
       publishShellCard("");
     }
-  }, [project, selectedWorkId, hasActivePick]);
+  }, [project, selectedWorkId, pickedFeatureName, hasActivePick]);
   const selectedSpace = selection.kind === "space" ? model.spaces.find(space => same(space.id, selection.id))
     : selectedCard ? model.spaces.find(space => same(space.id, selectedCard.spaceId)) : undefined;
   const effectiveSelection: TimelineSelection = selection.kind === "card" && !selectedCard || selection.kind === "space" && !selectedSpace

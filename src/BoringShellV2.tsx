@@ -20,6 +20,7 @@ import {
   applyPlain, applySkin, cockpitTrack, formatUsd, hasRecordedSpend, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, readSkin, revertConfirmText, revertLabel, revertNote,
   revertProjectToClassic, revertState, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SHELL_EVENT, SKIN_EVENT, spendSummary, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
+import { featureName } from "./featureTimelineLogic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
 import "./boringShellV2.css";
 import "./shellV2Weird.css";
@@ -148,7 +149,7 @@ async function readStatusNow(): Promise<SchedulerStatus> {
   return status;
 }
 
-type HoldConfirm = { kind: "lift" | "place"; scope: HoldScope; label: string; requests: HoldRequest[]; sig: string };
+type HoldConfirm = { kind: "lift" | "place"; scope: HoldScope; label: string; displayLabel: string; requests: HoldRequest[]; sig: string };
 const holdSig = (t: HoldTarget) => JSON.stringify([t.held, t.label, t.place, t.lift]);
 const requestTargetKey = (r: HoldRequest) => (r.body.workId ? `w:${r.body.workId}` : `p:${r.body.project ?? ""}`);
 function changedHoldTargets(prev: HoldRequest[], next: HoldRequest[]): HoldRequest[] {
@@ -161,7 +162,7 @@ function changedHoldTargets(prev: HoldRequest[], next: HoldRequest[]): HoldReque
   return changed;
 }
 
-export function HoldControls({ targets, resolve, onDone, placement, request, closeConfirmRef, onConfirmOpen }: {
+export function HoldControls({ targets, resolve, onDone, placement, request, closeConfirmRef, onConfirmOpen, displayLabels, disabledHints }: {
   targets: Record<HoldScope, HoldTarget>;
   /** Recomputes the targets from a fresh scheduler read. */
   resolve: (status: SchedulerStatus) => Record<HoldScope, HoldTarget>;
@@ -170,8 +171,18 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
   request: { busy: boolean; pending: RefObject<boolean>; setBusy: (busy: boolean) => void };
   closeConfirmRef?: RefObject<(() => void) | null>;
   onConfirmOpen?: () => void;
+  /** Mock-popover-only display labels (keeps target.label / holdSig / payloads unchanged). */
+  displayLabels?: Record<HoldScope, string>;
+  /** Mock-popover-only disabled hints. */
+  disabledHints?: Partial<Record<HoldScope, string | null>>;
 }) {
   const isMock = placement === "mock";
+  const displayOf = (scope: HoldScope) => (isMock && displayLabels ? displayLabels[scope] : targets[scope].label);
+  const disabledOf = (scope: HoldScope) => {
+    const raw = targets[scope].disabled;
+    if (!raw || !isMock || !disabledHints || !(scope in disabledHints)) return raw;
+    return disabledHints[scope] ?? raw;
+  };
   const { busy, pending, setBusy } = request;
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirm, setConfirm] = useState<HoldConfirm | null>(null);
@@ -249,7 +260,7 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
       setMenuOpen(false);
     };
   }
-  const run = async (scope: HoldScope, requests: HoldRequest[], verb: string) => {
+  const run = async (scope: HoldScope, requests: HoldRequest[], verb: string, displayLabel?: string) => {
     if (pending.current) return;
     pending.current = true;
     setBusy(true);
@@ -260,7 +271,12 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
       if (!list.length) throw new Error("nothing left to hold");
       await send(list);
     } catch (e) {
-      setError(`${verb} failed: ${e instanceof Error ? e.message : String(e)}`);
+      const msg = e instanceof Error ? e.message : String(e);
+      if (isMock && displayLabel) {
+        setError(verb === "Lift" ? `Could not resume ${displayLabel}: ${msg}` : `Could not hold ${displayLabel}: ${msg}`);
+      } else {
+        setError(`${verb} failed: ${msg}`);
+      }
       if (verb === "Lift") holdRef.current?.dispatchEvent(new CustomEvent("vs:hold-lift-error", { bubbles: true }));
     } finally {
       pending.current = false;
@@ -271,6 +287,79 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
     }
   };
   const confirmBody = (c: HoldConfirm) => {
+    if (isMock) {
+      const d = c.displayLabel;
+      if (c.kind === "lift") {
+        if (c.scope === "card") {
+          return {
+            label: `Resume this feature: ${d}`,
+            testId: "shell-v2-lift-confirm",
+            text: `Resume this feature: ${d}? Work can start again.`,
+            yesTestId: "shell-v2-lift-yes",
+            yesLabel: "Resume feature",
+            noTestId: "shell-v2-lift-no",
+            noLabel: "Keep held",
+            verb: "Lift",
+          };
+        }
+        if (c.scope === "lane") {
+          return {
+            label: `Resume everything in ${d}`,
+            testId: "shell-v2-lift-confirm",
+            text: `Resume everything in ${d}? Work can start again.`,
+            yesTestId: "shell-v2-lift-yes",
+            yesLabel: "Resume all",
+            noTestId: "shell-v2-lift-no",
+            noLabel: "Keep held",
+            verb: "Lift",
+          };
+        }
+        return {
+          label: `Resume the whole project: ${d}`,
+          testId: "shell-v2-lift-confirm",
+          text: `Resume the whole project: ${d}? Work can start again.`,
+          yesTestId: "shell-v2-lift-yes",
+          yesLabel: "Resume project",
+          noTestId: "shell-v2-lift-no",
+          noLabel: "Keep held",
+          verb: "Lift",
+        };
+      }
+      if (c.scope === "card") {
+        return {
+          label: `Hold this feature: ${d}`,
+          testId: "shell-v2-hold-confirm",
+          text: `Hold this feature: ${d}? It will pause until you resume it.`,
+          yesTestId: "shell-v2-hold-yes",
+          yesLabel: "Hold feature",
+          noTestId: "shell-v2-hold-no",
+          noLabel: "Cancel",
+          verb: "Hold",
+        };
+      }
+      if (c.scope === "lane") {
+        return {
+          label: `Hold everything in ${d}`,
+          testId: "shell-v2-hold-confirm",
+          text: `Hold everything in ${d}? Work queued later is not held.`,
+          yesTestId: "shell-v2-hold-yes",
+          yesLabel: "Hold everything",
+          noTestId: "shell-v2-hold-no",
+          noLabel: "Cancel",
+          verb: "Hold",
+        };
+      }
+      return {
+        label: `Hold the whole project: ${d}`,
+        testId: "shell-v2-hold-confirm",
+        text: `Hold the whole project: ${d}? Active work will pause until you resume.`,
+        yesTestId: "shell-v2-hold-yes",
+        yesLabel: "Hold project",
+        noTestId: "shell-v2-hold-no",
+        noLabel: "Cancel",
+        verb: "Hold",
+      };
+    }
     if (c.kind === "lift") {
       return {
         label: `Lift hold on ${c.label}`,
@@ -320,11 +409,12 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
   };
   if (isMock) {
     const allTarget = targets.all;
+    const allDisplay = displayOf("all");
     const anyEnabled = !targets.card.disabled || !targets.lane.disabled || !allTarget.disabled;
-    const mockChoices: { scope: HoldScope; label: string; heldLabel: string; testId: string }[] = [
-      { scope: "card", label: "Hold feature", heldLabel: "Resume feature", testId: "shell-v2-hold-card" },
-      { scope: "lane", label: "Hold lane", heldLabel: "Resume lane", testId: "shell-v2-hold-lane" },
-      { scope: "all", label: "Hold project", heldLabel: "Resume project", testId: "shell-v2-hold-all-choice" },
+    const mockChoices: { scope: HoldScope; label: string; heldLabel: string; disabledLabel: string; disabledHeldLabel: string; sep: string; testId: string }[] = [
+      { scope: "card", label: "Hold this feature", heldLabel: "Resume this feature", disabledLabel: "Hold this feature", disabledHeldLabel: "Resume this feature", sep: ": ", testId: "shell-v2-hold-card" },
+      { scope: "lane", label: "Hold everything in", heldLabel: "Resume everything in", disabledLabel: "Hold everything", disabledHeldLabel: "Resume everything", sep: " ", testId: "shell-v2-hold-lane" },
+      { scope: "all", label: "Hold the whole project", heldLabel: "Resume the whole project", disabledLabel: "Hold the whole project", disabledHeldLabel: "Resume the whole project", sep: ": ", testId: "shell-v2-hold-all-choice" },
     ];
     const activeConfirm = confirm ? confirmBody(confirm) : null;
     return (
@@ -340,10 +430,10 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
         <button type="button" ref={triggerBtn} className="shell-v2-hold-button"
           data-testid="shell-v2-hold-all" data-held={allTarget.held || undefined} aria-pressed={allTarget.held}
           aria-expanded={menuOpen || !!confirm} aria-controls={menuOpen || confirm ? "shell-v2-hold-popover" : undefined}
-          aria-label={allTarget.held ? `Resume or hold (${allTarget.label} held)` : `Hold or resume (${allTarget.label})`}
-          title={!anyEnabled ? (allTarget.disabled ?? targets.card.disabled ?? targets.lane.disabled ?? undefined)
-            : allTarget.held ? `${allTarget.label} is held. Choose what to resume or hold.`
-              : `Hold or resume a feature, its lane, or ${allTarget.label}`}
+          aria-label={allTarget.held ? `Resume or hold (${allDisplay} held)` : `Hold or resume (${allDisplay})`}
+          title={!anyEnabled ? (disabledOf("all") ?? disabledOf("card") ?? disabledOf("lane") ?? undefined)
+            : allTarget.held ? `${allDisplay} is held. Choose what to resume or hold.`
+              : `Hold or resume a feature, its group, or ${allDisplay}`}
           disabled={!anyEnabled || busy}
           onClick={() => {
             if (menuOpen || confirm) {
@@ -368,18 +458,21 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
                     const c = confirm;
                     setConfirm(null);
                     setMenuOpen(false);
-                    void run(c.scope, c.requests, activeConfirm.verb);
+                    void run(c.scope, c.requests, activeConfirm.verb, c.displayLabel);
                   }}>{activeConfirm.yesLabel}</button>
                   <button type="button" ref={cancelBtn} data-testid={activeConfirm.noTestId} onClick={closeConfirm}>{activeConfirm.noLabel}</button>
                 </div>
               </div>
             ) : (
               <div className="shell-v2-hold-popover-list">
-                {mockChoices.map(({ scope, label, heldLabel, testId }) => {
+                {mockChoices.map(({ scope, label, heldLabel, disabledLabel, disabledHeldLabel, sep, testId }) => {
                   const t = targets[scope];
+                  const dLabel = displayOf(scope);
+                  const hint = disabledOf(scope);
                   const isDisabled = !!t.disabled || busy;
-                  const actionText = t.held ? heldLabel : label;
+                  const actionText = t.disabled ? (t.held ? disabledHeldLabel : disabledLabel) : (t.held ? heldLabel : label);
                   const lane = scope === "lane";
+                  const fullLabel = t.disabled ? actionText : `${actionText}${sep}${dLabel}`;
                   return (
                     <div key={scope} className="shell-v2-hold-option-row">
                       <button type="button" ref={node => { buttons.current[scope] = node; }}
@@ -387,25 +480,25 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
                         data-testid={testId}
                         data-held={t.held || undefined}
                         aria-pressed={t.held}
-                        aria-label={t.disabled ? actionText : `${actionText} (${t.label})`}
-                        title={t.disabled ?? (t.held ? `${t.label} is held. Lifting asks first.`
-                          : lane ? `Holds the cards in ${t.label} that exist right now. Work queued later is not held. Asks first.`
-                            : `Hold ${t.label} (asks first)`)}
+                        aria-label={fullLabel}
+                        title={hint ?? (t.held ? `${lane ? `Everything in ${dLabel}` : dLabel} is held. Resuming asks first.`
+                          : lane ? `Hold everything in ${dLabel} that exists right now. Work queued later is not held. Asks first.`
+                            : `${actionText}${sep}${dLabel} (asks first)`)}
                         disabled={isDisabled}
                         onClick={() => {
                           onConfirmOpen?.();
                           setError(null);
-                          setConfirm({ kind: t.held ? "lift" : "place", scope, label: t.label, requests: t.held ? t.lift : t.place, sig: holdSig(t) });
+                          setConfirm({ kind: t.held ? "lift" : "place", scope, label: t.label, displayLabel: dLabel, requests: t.held ? t.lift : t.place, sig: holdSig(t) });
                         }}>
                         <span className="shell-v2-hold-option-main">
-                          <span>{t.held ? heldLabel : label}</span>
+                          <span>{actionText}{!t.disabled ? sep : ""}</span>
                           {!t.disabled && (
-                            <span className="shell-v2-hold-name" data-testid={scope === "card" ? "shell-v2-hold-card-name" : undefined}>: {t.label}</span>
+                            <span className="shell-v2-hold-name" data-testid={scope === "card" ? "shell-v2-hold-card-name" : undefined}>{dLabel}</span>
                           )}
                         </span>
                         {t.held && !t.disabled && <span className="shell-v2-hold-option-badge">Held</span>}
                       </button>
-                      {t.disabled && <span className="shell-v2-hold-hint" data-testid={`shell-v2-hold-${scope}-hint`}>{t.disabled}</span>}
+                      {hint && <span className="shell-v2-hold-hint" data-testid={`shell-v2-hold-${scope}-hint`}>{hint}</span>}
                     </div>
                   );
                 })}
@@ -444,13 +537,13 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
               ? (() => {
                 if (isConfirming) { setConfirm(null); return; }
                 onConfirmOpen?.();
-                setConfirm({ kind: "lift", scope, label: t.label, requests: t.lift, sig: holdSig(t) });
+                setConfirm({ kind: "lift", scope, label: t.label, displayLabel: t.label, requests: t.lift, sig: holdSig(t) });
               })()
               : needsPlaceConfirm
                 ? (() => {
                   if (isConfirming) { setConfirm(null); return; }
                   onConfirmOpen?.();
-                  setConfirm({ kind: "place", scope, label: t.label, requests: t.place, sig: holdSig(t) });
+                  setConfirm({ kind: "place", scope, label: t.label, displayLabel: t.label, requests: t.place, sig: holdSig(t) });
                 })()
                 : void run(scope, t.place, "Hold"))}>
             {placement === "transport" || placement === "card" ? <><span aria-hidden="true">{t.held ? "▶" : "❚❚"}</span> {t.held ? "Resume" : "Hold"}</>
@@ -594,7 +687,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
+export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -626,6 +719,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   workspace: boolean;
   selected: string | null;
   work: SchedulerWork | null;
+  /** Display title published by the Timeline row currently on screen, if any. */
+  selectedTitle?: string | null;
   setSelected: (id: string | null) => void;
   onOpenLane: (projectId: string, laneId: string) => void;
   onClassic: () => void;
@@ -678,6 +773,33 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
     projectId: project?.id ?? null, projectName: project?.name, laneId, laneName, workId: work?.workId ?? null,
   });
   const targets = targetsFor(feed.status);
+  const mockCardName = work
+    ? (selectedTitle?.trim() || (work.nextAction?.trim() ? (featureName(work.nextAction) || work.nextAction.trim()) : work.workId))
+    : targets.card.label;
+  const resolvedLaneId = laneId ?? work?.lane ?? null;
+  const resolvedLaneProject = project?.id ?? work?.project ?? null;
+  const mockLaneName = (() => {
+    if (!resolvedLaneId) return targets.lane.label;
+    const base = resolvedLaneProject
+      ? (laneLabel(resolvedLaneProject, resolvedLaneId) || (resolvedLaneId === laneId ? laneName : null) || resolvedLaneId)
+      : ((resolvedLaneId === laneId ? laneName : null) || resolvedLaneId);
+    if (!project && resolvedLaneProject) return `${base} in ${projectLabel?.(resolvedLaneProject) || resolvedLaneProject}`;
+    return base;
+  })();
+  const mockProjectName = project?.name || project?.id || targets.all.label;
+  const mockDisplayLabels: Record<HoldScope, string> = {
+    card: mockCardName,
+    lane: mockLaneName,
+    all: mockProjectName,
+  };
+  const mockDisabledHints: Partial<Record<HoldScope, string | null>> = {
+    lane: !targets.lane.disabled ? null
+      : !resolvedLaneId && targets.lane.disabled === "Open a lane or select a card first"
+        ? "Pick a row on the Timeline chart first"
+        : targets.lane.disabled.startsWith("No scheduled work in ")
+          ? `No scheduled work in ${mockLaneName} to hold`
+          : targets.lane.disabled,
+  };
   const attention = useCockpitAttention(projectViews, owner, projectFolders);
   const direction = useDirectionQueue(projectViews.find(view => view.team.id === project?.id), attention);
   const [directionRequested, setDirectionRequested] = useState(false);
@@ -820,6 +942,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
         )}
         {mockSpend && <span className="shell-v2-mock-spend" data-testid="shell-v2-mock-spend" title={`Spend: ${formatUsd(mockSpend.usd)}`}>{formatUsd(mockSpend.usd)}</span>}
         {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="mock"
+          displayLabels={mockDisplayLabels} disabledHints={mockDisabledHints}
           closeConfirmRef={closeHoldConfirmRef} onConfirmOpen={() => closeMoreRef.current?.({ restoreFocus: false })} />}
         {owner && (project
           ? <KeepBuilding key={project.id} projectId={project.id} />

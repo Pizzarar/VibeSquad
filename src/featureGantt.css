@@ -534,6 +534,40 @@ html[data-skin="final-mock"][data-theme="light"] .fg-mascot-more {
   color: var(--mock-ink, #2b1840);
 }
 
+/* Light theme contrast overrides (idea-3598): dark theme stays untouched.
+ * Amber and pink text >= 4.5:1 across --panel (#ebe0e8), --bg-future (#dccad7),
+ * --panel-hi (#d6c2d0), and pressed row (#d9c8e8). */
+html[data-skin="final-mock"][data-theme="light"] .fg-win {
+  --fg-amber-text: #754a00;
+  --fg-pink-text: #9c1d5b;
+}
+
+html[data-skin="final-mock"][data-theme="light"] .fg-notice,
+html[data-skin="final-mock"][data-theme="light"] .fg-action-note,
+html[data-skin="final-mock"][data-theme="light"] .fg-kpi[data-cat="waiting"] .fg-kpi-num,
+html[data-skin="final-mock"][data-theme="light"] .fg-row[data-cat="waiting"]:not([data-idle="true"]):not([data-dim="true"]) .fg-row-sub {
+  color: var(--fg-amber-text);
+}
+
+html[data-skin="final-mock"][data-theme="light"] .fg-kpi[data-cat="waiting"][aria-pressed="true"] {
+  box-shadow: inset 0 -2px 0 var(--fg-amber-text);
+}
+
+html[data-skin="final-mock"][data-theme="light"] .fg-kpi[data-cat="frozen"] .fg-kpi-num,
+html[data-skin="final-mock"][data-theme="light"] .fg-row[data-cat="frozen"]:not([data-dim="true"]) .fg-row-sub,
+html[data-skin="final-mock"][data-theme="light"] .fg-dl dd[data-tone="frozen"] {
+  color: var(--fg-pink-text);
+}
+
+html[data-skin="final-mock"][data-theme="light"] .fg-kpi[data-cat="frozen"][aria-pressed="true"] {
+  box-shadow: inset 0 -2px 0 var(--fg-pink-text);
+}
+
+html[data-skin="final-mock"][data-theme="light"] .fg-pill[data-tone="frozen"] {
+  background: var(--mock-chip-bg, #ef8fbd);
+  color: var(--mock-ink, #2b1840);
+}
+
 html[data-skin="final-mock"] .fg-empty-chart {
   margin: 0;
   padding: 28px 18px;

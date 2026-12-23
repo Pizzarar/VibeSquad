@@ -1002,7 +1002,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-hold-popover {
   z-index: 45;
   inset-block-start: calc(100% + 4px);
   inset-inline-end: 0;
-  width: min(340px, calc(100vw - 16px));
+  width: min(380px, calc(100vw - 16px));
   max-height: calc(100vh - 64px);
   overflow-y: auto;
   padding: 6px;
@@ -1057,16 +1057,13 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-hold-option:disabled 
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-hold-option-main {
   min-width: 0;
-  display: flex;
-  align-items: center;
-  flex: 1 1 auto;
-}
-html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-hold-option .shell-v2-hold-name {
-  min-width: 0;
-  max-width: 24ch;
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  flex: 1 1 auto;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-hold-option .shell-v2-hold-name {
   font-weight: 600;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-hold-option-badge {

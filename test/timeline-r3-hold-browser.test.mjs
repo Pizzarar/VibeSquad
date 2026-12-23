@@ -102,20 +102,23 @@ test("H1: with Waves saved and final-mock skin on, selecting tile-sizing in Gant
     await holdTrigger.click();
     await name.waitFor();
     const before = await name.innerText();
-    assert.match(before, /quiet-fold-rule/, `initial auto-selected card should be quiet-fold-rule, got: ${before}`);
+    assert.match(before, /Quiet fold rule/, `initial auto-selected card should show Timeline title Quiet fold rule, got: ${before}`);
+    assert.doesNotMatch(await page.getByTestId("shell-v2-hold-menu").innerText(), /\blane\b/i, "mock popover must not print the word 'lane'");
+    assert.match(await page.getByTestId("shell-v2-hold-all-choice").innerText(), /Hold the whole project: Project/);
     await holdTrigger.click();
 
     await tileRow.click();
     await holdTrigger.click();
-    await page.waitForFunction(() => /tile-sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
+    await page.waitForFunction(() => /Tile sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
     const holdCard = page.getByTestId("shell-v2-hold-card");
     assert.equal(await holdCard.isDisabled(), false);
-    assert.match(await holdCard.getAttribute("aria-label"), /tile-sizing/);
+    assert.equal(await holdCard.getAttribute("aria-label"), "Hold this feature: Tile sizing");
+    assert.match(await holdCard.innerText(), /Hold this feature:\s*Tile sizing/);
     await holdCard.click();
     assert.equal(holds.length, 0, "single click must open confirmation, not hold immediately");
     const confirm = page.getByTestId("shell-v2-hold-confirm");
     await confirm.waitFor();
-    assert.match(await confirm.innerText(), /tile-sizing/);
+    assert.match(await confirm.innerText(), /Hold this feature: Tile sizing/);
     await page.getByTestId("shell-v2-hold-yes").click();
 
     await waitForHold(holds, 1);
@@ -187,7 +190,7 @@ test("hub114 (final-mock): picking a row with no scheduled card clears Hold targ
     const holdTrigger = page.getByTestId("shell-v2-hold-all");
     const holdCard = page.getByTestId("shell-v2-hold-card");
     await holdTrigger.click();
-    await page.waitForFunction(() => /tile-sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
+    await page.waitForFunction(() => /Tile sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
     assert.equal(await holdCard.isDisabled(), false);
     await holdTrigger.click();
 
@@ -202,7 +205,7 @@ test("hub114 (final-mock): picking a row with no scheduled card clears Hold targ
     const hint = (await holdCard.getAttribute("title")) ?? "";
     assert.match(hint, /Timeline chart/, `expected disabled Hold hint to name Timeline chart, got: ${hint}`);
     assert.match(await page.getByTestId("shell-v2-hold-card-hint").innerText(), /Timeline chart/, "visible hint must name Timeline chart");
-    assert.doesNotMatch((await holdCard.getAttribute("aria-label")) ?? "", /tile-sizing/);
+    assert.doesNotMatch((await holdCard.getAttribute("aria-label")) ?? "", /Tile sizing|tile-sizing/);
     assert.equal(holds.length, 0, "must not POST w-tile or any other card");
   });
 });
@@ -218,7 +221,7 @@ test("hub114 (final-mock): deselecting a picked card clears Hold target", { skip
     const holdTrigger = page.getByTestId("shell-v2-hold-all");
     const holdCard = page.getByTestId("shell-v2-hold-card");
     await holdTrigger.click();
-    await page.waitForFunction(() => /tile-sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
+    await page.waitForFunction(() => /Tile sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
     assert.equal(await holdCard.isDisabled(), false);
     await holdTrigger.click();
 
@@ -242,7 +245,7 @@ test("hub114 (final-mock): background refresh keeps selected card target when st
 
     const holdTrigger = page.getByTestId("shell-v2-hold-all");
     await holdTrigger.click();
-    await page.waitForFunction(() => /tile-sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
+    await page.waitForFunction(() => /Tile sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
     await holdTrigger.click();
 
     // Trigger a scheduler refresh where w-tile is still present.
@@ -252,7 +255,7 @@ test("hub114 (final-mock): background refresh keeps selected card target when st
     await holdTrigger.click();
     const holdCard = page.getByTestId("shell-v2-hold-card");
     assert.equal(await holdCard.isDisabled(), false, "background refresh must not clear a valid selected card");
-    assert.match((await holdCard.getAttribute("aria-label")) ?? "", /tile-sizing/);
+    assert.equal(await holdCard.getAttribute("aria-label"), "Hold this feature: Tile sizing");
     await holdCard.click();
     assert.equal(holds.length, 0, "single click must ask first");
     await page.getByTestId("shell-v2-hold-confirm").waitFor();
@@ -299,8 +302,11 @@ test("hub132 (final-mock): lift single held feature, hold & lift lane, Escape re
 
     await holdTrigger.click();
     await page.locator('[data-testid="shell-v2-hold-card"][data-held="true"]').waitFor();
+    assert.match(await page.getByTestId("shell-v2-hold-card").innerText(), /Resume this feature:\s*Tile sizing/);
+    assert.equal(await page.getByTestId("shell-v2-hold-card").getAttribute("aria-label"), "Resume this feature: Tile sizing");
     await page.getByTestId("shell-v2-hold-card").click();
-    assert.match(await page.getByTestId("shell-v2-lift-confirm").innerText(), /tile-sizing/);
+    assert.match(await page.getByTestId("shell-v2-lift-confirm").innerText(), /Resume this feature: Tile sizing/);
+    assert.doesNotMatch(await page.getByTestId("shell-v2-lift-confirm").innerText(), /\blane\b/i);
     await page.getByTestId("shell-v2-lift-yes").click();
     await waitForHold(unholds, 1);
     assert.equal(unholds[0].workId, "w-tile");
@@ -308,17 +314,23 @@ test("hub132 (final-mock): lift single held feature, hold & lift lane, Escape re
     // Hold lane (desk: w-quiet + w-tile), then lift lane.
     await holdTrigger.click();
     const holdLane = page.getByTestId("shell-v2-hold-lane");
-    assert.match(await holdLane.innerText(), /desk/);
+    assert.match(await holdLane.innerText(), /Hold everything in Desk Redesign/);
+    assert.equal(await holdLane.getAttribute("aria-label"), "Hold everything in Desk Redesign");
+    assert.doesNotMatch(await page.getByTestId("shell-v2-hold-menu").innerText(), /\blane\b/i);
     await holdLane.click();
-    assert.match(await page.getByTestId("shell-v2-hold-confirm").innerText(), /desk/);
+    assert.match(await page.getByTestId("shell-v2-hold-confirm").innerText(), /Hold everything in Desk Redesign/);
+    assert.doesNotMatch(await page.getByTestId("shell-v2-hold-confirm").innerText(), /\blane\b/i);
     await page.getByTestId("shell-v2-hold-yes").click();
     await waitForHold(holds, 3);
     assert.deepEqual(holds.slice(1).map(h => h.workId).sort(), ["w-quiet", "w-tile"]);
 
     await holdTrigger.click();
     await page.locator('[data-testid="shell-v2-hold-lane"][data-held="true"]').waitFor();
+    assert.match(await page.getByTestId("shell-v2-hold-lane").innerText(), /Resume everything in Desk Redesign/);
+    assert.equal(await page.getByTestId("shell-v2-hold-lane").getAttribute("aria-label"), "Resume everything in Desk Redesign");
     await page.getByTestId("shell-v2-hold-lane").click();
-    assert.match(await page.getByTestId("shell-v2-lift-confirm").innerText(), /desk/);
+    assert.match(await page.getByTestId("shell-v2-lift-confirm").innerText(), /Resume everything in Desk Redesign/);
+    assert.doesNotMatch(await page.getByTestId("shell-v2-lift-confirm").innerText(), /\blane\b/i);
     await page.getByTestId("shell-v2-lift-yes").click();
     await waitForHold(unholds, 3);
     assert.deepEqual(unholds.slice(1).map(h => h.workId).sort(), ["w-quiet", "w-tile"]);
