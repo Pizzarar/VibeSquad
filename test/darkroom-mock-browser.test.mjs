@@ -362,6 +362,8 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     await page.evaluate(() => {
       delete document.documentElement.dataset.plain;
       delete document.documentElement.dataset.skin;
+      localStorage.setItem("vs.skin", "off");
+      window.dispatchEvent(new Event("vs:skin-changed"));
     });
     await page.locator(".dr-board-controls").waitFor();
     assert.equal(await page.locator(".dr-mock-body").count(), 0);
