@@ -59,7 +59,7 @@ test("right-stack Overlord composer gives the model and thinking controls room b
     for (const width of [304, 320, 364]) {
       await sizing.evaluate((style, width) => {
         style.textContent = `html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) {
-          grid-template-columns: 310px minmax(0, 1fr) ${width}px;
+          grid-template-columns: minmax(0, 1fr) ${width}px; /* two-column shell: workspace, then the rail (idea-3140 removed the 310px Promise track) */
         }`;
       }, width);
       await checkComposer(width);
