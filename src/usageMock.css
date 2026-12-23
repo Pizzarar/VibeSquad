@@ -94,8 +94,8 @@ html[data-skin="final-mock"] .usage-mock-banner {
   align-items: center;
   justify-content: space-between;
   gap: 18px;
-  padding: 18px 22px;
-  background: var(--bg-future);
+  padding: 20px 22px 18px;
+  background: transparent;
   border-bottom: 1px solid var(--panel-hi);
 }
 
@@ -250,7 +250,7 @@ html[data-skin="final-mock"] .usage-mock-segbar {
   grid-template-columns: repeat(28, minmax(0, 1fr));
   gap: 3px;
   width: 100%;
-  height: 16px;
+  height: 18px;
 }
 
 html[data-skin="final-mock"] .usage-mock-seg {

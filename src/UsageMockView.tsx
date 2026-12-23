@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { buildFeatureTimeline } from "./featureTimelineLogic";
+import { buildFeatureTimeline, featureName } from "./featureTimelineLogic";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import {
   parseSchedulerStatus,
@@ -178,6 +178,12 @@ function buildMockLimits(boxes: readonly ProviderBox[], now: number): MockLimitE
       });
     }
   }
+  // Fresh limits first sorted tightest-first (lowest % left); "No limit data" rows follow at bottom.
+  entries.sort((a, b) => {
+    if (a.hasFreshData !== b.hasFreshData) return a.hasFreshData ? -1 : 1;
+    if (a.hasFreshData) return a.leftPct - b.leftPct || a.providerLabel.localeCompare(b.providerLabel);
+    return a.providerLabel.localeCompare(b.providerLabel);
+  });
   return entries;
 }
 
@@ -232,13 +238,25 @@ function buildFeatureCostRows(
     if (sum > 0) rawRows.push({ key: row.key, label: row.name, usd: sum });
   }
 
-  let otherSum = 0;
+  const promiseTitles = new Map<string, string>();
+  for (const p of status.promises ?? []) {
+    if (p.proposalId && p.title) promiseTitles.set(p.proposalId.toLowerCase(), featureName(p.title));
+  }
+
+  const unclaimedByFeature = new Map<string, CostBarItem>();
   for (const w of projectWork) {
-    if (!claimed.has(w.workId.toLowerCase())) otherSum += workUsd(w);
+    if (claimed.has(w.workId.toLowerCase())) continue;
+    const usd = workUsd(w);
+    if (usd <= 0) continue;
+    const pRef = w.promiseRef?.trim();
+    const pKey = pRef ? pRef.toLowerCase() : "";
+    const label = (pKey && promiseTitles.get(pKey)) || (w.nextAction ? featureName(w.nextAction) : "") || "Other work";
+    const groupKey = pKey ? `promise:${pKey}` : `work:${label.toLowerCase()}`;
+    const prev = unclaimedByFeature.get(groupKey);
+    if (prev) prev.usd += usd;
+    else unclaimedByFeature.set(groupKey, { key: groupKey, label, usd });
   }
-  if (otherSum > 0) {
-    rawRows.push({ key: "__other__", label: "Other work", usd: otherSum });
-  }
+  for (const item of unclaimedByFeature.values()) rawRows.push(item);
 
   rawRows.sort((a, b) => b.usd - a.usd || a.label.localeCompare(b.label));
   const totalUsd = rawRows.reduce((s, r) => s + r.usd, 0);
