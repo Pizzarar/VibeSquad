@@ -298,11 +298,14 @@ test("idea-3572 H1: nested skipped merges bottoming out on an out-of-range paren
     const labels = { branch: UNIT };
     const review = await inspectReview(repo, labels);
     assert.equal(review.elevated, true);
+    // Under the base-ancestor rule, m1 is NOT skipped (review.base r2 is not an ancestor of matched parent r1), so
+    // promiseWriters refuses on m1. m2 IS skipped because review.base r2 IS an ancestor of matched parent m1 (via UNIT)
+    // and diff r2..m2 === diff r2..m1, so m1 remains in the check and accounts for the revert of r2.
     await assert.rejects(
       promiseWriters(repo, labels, review, agents),
       error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
         error.message.includes(m1.slice(0, 8)) &&
-        error.message.includes(m2.slice(0, 8)),
+        !error.message.includes(m2.slice(0, 8)),
     );
   }),
 );
@@ -380,6 +383,72 @@ test("idea-3572 L1: octopus -s ours merge (3 parents, tree == in-range parent1) 
       promiseWriters(repo, labels, review, agents),
       error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
         error.message.includes(oct.slice(0, 8)),
+    );
+  }),
+);
+
+test("idea-3572 r3 (poc2): stale unit branch + -s ours origin/master (matched parent in range, base not ancestor) refuses",
+  withRepo(async ({ repo, root }) => {
+    const r1 = root;
+    const r2 = commitFile(repo, "test/token-flag-readers-2821.test.mjs", "HARDENED security check\n", T0 - 5 * MIN);
+    git(repo, ["update-ref", "refs/remotes/origin/master", r2]);
+
+    // Unit branch forked from stale master r1, legit Claude commit P whose own parent (r1) is outside r2..M.
+    git(repo, ["checkout", "-q", "-b", UNIT, r1]);
+    commitFile(repo, "shared.txt", "legit claude work\n", T0);
+    // Lead (no writer run): `git merge -s ours origin/master` -> tree == P, silently reverts r2's hardening.
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", r2], T0 + 3 * 60 * MIN);
+    const m = git(repo, ["rev-parse", "HEAD"]);
+    assert.equal(await isCleanMerge(repo, m), false);
+    assert.equal(await isNoopMerge(repo, m), true);
+
+    const agents = [writerRun("rn-claude", "claude", "claude-opus-5-5", repo, T0 - MIN, T0 + 2 * MIN)];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.elevated, true);
+    assert.equal(review.base, r2);
+    await assert.rejects(
+      promiseWriters(repo, labels, review, agents),
+      error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
+        error.message.includes(m.slice(0, 8)),
+    );
+  }),
+);
+
+test("idea-3572 r3: matched parent has base as ancestor, but matched parent's own commits lack evidence -> refuses on that parent",
+  withRepo(async ({ dir, repo, root }) => {
+    const r1 = root;
+    const r2 = commitFile(repo, "test/token-flag-readers-2821.test.mjs", "HARDENED security check\n", T0 - 5 * MIN);
+    git(repo, ["update-ref", "refs/remotes/origin/master", r2]);
+
+    // Branch forked from r2 (so base r2 IS an ancestor of matched parent p).
+    git(repo, ["checkout", "-q", "-b", UNIT, r2]);
+    const p = commitFile(repo, "test/token-flag-readers-2821.test.mjs", "unrecorded ours token test\n", T0);
+
+    // Side branch also forked from r2 with a recorded commit.
+    const side = join(dir, "worktrees", "side-recorded");
+    git(repo, ["worktree", "add", "-q", "-b", "side-recorded", side, r2]);
+    commitFile(side, "test/token-flag-readers-2821.test.mjs", "theirs token test\n", T0 + 10 * MIN);
+
+    // Lead merges side with -s ours -> tree == p, and r2 is an ancestor of p.
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", "side-recorded"], T0 + 3 * 60 * MIN);
+    const m = git(repo, ["rev-parse", "HEAD"]);
+    assert.equal(await isCleanMerge(repo, m), false);
+    assert.equal(await isNoopMerge(repo, m), true);
+    assert.equal(git(repo, ["merge-base", "--is-ancestor", r2, p]), "");
+    assert.notEqual(r1, r2);
+
+    // Only side-recorded has a writer run; p has none.
+    const agents = [writerRun("rn-claude-side", "claude", "claude-opus-5-5", side, T0 + 9 * MIN, T0 + 11 * MIN)];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.elevated, true);
+    assert.equal(review.base, r2);
+    await assert.rejects(
+      promiseWriters(repo, labels, review, agents),
+      error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
+        error.message.includes(p.slice(0, 8)) &&
+        !error.message.includes(m.slice(0, 8)),
     );
   }),
 );

@@ -156,59 +156,29 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
         unpushedBranches.push(name);
       }
     }
-    // Keep merges in the evidence check. The parent count is for diagnostics only.
-    const parentList = parents.trim() ? parents.trim().split(/\s+/) : [];
+    // Keep merges in the evidence check unless clean (idea-3392) or a two-parent no-op merge whose matched parent
+    // descends from review.base (idea-3572).
     return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true,
-      isMerge: parentList.length > 1, parents: parentList };
+      isMerge: parents.includes(" ") };
   });
   // idea-3392: a clean merge (tree == git's own merge of its parents) adds no hand-written change, so it needs no writer
   // run and names no writer: a lead's batch `merge --no-ff` of reviewed units. Writers still come from the non-merge
   // commits. A resolved, edited or octopus merge, or any git error, stays in the check (fail closed).
-  // idea-3572: a no-op merge (tree == one of its parents, e.g. `merge -s ours`) may be skipped only when a matching
-  // parent is grounded in the scanned range (never an out-of-range ancestor, and never a chain of skipped merges that
-  // bottoms out outside the range). Unskipped commits (non-merges, real resolutions) ground their descendants because
-  // cumulativeWriters still requires writer evidence for them; a clean merge grounds descendants only when all its
-  // parents are grounded.
-  const meta = new Map();
-  for (const c of all) {
-    if (!c.isMerge) continue;
-    const clean = await isCleanMerge(cwd, c.sha);
-    const matchedParents = clean ? [] : await noopMergeParents(cwd, c.sha);
-    meta.set(c.sha, { clean, matchedParents });
-  }
-  const grounded = new Set();
-  const noopSkipped = new Set();
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (let i = all.length - 1; i >= 0; i--) {
-      const c = all[i];
-      if (grounded.has(c.sha)) continue;
-      if (!c.isMerge) {
-        grounded.add(c.sha);
-        changed = true;
-        continue;
-      }
-      const { clean, matchedParents } = meta.get(c.sha);
-      if (clean) {
-        if (c.parents.every(p => grounded.has(p))) {
-          grounded.add(c.sha);
-          changed = true;
-        }
-      } else if (matchedParents.some(p => grounded.has(p))) {
-        noopSkipped.add(c.sha);
-        grounded.add(c.sha);
-        changed = true;
-      } else if (matchedParents.length === 0) {
-        grounded.add(c.sha);
-        changed = true;
-      }
+  // idea-3572: a two-parent no-op merge (tree == one of its parents, e.g. `merge -s ours`) may be skipped only when
+  // `review.base` is an ancestor of a matched parent (`git merge-base --is-ancestor`), so `diff base..M == diff base..P`
+  // and every change relative to `base` comes from in-range commits that each require evidence. Any missing/invalid
+  // base, non-ancestor, or git error fails closed (no skip).
+  const isSkippableNoopMerge = async (sha) => {
+    if (!/^[0-9a-f]{40,64}$/.test(String(review.base ?? ""))) return false;
+    const matchedParents = await noopMergeParents(cwd, sha);
+    for (const p of matchedParents) {
+      if ((await defaultGit(cwd, ["merge-base", "--is-ancestor", review.base, p])) === "") return true;
     }
-  }
+    return false;
+  };
   const commits = [];
   for (const c of all) {
-    if (!c.isMerge) commits.push(c);
-    else if (!meta.get(c.sha).clean && !noopSkipped.has(c.sha)) commits.push(c);
+    if (!c.isMerge || !(await isCleanMerge(cwd, c.sha) || await isSkippableNoopMerge(c.sha))) commits.push(c);
   }
   // idea-2840: writer runs are matched by their worktree's git branch and by where the commits were made, not only by the
   // worktree's name (w2-2-a committed to onechat-w2-2-a).
