@@ -142,6 +142,8 @@ test("Build uses the new grid while station takeovers keep the chat splitter and
     await page.setViewportSize({ width: 1280, height: 800 });
     await checkComposer(1280, false);
     await page.setViewportSize({ width: 1920, height: 1080 });
+    await stationBar.locator(".shell-v2-cockpit-stations").waitFor({ state: "detached" });
+    await page.locator("#station-tab-try").waitFor();
 
     await page.keyboard.press("Escape");
     await timeline.waitFor();
