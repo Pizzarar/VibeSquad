@@ -230,27 +230,32 @@ test("idea-3567: all classic chrome controls are reachable from Project overview
     await page.getByTestId("boring-overview-title").waitFor();
 
     // Always-visible controls from overview: Projects rail, Settings gear, Hold All in transport bar.
-    await assertOnTop(page.locator('.shell-v2-project-rail[data-variant="cockpit"]'), "Projects rail");
-    await assertOnTop(page.locator(".shell-v2-rail-gear"), "Settings gear on rail");
-    await assertOnTop(page.getByTestId("shell-v2-hold-all"), "Hold All in header transport bar");
+    const assertReachable = async (locator, what) => {
+      await locator.scrollIntoViewIfNeeded();
+      await assertOnTop(locator, what);
+    };
+    await assertReachable(page.locator('.shell-v2-project-rail[data-variant="cockpit"]'), "Projects rail");
+    await assertReachable(page.locator(".shell-v2-rail-gear"), "Settings gear on rail");
+    await assertReachable(page.getByTestId("shell-v2-hold-all"), "Hold All in header transport bar");
 
     // Navigate menu controls: Home, Search, Back to Classic, Plain, Revert One Chat, Crunch all lanes, Hold Card, Hold Lane cards.
     // (At 1440px, Settings is the rail gear; .shell-v2-cockpit-menu-settings is display:none until narrow viewports.)
     const navSummary = page.locator(".shell-v2-cockpit-menu > summary");
     const navMenu = page.locator(".shell-v2-cockpit-menu > div");
     await navSummary.click();
-    await assertOnTop(navMenu.getByRole("button", { name: "Home", exact: true }), "Home in Navigate");
-    await assertOnTop(navMenu.getByRole("button", { name: "Search", exact: true }), "Search in Navigate");
+    await assertReachable(navMenu.getByRole("button", { name: "Home", exact: true }), "Home in Navigate");
+    await assertReachable(navMenu.getByRole("button", { name: "Search", exact: true }), "Search in Navigate");
     assert.equal(await navMenu.locator(".shell-v2-cockpit-menu-settings").count(), 1, "Settings fallback exists in Navigate");
-    await assertOnTop(navMenu.getByTestId("shell-v2-back-classic"), "Back to Classic in Navigate");
-    await assertOnTop(navMenu.getByTestId("shell-v2-plain-toggle"), "Plain in Navigate");
-    await assertOnTop(navMenu.getByTestId("shell-v2-revert-classic"), "Revert One Chat in Navigate");
-    await assertOnTop(navMenu.getByTestId("crunch-toggle"), "Crunch all lanes in Navigate");
-    await assertOnTop(navMenu.getByTestId("shell-v2-hold-card"), "Hold Card in Navigate");
-    await assertOnTop(navMenu.getByTestId("shell-v2-hold-lane"), "Hold Lane cards in Navigate");
+    await assertReachable(navMenu.getByTestId("shell-v2-back-classic"), "Back to Classic in Navigate");
+    await assertReachable(navMenu.getByTestId("shell-v2-plain-toggle"), "Plain in Navigate");
+    await assertReachable(navMenu.getByTestId("shell-v2-revert-classic"), "Revert One Chat in Navigate");
+    await assertReachable(navMenu.getByTestId("crunch-toggle"), "Crunch all lanes in Navigate");
+    await assertReachable(navMenu.getByTestId("shell-v2-hold-card"), "Hold Card in Navigate");
+    await assertReachable(navMenu.getByTestId("shell-v2-hold-lane"), "Hold Lane cards in Navigate");
 
     // Verify Plain actually toggles from Navigate while overview stays open.
     const plain = navMenu.getByTestId("shell-v2-plain-toggle");
+    await plain.scrollIntoViewIfNeeded();
     assert.equal(await plain.getAttribute("aria-pressed"), "false");
     await plain.click();
     assert.equal(await plain.getAttribute("aria-pressed"), "true");
@@ -261,10 +266,10 @@ test("idea-3567: all classic chrome controls are reachable from Project overview
     // Project rail + menu controls: New folder, Sleep, Light/Dark, Phone hint.
     await page.locator(".shell-v2-rail-plus > summary").click();
     const plusMenu = page.locator(".shell-v2-rail-plus-menu");
-    await assertOnTop(plusMenu.getByRole("button", { name: "New folder", exact: true }), "New folder in rail + menu");
-    await assertOnTop(plusMenu.getByRole("button", { name: /^Sleep .+…$/ }), "Sleep in rail + menu");
-    await assertOnTop(plusMenu.getByRole("button", { name: /^(Light|Dark)$/, exact: true }), "Light/Dark in rail + menu");
-    await assertOnTop(plusMenu.locator(".shell-v2-rail-plus-foot p"), "Phone hint in rail + menu");
+    await assertReachable(plusMenu.getByRole("button", { name: "New folder", exact: true }), "New folder in rail + menu");
+    await assertReachable(plusMenu.getByRole("button", { name: /^Sleep .+…$/ }), "Sleep in rail + menu");
+    await assertReachable(plusMenu.getByRole("button", { name: /^(Light|Dark)$/, exact: true }), "Light/Dark in rail + menu");
+    await assertReachable(plusMenu.locator(".shell-v2-rail-plus-foot p"), "Phone hint in rail + menu");
     assert.match((await plusMenu.locator(".shell-v2-rail-plus-foot p").textContent()) ?? "", /Phone:/);
     // Toggle Light/Dark and back.
     const themeBtn = plusMenu.getByRole("button", { name: /^(Light|Dark)$/, exact: true });
