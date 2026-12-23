@@ -1116,3 +1116,224 @@ test("One Decide: unlogged Overlord and hub-fallback vs:decision offers appear o
     assert.equal(headingCount, asksShown, `page heading (${headingText}) should equal asks shown (${asksShown})`);
   });
 });
+
+test("One Decide fix 1: cockpit Wireframe -> Decide hides panel with no tab pressed and restores unsaved work; no-station keeps Try pressed", { skip, timeout: 120_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&calm=1&team=vibesquad",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.theme", "dark");`,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { localAccess: "owner" } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [ask("k1")] } })],
+        ["**/wireframe*", route => route.fulfill({ status: 503, json: { error: "offline" } })],
+      ],
+    });
+    const wfTab = page.locator("#station-tab-wireframe");
+    const tryTab = page.locator("#station-tab-try");
+    const wf = page.getByTestId("wireframe-station");
+    await wfTab.waitFor();
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "true", "with no station open, Try starts pressed");
+
+    // Open Wireframe from cockpit strip and add unsaved work without blurring.
+    await wfTab.click();
+    await wf.waitFor();
+    assert.equal(await wfTab.getAttribute("aria-pressed"), "true");
+    await wf.locator(".wf-stamp").first().click();
+    const titleInput = wf.locator('input[aria-label="Box title"]');
+    await titleInput.waitFor();
+    await titleInput.fill("Cockpit unsaved title");
+    await page.waitForTimeout(100);
+
+    // Open Decide over Wireframe: no station tab may look pressed, panel is hidden.
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    const pressedOverWf = await page.evaluate(() =>
+      [...document.querySelectorAll('[id^="station-tab-"]')].filter(e => e.getAttribute("aria-pressed") === "true").map(e => e.id),
+    );
+    assert.deepEqual(pressedOverWf, [], "no station button looks pressed while Decide hides Wireframe");
+    assert.equal(await wf.isVisible(), false, "Wireframe panel is hidden behind Decide");
+
+    // Pressing Wireframe brings it back with its unsaved work.
+    await wfTab.click();
+    await wf.waitFor({ state: "visible" });
+    assert.equal(await wfTab.getAttribute("aria-pressed"), "true");
+    assert.match(await wf.locator(".wf-view.on em").innerText(), /1 box/, "added wireframe box survives");
+    assert.equal(await wf.locator('input[aria-label="Box title"]').inputValue(), "Cockpit unsaved title", "unsaved title survives");
+
+    // Returning to Home clears the station selection; opening Decide with no station open keeps Try pressed.
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.getByRole("button", { name: "Home", exact: true }).click();
+    await page.getByTestId("boring-home-view").waitFor();
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "true", "with no station open, Try stays pressed");
+  });
+});
+
+test("One Decide fix 2: awake project pill includes chat asks and matches heading while asleep pill keeps its own count", { skip, timeout: 120_000 }, async t => {
+  const overlord = {
+    id: "rn-ov-fix2",
+    title: "Overlord",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/vibesquad",
+    labels: { team: "vibesquad", lane: "hub", role: "lead" },
+  };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?riff=1&calm=1&team=vibesquad&view=decisions",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.firstRunDone", "1");
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([overlord])} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [ask("f2a"), ask("f2b"), ask("s1", "sleepy")] } })],
+        [/\/runner\/agents\/rn-ov-fix2\/timeline\?/, route => route.fulfill({
+          json: {
+            entries: [{
+              item: { type: "assistant_message", text: "```vs:decision\nsummary: Chat ask in pill?\ndecides: Count check\ndo: Yes\nalt: No\n```" },
+              timestamp: "2026-12-22T20:15:00.000Z",
+              seqStart: 1,
+            }],
+            hasOlder: false,
+          },
+        })],
+      ],
+    });
+    await page.getByTestId("decide-chat-asks").getByText("Chat ask in pill?").waitFor({ timeout: 10_000 });
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "3 asks need you");
+    assert.equal(await page.getByTestId("boring-decision-pill-vibesquad").locator(".boring-decision-pill-count").innerText(), "3", "awake pill includes chat ask");
+    assert.equal(await page.getByTestId("boring-decision-pill-sleepy").locator(".boring-decision-pill-count").innerText(), "1", "asleep pill keeps its own count");
+  });
+});
+
+test("One Decide fix 3: phone 390 Decide wrapper keeps 10px top and side padding", { skip, timeout: 120_000 }, async t => {
+  await visit(t, { items: [ask("p1")], width: 390, height: 844 }, async page => {
+    await page.locator("#shell-v2-phone-tab-needs").click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    const pad = await page.getByTestId("boring-decision-desk").evaluate(el => {
+      const wrap = el.parentElement;
+      const cs = wrap ? getComputedStyle(wrap) : null;
+      return cs ? { top: cs.paddingTop, right: cs.paddingRight, left: cs.paddingLeft } : null;
+    });
+    assert.deepEqual(pad, { top: "10px", right: "10px", left: "10px" });
+  });
+});
+
+test("One Decide fix 4: heading gets focus on button open, not direct ?view=decisions or refresh; chat jump keeps focusing card", { skip, timeout: 120_000 }, async t => {
+  await visit(t, { items: [ask("f4a")], path: "/?demo=1&riff=1&calm=1&team=vibesquad&view=decisions" }, async page => {
+    await page.getByTestId("boring-decision-desk").waitFor();
+    const heading = page.locator("h1.boring-one-decide-title");
+    assert.equal(await heading.getAttribute("tabindex"), "-1");
+    assert.equal(await heading.evaluate(el => document.activeElement === el), false, "direct ?view=decisions must not steal focus to heading");
+
+    const input = page.getByTestId("boring-decision-input-f4a");
+    await input.focus();
+    await page.getByTestId("boring-decision-refresh").click();
+    await page.waitForTimeout(200);
+    assert.equal(await heading.evaluate(el => document.activeElement === el), false, "data refresh must not steal focus to heading");
+
+    // Leave to Home and open Decide from button -> focuses heading.
+    await page.getByRole("button", { name: "Home", exact: true }).click();
+    await page.getByTestId("boring-home-view").waitFor();
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.waitForFunction(() => document.activeElement?.matches("h1.boring-one-decide-title"));
+    assert.equal(await heading.evaluate(el => document.activeElement === el), true, "opening Decide from button focuses heading");
+  });
+});
+
+test("One Decide fix 5: chat ask card shows Sending… while send is in flight", { skip, timeout: 120_000 }, async t => {
+  const overlord = {
+    id: "rn-ov-fix5",
+    title: "Overlord",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/vibesquad",
+    labels: { team: "vibesquad", lane: "hub", role: "lead" },
+  };
+  let releaseSend;
+  const sendGate = new Promise(resolve => { releaseSend = resolve; });
+  let sendHit = false;
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?riff=1&calm=1&team=vibesquad&view=decisions",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.firstRunDone", "1");
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([overlord])} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [] } })],
+        [/\/runner\/agents\/rn-ov-fix5\/timeline\?/, route => route.fulfill({
+          json: {
+            entries: [{
+              item: { type: "assistant_message", text: "```vs:decision\nsummary: Slow send chat ask?\ndecides: Sending text check\ndo: Ship it\nalt: Hold it\n```" },
+              timestamp: "2026-12-22T20:25:00.000Z",
+              seqStart: 1,
+            }],
+            hasOlder: false,
+          },
+        })],
+        [/\/runner\/agents\/rn-ov-fix5\/input$/, async route => {
+          sendHit = true;
+          await sendGate;
+          await route.fulfill({ json: { ok: true } });
+        }],
+      ],
+    });
+    const card = page.locator('[data-testid^="decide-chat-ask-"]').first();
+    await card.getByText("Slow send chat ask?").waitFor({ timeout: 10_000 });
+    await card.locator('[data-testid^="decide-chat-lean-"]').click();
+    const status = card.locator('[data-testid^="decide-chat-sending-"]');
+    await status.waitFor({ timeout: 5_000 });
+    assert.equal(sendHit, true, "send POST reached the delayed endpoint");
+    assert.equal(await status.innerText(), "Sending…");
+    releaseSend();
+    await card.waitFor({ state: "detached", timeout: 5_000 });
+  });
+});
