@@ -1,7 +1,7 @@
 // Final-mock Overlord chat: what the skinned right-side chat does differently. The value is null everywhere else,
 // so every other transcript and composer keeps its own look.
 import { createContext } from "react";
-import { isFailedTool, isRunningTool, isWorkEntry, type ToolEntry } from "./toolRuns";
+import { isFailedTool, isRunningTool, isWorkEntry, type ToolEntry } from "./toolRuns.ts";
 
 /** `trafficSlot` is the place in the composer's prompt row where the transcript puts its "Agent traffic N" button. */
 export type MockChat = { trafficSlot: HTMLElement | null };
