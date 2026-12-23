@@ -39,7 +39,7 @@ async function visit(t, { width = 1440, height = 900, theme = "dark", url = "/?t
     const { page } = await openPage({
       defaultTimeout: 8000,
       contextOptions: { viewport: { width, height }, colorScheme: theme },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");${init}
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");${init}
         window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); this.onmessage({data:JSON.stringify({kind:"connected"})}); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(AGENTS)}})});},50);} close(){} addEventListener(){} };`,
       routeHandlers: [
         // Catch-all first (Playwright tries the last registered route first): any write the test did not stub is recorded and refused.

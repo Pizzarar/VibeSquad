@@ -327,7 +327,7 @@ test("H10 browser: phone worker chat Open in Decide switches to Decide at the as
     const { page } = await openPage({
       url: `${baseUrl}/?riff=1&calm=1&team=alpha&agent=${encodeURIComponent(workerAgent.id)}`,
       contextOptions: { viewport: { width: 390, height: 844 } },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
+      initScript: `localStorage.setItem("vs.skin","off");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
         window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify([lead("alpha"), workerAgent])}})}); },0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],

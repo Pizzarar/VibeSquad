@@ -84,7 +84,7 @@ for (const theme of ["dark", "light"]) {
           routes: null,
           routeHandlers: [[/\/(api|__vibesquad)\//, route => api(route, state)]],
           contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
-          initScript: `localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+          initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
           defaultTimeout: 8_000,
         });
         await page.locator('html[data-vibe="boring"]').waitFor();
@@ -224,7 +224,7 @@ for (const width of [1920, 320]) {
           return api(route, { access: "owner" });
         }]],
         contextOptions: { viewport: { width, height: width === 320 ? 740 : 1080 } },
-        initScript: 'localStorage.setItem("vs.vibePicked", "1")',
+        initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1")',
       });
       const insets = width === 320 ? { top: 24, right: 8, bottom: 20, left: 8 } : { top: 0, right: 0, bottom: 0, left: 0 };
       if (width === 320) {

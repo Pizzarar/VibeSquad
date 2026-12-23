@@ -183,9 +183,9 @@ stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } expo
 stub("ShellV2StationStrip.mjs", `export const openShellStation = () => {};`);
 stub("ShellV2StationFrame.mjs", `export const MockWindowFrame = ({ children }) => children; export const StationSubbar = ({ children }) => children;`);
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
+stub("skin.mjs", `export const writeSkin = () => {};`);
+stub("useSkin.mjs", `export const useSkin = () => false; export const useSkinAttribute = () => {};`); // the old look, which these tests cover
 stub("shellV2Logic.mjs", `
-export const SKIN_EVENT = "vs:skin-changed";
-export const readSkin = () => false;
 export const cockpitTrack = () => ({ slots: [] });
 export const SHELL_SELECT_CARD_EVENT = "vs:shell-select-card";
 export const slotStateLabel = () => undefined;

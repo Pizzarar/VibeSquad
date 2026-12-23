@@ -69,7 +69,7 @@ test("Phone One Chat at 390x844 and 360x800 has visible >=44x44 attach button, P
           url: null,
           contextOptions: { viewport: { width, height }, hasTouch: true, isMobile: true, colorScheme: "dark" },
           initScript: `
-            localStorage.setItem("vs.vibePicked", "1");
+            localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
             localStorage.setItem("vs.firstRunDone", "1");
             localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme": "dark", "app.vibe": "boring"}));
             class FixtureEventSource {
@@ -196,7 +196,7 @@ test("Phone One Chat Shift+Tab sends only one mode-change request", { skip: unav
       url: null,
       contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.firstRunDone", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme": "dark", "app.vibe": "boring"}));
         class FixtureEventSource {

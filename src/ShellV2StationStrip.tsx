@@ -4,7 +4,7 @@ import { bustUrl } from "./boringBusts";
 import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
 import { useBoringDecisionView } from "./BoringDecisionDesk";
 import { SHOW_DECIDE_EVENT } from "./decideLink";
-import { readSkin, SKIN_EVENT } from "./shellV2Logic";
+import { useSkin } from "./useSkin";
 import type { NeedsYouRow } from "./BoringInbox";
 import type { useDirectionQueue } from "./ShellV2DirectionQueue";
 import { ShellV2StationFrame } from "./ShellV2StationFrame";
@@ -27,15 +27,6 @@ export function initialStationSelection(): { id: string; routeId: string | null 
   const active = readActiveTab();
   return active && resolveTabKind(active) ? { id: "__closed__", routeId: active } : undefined;
 }
-
-const subscribeSkin = (notify: () => void) => {
-  window.addEventListener(SKIN_EVENT, notify);
-  window.addEventListener("storage", notify);
-  return () => {
-    window.removeEventListener(SKIN_EVENT, notify);
-    window.removeEventListener("storage", notify);
-  };
-};
 
 const tryStationDescriptor: StationDescriptor = {
   id: "try",
@@ -121,7 +112,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const focusedDisclosureTargetRef = useRef<{ kind: "summary" | "more" } | { kind: "tab"; id: string } | null>(null);
   const focusedStripTabRef = useRef<string | null>(null);
   const narrow = useSyncExternalStore(subscribeCompact, readCompact, readCompactOnServer);
-  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const skinOn = useSkin();
   const isMock = !!mockBar;
   const cockpit = !!renderCockpit;
   const tryOpensPanel = !cockpit || skinOn;

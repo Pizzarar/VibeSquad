@@ -73,7 +73,7 @@ async function openChat(theme, setup) {
   const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: theme });
   if (setup) await setup(context); // routes must exist before the first request (e.g. the Storybook HEAD probe)
   await context.addInitScript(HISTORY_WRAP);
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
   const page = await newPg(context);
   await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
   await page.waitForSelector(station, { timeout: 20000 });
@@ -86,7 +86,7 @@ const pushes = (s) => s.h.filter((k) => k === "pushState").length;
 async function drive(t, theme) {
   const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: theme });
   await context.addInitScript(HISTORY_WRAP);
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
   const page = await newPg(context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
@@ -626,7 +626,7 @@ test("U1 e2e: unknown ?slot= / ?tab= values fall back to the Overview and are dr
   if (unavailable) return t.skip(unavailable);
   const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
   await context.addInitScript(HISTORY_WRAP);
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`);
   const page = await newPg(context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
@@ -695,7 +695,7 @@ test("U1 e2e: ?sb= coexists with ?tab= / ?slot=: Storybook keeps the keys, closi
   for (const [q, want] of [["team=vibesquad&tab=inbox", OV("vibesquad", "inbox")], ["team=efi&slot=overlord", { url: "?demo=&team=efi&slot=overlord", card: "Start Overlord", tab: null, chat: false }]]) {
     const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
     await context.addInitScript(HISTORY_WRAP);
-    await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+    await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`);
     const page = await newPg(context);
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));
@@ -766,7 +766,7 @@ test("U1 r2 e2e (Gemini Major 1): a fallback view on cold load never adopts the 
   if (unavailable) return t.skip(unavailable);
   const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
   await context.addInitScript(HISTORY_WRAP);
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`);
   const page = await newPg(context);
   for (const q of ["team=gone&tab=inbox", "team=gone&tab=standup", "team=gone&slot=overlord"]) {
     await page.goto(`${baseUrl}/?demo=&${q}`, { waitUntil: "domcontentloaded" });
@@ -811,7 +811,7 @@ test("U1 r2 e2e (Gemini Major 2): cold load of ?team=<late>&tab=inbox keeps the 
   for (const [q, want] of [["tab=inbox", "inbox"], ["tab=standup", "feed"]]) {
     const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
     await context.addInitScript(HISTORY_WRAP);
-    await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+    await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`);
     let served = 0;
     await context.route("**/api/teams", async (r) => { if (r.request().method() !== "GET") return r.fulfill({ status: 404, body: "nf" }); served++; await new Promise((res) => setTimeout(res, 1500)); r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(late) }); });
     const page = await newPg(context);
@@ -1002,7 +1002,7 @@ test("P3 e2e (idea-1000): the 'Brainstorm ready · no Lead' card (?lane=&role=le
   if (unavailable) return t.skip(unavailable);
   const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
   await context.addInitScript(HISTORY_WRAP);
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`);
   const page = await newPg(context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
@@ -1074,7 +1074,7 @@ for (const theme of ["dark", "light"]) {
     if (unavailable) return t.skip(unavailable);
     const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: theme });
     await context.addInitScript(HISTORY_WRAP);
-    await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.vibe":"boring","app.theme":"${theme}"})); }catch{}`);
+    await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.vibe":"boring","app.theme":"${theme}"})); }catch{}`);
     const page = await newPg(context);
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));

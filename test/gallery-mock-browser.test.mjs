@@ -282,7 +282,7 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
     await page.evaluate(() => {
       delete document.documentElement.dataset.plain;
       delete document.documentElement.dataset.skin;
-      localStorage.removeItem("vs.skin");
+      localStorage.setItem("vs.skin", "off");
       window.dispatchEvent(new Event("vs:skin-changed"));
     });
     await body.getByRole("heading", { name: "Concept: coming later" }).waitFor();

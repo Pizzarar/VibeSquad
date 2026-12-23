@@ -414,7 +414,7 @@ async function openFixturePage(t, fixture, opts, body) {
         localStorage.setItem("vs.shell","v2");
         localStorage.setItem("vs.firstRunDone","1");
         localStorage.setItem("vs.theme","dark");
-        ${skin ? 'localStorage.setItem("vs.skin","final-mock");' : 'localStorage.removeItem("vs.skin");'}
+        ${skin ? 'localStorage.setItem("vs.skin","final-mock");' : 'localStorage.setItem("vs.skin", "off");'}
         ${clockPatch}
         window.EventSource = class {
           constructor() {

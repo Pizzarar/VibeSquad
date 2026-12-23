@@ -34,7 +34,7 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
     let proposalsUnavailable = true;
     const { page } = await openPage({
       url: `${baseUrl}/?demo=1&focus=1`, defaultTimeout: 8_000,
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");`,
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");`,
       contextOptions: { viewport: { width: 320, height: 700 }, isMobile: true, hasTouch: true, userAgent: "Mozilla/5.0 (Linux; Android 15) Chrome/131.0 Mobile Safari/537.36" },
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],

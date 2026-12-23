@@ -29,7 +29,7 @@ test("transport controls fit, save once, retain saved settings and gate shipping
         return route.fulfill({ json: { ok: true } });
       }],
     ];
-    const initScript = 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")';
+    const initScript = 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")';
     const { page } = await openPage({
       routeHandlers, url: baseUrl + "/?demo=1&riff=1&focus=usage",
       contextOptions: { viewport: { width: 1920, height: 1080 } }, initScript, defaultTimeout: 8_000,

@@ -65,6 +65,7 @@ after(async () => {
 async function context(width, { cached = true } = {}) {
   const { getLocalToken } = await fromRepo("server/auth.mjs");
   const ctx = await browser.newContext({ extraHTTPHeaders: { "x-vibesquad-token": getLocalToken() }, viewport: { width, height: width > 600 ? 900 : 844 }, colorScheme: "dark" });
+  await ctx.addInitScript(() => localStorage.setItem("vs.skin", "off"));
   if (cached) await ctx.addInitScript((value) => localStorage.setItem("vibesquad.teams", JSON.stringify({ teams: value, revision: "qa" })), teams);
   ctx.setDefaultTimeout(15_000);
   return ctx;

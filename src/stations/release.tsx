@@ -8,6 +8,7 @@ import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "../shellV2BugsH
 import { fetchLog } from "../TeamFeed";
 import { saveTeamDirection } from "../teams";
 import { getDeviceRole, useLocalReadOnly } from "../userName";
+import { useSkin } from "../useSkin";
 import { useStationProject } from "./project";
 import { ReleaseInfoView, ReleaseMockView, releaseRowKey } from "./ReleaseView";
 import {
@@ -18,15 +19,11 @@ import { fetchReleaseRecords } from "./releaseRecords";
 import type { FeedEntry } from "../demo";
 import type { StationDescriptor } from "./types";
 
-function subscribeRootAttr(notify: () => void) {
+function subscribeTheme(notify: () => void) {
   if (typeof document === "undefined" || typeof MutationObserver === "undefined") return () => {};
   const obs = new MutationObserver(notify);
-  obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin", "data-theme"] });
+  obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   return () => obs.disconnect();
-}
-
-function readFinalMockSkin() {
-  return typeof document !== "undefined" && document.documentElement.dataset.skin === "final-mock";
 }
 
 function readTheme(): "dark" | "light" {
@@ -37,8 +34,8 @@ function readTheme(): "dark" | "light" {
 export function ReleaseStationBody({ project }: { project: string; screenId?: string; artifactId?: string }) {
   const view = useStationProject(project);
   const team = view?.team;
-  const finalMock = useSyncExternalStore(subscribeRootAttr, readFinalMockSkin, () => false);
-  const theme = useSyncExternalStore<"dark" | "light">(subscribeRootAttr, readTheme, () => "dark");
+  const finalMock = useSkin();
+  const theme = useSyncExternalStore<"dark" | "light">(subscribeTheme, readTheme, () => "dark");
   const readOnly = useLocalReadOnly();
   const ownerCanEdit = getDeviceRole() === "owner" && !readOnly && !DEMO;
 

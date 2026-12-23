@@ -132,7 +132,7 @@ test("r4 (a) phone: Open in Decide from beta worker chat lands on beta ask only 
     const { page } = await openPage({
       url: `${baseUrl}/?riff=1&calm=1&team=beta&agent=rn-worker-beta`,
       contextOptions: { viewport: { width: 390, height: 844 } },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
         window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); },0);} close(){} };`,
       routeHandlers: commonRoutes(agents, timelines, [
         [/\/__vibesquad\/runner\/agents\/([^/]+)\/input/, async (r) => {
@@ -189,7 +189,7 @@ test("r4 (b) browser: lost response -> Retry on Timeline.tsx failed bubble -> Se
     const { page } = await openPage({
       url: `${baseUrl}/?riff=1&calm=1&team=alpha&agent=rn-worker-b`,
       contextOptions: { viewport: { width: 390, height: 844 } },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
         window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); },0);} close(){} };`,
       routeHandlers: commonRoutes(agents, timelines, [
         [/\/__vibesquad\/runner\/agents\/([^/]+)\/input/, async (r) => {
@@ -345,7 +345,7 @@ test("r4 (c) browser: after answering first chat ask, a new ask with same wordin
     const { page } = await openPage({
       url: `${baseUrl}/?riff=1&calm=1&team=alpha&view=decisions`,
       contextOptions: { viewport: { width: 1280, height: 800 } },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
         window.__vsEmit = null;
         window.EventSource = class { constructor(){ window.__vsEmit = (d) => this.onmessage?.({ data: JSON.stringify(d) }); setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); },0);} close(){} };`,
       routeHandlers: commonRoutes(agents, (id) => (id === "rn-worker-a" ? timelineEntries : []), [
@@ -437,7 +437,7 @@ test("r4 (d) unit + browser: legacy unscoped dismissal hides neither ask when tw
     const { page } = await openPage({
       url: `${baseUrl}/?riff=1&calm=1&team=alpha&view=decisions`,
       contextOptions: { viewport: { width: 1280, height: 800 } },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
         localStorage.setItem("vibesquad.decisionDismissed", JSON.stringify([${JSON.stringify(BASE_ID)}]));
         window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); },0);} close(){} };`,
       routeHandlers: commonRoutes(agents, timelines),
@@ -480,7 +480,7 @@ test("r4 (e) browser: with 60 agents, opening Decide adds 0 extra timeline fetch
     const { page } = await openPage({
       url: `${baseUrl}/?riff=1&calm=1&team=alpha`,
       contextOptions: { viewport: { width: 1280, height: 800 } },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
         window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); },0);} close(){} };`,
       routeHandlers: [
         ...commonRoutes(agents, {}, []).slice(0, -1),

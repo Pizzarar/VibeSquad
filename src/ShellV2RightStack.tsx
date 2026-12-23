@@ -27,7 +27,7 @@ import { resolveRightChatTarget } from "./skyZonesLogic";
 import type { TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
-import { readSkin, SKIN_EVENT } from "./shellV2Logic";
+import { useSkin } from "./useSkin";
 import { useRunnerLink } from "./WorkingSignal";
 import { liveRunning } from "./workingSignalLogic";
 import { getOneChatArmed, oneChatFoldOn, setOneChatChip, useOneChatArmed, type OneChatChip } from "./oneChatPrefill";
@@ -38,14 +38,6 @@ import "./shellV2RightStack.css";
 import "./shellV2Chat.css";
 
 const pendingAnswers = new Set<string>();
-const subscribeSkin = (notify: () => void) => {
-  window.addEventListener(SKIN_EVENT, notify);
-  window.addEventListener("storage", notify);
-  return () => {
-    window.removeEventListener(SKIN_EVENT, notify);
-    window.removeEventListener("storage", notify);
-  };
-};
 /** One Chat's own composer. A minimized chat still shows it (only the transcript folds), so it can still take a reply. */
 const ONE_CHAT_COMPOSER = "#shell-v2-overlord-chat .composer textarea";
 const composerOnScreen = (selector: string) => !!document.querySelector<HTMLElement>(selector)?.offsetParent;
@@ -412,7 +404,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
 }) {
   const items = useOpenDecisions();
   const refreshError = useDecisionRefreshError();
-  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const skinOn = useSkin();
   const link = useRunnerLink();
   const [chatFull, setChatFull] = useState(false);
   const [trafficSlot, setTrafficSlot] = useState<HTMLElement | null>(null);

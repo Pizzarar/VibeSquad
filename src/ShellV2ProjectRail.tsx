@@ -1,11 +1,11 @@
 import { WorkingSignal, useRunnerLink } from "./WorkingSignal";
 import { liveProjectState } from "./workingSignalLogic";
-import { useEffect, useRef, useState, useSyncExternalStore, type DragEvent, type FormEvent } from "react";
+import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { useOpenDecisions } from "./BoringDecisionDesk";
 import { migrateLastFolder, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { refreshTeams, SLEEP_FOLDER_NAME, snapshotTeams, type FolderDef } from "./teams";
 import { setPref } from "./prefs";
-import { readSkin, SKIN_EVENT } from "./shellV2Logic";
+import { useSkin } from "./useSkin";
 import { useTheme } from "./useBotFace";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { initials, inkFor } from "./pixel";
@@ -64,15 +64,6 @@ function readCollapsed(): Record<string, boolean> {
   return {};
 }
 
-const subscribeSkin = (notify: () => void) => {
-  window.addEventListener(SKIN_EVENT, notify);
-  window.addEventListener("storage", notify);
-  return () => {
-    window.removeEventListener(SKIN_EVENT, notify);
-    window.removeEventListener("storage", notify);
-  };
-};
-
 export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, onProject, onNewProject, onSettings, onDecide, variant }: {
   projects: RailProject[];
   decideCount: number | null;
@@ -86,7 +77,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
   variant?: "cockpit";
 }) {
   const link = useRunnerLink();
-  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const skinOn = useSkin();
   const openDecisions = useOpenDecisions();
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [moreBelow, setMoreBelow] = useState(false);

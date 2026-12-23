@@ -223,7 +223,7 @@ test("B18b browser: real app at 1280x720 (ctx panel open) and narrow ~550px spli
         const { context: ctx, page: p } = await openPage({
           label,
           contextOptions: { viewport: { width: w, height: h }, colorScheme: "dark" },
-          initScript: `try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.context-panel.open","${ctxOpen ? "1" : "0"}");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"boring","app.theme":"dark"}));}catch{}`,
+          initScript: `try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.context-panel.open","${ctxOpen ? "1" : "0"}");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"boring","app.theme":"dark"}));}catch{}`,
           url: `${baseUrl}/?demo=1&team=vibesquad&agent=demo-aud`,
           defaultTimeout: STEP_MS,
         });

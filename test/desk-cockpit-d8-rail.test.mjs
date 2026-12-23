@@ -33,7 +33,7 @@ test("project creation opens from the cockpit rail and Home for owners", { skip 
     const openCockpit = localAccess => openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess } })]],
     });
     const { page } = await openCockpit("owner");
@@ -94,7 +94,7 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],
         ["**/__vibesquad/decisions", route => route.fulfill({ json: { items } })],
@@ -324,7 +324,7 @@ test("rail marks, badges, sleep treatment and new project action stay legible in
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 2560, height: 1369 }, colorScheme: "dark" },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],
         ["**/__vibesquad/decisions", route => route.fulfill({ json: { items } })],

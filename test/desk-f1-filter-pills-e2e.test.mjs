@@ -102,7 +102,7 @@ function withDesk(t, cfg, fn) {
 }
 
 async function openDesk({ openPage, step, baseUrl }, { theme, width, height, dpr = 1 }) {
-  const initScript = `try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`;
+  const initScript = `try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`;
   const errs = [];
   const { context, page } = await openPage({
     label: "openDesk",

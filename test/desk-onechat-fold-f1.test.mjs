@@ -35,7 +35,7 @@ test("One Decide chat ask reply: failed send keeps typed text; double Enter send
       url: `${baseUrl}/?riff=1&calm=1&team=vibesquad&view=decisions`,
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.firstRunDone", "1");
         window.EventSource = class {

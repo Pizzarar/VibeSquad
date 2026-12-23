@@ -432,6 +432,8 @@ export async function run(opts = {}) {
       if (!size) throw new Error(`unknown size ${sid}`);
       for (const vibe of vibes) for (const theme of themes) {
         const ctx = await browser.newContext({ viewport: { width: size.w, height: size.h }, deviceScaleFactor: size.dpr, colorScheme: theme });
+        // Their known-hit lists were made on the old look, so that stays the default here; --skin new checks the new one.
+        await ctx.addInitScript(`try { localStorage.setItem("vs.skin", "${arg("skin", "old") === "new" ? "final-mock" : "off"}"); } catch {}`);
         await ctx.addInitScript(`try { localStorage.setItem("vs.vibeMigratedNormal", "1"); const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.vibe": "${vibe}" })); } catch {}`); // B9: Normal is the default; --vibe picks Psycho (fun) and/or Normal (boring)
         await E.installRoutes(ctx);
         const page = await ctx.newPage();

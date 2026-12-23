@@ -36,6 +36,7 @@ async function loadTimelineModule() {
     "./shellV2Stamp": new URL("../src/shellV2Stamp.ts", import.meta.url).href,
     "./ShellV2Weird": moduleUrl("export const StampRow = () => null;"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
+    "./useSkin": moduleUrl("export const useSkin = () => false;"), // the old look, which these tests cover
     "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
     "./FeatureTimelineView": moduleUrl("export const FeatureTimelineView = () => null;"),
     "./FeatureGantt": moduleUrl("export const FeatureGantt = () => null;"),
@@ -104,7 +105,7 @@ async function openTimeline(openPage, baseUrl, options = {}) {
   const { page } = await openPage({
     url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
     contextOptions: { viewport: options.viewport ?? { width: 1920, height: 1080 }, colorScheme: options.theme ?? "dark" },
-    initScript: options.initScript ?? 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves");',
+    initScript: options.initScript ?? 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves");',
     routeHandlers: options.routes ?? timelineRoutes,
     defaultTimeout: 10_000,
   });
@@ -369,7 +370,7 @@ test("Timeline handles no cards, malformed local plans and refresh failure witho
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves"); localStorage.setItem("vs.timeline.waves.v1:vibesquad", "broken");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves"); localStorage.setItem("vs.timeline.waves.v1:vibesquad", "broken");',
       routeHandlers: routes,
     });
     const station = page.getByTestId("shell-v2-timeline");
@@ -398,7 +399,7 @@ test("Timeline header reads quiet when the whole roster is idle and there are no
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&idle=1&team=vibesquad&focus=1&agent=station%3Atimeline",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: {}, work: [] } })],
@@ -657,7 +658,7 @@ test("laneBlocked and laneBlockedTotal: listed once, unlisted part as blockedMor
 });
 
 // ---- T2b board, in a real browser ----
-const boardInit = (extra = "") => `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); if (!localStorage.getItem("vs.timeline.view.v2")) localStorage.setItem("vs.timeline.view.v2", "board");${extra}`;
+const boardInit = (extra = "") => `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); if (!localStorage.getItem("vs.timeline.view.v2")) localStorage.setItem("vs.timeline.view.v2", "board");${extra}`;
 const boardStatus = {
   projects: { vibesquad: { waveNumber: 3, kickoffCount: 3 } },
   work: [

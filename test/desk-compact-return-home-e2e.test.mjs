@@ -51,7 +51,7 @@ for (const theme of ["dark", "light"]) for (const [width, height] of sizes) {
       const open = async path => (await openPage({
         url: baseUrl + path, routes: null, routeHandlers: [[/\/(api|__vibesquad)\//, api]],
         contextOptions: { viewport: { width, height }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 10_000,
       })).page;
 
@@ -118,7 +118,7 @@ test("Restoring a Discovery result beyond the Try cap expands Try and focuses it
     const page = (await openPage({
       url: baseUrl + "/", routes: null, routeHandlers: [[/\/(api|__vibesquad)\//, api]],
       contextOptions: { viewport: { width: 1280, height: 720 } },
-      initScript: `localStorage.setItem("vs.vibePicked","1")`, defaultTimeout: 10_000,
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1")`, defaultTimeout: 10_000,
     })).page;
     const tryColumn = page.getByTestId("boring-home-view").getByRole("region", { name: "Try" });
     await tryColumn.getByRole("link", { name: "Fresh build 4" }).waitFor();

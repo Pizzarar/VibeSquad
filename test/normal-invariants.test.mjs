@@ -107,7 +107,7 @@ before(async (t) => {
     ctx = await step("browser.newContext", () => browser.newContext({ viewport: { width: 3200, height: 1800 } }));
     ctx.setDefaultTimeout?.(STEP_MS);
     ctx.setDefaultNavigationTimeout?.(STEP_MS);
-    await step("ctx.addInitScript", () => ctx.addInitScript(`try { localStorage.clear(); sessionStorage.clear(); localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" })); localStorage.setItem("vs.vibePicked", "1"); } catch {}`));
+    await step("ctx.addInitScript", () => ctx.addInitScript(`try { localStorage.clear(); sessionStorage.clear(); localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" })); localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); } catch {}`));
     await step("installRoutes", () => E.installRoutes(ctx));
     await step("ctx.route(api/teams)", () => ctx.route("**/api/teams", (r) => (r.request().method() === "GET" ? r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(REGISTRY) }) : r.fallback())));
     fs.mkdirSync(OUT, { recursive: true });

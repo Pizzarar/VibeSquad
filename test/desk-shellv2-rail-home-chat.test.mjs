@@ -12,7 +12,7 @@ test("with no project selected the rail lists projects, offers New project, and 
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&view=home",
       contextOptions: { viewport: { width: 1600, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
     });
     const rail = page.getByRole("navigation", { name: "Projects", exact: true });
@@ -46,7 +46,7 @@ for (const [width, height] of [[1280, 720], [1600, 900]]) {
         const { page } = await openPage({
           url: baseUrl + `/?demo=1&riff=1&view=${view}`,
           contextOptions: { viewport: { width, height } },
-          initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+          initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
           routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
         });
         const area = page.locator("#shell-v2-overlord-chat textarea").first();
@@ -76,7 +76,7 @@ test("the Lead lane composer is not collapsed at 1600x900", { skip }, async t =>
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs",
       contextOptions: { viewport: { width: 1600, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
     });
     const area = page.locator(".shell-v2-center footer.composer textarea").first();
@@ -92,7 +92,7 @@ for (const [width, height] of [[1280, 720], [1600, 900]]) {
       const { page } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&crowd=1&team=vibesquad",
         contextOptions: { viewport: { width, height } },
-        initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+        initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
         routes: null,
         routeHandlers: [[/\/(api|__vibesquad)\//, route => {
           const path = new URL(route.request().url()).pathname;
@@ -126,7 +126,7 @@ test("rendered Decide surfaces agree: rail badge equals the Decide queue, Direct
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&view=decisions",
       contextOptions: { viewport: { width: 1600, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routes: null,
       routeHandlers: [
         ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })],

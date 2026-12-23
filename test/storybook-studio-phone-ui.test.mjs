@@ -67,6 +67,7 @@ const ANDROID = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KH
 async function openPhone(width, height, ua) {
   const { getLocalToken } = await fromRepo("server/auth.mjs");
   const ctx = await browser.newContext({ extraHTTPHeaders: { "x-vibesquad-token": getLocalToken() }, viewport: { width, height }, colorScheme: "dark", ...(ua ? { userAgent: ua, isMobile: true, hasTouch: true } : {}) });
+  await ctx.addInitScript(() => localStorage.setItem("vs.skin", "off"));
   await ctx.addInitScript((value) => localStorage.setItem("vibesquad.teams", JSON.stringify({ teams: value, revision: "qa" })), teams);
   ctx.setDefaultTimeout(15_000);
   const page = await ctx.newPage();

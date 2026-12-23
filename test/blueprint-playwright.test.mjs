@@ -108,7 +108,7 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, fit
     const { page } = await openPage({
       label: "blueprint",
       contextOptions: { viewport: { width: 1280, height: 800 } },
-      initScript: `localStorage.setItem("vs.vibeMigratedNormal", "1");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibeMigratedNormal", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" }));`,
       routes: (context) => context.route("**/*", async (route) => {
         const url = new URL(route.request().url());

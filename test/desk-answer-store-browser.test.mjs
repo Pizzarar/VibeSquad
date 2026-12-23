@@ -34,7 +34,7 @@ async function visit(t, items, body, width = 1440, { shell = "v2" } = {}) {
       ],
       url: baseUrl + DESK,
       contextOptions: { viewport: { width, height: 900 } },
-      initScript: shell === "v2" ? 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")' : 'localStorage.setItem("vs.vibePicked", "1"); localStorage.removeItem("vs.shell")',
+      initScript: shell === "v2" ? 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")' : 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.removeItem("vs.shell")',
     });
     await body(page, state);
   });
@@ -466,7 +466,7 @@ test("review item 1 (browser): a stale poll resolving late after a send cannot b
       ],
       url: baseUrl + DESK,
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
     await page.getByTestId("boring-decision-card-br1").waitFor({ timeout: 8000 });
     await page.getByTestId("boring-decision-card-br2").waitFor({ state: "attached", timeout: 8000 });
@@ -509,7 +509,7 @@ test("review item 2 (browser): closed-elsewhere rejection shows one readable gon
       ],
       url: baseUrl + DESK,
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
     const card = page.getByTestId("boring-decision-card-bc1");
     await card.waitFor({ timeout: 8000 });
@@ -553,7 +553,7 @@ test("review item 5 (browser): answer notice dock stays visible while a station 
       ],
       url: baseUrl + DESK,
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
     const notice = await sendAndLeave(page, "st1", "Keep visible");
     await page.getByTestId("answer-notice-dock").waitFor({ timeout: 5000 });
@@ -629,7 +629,7 @@ test("m1 + m2 + m3 (browser, phone 390x844): closed-elsewhere notice scrolls int
       ],
       url: baseUrl + DESK,
       contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
     await page.locator("button", { hasText: /^Needs you/ }).first().click();
     const card = page.getByTestId("boring-decision-card-pm1");

@@ -22,7 +22,7 @@ test("M1: a hub-fallback offer jumps to Decide, is answerable there, and is not 
     const { page } = await openPage({ onPageError: e => console.log("PE", e.stack?.slice(0,700)),
       contextOptions: { viewport: { width: 1920, height: 1080 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.firstRunDone", "1");
         window.EventSource = class {

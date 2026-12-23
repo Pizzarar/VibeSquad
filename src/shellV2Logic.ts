@@ -1,4 +1,5 @@
 import { UNASSIGNED_TEAM_ID } from "./identity.ts";
+import { readSkin } from "./skin.ts";
 import type { WaitingRow } from "./proposalsWaiting";
 
 // Shell v2 (PLAN_DESK_SHELL_V2 U3): pure logic for the frame toggle, plain mode, the spend pill,
@@ -10,8 +11,6 @@ import type { LaneProposalStage, StudioLaneStages } from "./laneStage";
 export type ShellMode = "classic" | "v2";
 export const SHELL_KEY = "vs.shell";
 export const PLAIN_KEY = "vs.plain";
-export const SKIN_KEY = "vs.skin";
-export const SKIN_VALUE = "final-mock";
 export const SHELL_EVENT = "vs:shell-changed";
 /** A surface picked a scheduled card (detail.workId). The shell makes it the selected card, the one Hold card / Lift act on.
  *  The removed Promise track column used to set it; since 12-22 the Timeline board publishes it (idea-3140). */
@@ -23,7 +22,6 @@ export function publishShellCard(workId: string, title?: string) {
   }
 }
 export const PLAIN_EVENT = "vs:plain-changed";
-export const SKIN_EVENT = "vs:skin-changed";
 export const SCHEDULER_STATUS_PATH = "/__vibesquad/scheduler/status";
 /** idea-3140: a hold or lift settled. Every scheduler reader (the shell feed, the Timeline Board) refetches at once instead of on its 30s poll. */
 export const SCHEDULER_CHANGED_EVENT = "vs:scheduler-changed";
@@ -77,26 +75,6 @@ export function writePlain(on: boolean) {
   } catch {}
   applyPlain(on);
   announce(PLAIN_EVENT);
-}
-
-export function readSkin(): boolean {
-  try { return store()?.getItem(SKIN_KEY) === SKIN_VALUE; } catch { return false; }
-}
-
-/** Mirrors vs.skin="final-mock" onto html[data-skin="final-mock"]. Off by default; removes the attribute when off. */
-export function applySkin(on = readSkin()) {
-  if (typeof document === "undefined") return;
-  if (on) document.documentElement.dataset.skin = SKIN_VALUE;
-  else delete document.documentElement.dataset.skin;
-}
-
-export function writeSkin(on: boolean) {
-  try {
-    if (on) store()?.setItem(SKIN_KEY, SKIN_VALUE);
-    else store()?.removeItem(SKIN_KEY);
-  } catch {}
-  applySkin(on);
-  announce(SKIN_EVENT);
 }
 
 type Amounts = { units?: number; tokens?: number; usd?: number; minutes?: number };
@@ -648,7 +626,7 @@ export function holdTargets(status: SchedulerStatus | null, o: {
   const project = o.projectId ? status?.projects[o.projectId.toLowerCase()] : undefined;
   const projectName = o.projectName || o.projectId;
   const loading = status ? null : "Scheduler status is not loaded";
-  const finalMock = o.finalMock ?? ((typeof document !== "undefined" && document.documentElement?.dataset?.skin === SKIN_VALUE) || readSkin());
+  const finalMock = o.finalMock ?? readSkin();
   const pickCardHint = finalMock
     ? "Pick a row on the Timeline chart first"
     : "Pick a card first: open the project's Timeline and pick a Features row or a card in the Board view";

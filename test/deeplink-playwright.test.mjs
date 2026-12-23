@@ -93,8 +93,9 @@ test("R6-1: ?agent= for a lead that sorts last in a 520-agent live snapshot open
       const { context, page } = await openPage({
         label: "r6-1-deeplink",
         contextOptions: { viewport: { width: 1600, height: 1000 } },
-        // Normal mode, nothing else saved: a fresh profile following a shared link.
+        // Normal mode in the old look, nothing else saved: a fresh profile following a shared link.
         initScript: () => {
+          localStorage.setItem("vs.skin", "off");
           if (!localStorage.getItem("vs.prefs.v1")) localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" }));
         },
         routes: false,

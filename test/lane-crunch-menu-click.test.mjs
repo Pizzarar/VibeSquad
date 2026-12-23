@@ -54,7 +54,7 @@ for (const how of ["click", "enter"]) {
       const { context, page } = await openPage({
         label: `crunch-submenu-${how}`,
         contextOptions: { viewport: { width: 1920, height: 1080 } },
-        initScript: `try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`,
+        initScript: `try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`,
         routes: false,
         url: null,
         defaultTimeout: STEP_MS,
@@ -142,7 +142,7 @@ test("m9: mouse-opening the Crunch submenu keeps hover == focus (stationary and 
     const { context, page } = await openPage({
       label: "crunch-m9",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: `try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`,
+      initScript: `try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`,
       routes: false,
       routeHandlers: [
         ["**/api/teams", routeTeams],
@@ -255,7 +255,7 @@ test("idea-1353: right-click menu leaves a focused textarea alone on hover, and 
     const { context, page } = await openPage({
       label: "idea-1353",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: `try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`,
+      initScript: `try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`,
       routes: false,
       url: null,
       defaultTimeout: STEP_MS,
@@ -319,7 +319,7 @@ test("m5/n4: marked lane row mark is a glyph-only 10px mark on a narrow project 
       const { context, page } = await openPage({
         label: `m5-n4-${name}`,
         contextOptions: { viewport: { width: vw, height: 1080 } },
-        initScript: `try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`,
+        initScript: `try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`,
         routes: false,
         routeHandlers: [
           ["**/api/teams", r],
@@ -352,7 +352,7 @@ test("idea-1356 m10: composer typing -> right-click timeline message -> Escape k
     const { context, page } = await openPage({
       label: "idea-1356-m10",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: `try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`,
+      initScript: `try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`,
       routes: false,
       url: null,
       defaultTimeout: STEP_MS,
@@ -441,7 +441,7 @@ test("idea-1356 m11: picking a ctx-menu item by mouse or keyboard restores focus
     const { context, page } = await openPage({
       label: "idea-1356-m11",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: `try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`,
+      initScript: `try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`,
       routes: false,
       routeHandlers: [
         ["**/api/teams", routeTeams],
@@ -524,7 +524,7 @@ test("idea-1359: stale right-click focus is not restored by a later keyboard-ope
     const { context, page } = await openPage({
       label: "idea-1359-stale",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: `try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`,
+      initScript: `try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`,
       routes: false,
       url: null,
       defaultTimeout: STEP_MS,
@@ -608,7 +608,7 @@ test("idea-1359: item action that moves focus asynchronously ends on the new tar
     const { context, page } = await openPage({
       label: "idea-1359-async",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: `try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`,
+      initScript: `try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`,
       routes: false,
       url: null,
       defaultTimeout: STEP_MS,
@@ -717,7 +717,7 @@ test("idea-1339 m7: Crunch pill shows '· <Squad>' on Desk and Usage only, omits
       const { context, page } = await openPage({
         label,
         contextOptions: { viewport },
-        initScript: `try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`,
+        initScript: `try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`,
         routes: false,
         routeHandlers: [
           ["**/api/teams", routeTeams],

@@ -42,7 +42,7 @@ test("remote Phone Cockpit reaches registry modes in two taps, with serialized o
           userAgent: "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/145.0.0.0 Mobile Safari/537.36",
         },
         defaultTimeout: 8000,
-        initScript: `localStorage.setItem("vs.vibeMigratedNormal", "1");
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibeMigratedNormal", "1");
           localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" }));`,
         routes: async (context) => {
           await installRoutes(context);

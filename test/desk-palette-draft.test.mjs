@@ -33,7 +33,7 @@ async function runCockpitGuard(t, { teams, agents, initialTeam, bindQuery, bindO
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1024, height: 800 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.firstRunDone", "1");
         if (!sessionStorage.getItem("__seeded")) {

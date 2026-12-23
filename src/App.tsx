@@ -75,6 +75,7 @@ import { storybookProjectFromSearch } from "./storybook/studioGraphModel";
 import { StorybookHost, closeStorybook, getStorybookTarget, probeStorybook, storybookBackInFlight, takeStorybookReplace, useStorybookTarget } from "./StorybookView";
 import { PhoneCockpit, usePhoneShell } from "./PhoneCockpit";
 import { isPhoneShell } from "./phoneCockpitLogic";
+import { useSkinAttribute } from "./useSkin";
 import { openPhoneUsage } from "./phoneUsageStore";
 import { PhonePairSheet } from "./PhonePairSheet";
 import { PhoneBugPill } from "./PhoneBugSheet";
@@ -1532,6 +1533,7 @@ export function App() {
   const sheet = useSheet();
   const split = useSplit();
   const mobileTeamView = useMobileTeamView();
+  useSkinAttribute(); // before usePhoneShell, so html[data-skin] is right before a resize swaps the layout
   const phoneShell = usePhoneShell();
   const [vibe] = usePref("app.vibe");
   useEffect(() => {

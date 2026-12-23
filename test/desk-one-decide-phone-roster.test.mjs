@@ -46,7 +46,7 @@ async function openPhoneWithControlledStream(t, { path, agents = [] }, body) {
     const { page } = await openPage({
       url: baseUrl + path,
       contextOptions: { viewport: { width: 390, height: 844 } },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
         window.__esList = [];
         window.__emitRoster = (agents) => {
           for (const es of window.__esList) {

@@ -11,7 +11,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { resetTimelineHistoryCache, scanTimelineHistory } from "../server/timeline-history.mjs";
 import { schedulerStatus } from "../server/studio-scheduler.mjs";
-import { holdTargets, parseSchedulerStatus, SKIN_VALUE } from "../src/shellV2Logic.ts";
+import { holdTargets, parseSchedulerStatus } from "../src/shellV2Logic.ts";
+import { SKIN_KEY, SKIN_OFF_VALUE } from "../src/skin.ts";
 
 const TMP_BASE = join(homedir(), ".cache", "vs-test-tmp", "hub114");
 
@@ -328,15 +329,19 @@ test("holdTargets disabled card hint names Timeline chart when final-mock skin i
   assert.match(on.card.disabled ?? "", /Timeline chart/);
   assert.doesNotMatch(on.card.disabled ?? "", /Features row|Board view/);
 
-  // Auto-detect from document.documentElement.dataset.skin when finalMock option is omitted.
-  const prevDoc = globalThis.document;
+  // When finalMock is omitted, the saved look decides (skin.ts): on unless vs.skin is "off".
+  const prev = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  let saved = null;
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (k) => (k === SKIN_KEY ? saved : null) } });
   try {
-    globalThis.document = { documentElement: { dataset: { skin: SKIN_VALUE } } };
-    const fromDom = holdTargets(status, { projectId: "studio", laneId: "draw", workId: null });
-    assert.match(fromDom.card.disabled ?? "", /Timeline chart/);
-    assert.doesNotMatch(fromDom.card.disabled ?? "", /Features row|Board view/);
+    const byDefault = holdTargets(status, { projectId: "studio", laneId: "draw", workId: null });
+    assert.match(byDefault.card.disabled ?? "", /Timeline chart/);
+    assert.doesNotMatch(byDefault.card.disabled ?? "", /Features row|Board view/);
+    saved = SKIN_OFF_VALUE;
+    const turnedOff = holdTargets(status, { projectId: "studio", laneId: "draw", workId: null });
+    assert.equal(turnedOff.card.disabled, off.card.disabled);
   } finally {
-    if (prevDoc === undefined) delete globalThis.document;
-    else globalThis.document = prevDoc;
+    if (prev) Object.defineProperty(globalThis, "localStorage", prev);
+    else delete globalThis.localStorage;
   }
 });

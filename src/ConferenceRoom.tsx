@@ -1,5 +1,5 @@
 import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
-import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
 import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
@@ -8,27 +8,9 @@ import { clearDraft, clearDraftTouched, draftEditGen, getDraft, isDraftTouched, 
 import { seedConferenceDraft } from "./conferenceDraftSeed";
 import { openDecideAt } from "./decideLink";
 import { prefillOverlordChat } from "./prefillOverlordChat";
-import { readSkin, SKIN_EVENT, SKIN_VALUE } from "./shellV2Logic";
+import { useSkin } from "./useSkin";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./ConferenceRoom.css";
-
-function subscribeSkin(notify: () => void) {
-  window.addEventListener(SKIN_EVENT, notify);
-  window.addEventListener("storage", notify);
-  return () => {
-    window.removeEventListener(SKIN_EVENT, notify);
-    window.removeEventListener("storage", notify);
-  };
-}
-
-function readSkinOn(): boolean {
-  if (typeof document !== "undefined" && document.documentElement.dataset.skin === SKIN_VALUE) return true;
-  return readSkin();
-}
-
-function useSkinOn(): boolean {
-  return useSyncExternalStore(subscribeSkin, readSkinOn, () => false);
-}
 
 type Squad = { id: string; name: string };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -89,7 +71,7 @@ export function ConferenceRoom({ squad, squads, roomId, onSquad, onExit }: {
   roomId?: string | null;
   squad: string; squads: Squad[]; onSquad: (id: string) => void; onExit: () => void;
 }) {
-  const skinOn = useSkinOn();
+  const skinOn = useSkin();
   if (skinOn) {
     return (
       <main className="conference conf-mock-standalone" data-testid="conference-room">
@@ -143,7 +125,7 @@ function StandaloneBar({ standalone, squad }: { standalone: StandaloneNav; squad
 }
 
 export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomId?: string | null; standalone?: StandaloneNav }) {
-  const skinOn = useSkinOn();
+  const skinOn = useSkin();
   const inMockFrame = useStationMockFrame();
   const [rooms, setRooms] = useState<{ id: string; title: string }[] | null>(null);
   const [selected, setSelected] = useState("");

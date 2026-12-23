@@ -439,7 +439,7 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     await page.evaluate(() => {
       delete document.documentElement.dataset.plain;
       delete document.documentElement.dataset.skin;
-      localStorage.removeItem("vs.skin");
+      localStorage.setItem("vs.skin", "off");
       window.dispatchEvent(new Event("vs:skin-changed"));
     });
     await root.locator(".bp-toolbar:not(.bp-mock-toolbar)").waitFor();

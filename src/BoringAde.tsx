@@ -1,5 +1,5 @@
 import { type OpenSuccessor } from "./handoffDraft";
-import { Children, Fragment, isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode } from "react";
+import { Children, Fragment, isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { reportStationSchedulerFresh } from "./WorkingSignal";
 import { BoringLeaveSheet } from "./BoringLeaveSheet";
 import { OPEN_USAGE_EVENT, takeColdUsageFocus } from "./usageHelpers";
@@ -49,7 +49,9 @@ import { openShellStation } from "./ShellV2StationStrip";
 import { MockWindowFrame, StationSubbar } from "./ShellV2StationFrame";
 import { BoringShellV2, CardResumeControl, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
-import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, readSkin, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, SKIN_EVENT, spendSummary } from "./shellV2Logic";
+import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, spendSummary } from "./shellV2Logic";
+import { writeSkin } from "./skin";
+import { useSkin } from "./useSkin";
 import { liveLaneState } from "./ShellV2PromiseTrack";
 import { blockedWorkNeeds, heldWorkNeeds } from "./ShellV2BuildTimelineStrip";
 import { useLaneStages } from "./LaneStageBadges";
@@ -597,30 +599,20 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const shellV2 = shell === "v2";
   const mainRef = useRef<HTMLElement>(null);
   const focusClassic = useRef(false);
-  useLayoutEffect(() => {
-    if (!shellV2 && focusClassic.current) {
-      focusClassic.current = false;
-      mainRef.current?.focus({ preventScroll: true });
-    }
-  }, [shellV2]);
   const [shellCardId, setShellCardId] = useState<string | null>();
   const [shellCardTitle, setShellCardTitle] = useState<{ workId: string; title: string } | null>(null);
   const [projectOverview, setProjectOverview] = useState(false);
 
   usePlainAttribute();
-  const skinOn = useSyncExternalStore(
-    (notify) => {
-      window.addEventListener(SKIN_EVENT, notify);
-      window.addEventListener("storage", notify);
-      return () => {
-        window.removeEventListener(SKIN_EVENT, notify);
-        window.removeEventListener("storage", notify);
-      };
-    },
-    readSkin,
-    () => false,
-  );
+  const skinOn = useSkin();
   const mockSingleBar = shellV2 && skinOn;
+  // "Back to Classic" and "Use the old look" both remove the button that was pressed, so focus goes to the page instead.
+  useLayoutEffect(() => {
+    if (!mockSingleBar && focusClassic.current) {
+      focusClassic.current = false;
+      mainRef.current?.focus({ preventScroll: true });
+    }
+  }, [shellV2, mockSingleBar]);
   const schedulerFeed = useSchedulerStatus(shellV2 && owner);
   useEffect(() => { reportStationSchedulerFresh(!!schedulerFeed.status && !schedulerFeed.error); }, [schedulerFeed.status, schedulerFeed.error]);
   const laneStages = useLaneStages(shellV2);
@@ -1790,6 +1782,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           setShellCardId(undefined);
           focusClassic.current = true;
           setShell("classic");
+        }}
+        onOldLook={() => {
+          focusClassic.current = true;
+          writeSkin(false);
         }} onOpenLane={openShellLane} />}
       {ownerCanLeave && shellDialog === "leave" && <BoringLeaveSheet onClose={closeShellDialog} />}
       {owner && shellDialog === "return" && (

@@ -36,7 +36,7 @@ for (const theme of ["dark", "light"]) {
           return route.fulfill({ status: 404, json: {} });
         }]],
         contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 8_000,
       });
 

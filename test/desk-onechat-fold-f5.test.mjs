@@ -61,7 +61,7 @@ test("pin reply: One Chat recipient for one send; flag off, no chat or no recipi
         defaultTimeout: 10_000,
         contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
         routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
-        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "${shell}");
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "${shell}");
           localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "${theme}" }));
           for (const [k, v] of Object.entries(${JSON.stringify(flags)})) localStorage.setItem("vs.onechat.fold." + k, v);`,
       });

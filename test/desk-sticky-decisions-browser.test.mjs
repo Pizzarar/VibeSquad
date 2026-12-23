@@ -40,7 +40,7 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1920, height: 1080 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.firstRunDone", "1");
         window.EventSource = class {

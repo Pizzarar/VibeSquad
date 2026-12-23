@@ -63,7 +63,7 @@ for (const theme of ["dark", "light"]) {
           ],
           url: baseUrl + "/?demo=1&riff=1",
           contextOptions: { viewport, colorScheme: theme },
-          initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.timeline.view.v2", "waves"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+          initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.timeline.view.v2", "waves"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
           defaultTimeout: 8_000,
         });
         // Every request that can change something. GET and HEAD are reads (the app probes /api/storybook/<project> with HEAD).
@@ -277,7 +277,7 @@ async function openFromLaneStrip(t, lane, body) {
       ],
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");',
       defaultTimeout: 8_000,
     });
     const station = page.getByTestId("boring-station-bar");
@@ -340,7 +340,7 @@ for (const theme of ["dark", "light"]) {
         ],
         url: baseUrl + "/?demo=1&riff=1",
         contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 8_000,
       });
       await page.locator(".phone-cockpit").first().waitFor();

@@ -7,7 +7,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 const teams = ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })];
-const live = 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
+const live = 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
 
 async function queueSummaryCount(panel) {
   const summary = panel.getByText(/^\d+ chat-only items?$/);
@@ -46,7 +46,7 @@ test("the setup checklist tolerates missing and malformed Git results", { skip }
       url: baseUrl + "/",
       initScript: () => {
         localStorage.setItem("vs.vibeMigratedNormal", "1");
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "fun" }));
       },
       routeHandlers: [teams, ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git } })]],

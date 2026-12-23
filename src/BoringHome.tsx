@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import type { DecisionItem } from "./BoringDecisionDesk";
 import { NEEDS_YOU_VISIBLE, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import { openDecideAt } from "./decideLink";
@@ -24,7 +24,8 @@ import { usePendingPromises } from "./ShellV2PromiseTrack";
 import type { WaitingRow } from "./proposalsWaiting";
 import { isThrowawayLane } from "../server/lane-pure.mjs";
 import { UtilityIcon } from "./utilityIcons";
-import { formatUsd, readSkin, SKIN_EVENT, type SchedulerStatus } from "./shellV2Logic";
+import { formatUsd, type SchedulerStatus } from "./shellV2Logic";
+import { useSkin } from "./useSkin";
 import { useSchedulerStatus } from "./BoringShellV2";
 import { useUsage } from "./UsageDashboard";
 import { providerBoxes } from "./usageHelpers";
@@ -33,16 +34,6 @@ import { inkFor } from "./pixel";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./boringHome.css";
 import "./boringHomeMock.css";
-
-const subscribeSkin = (notify: () => void) => {
-  if (typeof window === "undefined") return () => {};
-  window.addEventListener(SKIN_EVENT, notify);
-  window.addEventListener("storage", notify);
-  return () => {
-    window.removeEventListener(SKIN_EVENT, notify);
-    window.removeEventListener("storage", notify);
-  };
-};
 
 type Props = {
   owner: string;
@@ -70,7 +61,7 @@ export const HOME_PROJECTS_VISIBLE = 6;
 const HOME_DIGEST_TIMEOUT_MS = 15_000;
 
 export function BoringHome({ owner, inWorkspace, decisions, decideCount, decideCountsByProject, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
-  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const skinOn = useSkin();
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
   const [history, setHistory] = useState(() => readTryHistory(owner));
   const [error, setError] = useState(false);

@@ -1,4 +1,4 @@
-import { type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type Ref, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type Ref, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { bytesToDataUrl, formatFileSize } from "./FilePreview";
 import { ProjectTabs } from "./ProjectTabs";
 import { useStorybookPresent } from "./StorybookView";
@@ -22,28 +22,9 @@ import {
   type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
 } from "./darkroomBoard";
 import { vsListProjectMedia, vsReadMedia, vsReadFile, VsFilesError } from "./vsFiles";
-import { SKIN_EVENT, SKIN_VALUE } from "./shellV2Logic";
+import { useSkin } from "./useSkin";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./darkroom.css";
-
-function subscribeMockSkin(onChange: () => void) {
-  if (typeof window === "undefined") return () => {};
-  window.addEventListener(SKIN_EVENT, onChange);
-  window.addEventListener("storage", onChange);
-  const observer = typeof MutationObserver !== "undefined" && typeof document !== "undefined"
-    ? new MutationObserver(onChange)
-    : undefined;
-  if (observer) observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
-  return () => {
-    window.removeEventListener(SKIN_EVENT, onChange);
-    window.removeEventListener("storage", onChange);
-    observer?.disconnect();
-  };
-}
-const readMockSkin = () => typeof document !== "undefined" && document.documentElement.dataset.skin === SKIN_VALUE;
-function useMockSkin(): boolean {
-  return useSyncExternalStore(subscribeMockSkin, readMockSkin, () => false);
-}
 
 const HEX_COLOR_RE = /#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})\b/gi;
 const WIDE_KIND_RE = /^(?:building|buildings|environment|environments|scene|scenes|room|rooms|office|hall|map|maps|bg|background|backgrounds|banner|banners|stage|ui)$/i;
@@ -1415,7 +1396,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   inspector?: (asset: MediaAsset | undefined, annotationCount: number, controls: Ref<DispatchControls>, buildExport?: BuildExport) => ReactNode;
 }) {
   const storybookPresent = useStorybookPresent(projectId);
-  const mockSkin = useMockSkin();
+  const mockSkin = useSkin();
   const inMockFrame = useStationMockFrame();
   const [index, setIndex] = useState<Awaited<ReturnType<typeof vsListProjectMedia>>>();
   const [generatedIndex, setGeneratedIndex] = useState<GeneratedAssetIndex>();

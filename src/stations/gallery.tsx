@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { bustUrl, type BustRole } from "../boringBusts";
 import { prefillOverlordChat } from "../prefillOverlordChat";
-import { SKIN_EVENT, SKIN_VALUE } from "../shellV2Logic";
+import { useSkin } from "../useSkin";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../ShellV2StationFrame";
 import { useTheme } from "../useBotFace";
 import { useStationProject } from "./project";
@@ -9,27 +9,6 @@ import "./gallery.css";
 import { GalleryNewArt, useNewArt, type NewArt } from "./GalleryNewArt";
 import { StationConceptCard } from "./StationConceptCard";
 import type { StationDescriptor } from "./types";
-
-function isFinalMockActive(): boolean {
-  if (typeof document === "undefined") return false;
-  return document.documentElement?.dataset?.skin === SKIN_VALUE;
-}
-
-function useFinalMockSkin(): boolean {
-  const [on, setOn] = useState(isFinalMockActive);
-  useEffect(() => {
-    const sync = () => setOn(isFinalMockActive());
-    sync();
-    window.addEventListener(SKIN_EVENT, sync);
-    const observer = new MutationObserver(sync);
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
-    return () => {
-      window.removeEventListener(SKIN_EVENT, sync);
-      observer.disconnect();
-    };
-  }, []);
-  return on;
-}
 
 type BustManifestRole = {
   id: string;
@@ -172,7 +151,7 @@ function saveRoleDefaults(project: string, defaults: Record<string, boolean>): v
 }
 
 export function GalleryStationBody({ project }: { project: string; screenId?: string; artifactId?: string }) {
-  const skinOn = useFinalMockSkin();
+  const skinOn = useSkin();
   const inMockFrame = useStationMockFrame();
   const view = useStationProject(project);
   const projectName = view?.team.name;

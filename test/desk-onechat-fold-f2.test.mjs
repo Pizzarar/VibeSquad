@@ -67,7 +67,7 @@ test("permission answer and deny note: chips in One Chat; old boxes without the 
         defaultTimeout: 10_000,
         contextOptions: { viewport, colorScheme: theme },
         routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
-        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "${shell}"); localStorage.setItem("vs.context-panel.open", "0");
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "${shell}"); localStorage.setItem("vs.context-panel.open", "0");
           localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "${theme}" }));
           for (const [k, v] of Object.entries(${JSON.stringify(flags)})) localStorage.setItem("vs.onechat.fold." + k, v);`,
       });

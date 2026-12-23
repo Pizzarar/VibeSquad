@@ -58,7 +58,7 @@ test("right stack shares Decision Desk state after a failed send and a successfu
       ],
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=needs-you",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
     const stack = page.getByTestId("shell-v2-right-stack");
     // One Decide: no Needs you region in the right stack; Bugs hits stays in the rail and Decide carries all asks.

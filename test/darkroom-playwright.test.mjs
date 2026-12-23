@@ -96,7 +96,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
     const { page } = await openPage({
       label: "darkroom",
       contextOptions: { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 },
-      initScript: `localStorage.setItem("vs.vibeMigratedNormal", "1");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibeMigratedNormal", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" }));`,
       routes: (context) => context.route("**/*", async (route) => {
         const url = new URL(route.request().url());
@@ -716,7 +716,7 @@ test("Darkroom restores contact-sheet scroll and focus after Stage", async (t) =
       label: "darkroom-batches",
       url: null,
       defaultTimeout: 10000,
-      initScript: `localStorage.setItem("vs.vibeMigratedNormal", "1");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibeMigratedNormal", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" }));`,
       routes: (context) => context.route("**/*", (route) => {
         const { pathname } = new URL(route.request().url());

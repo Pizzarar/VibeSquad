@@ -35,6 +35,7 @@ import { TEAMS, subscribeTeams, teamsSettledNow, useTeams } from "./teams";
 import { StudioWorkspace } from "./storybook/StudioWorkspace";
 import { storybookProjectFromSearch, storybookUrlWithProject } from "./storybook/studioGraphModel";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
+import { useSkin } from "./useSkin";
 import "./storybook.css";
 
 // ── open/close store (module-level, like openOverlay) ───────────────────────────
@@ -616,35 +617,17 @@ export function StorybookView(props: StorybookViewProps) {
     : <EfiStorybookView {...props} />;
 }
 
-// ── final-mock skin (PLAN_FINAL_MOCK_1222.md, Block B10) ────────────────────────
-// Avoid static imports of shellV2Logic / prefillOverlordChat so test/storybook-view-logic.test.mjs
-// (which stubs StorybookView.tsx imports directly) continues to load cleanly.
-const MOCK_SKIN_KEY = "vs.skin";
-const MOCK_SKIN_VALUE = "final-mock";
-const MOCK_SKIN_EVENT = "vs:skin-changed";
-function readMockSkin(): boolean {
-  try {
-    if (typeof document !== "undefined" && document.documentElement.dataset.skin === MOCK_SKIN_VALUE) return true;
-    return typeof localStorage !== "undefined" && localStorage.getItem(MOCK_SKIN_KEY) === MOCK_SKIN_VALUE;
-  } catch { return false; }
-}
-function useFinalMockState(): { finalMock: boolean; lightTheme: boolean } {
-  const readLight = () => typeof document !== "undefined" && document.documentElement.dataset.theme === "light";
-  const [state, setState] = useState(() => ({ finalMock: readMockSkin(), lightTheme: readLight() }));
+function useLightTheme(): boolean {
+  const read = () => typeof document !== "undefined" && document.documentElement.dataset.theme === "light";
+  const [light, setLight] = useState(read);
   useEffect(() => {
-    const sync = () => setState({ finalMock: readMockSkin(), lightTheme: readLight() });
+    const sync = () => setLight(read());
     sync();
-    window.addEventListener(MOCK_SKIN_EVENT, sync);
-    window.addEventListener("storage", sync);
     const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(sync) : null;
-    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin", "data-theme"] });
-    return () => {
-      window.removeEventListener(MOCK_SKIN_EVENT, sync);
-      window.removeEventListener("storage", sync);
-      mo?.disconnect();
-    };
+    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => mo?.disconnect();
   }, []);
-  return state;
+  return light;
 }
 
 function storyLineSpeaker(e: SbEntity, idx: EntityIndex): string {
@@ -1753,7 +1736,7 @@ function FinalMockStorybookMap({
 
 /** Registry not settled yet (slow or unreachable server): still a takeover you can leave with Back or Esc. */
 function StorybookLoading({ onClose }: { onClose: () => void }) {
-  const { finalMock } = useFinalMockState();
+  const finalMock = useSkin();
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
@@ -1782,7 +1765,8 @@ function StorybookLoading({ onClose }: { onClose: () => void }) {
 }
 
 function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onNeedsYou }: StorybookViewProps) {
-  const { finalMock, lightTheme } = useFinalMockState();
+  const finalMock = useSkin();
+  const lightTheme = useLightTheme();
   const inMockFrame = useStationMockFrame();
   useStationFrameTitle(finalMock && inMockFrame ? (name ? `Storybook: ${name}` : "Storybook") : null);
   const [state, setState] = useState<LoadState>(initial ? { kind: "ok", snap: initial } : { kind: "loading" });

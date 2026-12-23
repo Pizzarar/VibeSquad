@@ -31,7 +31,7 @@ test("rail folders move by drag and keyboard, persist, and respect read-only acc
     const open = (localAccess, width = 1920) => openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [
         ["**/api/teams", routeTeams],
         ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess } })],

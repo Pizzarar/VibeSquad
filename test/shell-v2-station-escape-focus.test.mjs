@@ -29,7 +29,7 @@ function makeRoutes() {
 }
 
 async function openCockpit(openPage, baseUrl, { skin, width = 1280, height = 800 }) {
-  const skinInit = skin ? `localStorage.setItem("vs.skin", ${JSON.stringify(skin)});` : `localStorage.removeItem("vs.skin");`;
+  const skinInit = skin ? `localStorage.setItem("vs.skin", ${JSON.stringify(skin)});` : `localStorage.setItem("vs.skin", "off");`;
   const { page } = await openPage({
     routeHandlers: makeRoutes(),
     url: baseUrl + "/?demo=1&riff=1",

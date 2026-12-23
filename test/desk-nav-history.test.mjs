@@ -112,9 +112,9 @@ stub("ShellV2StationStrip.mjs", `export const openShellStation = () => {};`);
 stub("ShellV2StationFrame.mjs", `export const MockWindowFrame = ({ children }) => children; export const StationSubbar = ({ children }) => children;`);
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 writeFileSync(join(dir, "shellV2AttentionCounts.mjs"), transformSync("shellV2AttentionCounts.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "shellV2AttentionCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
+stub("skin.mjs", `export const writeSkin = () => {};`);
+stub("useSkin.mjs", `export const useSkin = () => false; export const useSkinAttribute = () => {};`); // the old look, which these tests cover
 stub("shellV2Logic.mjs", `
-export const SKIN_EVENT = "vs:skin-changed";
-export const readSkin = () => false;
 export const cockpitTrack = () => ({ slots: [] });
 export const SHELL_SELECT_CARD_EVENT = "vs:shell-select-card";
 export const slotStateLabel = () => undefined;

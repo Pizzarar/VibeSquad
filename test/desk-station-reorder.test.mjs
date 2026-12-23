@@ -84,7 +84,7 @@ test("station order storage survives reads, resets, malformed JSON, and unavaila
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
-const initScript = theme => `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}));`;
+const initScript = theme => `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}));`;
 const tabOrder = strip => strip.locator(":scope > .shell-v2-station-tab").evaluateAll(nodes => nodes.map(node => node.dataset.stationId));
 const storedOrder = page => page.evaluate(key => JSON.parse(localStorage.getItem(key) || "null"), STATION_ORDER_STORAGE_KEY);
 

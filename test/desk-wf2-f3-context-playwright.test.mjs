@@ -19,6 +19,7 @@ test("One Decide Open chat opens the agent without ContextAnswerForm, and answer
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { context, page } = await openPage({
       label: "context-answer-demo",
+      initScript: 'localStorage.setItem("vs.skin", "off");',
       url: baseUrl + "?demo",
       defaultTimeout: 8_000,
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -104,6 +105,7 @@ test("a chat question has one action and its pin clears after a composer reply",
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { context, page } = await openPage({
       label: "context-answer-chat",
+      initScript: 'localStorage.setItem("vs.skin", "off");',
       url: baseUrl + `?agent=${id}`,
       defaultTimeout: 8_000,
       contextOptions: { viewport: { width: 3200, height: 1800 }, colorScheme: "light" },
@@ -199,6 +201,7 @@ test("a queued reply while the agent is running keeps its pinned question open",
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { context, page } = await openPage({
       label: "context-answer-queued",
+      initScript: 'localStorage.setItem("vs.skin", "off");',
       url: baseUrl + `?agent=${id}`,
       defaultTimeout: 8_000,
       contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "light" },

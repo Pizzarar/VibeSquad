@@ -1,4 +1,4 @@
-import { createContext, type ReactNode, type Ref, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createContext, type ReactNode, type Ref, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { UnknownNote, useRunnerLink, useStationSchedulerFresh } from "./WorkingSignal";
 import { DEMO } from "./demoFlag";
@@ -10,7 +10,7 @@ import { oneChatOnScreen } from "./paletteOneChat";
 import { isLive, pinsForSquad } from "./pins";
 import { getPaseoState, sendMessage } from "./paseo";
 import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
-import { readSkin, SKIN_EVENT } from "./shellV2Logic";
+import { useSkin } from "./useSkin";
 import { MascotBadge } from "./ShellV2Weird";
 import { mascotRoleFor } from "./shellV2WeirdAssets";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -62,15 +62,6 @@ export function StationSubbar({ children, ownActions = false }: { children: Reac
   return createPortal(children, frame.subbarSlot);
 }
 const LANE_ASK = "Review this part of the station and draft a Promise for owner approval before building.";
-const subscribeSkin = (notify: () => void) => {
-  window.addEventListener(SKIN_EVENT, notify);
-  window.addEventListener("storage", notify);
-  return () => {
-    window.removeEventListener(SKIN_EVENT, notify);
-    window.removeEventListener("storage", notify);
-  };
-};
-
 function useStationFrameState() {
   const [titleOverrides, setTitleOverrides] = useState<{ id: symbol; text: string }[]>([]);
   const [subbarSlot, setSubbarSlot] = useState<HTMLDivElement | null>(null);
@@ -159,7 +150,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   hidden?: boolean;
 }) {
   const view = useStationProject(project);
-  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const skinOn = useSkin();
   const ownMockFrame = skinOn && tab.id === "timeline";
   const [pin, setPin] = useState(false);
   const [tag, setTag] = useState("");

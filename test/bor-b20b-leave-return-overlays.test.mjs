@@ -122,7 +122,7 @@ for (const theme of ["dark", "light"]) {
         const options = {
           defaultTimeout: 8_000,
           contextOptions: { viewport: { width, height }, colorScheme: theme },
-          initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.vibe":"boring","app.theme":"${theme}"}))`,
+          initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.vibe":"boring","app.theme":"${theme}"}))`,
           routeHandlers: [
             [/\/(api\/teams|__vibesquad\/teams)(\/|$)/, route => route.fulfill({ json: { teams, folders: [] } })],
             [/\/api\/storybook\/vibesquad\?probe=1$/, route => route.fulfill({ status: 200 })],

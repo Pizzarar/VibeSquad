@@ -26,9 +26,10 @@ import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHi
 import { stampFor } from "./shellV2Stamp";
 import { StampRow } from "./ShellV2Weird";
 import {
-  cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, publishShellCard, readSkin, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SKIN_EVENT, SKIN_VALUE,
+  cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, publishShellCard, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH,
   type CockpitSlot, type ProposedSlot, type SchedulerStatus, type SchedulerWork,
 } from "./shellV2Logic";
+import { useSkin } from "./useSkin";
 import { skyZonesFor } from "./skyZonesLogic";
 import { useStationProject } from "./stations/project";
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
@@ -584,26 +585,6 @@ const columnTemplates: Record<TimelineColumn, string> = {
   later: "172px 138px minmax(0,1.1fr) minmax(0,.9fr) minmax(0,1.6fr)",
 };
 
-function useFinalMockSkin(): boolean {
-  const read = () => (typeof document !== "undefined" && document.documentElement.dataset.skin === SKIN_VALUE) || readSkin();
-  const [on, setOn] = useState<boolean>(read);
-  useEffect(() => {
-    const sync = () => setOn(read());
-    sync();
-    window.addEventListener(SKIN_EVENT, sync);
-    window.addEventListener("storage", sync);
-    const mo = typeof MutationObserver !== "undefined"
-      ? new MutationObserver(sync)
-      : null;
-    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
-    return () => {
-      window.removeEventListener(SKIN_EVENT, sync);
-      window.removeEventListener("storage", sync);
-      mo?.disconnect();
-    };
-  }, []);
-  return on;
-}
 
 /** Resolve the exact work ID that Hold / Lift targets for a selected feature row.
  *  When a row needs the owner, targets only the unambiguous held work item (never an active sibling or one of multiple items). */
@@ -689,7 +670,7 @@ export function resolveTimelineDecideTarget(
 }
 
 export function ShellV2Timeline({ project }: { project: string }) {
-  const finalMock = useFinalMockSkin();
+  const finalMock = useSkin();
   const inboxCards = useInboxCards();
   const view = useStationProject(project);
   const scheduler = useTimelineScheduler(project, finalMock);

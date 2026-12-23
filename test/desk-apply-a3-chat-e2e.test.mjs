@@ -83,7 +83,7 @@ for (const theme of ["dark", "light"]) {
           return route.fulfill({ status: 404, json: {} });
         }]],
         contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 10_000,
       });
       const pageErrors = [];
@@ -390,7 +390,7 @@ test("A3 Shell v2: the chat fence keeps one Apply card (the waiting row left the
         return route.fulfill({ status: 404, json: {} });
       }]],
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       defaultTimeout: 10_000,
     });
     try {

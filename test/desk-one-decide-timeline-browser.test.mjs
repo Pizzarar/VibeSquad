@@ -108,7 +108,7 @@ async function openTimelinePage(t, {
   getItems,
 }, body) {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const skinInit = finalMock ? `localStorage.setItem("vs.skin","final-mock");` : `localStorage.removeItem("vs.skin");`;
+    const skinInit = finalMock ? `localStorage.setItem("vs.skin","final-mock");` : `localStorage.setItem("vs.skin", "off");`;
     const { page } = await openPage({
       url: `${baseUrl}/?riff=1&calm=1&team=alpha`,
       contextOptions: { viewport: { width, height } },

@@ -25,7 +25,7 @@ async function open({ openPage, baseUrl }, { fold, f0, shell = "v2", theme = "da
     url: `${baseUrl}/?demo=${riff ? "&riff=1" : ""}&team=vibesquad${agent ? `&agent=${agent}` : ""}`,
     defaultTimeout: 10_000,
     contextOptions: { viewport: { width, height }, colorScheme: theme },
-    initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)});
+    initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)});
       localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": ${JSON.stringify(theme)} }));
       ${fold ? `localStorage.setItem("vs.onechat.fold.f8", ${JSON.stringify(fold)});` : ""}
       ${f0 ? `localStorage.setItem("vs.onechat.fold.f0", ${JSON.stringify(f0)});` : ""}`,

@@ -226,7 +226,7 @@ async function openReleasePage(t, fixture, opts, body) {
         localStorage.setItem("vs.shell","v2");
         localStorage.setItem("vs.firstRunDone","1");
         localStorage.setItem("vs.theme",${JSON.stringify(theme)});
-        ${skin ? 'localStorage.setItem("vs.skin","final-mock");' : 'localStorage.removeItem("vs.skin");'}
+        ${skin ? 'localStorage.setItem("vs.skin","final-mock");' : 'localStorage.setItem("vs.skin", "off");'}
         ${plain ? 'localStorage.setItem("vs.plain","1");' : 'localStorage.removeItem("vs.plain");'}
         window.EventSource = class {
           constructor() {
