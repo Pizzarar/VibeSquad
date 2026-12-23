@@ -233,19 +233,6 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const [utilityTab, setUtilityTab] = useState<"Try" | "Projects" | null>(null);
   const attention = useCockpitAttention(views, shellV2);
   const decideScope = useDecisionScope(views, NO_FOLDERS, null);
-  const schedulerFeed = useSchedulerStatus(shellV2 && attention.canDecide);
-  const phoneBlockedViews = shellV2 && attention.canDecide
-    ? views.filter(v => decideScope.visibleIds.has(v.team.id.toLowerCase()))
-    : [];
-  const phoneBlockedWork = phoneBlockedViews.flatMap(v => blockedWorkNeeds(v.team.id, schedulerFeed.status, v));
-  const phoneBlockedUnknown = shellV2 && attention.canDecide && phoneBlockedViews.length > 0 && (!schedulerFeed.status || schedulerFeed.error);
-  const phoneWaitingInChat = useMemo(() => {
-    if (!shellV2 || !attention.canDecide) return [];
-    const askers = new Set(attention.items.map(d => d.asker?.id ?? d.askerId).filter((id): id is string => Boolean(id)));
-    return needsYouRows(views, attention.now).filter(({ item, chatDecisionId }) =>
-      isCountedAttention(item) && !chatDecisionId && item.kind !== "error"
-      && (item.kind !== "label" || !askers.has(item.agent.id)));
-  }, [shellV2, attention.canDecide, attention.items, views, attention.now]);
   useEffect(() => {
     const onOpenDecide = () => {
       setUtilityTab(null);
@@ -331,6 +318,20 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
   const activeTab = (shellV2 && utilityTab) || (shown === "decide" ? "Needs" : "Chat");
   const tabKey = activeTab.toLowerCase();
+  const needsTabActive = shellV2 && attention.canDecide && activeTab === "Needs";
+  const schedulerFeed = useSchedulerStatus(needsTabActive);
+  const phoneBlockedViews = needsTabActive
+    ? views.filter(v => decideScope.visibleIds.has(v.team.id.toLowerCase()))
+    : [];
+  const phoneBlockedWork = phoneBlockedViews.flatMap(v => blockedWorkNeeds(v.team.id, schedulerFeed.status, v));
+  const phoneBlockedUnknown = needsTabActive && phoneBlockedViews.length > 0 && (!schedulerFeed.status || schedulerFeed.error);
+  const phoneWaitingInChat = useMemo(() => {
+    if (!needsTabActive) return [];
+    const askers = new Set(attention.items.map(d => d.asker?.id ?? d.askerId).filter((id): id is string => Boolean(id)));
+    return needsYouRows(views, attention.now).filter(({ item, chatDecisionId }) =>
+      isCountedAttention(item) && !chatDecisionId && item.kind !== "error"
+      && (item.kind !== "label" || !askers.has(item.agent.id)));
+  }, [needsTabActive, attention.items, views, attention.now]);
   // idea-3109 r12 H1: same Lead default as desktop (Opus -> Sol -> Neon); the Buddy provider preference never steers the Overlord.
   const canStartOverlord = !!view && !!overlordProfile(view, profilesState);
   const restartState = host?.restartRequest?.state ?? null;
