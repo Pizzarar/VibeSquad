@@ -942,6 +942,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     pendingChatFocusRef.current = null;
     if (typeof requestAnimationFrame !== "function" || typeof document === "undefined") return;
     const raf = requestAnimationFrame(() => {
+      if (document.activeElement?.closest("#shell-v2-overlord-chat")) return;
       const col = document.querySelector<HTMLElement>('[data-testid="boring-chat-column"]');
       if (!col) return;
       const target =
