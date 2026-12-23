@@ -18,14 +18,14 @@ import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
-  answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, getDecisionDrafts, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest,
+  answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, isLockedBy, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, takeUnshownNotices,
   unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerSurfaceKind, type StagedChoice,
 } from "./decisionDrafts";
 // Shared answer state lives in ./decisionDrafts (no UI imports); re-exported so existing importers and test stubs keep working.
 export {
   ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getDecisionDrafts,
-  draftTypedText, endUndoWindow, goneDraftText, isAutoDraft, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
+  draftTypedText, endUndoWindow, goneDraftText, isAutoDraft, isLockedBy, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, takeUnshownNotices, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
   useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerOwners, type AnswerSurfaceKind, type DraftState,
 } from "./decisionDrafts";
@@ -339,6 +339,9 @@ export function unconfirmedText(item: Pick<DecisionItem, "ask" | "lean" | "alts"
   const what = item ? formatSentChoiceSummary(item, ans, Infinity) : ans.text ?? ans.choice;
   return `Not confirmed (no reply from the server, it may have gone out), kept as a draft: ${item?.ask ?? ans.id} · ${what}`;
 }
+
+/** The second lock found an ask another place is sending: nothing went out from this bar. */
+export const NOT_SENT_ELSEWHERE_TEXT = "Not sent: another place is sending these answers. Your drafts are kept.";
 
 /** M3: shared confirmation for answers delivered after their Send bar closed ("Sent 1 answer: <ask> · <answer>"). */
 export function sentNoticeText(sent: readonly { ask: string; summary: string }[]): string {
@@ -1917,16 +1920,12 @@ export function revealFreshNotice(li: HTMLElement | null | undefined): boolean {
   li.focus?.({ preventScroll: true });
   return true;
 }
-const FRESH_NOTICE_MS = 2000;
 function AnswerNoticeItems({ notices, className, testId }: { notices: readonly AnswerNotice[]; className: string; testId: string }) {
   const listRef = useRef<HTMLUListElement | null>(null);
-  const seen = useRef<ReadonlySet<number> | null>(null);
   useEffect(() => {
-    const before = seen.current;
-    seen.current = new Set(notices.map((n) => n.key));
-    // Only a notice that just arrived: a list mounting later with old notices (a dock taking over) must not grab focus
-    // or scroll its own first notice away. The first fresh one is revealed, so the top of a stack stays in view.
-    const fresh = notices.filter((n) => n.tone === "warn" && !before?.has(n.key) && Date.now() - n.at < FRESH_NOTICE_MS);
+    // Only a notice no list has shown yet (however slow its first render): a list mounting later with notices already
+    // shown (a dock taking over) must not grab focus or scroll its own first notice away. The first new one is revealed.
+    const fresh = takeUnshownNotices(notices).filter((n) => n.tone === "warn");
     if (fresh.length) revealFreshNotice(listRef.current?.querySelector<HTMLElement>(`[data-notice-key="${fresh[0].key}"]`));
   }, [notices]);
   const close = (n: AnswerNotice, btn: HTMLElement) => {
@@ -2137,6 +2136,8 @@ export function BoringDecisionDesk({
   const sendingRef = useRef(false);
   /** Asks this surface claimed for its pending or running send. */
   const heldRef = useRef<string[]>([]);
+  /** This bar's lock token: tells its own locks from ones another surface took (the second lock, owner-scoped unlocks). */
+  const lockOwner = useRef<object>({}).current;
   /** The batch in this surface's undo window, if any (sent at once if the surface unmounts). */
   const pendingSendRef = useRef<{ batch: AnswerPayloadItem[]; note: string } | null>(null);
   const mountedRef = useRef(true);
@@ -2212,7 +2213,7 @@ export function BoringDecisionDesk({
         void executeRef.current(queued.batch, queued.note);
       } else {
         pendingSendRef.current = null;
-        if (!sendingRef.current && heldRef.current.length) { unlockDecisionAsks(heldRef.current); heldRef.current = []; }
+        if (!sendingRef.current && heldRef.current.length) { unlockDecisionAsks(heldRef.current, lockOwner); heldRef.current = []; }
       }
     };
   }, []);
@@ -2312,7 +2313,7 @@ export function BoringDecisionDesk({
     if (!pendingSendRef.current) return;
     focusAfterRef.current = "undone";
     clearPendingTimers();
-    unlockDecisionAsks(heldRef.current);
+    unlockDecisionAsks(heldRef.current, lockOwner);
     heldRef.current = [];
   };
 
@@ -2373,16 +2374,14 @@ export function BoringDecisionDesk({
     clearPendingTimers();
     const ids = toSend.map((b) => b.id);
     // Second lock (startSend's is the first; keep both, review round 2): every ask must still be this bar's. An ask
-    // whose lock was let go meanwhile is claimed again; if another surface holds it now, nothing is sent and only this
-    // bar's own locks are released, so the answer never goes out twice.
-    const mine = new Set(heldRef.current);
-    const nowLocked = getDecisionDrafts().locked;
-    const claim = ids.filter((id) => !mine.has(id) || !nowLocked.has(id));
-    if (claim.length && !lockDecisionAsks(claim)) {
-      const lost = new Set(claim);
-      unlockDecisionAsks(ids.filter((id) => !lost.has(id) && mine.has(id)));
+    // whose lock was let go meanwhile is claimed again; if another surface holds it now (its token, not this bar's),
+    // nothing is sent and only this bar's own locks are released, so the answer never goes out twice.
+    const claim = ids.filter((id) => !isLockedBy(id, lockOwner));
+    if (claim.length && !lockDecisionAsks(claim, { owner: lockOwner })) {
+      unlockDecisionAsks(ids, lockOwner);
       heldRef.current = [];
-      if (mountedRef.current) setBanner({ tone: "err", text: "Not sent: another place is sending these answers. Your drafts are kept." });
+      if (mountedRef.current) setBanner({ tone: "err", text: NOT_SENT_ELSEWHERE_TEXT });
+      else pushAnswerNotice(`elsewhere:${ids[0] ?? ""}`, NOT_SENT_ELSEWHERE_TEXT); // the bar is gone: the dock says why
       return;
     }
     endUndoWindow(ids);
@@ -2476,7 +2475,7 @@ export function BoringDecisionDesk({
       setBanner({ tone: "err", text: `Send stopped (${msg}). Answers not confirmed are kept as drafts.` });
       if (!mountedRef.current) pushAnswerNotice(`stopped:${ids[0] ?? ""}`, `Send stopped (${msg}). Answers not confirmed are kept as drafts.`);
     } finally {
-      unlockDecisionAsks(ids);
+      unlockDecisionAsks(ids, lockOwner);
       heldRef.current = [];
       setSending(false);
       setProgress(null);
@@ -2486,7 +2485,7 @@ export function BoringDecisionDesk({
   const startSend = () => {
     if (batch.length === 0 || sending || pending || sendingRef.current || timerRef.current) return;
     const toSend = [...batch];
-    if (!lockDecisionAsks(toSend.map((b) => b.id), { undo: true })) return;
+    if (!lockDecisionAsks(toSend.map((b) => b.id), { undo: true, owner: lockOwner })) return;
     heldRef.current = toSend.map((b) => b.id);
     const noteSnapshot = trimmedNote;
     const deadline = Date.now() + undoMs;

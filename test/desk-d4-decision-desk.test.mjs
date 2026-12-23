@@ -1569,6 +1569,43 @@ test("second lock: an ask whose lock was let go in the undo window is claimed ag
   assert.deepEqual(st.posts[0].answers.map((a) => a.id).sort(), ["t1", "t2"]);
 });
 
+for (const mounted of [true, false]) {
+  test(`second lock refused (another surface holds a let-go ask, ${mounted ? "bar mounted" : "bar gone"}): nothing sent, drafts kept, the owner is told why`, async (t) => {
+    M.resetDecisionStoreForTest();
+    t.after(() => { M.unlockDecisionAsks(["u1"]); M.resetDecisionStoreForTest(); });
+    const st = { open: [ask("u1", "Taken?"), ask("u2", "Mine?")] };
+    stubFeed(t, st);
+    await M.refreshDecisions();
+    M.updateDecisionDrafts((cur) => ({ ...cur, u1: { choice: "reply", text: "a" }, u2: { choice: "reply", text: "b" } }));
+    const views = [squad("alpha", "Alpha")];
+    const d = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 10_000 });
+    t.after(() => d.unmount());
+    byId(d.render(), "boring-decision-send-btn").props.onClick();
+    const sendNow = byId(d.render(), "boring-decision-send-now-btn").props.onClick;
+    M.unlockDecisionAsks(["u1"]); // this bar's lock was let go early
+    assert.equal(M.lockDecisionAsks(["u1"]), true, "another surface takes the ask");
+    if (mounted) await sendNow(); else d.unmount(); // unmount sends the queued batch at once
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(st.posts.length, 0, "nothing goes out");
+    assert.deepEqual(M.getDecisionDrafts().drafts, { u1: { choice: "reply", text: "a" }, u2: { choice: "reply", text: "b" } }, "both drafts kept");
+    assert.deepEqual([...M.getDecisionDrafts().locked], ["u1"], "only this bar's own lock (u2) is released; the other surface keeps u1");
+    if (mounted) assert.equal(textOf(byId(d.render(), "boring-decision-banner")), M.NOT_SENT_ELSEWHERE_TEXT);
+    else assert.deepEqual(M.getAnswerNotices().map((n) => [n.tone, n.text]), [["warn", M.NOT_SENT_ELSEWHERE_TEXT]], "the dock says why");
+  });
+}
+
+test("a notice counts as new until a list has shown it, however late that first render is", (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  M.pushAnswerNotice("gone:z1", "No longer open: Z?");
+  const realNow = Date.now;
+  Date.now = () => realNow() + 60_000; // a slow machine: the first render comes a minute later
+  try { assert.deepEqual(M.takeUnshownNotices(M.getAnswerNotices()).map((n) => n.id), ["gone:z1"]); } finally { Date.now = realNow; }
+  assert.deepEqual(M.takeUnshownNotices(M.getAnswerNotices()), [], "a later list (the dock taking over) does not treat it as new");
+  M.pushAnswerNotice("gone:z2", "No longer open: Z2?");
+  assert.deepEqual(M.takeUnshownNotices(M.getAnswerNotices()).map((n) => n.id), ["gone:z2"]);
+});
+
 test("L1: while the queue's send holds an ask, the column's copy has its input disabled and refuses typing", async (t) => {
   M.resetDecisionStoreForTest();
   t.after(() => M.resetDecisionStoreForTest());

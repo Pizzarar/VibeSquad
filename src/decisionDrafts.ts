@@ -61,11 +61,22 @@ export function clearDecisionDrafts(ids: Iterable<string>): void {
   for (const id of ids) { orphaned.delete(id); autoDrafts.delete(id); if (id in next) { delete next[id]; changed = true; } }
   if (changed) setDraftState({ drafts: next });
 }
-/** Claim asks for a send; false (nothing claimed) if any is already being sent elsewhere. `undo`: they start in an undo window. */
-export function lockDecisionAsks(ids: readonly string[], opts: { undo?: boolean } = {}): boolean {
+/** Who holds each lock (a token per Send bar, or per call): a bar can tell its own lock from one another surface took. */
+const lockHolders = new Map<string, object>();
+/**
+ * Claim asks for a send; false (nothing claimed) if any is already being sent elsewhere. `undo`: they start in an undo
+ * window. `owner`: the caller's token, so `isLockedBy` and an owner-scoped unlock only see that caller's locks.
+ */
+export function lockDecisionAsks(ids: readonly string[], opts: { undo?: boolean; owner?: object } = {}): boolean {
   if (ids.some((id) => draftState.locked.has(id))) return false;
+  const owner = opts.owner ?? {};
+  for (const id of ids) lockHolders.set(id, owner);
   setDraftState({ locked: new Set([...draftState.locked, ...ids]), ...(opts.undo ? { undoable: new Set([...draftState.undoable, ...ids]) } : {}) });
   return true;
+}
+/** True when `owner` holds the lock on this ask (false if it is free or another surface took it). */
+export function isLockedBy(id: string, owner: object): boolean {
+  return draftState.locked.has(id) && lockHolders.get(id) === owner;
 }
 /** The undo window ended (the send started, or its bar unmounted): the asks stay locked until the send ends. */
 export function endUndoWindow(ids: Iterable<string>): void {
@@ -73,10 +84,14 @@ export function endUndoWindow(ids: Iterable<string>): void {
   for (const id of ids) next.delete(id);
   if (next.size !== draftState.undoable.size) setDraftState({ undoable: next });
 }
-export function unlockDecisionAsks(ids: Iterable<string>): void {
+/** Release locks; with `owner`, only the ones that caller holds (never a lock another surface took meanwhile). */
+export function unlockDecisionAsks(ids: Iterable<string>, owner?: object): void {
   const next = new Set(draftState.locked);
   const undo = new Set(draftState.undoable);
-  for (const id of ids) { next.delete(id); undo.delete(id); }
+  for (const id of ids) {
+    if (owner && lockHolders.get(id) !== owner) continue;
+    next.delete(id); undo.delete(id); lockHolders.delete(id);
+  }
   setDraftState({ locked: next, undoable: undo });
 }
 /** Typed text a draft holds (a reply, or the note on a pick); "" for a plain pick or a dismiss. */
@@ -189,18 +204,26 @@ export function notSentText(ask: string, answer: string, reason?: string): strin
   return `Not sent, ${reason && reason !== "already answered" ? `already answered (${reason})` : "already answered"}: ${ask} · ${answer}`;
 }
 /** `ok`: a confirmation ("Sent 1 answer: …"); `warn`: something the owner must see (not sent, no longer open). */
-/** `at`: when it was pushed (a list mounting later with old notices does not treat them as new). */
-export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" | "warn"; at: number };
+export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" | "warn" };
 let notices: readonly AnswerNotice[] = [];
 let noticeSeq = 0;
 const noticeSubs = new Set<() => void>();
 const setNotices = (next: readonly AnswerNotice[]) => { notices = next; noticeSubs.forEach((f) => f()); };
 /** Keep a notice about an ask's answer on screen after its row is gone, until the owner closes it. One per id. */
 export function pushAnswerNotice(id: string, text: string, tone: "ok" | "warn" = "warn"): void {
-  setNotices([...notices.filter((n) => n.id !== id), { key: ++noticeSeq, id, text, tone, at: Date.now() }]);
+  setNotices([...notices.filter((n) => n.id !== id), { key: ++noticeSeq, id, text, tone }]);
 }
 export function dismissAnswerNotice(key: number): void {
+  shownNotices.delete(key);
   setNotices(notices.filter((n) => n.key !== key));
+}
+/** Notices some list has already put on screen: a list mounting later (a dock taking over) does not treat them as new. */
+const shownNotices = new Set<number>();
+/** Marks these notices as shown and returns the ones no list had shown before (however long the first render took). */
+export function takeUnshownNotices(list: readonly AnswerNotice[]): AnswerNotice[] {
+  const fresh = list.filter((n) => !shownNotices.has(n.key));
+  for (const n of fresh) shownNotices.add(n.key);
+  return fresh;
 }
 export const getAnswerNotices = () => notices;
 export function useAnswerNotices(): readonly AnswerNotice[] {
@@ -209,10 +232,12 @@ export function useAnswerNotices(): readonly AnswerNotice[] {
 
 export function resetDecisionDraftsForTest(): void {
   draftState = { drafts: {}, locked: new Set(), undoable: new Set() };
+  lockHolders.clear();
   surfaces.clear();
   ownerSnapshot = new Map();
   noticeHost = null;
   notices = [];
+  shownNotices.clear();
   orphaned.clear();
   autoDrafts.clear();
 }
