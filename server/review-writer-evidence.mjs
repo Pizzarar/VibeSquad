@@ -23,10 +23,20 @@ const REF_SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9._/@~^-]{0,199}$/;
 const UPSTREAM_MAINLINES = ["refs/remotes/origin/HEAD", "refs/remotes/origin/master", "refs/remotes/origin/main"];
 const MAINLINES = [...UPSTREAM_MAINLINES, "refs/heads/master", "refs/heads/main"];
 
-export const defaultGit = async (cwd, args) => {
-  const r = await gitExecOffLoop(cwd, args, 5000).catch(() => null);
-  return r?.ok ? String(r.out ?? "") : null;
-};
+const GIT_TIMEOUT_MS = 5000;
+const GIT_RETRY_TIMEOUT_MS = 15_000;
+
+/**
+ * Run git off-loop, retrying once with a longer budget on timeout / worker failure (code === null).
+ * Returns { ok, out, code } (`code` is null on timeout / spawn error / wedged worker, numeric on normal git exit).
+ */
+export async function defaultGitResult(cwd, args) {
+  let r = await gitExecOffLoop(cwd, args, GIT_TIMEOUT_MS).catch(() => null);
+  if (r?.code === null) r = await gitExecOffLoop(cwd, args, GIT_RETRY_TIMEOUT_MS).catch(() => null);
+  return { ok: Boolean(r?.ok), out: r?.ok ? String(r.out ?? "") : null, code: r ? r.code : null };
+}
+
+export const defaultGit = async (cwd, args) => (await defaultGitResult(cwd, args)).out;
 
 // A Hub can review a different worktree's range. Only this exclusion-only
 // fallback reads the explicit tip. It never scopes runner evidence or Tier A.
@@ -436,11 +446,17 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
   // (a look-alike with the same branch name) would let the caller hand in its own history. Every candidate run's cwd must be on
   // disk must share the Review cwd's git common dir (a linked worktree of the same repo does).
   if (runs.length && !(await sameRepoAsRuns(cwd, runs, git))) return null;
-  const revParse = async (ref) => {
-    const out = await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
-    const sha = String(out ?? "").trim();
-    return /^[0-9a-f]{40,64}$/.test(sha) ? sha : "";
+  const gitResult = async (args) => {
+    if (git === defaultGit) return defaultGitResult(cwd, args);
+    const out = await git(cwd, args);
+    return { ok: out !== null, out, code: out !== null ? 0 : null };
   };
+  const revParseResult = async (ref) => {
+    const r = await gitResult(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+    const sha = String(r.out ?? "").trim();
+    return { sha: /^[0-9a-f]{40,64}$/.test(sha) ? sha : "", code: r.code };
+  };
+  const revParse = async (ref) => (await revParseResult(ref)).sha;
   const tip = (await revParse(`refs/heads/${b}`)) || (await revParse(`refs/remotes/origin/${b}`));
   if (!tip) return null;
   const { base: fork, range: revisions } = await reviewForkScope(cwd, tip, git);
@@ -455,23 +471,41 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
   }
   if (commits.length > MAX_BRANCH_COMMITS) return null;
   let range = false;
+  let rangeError = "";
   const baseRef = String(base ?? "").trim();
-  if (baseRef && REF_SAFE_RE.test(baseRef) && !baseRef.includes("..")) {
-    const baseSha = await revParse(baseRef);
-    // Only an ancestor of the tip narrows the scope; anything else (unknown, unrelated, the tip's descendant) = whole branch.
-    // rn-3420d9683a8e H1: the tip itself is an empty range: it would scope out the commit that explains the writer.
-    const isAnc = baseSha && baseSha !== tip ? await git(cwd, ["merge-base", "--is-ancestor", baseSha, tip]) : null;
-    if (baseSha && baseSha !== tip && isAnc !== null) {
-      const inRange = await git(cwd, ["rev-list", `--max-count=${MAX_BRANCH_COMMITS + 1}`, `${baseSha}..${tip}`]);
-      if (inRange !== null) {
-        // In scope = the branch's own commits (fork..tip) that are also in base..tip: mainline commits a back-merge or a
-        // base below the fork point brings into base..tip are not branch commits and are dropped by the intersection.
-        const set = new Set(inRange.split("\n").map((s) => s.trim()).filter(Boolean));
-        // A truncated list (--max-count hit) may miss branch commits; one sharing no commit with the branch scopes nothing.
-        // Either way the range cannot be trusted: whole branch.
-        if (set.size <= MAX_BRANCH_COMMITS && commits.some((c) => set.has(c.sha))) {
-          for (const c of commits) c.inScope = set.has(c.sha);
-          range = true;
+  if (baseRef) {
+    if (!REF_SAFE_RE.test(baseRef) || baseRef.includes("..")) {
+      rangeError = "base-invalid";
+    } else {
+      const baseRes = await revParseResult(baseRef);
+      const baseSha = baseRes.sha;
+      // Only an ancestor of the tip narrows the scope; anything else (unknown, unrelated, the tip's descendant) = fail closed.
+      // rn-3420d9683a8e H1: the tip itself is an empty range: it would scope out the commit that explains the writer.
+      if (!baseSha) {
+        rangeError = baseRes.code === null && git === defaultGit ? "base-timeout" : "base-unresolvable";
+      } else if (baseSha === tip) {
+        rangeError = "base-at-tip";
+      } else {
+        const ancRes = await gitResult(["merge-base", "--is-ancestor", baseSha, tip]);
+        if (!ancRes.ok) {
+          rangeError = ancRes.code === null ? (git === defaultGit ? "merge-base-timeout" : "merge-base-failed") : "not-ancestor";
+        } else {
+          const rangeRes = await gitResult(["rev-list", `--max-count=${MAX_BRANCH_COMMITS + 1}`, `${baseSha}..${tip}`]);
+          if (!rangeRes.ok) {
+            rangeError = rangeRes.code === null && git === defaultGit ? "rev-list-timeout" : "rev-list-failed";
+          } else {
+            // In scope = the branch's own commits (fork..tip) that are also in base..tip: mainline commits a back-merge or a
+            // base below the fork point brings into base..tip are not branch commits and are dropped by the intersection.
+            const set = new Set(String(rangeRes.out ?? "").split("\n").map((s) => s.trim()).filter(Boolean));
+            // A truncated list (--max-count hit) may miss branch commits; one sharing no commit with the branch scopes nothing.
+            // Either way the range cannot be trusted: record the reason and never widen silently.
+            if (set.size > MAX_BRANCH_COMMITS) rangeError = "range-truncated";
+            else if (!commits.some((c) => set.has(c.sha))) rangeError = "range-empty-on-branch";
+            else {
+              for (const c of commits) c.inScope = set.has(c.sha);
+              range = true;
+            }
+          }
         }
       }
     }
@@ -487,7 +521,7 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
     if (id && !(id in activity)) activity[id] = await readRunActivity(id, { home: home ?? runnerHome() });
   }
   const observed = observe === true ? await observeRunWorktrees(runs, activity, { git, branch: b }) : {};
-  return { commits, activity, observed, range, tip };
+  return { commits, activity, observed, range, tip, ...(rangeError ? { rangeError } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

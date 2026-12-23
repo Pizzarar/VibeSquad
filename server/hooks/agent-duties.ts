@@ -3531,7 +3531,26 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             unresolved: got.unresolved === true,
             crossUnresolved: (got as any).crossUnresolved === true,
           };
-          if (got.scope) logProfileMetric(reqLabels, cwd, `review-writer-scope: ${got.scope} branch=${got.branch} writer=${got.families.join("+") || "unknown"}`, []);
+          if (got.rangeFailures?.length) {
+            const RANGE_FATAL_REASONS = new Set([
+              "base-timeout", "merge-base-timeout", "rev-list-timeout",
+              "merge-base-failed", "rev-list-failed", "range-truncated",
+            ]);
+            for (const rf of got.rangeFailures) {
+              logProfileMetric(reqLabels, cwd, `review-writer-scope: range-failed branch=${rf.branch} reason=${rf.reason}`, []);
+            }
+            const fatal = got.rangeFailures.find((rf: { branch: string; reason: string }) => RANGE_FATAL_REASONS.has(rf.reason));
+            if (fatal) {
+              const name = requestedProfileName || matchedProfile?.name || "Review";
+              logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} range-failed branch=${fatal.branch} reason=${fatal.reason}`, []);
+              throw Object.assign(
+                new Error(`refused ${name} spawn: review range scoping failed on ${fatal.branch} (${fatal.reason}). Retry once git responds; not falling back to branch scope.`),
+                { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" },
+              );
+            }
+          } else if (got.scope) {
+            logProfileMetric(reqLabels, cwd, `review-writer-scope: ${got.scope} branch=${got.branch} writer=${got.families.join("+") || "unknown"}`, []);
+          }
           // r2 (rn-919b2d98d937 H2, U4 fail closed): an explicit writer token naming no known family ("mistral", "", the
           // unknown half of "claude+mistral"), in any writer label, the vs.writer-family stamp or its env twin, refuses the
           // spawn HERE, before the role route, the legacy old-name path and the final invariant: parseWriterFamilies would

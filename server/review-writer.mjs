@@ -1385,7 +1385,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * B3 (`perFamily: true`, the hook's call; off keeps the pre-B3 shape): `lines` = { [family]: { writerModels, records, writerModelsKnown } } for every writer family with model lines (claude's
  * equal the top-level fields); `unresolved` = no attribution, fallback Git credits or an ambiguous run (no cross-line grant);
  * `invalid` (r2 H2) = unknown explicit writer tokens or unresolved Co-Authored-By credits (the spawn refuses).
- * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>, lines: Record<string, {writerModels: string[], records: string[][], writerModelsKnown: boolean}>, unresolved?: boolean, invalid?: string[]}>}
+ * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, rangeFailures?: Array<{branch: string, reason: string}>, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>, lines: Record<string, {writerModels: string[], records: string[][], writerModelsKnown: boolean}>, unresolved?: boolean, invalid?: string[]}>}
  */
 export async function resolveWriterFamilies({ labels, cwd, agents, evidence, rangeWriters, perFamily = false, promise = null, runWorktrees = null, namesBranch = null } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
@@ -1393,16 +1393,19 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
   const invalid = invalidWriterTokens(labels);
   // Tier A already has one verified cumulative record. A caller's range or a
   // model line can never narrow this set or authorize a same-family fallback.
+  // Report scope="promise" so metrics never confuse Tier A full-promise scope
+  // with a non-Tier-A range falling back to branch scope (idea-3552).
   if (promise) {
     const { families, branch, tip } = promise;
     return { families, branch, tipBranch: branch, source: fromLabel.length ? "label+branch" : "branch",
-      scope: "branch", tips: { [branch]: tip }, writerModels: [], records: [], writerModelsKnown: false,
+      scope: "promise", tips: { [branch]: tip }, writerModels: [], records: [], writerModelsKnown: false,
       lines: {}, invalid, unresolved: false };
   }
   const branches = reviewBranchesOf(labels, cwd);
   const branch = branch0(branches);
   const base = reviewRangeBaseOf(labels);
   const scopes = [];
+  const rangeFailures = [];
   let fromBranch = [];
   // idea-1798: Claude writer model lines of the same runs (branch record only), and each branch's tip from the evidence.
   const branchModels = [];
@@ -1466,7 +1469,11 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
         const judged = ev ? writerRunsByEvidence(runs, ev) : { runs, fallback: true };
         if (ev && typeof ev.tip === "string" && /^[0-9a-f]{7,64}$/.test(ev.tip)) tips[b] = ev.tip;
         // No writer left (an empty range, a base at the tip): never let the scope empty the set, keep every candidate.
-        if (!judged.fallback && judged.runs.length) {
+        if (base && ev && !ev.range && ev.rangeError) {
+          scopes.push("range-failed");
+          rangeFailures.push({ branch: b, reason: ev.rangeError });
+          everyBranchExplained = false;
+        } else if (!judged.fallback && judged.runs.length) {
           runs = judged.runs;
           scopes.push(ev.range ? "range" : "branch");
         } else {
@@ -1538,7 +1545,7 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
     lines[fam] = { writerModels: fModels, records: fRecords, writerModelsKnown: everyHas && everyBranchExplained && unknownLines === 0 };
   }
   // tipBranch (above) = the branch the Review actually reads: the spot-check card's target (never a verdict input).
-  const out = { families, source, branch, tipBranch, writerModels, records, writerModelsKnown, tips, ...(perFamily ? { lines, unresolved, crossUnresolved, invalid } : {}) };
+  const out = { families, source, branch, tipBranch, writerModels, records, writerModelsKnown, tips, ...(rangeFailures.length ? { rangeFailures } : {}), ...(perFamily ? { lines, unresolved, crossUnresolved, invalid } : {}) };
   return scopes.length ? { ...out, scope: scopes.join("+") } : out;
 }
 
