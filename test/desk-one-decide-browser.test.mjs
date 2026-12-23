@@ -1117,7 +1117,7 @@ test("One Decide: unlogged Overlord and hub-fallback vs:decision offers appear o
   });
 });
 
-test("One Decide fix 1: cockpit Wireframe -> Decide hides panel with no tab pressed and restores unsaved work; no-station keeps Try pressed", { skip, timeout: 120_000 }, async t => {
+test("One Decide fix 1: cockpit Wireframe -> Decide hides panel with no tab pressed and restores unsaved work; Home -> Decide leaves Try unpressed (df03b2ba3)", { skip, timeout: 120_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&calm=1&team=vibesquad",
@@ -1166,14 +1166,15 @@ test("One Decide fix 1: cockpit Wireframe -> Decide hides panel with no tab pres
     assert.match(await wf.locator(".wf-view.on em").innerText(), /1 box/, "added wireframe box survives");
     assert.equal(await wf.locator('input[aria-label="Box title"]').inputValue(), "Cockpit unsaved title", "unsaved title survives");
 
-    // Returning to Home clears the station selection; opening Decide with no station open keeps Try pressed.
+    // Returning to Home clears the station selection; opening Decide on Home (!cockpit) leaves Try unpressed because
+    // df03b2ba3 made Try a panel-opening tab off-cockpit (tryOpensPanel = !cockpit || skinOn).
     await page.getByTestId("shell-v2-decide-open").click();
     await page.getByTestId("boring-decision-desk").waitFor();
     await page.getByRole("button", { name: "Home", exact: true }).click();
     await page.getByTestId("boring-home-view").waitFor();
     await page.getByTestId("shell-v2-decide-open").click();
     await page.getByTestId("boring-decision-desk").waitFor();
-    assert.equal(await tryTab.getAttribute("aria-pressed"), "true", "with no station open, Try stays pressed");
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "false", "off-cockpit with no station open, Try stays unpressed");
   });
 });
 

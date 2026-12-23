@@ -1,5 +1,5 @@
 import { WorkingSignal, LiveProjectState, StatusUnknownState, useLiveness, useRunnerLink } from "./WorkingSignal";
-import { liveRunning } from "./workingSignalLogic";
+import { liveProjectState, liveRunning } from "./workingSignalLogic";
 import { ShellV2NeedsMore, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
 import { openDecideAt } from "./decideLink";
 import type { NeedsYouRow } from "./BoringInbox";
@@ -506,7 +506,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   // Cockpit: the header number is the rail's Needs you number (this project), because that is where the link goes; other projects' rows are linked separately.
   const railNeeds = usePublishedRailNeeds();
   const decideCount: number | null = attention.total;
-  const mockStateText = railProject ? (statusUnknown ? "status unknown" : railProject.state) : undefined;
+  const mockStateText = railProject ? (statusUnknown ? "status unknown" : liveProjectState(link, railProject.state).text) : undefined;
   const mockWaveLine = [waveNumber ? `Wave ${waveNumber}` : "", mockStateText ?? ""].filter(Boolean).join(", ");
   const mockSpendRecorded = owner && hasRecordedSpend(feed.status, project?.id ?? null);
   const mockSpend = mockSpendRecorded ? spendSummary(feed.status, project?.id ?? null) : null;

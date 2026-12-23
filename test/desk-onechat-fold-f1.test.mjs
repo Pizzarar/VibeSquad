@@ -90,14 +90,18 @@ test("One Decide chat ask reply: failed send keeps typed text; double Enter send
     assert.equal(await input.inputValue(), "Aurora", "failed send keeps typed text");
     assert.equal(posts.length, 1);
 
-    // Double Enter while the send is in flight must send once.
+    // H7 (fbc9b22a5): after a failed send, the input stays locked and retry goes through Send again
+    // reusing the same clientMsgId. Double-clicking Send again while in flight must send only once.
+    assert.equal(await input.isDisabled(), true, "input stays locked while failed retry is pending");
+    const retryBtn = card.locator('[data-testid^="decide-chat-retry-"]');
+    await retryBtn.waitFor();
     const gate = Promise.withResolvers();
     holdGate = gate.promise;
     nextReply = { status: 200, json: { ok: true } };
-    await input.press("Enter");
-    await input.press("Enter");
+    await retryBtn.evaluate(button => { button.click(); button.click(); });
     await page.waitForTimeout(200);
-    assert.equal(posts.length, 2, "double Enter sent only once while in flight");
+    assert.equal(posts.length, 2, "double click on Send again sent only once while in flight");
+    assert.equal(posts[1].clientMsgId, posts[0].clientMsgId, "retry reused the same clientMsgId");
     assert.equal(await input.isDisabled(), true, "input is disabled while sending");
     gate.resolve();
     await card.waitFor({ state: "detached" });
