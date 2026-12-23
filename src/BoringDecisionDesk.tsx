@@ -10,11 +10,7 @@ import { formatAge, matchesChatDecision } from "./attentionItems";
 import { etClock, etDateTime } from "./etTime";
 import { clearDecideTarget, consumeDecideHeadingFocus, forgetRememberedChatAsk, useDecideTarget, useRememberedChatAsks } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
-import { decideFeatureLink, type DecideFeatureLink } from "./decideFeatureLink";
-import { FEATURE_STAGES } from "./featureDetailLogic";
-import { usePendingPromises } from "./ShellV2PromiseTrack";
-import { parseSchedulerStatus, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, type SchedulerStatus } from "./shellV2Logic";
-import { dedupedLoader, listenTabReturn } from "./tabReturn";
+import type { DecideFeatureResult } from "./DecideFeatureWatch";
 import { chatAskMembersForView, formatDecisionAnswerText, InboxChatDecisions, isDecisionAnswerLog, needsYouReason, openNeedsYouRow, RECENT_DONE_VISIBLE, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
 import { dismissDecision, dismissedVersion, isDecisionDismissed, setAmbiguousChatAskBases, subscribeDismissed } from "./pinActions";
@@ -2592,46 +2588,21 @@ function useMockTheme(): "dark" | "light" {
   return theme;
 }
 
-/** The feature the open question belongs to. Reads the same per-project feeds as the Feature page and keeps them fresh the same way. */
-function useMockDecisionFeature(item: DecisionItem | null, views: TeamView[], now: number): DecideFeatureLink | null {
-  const view = item ? views.find((v) => v.team.id.toLowerCase() === item.squad.toLowerCase()) : undefined;
-  const projectId = view?.team.id ?? "";
-  const [feed, setFeed] = useState<{ projectId: string; status: SchedulerStatus | null; error: boolean }>({ projectId: "", status: null, error: false });
+type DecideFeatureWatchType = typeof import("./DecideFeatureWatch").DecideFeatureWatch;
+
+/** The feature watcher, loaded only once the mock layout is on: with the skin off its code and feeds stay out of the page. */
+function useDecideFeatureWatch(active: boolean): DecideFeatureWatchType | null {
+  const [Watch, setWatch] = useState<DecideFeatureWatchType | null>(null);
   useEffect(() => {
-    if (!projectId || typeof fetch !== "function") return;
+    if (!active) return;
     let current = true;
-    let revision = 0;
-    const load = async () => {
-      const at = ++revision;
-      const status = await fetch(`${SCHEDULER_STATUS_PATH}?project=${encodeURIComponent(projectId)}`, { cache: "no-store" })
-        .then(async (res) => (res.ok ? parseSchedulerStatus(await res.json()) : null))
-        .catch(() => null);
-      if (!current || at !== revision) return;
-      setFeed((prev) => status
-        ? { projectId, status, error: false }
-        : { projectId, status: prev.projectId === projectId ? prev.status : null, error: true });
-    };
-    const onReturn = dedupedLoader(load);
-    onReturn();
-    const onChanged = () => void load();
-    const timer = window.setInterval(onChanged, 30_000);
-    const stopListening = listenTabReturn(onReturn);
-    window.addEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
-    return () => {
-      current = false;
-      window.clearInterval(timer);
-      stopListening();
-      window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
-    };
-  }, [projectId]);
-  const pending = usePendingPromises(projectId ? [projectId] : []);
-  const status = feed.projectId === projectId ? feed.status : null;
-  return useMemo(
-    () => item && projectId
-      ? decideFeatureLink({ ask: item, projectId, status, pending: pending.rows, view, now, live: !feed.error })
-      : null,
-    [item, projectId, status, pending.rows, view, now, feed.error],
-  );
+    import("./DecideFeatureWatch").then(
+      (mod) => { if (current) setWatch(() => mod.DecideFeatureWatch); },
+      () => {}, // Optional side column: the question stays fully answerable without it.
+    );
+    return () => { current = false; };
+  }, [active]);
+  return Watch;
 }
 
 function formatMockAge(ts: number, now: number): string {
@@ -4296,7 +4267,11 @@ export function BoringDecisionDesk({
     ? visibleStoppedAgents.find((r) => `stopped:${r.item.id}` === resolvedMockKey) ?? null
     : null;
 
-  const mockLinkedFeature = useMockDecisionFeature(useMockLayout ? selectedMockQuestion?.item ?? selectedMockOffscreen : null, views, now);
+  const mockFeatureItem = useMockLayout ? selectedMockQuestion?.item ?? selectedMockOffscreen : null;
+  const FeatureWatch = useDecideFeatureWatch(useMockLayout);
+  const [mockFeature, setMockFeature] = useState<DecideFeatureResult | null>(null);
+  // Only the open question's own answer counts; a result for the previous question is never shown.
+  const mockLinkedFeature = mockFeatureItem && mockFeature?.itemId === mockFeatureItem.id && mockFeature.squad === mockFeatureItem.squad ? mockFeature : null;
 
   const activeSingleProject = useMemo(() => {
     const activePills = pills.all.filter((p) => p.active);
@@ -4609,8 +4584,8 @@ export function BoringDecisionDesk({
                       {linkedFeature.name}
                     </span>
                   )}
-                  <div className="bdd-mock-stage-bar" role="progressbar" aria-valuemin={1} aria-valuemax={FEATURE_STAGES.length} aria-valuenow={linkedFeature.stageIndex + 1} aria-valuetext={linkedFeature.stageLabel}>
-                    {FEATURE_STAGES.map(({ label }, idx) => (
+                  <div className="bdd-mock-stage-bar" role="progressbar" aria-valuemin={1} aria-valuemax={linkedFeature.stages.length} aria-valuenow={linkedFeature.stageIndex + 1} aria-valuetext={linkedFeature.stageLabel}>
+                    {linkedFeature.stages.map((label, idx) => (
                       <span
                         key={label}
                         className={`bdd-mock-stage-seg${idx < linkedFeature.stageIndex ? " is-done" : idx === linkedFeature.stageIndex ? " is-current" : ""}`}
@@ -5022,7 +4997,7 @@ export function BoringDecisionDesk({
             : `not counted${stoppedOldestSince ? ` · oldest ${formatAge(stoppedOldestSince, now)}` : ""} · Open`}
         </span>
       </summary>
-      <ul className={useMockLayout ? "bdd-mock-sublist bdd-mock-stopped-list" : "boring-decision-stopped-list"}>
+      <ul className={useMockLayout ? "bdd-mock-sublist" : "boring-decision-stopped-list"}>
         {visibleStoppedAgents.map((row) => {
           const askId = `attention:${row.item.id}`;
           const mockKey = `stopped:${row.item.id}`;
@@ -5167,6 +5142,9 @@ export function BoringDecisionDesk({
         chatAskMembersForView(v).map((member) => (
           <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatOffers} onStatus={noteChatStatus} />
         )),
+      )}
+      {FeatureWatch && mockFeatureItem && (
+        <FeatureWatch item={mockFeatureItem} views={views} now={now} onChange={setMockFeature} />
       )}
       {useMockLayout && (
         <div className={inMockFrame ? "bdd-mock-win" : "mock-win bdd-mock-win"} data-testid={inMockFrame ? undefined : "decide-mock-win"}>
@@ -5449,7 +5427,7 @@ export function BoringDecisionDesk({
                   </div>
                   {mockAnsweredRows.length > 0 ? (
                     <div className="boring-recent-done" data-testid="boring-recent-done">
-                      <ul className="boring-done-rows bdd-mock-answered-list">
+                      <ul className="boring-done-rows">
                         {mockAnsweredRows.map((row) => (
                           <li key={row.key} className="boring-done-row bdd-mock-answered-row" data-testid="boring-recent-done-item" title={row.title}>
                             <span className="bdd-mock-answered-q" title={row.question}>{row.question}</span>
@@ -5471,7 +5449,7 @@ export function BoringDecisionDesk({
                   {doneSlot && mockFinishedRows.length > 0 && (
                     <section className="bdd-mock-finished" data-testid="decide-mock-finished">
                       <h4 className="bdd-mock-finished-title">Finished work</h4>
-                      <ul className="boring-done-rows bdd-mock-finished-list">
+                      <ul className="boring-done-rows">
                         {mockFinishedRows.map((row) => (
                           <li key={row.key} className="boring-done-row bdd-mock-answered-row" data-testid="decide-mock-finished-item" title={row.title}>
                             <span className="bdd-mock-answered-q" title={row.text}>{row.text}</span>

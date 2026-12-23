@@ -930,3 +930,52 @@ for (const theme of ["dark", "light"]) {
     });
   });
 }
+
+for (const theme of ["dark", "light"]) {
+  test(`Decide final-mock: every piece of text on the Plain page reads at 4.5:1 or better (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+    await openDecideSession(t, { theme, plain: true }, async ({ page }) => {
+      await page.getByTestId("decide-mock-lean-box-ny-att-1").waitFor();
+      await page.getByTestId("decide-mock-feature").waitFor();
+      await page.waitForTimeout(200);
+      const got = await page.evaluate(() => {
+        const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+        const rgba = (c) => {
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillStyle = c;
+          ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+          return [r, g, b, a / 255];
+        };
+        const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3]));
+        const lum = (c) => c.map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+        const rows = [];
+        for (const el of document.querySelector(".bdd-mock-frame").querySelectorAll("*")) {
+          const typed = el.matches("input, textarea");
+          const text = typed ? el.value || el.placeholder : [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data).join("").trim();
+          if (!text || !el.checkVisibility() || el.getBoundingClientRect().width <= 1) continue;
+          const chain = [];
+          let dimmed = 1;
+          let image = false;
+          for (let up = el; up; up = up.parentElement) {
+            const style = getComputedStyle(up);
+            dimmed *= Number(style.opacity);
+            const bg = rgba(style.backgroundColor);
+            if (chain.at(-1)?.[3] !== 1) {
+              image ||= style.backgroundImage !== "none";
+              chain.push(bg);
+            }
+          }
+          const bg = chain.reduceRight((under, layer) => over(layer, under), [255, 255, 255]);
+          const fg = over(rgba(getComputedStyle(el, typed && !el.value ? "::placeholder" : null).color), bg);
+          const [a, b] = [lum(fg), lum(bg)];
+          rows.push({ what: `${el.tagName}.${el.className}: ${text.slice(0, 40)}`, ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05), dimmed, image, colours: `${fg.map(Math.round)} on ${bg.map(Math.round)}` });
+        }
+        return rows.sort((x, y) => x.ratio - y.ratio);
+      });
+      t.diagnostic(`${got.length} texts, lowest ${got[0]?.ratio.toFixed(2)}:1 ${got[0]?.what}`);
+      assert.ok(got.length > 30, `only ${got.length} texts measured`);
+      assert.deepEqual(got.filter((r) => r.ratio < 4.5 || r.dimmed < 1 || r.image), [], "Plain text is solid colour on solid colour, 4.5:1 or better");
+      await page.screenshot({ path: path.join(SHOTS_DIR, `decide-plain-${theme}-1920x1040.png`) });
+    });
+  });
+}
