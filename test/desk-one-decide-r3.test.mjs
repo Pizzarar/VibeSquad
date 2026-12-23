@@ -374,3 +374,17 @@ test("F8: Waiting in chat rows display age from needs-you-at, permission timesta
     assert.equal(await page.getByTestId("decide-waiting-in-chat-rn-no-age").locator(".boring-decision-age").count(), 0);
   });
 });
+
+test("F9: jumping from a Build tile to Decide clears the stale Card: header and Open lane button", { skip, timeout: 120_000 }, async (t) => {
+  const work = [
+    { workId: "w-alpha", project: "alpha", lane: "main", wave: 1, state: "blocked", nextAction: "Alpha blocked item", promiseRef: "proposal:p1" },
+  ];
+  await openMockPage(t, { items: [ask("a1", "alpha")], agents: [lead("alpha")], work, path: "/?riff=1&calm=1&team=alpha" }, async (page) => {
+    const tile = page.getByTestId("shell-v2-build-node-gated").filter({ hasText: "Alpha blocked item" }).locator("button");
+    await tile.waitFor({ timeout: 10_000 });
+    await tile.click();
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    assert.doesNotMatch(await page.getByTestId("shell-v2-selection").innerText(), /^Card:/);
+    assert.equal(await page.getByTestId("shell-v2-open-card-lane").count(), 0);
+  });
+});
