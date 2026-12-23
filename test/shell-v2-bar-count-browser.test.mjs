@@ -28,6 +28,7 @@ const routes = (localAccess = "owner") => {
     ["**/__vibesquad/providers/quota-alerts", route => route.fulfill({ json: {
       quotaAlerts: ["claude", "codex"].map(provider => ({ provider, window: "weekly", usedPct: 98, resetsAt })), tripwireAlerts: [],
     } })],
+    ["**/__vibesquad/leave?*", route => route.fulfill({ json: { ok: true, projects: [{ id: "vibesquad", keepBuilding: false }] } })],
     ["**/__vibesquad/decisions", route => route.fulfill({ json: { ok: true, items: [
       { id: "ny-test-1", squad: "vibesquad", lane: "vibesquad", kind: "yesno", ask: "Keep one top bar?", decides: "Removes second row", lean: "Yes", alts: ["No"], ts: new Date().toISOString() },
     ] } })],
@@ -277,6 +278,33 @@ test("screenshots: every banner on, dark, light, plain and narrow", { skip: skip
       await page.waitForTimeout(200);
       await page.screenshot({ path: join(shotsDir, `notices-${look}-${width}.png`), animations: "disabled" });
       await context.close();
+    }
+  });
+});
+
+test("top bar parts never overlap or spill between 601 and 1090px", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: routes(), url: baseUrl + "/?demo=1&riff=1&team=vibesquad", initScript: init({ shell: "v2" }), defaultTimeout: 10_000,
+      contextOptions: { viewport: { width: 1090, height: 720 }, colorScheme: "dark" },
+    });
+    await page.getByTestId("shell-v2-notices").waitFor();
+    await page.getByTestId("shell-v2-keep-building").waitFor();
+    for (const width of [1090, 1001, 1000, 900, 821, 820, 760, 700, 620, 610, 601]) {
+      await page.setViewportSize({ width, height: 720 });
+      await page.waitForTimeout(200);
+      if (process.env.VS_TEST_BAR_SHOTS) await page.screenshot({ path: join(process.env.VS_TEST_BAR_SHOTS, `bar-${width}.png`), clip: { x: 0, y: 0, width, height: 60 } });
+      const { boxes, faults } = await page.getByTestId("shell-v2-frame").evaluate(bar => {
+        const parts = [...bar.querySelectorAll(".shell-v2-mock-left > *, .shell-v2-mock-strip > *, .shell-v2-mock-more, .shell-v2-mock-right > *")]
+          .filter(el => el.checkVisibility() && el.getBoundingClientRect().width > 1);
+        const boxes = parts.map(el => ({ name: el.textContent.trim().slice(0, 24), left: el.getBoundingClientRect().left, right: el.getBoundingClientRect().right }))
+          .sort((a, b) => a.left - b.left);
+        const faults = boxes.filter((box, i) => box.right > innerWidth || (i > 0 && box.left < boxes[i - 1].right - 1)).map(box => box.name);
+        return { boxes, faults };
+      });
+      assert.ok(boxes.some(box => box.name.startsWith("More")), `${width}: More shows`);
+      assert.ok(boxes.some(box => box.name.startsWith("Decide")), `${width}: Decide shows`);
+      assert.deepEqual(faults, [], `${width}: ${JSON.stringify(boxes)}`);
     }
   });
 });

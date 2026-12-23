@@ -29,7 +29,7 @@ export function ExposureChip({ banner }: { banner: ReactNode }) {
   });
   return cloneElement(banner, spoken ? { title: spoken, "aria-label": spoken } : {}, ...next,
     <div key="panel" id={panelId} popover="auto" className="shell-v2-notice-panel" data-testid="exposed-network-details" role="region" aria-label="Network warning">
-      <div className="shell-v2-notice-text">{spoken}</div>
+      <div>{spoken}</div>
       <button type="button" className="shell-v2-notice-close" popoverTarget={panelId} popoverTargetAction="hide">Close</button>
     </div>);
 }
@@ -91,7 +91,7 @@ export function NoticesChip({ children }: { children: ReactNode }) {
         <button type="button" className="shell-v2-notice-chip" data-testid="shell-v2-notices" popoverTarget={panelId}
           title={all} aria-label={`${labels[0]}${labels.length > 1 ? ` +${labels.length - 1}` : ""}. Show notices: ${all}`}>
           <span aria-hidden="true">⚠</span><span className="shell-v2-notice-label">{labels[0]}</span>
-          {labels.length > 1 && <span className="shell-v2-notice-more">+{labels.length - 1}</span>}
+          {labels.length > 1 && <span>+{labels.length - 1}</span>}
         </button>
       )}
       {/* On <body>, outside the cockpit, so the quota banner renders its plain list and not its own cockpit strip. */}

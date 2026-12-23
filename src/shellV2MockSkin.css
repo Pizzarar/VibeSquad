@@ -1665,3 +1665,44 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-center:has(.page-mock
 html[data-vibe="boring"][data-skin="final-mock"] .page-mock-frame > .shell-v2-station-subbar[hidden] {
   display: none;
 }
+
+/* Narrow desktop: the bar's fixed parts give way, so the tabs slot always keeps room for More and nothing overlaps. */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-tabs-slot {
+  min-width: 70px;
+}
+@media (max-width: 1000px) {
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar {
+    gap: 3px;
+    padding: 0 6px;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"]:not([data-plain="1"]) .shell-v2-mock-topbar button.shell-v2-mock-wordmark {
+    width: 80px;
+    min-width: 80px;
+    background-size: 80px 16px;
+    background-position: 0 50%;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-right {
+    gap: 3px;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-notice-chip > .shell-v2-notice-label {
+    display: none;
+  }
+}
+@media (max-width: 820px) {
+  /* Home stays the first entry of the project menu. */
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar button.shell-v2-mock-wordmark {
+    display: none;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-project-btn > [data-testid="shell-v2-project"] {
+    max-width: 64px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar button:is([data-testid="shell-v2-keep-building"], .shell-v2-mock-keep-disabled, .shell-v2-exposure-open) {
+    width: min-content;
+    font-size: 12px;
+    line-height: 14px;
+    text-align: left;
+    white-space: normal;
+  }
+}
