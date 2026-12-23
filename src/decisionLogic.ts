@@ -224,7 +224,9 @@ export function canDismissPinnedAnswer(
   offer: DecisionOffer | null | undefined,
   opts: {
     agentId: string;
+    predecessorId?: string;
     typedText: string;
+    slashCommands: readonly string[];
     overrideText?: string;
     alreadyDismissed?: boolean;
     canAnswer?: boolean;
@@ -234,8 +236,13 @@ export function canDismissPinnedAnswer(
   if (opts.canAnswer === false || opts.alreadyDismissed) return false;
   if (opts.overrideText !== undefined) return false;
   const typed = opts.typedText.trim();
-  if (!typed || /^\s*\/btw(?:\s+|$)/i.test(typed)) return false;
-  if (offer.sourceRef && messageSource(offer.sourceRef)?.agentId !== opts.agentId) return false;
+  if (!typed) return false;
+  const knownCommands = new Set(opts.slashCommands.map((cmd) => cmd.toLowerCase()));
+  if (knownCommands.has(typed.split(/\s/, 1)[0].toLowerCase())) return false;
+  if (offer.sourceRef) {
+    const origin = messageSource(offer.sourceRef)?.agentId;
+    if (origin !== opts.agentId && (!opts.predecessorId || origin !== opts.predecessorId)) return false;
+  }
   return true;
 }
 

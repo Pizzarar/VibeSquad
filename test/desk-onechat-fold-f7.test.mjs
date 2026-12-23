@@ -45,7 +45,7 @@ test("chip label names the artifact, falling back to the version", () => {
   assert.equal(riffChipLabel("  ", 1), "Riffing: Mock v1");
 });
 
-test("flag f7 defaults ON; 'off' and '0' restore the old input", () => {
+test("flag f7 defaults ON; 'off' and '0' turn the fold off", () => {
   assert.equal(oneChatFoldOn("f7"), true);
   for (const v of ["off", "0"]) { localStorage.setItem("vs.onechat.fold.f7", v); assert.equal(oneChatFoldOn("f7"), false); }
   localStorage.removeItem("vs.onechat.fold.f7");

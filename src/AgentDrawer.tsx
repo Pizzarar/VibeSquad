@@ -42,7 +42,7 @@ import { openAgentInTab, paneOfAgent } from "./panes";
 import { setLastBrainstormProfile } from "./pinActions";
 import { useTimeline, Timeline, TimelineErrorBoundary, stripBootPreamble } from "./Timeline";
 import { PermissionCard } from "./PermissionCard";
-import { Composer, formatBtwPrompt, shouldQueueOnSend } from "./Composer";
+import { Composer, FALLBACK_COMMANDS, formatBtwPrompt, shouldQueueOnSend } from "./Composer";
 import { CouncilAskModal, CouncilVerbHost, draftCouncilVerb } from "./CouncilAskModal";
 import { contextMessages, useCouncilAsks } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
@@ -482,7 +482,9 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
       !stickyDecisions &&
       canDismissPinnedAnswer(pinnedAnswer, {
         agentId: sendTargetId,
+        predecessorId,
         typedText: typed,
+        slashCommands: FALLBACK_COMMANDS,
         overrideText,
         alreadyDismissed: pinnedAnswer ? isDecisionDismissed(pinnedAnswer.id) : false,
         canAnswer: getDeviceRole() === "owner" && !getLocalReadOnly(),
