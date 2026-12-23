@@ -376,16 +376,40 @@ test("an ask closes while typing in it: the notice is scrolled into view and foc
     const other = page.locator('[data-testid="boring-decision-input-g1"]:visible').first();
     await other.focus();
     await page.keyboard.type("note");
-    // Every scrolled element before the ask closes: after it, each may only be where it was, or pulled back by the browser
-    // clamping to its new (shorter) max scroll when the closed card leaves. Anything else is the page moving under the owner.
-    await page.evaluate(() => { window.__scrolled = [document.scrollingElement, ...[...document.querySelectorAll("*")].filter(e => e.scrollTop > 0)].map(e => [e, e.scrollTop]); });
+    // Every element before the ask closes (including containers starting at scrollTop 0): after it, each may only stay
+    // where it was, or be pulled back by the browser clamping to its new (shorter) max scroll when the closed card leaves.
+    // Also flag any newly added element with scrollTop > 0. Anything else is the page moving under the owner.
+    await page.evaluate(() => {
+      const seen = new Map();
+      for (const e of [document.scrollingElement, ...document.querySelectorAll("*")]) {
+        if (e) seen.set(e, e.scrollTop);
+      }
+      window.__scrolled = seen;
+    });
     const boxTop = await other.evaluate(e => e.getBoundingClientRect().top);
     state.items = state.items.filter(i => i.id !== "g3");
     await page.locator('[data-testid="answer-notice-gone:g3"]').first().waitFor({ timeout: 20_000 });
     await page.waitForTimeout(100);
     assert.equal(await activeTestId(page), "boring-decision-input-g1", "focus stays in the box the owner is typing in");
-    const moved = await page.evaluate(() => window.__scrolled.map(([e, was]) => ({ was, now: e.scrollTop, clamp: Math.max(0, Math.min(was, e.scrollHeight - e.clientHeight)) }))
-      .filter(r => Math.abs(r.now - r.was) > 1 && Math.abs(r.now - r.clamp) > 1));
+    const moved = await page.evaluate(() => {
+      const desc = e => ({
+        tag: e.tagName,
+        id: e.id || undefined,
+        testId: e.getAttribute?.("data-testid") || undefined,
+        cls: typeof e.className === "string" && e.className ? e.className : undefined,
+      });
+      const out = [];
+      const seen = window.__scrolled;
+      for (const [e, was] of seen) {
+        const now = e.scrollTop;
+        const clamp = Math.max(0, Math.min(was, e.scrollHeight - e.clientHeight));
+        if (Math.abs(now - was) > 1 && Math.abs(now - clamp) > 1) out.push({ ...desc(e), was, now, clamp });
+      }
+      for (const e of [document.scrollingElement, ...document.querySelectorAll("*")]) {
+        if (e && !seen.has(e) && e.scrollTop > 1) out.push({ ...desc(e), was: 0, now: e.scrollTop, clamp: 0, added: true });
+      }
+      return out;
+    });
     assert.deepEqual(moved, [], "nothing scrolled (beyond the browser clamping to a shorter page)");
     assert.ok(await inViewport(other), "the reply box the owner is typing in stays on screen");
     const boxNow = await other.evaluate(e => e.getBoundingClientRect().top);
