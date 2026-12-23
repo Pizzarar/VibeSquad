@@ -2272,6 +2272,7 @@ export function App() {
       <QuotaAlertBanner canOpenUsage />
       <PhoneCockpit
         views={sidebarViews}
+        folders={getFolders()}
         view={view}
         onSquad={onTeam}
         ownerCanFlip={ownerConfirmed && deviceRole === "owner" && !localReadOnly}

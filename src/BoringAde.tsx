@@ -1440,8 +1440,20 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
 
   const workspace = shellV2 && workspaceFits && !opening && mode !== "usage" && !returnView;
   const inboxRows = shownDecisionProject ? withoutDecisionAskers(decisionScope.visibleItems) : portfolioAttention;
-  const waitingInChat = portfolioAttention.filter(({ item, chatDecisionId }) => isCountedAttention(item) && !chatDecisionId && item.kind !== "error");
-  const stoppedAgents = attentionRows.filter(({ item }) => item.kind === "error");
+  const decideAttentionRows = needsYouRows(allViews, now);
+  const decideAskersByProject = new Map<string, Set<string>>();
+  for (const decision of allOpenDecisions) {
+    const asker = decision.asker?.id ?? decision.askerId;
+    if (!asker) continue;
+    const project = decision.squad.toLowerCase();
+    const askers = decideAskersByProject.get(project) ?? new Set<string>();
+    askers.add(asker);
+    decideAskersByProject.set(project, askers);
+  }
+  const decidePortfolioAttention = decideAttentionRows.filter(({ item, teamId }) =>
+    item.kind !== "label" || !decideAskersByProject.get(teamId.toLowerCase())?.has(item.agent.id));
+  const waitingInChat = decidePortfolioAttention.filter(({ item, chatDecisionId }) => isCountedAttention(item) && !chatDecisionId && item.kind !== "error");
+  const stoppedAgents = decideAttentionRows.filter(({ item }) => item.kind === "error");
   const openOneDecide = (projectId: string | null = null, focusHeading = true) => {
     setDecisionProject(projectId);
     setProjectOverview(false);

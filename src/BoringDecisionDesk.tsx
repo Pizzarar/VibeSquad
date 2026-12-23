@@ -37,6 +37,7 @@ export {
   useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerOwners, type AnswerSurfaceKind, type DraftState,
 } from "./decisionDrafts";
+import { isViewAsleep } from "./boringFolders";
 import {
   applyActivePreset,
   applyAllPreset,
@@ -44,12 +45,14 @@ import {
   decisionFilterPresetState,
   filterDecisionItems,
   formatHiddenStagedLabel,
+  isSquadVisible,
   readDecisionFilterOverrides,
   summarizeHiddenStaged,
   toggleDecisionPill,
   visibleSquadIds,
   writeDecisionFilterOverrides,
   type DecisionFilterOverrides,
+  type DecisionFilterPill,
 } from "./decisionFilter";
 
 // @desk D4 (docs/PLAN_DESK_DECISION_DESK.md): cross-Squad Decision Desk.
@@ -2304,7 +2307,33 @@ export function BoringDecisionDesk({
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
-  const { overrides, updateOverrides, pills, visibleIds, visibleItems: scopeVisibleItems, waitingProposals, totalProposals, proposalCounts } = scope;
+  const isOneDecide = !cardsOnly && !moreOnly && !embedded;
+  const { overrides, updateOverrides, pills: scopePills, visibleItems: scopeVisibleItems, waitingProposals, totalProposals, proposalCounts } = scope;
+  const pills = useMemo(() => {
+    if (!isOneDecide || (waitingInChat.length === 0 && stoppedAgents.length === 0)) return scopePills;
+    const attentionSquads = new Set<string>();
+    for (const r of waitingInChat) attentionSquads.add(r.teamId.toLowerCase());
+    for (const r of stoppedAgents) attentionSquads.add(r.teamId.toLowerCase());
+    const seen = new Set(scopePills.all.map((p) => p.squadId.toLowerCase()));
+    const extraOnHold: DecisionFilterPill[] = [];
+    for (const v of views) {
+      const key = v.team.id.toLowerCase();
+      if (seen.has(key) || !attentionSquads.has(key) || !isViewAsleep(v, folders)) continue;
+      seen.add(key);
+      extraOnHold.push({
+        squadId: v.team.id,
+        squadName: v.team.name,
+        openCount: 0,
+        asleep: true,
+        active: isSquadVisible(key, true, overrides),
+        overridden: Object.prototype.hasOwnProperty.call(overrides, key),
+      });
+    }
+    if (extraOnHold.length === 0) return scopePills;
+    const onHold = [...scopePills.onHold, ...extraOnHold];
+    return { awake: scopePills.awake, onHold, all: [...scopePills.awake, ...onHold] };
+  }, [isOneDecide, scopePills, waitingInChat, stoppedAgents, views, folders, overrides]);
+  const visibleIds = useMemo(() => visibleSquadIds(pills.all), [pills.all]);
   const [deferredOpen, setDeferredOpen] = useState(false);
   // Drafts are shared with every other surface showing the same ask (R9); `locked` = asks in a send anywhere.
   const { drafts: staged, locked, undoable } = useDecisionDrafts();
@@ -2331,7 +2360,6 @@ export function BoringDecisionDesk({
   const ownerResultHeading = useRef<HTMLHeadingElement>(null);
   // L3 idea-1160: sent details outlive the banner text; kept until the next Send replaces them.
   const [lastSent, setLastSent] = useState<SentAnswerSummary[] | null>(null);
-  const isOneDecide = !cardsOnly && !moreOnly && !embedded;
   const wide = useWideRail() && !inWorkspace && !isOneDecide;
   const [quietOpen, setQuietOpen] = useState<Record<string, boolean>>({});
   const [sourceOpen, setSourceOpen] = useState<Record<string, boolean>>({});
@@ -2524,8 +2552,12 @@ export function BoringDecisionDesk({
   const WAITING_IN_CHAT_VISIBLE = 5;
   const BLOCKED_WORK_VISIBLE = 5;
   const visibleWaitingInChat = useMemo(
-    () => waitingInChat.filter((r) => visibleIds.has(r.teamId.toLowerCase()) || decideTarget.askId === `attention:${r.item.id}`),
-    [waitingInChat, visibleIds, decideTarget.askId],
+    () => waitingInChat.filter((r) => visibleIds.has(r.teamId.toLowerCase())),
+    [waitingInChat, visibleIds],
+  );
+  const visibleStoppedAgents = useMemo(
+    () => stoppedAgents.filter((r) => visibleIds.has(r.teamId.toLowerCase())),
+    [stoppedAgents, visibleIds],
   );
   const visibleChatAsks = useMemo(
     () => chatAsks.filter((c) => !c.projectId || visibleIds.has(c.projectId.toLowerCase()) || c.offer.id === decideTarget.askId),
@@ -2652,7 +2684,13 @@ export function BoringDecisionDesk({
         }
         return;
       }
-      if (stoppedAgents.some((r) => `attention:${r.item.id}` === askId)) {
+      const matchedStopped = stoppedAgents.find((r) => `attention:${r.item.id}` === askId);
+      if (matchedStopped) {
+        const proj = matchedStopped.teamId.toLowerCase();
+        if (!visibleIds.has(proj)) {
+          updateOverrides({ ...overrides, [proj]: true });
+          return;
+        }
         if (!stoppedOpen) setStoppedOpen(true);
         return;
       }
@@ -3040,24 +3078,49 @@ export function BoringDecisionDesk({
 
   const shownAsleepPills = pills.onHold.filter((p) => p.active);
   const hiddenAsleepPills = pills.onHold.filter((p) => !p.active);
+  const hiddenAsleepIds = new Set(hiddenAsleepPills.map((p) => p.squadId.toLowerCase()));
   const hiddenAsleepCount = hiddenAsleepPills.reduce((sum, p) => sum + p.openCount, 0);
+  const hiddenAsleepWaitingRows = waitingInChat.filter((r) => hiddenAsleepIds.has(r.teamId.toLowerCase()));
+  const hiddenAsleepStoppedRows = stoppedAgents.filter((r) => hiddenAsleepIds.has(r.teamId.toLowerCase()));
+  const hiddenAsleepWaitingCount = hiddenAsleepWaitingRows.length;
+  const hiddenAsleepStoppedCount = hiddenAsleepStoppedRows.length;
+  const hasHiddenAsleep = hiddenAsleepCount > 0 || hiddenAsleepWaitingCount > 0 || hiddenAsleepStoppedCount > 0;
+  const hiddenAsleepParts: string[] = [];
+  if (hiddenAsleepCount > 0) hiddenAsleepParts.push(`${hiddenAsleepCount} ${hiddenAsleepCount === 1 ? "ask" : "asks"}`);
+  if (hiddenAsleepWaitingCount > 0) hiddenAsleepParts.push(`${hiddenAsleepWaitingCount} ${hiddenAsleepWaitingCount === 1 ? "waiting worker" : "waiting workers"}`);
+  if (hiddenAsleepStoppedCount > 0) hiddenAsleepParts.push(`${hiddenAsleepStoppedCount} ${hiddenAsleepStoppedCount === 1 ? "stopped worker" : "stopped workers"}`);
+  const hiddenAsleepSummary = hiddenAsleepParts.length <= 1
+    ? (hiddenAsleepParts[0] ?? "")
+    : hiddenAsleepParts.length === 2
+      ? `${hiddenAsleepParts[0]} and ${hiddenAsleepParts[1]}`
+      : `${hiddenAsleepParts.slice(0, -1).join(", ")} and ${hiddenAsleepParts[hiddenAsleepParts.length - 1]}`;
+  const hiddenAsleepOldestTs = [
+    decideCounts.asleepOldestTs,
+    ...hiddenAsleepWaitingRows.map((r) => (Number.isFinite(r.since) && r.since > 0 ? r.since : null)),
+    ...hiddenAsleepStoppedRows.map((r) => (Number.isFinite(r.since) && r.since > 0 ? r.since : null)),
+  ].reduce<number | null>((min, ts) => (ts === null ? min : min === null ? ts : Math.min(min, ts)), null);
   const anyAsleepShown = shownAsleepPills.length > 0;
 
   useEffect(() => {
     if (!revealSquad || typeof document === "undefined") return;
     const key = revealSquad;
+    const keyLower = key.toLowerCase();
+    const firstWaiting = waitingInChat.find((r) => r.teamId.toLowerCase() === keyLower);
     const target =
       document.querySelector<HTMLElement>(`[data-testid="boring-decision-squad-${CSS.escape(key)}"]`)
       ?? document.querySelector<HTMLElement>(`[data-testid="boring-decision-deferred-squad-${CSS.escape(key)}"]`)
       ?? document.querySelector<HTMLElement>(`[data-testid="boring-proposals-waiting-group-${CSS.escape(key)}"]`)
-      ?? document.querySelector<HTMLElement>(`[data-squad="${CSS.escape(key)}"]`);
+      ?? document.querySelector<HTMLElement>(`[data-squad="${CSS.escape(key)}"]`)
+      ?? (firstWaiting ? document.querySelector<HTMLElement>(`[data-testid="decide-waiting-in-chat-${CSS.escape(firstWaiting.item.id)}"]`) : null)
+      ?? (firstWaiting ? document.querySelector<HTMLElement>(`[data-testid="decide-waiting-in-chat"]`) : null)
+      ?? (stoppedAgents.some((r) => r.teamId.toLowerCase() === keyLower) ? document.querySelector<HTMLElement>(`[data-testid="decide-stopped-agents"]`) : null);
     if (!target) return;
     target.scrollIntoView?.({ block: "center", behavior: "auto" });
     setFlashSquadId(key);
     setRevealSquad(null);
     if (flashSquadTimerRef.current) clearTimeout(flashSquadTimerRef.current);
     flashSquadTimerRef.current = setTimeout(() => setFlashSquadId(null), 1500);
-  }, [revealSquad, visibleIds, store.items, waitingInChat]);
+  }, [revealSquad, visibleIds, store.items, waitingInChat, stoppedAgents]);
 
   const renderSquadFeed = (groups: ReturnType<typeof groupFeedBySquad>, testId = "boring-decision-squad") => groups.map((grp) => {
     const squadKey = grp.squad.toLowerCase();
@@ -3338,7 +3401,7 @@ export function BoringDecisionDesk({
     </section>
   );
 
-  const stoppedOldestSince = stoppedAgents.reduce<number | null>((min, row) => {
+  const stoppedOldestSince = visibleStoppedAgents.reduce<number | null>((min, row) => {
     if (!Number.isFinite(row.since) || row.since <= 0) return min;
     return min === null ? row.since : Math.min(min, row.since);
   }, null);
@@ -3476,10 +3539,10 @@ export function BoringDecisionDesk({
         )}
       </header>}
 
-      {isOneDecide && hiddenAsleepCount > 0 && (
+      {isOneDecide && hasHiddenAsleep && (
         <div className="boring-one-decide-scope" data-testid="decide-asleep-scope">
-          {anyAsleepShown ? "Heading counts awake projects only" : "Awake projects only"} · {hiddenAsleepCount} {hiddenAsleepCount === 1 ? "ask" : "asks"} in {anyAsleepShown ? "other " : ""}asleep projects not shown
-          {!anyAsleepShown && decideCounts.asleepOldestTs ? ` (oldest ${formatAge(decideCounts.asleepOldestTs, now)})` : ""} ·{" "}
+          {anyAsleepShown ? "Heading counts awake projects only" : "Awake projects only"} · {hiddenAsleepSummary} in {anyAsleepShown ? "other " : ""}asleep projects not shown
+          {!anyAsleepShown && hiddenAsleepOldestTs ? ` (oldest ${formatAge(hiddenAsleepOldestTs, now)})` : ""} ·{" "}
           <button type="button" className="boring-decision-offscreen-link" data-testid="decide-show-asleep" onClick={() => {
             const firstHidden = hiddenAsleepPills.find((p) => p.openCount > 0) ?? hiddenAsleepPills[0];
             if (firstHidden) setRevealSquad(firstHidden.squadId);
@@ -3487,7 +3550,7 @@ export function BoringDecisionDesk({
           }}>Show them</button>
         </div>
       )}
-      {isOneDecide && hiddenAsleepCount === 0 && anyAsleepShown && (
+      {isOneDecide && !hasHiddenAsleep && anyAsleepShown && (
         <div className="boring-one-decide-scope" data-testid="decide-asleep-shown-note">
           Showing asleep projects too · heading counts awake projects only ·{" "}
           <button type="button" className="boring-decision-offscreen-link" data-testid="decide-hide-asleep" onClick={() => {
@@ -3826,17 +3889,17 @@ export function BoringDecisionDesk({
         </details>
       )}
 
-      {isOneDecide && stoppedAgents.length > 0 && (
+      {isOneDecide && visibleStoppedAgents.length > 0 && (
         <details className="boring-decision-stopped-fold" data-testid="decide-stopped-agents" open={stoppedOpen} onToggle={(e) => setStoppedOpen(e.currentTarget.open)}>
           <summary className="boring-decision-stopped-summary">
             <span className="boring-decision-dot st-error" aria-hidden="true" />
-            <span>{stoppedAgents.length} {stoppedAgents.length === 1 ? "agent" : "agents"} stopped with an error</span>
+            <span>{visibleStoppedAgents.length} {visibleStoppedAgents.length === 1 ? "agent" : "agents"} stopped with an error</span>
             <span className="boring-decision-stopped-meta">
               not counted{stoppedOldestSince ? ` · oldest ${formatAge(stoppedOldestSince, now)}` : ""} · Open
             </span>
           </summary>
           <ul className="boring-decision-stopped-list">
-            {stoppedAgents.map((row) => {
+            {visibleStoppedAgents.map((row) => {
               const askId = `attention:${row.item.id}`;
               return (
                 <li key={row.item.id} className="boring-decision-stopped-item">

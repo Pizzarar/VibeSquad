@@ -8,7 +8,7 @@ import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh, useDecisionScope } from "./BoringDecisionDesk";
+import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
@@ -60,6 +60,7 @@ import { readShell, writeShell } from "./shellV2Logic";
 type Props = {
   /** Squads the phone can pick between (Unassigned already filtered out). */
   views: TeamView[];
+  folders?: FolderDef[];
   view: TeamView | undefined;
   onSquad: (id: string) => void;
   ownerCanFlip?: boolean;
@@ -219,7 +220,7 @@ function useHostStatus(open: boolean): HostStatus | null {
 
 const NO_FOLDERS: FolderDef[] = [];
 
-export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
+export function PhoneCockpit({ views, folders = NO_FOLDERS, view, onSquad, ownerCanFlip, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   useDecisionRefresh();
   const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
@@ -232,8 +233,8 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
   const [vibe] = usePref("app.vibe");
   const shellV2 = vibe === "boring" && readShell() === "v2";
   const [utilityTab, setUtilityTab] = useState<"Try" | "Projects" | null>(null);
-  const attention = useCockpitAttention(views, shellV2);
-  const decideScope = useDecisionScope(views, NO_FOLDERS, null);
+  const attention = useCockpitAttention(views, shellV2, folders);
+  const decideScope = useDecisionScope(views, folders, null);
   useEffect(() => {
     const onOpenDecide = () => {
       setUtilityTab(null);
@@ -419,13 +420,30 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
     : [];
   const phoneBlockedWork = phoneBlockedViews.flatMap(v => blockedWorkNeeds(v.team.id, schedulerFeed.status, v));
   const phoneBlockedUnknown = needsTabActive && phoneBlockedViews.length > 0 && (!schedulerFeed.status || schedulerFeed.error);
+  const allOpenDecisions = useOpenDecisions();
+  const phoneAllAttentionRows = useMemo(
+    () => (needsTabActive ? needsYouRows(views, attention.now) : []),
+    [needsTabActive, views, attention.now],
+  );
   const phoneWaitingInChat = useMemo(() => {
     if (!needsTabActive) return [];
-    const askers = new Set(attention.items.map(d => d.asker?.id ?? d.askerId).filter((id): id is string => Boolean(id)));
-    return needsYouRows(views, attention.now).filter(({ item, chatDecisionId }) =>
+    const askersByProject = new Map<string, Set<string>>();
+    for (const d of allOpenDecisions) {
+      const asker = d.asker?.id ?? d.askerId;
+      if (!asker) continue;
+      const project = d.squad.toLowerCase();
+      const askers = askersByProject.get(project) ?? new Set<string>();
+      askers.add(asker);
+      askersByProject.set(project, askers);
+    }
+    return phoneAllAttentionRows.filter(({ item, teamId, chatDecisionId }) =>
       isCountedAttention(item) && !chatDecisionId && item.kind !== "error"
-      && (item.kind !== "label" || !askers.has(item.agent.id)));
-  }, [needsTabActive, attention.items, views, attention.now]);
+      && (item.kind !== "label" || !askersByProject.get(teamId.toLowerCase())?.has(item.agent.id)));
+  }, [needsTabActive, allOpenDecisions, phoneAllAttentionRows]);
+  const phoneStoppedAgents = useMemo(
+    () => phoneAllAttentionRows.filter(({ item }) => item.kind === "error"),
+    [phoneAllAttentionRows],
+  );
   // idea-3109 r12 H1: same Lead default as desktop (Opus -> Sol -> Neon); the Buddy provider preference never steers the Overlord.
   const canStartOverlord = !!view && !!overlordProfile(view, profilesState);
   const restartState = host?.restartRequest?.state ?? null;
@@ -796,8 +814,9 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
               <div key="decide" style={{ display: "flex", flexDirection: "column", padding: "10px 10px calc(10px + env(safe-area-inset-bottom, 0px))", boxSizing: "border-box" }}>
                 {!attention.canDecide
                   ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
-                  : <BoringDecisionDesk views={views} scope={decideScope} now={attention.now} slideConfirm={vibe === "boring"}
+                  : <BoringDecisionDesk views={views} folders={folders} scope={decideScope} now={attention.now} slideConfirm={vibe === "boring"}
                       waitingInChat={phoneWaitingInChat}
+                      stoppedAgents={phoneStoppedAgents}
                       blockedWork={phoneBlockedWork}
                       blockedWorkUnknown={phoneBlockedUnknown}
                       onOpenLane={(_laneId, projectId) => { if (projectId) onSquad(projectId); pick("overlord"); }}
