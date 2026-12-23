@@ -91,6 +91,8 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
 .shell-v2-station-badge,
 .shell-v2-station-agent,
 .shell-v2-station-for { color: var(--text-2); font-size: var(--t-small); }
+/* Where "Live" would sit when the scheduler or runner link is not up (idea-3140: the Promise track's marker went with it). Colour from .vs-unknown. */
+.shell-v2-station-unknown { font-size: var(--t-small); white-space: nowrap; }
 .shell-v2-station-badge {
   padding: 2px 5px;
   border: 1px solid var(--border);
@@ -111,10 +113,6 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
   border-radius: 6px;
   background: var(--surface-2);
   overflow-wrap: anywhere;
-}
-.shell-v2-track > .shell-v2-station-concept {
-  margin: 6px;
-  padding: 6px 8px;
 }
 .shell-v2-station-concept h2 {
   margin: 0;

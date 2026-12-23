@@ -7,7 +7,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("D-1 uses zoom slots and the existing revision guard, and fits on desktop and phone", { timeout: 90_000, skip }, async t => {
+test("D-1 cockpit has no Promise track column and fits on desktop and phone (Approve, undo and the revision guard: desk-promise-track-removal-browser)", { timeout: 90_000, skip }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "vibesquad";
     const work = [
@@ -47,44 +47,9 @@ test("D-1 uses zoom slots and the existing revision guard, and fits on desktop a
     await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
     await page.locator("#station-tab-usage").click();
     const track = page.getByRole("complementary", { name: "Promise track" });
-    const active = track.getByRole("button", { name: /^Active card/ });
-    await track.locator('[data-open] button[aria-label^="Active card"]').waitFor();
-    assert.equal(await active.getAttribute("aria-expanded"), "true");
-    assert.equal(await track.getByText("reviewer-91").count(), 1);
-    assert.equal(await track.getByText("Wave —").count(), 1);
-    assert.equal(await track.getByText("Per-agent spend unavailable").count(), 0);
-    const bounds = await track.boundingBox();
-    assert.equal(bounds.width, 304);
-    assert.ok(bounds.x + bounds.width <= (await page.locator(".shell-v2-cockpit-center").boundingBox()).x);
-    const proposed = track.getByRole("button", { name: /^Proposed card/ });
-    await proposed.click();
-    assert.equal(await active.getAttribute("aria-expanded"), "false");
-    assert.equal(await proposed.getAttribute("aria-expanded"), "true");
-    await track.getByRole("button", { name: "Approve Promise" }).click();
-    const dialog = page.getByRole("dialog", { name: "Approve Promise" });
-    const apply = dialog.getByTestId("proposal-apply-btn");
-    await apply.waitFor();
-    assert.equal(writes.length, 0);
-    await page.clock.install();
-    await apply.click();
-    await dialog.getByTestId("proposal-apply-undo").click();
-    await page.clock.runFor(8100);
-    assert.equal(writes.length, 0);
-    await apply.click();
-    await page.clock.runFor(8100);
-    await dialog.getByText("Revision changed", { exact: true }).waitFor();
-    assert.equal(writes.length, 1);
-    await dialog.getByTestId("proposal-apply-review").waitFor();
-    await dialog.getByRole("button", { name: "Close", exact: true }).click();
-    await dialog.waitFor({ state: "hidden" });
-    await track.getByRole("button", { name: "Approve Promise" }).click();
-    const retry = dialog.getByRole("button", { name: /Apply · prop-91 r2/ });
-    await retry.evaluate(button => { button.click(); button.click(); });
-    await page.clock.runFor(8100);
-    await dialog.getByRole("status").filter({ hasText: "Authorized r2 ✓" }).waitFor();
-    await proposed.waitFor({ state: "detached" });
-    assert.equal(writes.length, 2);
-    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await page.getByTestId("shell-v2-station-panel").waitFor();
+    assert.equal(await track.count(), 0, "no Promise track column (removed 12-22)");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.setViewportSize({ width: 320, height: 780 });
     await page.getByTestId("phone-cockpit").waitFor();
     assert.equal(await track.count(), 0);

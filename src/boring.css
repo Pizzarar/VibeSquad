@@ -1440,6 +1440,10 @@ html[data-vibe="boring"] .boring-project-desk {
   border-radius: 18px;
   background: radial-gradient(ellipse at 70% 0%, color-mix(in srgb, var(--living-warm) 12%, transparent), transparent 72%), var(--surface-1);
 }
+/* idea-3140: completed lanes fold under the Lanes strip, closed by default. */
+html[data-vibe="boring"] .boring-done-lanes,
+html[data-vibe="boring"] .boring-done-lanes-list { display: grid; gap: 12px; }
+html[data-vibe="boring"] .boring-done-lanes-toggle { justify-self: start; display: inline-flex; align-items: center; min-height: 24px; padding: 4px 8px 4px 0; }
 html[data-vibe="boring"] .boring-project-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 html[data-vibe="boring"] .boring-project-heading h2,
 html[data-vibe="boring"] .boring-project-lane-strip h2 { margin: 0; color: var(--text-1); font-size: 1.15rem; }

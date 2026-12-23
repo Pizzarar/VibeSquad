@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useRunnerLink, useStationSchedulerFresh } from "./WorkingSignal";
+import { UnknownNote, useRunnerLink, useStationSchedulerFresh } from "./WorkingSignal";
 import { DEMO } from "./demoFlag";
 import { getDraft } from "./drafts";
 import { foldTarget, useFoldReady } from "./oneChatFoldReady";
@@ -118,7 +118,8 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
         {mascot && <MascotBadge role={mascot} more={moreLanes} moreLabel={`${moreLanes} more live ${moreLanes === 1 ? "lane" : "lanes"}`} />}
         {!hideTitle && <strong>{label}</strong>}
         {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
-        {(!Body || (link === "up" && schedulerFresh)) && <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>}
+        {(!Body || (link === "up" && schedulerFresh)) ? <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>
+          : <UnknownNote className="shell-v2-station-unknown" testId="shell-v2-station-unknown" />}
         <span className="shell-v2-station-badge">{projectName}</span>
         {!displayOnly && <div className="shell-v2-station-actions">
           <button type="button" aria-pressed={pin} onClick={() => { setPin(!pin); setMenu(false); }}>

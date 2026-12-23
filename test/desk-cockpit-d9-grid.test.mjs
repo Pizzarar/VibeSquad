@@ -7,7 +7,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("Build uses the new grid while station takeovers preserve the track and chat splitter", { skip, timeout: 45_000 }, async t => {
+test("Build uses the new grid while station takeovers keep the chat splitter and have no Promise track column", { skip, timeout: 45_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const deadlineAt = new Date(Date.now() + 192 * 60_000).toISOString();
     const { page } = await openPage({
@@ -120,7 +120,8 @@ test("Build uses the new grid while station takeovers preserve the track and cha
     const panel = page.getByTestId("shell-v2-station-panel");
     await panel.waitFor();
     assert.equal(await timeline.count(), 0);
-    assert.equal(await track.isVisible(), true);
+    assert.equal(await track.count(), 0, "no Promise track column on a station (removed 12-22, its list is Timeline's Coming)");
+    assert.equal(await page.getByRole("separator", { name: "Track width" }).count(), 0);
     assert.equal(await right.isVisible(), true);
     assert.equal(await splitter.isVisible(), true);
     assert.equal(await grid.getAttribute("data-build"), null);
@@ -128,7 +129,7 @@ test("Build uses the new grid while station takeovers preserve the track and cha
     const columns = await grid.locator(":scope > *").evaluateAll(nodes =>
       nodes.map(node => [node.className, node.getBoundingClientRect().left, node.getBoundingClientRect().right]));
     assert.deepEqual(columns.map(([name]) => name), [
-      "shell-v2-rail-slot", "shell-v2-track", "shell-v2-splitter shell-v2-track-splitter", "shell-v2-cockpit-center", "shell-v2-splitter shell-v2-chat-splitter", "shell-v2-right-stack",
+      "shell-v2-rail-slot", "shell-v2-cockpit-center", "shell-v2-splitter shell-v2-chat-splitter", "shell-v2-right-stack",
     ]);
     for (let i = 1; i < columns.length; i++) assert.ok(columns[i - 1][2] <= columns[i][1]);
 

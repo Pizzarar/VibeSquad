@@ -1,4 +1,5 @@
-// Shell v2 U3 UI check: drives the real app (?demo) in Classic, flips to Shell v2 and back, places and lifts holds,
+// Shell v2 U3 UI check: drives the real app (?demo) in Classic, flips to Shell v2 and back, picks cards on the Timeline Board,
+// places and lifts holds, opens a lane from Project overview (the Promise track column went 12-22, idea-3140),
 // and writes screenshots for the UX review (dark + light at 1280x720, 1440x900, 1920x1080 and 700x844; plus 390x844, where the phone cockpit owns the screen).
 // Screenshots: $VS_TEST_SHELL_V2_SCREENSHOTS, else ~/.cache/vs-test-tmp/desk-shell-v2.
 import "./setup/hermetic.mjs";
@@ -27,7 +28,7 @@ const fixture = () => ({
 for (const theme of ["dark", "light"]) {
   for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900 }, { width: 1920, height: 1080 }, { width: 700, height: 844 }]) {
     const tag = `${viewport.width}x${viewport.height}-${theme}`;
-    test(`Shell v2 frame, Promise track, spend pill and Hold at ${tag}`, { timeout: 120_000, skip }, async t => {
+    test(`Shell v2 frame, Board pick, spend pill and Hold at ${tag}`, { timeout: 120_000, skip }, async t => {
       mkdirSync(screenshots, { recursive: true });
       await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
         let status = fixture();
@@ -62,7 +63,7 @@ for (const theme of ["dark", "light"]) {
           ],
           url: baseUrl + "/?demo=1&riff=1",
           contextOptions: { viewport, colorScheme: theme },
-          initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+          initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.timeline.view.v2", "waves"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
           defaultTimeout: 8_000,
         });
         // Every request that can change something. GET and HEAD are reads (the app probes /api/storybook/<project> with HEAD).
@@ -105,18 +106,13 @@ for (const theme of ["dark", "light"]) {
         const stationsMenu = frame.locator(".shell-v2-cockpit-stations > summary");
         if (await stationsMenu.isVisible()) await stationsMenu.click();
         await page.locator("#station-tab-usage").click();
-        await id("shell-v2-promise-slot").first().waitFor();
-        assert.equal(await page.locator('[data-metric="Cards"] b').innerText(), "2/5");
-        assert.equal(await id("shell-v2-promise-slot").count(), 5);
-        if (viewport.width === 1440) {
-          const tiles = id("shell-v2-track").locator(".shell-v2-tile");
-          const heights = await tiles.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
-          assert.equal(heights.length, 4, "Today tiles are hidden while the feed has no Today numbers");
-          assert.ok(heights.every(height => height <= 46), `Track tiles should fit two lines at 1440px: ${heights}`);
-        }
+        await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor({ state: "attached" }); // the Stations menu closes on pick, so the pressed tab can be hidden
+        await id("shell-v2-station-panel").waitFor();
+        assert.equal(await id("shell-v2-track").count(), 0, "no Promise track column (idea-3140)");
         async function checkSpend(label) {
           const metrics = frame.getByText("Metrics", { exact: true });
-          if (await metrics.isVisible()) await metrics.click();
+          // Narrow frames fold spend into Metrics; a refetch with no spend can remove that toggle mid-click, which is fine (the check below still runs).
+          if (await metrics.isVisible()) await metrics.click({ timeout: 2_000 }).catch(error => { if (label !== null) throw error; });
           // No recorded spend is no data: the readout is hidden, not shown as zero or a dash.
           if (label === null) await frame.locator(".shell-v2-transport-spend").waitFor({ state: "detached" });
           else await frame.locator(".shell-v2-transport-spend").getByText(label, { exact: true }).waitFor();
@@ -135,22 +131,33 @@ for (const theme of ["dark", "light"]) {
         assert.deepEqual(await box(slot("mascot")), [40, 40]);
         assert.equal(await slot("mascot").getAttribute("data-role"), "implementer");
         assert.equal(await slot("stamp").count(), 0);
-        await shot("v2-track");
+        await shot("v2-usage");
 
-        // The Promise track auto-selects an active card. Hold Card is in the Navigate menu.
+        // The cockpit auto-selects an active card; a Board pick moves the Hold card target (the removed track column used to).
+        // Hold Card is in the Navigate menu.
         const navigation = page.locator(".shell-v2-cockpit-menu > summary");
-        await navigation.click();
         const navigationPanel = page.locator(".shell-v2-cockpit-menu > div");
+        const closeNavigation = async () => { if (await navigationPanel.isVisible()) await navigation.click(); };
+        if (await stationsMenu.isVisible()) await stationsMenu.click();
+        await page.locator("#station-tab-timeline").click();
+        const boardCard = workId => page.locator(`[data-timeline-card="work:${workId}"]`).first();
+        await boardCard("w-queued").click();
+        await page.waitForFunction(() => /^Card: Phone tabs/.test(document.querySelector('[data-testid="shell-v2-selection"]')?.textContent ?? ""));
+        await boardCard("w-active").click();
+        await page.waitForFunction(() => /^Card: Shell v2 frame/.test(document.querySelector('[data-testid="shell-v2-selection"]')?.textContent ?? ""));
+        await shot("v2-board-pick");
+        await navigation.click();
         assert.equal(await navigationPanel.locator(":scope > div").first().evaluate(node => getComputedStyle(node).display), "grid");
         assert.equal(await navigationPanel.locator(".shell-v2-hold").evaluate(node => getComputedStyle(node).flexWrap), "wrap");
         assert.equal(await id("shell-v2-hold-card").isEnabled(), true);
         assert.match(await id("shell-v2-selection").innerText(), /^Card: Shell v2 frame · .* · active$/);
         await id("shell-v2-hold-card").click();
         await page.getByRole("button", { name: "Lift hold: Card (Shell v2 frame)" }).waitFor();
-        // The held card gets its stamp, in flow beside the same words.
+        // The held card gets its stamp in the Timeline inspector (the removed track's open card carried it), in flow beside the same words.
+        await slot("stamp").waitFor();
         assert.equal(await slot("stamp").getAttribute("data-stamp"), "HELD");
         assert.deepEqual(await box(slot("stamp")), [72, 20]);
-        assert.equal(await id("shell-v2-stamp-row").innerText(), "On hold.");
+        assert.equal(await id("shell-v2-stamp-row").innerText(), "On hold");
         if (viewport.width === 1920) {
           const holdCard = id("shell-v2-hold-card");
           await page.mouse.move(0, 0);
@@ -199,32 +206,26 @@ for (const theme of ["dark", "light"]) {
         await id("shell-v2-hold-all").click();
         await page.locator('[data-testid="shell-v2-hold-all"][aria-pressed="true"]').waitFor();
         assert.deepEqual(writes.at(-1), ["/hold", "vibesquad"]);
-        assert.equal(await id("shell-v2-track").getByText("All held", { exact: true }).count(), 1);
-        assert.equal(await page.locator('.shell-v2-track-row[data-state="held"]').count(), 2);
+        // The project hold shows as held on the transport button (Resume, labelled Lift hold); the two held cards say Held on the Board
+        // (these replace the track's "All held" text and its held rows).
+        assert.equal((await id("shell-v2-hold-all").innerText()).trim(), "▶ Resume");
+        assert.match(await id("shell-v2-hold-all").getAttribute("aria-label"), /^Lift hold: /);
+        await closeNavigation();
+        await page.waitForFunction(() => ["w-active", "w-queued"].every(w => /Held/.test(document.querySelector(`[data-timeline-card="work:${w}"]`)?.getAttribute("aria-label") ?? "")));
         await shot("v2-held");
 
-        // With no scheduled cards the track shows the existing project lanes.
+        // With no scheduled cards, no spend shows, and an existing project lane opens from Navigate -> Project overview -> Lanes.
         status = { projects: {}, work: [] };
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-        const emptyTrack = id("shell-v2-track");
-        await emptyTrack.getByTestId("shell-v2-live-lane").first().waitFor();
-        await emptyTrack.locator(".shell-v2-track-heading").getByText("Live", { exact: true }).waitFor();
-        assert.equal(await emptyTrack.getByRole("region", { name: "Exploring" }).count(), 0);
-        assert.equal(await emptyTrack.getByTestId("shell-v2-promise-slot").count(), 0);
-        assert.equal(await emptyTrack.locator(".shell-v2-track-spend").count(), 0);
-        assert.equal(await emptyTrack.getByText("Per-agent spend unavailable").count(), 0);
-        const idleLane = emptyTrack.locator('[data-testid="shell-v2-live-lane"][data-state="Idle"]')
-          .filter({ has: page.locator('.shell-v2-slot-toggle[title="wiki"]') });
-        const idleLaneName = await idleLane.getByRole("button").getAttribute("title");
-        await idleLane.getByRole("button").click();
-        await idleLane.getByTestId("shell-v2-live-lane-inspector").waitFor();
-        await idleLane.getByTestId("shell-v2-live-lane-open").waitFor();
         await checkSpend(null);
         await shot("v2-empty");
-        await idleLane.getByTestId("shell-v2-live-lane-open").click();
-        await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor({ state: "detached" });
+        await navigation.click();
+        await navigationPanel.getByRole("button", { name: "Project overview", exact: true }).click();
+        const wikiLane = id("boring-lane-row-wiki");
+        const wikiLaneName = await wikiLane.locator(".boring-lane-name").innerText();
+        await wikiLane.locator(".boring-project-lane-head > .boring-lane-cell").click();
         await id("boring-crumb-lane").waitFor();
-        assert.equal(await id("boring-crumb-lane").innerText(), idleLaneName);
+        assert.equal(await id("boring-crumb-lane").innerText(), wikiLaneName);
         await station.getByRole("button", { name: "Projects", exact: true }).click();
         await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
 
@@ -254,11 +255,12 @@ for (const theme of ["dark", "light"]) {
   }
 }
 
-test("Shell v2 Open lane resolves a completed lane with no live agent", { timeout: 60_000, skip }, async t => {
+// The removed track column listed project lanes with an Open button. Since 12-22 (idea-3140) a lane opens from
+// Navigate -> Project overview -> Lanes strip (boring-lane-row-<id>); these two keep the track's Open lane guards.
+async function openFromLaneStrip(t, lane, body) {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const completedLane = { id: "completed-lane", name: "Completed Lane", state: "done", doneAt: "2026-12-20T00:00:00.000Z" };
     const registry = { ...TEAMS_REGISTRY, teams: TEAMS_REGISTRY.teams.map(team => team.id === "vibesquad"
-      ? { ...team, lanes: [...team.lanes, completedLane] } : team) };
+      ? { ...team, lanes: [...team.lanes, lane] } : team) };
     const { page } = await openPage({
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],
@@ -280,15 +282,26 @@ test("Shell v2 Open lane resolves a completed lane with no live agent", { timeou
     await page.getByTestId("boring-shell-v2-btn").click();
     const frame = page.getByTestId("shell-v2-frame");
     await frame.waitFor();
-    const stationsMenu = frame.locator(".shell-v2-cockpit-stations > summary");
-    if (await stationsMenu.isVisible()) await stationsMenu.click();
-    await page.locator("#station-tab-usage").click();
-    const track = page.getByTestId("shell-v2-track");
-    const completed = track.getByTestId("shell-v2-live-lane")
-      .filter({ has: page.locator('.shell-v2-slot-toggle[title="Completed Lane"]') });
-    await completed.getByRole("button").click();
-    await completed.getByTestId("shell-v2-live-lane-open").click();
-    await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor({ state: "detached" });
+    await page.locator(".shell-v2-cockpit-menu > summary").click();
+    await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+    let row = page.getByTestId(`boring-lane-row-${lane.id}`);
+    if (lane.state === "done") {
+      // idea-3140: completed lanes sit in the closed Done (N) fold under the Lanes strip.
+      const toggle = page.getByTestId("boring-done-lanes-toggle");
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await row.count(), 0);
+      await toggle.click();
+      row = page.getByTestId("boring-done-lanes-list").getByTestId(`boring-lane-row-${lane.id}`);
+    }
+    await row.locator(".boring-project-lane-head > .boring-lane-cell").click();
+    await page.getByTestId("boring-crumb-lane").waitFor();
+    await body({ page, baseUrl });
+  });
+}
+
+test("Shell v2 Open lane resolves a completed lane with no live agent", { timeout: 60_000, skip }, async t => {
+  const lane = { id: "completed-lane", name: "Completed Lane", state: "done", doneAt: "2026-12-20T00:00:00.000Z" };
+  await openFromLaneStrip(t, lane, async ({ page, baseUrl }) => {
     assert.equal(await page.getByTestId("boring-crumb-lane").innerText(), "Completed Lane");
     assert.match(await page.getByTestId("boring-lane-no-agent-head").innerText(), /Completed Lane · no Lead or Brainstorm running/);
     await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&lane=completed-lane");
@@ -299,40 +312,8 @@ test("Shell v2 Open lane resolves a completed lane with no live agent", { timeou
 });
 
 test("Shell v2 Open lane opens a registered feature lane with id 'desk' instead of the hub", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const deskFeatureLane = { id: "desk", name: "Desk Feature", state: "done", doneAt: "2026-12-20T00:00:00.000Z" };
-    const registry = { ...TEAMS_REGISTRY, teams: TEAMS_REGISTRY.teams.map(team => team.id === "vibesquad"
-      ? { ...team, lanes: [...team.lanes, deskFeatureLane] } : team) };
-    const { page } = await openPage({
-      routeHandlers: [
-        ["**/api/teams", route => route.fulfill({ json: registry })],
-        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
-        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
-        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
-      ],
-      url: baseUrl + "/?demo=1&riff=1",
-      contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1");',
-      defaultTimeout: 8_000,
-    });
-    const station = page.getByTestId("boring-station-bar");
-    await station.waitFor();
-    await station.getByRole("button", { name: "Projects", exact: true }).click();
-    await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
-    const more = station.getByRole("button", { name: "More stations", exact: true });
-    if (await more.isVisible()) await more.click();
-    await page.getByTestId("boring-shell-v2-btn").click();
-    const frame = page.getByTestId("shell-v2-frame");
-    await frame.waitFor();
-    const stationsMenu = frame.locator(".shell-v2-cockpit-stations > summary");
-    if (await stationsMenu.isVisible()) await stationsMenu.click();
-    await page.locator("#station-tab-usage").click();
-    const track = page.getByTestId("shell-v2-track");
-    const deskRow = track.getByTestId("shell-v2-live-lane")
-      .filter({ has: page.locator('.shell-v2-slot-toggle[title="Desk Feature"]') });
-    await deskRow.getByRole("button").click();
-    await deskRow.getByTestId("shell-v2-live-lane-open").click();
-    await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor({ state: "detached" });
+  const lane = { id: "desk", name: "Desk Feature", state: "done", doneAt: "2026-12-20T00:00:00.000Z" };
+  await openFromLaneStrip(t, lane, async ({ page }) => {
     assert.equal(await page.getByTestId("boring-crumb-lane").innerText(), "Desk Feature");
     assert.match(await page.getByTestId("boring-lane-no-agent-head").innerText(), /Desk Feature · no Lead or Brainstorm running/);
   });

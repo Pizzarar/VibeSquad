@@ -179,21 +179,16 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 .shell-v2-right-error {
   color: var(--st-err);
 }
-@media (max-width: 64rem) {
-  html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) {
-    grid-template-rows: auto auto auto minmax(0, 1fr) auto;
-  }
-}
 @media (min-width: 1091px) {
   html[data-vibe="boring"] .boring-app[data-shell="v2"] {
-    /* One Chat rail: about a fifth of the window (same default as the cockpit grid). */
-    --shell-v2-right-width: max(260px, 22%);
+    /* One Chat rail: about a quarter of the window (same default as the cockpit grid). */
+    --shell-v2-right-width: max(260px, 25%);
   }
   html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) {
-    grid-template: auto auto minmax(0, 1fr) / 310px minmax(0, 1fr) var(--shell-v2-right-width);
+    grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr) var(--shell-v2-right-width);
   }
   html[data-vibe="boring"] .shell-v2-right-stack {
-    grid-area: 3 / 3;
+    grid-area: 3 / 2;
     max-height: none;
     border-block-start: 0;
     border-inline-start: 1px solid var(--border);

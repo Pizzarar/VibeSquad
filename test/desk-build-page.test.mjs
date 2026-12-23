@@ -122,7 +122,8 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.ok(Math.abs(overviewBox.y - (timelineBox.y + timelineBox.height + 6)) <= 1);
     const chatShare = chatBox.width / (chatBox.width + centerBox.width + 6);
     t.diagnostic(`2560px: ${Math.round(overviewBox.width)}px overview / ${Math.round(centerBox.width)}px center / ${Math.round(chatBox.width)}px chat (${(chatShare * 100).toFixed(1)}%); ${await grid.evaluate(node => getComputedStyle(node).gridTemplateColumns)}`);
-    assert.ok(chatShare >= .20 && chatShare <= .24, `chat share ${chatShare}`);
+    // Chat default is 25% of the cockpit grid (owner 12-22: about 1/4 to 1/5 wide), so about 26% of chat + center here.
+    assert.ok(chatShare >= .20 && chatShare <= .27, `chat share ${chatShare}`);
     assert.ok(centerBox.width > chatBox.width * 2, "center is the widest column");
     assert.ok(chatBox.x > centerBox.x + centerBox.width);
 
