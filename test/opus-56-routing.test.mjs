@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
+import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
+import { resolveRoute } from "../server/role-route.mjs";
 import { resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
@@ -136,7 +138,7 @@ const SOL = "codex/gpt-6.2-sol";
 /** The reviewCaller identity the hook sees: owner (UI), Buddy, Lead and worker agents. */
 const CALLERS = { owner: { kind: "owner" }, buddy: { kind: "agent", role: "brainstorm" }, lead: { kind: "agent", role: "lead" }, worker: { kind: "agent", role: "worker" } };
 
-async function withHook(profiles, fn, { modelModes, stakesLadder, advertised } = {}) {
+async function withHook(profiles, fn, { modelModes, stakesLadder, advertised, cappedProviders = {}, usageProviders, dispatchSlots } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "vs-opus56-"));
   const vsHome = join(dir, ".vibesquad");
   mkdirSync(vsHome, { recursive: true });
@@ -152,7 +154,8 @@ async function withHook(profiles, fn, { modelModes, stakesLadder, advertised } =
   let before;
   let now = 0;
   const stop = createPlugin({
-    dispatchSlots: createDispatchSlots({ clock: () => now, ttlMs: 1 }), startWatcher: false, cappedProviders: {},
+    dispatchSlots: dispatchSlots ?? createDispatchSlots({ clock: () => now, ttlMs: 1 }), startWatcher: false, cappedProviders,
+    ...(usageProviders !== undefined ? { usageProviders } : {}),
     setLabels: async () => {}, archiveAgent: async () => {}, applyAgentSettings: async () => {}, refuseAgent: async () => {},
   })({ before: (name, f) => { if (name === "agent.create") before = f; return () => {}; }, on: () => () => {} });
   const spawn = async (config, labels, env, caller) => {
@@ -433,4 +436,128 @@ test("r1 changed on purpose: 5.5 off -> a normal Lead lands Opus 5.6 (Tier A Sol
     const override = lead({ stakes: "normal", "vs.route-override": `provider=claude model=${O55}` });
     assert.equal(await tryLand(spawn({}, override, undefined, CALLERS.owner)), "refused:MODEL_DISABLED");
   }, { modelModes: { [O55]: "off" } });
+});
+
+// ---- r3 H2 + M1 regression (rn-f4709abf6ea3): same-pool Opus 5.5 fallback runs inside candidate ranking ----
+const SAVED_56_LEAD = [...USER_PROFILES.filter((p) => p.name !== "Lead - Claude"), { name: "Lead - Claude", role: "lead", provider: "claude", model: O56, modeId: "auto", thinkingOptionId: "medium" }];
+const SONNET_LEAD = { name: "Lead - Sonnet", role: "lead", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" };
+const GEMINI_LEAD = { name: "Lead - Gemini", role: "lead", provider: "antigravity-cli", model: "gemini-4-neon", modeId: "accept-edits", thinkingOptionId: "medium" };
+
+test("r3 H2: 5.6 off/manual-only/unadvertised + Lead - Sonnet (Sonnet off) or Lead - Gemini (Gemini capped) dispatches Opus 5.5 and matches replay", async () => {
+  const modeCases = [
+    ["5.6 off", { modelModes: { [O56]: "off", "claude-sonnet-5-5": "off" } }, { modelModes: { [O56]: "off" } }],
+    ["5.6 manual-only", { modelModes: { [O56]: "manual-only", "claude-sonnet-5-5": "off" } }, { modelModes: { [O56]: "manual-only" } }],
+    ["5.6 unadvertised", { modelModes: { "claude-sonnet-5-5": "off" }, advertised: [O55, "claude-sonnet-5-5"] }, { advertised: [O55, "claude-sonnet-5-5"] }],
+  ];
+  for (const [modeTag, sonnetOpts, geminiOpts] of modeCases) {
+    for (const [setTag, base] of [["saved-5.5", USER_PROFILES], ["saved-5.6", SAVED_56_LEAD]]) {
+      for (const stakes of ["normal", "tierA-security"]) {
+        const sonnetProfiles = [...base, SONNET_LEAD];
+        await withHook(sonnetProfiles, async ({ spawn, profilesPath }) => {
+          const at = `${modeTag} ${setTag} Lead - Sonnet ${stakes}`;
+          const out = await spawn({}, { profile: "Lead - Sonnet", role: "lead", stakes });
+          const replay = resolveRoute({ role: "Lead - Sonnet", lane: "vibesquad", stakes, profilesPath });
+          assert.equal(landedOn(out), `claude/${O55}`, at);
+          assert.equal(`${replay.provider}/${replay.model}`, landedOn(out), `${at} replay`);
+          assert.doesNotMatch(out.labels?.["vs.route"] ?? "", /shadow=/, `${at} shadow`);
+          if (stakes === "normal") {
+            const fo = resolveProfileWithFailover("Lead - Sonnet", sonnetProfiles, [], { lane: "vibesquad", stakes, profilesPath });
+            assert.equal(`${fo.profile?.provider}/${fo.profile?.model}`, `claude/${O55}`, `${at} failover`);
+          }
+        }, sonnetOpts);
+
+        const geminiProfiles = [...base.filter((p) => p.name !== "Lead - Gemini"), GEMINI_LEAD];
+        const usageProviders = [{ id: "antigravity-cli", usedPct: 100, status: "limit_reached" }];
+        await withHook(geminiProfiles, async ({ spawn, profilesPath }) => {
+          const at = `${modeTag} ${setTag} Lead - Gemini ${stakes}`;
+          const out = await spawn({}, { profile: "Lead - Gemini", role: "lead", stakes });
+          const replay = resolveRoute({ role: "Lead - Gemini", lane: "vibesquad", stakes, profilesPath, caps: ["antigravity-cli"] });
+          assert.equal(landedOn(out), `claude/${O55}`, at);
+          assert.equal(`${replay.provider}/${replay.model}`, landedOn(out), `${at} replay`);
+          assert.doesNotMatch(out.labels?.["vs.route"] ?? "", /shadow=/, `${at} shadow`);
+          if (stakes === "normal") {
+            const fo = resolveProfileWithFailover("Lead - Gemini", geminiProfiles, usageProviders, { lane: "vibesquad", stakes, profilesPath });
+            assert.equal(`${fo.profile?.provider}/${fo.profile?.model}`, `claude/${O55}`, `${at} failover`);
+          }
+        }, { ...geminiOpts, cappedProviders: { "antigravity-cli": true }, usageProviders });
+      }
+    }
+  }
+});
+
+test("r3 M1: 5.6 off respects soft quota line (Claude 90% >= soft 70% -> Sol, matching normal and replay)", async () => {
+  const usageProviders = [
+    { id: "claude", usedPct: 90 },
+    { id: "codex", usedPct: 10 },
+    { id: "antigravity-cli", usedPct: 10 },
+  ];
+  const quota = { claude: { usedPct: 90, hard: 95, softOverQuota: true }, codex: { usedPct: 10, hard: 95 }, "antigravity-cli": { usedPct: 10, hard: 95 } };
+  const softCaps = { claude: "90% >= soft 70%" };
+  for (const [tag, profiles, modelModes] of [
+    ["5.6-on baseline", USER_PROFILES, {}],
+    ["5.6-off saved-5.5", USER_PROFILES, { [O56]: "off" }],
+    ["5.6-off saved-5.6", SAVED_56_LEAD, { [O56]: "off" }],
+  ]) {
+    for (const stakes of ["normal", "tierA-security"]) {
+      await withHook(profiles, async ({ spawn, profilesPath }) => {
+        const at = `${tag} ${stakes}`;
+        const out = await spawn({}, lead({ stakes }));
+        const replay = resolveRoute({ role: "Lead - Claude", lane: "vibesquad", stakes, profilesPath, softCaps, quota });
+        const fo = resolveProfileWithFailover("Lead - Claude", profiles, usageProviders, { lane: "vibesquad", stakes, profilesPath });
+        assert.equal(landedOn(out), SOL, at);
+        assert.equal(`${replay.provider}/${replay.model}`, landedOn(out), `${at} replay`);
+        assert.equal(`${fo.profile?.provider}/${fo.profile?.model}`, SOL, `${at} failover`);
+        assert.doesNotMatch(out.labels?.["vs.route"] ?? "", /shadow=/, `${at} shadow`);
+      }, { modelModes, usageProviders });
+    }
+  }
+});
+
+test("r3 M1: 5.6 off respects last reserved Claude slot (94% + 1 lease >= 95% -> Sol, or refused when others capped)", async () => {
+  const prevSoft = process.env.VS_QUOTA_SOFT_PCT;
+  process.env.VS_QUOTA_SOFT_PCT = "99";
+  try {
+    const usage = [
+      { id: "claude", usedPct: 94 },
+      { id: "codex", usedPct: 10 },
+      { id: "antigravity-cli", usedPct: 10 },
+    ];
+    const quota = { claude: { usedPct: 94, hard: 95 }, codex: { usedPct: 10, hard: 95 }, "antigravity-cli": { usedPct: 10, hard: 95 } };
+    for (const [setTag, profiles] of [["saved-5.5", USER_PROFILES], ["saved-5.6", SAVED_56_LEAD]]) {
+      const hookSlots = createDispatchSlots({ ttlMs: 60_000 });
+      await hookSlots.reserve("claude", "lead", { usedPct: 94, hard: 95 }, "existing-lead", "k1");
+      const foSlots = createDispatchSlots({ ttlMs: 60_000 });
+      await foSlots.reserve("claude", "lead", { usedPct: 94, hard: 95 }, "existing-lead", "k1");
+      await withHook(profiles, async ({ spawn, profilesPath }) => {
+        const out = await spawn({}, lead({ stakes: "normal" }));
+        const replay = resolveRoute({ role: "Lead - Claude", lane: "vibesquad", stakes: "normal", profilesPath, slots: foSlots, quota });
+        const fo = resolveProfileWithFailover("Lead - Claude", profiles, usage, { lane: "vibesquad", stakes: "normal", profilesPath, slots: foSlots });
+        assert.equal(landedOn(out), SOL, setTag);
+        assert.equal(`${replay.provider}/${replay.model}`, landedOn(out), `${setTag} replay`);
+        assert.equal(`${fo.profile?.provider}/${fo.profile?.model}`, SOL, `${setTag} failover`);
+      }, { modelModes: { [O56]: "off" }, usageProviders: usage, dispatchSlots: hookSlots });
+
+      const allCappedSlots = createDispatchSlots({ ttlMs: 60_000 });
+      await allCappedSlots.reserve("claude", "lead", { usedPct: 94, hard: 95 }, "existing-lead", "k1");
+      const allCappedUsage = [
+        { id: "claude", usedPct: 94 },
+        { id: "codex", usedPct: 100 },
+        { id: "antigravity-cli", usedPct: 100 },
+      ];
+      await withHook(profiles, async ({ spawn }) => {
+        await assert.rejects(
+          () => spawn({}, lead({ stakes: "normal" })),
+          (err) => err?.code === "NO_ELIGIBLE_POOL" && err?.exclusions?.claude === "reserved",
+          `${setTag} all others capped`,
+        );
+      }, {
+        modelModes: { [O56]: "off" },
+        cappedProviders: { codex: true, "antigravity-cli": true },
+        usageProviders: allCappedUsage,
+        dispatchSlots: allCappedSlots,
+      });
+    }
+  } finally {
+    prevSoft === undefined ? delete process.env.VS_QUOTA_SOFT_PCT : (process.env.VS_QUOTA_SOFT_PCT = prevSoft);
+  }
 });
