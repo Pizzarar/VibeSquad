@@ -27,7 +27,7 @@ import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
-  answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearChatAskDraft, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, getChatAskDraft, getDecisionNote, isLockedBy, lockDecisionAsks, markDraftGone, migrateLegacyChatAskDrafts, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, setChatAskDraft, setDecisionNote, takeUnshownNotices,
+  answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearChatAskDraft, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, getChatAskDraft, getDecisionDrafts, getDecisionNote, isLockedBy, lockDecisionAsks, markDraftGone, migrateLegacyChatAskDrafts, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, setChatAskDraft, setDecisionNote, takeUnshownNotices,
   unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useChatAskDraft, useDecisionDrafts, useDecisionNote, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerSurfaceKind, type StagedChoice,
 } from "./decisionDrafts";
@@ -788,12 +788,28 @@ type DecisionStoreState = {
 };
 
 let storeState: DecisionStoreState = { items: [], loaded: false, updatedAt: null, loading: false, error: null, demoFallback: false };
+const seenDecisionItems = new Map<string, DecisionItem>();
 const storeSubs = new Set<() => void>();
 let feedEpoch = 0;
 let inFlightFetch: { promise: Promise<void>; epoch: number; abort: AbortController } | null = null;
 
+function rememberDecisionItems(items: readonly DecisionItem[]): void {
+  const { drafts, locked } = getDecisionDrafts();
+  const open = new Set(items.map((i) => i.id));
+  for (const item of items) seenDecisionItems.set(item.id, item);
+  for (const id of [...seenDecisionItems.keys()]) {
+    if (!open.has(id) && !(id in drafts) && !locked.has(id)) seenDecisionItems.delete(id);
+  }
+}
+
+function describeGoneDraft(id: string, d: StagedChoice, fallback?: ReadonlyMap<string, DecisionItem>): { ask: string; answer: string } {
+  const it = fallback?.get(id) ?? seenDecisionItems.get(id);
+  return { ask: it?.ask ?? id, answer: it ? formatGoneChoiceSummary(it, d.choice === "dismiss" ? { choice: "dismiss" } : d) : draftTypedText(d) || d.choice };
+}
+
 function setStore(next: Partial<DecisionStoreState>) {
   storeState = { ...storeState, ...next };
+  if (next.items) rememberDecisionItems(next.items);
   for (const f of storeSubs) f();
 }
 
@@ -808,6 +824,7 @@ export function useOpenDecisions(): DecisionItem[] {
 
 export function resetDecisionStoreForTest() {
   storeState = { items: [], loaded: false, updatedAt: null, loading: false, error: null, demoFallback: false };
+  seenDecisionItems.clear();
   feedEpoch = 0;
   inFlightFetch = null;
   filterOverrides = null;
@@ -877,10 +894,7 @@ export async function refreshDecisions(): Promise<void> {
       const before = new Map(storeState.items.map((i) => [i.id, i]));
       setStore({ items, loaded: true, everOk: true, updatedAt: Date.now(), loading: false, error: null, demoFallback: false });
       // H1: a draft whose ask left the feed is never dropped silently (typed text stays, with a notice).
-      pruneDecisionDrafts(new Set(items.map((i) => i.id)), (id, d) => {
-        const it = before.get(id);
-        return { ask: it?.ask ?? id, answer: it ? formatGoneChoiceSummary(it, d.choice === "dismiss" ? { choice: "dismiss" } : d) : draftTypedText(d) || d.choice };
-      });
+      pruneDecisionDrafts(new Set(items.map((i) => i.id)), (id, d) => describeGoneDraft(id, d, before));
     } catch (e) {
       if (myEpoch !== feedEpoch) return;
       if (DEMO) demoFallback();
@@ -3283,6 +3297,9 @@ export function BoringDecisionDesk({
     }
     endUndoWindow(ids);
     heldRef.current = ids;
+    const itemsById = new Map<string, DecisionItem>(seenDecisionItems);
+    for (const i of store.items) itemsById.set(i.id, i);
+    for (const i of storeState.items) itemsById.set(i.id, i);
     // L1: from here on the locks are held, so everything (state updates included) sits inside the try and its finally
     // releases them and `sending`, whatever throws.
     try {
@@ -3291,7 +3308,6 @@ export function BoringDecisionDesk({
       setBanner(null);
       setBannerOpen(false);
       setLastSent(null); // a send that errors must never expose the previous batch's details
-      const itemsById = new Map(store.items.map((i) => [i.id, i]));
       const payloadById = new Map(toSend.map((b) => [b.id, b]));
       const res = await sendAnswersInChunks(toSend, (chunk) => dispatchAnswerBatch(chunk, noteToSend), (sent, total) => setProgress({ sent, total }));
       if (res.error && res.results.length === 0) {
@@ -3401,6 +3417,10 @@ export function BoringDecisionDesk({
       heldRef.current = [];
       setSending(false);
       setProgress(null);
+      // Drafts left behind after a failed/unconfirmed send whose ask already left the feed are pruned right away instead of waiting for the next 15s poll.
+      if (storeState.everOk && !storeState.error && ids.some((id) => id in getDecisionDrafts().drafts)) {
+        pruneDecisionDrafts(new Set(storeState.items.map((i) => i.id)), (id, d) => describeGoneDraft(id, d, itemsById));
+      }
     }
   };
 

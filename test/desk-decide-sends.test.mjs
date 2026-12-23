@@ -13,6 +13,7 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 const reactUrl = import.meta.resolve("react");
 const stub = (name, body) => writeFileSync(join(dir, name), `import React from ${JSON.stringify(reactUrl)};\n${body}\n`);
 
+const hs = (globalThis.__hs = { slots: [], i: 0 });
 globalThis.window = {
   addEventListener() {},
   removeEventListener() {},
@@ -25,13 +26,33 @@ globalThis.window = {
 writeFileSync(
   join(dir, "react-hooks.mjs"),
   `export * from ${JSON.stringify(reactUrl)};
-export const useRef = (init) => ({ current: init });
+export const useRef = (init) => { const h = globalThis.__hs; const k = h.i++; if (!h.slots[k]) h.slots[k] = { current: init }; return h.slots[k]; };
 export const useMemo = (fn) => fn();
 export const useCallback = (fn) => fn;
 export const useId = () => "test-id";
-export const useSyncExternalStore = (_sub, get) => get();
-export const useEffect = () => {};
-export const useState = (init) => [typeof init === "function" ? init() : init, () => {}];`,
+export const useSyncExternalStore = (sub, get) => {
+  const h = globalThis.__hs;
+  const k = h.i++;
+  if (!h.slots[k]) h.slots[k] = { sub };
+  return get();
+};
+export const useEffect = (fn, deps) => {
+  const h = globalThis.__hs;
+  const k = h.i++;
+  const prev = h.slots[k];
+  const same = prev && deps && prev.deps && deps.length === prev.deps.length && deps.every((d, j) => Object.is(d, prev.deps[j]));
+  if (same) return;
+  if (prev && typeof prev.cleanup === "function") prev.cleanup();
+  const cleanup = fn();
+  h.slots[k] = { deps, cleanup };
+};
+export const useLayoutEffect = useEffect;
+export const useState = (init) => {
+  const h = globalThis.__hs;
+  const k = h.i++;
+  if (!(k in h.slots)) h.slots[k] = typeof init === "function" ? init() : init;
+  return [h.slots[k], (v) => { h.slots[k] = typeof v === "function" ? v(h.slots[k]) : v; }];
+};`,
 );
 
 stub("ContextChip.mjs", "export const ContextChip = () => null;");
@@ -206,6 +227,151 @@ test("C (idea-3559): requestOverrideGrant HTTP 409 already answered closes the a
     assert.equal(r.ok, false);
     assert.equal(M.__getStoreItemsForTest().length, 0, "409 already answered on grant-override must close the ask");
     assert.equal(M.getDecisionDrafts().drafts[item.id], undefined, "409 already answered on grant-override must clear its draft");
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+// ---- Minimal hook mount helpers for BoringDecisionDesk ----
+function walk(node, pred, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) { for (const c of node) walk(c, pred, out); return out; }
+  if (pred(node)) out.push(node);
+  if (node.props?.children) walk(node.props.children, pred, out);
+  return out;
+}
+const byId = (tree, id) => walk(tree, (n) => n.props?.["data-testid"] === id)[0];
+const textOf = (n) => (n == null || typeof n === "boolean" ? "" : typeof n === "object" ? (Array.isArray(n) ? n.map(textOf).join("") : textOf(n.props?.children)) : String(n));
+const squad = (id, name = id) => ({ team: { id, name, color: "#8b5cf6", lanes: [] }, lanes: [], members: [], zones: [] });
+
+function mountDesk(props) {
+  const slots = [];
+  const run = (fn) => {
+    const prev = globalThis.__hs;
+    globalThis.__hs = { slots, i: 0 };
+    try { return fn(); } finally { globalThis.__hs = prev; }
+  };
+  const render = () => run(() => M.BoringDecisionDesk(props));
+  render();
+  return {
+    render,
+    unmount: () => { for (const s of slots) if (s && typeof s.cleanup === "function") { s.cleanup(); s.cleanup = undefined; } },
+  };
+}
+
+test("D (idea-3541): ask leaving the feed during the undo window keeps its wording when pruned later", async () => {
+  const prevFetch = globalThis.fetch;
+  try {
+    M.resetDecisionStoreForTest();
+    const item = makeItem("ny-gone-undo", "Deploy widget v2?");
+    let open = [item];
+    globalThis.fetch = async (url) => {
+      if (String(url) === "/__vibesquad/decisions") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, items: open }) };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    await M.refreshDecisions();
+    M.updateDecisionDrafts(() => ({ [item.id]: { choice: "reply", text: "go ahead" } }));
+    assert.equal(M.lockDecisionAsks([item.id], { undo: true }), true);
+
+    // Ask leaves the feed while locked (during the undo window).
+    open = [];
+    await M.refreshDecisions();
+    assert.equal(M.getAnswerNotices().length, 0, "still locked, not pruned yet");
+
+    // Lock ends and the next refresh runs.
+    M.unlockDecisionAsks([item.id]);
+    await M.refreshDecisions();
+    const notices = M.getAnswerNotices();
+    assert.equal(notices.length, 1, "gone notice must appear");
+    assert.match(notices[0].text, /Deploy widget v2\?/, `expected ask wording, got: ${notices[0].text}`);
+    assert.doesNotMatch(notices[0].text, /ny-gone-undo/, `must not show raw id, got: ${notices[0].text}`);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("D (idea-3541): failed send whose ask left the feed emits the gone notice immediately with ask words", async (t) => {
+  const prevFetch = globalThis.fetch;
+  try {
+    M.resetDecisionStoreForTest();
+    const item = makeItem("ny-gone-fail", "Ship billing migration?");
+    let open = [item];
+    globalThis.fetch = async (url) => {
+      if (String(url) === "/__vibesquad/decisions") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, items: open }) };
+      }
+      if (String(url) === "/__vibesquad/decisions/answer") {
+        // Ask leaves the feed concurrently with the failed send.
+        open = [];
+        return { ok: true, status: 200, json: async () => ({ ok: false, results: [{ id: item.id, choice: "reply", status: "failed", error: "delivery failed" }] }) };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    await M.refreshDecisions();
+    M.updateDecisionDrafts(() => ({ [item.id]: { choice: "reply", text: "yes migrate" } }));
+    const views = [squad("vibesquad", "VibeSquad")];
+    const d = mountDesk({
+      views,
+      now: Date.now(),
+      scope: { overrides: {}, updateOverrides: () => {}, pills: { all: [], active: [], onHold: [] }, visibleItems: [item], waitingProposals: 0, totalProposals: 0, proposalCounts: {} },
+      undoMs: 10_000,
+    });
+    t.after(() => { d.unmount(); M.resetDecisionStoreForTest(); });
+
+    byId(d.render(), "boring-decision-send-btn").props.onClick();
+    await byId(d.render(), "boring-decision-send-now-btn").props.onClick();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Do NOT trigger a second 15s refreshDecisions() poll: the notice must already be there!
+    const notices = M.getAnswerNotices();
+    assert.ok(notices.some((n) => n.id === `gone:${item.id}`), `expected immediate gone notice after failed send, got: ${JSON.stringify(notices)}`);
+    const gone = notices.find((n) => n.id === `gone:${item.id}`);
+    assert.match(gone.text, /Ship billing migration\?/, `expected ask wording, got: ${gone.text}`);
+    assert.doesNotMatch(gone.text, /ny-gone-fail/, `must not show raw id, got: ${gone.text}`);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("D (idea-3541): already-answered response after ask left the feed during undo keeps ask wording", async (t) => {
+  const prevFetch = globalThis.fetch;
+  try {
+    M.resetDecisionStoreForTest();
+    const item = makeItem("ny-gone-already", "Rotate API token?");
+    let open = [item];
+    globalThis.fetch = async (url) => {
+      if (String(url) === "/__vibesquad/decisions") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, items: open }) };
+      }
+      if (String(url) === "/__vibesquad/decisions/answer") {
+        return { ok: true, status: 200, json: async () => ({ ok: false, results: [{ id: item.id, choice: "reply", status: "rejected", already: true, error: "already answered" }] }) };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    await M.refreshDecisions();
+    M.updateDecisionDrafts(() => ({ [item.id]: { choice: "reply", text: "yes rotate" } }));
+    const views = [squad("vibesquad", "VibeSquad")];
+    const d = mountDesk({
+      views,
+      now: Date.now(),
+      scope: { overrides: {}, updateOverrides: () => {}, pills: { all: [], active: [], onHold: [] }, visibleItems: [item], waitingProposals: 0, totalProposals: 0, proposalCounts: {} },
+      undoMs: 10_000,
+    });
+    t.after(() => { d.unmount(); M.resetDecisionStoreForTest(); });
+
+    byId(d.render(), "boring-decision-send-btn").props.onClick();
+    // Ask disappears from the feed while the undo countdown is active.
+    open = [];
+    await M.refreshDecisions();
+    const sendNow = byId(d.render(), "boring-decision-send-now-btn").props.onClick;
+    sendNow();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const bannerText = textOf(byId(d.render(), "boring-decision-banner"));
+    assert.match(bannerText, /Rotate API token\?/, `expected ask wording in banner, got: ${bannerText}`);
+    assert.doesNotMatch(bannerText, /ny-gone-already/, `must not show raw id in banner, got: ${bannerText}`);
   } finally {
     globalThis.fetch = prevFetch;
   }
