@@ -73,10 +73,10 @@ export function HandoffModal({ view, lead, initialProfileName, draft, pickProvid
 
   const packetPath = packet?.path ?? packetPathFor(team.id, laneId);
   const defaultPrompt = plan.promptFor(packetPath);
-  // One Chat fold F9 (idea-3240, flag vs.onechat.fold.f9, default ON): with One Chat on screen the first prompt is typed there as
+  // One Chat fold F9 (idea-3240, flag vs.onechat.fold.f9, default ON; also needs f0): with One Chat on screen the first prompt is typed there as
   // `/spawn lead <prompt>` (it arrives as `draft.text`), so the modal keeps only the provider/model choice. The phone provider
   // picker and any screen without One Chat keep the textbox; flag off = base.
-  const promptInOneChat = oneChatFoldOn("f9") && !pickProvider && typeof document !== "undefined" && !!document.getElementById("shell-v2-overlord-chat");
+  const promptInOneChat = oneChatFoldOn("f0") && oneChatFoldOn("f9") && !pickProvider && typeof document !== "undefined" && !!document.getElementById("shell-v2-overlord-chat");
   // Folded: the hidden box must not leak a stale draft (left from flag-off) into the first prompt; the draft itself is kept (flag-off undo).
   const prompt = promptInOneChat ? defaultPrompt : promptDraft || defaultPrompt;
 

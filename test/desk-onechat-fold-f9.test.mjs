@@ -22,14 +22,15 @@ const project = (id, name, lane, laneName) => ({ id, name, color: "#2d7562", pat
 const teams = { teams: [project("garden", "Garden", "catalog", "Seed Catalog"), project("orchard", "Orchard", "pears", "Pear Trees")] };
 
 
-async function open({ openPage, baseUrl }, { fold, theme = "dark", width = 1920, spawns, stale = true } = {}) {
+async function open({ openPage, baseUrl }, { fold, f0, theme = "dark", width = 1920, spawns, stale = true } = {}) {
   const { page, context } = await openPage({
     url: `${baseUrl}/?team=garden&agent=rn-catalog-lead`,
     defaultTimeout: 10_000,
     contextOptions: { viewport: { width, height: 900 } },
     initScript: `localStorage.setItem("vs.vibePicked", "1"); ${stale ? `localStorage.setItem("vs.draft:handoff:rn-catalog-lead:prompt", "STALE-DRAFT-FROM-FLAG-OFF");` : ""} localStorage.setItem("vs.shell", "v2");
       localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": ${JSON.stringify(theme)} }));
-      ${fold === undefined ? "" : `localStorage.setItem("vs.onechat.fold.f9", ${JSON.stringify(fold)});`}`,
+      ${fold === undefined ? "" : `localStorage.setItem("vs.onechat.fold.f9", ${JSON.stringify(fold)});`}
+      ${f0 === undefined ? "" : `localStorage.setItem("vs.onechat.fold.f0", ${JSON.stringify(f0)});`}`,
     routes: async (ctx) => {
       await ctx.route("**/api/teams", (route) => route.fulfill({ json: teams }));
       await ctx.route("**/__vibesquad/**", (route) => {
@@ -92,6 +93,14 @@ run("fold OFF: the Initial prompt box is back and holds the default first prompt
   const box = page.locator("textarea").last();
   await page.getByText("Initial prompt", { exact: true }).waitFor();
   assert.match(await box.inputValue(), /You are the successor lead/);
+  assert.equal(await page.getByTestId("handoff-prompt-in-onechat").count(), 0);
+  await context.close();
+});
+
+run("f0 OFF: /spawn lead is disabled in One Chat, so the Initial prompt box stays", async (session) => {
+  const { page, context } = await open(session, { f0: "0", stale: false });
+  assert.ok(await page.locator("#shell-v2-overlord-chat").count(), "One Chat is on screen");
+  await page.getByText("Initial prompt", { exact: true }).waitFor();
   assert.equal(await page.getByTestId("handoff-prompt-in-onechat").count(), 0);
   await context.close();
 });
