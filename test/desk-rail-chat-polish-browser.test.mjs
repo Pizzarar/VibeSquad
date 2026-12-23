@@ -134,18 +134,51 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
       assert.ok(m.h <= 28, `Follow output is ${m.h}px tall`);
     });
 
-    await t.test("3 & 4: jumping to Decide shows non-blank option buttons with original indices and lean highlight", async () => {
+    await t.test("3 & 4: jumping to Decide hides blank options, preserves ORIGINAL POSTed answer indices, and highlights lean", async () => {
       await timeline.evaluate(el => { el.scrollTop = 0; });
       const card = chat.getByTestId("decision-card-inline").first();
       const askId = await card.getAttribute("data-ask-id");
-      await card.getByTestId(`decision-jump-${askId}`).click();
+      const jumpBtn = card.getByTestId(`decision-jump-${askId}`);
+      await jumpBtn.focus();
+      await page.keyboard.press("Enter");
       await page.getByTestId("boring-decision-desk").waitFor();
       await page.locator(`[data-ask-id="${askId}"][data-targeted="true"]`).waitFor();
       const deskCard = page.getByTestId("boring-decision-card-ny-w4a");
       await deskCard.waitFor();
-      assert.ok(await deskCard.locator(".boring-decision-choice").count() >= 3, "Decide renders options");
       const letterCard = page.getByTestId("boring-decision-card-ny-w4b");
       await letterCard.waitFor();
+
+      // No blank option buttons are rendered for the empty "" entry at index 1.
+      for (const [name, c] of [["ny-w4a", deskCard], ["ny-w4b", letterCard]]) {
+        const texts = (await c.locator(".boring-decision-choice").allTextContents()).map(t => t.trim());
+        assert.ok(texts.length >= 3, `${name}: renders non-blank options`);
+        assert.ok(texts.every(Boolean), `${name}: no blank option button rendered: ${JSON.stringify(texts)}`);
+      }
+
+      // Clicking an option on Decide and sending POSTs its ORIGINAL index ("alt:0", "alt:2", "alt:3") despite the hidden blank alt at index 1.
+      const clickAndPost = async (c, label) => {
+        answers.length = 0;
+        const btn = c.locator(".boring-decision-choice").filter({ hasText: label }).first();
+        await btn.click();
+        await page.getByTestId("boring-decision-send-btn").click();
+        await page.getByTestId("boring-decision-send-now-btn").click();
+        await page.waitForFunction(() => true);
+        for (let i = 0; i < 40 && !answers.length; i++) await page.waitForTimeout(50);
+        assert.equal(answers.length, 1, `one answer posted for ${label}`);
+        const payload = JSON.stringify(answers[0]);
+        // Unstage the option (mock returned 500 to keep the row) before testing the next option.
+        if (await btn.getAttribute("aria-pressed") === "true") await btn.click();
+        return payload;
+      };
+      // fixture alts: [0 long override, 1 blank, 2 Re-slice, 3 Hold, 4 longToken]
+      assert.match(await clickAndPost(deskCard, "Re-slice s0 into smaller reviewable pieces and re-run the whole suite"), /"alt:2"/);
+      assert.match(await clickAndPost(deskCard, "Hold"), /"alt:3"/);
+      assert.match(await clickAndPost(deskCard, longAlt), /"alt:0"/);
+      // lettered lean "C" -> original index 3, not the filtered index 2
+      assert.match(await clickAndPost(letterCard, "A: Ship it now"), /"alt:0"/);
+      assert.match(await clickAndPost(letterCard, "B: Wait a day"), /"alt:2"/);
+      assert.match(await clickAndPost(letterCard, "C: Cancel the release"), /"alt:3"/);
+
       const lean = await letterCard.locator(".boring-decision-choice.is-lean").allTextContents();
       assert.match(lean.join(" "), /C: Cancel the release/);
       const textLean = await deskCard.locator(".boring-decision-choice.is-lean").allTextContents();

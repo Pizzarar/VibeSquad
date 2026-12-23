@@ -140,29 +140,24 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await page.getByTestId("tl-proposal-chip-prop-a300000c").count(), 0, "negated prose gets no chip");
       await page.screenshot({ path: join(shots, `chat-1920x1080-${theme}.png`), animations: "disabled" });
 
-      // 3. A vs:decision "Apply prop-x" option shows the real card under the options.
-      // Sticky decisions (5066a6fd): the unanswered decision docks as the pin above the chat; only its Apply card stays in the transcript, in a decision-apply-slot.
+      // 3. A vs:decision "Apply prop-x" option still shows the real Apply card in the transcript's decision-apply-slot;
+      // One Decide: the docked pin is a jump row with no inline answer buttons.
       const dc = page.locator('[data-testid="decision-card-pin"]').filter({ hasText: `${DEC} is waiting on you` });
       const slot = page.locator(`[data-testid="decision-apply-slot"][data-proposal-id="${DEC}"]`);
       await dc.waitFor();
       await slot.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC}"]`).waitFor();
       assert.equal(await slot.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC}"]`).count(), 1, "card sits in the decision's Apply slot");
       assert.equal(await page.getByTestId(`tl-proposal-chip-${DEC}`).count(), 0, "no duplicate chip beside the decision card");
+      assert.equal(await dc.getByTestId("decision-do").count(), 0, "no inline decision-do outside Decide");
+      assert.equal(await dc.getByTestId("decision-more").count(), 0, "no inline decision-more outside Decide");
 
-      // 3b. Tapping the Apply option keeps the decision and its card mounted (no reply, no dismissal), and the card still works.
+      // 3b. The real Apply card keeps its spacing, is uncovered, and keeps the accent fill across pointer/focus states.
       const sent = [];
       page.on("request", r => { if (/\/(api|__vibesquad)\/.*send/i.test(r.url())) sent.push(r.url()); });
-      await dc.getByTestId("decision-more").click();
-      await dc.getByRole("button", { name: `Apply ${DEC}` }).click();
-      await page.waitForTimeout(400);
-      assert.equal(await dc.count(), 1, "decision stays after tapping Apply");
-      assert.equal(await slot.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC}"]`).count(), 1, "card stays mounted");
-      assert.equal(sent.length, 0, `tapping Apply sends nothing: ${sent}`);
       await slot.getByTestId("proposal-apply-btn").waitFor();
-      // UX R6 M1: the tap focuses the real Apply, nothing overlaps it, and it keeps the accent fill.
       assert.equal(await card(DEC).evaluate(el => getComputedStyle(el).marginTop), "8px");
       const realApply = slot.getByTestId("proposal-apply-btn");
-      assert.equal(await realApply.evaluate(el => document.activeElement === el), true, "Apply option focuses the real Apply button");
+      await realApply.scrollIntoViewIfNeeded();
       assert.equal(await realApply.evaluate(el => { const r = el.getBoundingClientRect(); const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return el === hit || el.contains(hit); }), true, "nothing overlaps the real Apply");
       const accentFill = await realApply.evaluate(el => {
         const probe = document.createElement("span");
@@ -191,20 +186,10 @@ for (const theme of ["dark", "light"]) {
       } finally {
         await styles.detach();
       }
-      // 3c. Rework 4 m2: "Not now" hides the card; the Apply option brings it back and focuses Apply only once the reloaded card has buttons.
+      // 3c. "Not now" hides the Apply slot without sending a chat reply.
       await slot.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC}"]`).getByTestId("proposal-apply-notnow").click();
       await slot.waitFor({ state: "detached" });
-      slow.add(DEC);
-      await dc.getByTestId("decision-more").click(); // the pin closes its options after an Apply tap
-      await dc.getByRole("button", { name: `Apply ${DEC}` }).click();
-      await slot.locator(`[data-testid="proposal-apply-card"][aria-busy="true"]`).waitFor();
-      assert.equal(await focusedApply(), null, "nothing to focus while the card is loading");
-      await realApply.waitFor();
-      await page.waitForFunction(id => document.activeElement?.getAttribute("data-testid") === "proposal-apply-btn" && !!document.activeElement.closest(`[data-testid="decision-apply-slot"][data-proposal-id="${id}"]`), DEC);
-      slow.delete(DEC);
-      assert.equal(await realApply.evaluate(el => document.activeElement === el), true, "Apply is focused once the reloaded card has buttons");
-      assert.equal(await dc.getByTestId("decision-apply-missing").count(), 0, "a card that is loading is not reported as missing");
-      assert.equal(sent.length, 0, `Not now and the Apply option send nothing: ${sent}`);
+      assert.equal(sent.length, 0, `Not now sends nothing: ${sent}`);
       // UX R6 M2: the negated option's id gets no chip.
       assert.equal(await page.getByTestId(`tl-proposal-chip-${NEG}`).count(), 0, "no chip for a negated option");
       // m3: a negated option shows no card.
@@ -249,7 +234,7 @@ for (const theme of ["dark", "light"]) {
         await page.setViewportSize({ width: 320, height: 800 });
         await page.waitForFunction(() => innerWidth === 320 && document.documentElement.clientWidth <= 320);
         await page.screenshot({ path: join(shots, `chat-320x800-${theme}.png`), animations: "disabled" });
-        const narrow = await card(DEC).evaluate(el => ({ card: el.scrollWidth <= el.clientWidth + 1, page: document.documentElement.scrollWidth <= window.innerWidth }));
+        const narrow = await card(DEC2).evaluate(el => ({ card: el.scrollWidth <= el.clientWidth + 1, page: document.documentElement.scrollWidth <= window.innerWidth }));
         assert.deepEqual(narrow, { card: true, page: true }, "decision Apply card does not overflow at 320px");
       }
       // 7. Rework 3. Every tap below must leave the timeline standing: React #300 is caught by TimelineErrorBoundary, so no pageerror fires.
@@ -259,44 +244,14 @@ for (const theme of ["dark", "light"]) {
       const dc2 = page.locator('[data-testid="decision-card-pin"]').filter({ hasText: "Second fixture choice" });
       const slot2 = page.locator(`[data-testid="decision-apply-slot"][data-proposal-id="${DEC2}"]`);
       await slot2.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${DEC2}"]`).getByTestId("proposal-apply-btn").waitFor();
+      assert.equal(await dc2.getByTestId("decision-more").count(), 0, "no inline decision-more on second decision");
       // 7a. M1: a curly "Don\u2019t apply" option gets no card and no chip.
       assert.equal(await card(CURLY).count(), 0, "no Apply card for a curly-negated option");
       assert.equal(await page.getByTestId(`tl-proposal-chip-${CURLY}`).count(), 0, "no chip for a curly-negated option");
-      // 7b. An Apply option for a chip-only proposal opens it and focuses its real Apply.
-      sent.length = 0;
-      await dc2.getByTestId("decision-more").click();
-      await page.evaluate(() => document.activeElement?.blur?.());
-      await dc2.getByRole("button", { name: `Apply ${OTHER} instead` }).click();
-      await card(OTHER).getByTestId("proposal-apply-btn").waitFor();
-      assert.equal(await focusedApply(), OTHER, "the option opens and focuses the chip-only proposal");
-      assert.equal(await dc2.getByTestId("decision-apply-missing").count(), 0);
-      assert.equal(await dc2.count(), 1, "decision stays after opening the chip");
-      assert.equal(sent.length, 0, `chip-only Apply option sends nothing: ${sent}`);
-      assert.equal(authorizations.filter(a => [DEC2, OTHER, DEC].includes(a.proposalId)).length, 0, "nothing authorized by option taps");
-      // The matching option focuses this card's own Apply, not the first slot on the page (DEC sits above it).
-      await dc2.getByTestId("decision-more").click(); // the pin closes its options after an Apply tap
-      await dc2.getByRole("button", { name: `Apply ${DEC2}`, exact: true }).click();
-      await page.waitForFunction(id => document.activeElement?.closest?.('[data-testid="proposal-apply-card"]')?.getAttribute("data-proposal-id") === id, DEC2);
-      assert.equal(await focusedApply(), DEC2, "matching option focuses its own proposal's Apply");
-      assert.equal(await dc2.getByTestId("decision-apply-missing").count(), 0, "the no-card note clears on a tap that finds its card");
-      assert.equal(await boundary.count(), 0, "no error boundary after Apply option taps");
-      // 7c. C1: an alternative (non-Apply) option answers the decision: the card goes, the timeline stays.
-      await dc2.getByTestId("decision-more").click();
-      await dc2.getByRole("button", { name: /apply prop-a3000009 yet/ }).click();
-      await dc2.waitFor({ state: "detached" });
-      assert.equal(await boundary.count(), 0, "no error boundary after an alternative option");
-      // 7d. C1: the main option does the same.
-      await dc.getByTestId("decision-do").click();
-      await dc.waitFor({ state: "detached" });
-      await page.waitForTimeout(300);
-      assert.equal(await boundary.count(), 0, "no error boundary after decision-do");
-      assert.equal(await card(DEC).count(), 0, "the answered decision's Apply card is gone with it");
-      // 7e. C1: an answer-kind card collapses to its question text when dismissed.
+      // 7e. Answer-kind pin on phone: truncates to one line, tap expands, second tap folds; no Dismiss button outside Decide.
       const question = "Which fixture colour do you want?";
-      // Sticky mode (5066a6fd): the dismissed question stays in the transcript as decision-card-history, so only the docked pin is expected to go.
       const qc = page.locator('[data-testid="decision-card-pin"]').filter({ hasText: question });
       await qc.first().waitFor();
-      // Phones cut the question to one line; a tap shows all of it, another folds it. The ✕ is still called Dismiss.
       await page.setViewportSize({ width: 320, height: 844 });
       const summary = qc.first().getByTestId("decision-summary");
       const cut = () => summary.evaluate(el => el.scrollWidth > el.clientWidth);
@@ -307,16 +262,12 @@ for (const theme of ["dark", "light"]) {
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the full question does not widen the page");
       await summary.click();
       assert.equal(await cut(), true, "a second tap folds it");
-      assert.equal(await qc.first().getByRole("button", { name: "Dismiss", exact: true }).count(), 1);
+      assert.equal(await qc.first().getByRole("button", { name: "Dismiss", exact: true }).count(), 0, "no Dismiss button outside Decide");
       await page.setViewportSize({ width: 1920, height: 1080 });
-      await qc.first().getByRole("button", { name: "Dismiss" }).click();
-      await qc.first().waitFor({ state: "detached" });
-      assert.equal(await qc.count(), 0, "answer card is gone after Dismiss");
-      assert.ok(await page.locator(".dc-question-source").filter({ hasText: question }).count() >= 1, "the question text stays in the timeline");
-      assert.equal(await boundary.count(), 0, "no error boundary after dismissing an answer card");
+      assert.equal(await boundary.count(), 0, "no error boundary after step 7");
 
       // 8. Rework 4 M1: a vs:decision Apply option and a vs:promise fence for the SAME proposal in one message.
-      // The fence holds the only card, so the decision has no slot; the option must still reach the fence's card.
+      // The fence holds the only card, so the decision has no slot.
       const both = page.locator('[data-testid="decision-card-pin"]').filter({ hasText: "Fence and decision fixture" });
       await both.waitFor();
       await card(BOTH).getByTestId("proposal-apply-btn").waitFor();
@@ -324,36 +275,15 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await page.locator(`[data-testid="tl-promise-block"] [data-proposal-id="${BOTH}"]`).count(), 1, "the fence block holds it");
       assert.equal(await both.getByTestId("decision-apply-slot").count(), 0, "the decision holds no slot while the fence has the card");
       assert.equal(await page.getByTestId(`tl-proposal-chip-${BOTH}`).count(), 0, "no chip beside the fence card");
-      sent.length = 0;
-      await both.getByTestId("decision-more").click();
-      await page.evaluate(() => document.activeElement?.blur?.());
-      await both.getByRole("button", { name: `Apply ${BOTH}`, exact: true }).click();
-      await page.waitForFunction(id => document.activeElement?.closest?.('[data-testid="proposal-apply-card"]')?.getAttribute("data-proposal-id") === id, BOTH);
-      assert.equal(await focusedApply(), BOTH, "the decision option focuses the fence's Apply card");
-      assert.equal(await focusedTestId(), "proposal-apply-btn", "focus is on the real Apply button");
       const fenceApply = card(BOTH).getByTestId("proposal-apply-btn");
+      await fenceApply.scrollIntoViewIfNeeded();
       assert.equal(await fenceApply.evaluate(el => { const r = el.getBoundingClientRect(); const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return el === hit || el.contains(hit); }), true, "the fence's Apply is on screen and not covered");
-      assert.equal(await both.getByTestId("decision-apply-missing").count(), 0);
-      // The focused control is the real one: Enter opens the 8s window, Undo sends nothing.
+      await fenceApply.focus();
       await page.keyboard.press("Enter");
       await card(BOTH).getByTestId("proposal-apply-wait").waitFor();
       await card(BOTH).getByTestId("proposal-apply-undo").click();
       await card(BOTH).getByTestId("proposal-apply-btn").waitFor();
-      await card(BOTH).getByTestId("proposal-apply-notnow").click();
-      await card(BOTH).waitFor({ state: "detached" });
-      await both.getByTestId("decision-more").click(); // the pin closes its options after an Apply tap
-      await both.getByRole("button", { name: `Apply ${BOTH}`, exact: true }).click();
-      await fenceApply.waitFor();
-      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "proposal-apply-btn");
-      assert.equal(await focusedApply(), BOTH, "the dismissed fence remounts and takes focus");
-      assert.equal(await page.getByTestId(`tl-proposal-chip-${BOTH}`).count(), 0);
-      // 8b. An un-negated "Skip review and apply prop-x" is an Apply option (m3): it sends nothing, and with no card on the page it says so.
-      await both.getByTestId("decision-more").click(); // the pin closes its options after an Apply tap
-      await both.getByRole("button", { name: `Skip review and apply ${NOCARD}` }).click();
-      await both.getByTestId("decision-apply-missing").waitFor();
-      assert.match(await both.getByTestId("decision-apply-missing").innerText(), new RegExp(`No Apply card for ${NOCARD}`), "no card on the page: visible note, not a dead tap");
-      assert.equal(await both.count(), 1, "the decision stays");
-      // 8c. The pinned copy above the chat has no slot of its own either: same fallback, same note.
+      // 8c. The pinned copy sits in flow with Plan / Tasks and leaves the transcript a readable height.
       const pin = page.locator('[data-testid="decision-card-pin"]').filter({ hasText: "Fence and decision fixture" });
       assert.equal(await pin.count(), 1, "the newest decision is pinned above the chat");
       const cdp = await page.context().newCDPSession(page);
@@ -368,26 +298,14 @@ for (const theme of ["dark", "light"]) {
           const drawer = pinCard.closest(".drawer");
           const box = selector => drawer.querySelector(selector).getBoundingClientRect();
           const [stack, todo, transcript, composer] = [".decision-sticky-stack", ".tl-pinned-todo", ".timeline", ".composer"].map(box);
-          return { transcript: transcript.height, floor: Math.min(240, drawer.clientHeight * 0.4), pin: pinCard.querySelector(".dc-actions").getBoundingClientRect().bottom - pinCard.getBoundingClientRect().top, todo: todo.height,
+          return { transcript: transcript.height, floor: Math.min(240, drawer.clientHeight * 0.4), pin: pinCard.getBoundingClientRect().height, todo: todo.height,
             inFlow: stack.bottom <= todo.top + 1 && todo.bottom <= transcript.top + 1 && transcript.bottom <= composer.top + 1 };
         });
         const size = `${viewport.width}×${viewport.height}`;
         const rest = await layout();
         assert.ok(rest.transcript >= rest.floor - 1, `transcript keeps its floor at ${size}: ${JSON.stringify(rest)}`);
-        assert.ok(rest.pin <= 45 && rest.todo <= 32, `pins fold to one line at ${size}: ${JSON.stringify(rest)}`);
+        assert.ok(rest.pin <= 52 && rest.todo <= 32, `pins fold to one line at ${size}: ${JSON.stringify(rest)}`);
         assert.equal(rest.inFlow, true, `nothing overlays the transcript at ${size}: ${JSON.stringify(rest)}`);
-        await pin.getByTestId("decision-more").click();
-        const opened = await layout();
-        assert.ok(opened.inFlow && opened.transcript >= 119, `an open decision leaves 120px at ${size}: ${JSON.stringify(opened)}`);
-        await pin.getByRole("button", { name: `Apply ${BOTH}`, exact: true }).click();
-        assert.equal(await focusedApply(), BOTH, "the pin's option focuses the fence's Apply card");
-        assert.equal(await focusedTestId(), "proposal-apply-btn");
-        assert.equal(await pin.getByTestId("decision-more").getAttribute("aria-expanded"), "false");
-        assert.equal(await fenceApply.evaluate(el => {
-          const bounds = el.getBoundingClientRect();
-          const hit = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
-          return el.contains(hit);
-        }), true, `pin tap leaves Apply clickable at ${viewport.width}×${viewport.height}`);
       }
       await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 0, bottom: 0 } });
       await cdp.detach();
@@ -404,12 +322,8 @@ for (const theme of ["dark", "light"]) {
         return cap;
       };
       assert.deepEqual(await todoCap(page.locator(".drawer:has(> .decision-sticky-stack)")), { docked: true, maxHeight: "240px", overflowY: "auto" });
-      await pin.getByTestId("decision-more").click();
-      await pin.getByRole("button", { name: `Skip review and apply ${NOCARD}` }).click();
-      await pin.getByTestId("decision-apply-missing").waitFor();
-      assert.match(await pin.getByTestId("decision-apply-missing").innerText(), new RegExp(`No Apply card for ${NOCARD}`), "the pin says so too");
-      assert.equal(sent.length, 0, `Apply options send nothing: ${sent}`);
-      assert.equal(authorizations.filter(a => [BOTH, NOCARD].includes(a.proposalId)).length, 0, "option taps and Undo authorize nothing");
+      assert.equal(sent.length, 0, `no chat reply sent: ${sent}`);
+      assert.equal(authorizations.filter(a => [BOTH, NOCARD].includes(a.proposalId)).length, 0, "Undo authorizes nothing");
       assert.equal(await boundary.count(), 0, "no error boundary after step 8");
       assert.deepEqual(pageErrors, [], `no pageerror: ${pageErrors}`);
       assert.equal(await page.getByTestId("tl-promise-block").count(), 3, "the messages still render");
@@ -433,6 +347,17 @@ for (const theme of ["dark", "light"]) {
       for (const drawer of [left, right]) {
         assert.deepEqual(await todoCap(drawer), { docked: false, maxHeight: "none", overflowY: "visible" }, "no docked decisions, no cap");
       }
+
+      // One Decide: clicking a decision pin's jump row opens Decide at that ask.
+      await split.click();
+      await right.waitFor({ state: "detached" });
+      await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs&a3fixture=1");
+      const jumpPin = page.locator('[data-testid="decision-card-pin"]').filter({ hasText: `${DEC} is waiting on you` });
+      await jumpPin.waitFor();
+      const jumpAskId = await jumpPin.getAttribute("data-ask-id");
+      await jumpPin.getByTestId(`decision-jump-${jumpAskId}`).click();
+      await page.getByTestId("boring-decision-desk").waitFor();
+      await page.locator(`[data-ask-id="${jumpAskId}"][data-targeted="true"]`).waitFor();
     });
   });
 }

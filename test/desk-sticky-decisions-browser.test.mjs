@@ -78,20 +78,19 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     const chat = page.getByRole("region", { name: "Overlord chat" });
     const needs = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" });
     const stack = chat.getByTestId("decision-sticky-stack");
-    const mirrors = needs.getByTestId("needs-you-chat-decision");
     const timeline = chat.locator(".timeline");
-    // Desktop (L1): the Overlord's decisions are folded rows in the rail's Needs you, not a docked stack over the transcript.
-    await mirrors.first().waitFor();
-    assert.equal(await stack.count(), 0);
-    assert.deepEqual((await mirrors.locator(".shell-v2-right-fold-text").allTextContents()).sort(), ["Newer choice", "Older choice"]);
-    assert.equal(await mirrors.count(), 2);
-    assert.equal(await needs.getByText(log.ask).count(), 0);
+    // One Decide: no Needs-you list in the right rail and no sticky stack over the desktop Overlord transcript.
+    await timeline.locator(".tl-assistant").first().waitFor();
+    assert.equal(await needs.count(), 0, "no Needs you region in right rail");
+    assert.equal(await stack.count(), 0, "no sticky stack in desktop Overlord chat");
     await timeline.evaluate(el => { el.scrollTop = 0; });
-    const rowsY = (await mirrors.first().boundingBox()).y;
+    const inlineCards = chat.getByTestId("decision-card-inline");
+    await inlineCards.first().waitFor();
+    assert.equal(await inlineCards.count(), 2, "two chat jump rows in transcript");
+    assert.equal(await chat.getByTestId("decision-do").count(), 0, "no inline decision-do in chat");
+    assert.equal(await chat.getByTestId("decision-more").count(), 0, "no inline decision-more in chat");
     const scrollTop = await timeline.evaluate(el => { el.scrollTop = el.scrollHeight; return el.scrollTop; });
     assert.ok(scrollTop > 0, "fixture has a scrollable transcript");
-    assert.equal((await mirrors.first().boundingBox()).y, rowsY, "the rows stay put while the transcript scrolls");
-    assert.ok(rowsY < (await timeline.boundingBox()).y);
 
     const badgeLayout = [];
     const safeAreaInsets = await page.context().newCDPSession(page);
@@ -135,94 +134,55 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     await insets.evaluate(el => el.remove());
     await page.setViewportSize({ width: 1920, height: 1080 });
-    await mirrors.first().waitFor();
-    assert.equal(await mirrors.count(), 2);
 
-    // A folded row opens in place to its card, and hiding the chat does not take the rows with it.
-    const olderRow = mirrors.filter({ hasText: "Older choice" });
-    const olderFold = olderRow.getByRole("button", { name: "Older choice" });
-    assert.equal(await olderFold.getAttribute("aria-expanded"), "false");
-    assert.equal(await olderRow.getByTestId("decision-card-pin").isVisible(), false);
-    await chat.getByRole("button", { name: "Minimize chat" }).click();
-    await olderFold.click();
-    assert.equal(await olderFold.getAttribute("aria-expanded"), "true");
-    await olderRow.getByTestId("decision-card-pin").waitFor();
-
-    // B6: the Direction tab is gone from the cockpit; the queue lives on as Needs you cards, and the Decision Desk
-    // stays reachable by URL (the rail has no scope switch).
+    // One Decide: no Direction tab; Decide button opens the One Decide page where all 3 asks live (duplicate log mirror deduped).
     assert.equal(await page.locator("#station-tab-direction").count(), 0, "no Direction tab in the cockpit strip");
-    assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0, "no Decide button in the cockpit header");
-    const railCount = async n => needs.locator(".shell-v2-right-count").getByText(String(n), { exact: true }).waitFor();
-    await railCount(3);
+    const headerDecide = page.getByTestId("shell-v2-decide-open");
+    await headerDecide.waitFor();
+    assert.match(await headerDecide.innerText(), /3/);
     const usagePanel = page.getByTestId("shell-v2-station-panel").and(page.getByRole("region", { name: "Usage", exact: true }));
     await usagePanel.waitFor();
-    assert.equal(await page.locator(".shell-v2-project-rail").getByRole("link", { name: /^Decide/ }).count(), 0, "no Decide link in the cockpit rail");
-    // The rail has no scope switch (one Needs you); the classic all-projects desk is reached by its own URL.
-    assert.equal(await needs.getByRole("button", { name: "All projects" }).count(), 0, "no All projects control in the rail");
-    assert.equal(await page.getByTestId("boring-decision-desk").count(), 0, "the cockpit stays the cockpit");
+    assert.equal(await page.getByTestId("boring-decision-desk").count(), 0, "the cockpit stays the cockpit until Decide is opened");
     const cockpitUrl = page.url();
-    await page.goto(new URL("?view=decisions", cockpitUrl).href);
+    await headerDecide.click();
     const panel = page.getByTestId("boring-decision-desk");
     await panel.waitFor();
     await panel.getByText(independent.ask, { exact: true }).waitFor();
     assert.equal(await panel.locator(".boring-decision-squad-label > span").first().innerText(), "Project");
-    // The rail's Needs you list is where a logged mirror of a chat decision must not double-show.
-    assert.equal(await needs.getByText(log.ask).count(), 0);
+    // The logged mirror of the chat decision is deduped on One Decide.
+    assert.equal(await panel.getByText(log.ask).count(), 0);
     assert.deepEqual({
       tile: Number(await page.getByRole("button", { name: /^Project, 3 need you/ }).locator(".shell-v2-rail-badge").innerText()),
-      needs: Number(await panel.getByTestId("boring-needs-you-count").innerText()),
       badgeLayout,
     }, {
       tile: 3,
-      needs: 3,
       badgeLayout: [{ aligned: true, fits: true }, { aligned: true, fits: true }],
     });
-    // Chat decisions are Needs you cards now, so the all-projects desk lists only logged choices (no queue cards).
-    assert.equal(await panel.getByTestId("decision-card-queue").count(), 0);
+    assert.match(await panel.getByTestId("one-decide-count").innerText(), /^3 asks need you$/);
 
     for (const width of [2560, 1024, 320, 390, 1920]) {
       await page.setViewportSize({ width, height: 1080 });
-      let active;
       if (width <= 390) {
-        // The phone has no Direction tab: reach the queue from the Needs you entry, in the project, not the all-projects desk.
         if (page.url().includes("view=decisions")) await page.goto(cockpitUrl);
         await page.getByRole("tab", { name: /Needs you/ }).click();
-        await phone.getByRole("button", { name: "Open chat-only items" }).click();
-        active = phone.getByRole("region", { name: "Chat-only items" });
       } else {
-        // Decide by URL, not by the panel: the phone queue region embeds a decision-desk node that lingers for a frame after the resize.
         if (!page.url().includes("view=decisions")) await page.goto(new URL("?view=decisions", cockpitUrl).href);
-        active = panel;
       }
-      if (width <= 390) await active.getByTestId("decision-card-queue").first().waitFor();
-      else await active.waitFor();
-      if (width > 390) await active.locator('[data-testid^="boring-decision-input-"]').first().waitFor();
-      if (width <= 390) {
-        // Chat offers answer in the rail, so nothing is queued here: the batch box is absent instead of floating over the phone.
-        assert.equal(await active.getByTestId("boring-decision-bar").count(), 0);
-        assert.equal(await active.getByRole("heading", { name: "Decisions", exact: true }).evaluate(el => getComputedStyle(el).whiteSpace), "nowrap");
-      }
-      const safeArea = await page.addStyleTag({ content: ".shell-v2-direction-body, .boring-decision-desk { padding-inline: 16px; padding-bottom: 20px; }" });
+      const active = panel;
+      await active.waitFor();
+      await active.locator('[data-testid^="boring-decision-input-"]').first().waitFor();
+      const safeArea = await page.addStyleTag({ content: ".boring-decision-desk { padding-inline: 16px; padding-bottom: 20px; }" });
       for (const theme of ["dark", "light"]) {
         await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
-        // idea-3424: the cards are answerable where they are shown, with no link out to the rail.
-        if (width > 390) assert.ok(await active.locator('[data-testid^="boring-decision-lean-"], [data-testid^="boring-decision-alt-"]').count() > 0, `option buttons inline on the Decisions page at ${width} ${theme}`);
+        assert.ok(await active.locator('[data-testid^="boring-decision-lean-"], [data-testid^="boring-decision-alt-"]').count() > 0, `option buttons inline on Decide at ${width} ${theme}`);
         assert.equal(await active.getByText("Answer in the right rail").count(), 0, "no rail link");
         assert.equal(await active.getByTestId("decision-answer-in-rail").count(), 0);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `viewport width ${width}, ${theme}`);
-        const overflow = width > 390 ? [] : await active.locator(".boring-decision-desk").evaluate(el => {
-          if (el.scrollWidth <= el.clientWidth + 1) return [];
-          const edge = el.getBoundingClientRect().right;
-          return [...el.querySelectorAll("*")].filter(node => node.getBoundingClientRect().right > edge + 1)
-            .map(node => node.className || node.tagName).slice(0, 15);
-        });
-        assert.deepEqual(overflow, [], `queue width ${width}, ${theme}`);
         const overlaps = await active.evaluate(region => {
           const boxes = [...region.querySelectorAll("button, input, textarea, a[href], summary")]
             .filter(control => control.getClientRects().length && getComputedStyle(control).visibility === "visible")
             .map(control => ({ control, rect: control.getBoundingClientRect() }))
             .filter(({ control, rect }) => {
-              // The sticky Send bar can cover scrolled content. Compare the controls a pointer can reach.
               const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
               return hit && control.contains(hit);
             });
@@ -237,111 +197,79 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
           }
           return hits;
         });
-        assert.deepEqual(overlaps, [], `queue control overlap at ${width}, ${theme}`);
-
+        assert.deepEqual(overlaps, [], `Decide control overlap at ${width}, ${theme}`);
       }
       await safeArea.evaluate(el => el.remove());
     }
 
-    // idea-3424: on the Decisions page itself, a card's option button plus Send answers it there (same POST One Chat's cards resolve through), with no rail link.
+    // Answering logged and chat asks happens on Decide (with retry, send-lock, and history in chat).
     await page.setViewportSize({ width: 1920, height: 1080 });
     await panel.getByTestId("boring-decision-lean-ny-independent").click();
     await panel.getByTestId("boring-decision-send-btn").click();
+    await panel.getByTestId("boring-decision-send-now-btn").click();
     for (let i = 0; i < 100 && !deskAnswers.length; i++) await page.waitForTimeout(100);
-    assert.equal(deskAnswers.length, 1, "the Decisions page sent the answer itself");
+    assert.equal(deskAnswers.length, 1, "Decide sent the logged answer itself");
     assert.equal(await page.getByText("Answer in the right rail").count(), 0);
 
-    // The answer (retry, delivery, history) happens on the Needs you card in the rail; back from the desk to the project.
-    if (await panel.count()) await page.goto(cockpitUrl);
-    await needs.waitFor();
-    const older = mirrors.filter({ hasText: "Older choice" });
-    await older.getByRole("button", { name: "Older choice" }).waitFor();
-    const olderHead = older.getByRole("button", { name: "Older choice" });
-    if (await olderHead.getAttribute("aria-expanded") !== "true") await olderHead.click();
-    // Rail unfolds from a window event (state update, then paint): wait for the DOM condition, don't sample it once.
-    await older.locator('button[aria-expanded="true"]').filter({ hasText: "Older choice" }).waitFor({ timeout: 10_000 });
-    await older.getByTestId("decision-more").click();
-    const alt = older.getByRole("button", { name: "Hold the first path" });
+    const older = panel.locator('[data-testid^="decide-chat-ask-"]').filter({ hasText: "Older choice" });
+    await older.waitFor();
+    const alt = older.getByRole("button", { name: /Hold the first path/ });
     await alt.click();
     await older.getByRole("alert").getByText(/Recipient offline/).waitFor();
-    assert.equal(await mirrors.count(), 2);
     await alt.evaluate(button => { button.click(); button.click(); });
-    await railCount(2);
-    await mirrors.getByText("Older choice").waitFor({ state: "detached" });
-    assert.equal(await mirrors.count(), 1);
-    await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
+    await older.waitFor({ state: "detached" });
 
-    const newer = mirrors.filter({ hasText: "Newer choice" });
-    if (await newer.getByRole("button", { name: "Newer choice" }).getAttribute("aria-expanded") !== "true") await newer.getByRole("button", { name: "Newer choice" }).click();
-    await newer.getByTestId("decision-do").click();
-    await railCount(1);
-    await stack.waitFor({ state: "detached" });
-    await mirrors.first().waitFor({ state: "detached" });
-    await timeline.getByTestId("decision-card-history").getByText("Newer choice").waitFor();
-    assert.equal(await needs.getByText(log.ask).count(), 0);
+    const newer = panel.locator('[data-testid^="decide-chat-ask-"]').filter({ hasText: "Newer choice" });
+    await newer.waitFor();
+    await newer.locator('[data-testid^="decide-chat-lean-"]').click();
+    await newer.waitFor({ state: "detached" });
+
     assert.deepEqual(sends, [
       "Not the recommended fix. Do this instead: Hold the first path",
       "Not the recommended fix. Do this instead: Hold the first path",
       "Approved: Take the second path. Go ahead.",
     ]);
-    // A stale logged mirror must not hide the original asker's separate attention row.
-    await page.evaluate(agents => window.emitRunner({ kind: "roster", agents }), [agent, worker]);
-    await needs.getByText("Confirm the follow-up").waitFor();
-    await railCount(2);
+
+    // Returning to the cockpit shows the answered chat asks in history.
+    await page.goto(cockpitUrl);
+    await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
+    await timeline.getByTestId("decision-card-history").getByText("Newer choice").waitFor();
 
     const otherProject = { ...independent, id: "ny-other", squad: "other", ask: "Other project choice" };
     openLogs.push(otherProject);
     await page.reload();
     await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
     assert.equal(await stack.count(), 0);
-    // One number: the rail count is the portfolio Decide total, so the other project's ask counts and shows only as the elsewhere line.
-    await railCount(2);
-    await needs.getByText(independent.ask).waitFor();
-    assert.equal(await needs.getByText(otherProject.ask).count(), 0);
-    assert.match(await needs.getByTestId("needs-you-elsewhere").innerText(), /^1 more in other lanes\/projects → Decision Desk$/);
-    // Only chat and live agent attention remain in this project and the portfolio.
+    // Portfolio Decide count includes both projects' asks.
+    await page.getByTestId("shell-v2-decide-open").waitFor();
+    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /2/);
+
+    // Only chat ask remains when logged asks clear; phone Needs you tab opens One Decide directly.
     openLogs.length = 0;
     entries.push(row(decision("Chat-only choice", "Try it", "Hold it"), entries.length));
     await page.reload();
     await page.waitForFunction(() => typeof window.emitRunner === "function");
     await page.evaluate(agents => window.emitRunner({ kind: "roster", agents }), [agent, worker]);
-    await railCount(2);
-    await needs.getByRole("button", { name: "Chat-only choice" }).waitFor();
-    await needs.getByText("Confirm the follow-up").waitFor();
-    // The same Needs you rows stay put while the station changes (no Direction panel to open or close).
-    await page.locator("#station-tab-try").click();
-    await needs.getByRole("button", { name: "Chat-only choice" }).waitFor();
-
     await page.setViewportSize({ width: 320, height: 700 });
     const phoneDecide = page.getByRole("tab", { name: /Needs you/ });
     await phoneDecide.click();
-    await page.evaluate(agents => window.emitRunner({ kind: "roster", agents }), [agent, worker]);
-    await phoneDecide.locator(".shell-v2-decide-count").getByText("2", { exact: true }).waitFor();
-    const actions = phone.getByTestId("phone-actions");
-    await actions.getByText("2 chat-only items", { exact: true }).waitFor();
-    assert.equal(await actions.getByText("No open decisions.", { exact: true }).count(), 0);
-    assert.equal(await phone.getByText(/Direction/).count(), 0, "the phone never says Direction, even with chat-only items");
-    await actions.getByRole("button", { name: "Open chat-only items" }).click();
-    await phone.getByRole("region", { name: "Chat-only items" }).getByText("Chat-only choice", { exact: true }).waitFor();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.getByTestId("boring-decision-desk").getByText("Chat-only choice", { exact: true }).waitFor();
+    assert.equal(await phone.getByText(/Direction/).count(), 0, "the phone never says Direction");
 
     await page.setViewportSize({ width: 1920, height: 1080 });
     openLogs.push(independent);
     localAccess = "read-only";
     await page.reload();
-    // Read-only owners get no Needs you list at all. The region can flash for a frame before the access flag arrives, so wait for it to be gone instead of for it to show.
     await page.getByTestId("shell-v2-right-stack").waitFor();
-    await needs.waitFor({ state: "detached" });
+    assert.equal(await needs.count(), 0);
     assert.equal(await page.locator("#station-tab-direction").count(), 0);
-    assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0);
-    assert.equal(await needs.getByRole("button", { name: /^(Allow|Deny|Approve|Hold)/ }).count(), 0, "read-only owners get no answer controls");
 
     await page.setViewportSize({ width: 320, height: 844 });
     await page.getByTestId("phone-cockpit").waitFor();
     assert.equal(await page.getByRole("tab", { name: /Direction|Decide/ }).count(), 0, "no Direction or Decide tab on the phone");
     await page.getByRole("tab", { name: /Needs you/ }).click();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
-
-    await phoneDecide.click();
     await phone.getByText("Needs you is available to the owner with editing enabled.").waitFor();
     assert.equal(await phone.getByRole("tabpanel").getByRole("button").count(), 0);
     assert.equal(await phoneDecide.locator(".shell-v2-decide-count").count(), 0);

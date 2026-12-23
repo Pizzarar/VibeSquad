@@ -106,9 +106,6 @@ test("an Apply option reveals only the slot of the proposal it names (rework 3 m
   assert.match(cardLookup, /\[data-proposal-id="\$\{id\}"\]/);
   assert.match(focusSrc, /chipSelector = .*tl-proposal-chip-\$\{id\}/);
   assert.match(decisionCardSrc, /data-testid="decision-apply-slot" data-proposal-id=\{applyId\}/);
-  // No match is never silent: the card says so.
-  assert.match(decisionCardSrc, /setMissing\(stop \? "" : id\)/);
-  assert.match(decisionCardSrc, /\{missing && <div[^>]*role="status"[^>]*data-testid="decision-apply-missing"/);
   // The fixture shape: the card holds the first Apply id; the other option names a different one.
   const d = { action: "Keep waiting", alternatives: ["Apply prop-a3000007", "Apply prop-a3000008 instead"] };
   assert.equal(decisionApplyProposal(d), "prop-a3000007");

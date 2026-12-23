@@ -103,36 +103,25 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
       assert.equal(await val(page, "Overlord chat width"), 900, "the saved width comes back when there is room");
     });
     for (const [name, url] of [["station", stationUrl], ["build", "/?team=vibesquad&focus=1"]]) {
-      await t.test(`1440x900 ${name}: transcript gets half the rail, each decision renders once`, async () => {
+      await t.test(`1440x900 ${name}: transcript gets half the rail, no Needs-you list in rail, chat jumps to Decide`, async () => {
         const page = await open(t, openPage, baseUrl, url, { width: 1440, height: 900 });
         const rail = page.getByTestId("shell-v2-right-stack");
-        await rail.getByRole("region", { name: "Needs you" }).waitFor();
-        await rail.locator(".timeline .tl-assistant").first().waitFor();
+        const tl = rail.locator(".timeline");
+        await tl.locator(".tl-assistant").first().waitFor();
         await page.waitForTimeout(300);
         const { rail: railH, transcript } = await page.evaluate(() => ({
           rail: document.querySelector(".shell-v2-right-stack").getBoundingClientRect().height,
           transcript: document.querySelector(".shell-v2-right-stack .timeline").getBoundingClientRect().height }));
-        assert.ok(transcript >= railH / 2, `${name}: transcript ${transcript}px of ${railH}px rail; list ${await rail.getByRole("list", { name: "Open decisions" }).evaluate(u => u.parentElement.getBoundingClientRect().height)}`);
+        assert.ok(transcript >= railH / 2, `${name}: transcript ${transcript}px of ${railH}px rail`);
         assert.equal(await page.getByTestId("decision-sticky-stack").count(), 0);
-        // The Needs you list has visible rows (at least two folded rows, about 80px), not just a header.
-        const list = await rail.getByRole("list", { name: "Open decisions" }).evaluate(ul => { const body = ul.parentElement.getBoundingClientRect();
-          return { body: body.height, rows: [...ul.children].filter(li => { const r = li.getBoundingClientRect(), b = ul.parentElement.getBoundingClientRect();
-            return r.height > 0 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1; }).length }; });
-        assert.ok(list.body >= 80, `${name}: Needs you list is ${list.body}px tall`);
-        assert.ok(list.rows >= 2, `${name}: ${list.rows} Needs you rows fully visible`);
         if (name === "build") {
           const strip = page.getByTestId("shell-v2-build-timeline");
           await strip.waitFor();
           assert.equal(await strip.getByText("Needs you", { exact: true }).count(), 0, "no generic Needs you label on the tiles");
           assert.equal(await strip.getByText(items[0].ask, { exact: true }).count() + await strip.getByText(items[1].ask, { exact: true }).count(), 2, "each gated Decision Desk tile shows its own ask");
           assert.equal(await strip.getByText(chatAsk).count(), 0, "chat decisions have no strip tile");
+          assert.equal(await page.getByTestId("shell-v2-build-needs").locator("li").count(), 0);
         }
-        for (const ask of [chatAsk, items[0].ask, items[1].ask]) {
-          const n = await page.getByText(ask, { exact: true }).evaluateAll(els => els.filter(e => e.getClientRects().length).length);
-          const tile = name === "build" && ask !== chatAsk ? 1 : 0; // the Build strip tile names its decision; the rail row is the other
-          assert.equal(n, 1 + tile, `${name}: "${ask}" shown ${n} times`);
-        }
-        if (name === "build") assert.equal(await page.getByTestId("shell-v2-build-needs").locator("li").count(), 0);
         // Follow output is in view and clickable without scrolling the rail; it never covers the last message.
         await page.evaluate(() => { document.querySelector(".shell-v2-right-stack .timeline").scrollTop = 0; });
         const follow = rail.getByTestId("tl-jump-bottom");
@@ -145,6 +134,7 @@ test("L1 cockpit columns: 22% chat default, draggable dividers, saved per device
         await follow.click();
         await follow.waitFor({ state: "detached" });
         // One Decide: no rail Needs-you list or inline answer buttons; chat ask jumps to Decide where its options live.
+        assert.equal(await rail.getByRole("region", { name: "Needs you" }).count(), 0, `${name}: no Needs-you region in right rail`);
         assert.equal(await rail.getByRole("list", { name: "Open decisions" }).count(), 0, `${name}: no Needs-you list in right rail`);
         assert.equal(await rail.getByTestId("decision-more").count(), 0, `${name}: no decision-more outside Decide`);
         assert.equal(await rail.getByTestId("decision-do").count(), 0, `${name}: no decision-do outside Decide`);

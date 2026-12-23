@@ -3016,6 +3016,7 @@ export function BoringDecisionDesk({
                     </button>
                   )}
                   {(item.alts ?? []).map((alt, idx) => {
+                    if (!alt.trim()) return null;
                     const key = `alt:${idx}` as const;
                     const isLean = idx === leanAlt;
                     const on = sel?.choice === key || (isLean && sel?.choice === "lean"); // a stale {lean} on a resolved lean is this option
