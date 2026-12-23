@@ -576,10 +576,10 @@ function HomeMockView({
                   >
                     <span className="home-mock-limit-name">{row.label}</span>
                     <span className="home-mock-limit-track" aria-hidden="true">
-                      <span className="home-mock-limit-fill" style={{ width: `${row.leftPct}%` }} />
+                      <span className="home-mock-limit-fill" style={{ width: `${row.usedPct}%` }} />
                     </span>
                     <span className="home-mock-limit-pct">
-                      {row.stale ? `${row.leftPct}%*` : row.leftText}
+                      {row.usedPct}% used, {row.leftPct}% left{row.stale ? " (old)" : ""}
                     </span>
                   </li>
                 ))}
