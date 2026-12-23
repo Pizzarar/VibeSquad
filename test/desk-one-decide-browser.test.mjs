@@ -1184,6 +1184,13 @@ test("One Decide fix 2: awake project pill includes chat asks and matches headin
     cwd: "/workspace/vibesquad",
     labels: { team: "vibesquad", lane: "hub", role: "lead" },
   };
+  const registry = {
+    folders: [{ name: "Sleep", asleep: true }],
+    teams: [
+      { id: "vibesquad", name: "VibeSquad", color: "#8b5cf6", lanes: [{ id: "hub", name: "Hub", hub: true }] },
+      { id: "sleepy", name: "Sleepy Project", color: "#556677", folder: "Sleep", paths: [], lanes: [] },
+    ],
+  };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?riff=1&calm=1&team=vibesquad&view=decisions",
@@ -1204,7 +1211,7 @@ test("One Decide fix 2: awake project pill includes chat asks and matches headin
         };
       `,
       routeHandlers: [
-        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/teams", route => route.fulfill({ json: registry })],
         ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
         ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
         ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
@@ -1277,6 +1284,10 @@ test("One Decide fix 5: chat ask card shows Sending… while send is in flight",
     cwd: "/workspace/vibesquad",
     labels: { team: "vibesquad", lane: "hub", role: "lead" },
   };
+  const registry = {
+    folders: [],
+    teams: [{ id: "vibesquad", name: "VibeSquad", color: "#8b5cf6", lanes: [{ id: "hub", name: "Hub", hub: true }] }],
+  };
   let releaseSend;
   const sendGate = new Promise(resolve => { releaseSend = resolve; });
   let sendHit = false;
@@ -1300,7 +1311,7 @@ test("One Decide fix 5: chat ask card shows Sending… while send is in flight",
         };
       `,
       routeHandlers: [
-        ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
+        ["**/api/teams", route => route.fulfill({ json: registry })],
         ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
         ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
         ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
