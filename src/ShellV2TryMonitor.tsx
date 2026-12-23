@@ -264,7 +264,8 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
 const DIGEST_POLL_MS = 60_000;
 const MARKS_POLL_MS = 20_000;
 const MARKS_SHOWN = 12;
-const COMPOSER = { width: 300, height: 170, gap: 40 };
+/** The line down to the note box is `reach` long, as in the mock, and shrinks to `gap` when the stage is short. */
+const COMPOSER = { width: 300, height: 170, gap: 40, reach: 128 };
 
 type Size = { w: number; h: number };
 type Draft = { shape: TryShape; from: TryPoint; to: TryPoint; at: number; text: string; still: string | null };
@@ -465,7 +466,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const stream = useRef<MediaStream | null>(null);
   const busy = useRef(false);
   const mounted = useRef(true);
-  const attempt = useRef<{ payload: string; id: string } | null>(null);
+  const attempt = useRef<{ payload: string; id: string; tag: TryTag | null } | null>(null);
 
   useEffect(() => {
     mounted.current = true;
@@ -602,17 +603,18 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     hush();
     const { shape, from, to, at, still } = draft;
     const spot = shapeSpot(draft);
-    const tag = tagTryPoint(spot.x * size.w, spot.y * size.h, size.w, size.h);
     const text = draft.text.trim() || defaultMarkText(draft);
     const mark = { shape, from, to, at, session: session.id, versionId: build.versionId };
-    // An unchanged retry keeps its id, so a send that did land is not filed twice.
+    // An unchanged retry is the same report, even if the stage was resized since, so a send that did land is not filed twice.
     const payload = JSON.stringify([bucket, text, mark, still]);
-    if (attempt.current?.payload !== payload) attempt.current = { payload, id: crypto.randomUUID() };
+    if (attempt.current?.payload !== payload) {
+      attempt.current = { payload, id: crypto.randomUUID(), tag: tagTryPoint(spot.x * size.w, spot.y * size.h, size.w, size.h) };
+    }
     busy.current = true;
     setSending(true);
     setFeedback(null);
     try {
-      const result = await sendTryHit({ projectId, build, text, tag, clientReportId: attempt.current.id, bucket, mark, still });
+      const result = await sendTryHit({ projectId, build, text, tag: attempt.current.tag, clientReportId: attempt.current.id, bucket, mark, still });
       if (!mounted.current) return;
       endDraft();
       const sent = bucket === "keep" ? "Kept." : bucket === "next" ? "Saved for next." : result.delivered ? "Sent to Bugs." : "Filed for Bugs. Not picked up yet.";
@@ -663,9 +665,10 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     const bottom = (Math.max(spot.y, draft.from.y, draft.to.y) + reach) * size.h;
     const top = (Math.min(spot.y, draft.from.y, draft.to.y) - reach) * size.h;
     const below = bottom + COMPOSER.gap + height <= size.h;
-    const y = below ? bottom + COMPOSER.gap : Math.max(8, top - COMPOSER.gap - height);
+    const gap = Math.max(COMPOSER.gap, Math.min(COMPOSER.reach, size.h - 8 - height - bottom));
+    const y = below ? bottom + gap : Math.max(8, top - COMPOSER.gap - height);
     const x = Math.max(8, Math.min(spot.x * size.w - width / 2, size.w - width - 8));
-    const line: CSSProperties | null = below ? { left: spot.x * size.w, top: bottom, height: COMPOSER.gap }
+    const line: CSSProperties | null = below ? { left: spot.x * size.w, top: bottom, height: gap }
       : y + height < top ? { left: spot.x * size.w, top: y + height, height: top - y - height } : null;
     return { box: { left: x, top: y, width }, line };
   })();

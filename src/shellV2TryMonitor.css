@@ -234,6 +234,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .try-mock {
   --try-stage: var(--well);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-main {
+  position: relative;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -516,9 +517,17 @@ html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-still img {
 }
 
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-feedback {
-  flex: none;
-  margin: 0;
-  padding: 6px 18px;
+  /* Floats over the strip's empty head, so a message never resizes the running build. */
+  position: absolute;
+  z-index: 2;
+  left: 120px;
+  right: 170px;
+  bottom: 56px;
+  width: fit-content;
+  max-height: 60px;
+  overflow: auto;
+  margin: 0 auto;
+  padding: 3px 12px;
   background: var(--panel-hi);
   color: var(--text);
   font-size: 14px;

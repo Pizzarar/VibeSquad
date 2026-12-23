@@ -232,6 +232,7 @@ test("Try mock: marks go to all three buckets, a failed send retries as the same
     await note.fill("can’t see the claw through the sparks");
     await monitor.getByRole("article", { name: "Mark 3, not sent" }).getByText("Writing it now").waitFor();
     await monitor.getByText("Marking 0:4", { exact: false }).waitFor();
+    await page.waitForTimeout(1100); // let the session clock tick to the moved time
     await shot("try-mark-dark-1920x1040");
 
     await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
@@ -264,7 +265,7 @@ test("Try mock: marks go to all three buckets, a failed send retries as the same
 
     await button("Dictate").click();
     await page.evaluate(() => window.__speech.onresult({ results: [[{ transcript: "too dark here" }]] }));
-    assert.equal(await note.inputValue(), "too dark here");
+    await page.waitForFunction(() => document.querySelector(".try-mock-composer textarea")?.value === "too dark here");
     await button("Discard").click();
     await note.waitFor({ state: "detached" });
     assert.equal(state.reports.length, 5, "Discard sends nothing");
@@ -391,15 +392,14 @@ test("Try mock: a still is asked for only on click, shown before sending, and al
   });
 });
 
-test("Try mock: fits 320px, and with the skin off the plain monitor is back", { skip }, async t => {
+test("Try mock: fits the narrowest desktop shell (601px; phones get PhoneCockpit), and with the skin off the plain monitor is back", { skip }, async t => {
   await withTry(t, async ({ page, state, monitor, tool, shot, button, note }) => {
-    await page.setViewportSize({ width: 320, height: 800 });
+    await page.setViewportSize({ width: 601, height: 800 });
     await page.waitForTimeout(300);
-    await shot("try-play-dark-320");
     await tool("Mark").click();
     await monitor.locator(".try-mock-picker").click();
     await note.waitFor();
-    await shot("try-mark-dark-320");
+    await shot("try-mark-dark-601");
     const fit = await page.evaluate(() => {
       const root = document.querySelector(".try-mock"), box = document.querySelector(".try-mock-composer").getBoundingClientRect(), stage = document.querySelector(".try-mock-screen").getBoundingClientRect();
       return { page: document.documentElement.scrollWidth <= innerWidth, root: root.scrollWidth <= root.clientWidth,
