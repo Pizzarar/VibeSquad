@@ -173,6 +173,7 @@ test("leaving Decide during the countdown sends once and the Sent notice stays o
       await minimize.click();
       await page.waitForTimeout(150);
       await dockClear(page, "rail minimized @1440");
+      await page.evaluate(() => { document.documentElement.dataset.theme = "light"; }); // shots() leaves the last theme (dark) on
       if (SHOTS) await page.screenshot({ path: join(SHOTS, "sent-after-close-1440-light-rail-minimized.png") });
     }
     await notice.getByRole("button", { name: /^Close/ }).click();
@@ -373,12 +374,20 @@ test("an ask closes while typing in it: the notice is scrolled into view and foc
     const other = page.locator('[data-testid="boring-decision-input-g1"]:visible').first();
     await other.focus();
     await page.keyboard.type("note");
-    const y = await page.evaluate(() => [document.scrollingElement.scrollTop, ...[...document.querySelectorAll("*")].filter(e => e.scrollTop > 0).map(e => e.scrollTop)].join(","));
+    // Every scrolled element before the ask closes: after it, each may only be where it was, or pulled back by the browser
+    // clamping to its new (shorter) max scroll when the closed card leaves. Anything else is the page moving under the owner.
+    await page.evaluate(() => { window.__scrolled = [document.scrollingElement, ...[...document.querySelectorAll("*")].filter(e => e.scrollTop > 0)].map(e => [e, e.scrollTop]); });
+    const boxTop = await other.evaluate(e => e.getBoundingClientRect().top);
     state.items = state.items.filter(i => i.id !== "g3");
     await page.locator('[data-testid="answer-notice-gone:g3"]').first().waitFor({ timeout: 20_000 });
     await page.waitForTimeout(100);
     assert.equal(await activeTestId(page), "boring-decision-input-g1", "focus stays in the box the owner is typing in");
-    assert.equal(await page.evaluate(() => [document.scrollingElement.scrollTop, ...[...document.querySelectorAll("*")].filter(e => e.scrollTop > 0).map(e => e.scrollTop)].join(",")), y, "nothing scrolled");
+    const moved = await page.evaluate(() => window.__scrolled.map(([e, was]) => ({ was, now: e.scrollTop, clamp: Math.max(0, Math.min(was, e.scrollHeight - e.clientHeight)) }))
+      .filter(r => Math.abs(r.now - r.was) > 1 && Math.abs(r.now - r.clamp) > 1));
+    assert.deepEqual(moved, [], "nothing scrolled (beyond the browser clamping to a shorter page)");
+    assert.ok(await inViewport(other), "the reply box the owner is typing in stays on screen");
+    const boxNow = await other.evaluate(e => e.getBoundingClientRect().top);
+    assert.ok(boxNow >= boxTop - 1, `the reply box did not jump up (${boxTop} -> ${boxNow})`);
     assert.equal(state.posts.length, 0);
   });
 });
