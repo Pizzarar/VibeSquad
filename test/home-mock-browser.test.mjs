@@ -196,7 +196,7 @@ test("buildProjectFeatureRows orders blocked/needs-you/try-it/checking/building/
 
 const okProposal = (teamId, id, title, extra = {}) => ({
   teamId, laneId: "core",
-  proposal: { id, status: "open", title, promise: { spendingLimit: null } },
+  proposal: { id, status: "open", title, summary: "One line about the plan.", revision: 1, promise: { kind: "build" } },
   authorizationState: "none", ...extra,
 });
 
@@ -424,7 +424,10 @@ function makeRoutes({ empty = false, proposals = () => ({ json: { ok: true, item
     ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, role: "owner", localAccess: "owner" } })],
     ["**/__vibesquad/log", route => route.fulfill({ json: [] })],
     ["**/__vibesquad/decisions", route => route.fulfill({ json: { ok: true, items: decisions, agentsOk: true } })],
-    ["**/__vibesquad/proposals/find?*", route => route.fulfill(proposals(new URL(route.request().url()).searchParams.get("teamId")))],
+    ["**/__vibesquad/proposals/find?*", route => {
+      const query = new URL(route.request().url()).searchParams;
+      return route.fulfill(proposals(query.get("teamId"), query.get("proposalId")));
+    }],
     ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
     ["**/__vibesquad/leave?*", route => route.fulfill({ json: { ok: true, projects: [] } })],
     ["**/__vibesquad/scheduler/**", route => route.fulfill({ json: { ok: true, ...scheduler, events: [], pending: {} } })],
@@ -605,7 +608,11 @@ const skinInit = (theme, extra = "") => `localStorage.setItem("vs.vibePicked", "
 test("Home final-mock: a plan waiting for the owner's OK shows on its project and opens on Decide", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
-      routeHandlers: makeRoutes({ proposals: teamId => ({ json: { ok: true, items: teamId === "beta" ? [okProposal("beta", "prop-1", "Denser result cards")] : [] } }) }),
+      routeHandlers: makeRoutes({ proposals: (teamId, proposalId) => ({
+        // The Decide card looks its own plan up by id and gets that one record, not a list.
+        json: proposalId ? { ok: true, ...okProposal("beta", "prop-1", "Denser result cards") }
+          : { ok: true, items: teamId === "beta" ? [okProposal("beta", "prop-1", "Denser result cards")] : [] },
+      }) }),
       url: baseUrl + "/?view=home",
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
       initScript: skinInit("dark"),
@@ -643,25 +650,25 @@ test("Home final-mock: a failed plans feed says so, keeps the page, and Retry re
   });
 });
 
-test("Home final-mock at 320px scrolls to the limits with nothing cut off sideways", { skip }, async t => {
+test("Home final-mock at 620px, the narrowest window before the phone layout, scrolls to the limits with nothing cut off", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: makeRoutes(),
       url: baseUrl + "/?view=home",
-      contextOptions: { viewport: { width: 320, height: 700 }, colorScheme: "dark" },
+      contextOptions: { viewport: { width: 620, height: 700 }, colorScheme: "dark" },
       initScript: skinInit("dark"),
       defaultTimeout: 10_000,
     });
     const limit = page.locator(".home-mock-limit-row").first();
     await limit.waitFor();
-    await page.screenshot({ path: join(shotsDir, "home-mock-320-top.png"), animations: "disabled" });
+    await page.screenshot({ path: join(shotsDir, "home-mock-620-top.png"), animations: "disabled" });
     await limit.scrollIntoViewIfNeeded();
     const boxes = await page.locator(".home-mock-start, .home-mock-start-cta, .home-mock-project-card, .home-mock-limit-pct, .home-mock-limit-track").evaluateAll(els => els.map(el => {
       const r = el.getBoundingClientRect();
       return { cls: el.className, left: r.left, right: r.right, width: r.width };
     }));
-    for (const b of boxes) assert.ok(b.width > 0 && b.left >= 0 && b.right <= 320, `cut off at 320px: ${JSON.stringify(b)}`);
-    await page.screenshot({ path: join(shotsDir, "home-mock-320-limits.png"), animations: "disabled" });
+    for (const b of boxes) assert.ok(b.width > 0 && b.left >= 0 && b.right <= 620, `cut off at 620px: ${JSON.stringify(b)}`);
+    await page.screenshot({ path: join(shotsDir, "home-mock-620-limits.png"), animations: "disabled" });
   });
 });
 

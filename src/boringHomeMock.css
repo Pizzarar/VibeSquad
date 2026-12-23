@@ -173,7 +173,7 @@ html[data-skin="final-mock"] .home-mock-kpi-strip {
   flex: none;
   background-color: var(--bg-future);
   background-image:
-    linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--panel) 60%, transparent) 100%),
+    linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--panel-hi) 80%, transparent) 100%),
     repeating-conic-gradient(
       color-mix(in srgb, var(--panel-hi) 46%, transparent) 0% 25%,
       transparent 0% 50%
@@ -488,7 +488,7 @@ html[data-skin="final-mock"] .home-mock-lane-list {
   margin: 0;
   padding: 0;
   display: grid;
-  gap: 3px;
+  gap: 0;
 }
 
 html[data-skin="final-mock"] .home-mock-lane-row {
@@ -562,6 +562,7 @@ html[data-skin="final-mock"] .home-mock-lane-state {
 
 html[data-skin="final-mock"] .home-mock-lane-more {
   align-self: flex-start;
+  margin-top: -8px;
   padding: 3px 8px 3px 18px;
   font-size: 13px;
   font-weight: 500;
@@ -872,7 +873,7 @@ html[data-skin="final-mock"][data-plain="1"] .home-mock-limit-track {
   border: 1px solid var(--line);
 }
 
-/* Small or short windows: the pinned strip and Start here would leave no room to scroll, so the whole page scrolls */
+/* Small or short windows (phones use their own shell, at 600px and below): the pinned strip and Start here would leave no room to scroll, so the whole page scrolls */
 @media (max-width: 640px), (max-height: 560px) {
   html[data-skin="final-mock"] .home-mock-shell {
     overflow-y: auto;
