@@ -2,7 +2,7 @@
 
 **Verdict: FAIL.** 0 critical / 1 major / 3 minor / 3 nit. Tip reviewed: `1643aa44be5cb9e2fc1b0466ddf1daa03009b3db` (branch desk-phone-links).
 
-Method: `vite build --outDir` into scratch (dist untouched), Playwright with mocked routes (no live server). Base build is `git archive c3e73294b`, also built in scratch. Sizes: 1440x900, 390x844, 320x844. Light and dark. Touch on phone sizes. Keyboard for notices. Screenshots are in `/home/brimblebean/.vibesquad/scratch/VibeSquad/desk278/shots/`. Previous round for this lane: R4 (a different unit).
+Method: `vite build --outDir` into scratch (dist untouched), Playwright with mocked routes (no live server). Base build is `git archive c3e73294b`, also built in scratch. Sizes: 1440x900, 390x844, 320x844. Light and dark. Touch on phone sizes. Keyboard for notices. Screenshots are in `~/.vibesquad/scratch/VibeSquad/desk278/shots/`. Previous round for this lane: R4 (a different unit).
 
 ## Status per ask
 | # | Area | Result |

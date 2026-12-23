@@ -3342,9 +3342,7 @@ export function BoringDecisionDesk({
       else pushAnswerNotice(`elsewhere:${ids[0] ?? ""}`, NOT_SENT_ELSEWHERE_TEXT, "warn", ids); // the bar is gone: the dock says why
       return;
     }
-    const itemsById = new Map<string, DecisionItem>(seenDecisionItems);
-    for (const i of store.items) itemsById.set(i.id, i);
-    for (const i of storeState.items) itemsById.set(i.id, i);
+    let pruneFallback: Map<string, DecisionItem> | undefined;
     // L1: from here on the locks are held, so everything (state updates included) sits inside the try and its finally
     // releases them and `sending`, whatever throws.
     try {
@@ -3355,6 +3353,10 @@ export function BoringDecisionDesk({
       setBanner(null);
       setBannerOpen(false);
       setLastSent(null); // a send that errors must never expose the previous batch's details
+      const itemsById = new Map<string, DecisionItem>(seenDecisionItems);
+      for (const i of store.items) itemsById.set(i.id, i);
+      for (const i of storeState.items) itemsById.set(i.id, i);
+      pruneFallback = itemsById;
       const payloadById = new Map(toSend.map((b) => [b.id, b]));
       const res = await sendAnswersInChunks(toSend, (chunk) => dispatchAnswerBatch(chunk, noteToSend), (sent, total) => setProgress({ sent, total }));
       if (res.error && res.results.length === 0) {
@@ -3466,7 +3468,7 @@ export function BoringDecisionDesk({
       setProgress(null);
       // Drafts left behind after a failed/unconfirmed send whose ask already left the feed are pruned right away instead of waiting for the next 15s poll.
       if (storeState.everOk && !storeState.error && ids.some((id) => id in getDecisionDrafts().drafts)) {
-        pruneDecisionDrafts(new Set(storeState.items.map((i) => i.id)), (id, d) => describeGoneDraft(id, d, itemsById));
+        pruneDecisionDrafts(new Set(storeState.items.map((i) => i.id)), (id, d) => describeGoneDraft(id, d, pruneFallback));
       }
     }
   };
