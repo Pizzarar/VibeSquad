@@ -48,7 +48,7 @@ import { BoringStationBar } from "./BoringStationBar";
 import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
 import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, spendSummary } from "./shellV2Logic";
-import { explorationStages, liveLaneState } from "./ShellV2PromiseTrack";
+import { liveLaneState } from "./ShellV2PromiseTrack";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
 import { ThinkingSpacePill } from "./ThinkingSpacePill";
@@ -776,16 +776,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     if (laneDef) return isHubLane(v.team, laneDef);
     return idLower === "_desk" || idLower === "desk" || idLower === v.team.id.toLowerCase();
   };
-  const canOpenHomeLane = (v: TeamView, laneId: string, m: ReturnType<typeof boringSidebarModel>) => {
-    const idLower = laneId.toLowerCase();
-    if (isHubLaneIdFor(v, laneId)) return true;
-    if (idLower === "_overlord" || idLower === "overlord" || idLower === "_riffbot" || idLower === "riffbot" || idLower === "brainstorm") return true;
-    const bugsId = m.core.bugs.pin?.lane.id.toLowerCase();
-    if (idLower === "_bugs" || (bugsId && idLower === bugsId)) return true;
-    if (m.conversations.some(c => c.laneId.toLowerCase() === idLower)) return true;
-    if (boringPinForLane(v, laneId)) return true;
-    return v.lanes?.some(l => l.lane.id.toLowerCase() === idLower && l.lane.state !== "removed") ?? false;
-  };
   const openHomeLane = (v: TeamView, laneId: string, m: ReturnType<typeof boringSidebarModel>) => {
     const idLower = laneId.toLowerCase();
     if (isHubLaneIdFor(v, laneId)) {
@@ -1376,18 +1366,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   // A legacy inbox lane has no registry entry but the track still lists it under Exploring, so a listed row is selectable.
   const validExploration = !!(exploration && explorationView && (laneVisible || (!explorationLane && !liveTrack && inExploringList))
     && (liveTrack || !laneStages || inExploringList));
-  // The card prints the row's own state string (Exploring rows: the row's state; Live rows: liveLaneState). The proposal stage is separate.
-  const selectedLane = (() => {
-    if (!exploration) return null;
-    const entry = liveTrack ? undefined : exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
-      explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [], laneVisible ? exploration : null)
-      .find(lane => lane.laneId.toLowerCase() === exploration.laneId);
-    const state = entry?.state ?? (explorationLaneView ? laneState : "Exploring");
-    const known = Object.entries(laneStages ?? {}).find(([team]) => team.toLowerCase() === exploration.projectId)?.[1];
-    const stage = entry?.stage ?? Object.entries(known ?? {}).find(([lane]) => lane.toLowerCase() === exploration.laneId)?.[1]?.stage;
-    const label = stage && stage !== "unknown" ? explorationStages[stage] : null;
-    return { state, stage: label && label !== state ? label : null };
-  })();
   const selectedWork = exploration ? null
     : resolveSelectedWork(schedulerFeed.status, shellProject?.id ?? null, shellCardId, cockpit);
   const selectedCard = validExploration ? shellCardId ?? null : selectedWork?.workId ?? null;
@@ -1400,24 +1378,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   }, [cockpit, isExploration, validExploration, selectedWork, shellCardId]);
   const shellProjectLabel = (projectId: string) =>
     allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase())?.team.name || projectId;
-  const canOpenShellLane = (projectId: string, laneId: string) => {
-    const projectView = allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase());
-    return projectView ? canOpenHomeLane(projectView, laneId, boringSidebarModel(projectView, now)) : false;
-  };
   const openShellLane = (projectId: string, laneId: string) => {
     const projectView = allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase());
     if (projectView) openHomeLane(projectView, laneId, boringSidebarModel(projectView, now));
   };
-  // The Selected card names a lane explicitly: RiffBot/Overlord open their own chat, not the Desk's attention/audit-worker routing.
-  const openSelectedLane = (projectId: string, laneId: string) => {
-    const projectView = allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase());
-    if (!projectView) return;
-    const lower = laneId.toLowerCase();
-    const core = boringSidebarModel(projectView, now).core;
-    if (lower === "riffbot" || lower === "_riffbot") return pickCore("_riffbot", core.riffbot.agentId, projectView.team.id);
-    if (lower === "overlord" || lower === "_overlord") return pickCore("_overlord", core.overlord.agentId, projectView.team.id);
-    openShellLane(projectId, laneId);
-  };
+
   const workspace = shellV2 && workspaceFits && !opening && mode !== "usage" && !returnView;
   const inboxRows = shownDecisionProject ? withoutDecisionAskers(decisionScope.visibleItems) : portfolioAttention;
   const decisionDesk = (
@@ -1474,12 +1439,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         }}
         spend={shellV2 ? (owner ? (hasRecordedSpend(schedulerFeed.status, shellProject?.id ?? null) ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : undefined) : null) : undefined}
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />}
-      {shellV2 && <BoringShellV2 openAttention={openNeedsYou} onStartOverlord={ownerCanEdit ? onSpinUpOverlord : undefined} overlordBusy={overlordBusy} overlordError={overlordError} onDecide={() => { setDecisionProject(null); setMode("decisions"); }} project={shellProject} projectViews={allViews} projectFolders={folders} projectLogs={projectLogs} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
+      {shellV2 && <BoringShellV2 openAttention={openNeedsYou} onStartOverlord={ownerCanEdit ? onSpinUpOverlord : undefined} overlordBusy={overlordBusy} overlordError={overlordError} onDecide={() => { setDecisionProject(null); setMode("decisions"); }} project={shellProject} projectViews={allViews} projectFolders={folders} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
         onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings} onSuccessor={onSuccessor}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam
           ? <DeskControllerFlip key={controllerTeam.id} team={controllerTeam} />
-          : laneFlip} feed={schedulerFeed} stages={laneStages} workspace={workspace}
+          : laneFlip} feed={schedulerFeed} workspace={workspace}
         selected={selectedCard} work={selectedWork} setSelected={setShellCardId}
         cockpit={cockpit ? {
           mainRef, banners: <>{bannerItems.filter(banner => banner !== exposure)}{asleepBar}</>,
@@ -1511,7 +1476,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           setShellCardId(undefined);
           focusClassic.current = true;
           setShell("classic");
-        }} onOpenLane={openShellLane} onOpenExploringLane={openSelectedLane} canOpenLane={canOpenShellLane} />}
+        }} onOpenLane={openShellLane} />}
       {ownerCanLeave && shellDialog === "leave" && <BoringLeaveSheet onClose={closeShellDialog} />}
       {owner && shellDialog === "return" && (
         <dialog ref={returnDialog} className="boring-return-overlay" role="dialog" aria-modal="true"

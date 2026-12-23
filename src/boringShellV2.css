@@ -82,6 +82,8 @@ html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-
 html[data-vibe="boring"] .shell-v2-hold { display: flex; flex: none; align-items: center; gap: 4px; position: relative; }
 html[data-vibe="boring"] .shell-v2-hold-title { color: var(--text-2); font-size: var(--t-small); font-weight: 600; }
 html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-hold-button { min-width: 5.5ch; }
+/* Hold card names the card it will hold (idea-3140: the selection now comes from the Timeline, so the name shows before pressing). */
+html[data-vibe="boring"] .shell-v2-hold-name { display: inline-block; max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; font-weight: 600; }
 html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-hold-button[data-held]:not(:disabled),
 html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-hold-button[data-held]:hover:not(:disabled) {
   border-color: var(--st-attn);

@@ -634,7 +634,9 @@ export function ShellV2Timeline({ project }: { project: string }) {
 
   const selectedCard = selection.kind === "card" ? model.cards.find(card => card.id === selection.id) : undefined;
   // The picked scheduled card becomes the shell's selected card (Hold card / Lift target), the route the removed track column was.
-  const selectedWorkId = selectedCard && selectedCard.slot.state !== "proposed" ? selectedCard.slot.work.workId : null;
+  const featureWorkId = viewMode === "features" && featurePick?.startsWith("work:") ? featurePick.slice(5) : null;
+  const selectedWorkId = selectedCard && selectedCard.slot.state !== "proposed" ? selectedCard.slot.work.workId
+    : featureWorkId && scheduler.status?.work.some(w => w.workId === featureWorkId) ? featureWorkId : null;
   useEffect(() => { if (selectedWorkId) publishShellCard(selectedWorkId); }, [selectedWorkId]);
   const selectedSpace = selection.kind === "space" ? model.spaces.find(space => same(space.id, selection.id))
     : selectedCard ? model.spaces.find(space => same(space.id, selectedCard.spaceId)) : undefined;

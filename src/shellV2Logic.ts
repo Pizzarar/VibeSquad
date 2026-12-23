@@ -516,7 +516,7 @@ export function holdTargets(status: SchedulerStatus | null, o: {
     card: {
       scope: "card", label: card ? card.nextAction?.trim() || card.workId : "card", held: card?.state === "held",
       disabled: loading ?? (o.workId?.startsWith(AUTHORIZED_WORK_PREFIX) ? "No work started yet"
-        : !card ? "Select a card on the Timeline first"
+        : !card ? "Pick a card first: open the project's Timeline and pick a Features row or a card in the Board view"
         : card.state !== "held" && !HOLDABLE.includes(card.state) ? `A ${card.state} card cannot be held` : null),
       place: card ? [hold({ workId: card.workId, reason: "Hold card (Shell v2)" })] : [],
       lift: card ? [unhold({ workId: card.workId, reason: "Lift card hold (Shell v2)" })] : [],

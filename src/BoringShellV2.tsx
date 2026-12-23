@@ -1,5 +1,4 @@
 import { WorkingSignal, LiveProjectState, StatusUnknownState, useLiveness } from "./WorkingSignal";
-import type { FeedEntry } from "./demo";
 import { ShellV2NeedsMore, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
 import { ShellV2NeedsChip } from "./shellV2NeedsChip";
 import type { NeedsYouRow } from "./BoringInbox";
@@ -8,7 +7,6 @@ import type { NeedsYouRow } from "./BoringInbox";
 // Flipping it reads and writes one localStorage key.
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
 import { ShellV2StationStrip } from "./ShellV2StationStrip";
-import type { StudioLaneStages } from "./laneStage";
 import { ShellV2CockpitGrid } from "./ShellV2CockpitGrid";
 import { usePendingPromises } from "./ShellV2PromiseTrack";
 import { useShellV2Workspace } from "./shellV2Workspace";
@@ -196,7 +194,7 @@ function HoldControls({ targets, resolve, onDone, placement, request }: {
               ? setLifting(lifting?.scope === scope ? null : { scope, label: t.label, requests: t.lift, sig: liftSig(t) })
               : void run(scope, t.place, "Hold"))}>
             {placement === "transport" ? <><span aria-hidden="true">{t.held ? "▶" : "❚❚"}</span> {t.held ? "Resume" : "Hold"}</>
-              : t.held ? `${noun} held` : noun}
+              : <>{t.held ? `${noun} held` : noun}{scope === "card" && !t.disabled && <span className="shell-v2-hold-name" data-testid="shell-v2-hold-card-name">: {t.label}</span>}</>}
           </button>
         );
       })}
@@ -305,8 +303,6 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
-  /** Unused since the Promise track column was removed (12-22); kept so callers need no edit. */
-  projectLogs?: Record<string, FeedEntry[]>;
   onProject: (id: string) => void;
   onNewProject?: () => void;
   onSettings: () => void;
@@ -324,15 +320,11 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   overlordError?: { squadId: string; message: string } | null;
   controllerFlip?: ReactNode;
   feed: SchedulerFeed;
-  /** Unused since the Promise track column was removed (12-22). */
-  stages?: StudioLaneStages | null;
   workspace: boolean;
   selected: string | null;
   work: SchedulerWork | null;
   setSelected: (id: string | null) => void;
   onOpenLane: (projectId: string, laneId: string) => void;
-  onOpenExploringLane?: (projectId: string, laneId: string) => void;
-  canOpenLane?: (projectId: string, laneId: string) => boolean;
   onClassic: () => void;
   onCockpit?: () => void;
   cockpit?: {
@@ -376,7 +368,6 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   const mode = trackMode(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const laneRowGone = !!exploring && mode.showSlots && !mode.hasScheduledWork;
   useEffect(() => { if (laneRowGone) setSelected(null); }, [laneRowGone, setSelected]);
-  const selectedLaneId = exploring && exploring.projectId === project?.id.toLowerCase() ? exploring.laneId : null;
   const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} laneChat={!!laneId} onOpenLane={onOpenLane} onSuccessor={onSuccessor} onDecide={onDecide} onStartOverlord={onStartOverlord} overlordBusy={overlordBusy} overlordError={overlordError} />;
   // Cockpit: the header number is the rail's Needs you number (this project), because that is where the link goes; other projects' rows are linked separately.
   const railNeeds = usePublishedRailNeeds();
@@ -448,7 +439,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} right={right} station={station} stationId={stationId}
         rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}
-        status={feed.status} error={feed.error} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
+        status={feed.status} error={feed.error} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
         onRefresh={() => { pending.refresh(); feed.refresh(); }}
         more={<ShellV2NeedsMore queue={direction} onOpen={openAttention} />} />
     </main>

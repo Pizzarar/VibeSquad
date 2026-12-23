@@ -9,7 +9,7 @@ import {
   type BuildPageModel,
 } from "./ShellV2BuildTimelineStrip";
 import type { NeedsYouRow } from "./BoringInbox";
-import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logic";
+import type { ProposedSlot, SchedulerStatus } from "./shellV2Logic";
 import "./shellV2CockpitGrid.css";
 
 type CockpitCenterProps = {
@@ -18,8 +18,6 @@ type CockpitCenterProps = {
   status: SchedulerStatus | null;
   /** Last scheduler read failed (the status is the retained, stale one). */
   error?: boolean;
-  work: SchedulerWork | null;
-  selectedLaneId?: string | null;
   lanes: readonly { id: string; name: string }[];
   onOpenLane: (projectId: string, laneId: string) => void;
   proposal?: ProposedSlot;
