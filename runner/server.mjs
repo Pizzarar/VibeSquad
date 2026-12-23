@@ -245,6 +245,16 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         const { kind, ...who } = caller;
         return json(res, 200, who);
       }
+      if (req.method === 'POST' && parts[0] === 'usage' && parts[1] === 'refresh' && parts.length === 2) {
+        if (isAgent) return forbid(res, 'usage refresh is admin only');
+        const b = await readBody(req);
+        try {
+          const out = await runner.refreshUsage({ pool: typeof b.pool === 'string' && b.pool ? b.pool : undefined });
+          return json(res, 200, out);
+        } catch (e) {
+          return json(res, 400, { error: e?.message || String(e) });
+        }
+      }
       if (req.method === 'POST' && parts[0] === 'shutdown' && parts.length === 1) {
         // Graceful stop for the detached restart script (scripts/restart-runtime.mjs): Windows has no SIGTERM. It kills every
         // agent, so it is only served to the admin bearer (a missing/wrong one was rejected above) when a token is configured.
