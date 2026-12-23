@@ -65,15 +65,14 @@ test("Shell v2 owner snags on Home, Project and Decide", { timeout: 120_000, ski
       assert.equal(label, `▸ ${lanes.length - 5} more`);
       assert.doesNotMatch(await card.innerText(), /Bake-off candidate|Scratch pin/);
     });
-    await t.test("Needs you count includes decision cards and suppresses the empty state", async () => {
+    await t.test("One Decide count includes decision cards and hides the left Needs-you column", async () => {
       await station.getByRole("button", { name: /^Decide/ }).click();
       const desk = id("boring-decision-desk");
       await desk.locator('[data-testid^="boring-decision-card-"]').first().waitFor();
       const decisionCount = await desk.locator('[data-testid^="boring-decision-card-"]').count();
       assert.equal(decisionCount, 3);
-      const agentCount = await desk.getByTestId("boring-needs-you-item").count();
-      assert.equal(await desk.getByTestId("boring-needs-you-empty").count(), 0);
-      assert.equal(await desk.getByTestId("boring-needs-you-count").innerText(), String(agentCount + decisionCount));
+      assert.equal(await page.locator('[aria-labelledby="shell-v2-attention-title"]').count(), 0);
+      assert.match(await desk.getByTestId("one-decide-count").innerText(), new RegExp(`^${decisionCount} asks need you$`));
     });
   });
 });

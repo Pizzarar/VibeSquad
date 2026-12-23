@@ -64,12 +64,12 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
           const bounds = await workspace.locator(":scope > *").evaluateAll(columns =>
             columns.map(column => ({ left: column.getBoundingClientRect().left, right: column.getBoundingClientRect().right })));
           assert.equal(bounds.length, 1, "the workspace is the center column alone outside the Decision Desk page");
-          // Decision answers live on the Decision Desk page (and in the rail); open it for the batch box.
+          // One Decide page: single center column (left Needs-you column hides while Decide is open).
           await id("boring-station-bar").getByRole("button", { name: /^Decide/ }).click();
           await workspace.getByTestId("boring-decision-desk").waitFor();
           const deskBounds = await workspace.locator(":scope > *").evaluateAll(columns =>
             columns.map(column => ({ left: column.getBoundingClientRect().left, right: column.getBoundingClientRect().right })));
-          assert.equal(deskBounds.length, 2);
+          assert.equal(deskBounds.length, 1);
           // The batch box appears once an answer is queued.
           assert.equal(await id("boring-decision-send-btn").count(), 0);
           await workspace.getByTestId("boring-decision-desk").locator(".boring-decision-choice").first().click();
@@ -78,7 +78,7 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
           const sendBounds = await send.boundingBox();
           assert.ok(sendBounds.x >= deskBounds[0].left && sendBounds.x + sendBounds.width <= deskBounds[0].right);
           assert.ok(await send.evaluate(button => button.scrollWidth <= button.clientWidth));
-          assert.ok(deskBounds[0].right <= deskBounds[1].left + 1 && deskBounds[1].right <= width, JSON.stringify({ deskBounds, width }));
+          assert.ok(deskBounds[0].right <= width, JSON.stringify({ deskBounds, width }));
         }
       }
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
@@ -86,7 +86,6 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
       if (width >= 768) {
         if (!(await workspace.getByTestId("boring-decision-desk").count())) await id("boring-station-bar").getByRole("button", { name: /^Decide/ }).click();
         await workspace.getByTestId("boring-decision-desk").waitFor();
-        assert.match(await workspace.getByRole("region", { name: "Chat", exact: true }).innerText(), /Open a lane to chat/);
         assert.match(await id("shell-v2-selection").innerText(), /Review the first pass/);
         await id("shell-v2-back-classic").click();
         assert.equal(await workspace.count(), 0);
@@ -108,7 +107,7 @@ test("workspace Chat keeps permission actions and transcript visible at 720p", {
           routeHandlers: [["**/__vibesquad/scheduler/status", route => schedulerError
             ? route.fulfill({ status: 503, json: { ok: false } })
             : route.fulfill({ json: { ok: true, work, projects: {} } })]],
-          url: baseUrl + "/?demo=1&riff=1",
+          url: baseUrl + "/?demo=1&riff=1&agent=demo-aud",
           contextOptions: { viewport: { width, height }, colorScheme: theme },
           initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         });
@@ -123,9 +122,8 @@ test("workspace Chat keeps permission actions and transcript visible at 720p", {
           await page.getByRole("button", { name: /^Verify workspace layout · / }).click();
         }
         assert.equal(await page.locator("#home-decide").count(), 0, tag);
-        await page.keyboard.press("Control+j");
 
-        const chat = page.getByTestId("shell-v2-workspace").getByRole("region", { name: "Chat", exact: true });
+        const chat = page.getByRole("region", { name: "Chat", exact: true });
         // The deny note is typed in One Chat (always open from 1091px up), so the card holds its chip, not a second input.
         for (const action of ["perm-allow-btn", "perm-deny-btn", "perm-deny-note-chat"]) {
           const control = chat.getByTestId(action);

@@ -29,6 +29,7 @@ writeFileSync(
   `export * from ${JSON.stringify(reactUrl)};
 export const useRef = (init) => { const h = globalThis.__hs; const k = h.i++; if (!h.slots[k]) h.slots[k] = { current: init }; return h.slots[k]; };
 export const useMemo = (fn) => fn();
+export const useCallback = (fn) => fn;
 export const useSyncExternalStore = (_sub, get) => get();
 export const useEffect = (fn, deps) => { const h = globalThis.__hs; const k = h.i++; const prev = h.slots[k]; const same = prev && deps && prev.deps && deps.length === prev.deps.length && deps.every((d, j) => Object.is(d, prev.deps[j])); if (same) return; if (prev && typeof prev.cleanup === "function") prev.cleanup(); const cleanup = fn(); h.slots[k] = { deps, cleanup }; }; export const useLayoutEffect = useEffect;
 export const useState = (init) => { const h = globalThis.__hs; const k = h.i++; if (!(k in h.slots)) h.slots[k] = typeof init === "function" ? init() : init; return [h.slots[k], (v) => { h.slots[k] = typeof v === "function" ? v(h.slots[k]) : v; }]; };`,
@@ -82,12 +83,12 @@ writeFileSync(join(dir, "CardPayloadLine.mjs"), `import React from ${JSON.string
 writeFileSync(join(dir, "inboxCardType.mjs"), transformSync("inboxCardType.ts", readFileSync(join(ROOT, "src", "inboxCardType.ts"), "utf8"), { lang: "ts" }).code);
 stub("decideLink.mjs", `export const OPEN_DECIDE_EVENT = "vs:open-decide"; export const openDecideAt = () => {}; export const clearDecideTarget = () => {}; export const getDecideTarget = () => ({ askId: null, seq: 0 }); export const useDecideTarget = () => ({ askId: null, seq: 0 });`);
 writeFileSync(join(dir, "decideCounts.mjs"), transformSync("decideCounts.ts", readFileSync(join(ROOT, "src", "decideCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/(\w+)\.ts"/g, (_m, n) => `from "./${n}.mjs"`).replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
-stub("BoringInbox.mjs", `export const InboxChatDecisions = () => null; export const openNeedsYouRow = () => {};`);
+stub("BoringInbox.mjs", `export const BoringInbox = () => null; export const InboxChatDecisions = () => null; export const needsYouReason = () => ""; export const needsYouRows = () => []; export const openNeedsYouRow = () => {};`);
 stub("DecisionCard.mjs", ``);
-stub("pinActions.mjs", `export const dismissDecision = () => {};`);
-stub("paseo.mjs", `export const clearNeedsYou = async () => {}; export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => {};`);
+stub("pinActions.mjs", `export const createQuickBugsPin = async () => null; export const dismissDecision = () => {};`);
+stub("paseo.mjs", `export const clearNeedsYou = async () => {}; export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => {}; export const usePaseo = () => ({ agents: new Map(), rosterLoaded: true });`);
 stub("token-flag-text.mjs", `export const ownerNeedsYouOf = () => false;`);
-stub("userName.mjs", `export const getDeviceRole = () => "owner"; export const getLocalReadOnly = () => false;`);
+stub("userName.mjs", `export const getDeviceRole = () => "owner"; export const getLocalReadOnly = () => false; export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
 const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
 const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc + "\nexport { NewWaiver, ReviewWaivers, grantStatus, waiverScope };", { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
@@ -509,7 +510,7 @@ test("D4 P2 (UX R38 m2 + m4, idea-1070): wide rail grows past 580px; stacked lay
   const jsx = dd.slice(dd.indexOf('data-testid="boring-decision-desk"'));
   const feedIdx = jsx.indexOf('data-testid="boring-decision-feed"');
   const offscreenIdx = jsx.indexOf('data-testid="boring-decision-offscreen"');
-  const stripIdx = jsx.indexOf('data-testid="boring-decision-strip"');
+  const stripIdx = jsx.indexOf('{liveStatusSection}');
   assert.ok(feedIdx > 0 && offscreenIdx > 0 && stripIdx > 0 && feedIdx < offscreenIdx && offscreenIdx < stripIdx, "P2b m1: DOM/tab order is feed -> off-screen -> strip");
   assert.equal(DECISION_LEANS_OPT_IN, true, "leans stay opt-in");
 
@@ -566,12 +567,10 @@ test("F4 shows one oldest answer per project and six deferred answers with ages"
   const clickSummary = (fold) => fold.props.children[0].props.onClick({ preventDefault() {} });
   const title = walk(deferred, (n) => n.props?.id === "boring-decision-deferred-title")[0];
   const note = walk(deferred, (n) => n.props?.id === "boring-decision-deferred-note")[0];
-  const meta = walk(feed, (n) => n.props?.className === "boring-decision-section-meta")[0];
   assert.equal(deferred.type, "details");
   assert.equal(deferred.props.open, false);
   assert.equal(title.props.children.join(""), "Deferred · 6");
   assert.equal(note.props.children.trim(), "Held back: one creative question per project, 3 projects at a time. They move up as you answer.");
-  assert.equal(meta.props.children.join(""), "Oldest first · 5 shown · 6 deferred");
   assert.equal(deferred.props.children[1].props.className, "boring-decision-deferred-cards");
   for (const { team } of views) {
     const prominent = byId(feed, `boring-decision-squad-${team.id}`);
