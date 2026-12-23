@@ -127,11 +127,13 @@ test("wiring: pinned in the Overlord chat, inline in Timeline, bug pill in the c
 test("chat decisions include every valid fence newest first and preserve answered history", () => {
   const assistant = text => ({ item: { type: "assistant_message", text } });
   const user = (text, extra = {}) => ({ item: { type: "user_message", text, ...extra } });
+  const thirdTs = "2026-12-20T14:30:00.000Z";
+  const thirdRef = messageSourceRef("rn-overlord", { timestamp: thirdTs });
   const history = [
     assistant(FENCE("summary: First\ndo: Do first\nalt: Hold first") +
       FENCE("summary: Second\ndo: Do second") + FENCE("summary: Invalid")),
     assistant("Still waiting for direction."),
-    assistant(FENCE("summary: Third\nkind: answer")),
+    { timestamp: thirdTs, item: { type: "assistant_message", text: FENCE("summary: Third\nkind: answer") } },
     user("Automated reply", { serverPing: true }),
     user("Lane update", { senderId: "rn-feature" }),
   ];
@@ -139,6 +141,8 @@ test("chat decisions include every valid fence newest first and preserve answere
     .map(({ summary, answered }) => [summary, answered]);
   assert.deepEqual(states(), [["Third", false], ["Second", false], ["First", false]]);
   assert.deepEqual(states(user(alternativeText("Hold first")), user("My answer")),
+    [["Third", false], ["Second", false], ["First", true]]);
+  assert.deepEqual(states(user(alternativeText("Hold first")), user(encodeChatTransfer("My answer", thirdRef))),
     [["Third", true], ["Second", false], ["First", true]]);
   assert.deepEqual(states(user(approvalText({ action: "Do second" }))),
     [["Third", false], ["Second", true], ["First", false]]);
