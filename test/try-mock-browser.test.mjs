@@ -24,10 +24,10 @@ const previewHtml = n => `<!doctype html><body style="margin:0;height:100vh;back
   <p style="margin:0;padding:60px 20px">Sample build ${n}</p><button onclick="this.textContent='Hit '+(++this.dataset.n)" data-n="0">Hit 0</button></body>`;
 
 /** Runs before the app: a clock the test can move, polls it can fire, and stand-ins for screen capture and speech. */
-const fakes = `if (window.top === window) {
+const fakes = skin => `if (window.top === window) {
   localStorage.setItem("vs.vibePicked", "1");
   localStorage.setItem("vs.shell", "v2");
-  localStorage.setItem("vs.skin", "final-mock");
+  ${skin ? 'localStorage.setItem("vs.skin", "final-mock")' : 'localStorage.removeItem("vs.skin")'};
   localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));
   const realNow = Date.now.bind(Date);
   window.__skew = 0;
@@ -58,7 +58,7 @@ const fakes = `if (window.top === window) {
   };
 }`;
 
-async function withTry(t, run, { cards = [], viewport = { width: 1920, height: 1040 } } = {}) {
+async function withTry(t, run, { cards = [], skin = true, query = "&station=try", viewport = { width: 1920, height: 1040 } } = {}) {
   mkdirSync(shotsDir, { recursive: true });
   const now = new Date().toISOString();
   const agents = [{
@@ -81,7 +81,7 @@ async function withTry(t, run, { cards = [], viewport = { width: 1920, height: 1
     const { page } = await openPage({
       label: "try-mock", url: null,
       contextOptions: { viewport, colorScheme: "dark" },
-      initScript: fakes,
+      initScript: fakes(skin),
       routes: context => context.route("**/*", async route => {
         const request = route.request();
         const url = new URL(request.url());
@@ -133,6 +133,7 @@ async function withTry(t, run, { cards = [], viewport = { width: 1920, height: 1
           }
           case "/__vibesquad/tester/thread": state.thread.push(request.postDataJSON()); return route.fulfill({ json: { ok: true } });
         }
+        if (/\/runner\/agents\/[^/]+\/timeline$/.test(url.pathname)) return route.fulfill({ json: { entries: [], hasOlder: false } });
         if (url.pathname.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
         if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
         return route.continue();
@@ -140,16 +141,22 @@ async function withTry(t, run, { cards = [], viewport = { width: 1920, height: 1
       defaultTimeout: 10_000,
     });
     page.on("pageerror", error => errors.push(error.message));
-    await page.goto(`${baseUrl}/?team=${project.id}&station=try`, { waitUntil: "domcontentloaded" });
-    const tab = page.locator("#station-tab-try");
-    if (await tab.isVisible().catch(() => false)) await tab.click();
     const monitor = page.getByTestId("shell-v2-try-monitor");
-    await monitor.waitFor();
+    const openTry = async where => {
+      await page.goto(`${baseUrl}/?team=${project.id}${where}`, { waitUntil: "domcontentloaded" });
+      await page.locator("#station-tab-try").click();
+      await monitor.waitFor();
+    };
+    await openTry(query);
+    // The browser routes a press by the last painted frame. Pressing within a frame or two of a change under the pointer
+    // (the picker covering the build) sends it to what was there before, faster than any person can.
+    const painted = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(done)))));
     const tool = name => monitor.getByRole("toolbar", { name: "Marking tools" }).getByRole("button", { name, exact: true });
     const picker = monitor.locator(".try-mock-picker");
     const draw = async (name, from, to = from) => {
       await tool(name).click();
       const box = await picker.boundingBox();
+      await painted();
       await page.mouse.move(box.x + from[0] * box.width, box.y + from[1] * box.height);
       await page.mouse.down();
       await page.mouse.move(box.x + to[0] * box.width, box.y + to[1] * box.height, { steps: 4 });
@@ -160,7 +167,7 @@ async function withTry(t, run, { cards = [], viewport = { width: 1920, height: 1
     const poll = delay => page.evaluate(value => window.__poll(value), delay);
     const shot = name => page.screenshot({ path: join(shotsDir, `${name}.png`) });
     const button = name => monitor.getByRole("button", { name, exact: true });
-    await run({ page, state, monitor, tool, picker, draw, at, poll, shot, button, note: monitor.getByLabel("Your note for this mark") });
+    await run({ page, state, monitor, openTry, painted, tool, picker, draw, at, poll, shot, button, note: monitor.getByLabel("Your note for this mark") });
     assert.deepEqual(errors, []);
   });
 }
@@ -190,9 +197,10 @@ const lowContrast = page => page.evaluate(() => {
 });
 
 test("Try mock: marks go to all three buckets, a failed send retries as the same report, and every theme reads", { skip }, async t => {
-  await withTry(t, async ({ page, state, monitor, draw, at, shot, button, note }) => {
+  await withTry(t, async ({ page, state, monitor, painted, draw, at, shot, button, note }) => {
     await monitor.getByText("No marks yet.", { exact: false }).waitFor();
     await monitor.getByText("since it loaded", { exact: false }).waitFor();
+    await painted();
     await monitor.frameLocator("iframe").getByRole("button", { name: "Hit 0" }).click();
     await monitor.frameLocator("iframe").getByRole("button", { name: "Hit 1" }).waitFor();
 
@@ -393,10 +401,11 @@ test("Try mock: a still is asked for only on click, shown before sending, and al
 });
 
 test("Try mock: fits the narrowest desktop shell (601px; phones get PhoneCockpit), and with the skin off the plain monitor is back", { skip }, async t => {
-  await withTry(t, async ({ page, state, monitor, tool, shot, button, note }) => {
+  await withTry(t, async ({ page, state, monitor, openTry, painted, tool, shot, button, note }) => {
     await page.setViewportSize({ width: 601, height: 800 });
     await page.waitForTimeout(300);
     await tool("Mark").click();
+    await painted();
     await monitor.locator(".try-mock-picker").click();
     await note.waitFor();
     await shot("try-mark-dark-601");
@@ -409,7 +418,20 @@ test("Try mock: fits the narrowest desktop shell (601px; phones get PhoneCockpit
     await button("Discard").click();
 
     await page.setViewportSize({ width: 1920, height: 1040 });
-    await page.evaluate(() => { delete document.documentElement.dataset.skin; });
+    // The same three steps as Settings (writeSkin): the shared frame listens for the event, not the attribute.
+    const skinOff = () => page.evaluate(() => {
+      localStorage.removeItem("vs.skin");
+      delete document.documentElement.dataset.skin;
+      window.dispatchEvent(new Event("vs:skin-changed"));
+    });
+    // On the project's overview the old look has no Try panel: its Try tab is the build-flow grid.
+    await skinOff();
+    await page.locator(".try-mock").waitFor({ state: "detached" });
+    await page.getByRole("heading", { name: "Build flow" }).waitFor();
+    // On the project's other tabs the old look keeps the plain monitor in the panel.
+    await openTry("&tab=inbox");
+    await page.locator(".try-mock").waitFor();
+    await skinOff();
     await monitor.getByRole("button", { name: "Tag a spot" }).waitFor();
     assert.equal(await page.locator(".try-mock").count(), 0);
     await monitor.getByRole("button", { name: "Refresh" }).waitFor();
@@ -420,4 +442,12 @@ test("Try mock: fits the narrowest desktop shell (601px; phones get PhoneCockpit
     await monitor.getByText("Hit sent to Bugs.").waitFor();
     assert.deepEqual(Object.keys(state.reports[0].telemetry).sort(), ["clickedPoint", "versionId", "viewport"]);
   });
+});
+
+test("Try mock: loading with the skin off from the start opens the plain monitor", { skip }, async t => {
+  await withTry(t, async ({ page, monitor }) => {
+    await monitor.getByRole("button", { name: "Tag a spot" }).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.skin), undefined);
+    assert.equal(await page.locator(".try-mock").count(), 0);
+  }, { skin: false, query: "&tab=inbox" });
 });
