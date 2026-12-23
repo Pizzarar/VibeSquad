@@ -1,13 +1,14 @@
 import { WorkingSignal, useRunnerLink } from "./WorkingSignal";
 import { liveProjectState } from "./workingSignalLogic";
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
+import { useOpenDecisions } from "./BoringDecisionDesk";
 import { migrateLastFolder, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { refreshTeams, SLEEP_FOLDER_NAME, snapshotTeams, type FolderDef } from "./teams";
 import { setPref } from "./prefs";
 import { useTheme } from "./useBotFace";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { initials, inkFor } from "./pixel";
-import { nextRailIndex, type RailProject } from "./shellV2ProjectRailLogic";
+import { jumpToAsk, nextRailIndex, type RailProject } from "./shellV2ProjectRailLogic";
 import { railInitials } from "./shellV2RailInitials";
 import { openDecideAt } from "./decideLink";
 import { UtilityIcon } from "./utilityIcons";
@@ -75,6 +76,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
   variant?: "cockpit";
 }) {
   const link = useRunnerLink();
+  const openDecisions = useOpenDecisions();
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [moreBelow, setMoreBelow] = useState(false);
   const list = useRef<HTMLDivElement>(null);
@@ -219,6 +221,11 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
     });
   };
 
+  const openProjectInDecide = (projectId: string) => {
+    const first = openDecisions.find(item => item.squad.toLowerCase() === projectId.toLowerCase());
+    jumpToAsk(first?.id, onDecide);
+  };
+
   const renderProject = (project: RailProject) => {
     const { id, name, needsYou } = project;
     const live = liveProjectState(link, project.state);
@@ -279,6 +286,9 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
           <WorkingSignal marker="label" running={railRunning} className="shell-v2-rail-working-label" testId="rail-working-label" />
           <span className="shell-v2-rail-state">{live.short}</span>
         </button>
+        {needsYou > 0 && <button type="button" className="shell-v2-rail-decide-jump"
+          aria-label={`Open in Decide (${name})`} title="Open in Decide"
+          onClick={() => openProjectInDecide(id)}>Open in Decide</button>}
         {canEdit && <button type="button" className="shell-v2-rail-action" aria-label={`Move ${name} to folder…`}
           title="Move to folder…" onClick={() => openDialog({ kind: "move", project })}>⋯</button>}
       </div>

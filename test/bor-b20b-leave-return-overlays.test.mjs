@@ -113,11 +113,11 @@ async function checkContrast(button) {
 }
 
 for (const theme of ["dark", "light"]) {
-  test(`B20b/B20c: ${theme} station navigation, shell overlays and default Home landing`, { timeout: 180_000 }, async t => {
+  test(`B20b/B20c: ${theme} station navigation, shell overlays and default Home landing`, async t => {
     const chromium = resolvePlaywright({ npx: false })?.chromium;
     const exe = findBrowser();
     assert.ok(chromium && exe, "B20b requires Playwright and Chromium");
-    await withBrowserSession({ signal: t.signal, chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
       for (const [width, height] of [[1280, 720], [1440, 900], [1920, 1080]]) {
         const options = {
           defaultTimeout: 8_000,

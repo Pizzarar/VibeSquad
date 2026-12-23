@@ -19,8 +19,8 @@ const registry = { ...TEAMS_REGISTRY, teams: [{ ...team, lanes: [
   ...realLanes,
 ] }] };
 
-test("Shell v2 owner snags on Home, Project and Decide", { timeout: 120_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Shell v2 owner snags on Home, Project and Decide", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -42,10 +42,10 @@ test("Shell v2 owner snags on Home, Project and Decide", { timeout: 120_000, ski
         const bounds = await id("shell-v2-frame").boundingBox();
         assert.ok(bounds.height <= 120, `Shell frame is ${bounds.height}px tall`);
       };
+      // Home has no Promise track column since 12-22 (idea-3140); its list is Timeline's Coming.
       const track = id("shell-v2-track");
-      await track.locator(".shell-v2-track-heading").getByText("Live", { exact: true }).waitFor();
-      await track.getByTestId("shell-v2-live-lane").first().waitFor();
-      assert.equal(await track.getByTestId("shell-v2-promise-slot").count(), 0);
+      await card.waitFor();
+      assert.equal(await track.count(), 0);
       await checkFrame();
       await card.getByRole("button", { name: "VibeSquad", exact: true }).click();
       await id("shell-v2-cockpit-grid").waitFor();
@@ -77,8 +77,8 @@ test("Shell v2 owner snags on Home, Project and Decide", { timeout: 120_000, ski
   });
 });
 
-test("Home Try recovers from a stalled request and renders empty and playable results", { timeout: 120_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Home Try recovers from a stalled request and renders empty and playable results", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let requests = 0;
     const { page } = await openPage({
       url: null,
@@ -108,8 +108,8 @@ test("Home Try recovers from a stalled request and renders empty and playable re
   });
 });
 
-test("cold focus at 320px uses the phone safe area with Shell v2 selected", { timeout: 120_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("cold focus at 320px uses the phone safe area with Shell v2 selected", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, context } = await openPage({
       url: null,
       contextOptions: { viewport: { width: 320, height: 700 }, isMobile: true, hasTouch: true },

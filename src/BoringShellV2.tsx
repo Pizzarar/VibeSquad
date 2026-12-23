@@ -1,17 +1,15 @@
-import { WorkingSignal, LiveProjectState, StatusUnknownState, useLiveness } from "./WorkingSignal";
-import { filterAwakeViews } from "./boringFolders";
-import type { FeedEntry } from "./demo";
+import { WorkingSignal, LiveProjectState, StatusUnknownState, useLiveness, useRunnerLink } from "./WorkingSignal";
+import { liveRunning } from "./workingSignalLogic";
 import { ShellV2NeedsMore, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
 import { openDecideAt } from "./decideLink";
 import type { NeedsYouRow } from "./BoringInbox";
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
-// transport header and the Promise track beside the workspace.
+// transport header beside the workspace (the Promise track column was removed 12-22; its list is Timeline's Coming).
 // Flipping it reads and writes one localStorage key.
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
 import { ShellV2StationStrip } from "./ShellV2StationStrip";
-import type { StudioLaneStages } from "./laneStage";
 import { ShellV2CockpitGrid } from "./ShellV2CockpitGrid";
-import { ShellV2PromiseTrack, usePendingPromises } from "./ShellV2PromiseTrack";
+import { usePendingPromises } from "./ShellV2PromiseTrack";
 import { useShellV2Workspace } from "./shellV2Workspace";
 import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
 import { ShellV2TransportBar } from "./ShellV2TransportBar";
@@ -19,13 +17,13 @@ import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import { AnswerNoticeDock } from "./BoringDecisionDesk";
 import {
-  applyPlain, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
-  revertProjectToClassic, revertState, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
+  applyPlain, applySkin, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
+  revertProjectToClassic, revertState, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SHELL_EVENT, SKIN_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
 import "./boringShellV2.css";
 import "./shellV2Weird.css";
-import { PlainToggle } from "./ShellV2Weird";
+import { ChromeStrip, PlainToggle } from "./ShellV2Weird";
 import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
 import { projectRailItems } from "./shellV2ProjectRailLogic";
@@ -53,6 +51,20 @@ export function usePlainAttribute() {
     window.addEventListener("storage", sync);
     return () => {
       window.removeEventListener(PLAIN_EVENT, sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+}
+
+/** Keeps html[data-skin] in step with vs.skin (this tab's writes and other tabs'). */
+export function useSkinAttribute() {
+  useEffect(() => {
+    const sync = () => applySkin();
+    sync();
+    window.addEventListener(SKIN_EVENT, sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener(SKIN_EVENT, sync);
       window.removeEventListener("storage", sync);
     };
   }, []);
@@ -177,6 +189,7 @@ function HoldControls({ targets, resolve, onDone, placement, request }: {
       refocus.current = scope;
       setBusy(false);
       onDone();
+      window.dispatchEvent(new Event(SCHEDULER_CHANGED_EVENT));
     }
   };
   return (
@@ -200,7 +213,7 @@ function HoldControls({ targets, resolve, onDone, placement, request }: {
               ? setLifting(lifting?.scope === scope ? null : { scope, label: t.label, requests: t.lift, sig: liftSig(t) })
               : void run(scope, t.place, "Hold"))}>
             {placement === "transport" ? <><span aria-hidden="true">{t.held ? "▶" : "❚❚"}</span> {t.held ? "Resume" : "Hold"}</>
-              : t.held ? `${noun} held` : noun}
+              : <>{t.held ? `${noun} held` : noun}{scope === "card" && !t.disabled && <span className="shell-v2-hold-name" data-testid="shell-v2-hold-card-name">: {t.label}</span>}</>}
           </button>
         );
       })}
@@ -305,11 +318,10 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, projectLogs, openAttention, onDecide, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, stages, workspace, selected, work, setSelected, onOpenLane, onOpenExploringLane, canOpenLane, onClassic, cockpit, onCockpit }: {
+export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
-  projectLogs: Record<string, FeedEntry[]>;
   onProject: (id: string) => void;
   onNewProject?: () => void;
   onSettings: () => void;
@@ -327,16 +339,15 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   overlordError?: { squadId: string; message: string } | null;
   controllerFlip?: ReactNode;
   feed: SchedulerFeed;
-  stages: StudioLaneStages | null;
   workspace: boolean;
   selected: string | null;
   work: SchedulerWork | null;
   setSelected: (id: string | null) => void;
   onOpenLane: (projectId: string, laneId: string) => void;
-  onOpenExploringLane?: (projectId: string, laneId: string) => void;
-  canOpenLane?: (projectId: string, laneId: string) => boolean;
   onClassic: () => void;
   onCockpit?: () => void;
+  /** Navigate → Project overview is on screen: an open station hides (stays mounted) so the overview shows. */
+  overview?: boolean;
   cockpit?: {
     mainRef: Ref<HTMLElement>;
     banners: ReactNode;
@@ -345,6 +356,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     exposure: ReactNode;
   };
 }) {
+  useSkinAttribute();
   const holdPending = useRef(false);
   const [holdBusy, setHoldBusy] = useState(false);
   const holdRequest = { pending: holdPending, busy: holdBusy, setBusy: setHoldBusy };
@@ -356,7 +368,6 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     projectId: project?.id ?? null, projectName: project?.name, laneId, laneName, workId: work?.workId ?? null,
   });
   const targets = targetsFor(feed.status);
-  const projectHeld = targets.all.held;
   const attention = useCockpitAttention(projectViews, owner, projectFolders);
   const direction = useDirectionQueue(projectViews.find(view => view.team.id === project?.id), attention);
   const [directionRequested, setDirectionRequested] = useState(false);
@@ -369,6 +380,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   // No scheduler snapshot, or the last read failed: the header makes no live "Building" claim (the strip uses the same rule).
   const liveGate = useLiveness(!!feed.status && !feed.error);
   const statusUnknown = owner && !liveGate.known;
+  const link = useRunnerLink();
+  const agentsRunning = projectViews.some(view => (!project || view.team.id === project.id) && liveRunning(view.running, link) > 0);
   const wave = project ? feed.status?.projects[project.id.toLowerCase()]?.waveNumber : undefined;
   const waveNumber = typeof wave === "number" && Number.isSafeInteger(wave) && wave > 0 ? wave : undefined;
   const classic = <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>;
@@ -381,11 +394,6 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   const mode = trackMode(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const laneRowGone = !!exploring && mode.showSlots && !mode.hasScheduledWork;
   useEffect(() => { if (laneRowGone) setSelected(null); }, [laneRowGone, setSelected]);
-  const selectedLaneId = exploring && exploring.projectId === project?.id.toLowerCase() ? exploring.laneId : null;
-  const track = <ShellV2PromiseTrack key={`track:${project?.id ?? ""}`} owner={owner} project={project} pending={pending}
-    feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
-    laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld}
-    awakeViews={filterAwakeViews(projectViews, projectFolders)} projectLogs={projectLogs} onOpenLane={onOpenLane} onOpenExploringLane={onOpenExploringLane} canOpenLane={canOpenLane} />;
   const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} laneChat={!!laneId} onOpenLane={onOpenLane} onSuccessor={onSuccessor} onDecide={onDecide} onStartOverlord={onStartOverlord} overlordBusy={overlordBusy} overlordError={overlordError} />;
   // Cockpit: the header number is the rail's Needs you number (this project), because that is where the link goes; other projects' rows are linked separately.
   const railNeeds = usePublishedRailNeeds();
@@ -439,6 +447,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
 
   const frame = (stations: ReactNode) => (
     <section className="shell-v2-frame" data-testid="shell-v2-frame" aria-label="Shell v2">
+      <ChromeStrip active={liveGate.known && agentsRunning} needsYou={decideCount !== null && decideCount > 0} />
       {header}
       {stations}
     </section>
@@ -450,9 +459,9 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
     {frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
-      <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right} station={station} stationId={stationId}
+      <ShellV2CockpitGrid projectId={project.id} owner={owner} right={right} station={station} stationId={stationId}
         rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}
-        status={feed.status} error={feed.error} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
+        status={feed.status} error={feed.error} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
         onRefresh={() => { pending.refresh(); feed.refresh(); }}
         more={<ShellV2NeedsMore queue={direction} onOpen={openAttention} />} />
       {/* idea-3424: answer notices with no answer surface mounted; in flow under the grid, so they cover nothing */}
@@ -463,5 +472,5 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   return <>{attention.observers}
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} /></div>}
     {frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} />)}{track}{right}{navigate}</>;
+    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} />)}{right}{navigate}</>;
 }

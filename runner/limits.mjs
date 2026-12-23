@@ -281,7 +281,7 @@ export function agyNextPollMs(rows, prev, { at, slowMs = AGY_POLL_SLOW_MS, fastM
 }
 
 // Polls at most once per floor (minIntervalMs, or fastIntervalMs while a pool is hot: agyNextPollMs), one in flight
-// (concurrent calls return []). poll.shutdown() kills an in-flight agy.
+// (concurrent calls return [], or join the in-flight poll when force=true). poll.shutdown() kills an in-flight agy.
 export function createAgyUsagePoller({ store, usageProvider = defaultUsageProvider, run = runAgyUsageIsolated, minIntervalMs = AGY_POLL_SLOW_MS, fastIntervalMs = AGY_POLL_FAST_MS, fastAtPct = AGY_POLL_FAST_AT_PCT, projectPct = AGY_POLL_PROJECT_PCT, now = Date.now, canRun = () => true } = {}) {
   let busy = false;
   let lastAt = 0;
@@ -289,25 +289,32 @@ export function createAgyUsagePoller({ store, usageProvider = defaultUsageProvid
   const readings = new Map(); // provider|window -> last parsed reading (not store.last: that only holds changed records)
   let current = null;
   let stopped = false;
-  const poll = async function poll(agentId) {
-    if (busy || stopped || now() - lastAt < floorMs) return [];
+  let inFlight = null;
+  const poll = async function poll(agentId, { force = false } = {}) {
+    if (stopped) return [];
+    if (busy) return force && inFlight ? inFlight : [];
+    if (!force && now() - lastAt < floorMs) return [];
     // idea-349 (canRun, off by default since idea-701: the default run is isolated): a spawned `agy` on the shared backend announces "subagents and background tasks stopped due to server restart"
     // to live agy sessions. Skip (without spending the interval) while any agy agent is mid-turn or holding background work.
     try { if (!canRun(agentId)) return []; } catch { return []; }
     busy = true;
     lastAt = now();
-    try {
-      const text = await run({ usageProvider, onChild: (c) => { current = c; } });
-      if (stopped) return [];
-      const rows = parseAgyUsage(text, usageProvider);
-      const at = now();
-      // Empty/unparseable output keeps the current floor (like a rejected run): no reading is not a cool reading.
-      if (rows.length) floorMs = agyNextPollMs(rows, readings, { at, slowMs: minIntervalMs, fastMs: fastIntervalMs, fastAtPct, projectPct });
-      for (const r of rows) readings.set(`${r.provider}|${r.window}`, { usedPct: r.usedPct, resetsAt: r.resetsAt, at });
-      return rows.map((r) => store.record({ ...r, source: 'provider', agentId }, at)).filter(Boolean);
-    } catch { return []; } finally { busy = false; current = null; }
+    inFlight = (async () => {
+      try {
+        const text = await run({ usageProvider, onChild: (c) => { current = c; } });
+        if (stopped) return [];
+        const rows = parseAgyUsage(text, usageProvider);
+        const at = now();
+        // Empty/unparseable output keeps the current floor (like a rejected run): no reading is not a cool reading.
+        if (rows.length) floorMs = agyNextPollMs(rows, readings, { at, slowMs: minIntervalMs, fastMs: fastIntervalMs, fastAtPct, projectPct });
+        for (const r of rows) readings.set(`${r.provider}|${r.window}`, { usedPct: r.usedPct, resetsAt: r.resetsAt, at });
+        return rows.map((r) => store.record({ ...r, source: 'provider', agentId }, at)).filter(Boolean);
+      } catch { return []; } finally { busy = false; current = null; inFlight = null; }
+    })();
+    return inFlight;
   };
   poll.floorMs = () => floorMs;
+  poll.busy = () => busy;
   poll.shutdown = () => { stopped = true; if (current) killTree(current); current = null; };
   return poll;
 }

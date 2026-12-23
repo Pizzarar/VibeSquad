@@ -22,10 +22,10 @@ const ask = "Review this part of the station and draft a Promise for owner appro
 const context = `${ask}\nProject: Project\nStation: Gallery`;
 const count = (text, part) => text.split(part).length - 1;
 
-test("station Send to lane: retarget and draft, never a direct send; flag off or no composer sends as before", { timeout: 280_000 }, async t => {
+test("station Send to lane: retarget and draft, never a direct send; flag off or no composer sends as before", async t => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable); // a skip is not a pass
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 280_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const open = async ({ flags = {}, scheme = "dark", agents = [overlord, release, art], viewport = { width: 1440, height: 900 } } = {}) => {
       const sent = [];
       const reply = { status: 200 };

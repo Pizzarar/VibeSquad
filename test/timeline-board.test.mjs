@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildTimelineBoard, NO_REASON_RECORDED } from "../src/timelineBoardLogic.ts";
 import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
-import { itemContext } from "../src/timelineBoardLayout.ts";
+import { countNotes, itemContext } from "../src/timelineBoardLayout.ts";
 
 const P = "site";
 const agent = (id, over = {}) => ({ id, status: "running", title: `T-${id}`, createdAt: "2026-12-21T10:00:00Z", labels: {}, ...over });
@@ -278,4 +278,17 @@ test("itemContext: live=false says last known and never claims no agent confirme
   assert.doesNotMatch(stale, /no agent confirmed running/);
   assert.match(itemContext({ ...item, bucket: "blocked" }, "desk", "site", Date.now(), false), /Blocked \(last known\)/);
   assert.match(itemContext({ ...item, bucket: "coming" }, "desk", "site", Date.now(), false), /Coming \(last known\)/);
+});
+
+test("M4: stopped work (retired needs-owner, not held) is not 'needs you' on the Board", () => {
+  const b = run(status({ work: [
+    w("s1", "a", "blocked", { retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED" } }),
+    w("s2", "a", "parked", { dispatch: { status: "needs-owner", reason: "PROMISE_UNAUTHORIZED" } }),
+    w("h1", "a", "held", { retired: { outcome: "needs-owner", reason: "X_Y" } }),
+  ] }), [view([{ lane: L("a") }])]);
+  const get = id => byLane(b, "a").blocked.find(i => i.workId === id);
+  assert.deepEqual([get("s1").waitsOn, get("s1").stopped, get("s1").reasonCode], ["other", true, "PROMISE_UNAUTHORIZED"]);
+  assert.deepEqual([get("s2").waitsOn, get("s2").stopped], ["other", true]);
+  assert.deepEqual([get("h1").waitsOn, get("h1").stopped], ["owner", undefined]);
+  assert.equal(countNotes(b).needYou, 1);
 });

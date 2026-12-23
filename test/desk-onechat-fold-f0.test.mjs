@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { rolldown } from "rolldown";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -184,7 +185,7 @@ const skip = browserSkipReason({ pw, exe });
 const shots = process.env.VS_TEST_SHOT_DIR;
 if (shots) mkdirSync(shots, { recursive: true });
 
-test("One Chat composer: verbs, chip and one-send recipient; other composers are unchanged", { timeout: 180_000, skip }, async t => {
+test("One Chat composer: verbs, chip and one-send recipient; other composers are unchanged", { timeout: 180_000 + BROWSER_SLOT_WAIT_MS, skip }, async t => {
   const { build, preview } = await import("vite");
   const react = (await import("@vitejs/plugin-react")).default;
   const outDir = mkdtempSync(join(tmpdir(), "onechat-fold-f0-dist-"));
@@ -214,7 +215,7 @@ test("One Chat composer: verbs, chip and one-send recipient; other composers are
     const p = await preview({ configFile: false, root: ROOT, logLevel: "error", build: { outDir }, preview: { port: 0, host: "127.0.0.1" } });
     return { server: p.httpServer, baseUrl: `http://127.0.0.1:${p.httpServer.address().port}` };
   };
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
     const parked = [];
     let inboxDown = true;
     const routeHandlers = [

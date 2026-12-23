@@ -26,7 +26,7 @@ const decisions = [{ id: "ask-studio", squad: "studio", squadName: "Studio", lan
   ask: "Approve the checkpoint layout?", structured: true, kind: "answer", ts: now, source: "log" }];
 
 for (const theme of ["dark", "light"]) {
-  test(`Home opens by default and connects Projects, Decide, Try and Discovery in ${theme}`, { timeout: 120_000 }, async t => {
+  test(`Home opens by default and connects Projects, Decide, Try and Discovery in ${theme}`, async t => {
     const { chromium } = resolvePlaywright({ npx: false });
     const screenshotDir = join(homedir(), ".cache", "vs-test-tmp", "desk-w4-home");
     mkdirSync(screenshotDir, { recursive: true });
@@ -57,7 +57,7 @@ for (const theme of ["dark", "light"]) {
       }
     };
 
-    await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       const { page } = await openPage({
         url: baseUrl + "/",
         routes: null,

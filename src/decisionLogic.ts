@@ -9,7 +9,7 @@
 //   ```
 //
 // `summary` is required. A `kind: answer` question can omit `do`. The optional riff route must be a lane slug.
-import { decodeChatTransfer, messageSourceRef } from "./contextChipLogic.ts";
+import { decodeChatTransfer, messageSource, messageSourceRef } from "./contextChipLogic.ts";
 
 export const DECISION_MARKER = "vs:decision";
 export const DECISION_MAX_ALTS = 6;
@@ -126,6 +126,39 @@ type DecisionEntry = NonNullable<Parameters<typeof messageSourceRef>[1]> & {
   item?: { owner?: boolean; senderId?: string; serverPing?: boolean; resume?: boolean; origin?: string };
 };
 
+type UserReply = { chatId: string; text: string; transferRef?: string };
+
+const isChoiceReply = (text: string) =>
+  text.startsWith("Approved: ") || text.startsWith("Not the recommended fix. Do this instead: ");
+
+function isOwnerUserMessage(item: DecisionEntry["item"]): item is { type: "user_message"; text: string } {
+  return item?.type === "user_message"
+    && typeof item.text === "string"
+    && item.text.trim().length > 0
+    && !item.senderId
+    && !item.serverPing
+    && !item.resume
+    && item.owner !== false
+    && item.origin !== "bg-wake";
+}
+
+function parseUserReply(agentId: string, entry: DecisionEntry | undefined): UserReply | null {
+  if (!entry || !isOwnerUserMessage(entry.item)) return null;
+  const text = entry.item.text.trim();
+  const transfer = decodeChatTransfer(text);
+  if (!transfer && !isChoiceReply(text)) return null;
+  return { chatId: entry.sourceAgentId ?? agentId, text, transferRef: transfer?.sourceRef };
+}
+
+function matchesReply(offer: DecisionOffer, source: string, reply: UserReply, agentId: string): boolean {
+  if (source !== reply.chatId && reply.chatId !== agentId) return false;
+  if (reply.transferRef) return reply.transferRef === offer.sourceRef;
+  if (isChoiceReply(reply.text)) {
+    return approvalText(offer) === reply.text || offer.alternatives.some(alt => alternativeText(alt) === reply.text);
+  }
+  return false;
+}
+
 export function chatDecisionStates(
   agentId: string,
   entries: readonly DecisionEntry[],
@@ -143,17 +176,12 @@ export function chatDecisionStates(
         offers.delete(offer.id);
         offers.set(offer.id, { offer, chatId, answered });
       }
-    } else if (item.type === "user_message" && !item.senderId && !item.serverPing && !item.resume &&
-      item.owner !== false && item.origin !== "bg-wake") {
-      const text = item.text.trim();
-      const transfer = decodeChatTransfer(text);
-      const isChoice = text.startsWith("Approved: ") || text.startsWith("Not the recommended fix. Do this instead: ");
-      const replyTo = [...offers.values()].reverse().find(({ offer, chatId: source, answered }) => {
-        if (answered || (source !== chatId && chatId !== agentId)) return false;
-        if (transfer) return transfer.sourceRef === offer.sourceRef;
-        if (isChoice) return approvalText(offer) === text || offer.alternatives.some(alt => alternativeText(alt) === text);
-        return source === chatId;
-      });
+    } else {
+      const reply = parseUserReply(agentId, entry);
+      if (!reply) continue;
+      const replyTo = [...offers.values()].reverse().find(
+        ({ offer, chatId: source, answered }) => !answered && matchesReply(offer, source, reply, agentId),
+      );
       if (replyTo) replyTo.answered = true;
     }
   }
@@ -165,24 +193,57 @@ export function chatDecisionStates(
 /** Show the newest offer or an older unanswered question. */
 export function decisionFromEntries(
   agentId: string,
-  entries: Parameters<typeof messageSourceRef>[1][],
+  entries: readonly (DecisionEntry | undefined)[],
   isDismissed: (id: string) => boolean = () => false,
 ): DecisionOffer | null {
   let newest = true;
-  const repliedIn = new Set<string>();
+  const replies: UserReply[] = [];
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
+    const reply = parseUserReply(agentId, entry);
+    if (reply) {
+      replies.push(reply);
+      continue;
+    }
     const it = entry?.item;
-    const chatId = entry?.sourceAgentId ?? agentId;
-    if (it?.type === "user_message") repliedIn.add(chatId);
     if (it?.type !== "assistant_message" || typeof it.text !== "string" || !it.text.trim()) continue;
-    const offer = decisionFromText(agentId, it.text, messageSourceRef(agentId, entries[i]));
-    if (offer && !isDismissed(offer.id) && (offer.kind === "answer" ? !repliedIn.has(chatId) : newest)) {
-      return offer;
+    const chatId = entry?.sourceAgentId ?? agentId;
+    const offer = decisionFromText(agentId, it.text, messageSourceRef(agentId, entry));
+    if (offer) {
+      const matchIdx = replies.findIndex(r => matchesReply(offer, chatId, r, agentId));
+      if (matchIdx !== -1) replies.splice(matchIdx, 1);
+      else if (!isDismissed(offer.id) && (offer.kind === "answer" || newest)) return offer;
     }
     newest = false;
   }
   return null;
+}
+
+/** Whether a plain composer send to `agentId` may dismiss its pinned `kind: "answer"` card. */
+export function canDismissPinnedAnswer(
+  offer: DecisionOffer | null | undefined,
+  opts: {
+    agentId: string;
+    predecessorId?: string;
+    typedText: string;
+    slashCommands: readonly string[];
+    overrideText?: string;
+    alreadyDismissed?: boolean;
+    canAnswer?: boolean;
+  },
+): offer is DecisionOffer {
+  if (!offer || offer.kind !== "answer") return false;
+  if (opts.canAnswer === false || opts.alreadyDismissed) return false;
+  if (opts.overrideText !== undefined) return false;
+  const typed = opts.typedText.trim();
+  if (!typed) return false;
+  const knownCommands = new Set(opts.slashCommands.map((cmd) => cmd.toLowerCase()));
+  if (knownCommands.has(typed.split(/\s/, 1)[0].toLowerCase())) return false;
+  if (offer.sourceRef) {
+    const origin = messageSource(offer.sourceRef)?.agentId;
+    if (origin !== opts.agentId && (!opts.predecessorId || origin !== opts.predecessorId)) return false;
+  }
+  return true;
 }
 
 /** The text sent to the Overlord when the owner taps a button. Plain sentences: the Overlord reads them as the owner's reply. */

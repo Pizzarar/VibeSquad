@@ -31,10 +31,10 @@ const paintedAs = (el, token, prop = "borderTopColor") => el.evaluate((node, [na
   return getComputedStyle(node)[key] === want;
 }, [token, prop]);
 
-test("decision reply: One Chat chip resolves the decision; flag off or no composer keeps the box", { timeout: 280_000 }, async t => {
+test("decision reply: One Chat chip resolves the decision; flag off or no composer keeps the box", async t => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable); // a skip is not a pass
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 280_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const open = async ({ items = [free, options, yesno], flags = {}, scheme = "dark", viewport = { width: 1440, height: 900 }, agents = [overlord] } = {}) => {
       const answers = [];
       const toAgents = [];

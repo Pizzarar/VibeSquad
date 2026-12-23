@@ -36,7 +36,8 @@ writeFileSync(join(mfDir, "MockFrame.mjs"), `import React from ${JSON.stringify(
   .replace(/from "\.\/mockFrameDoc"/g, `from ${JSON.stringify(new URL("../src/mockFrameDoc.ts", import.meta.url).href)}`));
 const { default: MockFrame } = await import(pathToFileURL(join(mfDir, "MockFrame.mjs")).href);
 rmSync(mfDir, { recursive: true, force: true });
-const renderMockFrame = (html, title) => renderToStaticMarkup(React.createElement(MockFrame, { html, title }));
+const renderMockFrame = (html, title, scripts = true) =>
+  renderToStaticMarkup(React.createElement(MockFrame, scripts === undefined ? { html, title } : { html, title, scripts }));
 const T = { timeout: 90_000 };
 
 // The parent page collects postMessages from the mock (the only channel a sandboxed frame keeps) into window.__msgs.
@@ -114,7 +115,7 @@ async function mount(page, html, id = "mock") {
     return Object.fromEntries([...f.attributes].map((a) => [a.name, a.value]));
   }, { markup, id });
   // React must actually write every security attribute (csp is not in @types/react; a dropped prop would be silent).
-  const p = getMockFrameProps(html).props;
+  const p = getMockFrameProps(html, "Mock", { scripts: true }).props;
   assert.equal(attrs.sandbox, "allow-scripts");
   assert.equal(attrs.csp, MOCK_CSP);
   assert.equal(attrs.referrerpolicy, "no-referrer");
@@ -280,7 +281,7 @@ test("control: without the shell (bare sandboxed srcdoc) self-navigation DOES re
   const { ctx, page } = await openParent();
   try {
     // Proves the shell test above is meaningful: same mock, mounted one level up (no shell), leaks.
-    const r = getMockFrameProps(`<script>location.href=${JSON.stringify(base + "/bare-selfnav")}</script>`);
+    const r = getMockFrameProps(`<script>location.href=${JSON.stringify(base + "/bare-selfnav")}</script>`, "Mock", { scripts: true });
     await page.evaluate(({ p }) => {
       const f = document.createElement("iframe");
       f.setAttribute("sandbox", p.sandbox);
@@ -477,6 +478,53 @@ test("WebRTC KNOWN GAP under the desktop policy: TURN over TCP still opens a dir
     assert.deepEqual(hits, []);
     if (tcp === 0) return; // closed (browser enforces CSP webrtc, or Chromium dropped direct TURN/TCP)
     t.todo(`KNOWN GAP (not a pass; recorded residual accepted by Dra2): ${policyBrowser.version()} with ${DESKTOP_WEBRTC_ARG} still made ${tcp} direct TCP connection(s) to a TURN-over-TCP server named by the mock.`);
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+});
+
+test("scripts-off default: page renders with inline styles and its script does not run", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { ctx, page } = await openParent();
+  try {
+    const html = [
+      "<!doctype html>",
+      "<html><head><style>body{background:rgb(18, 34, 56);color:rgb(240, 240, 240)}</style></head>",
+      '<body><h1 id="headline">Visible without scripts</h1>',
+      '<script>document.getElementById("headline").textContent="SCRIPT_RAN";parent.postMessage("script-ran","*");top.postMessage("script-ran","*");</script>',
+      "</body></html>",
+    ].join("");
+    // Omit scripts prop to prove MockFrame defaults to scripts=false (fail closed).
+    const markup = renderToStaticMarkup(React.createElement(MockFrame, { html, title: "Inert preview" }));
+    assert.match(markup, /data-scripts="off"/);
+    assert.match(markup, /sandbox=""/);
+    assert.doesNotMatch(markup, /allow-scripts/);
+
+    const attrs = await page.evaluate(({ markup }) => {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = markup;
+      const f = tpl.content.firstElementChild;
+      f.id = "inert-mock";
+      f.style.width = "600px";
+      f.style.height = "400px";
+      document.getElementById("host").appendChild(f);
+      return Object.fromEntries([...f.attributes].map((a) => [a.name, a.value]));
+    }, { markup });
+    assert.equal(attrs.sandbox, "");
+    assert.equal(attrs["data-scripts"], "off");
+
+    // Inspect the nested frame inside the shell iframe using Playwright's frameLocator (which can inspect sandboxed frames).
+    const inner = page.frameLocator("#inert-mock").frameLocator("iframe");
+    const headline = inner.locator("#headline");
+    await headline.waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(await headline.textContent(), "Visible without scripts");
+    const bg = await inner.locator("body").evaluate((el) => getComputedStyle(el).backgroundColor);
+    assert.equal(bg, "rgb(18, 34, 56)", "inline styles render with scripts off");
+
+    await page.waitForTimeout(300);
+    assert.equal(await headline.textContent(), "Visible without scripts", "script must not mutate DOM");
+    const msgs = await page.evaluate(() => window.__msgs);
+    assert.deepEqual(msgs, [], "script must not send postMessage");
   } finally {
     await ctx.close().catch(() => {});
   }

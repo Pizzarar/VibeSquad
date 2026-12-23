@@ -7,6 +7,7 @@ import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -14,7 +15,7 @@ const skip = browserSkipReason({ pw, exe });
 const artifacts = join(homedir(), ".cache", "vs-test-tmp", "desk-pitch");
 const pitch = "Build a garden planner.\n\nStart with a planting calendar.";
 
-test("New Squad attaches and seeds a pitch in Normal mode, dark and light", { skip, timeout: 120_000 }, async (t) => {
+test("New Squad attaches and seeds a pitch in Normal mode, dark and light", { skip, timeout: 120_000 + BROWSER_SLOT_WAIT_MS }, async (t) => {
   mkdirSync(artifacts, { recursive: true });
   const fixture = mkdtempSync(join(artifacts, "fixture-"));
   const repo = join(fixture, "app");
@@ -36,7 +37,7 @@ test("New Squad attaches and seeds a pitch in Normal mode, dark and light", { sk
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const teamsUrl = `http://127.0.0.1:${server.address().port}/api/teams`;
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage }) => {
     for (const theme of ["dark", "light"]) {
       const projectName = `garden-${theme}`;
       const project = join(fixture, projectName);

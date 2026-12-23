@@ -147,9 +147,9 @@ async function openPicker({ openPage, step }, baseUrl, w, h, dpr, theme) {
   return { ctx, page };
 }
 
-test("browser: Other projects disclosure is live in the real app (collapsed, filter auto-opens, filtered badge, Enter-on-others, dormant Buddy/Lead + live pills keep split)", { skip, timeout: 300000 }, async (t) => {
+test("browser: Other projects disclosure is live in the real app (collapsed, filter auto-opens, filtered badge, Enter-on-others, dormant Buddy/Lead + live pills keep split)", { skip }, async (t) => {
   await withBrowserSession(
-    { signal: t.signal, chromium, exe, stepTimeoutMs: STEP_MS },
+    { signal: t.signal, workTimeoutMs: 300000, chromium, exe, stepTimeoutMs: STEP_MS },
     async ({ baseUrl, step, openPage }) => {
       const { ctx, page } = await openPicker({ openPage, step }, baseUrl, 1600, 900, 1, "dark");
       const others = page.locator('[data-testid="boring-pp-others"]');

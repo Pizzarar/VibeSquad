@@ -146,11 +146,11 @@ writeFileSync(join(dir, "crunchMode.mjs"), transformSync("crunchMode.ts", readFi
 stub("panes.mjs", `export const resolveTabKind = () => null; export const openAgent = ${rec("openAgent")}; export const openAgentInTab = ${rec("openAgentInTab")}; export const toggleSplit = (...a) => { globalThis.__calls.push(["toggleSplit", ...a]); if (globalThis.__panes) globalThis.__panes = { ...globalThis.__panes, split: !globalThis.__panes.split }; }; export const collapseSplit = (...a) => { globalThis.__calls.push(["collapseSplit", ...a]); const p = globalThis.__panes; if (p) { const r = a[0] === "active" && p.activePane === "right"; const keep = (r ? p.rightActiveId : p.leftActiveId) ?? (r ? p.leftActiveId : p.rightActiveId); globalThis.__panes = { ...p, split: false, activePane: "left", leftActiveId: keep, rightActiveId: null }; } }; export const getPanes = () => globalThis.__panes ?? { activePane: "left", leftActiveId: null, rightActiveId: null, split: false }; export const setActivePane = ${rec("setActivePane")}; export const clearRightPane = ${rec("clearRightPane")}; export const closeTab = ${rec("closeTab")}; export const usePanes = () => globalThis.__panes ?? { activePane: "left", leftActiveId: null, rightActiveId: null, split: false };`);
 stub("paseo.mjs", `export const sendMessage = ${rec("sendMessage")}; export const usePaseo = () => ({ agents: globalThis.__agents, rosterLoaded: globalThis.__rosterLoaded });`);
 stub("pinActions.mjs", `export const createQuickBugsPin = (id) => { globalThis.__calls.push(["createQuickBugsPin", id]); return Promise.resolve({ lane: { id: "bug" } }); };`);
-stub("pinFocusBoring.mjs", `export const openPinMember = ${rec("openPinMember")}; export const spinUpPin = (...a) => globalThis.__spinUpPin(...a); export const setBoringShownAgent = () => {}; export const setBoringScreenKeys = () => {}; export const setBoringLandedGen = () => {};`);
+stub("pinFocusBoring.mjs", `export const openPinMember = ${rec("openPinMember")}; export const spinUpPin = (...a) => globalThis.__spinUpPin(...a); export const setBoringShownAgent = () => {}; export const setBoringScreenKeys = (k) => { globalThis.__screenKeys = k; }; export const setBoringLandedGen = () => {};`);
 stub("pinFocusLogic.mjs", `export const boringDeepLinkPending = (a) => !a.rosterLoaded && !!a.activeAgentId; export const boringUrlAgent = (a) => (!a.rosterLoaded || a.landingPending ? a.activeAgentId : a.shownAgentId);`);
 stub(
   "pins.mjs",
-  `export const isHubPin = (p) => Boolean(p.lane.hub); export const pinsForSquad = (v) => ({ pinned: v.pins, done: [] });
+  `export const isHubPin = (p) => Boolean(p.lane.hub); export const pinsForSquad = (v) => ({ pinned: v.pins.filter((p) => p.state !== "done"), done: v.pins.filter((p) => p.state === "done") });
 export const isLive = (m) => Boolean(m) && !m.agent.archivedAt && m.agent.status !== "closed"; export const liveBuddyId = (p) => (isLive(p.brainstorm) ? p.brainstorm.agent.id : null);
 export const quickBugsChipState = (v) => v.bugs ?? { pin: null, leadRunning: false, needsYou: 0 }; export const perfectionPin = () => null;`,
 );
@@ -182,6 +182,7 @@ stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } expo
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 stub("shellV2Logic.mjs", `
 export const cockpitTrack = () => ({ slots: [] });
+export const SHELL_SELECT_CARD_EVENT = "vs:shell-select-card";
 export const slotStateLabel = () => undefined;
 export const trackMode = () => ({ showSlots: false, hasScheduledWork: false });
 export const exploringLanes = () => [];
@@ -203,7 +204,7 @@ const adeCode = transformSync("BoringAde.tsx", ade, { lang: "tsx", jsx: { runtim
   .replace(/from "\.\/attentionItems"/, `from "./attentionItemsBoring"`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
 writeFileSync(join(dir, "BoringAde.mjs"), adeCode);
-const { BoringApp, boringAgentLanding, boringSelectionForAgent, boringLaneTarget, boringBreadcrumb, boringActiveSelection, boringLaneLabel, boringWorkerIsLive, boringConversationAge, boringActiveRole, boringSidebarModel, boringLaneTableRows, boringStateGlyph, boringWorkerFold, boringStartBrainstorm, boringStartBugs } = await import(pathToFileURL(join(dir, "BoringAde.mjs")).href);
+const { BoringApp, boringAgentLanding, boringSelectionForAgent, boringLaneTarget, boringBreadcrumb, boringActiveSelection, boringLaneLabel, boringWorkerIsLive, boringConversationAge, boringActiveRole, boringSidebarModel, boringLaneTableRows, boringDoneLaneRows, boringStateGlyph, boringWorkerFold, boringStartBrainstorm, boringStartBugs } = await import(pathToFileURL(join(dir, "BoringAde.mjs")).href);
 
 const { BoringStationBar } = await import(pathToFileURL(join(dir, "BoringStationBar.mjs")).href);
 
@@ -510,6 +511,95 @@ test("D2 S9: lane table rows are urgency-sorted (needs you first) and cells open
   globalThis.__calls = [];
   cell.props.onClick();
   assert.deepEqual(globalThis.__calls, [["openAgent", "ade-ld"]]);
+});
+
+test("idea-3140: boringDoneLaneRows lists completed lanes, is [] with none and null while lane data is unknown", () => {
+  assert.equal(boringSidebarModel(squad()).doneConversations.length, 0);
+  assert.equal(boringDoneLaneRows({ ...boringSidebarModel(squad()), doneConversations: null }), null); // unknown (no view) never reads as 0
+  assert.deepEqual(boringDoneLaneRows(boringSidebarModel(squad())), []);
+  const view = squad();
+  view.pins = [...view.pins, lanePin("old", { state: "done", brainstorm: null }), lanePin("hubdone", { state: "done", lane: { id: "hubdone", hub: true } })];
+  const rows = boringDoneLaneRows(boringSidebarModel(view));
+  assert.deepEqual(rows.map((r) => r.laneId), ["old"]); // the hub never gets a Done row
+  assert.equal(rows[0].kind, "lane");
+  assert.ok(!boringLaneTableRows(boringSidebarModel(view)).some((r) => r.laneId === "old")); // done lanes stay out of the live strip
+});
+
+test("idea-3140: overview Done (N) fold is closed by default, opens to the same lane rows, and a row opens its lane", () => {
+  reset();
+  assert.equal(byId(gotoOverview(squad()), "boring-done-lanes"), null); // no fold without done lanes
+  reset();
+  const view = squad();
+  view.pins = [...view.pins, lanePin("old", { state: "done", brainstorm: null, lane: { id: "old", name: "Old lane" } })];
+  let t = gotoOverview(view);
+  const toggle = byId(t, "boring-done-lanes-toggle");
+  assert.ok(toggle);
+  assert.equal(toggle.props["aria-expanded"], false);
+  assert.equal(toggle.props.children.filter((c) => typeof c !== "object").join(""), "Done (1)");
+  assert.equal(byId(t, "boring-done-lanes-list"), null);
+  assert.equal(byId(t, "boring-lane-row-old"), null);
+  toggle.props.onClick();
+  t = render(props(view));
+  assert.equal(byId(t, "boring-done-lanes-toggle").props["aria-expanded"], true);
+  const row = byId(byId(t, "boring-done-lanes-list"), "boring-lane-row-old");
+  assert.ok(row);
+  assert.ok(byId(row, "boring-lane-menu-old")); // the same row as the live strip (menu included)
+  walk(row, (n) => n.type === "button")[0].props.onClick();
+  t = render(props(view));
+  assert.match(JSON.stringify(byId(t, "boring-lane-no-agent-head")?.props.children ?? null), /Old lane/); // the done lane opened in place
+});
+
+// idea-3140: the Promise track's Exploring rows and their "Open lane" link went with the column. These pin where each of its behaviours lives now.
+const trackGoneSquad = (over = {}) => squad({
+  team: { id: "vs", name: "VibeSquad", quickLanes: { bugs: "triage" }, lanes: [{ id: "hub", name: "Desk", hub: true }, { id: "triage", name: "Bugs" }, { id: "ade" }, { id: "per" }] },
+  zones: { hub: { lane: { id: "hub" } }, riffbot: zone(null), overlord: zone(null) },
+  bugs: { pin: lanePin("triage", { brainstorm: null }), leadRunning: false, needsYou: 0 },
+  ...over,
+});
+const v2OpenLane = (view, laneId) => {
+  globalThis.__shellMode = "v2";
+  byType(render(props(view)), "BoringShellV2").props.onOpenLane(view.team.id, laneId);
+  return render(props(view));
+};
+
+test("idea-3140: v2 Open lane (the track's Open lane link) lands the hub on its Desk slot, never ?lane=<hub-id>", () => {
+  reset();
+  const view = trackGoneSquad();
+  v2OpenLane(view, "hub");
+  assert.equal(globalThis.__screenKeys?.slot, "riffbot", "no Overlord: the hub opens its RiffBot slot card");
+  assert.equal(globalThis.__screenKeys?.lane ?? null, null);
+  reset();
+  const withOverlord = trackGoneSquad({ zones: { hub: { lane: { id: "hub" } }, riffbot: zone(null), overlord: zone(mem("ov", "idle", ago(3))) } });
+  v2OpenLane(withOverlord, "hub");
+  assert.equal(globalThis.__screenKeys?.lane ?? null, null, "the hub never names itself as a lane");
+  assert.deepEqual(globalThis.__calls.filter((c) => c[0] === "openAgent"), [["openAgent", "ov"]], "an Overlord: the hub opens the Overlord");
+});
+
+test("idea-3140: v2 Open lane on the Bugs lane (quickLanes or standing) lands on ?slot=bugs", () => {
+  reset();
+  v2OpenLane(trackGoneSquad(), "triage");
+  assert.equal(globalThis.__screenKeys?.slot, "bugs");
+  assert.equal(globalThis.__screenKeys?.lane ?? null, null);
+});
+
+test("idea-3140: a legacy lane with no registry entry (dynamic) has a Lanes strip row and v2 Open lane opens it in place", () => {
+  reset();
+  const legacy = lanePin("legacy", { lane: { id: "legacy", name: "Legacy", dynamic: true }, brainstorm: null });
+  const view = trackGoneSquad({ pins: [...squad().pins, legacy] });
+  assert.ok(boringLaneTableRows(boringSidebarModel(view)).some((r) => r.laneId === "legacy"));
+  assert.ok(byId(gotoOverview(view), "boring-lane-row-legacy"));
+  reset();
+  const t = v2OpenLane(view, "legacy");
+  assert.match(JSON.stringify(byId(t, "boring-lane-no-agent-head")?.props.children ?? null), /"legacy"/, "the legacy lane's own card opened");
+});
+
+test("idea-3140: a Lanes strip row with no workers makes no worker-count claim (the track's '0 workers in flight' / 'workers: status unknown')", () => {
+  reset();
+  const view = trackGoneSquad();
+  const row = byId(gotoOverview(view), "boring-lane-row-per");
+  assert.ok(row);
+  assert.equal(byId(row, "boring-project-workers-per"), null, "no worker list without workers");
+  assert.doesNotMatch(JSON.stringify(row), /workers in flight|\b0 workers\b|\b0 live\b/);
 });
 
 test("D2 S9: boringLaneTableRows sorts needs-you > running > recent and joins last event from the log feed", () => {

@@ -431,6 +431,18 @@ html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-projects button
   border-radius: 50%;
 }
 html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-projects .shell-v2-rail-action { display: none; }
+html[data-vibe="boring"] .shell-v2-rail-projects button.shell-v2-rail-decide-jump {
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.15;
+  color: var(--rail-amber);
+  text-align: center;
+}
 html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-name,
 html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-state,
 html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-working-label { display: none; }

@@ -97,7 +97,7 @@ import { readLessons } from "./lessons.mjs";
 import { readLaneSpec } from "./lane-spec.mjs";
 import {
   OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals, findProposals,
-  applyToProposal, authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage, laneHasAuthorizedPromise,
+  applyToProposal, authorizeProposalBuild, revokeProposalBuild, landProposal, unlandProposal, proposalBuildAuthState, summarizeLaneProposalStage, laneHasAuthorizedPromise,
   PROPOSAL_ID_RE, assertAuthorizedPromise, recordProposalChoice, setProposalPromise,
   upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
 } from "./proposals.mjs";
@@ -1673,6 +1673,18 @@ export async function handleProposals(req, res, caller, rootDir, operation, opts
       case "upsert-dissent":
         result = upsertDissent(teamId, lane, proposalId, patch, actor, rootDir);
         break;
+      case "land-promise":
+      case "unland-promise": {
+        // idea-3479: lane lead, the Squad's Overlord (role lead) or the owner; a Buddy or worker is refused.
+        if (!owner && caller.role !== "lead") {
+          return sendJson(res, 403, { ok: false, error: "Only a lane lead, the Overlord or the owner may stamp a Promise landed", code: "PROPOSAL_LANDING_FORBIDDEN" });
+        }
+        const input = { proposalId, ...(action === "land-promise" && { sha: body.sha, ...(body.part !== undefined && { part: body.part }) }) };
+        result = action === "land-promise"
+          ? landProposal(teamId, lane, input, actor, rootDir, undefined, opts.landingOpts)
+          : unlandProposal(teamId, lane, input, actor, rootDir);
+        return sendFor(req, res, 200, { ok: true, proposal: withAuthorizationState(result.proposal), landing: result.landing }, rootDir);
+      }
       default:
         return sendJson(res, 400, { ok: false, error: "Unknown proposal action" });
     }
@@ -2591,7 +2603,8 @@ async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
     if (!playable.isValidProjectSlug(project)) return sendJson(res, 400, { ok: false, error: "INVALID_PROJECT", message: "Invalid project slug" });
     const o = { homeDir: opts.homeDir };
     // sanitizeBody strips `title` (an internal lane key), so take the mock title from the raw body; addVersion validates it.
-    const meta = { title: raw?.title, createdBy: "owner" };
+    // @Dra L2: pasted/imported HTML is always createdBy "import" on the server; never accept createdBy from the client.
+    const meta = { title: raw?.title, createdBy: "import" };
     // @Dra M3b fix2 L1: the owner closing the request (tab closed, fetch aborted) cancels the riff: the seat is cancelled and
     // archived, and nothing is saved. `close` on the response before it ended = the connection went away.
     const ctl = new AbortController();
@@ -2599,6 +2612,15 @@ async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
     res.once("close", onClose);
     req.once("aborted", onClose);
     const seat = { ...o, signal: ctl.signal, dispatch: opts.mockDispatch ?? (mockSeatDispatch ??= createSeatDispatch({ home: opts.homeDir || vsHome() })) };
+    if (route === "/screens" && read) return send(await mockRoutes.listScreensHandler(project, o));
+    const sm = /^\/screens\/([^/]+)\/png$/.exec(route);
+    if (sm && read) {
+      const r = await mockRoutes.getScreenPngHandler(project, decodeURIComponent(sm[1]), o);
+      if (r.status !== 200) return send(r);
+      res.writeHead(200, { "content-type": "image/png", "cache-control": "private, max-age=60" });
+      return res.end(r.body);
+    }
+    if (route === "/from-screen" && !read) return send(await mockRoutes.createFromScreenHandler(project, { screenId: body.screenId ?? body.id }, o));
     if (route === "/from-spec" && !read) return send(await mockRoutes.createFromSpecHandler(project, { spec: body.spec, title: raw?.title }, seat));
     if (!route && !read) return send(await mockRoutes.createMockHandler(project, { ...meta, html: body.html }, o));
     if (!m) return sendJson(res, 404, { ok: false, error: "not found" });

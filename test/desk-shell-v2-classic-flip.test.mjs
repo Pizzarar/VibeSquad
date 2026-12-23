@@ -9,8 +9,8 @@ const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 const screenshots = process.env.VS_TEST_CLASSIC_FLIP_SCREENSHOTS;
 
-test("Back to Classic keeps the loaded chat and hands off keyboard focus", { timeout: 120_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Back to Classic keeps the loaded chat and hands off keyboard focus", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const [width, height] of [[1440, 900], [1280, 720], [1920, 1080]]) {
       const { page, context } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&agent=demo-aud",

@@ -122,14 +122,15 @@ const exe = findBrowser();
 const shots = process.env.VS_TEST_SHOT_DIR;
 if (shots) mkdirSync(shots, { recursive: true });
 
-async function open({ openPage, baseUrl }, { flags = {}, theme = "dark", shell = "v2", chat = false } = {}) {
+async function open({ openPage, baseUrl }, { flags = {}, drafts = {}, theme = "dark", shell = "v2", chat = false } = {}) {
   const { page, context } = await openPage({
     url: baseUrl + "/?demo=&team=vibesquad",
     defaultTimeout: 10_000,
     contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
     initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.vibeMigratedNormal", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)});
       localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": ${JSON.stringify(theme)}, "app.vibe": "fun" }));
-      ${Object.entries(flags).map(([k, v]) => `localStorage.setItem("vs.onechat.fold.${k}", ${JSON.stringify(v)});`).join("\n")}`,
+      ${Object.entries(flags).map(([k, v]) => `localStorage.setItem("vs.onechat.fold.${k}", ${JSON.stringify(v)});`).join("\n")}
+      ${Object.entries(drafts).map(([k, v]) => `localStorage.setItem("vs.draft:${k}", ${JSON.stringify(v)});`).join("\n")}`,
   });
   await page.addStyleTag({ content: ".sidebar-pins { display: block !important }" }); // the Psycho sidebar starts collapsed; its modal lives inside it
   if (chat) await page.evaluate(`(${FAKE_CHAT})()`);
@@ -137,10 +138,10 @@ async function open({ openPage, baseUrl }, { flags = {}, theme = "dark", shell =
   await page.getByTestId("pin-idea-box").waitFor();
   return { page, context, chat: page.locator("#shell-v2-overlord-chat"), old: page.getByTestId("pin-idea-text"), hint: page.getByTestId("pin-idea-in-onechat") };
 }
-const guard = (name, fn) => test(name, { timeout: 120_000 }, async (t) => {
+const guard = (name, fn) => test(name, async (t) => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable);
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, fn);
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, fn);
 });
 
 // Psycho (where this box lives) does not mount the One Chat rail, so the fold is shown with a stand-in panel carrying the same hooks the live check reads.
@@ -179,6 +180,22 @@ guard("fold ON happy path: the button drafts the verb (with the selected profile
   const draft = await ui.page.evaluate((k) => localStorage.getItem(k), key);
   assert.match(draft, /^\/idea --new-team --profile ("[^"]+"|\S+) "Dark mode" $/);
   await ui.page.waitForFunction(() => document.activeElement === document.querySelector("#shell-v2-overlord-chat textarea"), null, { timeout: 3000 });
+  await ui.context.close();
+});
+
+guard("fold ON with existing draft: verb goes first so /idea still parses, and existing draft text is preserved", async (session) => {
+  const key = "vs.draft:demo-bs-vs:draft";
+  const ui = await open(session, { chat: true, drafts: { "demo-bs-vs:draft": "half a thought" } });
+  await ui.page.evaluate(() => {
+    document.querySelector("#shell-v2-overlord-chat [data-target-id]").dataset.targetId = "demo-bs-vs";
+  });
+  await ui.page.getByTestId("pin-idea-box").getByRole("textbox").first().fill("Dark mode").catch(() => {});
+  await ui.page.getByTestId("pin-idea-draft-in-chat").click();
+  await ui.page.getByTestId("pin-idea-box").waitFor({ state: "detached" });
+  await ui.page.waitForFunction((k) => (localStorage.getItem(k) || "").startsWith("/idea --new-team"), key, { timeout: 5000 });
+  const draft = await ui.page.evaluate((k) => localStorage.getItem(k), key);
+  assert.match(draft, /^\/idea --new-team --profile ("[^"]+"|\S+) "Dark mode" half a thought$/);
+  assert.equal(M.parseOneChatVerb(draft)?.verb, "idea");
   await ui.context.close();
 });
 

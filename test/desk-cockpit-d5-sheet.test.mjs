@@ -7,8 +7,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("Shell v2 opens the live Decide sheet from a cold desktop load and restores trigger focus", { skip, timeout: 120_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Shell v2 opens the live Decide sheet from a cold desktop load and restores trigger focus", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const decisions = [
       { id: "desk-d5-a", squad: "vibesquad", lane: "riffbot", ask: "First project decision" },
       { id: "desk-d5-b", squad: "second", squadName: "Second project", lane: "desk", ask: "Second project decision" },
@@ -51,11 +51,18 @@ test("Shell v2 opens the live Decide sheet from a cold desktop load and restores
     assert.deepEqual(writes, []);
     await send.click();
     await undo.waitFor();
+    const sentOnUnmount = page.waitForResponse(
+      res => res.url().endsWith("/__vibesquad/decisions/answer") && res.request().method() === "POST",
+    );
     await page.keyboard.press("Escape");
     await sheet.waitFor({ state: "detached" });
+    await sentOnUnmount;
     assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
     assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+    const expectedWrites = [{ answers: [{ id: "desk-d5-a", choice: "alt:0" }] }];
+    assert.deepEqual(writes, expectedWrites);
     await page.clock.fastForward(8_100);
-    assert.deepEqual(writes, []);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(writes, expectedWrites);
   });
 });

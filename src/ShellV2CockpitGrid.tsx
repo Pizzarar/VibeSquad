@@ -9,7 +9,7 @@ import {
   type BuildPageModel,
 } from "./ShellV2BuildTimelineStrip";
 import type { NeedsYouRow } from "./BoringInbox";
-import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logic";
+import type { ProposedSlot, SchedulerStatus } from "./shellV2Logic";
 import "./shellV2CockpitGrid.css";
 
 type CockpitCenterProps = {
@@ -18,8 +18,6 @@ type CockpitCenterProps = {
   status: SchedulerStatus | null;
   /** Last scheduler read failed (the status is the retained, stale one). */
   error?: boolean;
-  work: SchedulerWork | null;
-  selectedLaneId?: string | null;
   lanes: readonly { id: string; name: string }[];
   onOpenLane: (projectId: string, laneId: string) => void;
   proposal?: ProposedSlot;
@@ -75,25 +73,22 @@ function BuildOverview({ model, projectId, onOpenLane }: {
   </div>;
 }
 
-export function ShellV2CockpitGrid({ rail, track, right, station, stationId, more, ...center }: CockpitCenterProps & {
+export function ShellV2CockpitGrid({ rail, right, station, more, ...center }: CockpitCenterProps & {
   stationId?: string;
   more?: ReactNode;
   rail: ReactNode;
-  track: ReactNode;
   right: ReactNode;
   station: ReactNode;
 }) {
   const model = useBuildPageModel(center);
   const build = !station;
-  // One predicate: the Promise track (and its splitter) shows on non-Timeline stations only. Undo: `const showTrack = !build;`
-  const showTrack = !build && stationId !== "timeline";
   const gridRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const toggle = gridRef.current?.querySelector(".shell-v2-right-toggle");
     toggle?.setAttribute("aria-label", build ? `Needs you and ${toggle.getAttribute("data-chat-label") ?? "Overlord chat"}` : "Needs you, Bugs and Overlord");
   });
   const onOpenDecide = useCallback(() => { revealRailNeedsYou(); }, []);
-  const { trackSplitter, chatSplitter } = useCockpitColumns(gridRef, showTrack);
+  const { chatSplitter } = useCockpitColumns(gridRef);
   // The rail's cards cover decisions, chat offers and attention rows themselves; the model contributes blocked promises and the proposal.
   const extra = useMemo(() => model.needs.filter(need => need.id.startsWith("blocked:") || need.id.startsWith("proposal:")), [model.needs]);
   const { projectId, proposal, onRefresh, openAttention, onOpenLane } = center;
@@ -103,10 +98,10 @@ export function ShellV2CockpitGrid({ rail, track, right, station, stationId, mor
   useEffect(() => { publishCockpitExtras({ projectId, extra }); });
   useEffect(() => () => publishCockpitExtras(null), []);
   return <CockpitNeedsContext.Provider value={needs}>
-  <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined} data-no-track={(!build && !showTrack) || undefined}>
+  <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined}>
     <div className="shell-v2-rail-slot">{rail}</div>
-    {showTrack ? <>{track}{trackSplitter}</> : station ? null : <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
-      onOpenLane={laneId => center.onOpenLane(center.projectId, laneId)} onOpenDecide={onOpenDecide} />}
+    {station ? null : <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
+      onOpenLane={laneId => center.onOpenLane(center.projectId, laneId)} />}
     <div className="shell-v2-cockpit-center">
       {station || <BuildOverview key={center.projectId} model={model} projectId={center.projectId}
         onOpenLane={center.onOpenLane} />}

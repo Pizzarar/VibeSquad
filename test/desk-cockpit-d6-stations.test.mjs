@@ -32,8 +32,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("station takeover preserves the track and attention, labels concepts, pins a hit, and Esc returns focus to Try", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("station takeover keeps attention (no Promise track column), labels concepts, pins a hit, and Esc returns focus to Try", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -56,7 +56,7 @@ test("station takeover preserves the track and attention, labels concepts, pins 
     const usage = strip.getByRole("button", { name: "Usage", exact: true });
     await usage.click();
     await panel.getByText("Live", { exact: true }).waitFor();
-    assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
+    assert.equal(await page.getByTestId("shell-v2-track").count(), 0, "no Promise track column (removed 12-22; its list is Timeline's Coming)");
     assert.equal(await attention.isVisible(), true);
     assert.equal(await monitor.isVisible(), false);
     for (const name of ["Playtest", "Phone play", "Dial Room", "Soundboard"]) {
@@ -129,8 +129,8 @@ test("station takeover preserves the track and attention, labels concepts, pins 
   });
 });
 
-test("project cockpit stations replace the Build workspace beneath the station strip", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("project cockpit stations replace the Build workspace beneath the station strip", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -163,7 +163,7 @@ test("project cockpit stations replace the Build workspace beneath the station s
       assert.equal(await overview.count(), 0);
       assert.equal(await timeline.count(), 0);
       assert.deepEqual(await panel.boundingBox(), await center.boundingBox(), name + " fills the center column");
-      assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
+      assert.equal(await page.getByTestId("shell-v2-track").count(), 0, name + ": no Promise track column");
       assert.equal(await page.locator(".shell-v2-right-stack").isVisible(), true);
     }
 
@@ -174,8 +174,8 @@ test("project cockpit stations replace the Build workspace beneath the station s
   });
 });
 
-test("registered Release station renders display-only: no send/ask/hit controls one GET to the log endpoint and zero writes (non-demo mocked feed)", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("registered Release station renders display-only: no send/ask/hit controls one GET to the log endpoint and zero writes (non-demo mocked feed)", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },

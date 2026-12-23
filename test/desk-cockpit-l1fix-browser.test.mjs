@@ -54,8 +54,8 @@ const inside = async (page, loc) => {
   return !!b && b.y >= l.y - 1 && b.y + b.height <= l.y + l.height + 1;
 };
 
-test("L1 rework (One Decide): no rail Needs-you list, answers live on Decide, Build tiles and Bugs hits keep working", { skip, timeout: 280_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("L1 rework (One Decide): no rail Needs-you list, answers live on Decide, Build tiles and Bugs hits keep working", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 280_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     await t.test("item 1: no Needs-you list in right rail; Decide shows all decisions at 1440x900 and 2560x1440", async () => {
       const three = await open(openPage, baseUrl, { items: mk(3), viewport: { width: 1440, height: 900 } });
       assert.equal(await three.getByRole("region", { name: "Needs you" }).count(), 0, "no Needs you list in right rail");

@@ -45,7 +45,7 @@ function stationAccent(id: string): CSSProperties {
   return { "--station-accent": `hsl(${Math.abs(hash) % 360} 82% 58%)` } as CSSProperties;
 }
 
-export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState }: {
+export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview }: {
   project: { id: string; name: string } | null;
   owner: boolean;
   direction: ReturnType<typeof useDirectionQueue>;
@@ -55,6 +55,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   renderCockpit?: (controls: ReactNode, station: ReactNode, stationId: string) => ReactNode;
   selectionState?: [{ id: string; routeId: string | null } | undefined, (next: { id: string; routeId: string | null } | undefined) => void];
   hiddenByDecideState?: [boolean | undefined, (next: boolean) => void];
+  /** Navigate → Project overview is on screen: the station panel stays mounted but hidden until a station button is pressed. */
+  overview?: boolean;
 }) {
   const strip = useRef<HTMLElement>(null);
   const disclosure = useRef<HTMLDetailsElement>(null);
@@ -142,7 +144,10 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const stations = getStations();
   const station = stations.find(item => item.id === tab.id);
   const open = tab.id !== "try";
-  const panelHidden = open && hiddenByDecide && !cockpit;
+  const [overviewStation, setOverviewStation] = useState(false);
+  if (!overview && overviewStation) setOverviewStation(false);
+  const hiddenByOverview = !!overview && !overviewStation;
+  const panelHidden = open && (hiddenByDecide || hiddenByOverview) && !cockpit;
 
   const focusTab = useCallback((id: string) => {
     strip.current?.querySelector<HTMLButtonElement>(`#station-tab-${id}`)?.focus();
@@ -166,6 +171,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
       if (event.target instanceof Element && event.target.closest(".shell-v2-cockpit-menu[open]")) return;
+      // A station view with an open inner pane (Timeline feature detail) closes that pane on Esc itself; the next Esc comes here.
+      if (event.target instanceof Element && event.target.closest("[data-owns-escape]")) return;
       const more = moreRef.current;
       if (more?.open) {
         event.preventDefault();
@@ -232,6 +239,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         onClick={() => {
           setSelection({ id: item.id, routeId });
           setHiddenByDecide(false);
+          setOverviewStation(true);
           const details = disclosure.current;
           if (moreRef.current) moreRef.current.open = false;
           if (details) {

@@ -1148,6 +1148,12 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
       {(data.cohorts || data.floor || leadLongRows) && (
         <Panel id="efficiency" testid="usage-efficiency-collapse" summary={efficiencySummary(data.cohorts, data.floor)}>
         <section className="usage-efficiency" data-testid="usage-efficiency-strip">
+          {data.ledgerCoverage?.hasGap && (
+            <div className="small muted usage-coverage-gap" data-testid="usage-coverage-gap" title={data.ledgerCoverage.note ?? undefined}>
+              <span className="usage-estimate usage-low-coverage">coverage gap</span>{" "}
+              {data.ledgerCoverage.note}
+            </div>
+          )}
           {data.cohorts && (
             <>
               <div className="usage-cohort-tiles">
@@ -1165,7 +1171,10 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                   );
                 })}
               </div>
-              <div className="small muted">Last {data.cohorts.recent.units} vs Prior {data.cohorts.prior.units} merged units</div>
+              <div className="small muted">
+                Last {data.cohorts.recent.units} vs Prior {data.cohorts.prior.units} merged units
+                {data.cohorts.comparisonHeld && <> · comparison held (incomplete coverage: {(data.cohorts.gapDays ?? []).join(", ")})</>}
+              </div>
             </>
           )}
           {data.floor && (
@@ -1269,6 +1278,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                 <div className="usage-cohort-label small">API-equivalent cost / 100&nbsp;LOC</div>
                 <div className="usage-cohort-value">{usdText(data.savings.costPer100Loc)}</div>
                 <div className="small muted">{usdText(data.savings.costPerMergedUnit)}/unit · {data.savings.totalLocChanged.toLocaleString()} LOC</div>
+                {data.savings.ratioNote && <div className="small muted" data-testid="usage-saving-ratio-note">{data.savings.ratioNote}</div>}
               </div>
             </div>
           )}

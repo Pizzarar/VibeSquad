@@ -374,7 +374,7 @@ export function IdeaBox({
     const verb = newTeamVerbDraft(name, selectedProfile || undefined);
     const key = `${targetId}:draft`;
     const cur = getDraft(key);
-    setDraft(key, cur.trim() ? `${cur}\n${verb}` : verb);
+    setDraft(key, cur.trim() ? `${verb}${cur}` : verb);
     onClose();
     focusOneChat(targetId);
   };

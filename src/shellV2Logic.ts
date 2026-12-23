@@ -10,9 +10,20 @@ import type { LaneProposalStage, StudioLaneStages } from "./laneStage";
 export type ShellMode = "classic" | "v2";
 export const SHELL_KEY = "vs.shell";
 export const PLAIN_KEY = "vs.plain";
+export const SKIN_KEY = "vs.skin";
+export const SKIN_VALUE = "final-mock";
 export const SHELL_EVENT = "vs:shell-changed";
+/** A surface picked a scheduled card (detail.workId). The shell makes it the selected card, the one Hold card / Lift act on.
+ *  The removed Promise track column used to set it; since 12-22 the Timeline board publishes it (idea-3140). */
+export const SHELL_SELECT_CARD_EVENT = "vs:shell-select-card";
+export function publishShellCard(workId: string) {
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(SHELL_SELECT_CARD_EVENT, { detail: { workId } }));
+}
 export const PLAIN_EVENT = "vs:plain-changed";
+export const SKIN_EVENT = "vs:skin-changed";
 export const SCHEDULER_STATUS_PATH = "/__vibesquad/scheduler/status";
+/** idea-3140: a hold or lift settled. Every scheduler reader (the shell feed, the Timeline Board) refetches at once instead of on its 30s poll. */
+export const SCHEDULER_CHANGED_EVENT = "vs:scheduler-changed";
 
 /** Weird-layer slot contract for @art U7 (docs/PLAN_DESK_SHELL_V2.md). U3 reserves the boxes and leaves them empty. */
 export const WEIRD_SLOTS = {
@@ -65,19 +76,46 @@ export function writePlain(on: boolean) {
   announce(PLAIN_EVENT);
 }
 
+export function readSkin(): boolean {
+  try { return store()?.getItem(SKIN_KEY) === SKIN_VALUE; } catch { return false; }
+}
+
+/** Mirrors vs.skin="final-mock" onto html[data-skin="final-mock"]. Off by default; removes the attribute when off. */
+export function applySkin(on = readSkin()) {
+  if (typeof document === "undefined") return;
+  if (on) document.documentElement.dataset.skin = SKIN_VALUE;
+  else delete document.documentElement.dataset.skin;
+}
+
+export function writeSkin(on: boolean) {
+  try {
+    if (on) store()?.setItem(SKIN_KEY, SKIN_VALUE);
+    else store()?.removeItem(SKIN_KEY);
+  } catch {}
+  applySkin(on);
+  announce(SKIN_EVENT);
+}
+
 type Amounts = { units?: number; tokens?: number; usd?: number; minutes?: number };
 type Limit = { maxUsd?: number; maxTokens?: number } | null;
 /** `ts` is written by the server on each dispatch attempt (server/studio-scheduler.mjs): when it was dispatched, not when work began. */
-export type DispatchAttempt = { profile?: string; agentId?: string; outcome?: string; ts?: string };
+export type DispatchAttempt = { profile?: string; agentId?: string; outcome?: string; ts?: string; family?: string | null };
 type AgentSpend = { agent: string; usd: number };
 
 export type SchedulerWork = {
   workId: string; project: string; lane: string; state: string; kind?: string;
-  waveNumber?: number; dispatch?: { attempts?: DispatchAttempt[] };
-  writerProvenance?: { sha?: string }[];
+  waveNumber?: number; dispatch?: { attempts?: DispatchAttempt[]; status?: string; reason?: string | null };
+  /** Written by retireWork (server/studio-scheduler.mjs): the wave loop's outcome and its reason code (idea-3420). */
+  retired?: { outcome?: string; reason?: string | null; ts?: string } | null;
+  writerProvenance?: { sha?: string; family?: string | null }[];
   promiseRef?: string | null; nextAction?: string | null; spend?: Amounts; spendingLimit?: Limit;
+  /** Recorded dependency ids (work ids or proposal refs). Already sent verbatim by /scheduler/status. */
+  dependencies?: string[];
+  /** Optional deadline timestamp recorded on the work item. */
+  deadlineAt?: string | null;
   /** Free text, often empty. Set when work is blocked. */
-  blockReason?: string | null; updatedAt?: string; publish?: { finishedAt?: string } | null;
+  blockReason?: string | null; createdAt?: string; updatedAt?: string; resumedAt?: string | null;
+  publish?: { state?: string; sha?: string; startedAt?: string; finishedAt?: string } | null;
   /** Scheduler history. A hold or park writes one with actor "scheduler", ts = heldAt/parkedAt and the reason as its summary. */
   checkpoints?: { ts?: string; summary?: string; actor?: string }[]; heldAt?: string; parkedAt?: string;
 };
@@ -91,16 +129,32 @@ export type SchedulerProject = {
 export type SchedulerPromise = {
   project: string; lane: string; proposalId: string; title?: string; revision?: number; authorizedAt?: string;
   kind?: string; spendingLimit?: Limit; deadlineAt?: string | null; state?: string; workIds?: string[];
+  /** Optional recorded dependency ids passed through read-only from the proposal/promise store. */
+  dependencies?: string[]; dependsOn?: string[];
+  /** idea-3479: a lead's landing stamp on this revision ("landed" | "part-landed"), with its merge commit. */
+  landing?: string; landedSha?: string; landedAt?: string;
 };
 /** Optional read model: next open units per lane, keyed "<project>/<lane>" (docs/lanes/<lane>/TASKS.json), capped server-side. */
-export type SchedulerLaneNextUnit = { id: string; goal: string; status: string };
+export type SchedulerLaneNextUnit = { id: string; goal: string; status: string; dependsOn?: string[] };
 /** Optional read model: blocked units per lane, keyed like laneNext, capped at 10; laneBlockedTotal holds the uncapped count per key. */
 export type SchedulerLaneBlockedUnit = { id: string; goal: string; reason: string; needsOwner?: boolean };
+/** Optional read model: read-only timeline unit history from agent logs and git merges (server/timeline-history.mjs). */
+export type TimelineHistoryUnit = {
+  unit: string;
+  feature: string | null;
+  kind: string | null;
+  writerStartAt: number | null;
+  lastEventAt: number | null;
+  landedAt: number | null;
+  landedSha: string | null;
+};
+export type TimelineHistory = { generatedAt: number; units: TimelineHistoryUnit[] };
 export type SchedulerStatus = {
   projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
   laneNext?: Record<string, SchedulerLaneNextUnit[]>;
   laneBlocked?: Record<string, SchedulerLaneBlockedUnit[]>;
   laneBlockedTotal?: Record<string, number>;
+  history?: TimelineHistory | null;
 };
 /** Client-only id prefix for an authorized Promise that has no scheduler row yet. Never sent to hold/unhold. */
 export const AUTHORIZED_WORK_PREFIX = "promise:";
@@ -128,6 +182,11 @@ function parsePromises(raw: unknown): SchedulerPromise[] | undefined {
       ...(p.deadlineAt === null || typeof p.deadlineAt === "string" ? { deadlineAt: p.deadlineAt as string | null } : {}),
       ...(str(p.state) ? { state: str(p.state) } : {}),
       ...(Array.isArray(p.workIds) ? { workIds: p.workIds.filter((id): id is string => typeof id === "string") } : {}),
+      ...(Array.isArray(p.dependencies) ? { dependencies: p.dependencies.filter((id): id is string => typeof id === "string" && !!id.trim()).map(id => id.trim()) } : {}),
+      ...(Array.isArray(p.dependsOn) ? { dependsOn: p.dependsOn.filter((id): id is string => typeof id === "string" && !!id.trim()).map(id => id.trim()) } : {}),
+      ...(str(p.landing) ? { landing: str(p.landing) } : {}),
+      ...(str(p.landedSha) ? { landedSha: str(p.landedSha) } : {}),
+      ...(str(p.landedAt) ? { landedAt: str(p.landedAt) } : {}),
     });
   }
   return out;
@@ -146,7 +205,13 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawNext && typeof rawNext === "object" && !Array.isArray(rawNext)) {
     for (const [lane, units] of Object.entries(rawNext)) {
       const kept = Array.isArray(units) ? units.filter((u): u is SchedulerLaneNextUnit => !!u && typeof u.id === "string"
-        && typeof u.goal === "string").map(u => ({ id: u.id, goal: u.goal, status: typeof u.status === "string" && u.status.trim() ? u.status.trim().toLowerCase() : "todo" })) : [];
+        && typeof u.goal === "string").map(u => {
+          const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter((d): d is string => typeof d === "string" && !!d.trim()).map(d => d.trim()) : [];
+          return {
+            id: u.id, goal: u.goal, status: typeof u.status === "string" && u.status.trim() ? u.status.trim().toLowerCase() : "todo",
+            ...(dependsOn.length ? { dependsOn } : {}),
+          };
+        }) : [];
       if (kept.length) laneNext[lane] = kept;
     }
   }
@@ -165,13 +230,41 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawTotal && typeof rawTotal === "object" && !Array.isArray(rawTotal)) {
     for (const [lane, n] of Object.entries(rawTotal)) if (typeof n === "number" && Number.isFinite(n) && n >= 0) laneBlockedTotal[lane] = Math.floor(n);
   }
+  const rawHistory = (body as { history?: unknown }).history;
+  const history = parseTimelineHistory(rawHistory);
   return {
     projects, work,
     ...(promises?.length ? { promises } : {}),
     ...(Object.keys(laneNext).length ? { laneNext } : {}),
     ...(Object.keys(laneBlocked).length ? { laneBlocked } : {}),
     ...(Object.keys(laneBlockedTotal).length ? { laneBlockedTotal } : {}),
+    ...(history !== undefined ? { history } : {}),
   };
+}
+
+const finiteOrNull = (x: unknown): number | null => (typeof x === "number" && Number.isFinite(x) ? x : null);
+const strOrNull = (x: unknown): string | null => (typeof x === "string" && x ? x : null);
+
+function parseTimelineHistory(raw: unknown): TimelineHistory | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as { generatedAt?: unknown; units?: unknown };
+  if (typeof r.generatedAt !== "number" || !Number.isFinite(r.generatedAt) || !Array.isArray(r.units)) return undefined;
+  const units: TimelineHistoryUnit[] = [];
+  for (const u of r.units as Record<string, unknown>[]) {
+    if (!u || typeof u !== "object" || typeof u.unit !== "string" || !u.unit) continue;
+    units.push({
+      unit: u.unit,
+      feature: strOrNull(u.feature),
+      kind: strOrNull(u.kind),
+      writerStartAt: finiteOrNull(u.writerStartAt),
+      lastEventAt: finiteOrNull(u.lastEventAt),
+      landedAt: finiteOrNull(u.landedAt),
+      landedSha: strOrNull(u.landedSha),
+    });
+  }
+  return { generatedAt: r.generatedAt, units };
 }
 
 const workOf = (status: SchedulerStatus | null, projectId: string | null) =>
@@ -426,6 +519,8 @@ export function cockpitTrack(status: SchedulerStatus | null, projectId: string |
   for (const entry of status?.promises ?? []) {
     if (projectId && !same(entry.project, projectId)) continue;
     const ref = `proposal:${entry.proposalId}`;
+    // idea-3479: a landed Promise is done, never next. A part-landed one stays, marked.
+    if (entry.state === "landed") continue;
     if (Array.isArray(entry.workIds)) {
       // The server scopes workIds to this revision: an empty list means no work started on it, whatever older rows say.
       if (entry.workIds.some(id => live.some(w => w.workId === id))) continue;
@@ -440,8 +535,9 @@ export function cockpitTrack(status: SchedulerStatus | null, projectId: string |
       kind: entry.kind, promiseRef: ref, nextAction: entry.title?.trim() || entry.proposalId,
       spendingLimit: entry.spendingLimit ?? null,
     };
-    slots.push({ key: `work:${work.workId}`, state: "queued", label: "Authorized", title: work.nextAction!, work,
-      segments: [{ label: "Authorized", tone: "wait" }], now: [], commits: null });
+    const label = entry.state === "part-landed" ? "Part landed" : "Authorized";
+    slots.push({ key: `work:${work.workId}`, state: "queued", label, title: work.nextAction!, work,
+      segments: [{ label, tone: "wait" }], now: [], commits: null });
   }
   for (const row of proposals) {
     if (projectId && !same(row.teamId, projectId)) continue;
@@ -508,7 +604,7 @@ export function holdTargets(status: SchedulerStatus | null, o: {
     card: {
       scope: "card", label: card ? card.nextAction?.trim() || card.workId : "card", held: card?.state === "held",
       disabled: loading ?? (o.workId?.startsWith(AUTHORIZED_WORK_PREFIX) ? "No work started yet"
-        : !card ? "Select a card on the Promise track first"
+        : !card ? "Pick a card first: open the project's Timeline and pick a Features row or a card in the Board view"
         : card.state !== "held" && !HOLDABLE.includes(card.state) ? `A ${card.state} card cannot be held` : null),
       place: card ? [hold({ workId: card.workId, reason: "Hold card (Shell v2)" })] : [],
       lift: card ? [unhold({ workId: card.workId, reason: "Lift card hold (Shell v2)" })] : [],

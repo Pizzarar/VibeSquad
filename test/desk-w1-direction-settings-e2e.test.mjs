@@ -6,6 +6,7 @@ import { findBrowser, resolvePlaywright, serveDist, withBrowserSession } from ".
 import { readTeamsConfig } from "../server/teams-file.mjs";
 import { directionServer, endpoint, team } from "./helpers/desk-direction.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const autonomyCopy = {
   Explore: "Authorized Explore only.",
@@ -15,12 +16,12 @@ const autonomyCopy = {
 };
 
 for (const theme of ["dark", "light"]) {
-  test(`Normal Direction settings persist in ${theme} and navigation never writes teams`, { timeout: 120_000 }, async t => {
+  test(`Normal Direction settings persist in ${theme} and navigation never writes teams`, { timeout: 120_000 + BROWSER_SLOT_WAIT_MS }, async t => {
     const { home, file, base } = await directionServer(t);
     const other = { id: "garden", name: "Garden", paths: [], lanes: [{ id: "garden", name: "Garden hub", hub: true }], direction: { priority: "park" } };
     writeFileSync(file, JSON.stringify({ teams: [team, other], folders: [] }));
     const { chromium } = resolvePlaywright({ npx: false });
-    await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       let readOnly = false;
       const writes = [];
       const proposalReads = [];

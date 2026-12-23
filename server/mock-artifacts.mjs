@@ -76,11 +76,15 @@ function serialize(key, fn) {
   return next;
 }
 
+// @Dra L2: pasted/imported HTML defaults to "import", and no new version may be minted as legacy "owner".
+const normalizeCreatedBy = (createdBy) => (createdBy === null || createdBy === undefined || createdBy === "owner" ? "import" : createdBy);
+
 // @Dra seat fix M3: `cancelled` (seat riffs only): () => true once the owner's request closed. Checked before the HTML is
 // staged and again at the evidence commit boundary (inside the store lock, which a riff can wait on); an abort there commits
 // no row and removes the staged file, so a closed request never saves a version.
 const cancelledError = () => new MockArtifactError("SEAT_CANCELLED", "Request closed; nothing saved");
-async function addVersion(project, id, html, { title = null, createdBy = null, cancelled = null } = {}, options) {
+async function addVersion(project, id, html, { title = null, createdBy = "import", cancelled = null } = {}, options) {
+  const origin = normalizeCreatedBy(createdBy);
   const bytes = checkHtml(html);
   if (title !== null && (typeof title !== "string" || title.length > 200 || title.includes("\0"))) fail("INVALID_TITLE", "Invalid title");
   const dir = artifactDir(project, id, options);
@@ -110,7 +114,7 @@ async function addVersion(project, id, html, { title = null, createdBy = null, c
     try {
       const rec = await registerEvidence({
         project, kind: "playable", domain: "interaction", objectRef: `mock:${id}`, uri: file,
-        summary: `Mock ${id} v${version}`, createdBy,
+        summary: `Mock ${id} v${version}`, createdBy: origin,
         meta: { mockArtifact: true, artifactId: id, version, bytes, sha256, title },
       }, cancelled === null ? options : { ...options, beforeCommit: () => { if (isCancelled()) throw cancelledError(); } });
       return toSummary(rec);

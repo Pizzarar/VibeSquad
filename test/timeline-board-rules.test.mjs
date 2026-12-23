@@ -158,3 +158,15 @@ test("hidden lane Coming: every scheduler state, plus an authorized Promise", ()
   assert.ok(ids("blocked").includes("w-blocked") && ids("blocked").includes("w-held") && ids("blocked").includes("w-parked"));
   assert.equal(lane.recentlyFinished.length, 0, "finished rows never show in a hidden lane");
 });
+
+// idea-3479: a lead-stamped landed Promise drops out of Coming; a part-landed one stays, marked.
+test("Coming: landed Promise drops out, part-landed stays", () => {
+  const L = { id: "L", name: "Lane L" };
+  const view = { team: { id: P, lanes: [L] }, lanes: [{ lane: L, members: [] }] };
+  const row = (id, state) => ({ project: P, lane: "L", proposalId: id, title: id, revision: 1, kind: "deliver", state, workIds: [],
+    ...(state !== "awaiting-start" && { landing: state, landedSha: "a".repeat(40), landedAt: "2026-12-17T12:00:00Z" }) });
+  const pending = [row("done1", "landed"), row("half", "part-landed"), row("next", "awaiting-start")];
+  const board = buildTimelineBoard({ status: { projects: {}, work: [], promises: pending }, projectId: P, pending, views: [view] });
+  const coming = board.lanes.find(l => l.laneId === "L").coming.map(i => i.workId ?? i.key).filter(Boolean).sort();
+  assert.deepEqual(coming, ["promise:half", "promise:next"]);
+});

@@ -1,0 +1,432 @@
+// Read-only timeline history feed: derives per-unit start, last-event, and merge-landing timestamps
+// from agent JSONL logs and `git log --merges --since=14d`. Never writes, never blocks status polls,
+// and never exposes prompts, message text, paths, or unrelated labels.
+import { execFile } from "node:child_process";
+import { lstat, open, readdir } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { resolveProjectPath } from "./brief-path.mjs";
+import { resolveTeam } from "./registry-resolve.mjs";
+import { isWriterRole } from "./role-route.mjs";
+import { vibesquadHome } from "./teams-file.mjs";
+
+const execFileAsync = promisify(execFile);
+
+export const HISTORY_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+export const HISTORY_REFRESH_INTERVAL_MS = 60 * 1000;
+const READ_CONCURRENCY = 16;
+const FIRST_LINE_CHUNK = 32 * 1024;
+const FIRST_LINE_MAX = 256 * 1024;
+const TAIL_BYTES = 16 * 1024;
+const GIT_TIMEOUT_MS = 15 * 1000;
+const GIT_MAX_BUFFER = 8 * 1024 * 1024;
+
+const WORKTREE_RE = /\/worktrees\/([^/]+)\/([^/]+)$/;
+const MERGE_SUBJECT_RE = /^Merge\s+([A-Za-z0-9._-]+)(?=$|[\s:(])/;
+const SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+const nonEmpty = v => (typeof v === "string" && v.trim() ? v.trim() : null);
+const finiteNum = v => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+function defaultCache() {
+  return { filesByDir: new Map(), projects: new Map() };
+}
+
+let sharedCache = defaultCache();
+
+export function resetTimelineHistoryCache() {
+  sharedCache = defaultCache();
+}
+
+export function parseWorktreeFromCwd(cwd) {
+  if (typeof cwd !== "string" || !cwd) return null;
+  const norm = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+  const m = WORKTREE_RE.exec(norm);
+  if (!m) return null;
+  return { projectDir: m[1], unit: m[2] };
+}
+
+export function parseMergeSubjectUnit(subject) {
+  if (typeof subject !== "string") return null;
+  const m = MERGE_SUBJECT_RE.exec(subject.trim());
+  return m ? m[1] : null;
+}
+
+async function mapLimit(items, limit, fn) {
+  if (!items.length) return;
+  let next = 0;
+  const count = Math.min(Math.max(1, limit), items.length);
+  const workers = Array.from({ length: count }, async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+}
+
+async function readFirstLine(fh, size) {
+  const chunks = [];
+  let pos = 0;
+  const max = Math.min(size, FIRST_LINE_MAX);
+  while (pos < max) {
+    const len = Math.min(FIRST_LINE_CHUNK, max - pos);
+    const buf = Buffer.allocUnsafe(len);
+    const { bytesRead } = await fh.read(buf, 0, len, pos);
+    if (bytesRead <= 0) {
+      return { line: Buffer.concat(chunks).toString("utf8"), endOffset: pos, eof: true };
+    }
+    const nl = buf.indexOf(10, 0);
+    if (nl !== -1 && nl < bytesRead) {
+      chunks.push(buf.subarray(0, nl));
+      return { line: Buffer.concat(chunks).toString("utf8"), endOffset: pos + nl, eof: pos + nl + 1 >= size };
+    }
+    chunks.push(bytesRead === len ? buf : buf.subarray(0, bytesRead));
+    pos += bytesRead;
+    if (bytesRead < len) {
+      return { line: Buffer.concat(chunks).toString("utf8"), endOffset: pos, eof: true };
+    }
+  }
+  return null;
+}
+
+async function readTailLastEventTs(fh, size) {
+  if (size <= 0) return null;
+  const tailLen = Math.min(size, TAIL_BYTES);
+  const offset = size - tailLen;
+  const buf = Buffer.allocUnsafe(tailLen);
+  const { bytesRead } = await fh.read(buf, 0, tailLen, offset);
+  if (bytesRead <= 0) return null;
+  const lines = buf.toString("utf8", 0, bytesRead).split("\n");
+  const startIdx = offset > 0 ? 1 : 0;
+  for (let i = lines.length - 1; i >= startIdx; i--) {
+    const raw = lines[i].trim();
+    if (!raw) continue;
+    try {
+      const ev = JSON.parse(raw);
+      if (ev && typeof ev === "object") {
+        const ts = finiteNum(ev.ts);
+        if (ts !== null) return ts;
+      }
+    } catch {
+      // Skip malformed or half-written trailing line and keep looking backwards.
+    }
+  }
+  return null;
+}
+
+async function readAgentRecord(fullPath, size, onFileRead) {
+  let fh;
+  try {
+    fh = await open(fullPath, "r");
+    if (onFileRead) onFileRead(fullPath);
+    const first = await readFirstLine(fh, size);
+    if (!first || !first.line.trim()) return null;
+    let obj;
+    try { obj = JSON.parse(first.line); } catch { return null; }
+    if (!obj || typeof obj !== "object" || obj.type !== "created") return null;
+
+    const wt = parseWorktreeFromCwd(obj.cwd);
+    if (!wt) return null;
+
+    const meta = obj.meta && typeof obj.meta === "object" ? obj.meta : {};
+    const labels = meta.labels && typeof meta.labels === "object" ? meta.labels : {};
+    const role = (nonEmpty(meta.role) ?? nonEmpty(labels.role) ?? "").toLowerCase();
+    const profile = nonEmpty(meta.profile) ?? nonEmpty(labels.profile) ?? "";
+    const createdAt = finiteNum(obj.ts);
+    const lastEventAt = first.eof ? createdAt : await readTailLastEventTs(fh, size);
+
+    return {
+      projectDir: wt.projectDir,
+      team: nonEmpty(meta.team),
+      unit: wt.unit,
+      feature: nonEmpty(labels.feature),
+      kind: nonEmpty(labels.stakes),
+      isWriter: role === "worker" && isWriterRole(profile),
+      createdAt,
+      lastEventAt,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fh) {
+      try { await fh.close(); } catch { /* ignore */ }
+    }
+  }
+}
+
+async function defaultGitLogMerges(repoDir, ref) {
+  const { stdout } = await execFileAsync(
+    "git",
+    ["log", "--merges", "--since=14d", "--format=%H%x00%ct%x00%s", ref],
+    { cwd: repoDir, timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER, windowsHide: true },
+  );
+  return stdout;
+}
+
+async function loadMergesByUnit(repoDir, gitLogFn) {
+  const run = gitLogFn ?? defaultGitLogMerges;
+  let stdout = "";
+  let loaded = false;
+  for (const ref of ["origin/master", "master"]) {
+    try {
+      stdout = await run(repoDir, ref);
+      loaded = true;
+      break;
+    } catch {
+      // Try fallback ref.
+    }
+  }
+  const byUnit = new Map();
+  if (!loaded || typeof stdout !== "string" || !stdout) return byUnit;
+  for (const rawLine of stdout.split("\n")) {
+    if (!rawLine) continue;
+    const parts = rawLine.split("\0");
+    if (parts.length < 3) continue;
+    const sha = parts[0].trim();
+    const ct = Number(parts[1]);
+    const subject = parts.slice(2).join("\0");
+    if (!SHA_RE.test(sha) || !Number.isFinite(ct) || ct <= 0) continue;
+    const unit = parseMergeSubjectUnit(subject);
+    if (!unit) continue;
+    const ts = ct * 1000;
+    let list = byUnit.get(unit);
+    if (!list) { list = []; byUnit.set(unit, list); }
+    list.push({ sha, ts });
+  }
+  return byUnit;
+}
+
+function resolveScope(opts) {
+  const projectKey = typeof opts.project === "string" && opts.project.trim() ? opts.project.trim().toLowerCase() : null;
+  if (!projectKey) return null;
+
+  const homeDir = resolve(opts.homeDir || vibesquadHome());
+  const agentsDir = opts.agentsDir ? resolve(opts.agentsDir) : join(homeDir, "runner", "agents");
+  const rootDir = opts.rootDir;
+  const projectDirNames = new Set();
+  const repoCandidates = [];
+
+  if (Array.isArray(opts.projectDirs)) {
+    for (const d of opts.projectDirs) {
+      if (typeof d === "string" && d.trim()) projectDirNames.add(d.trim().toLowerCase());
+    }
+  }
+  if (typeof opts.repoDir === "string" && opts.repoDir.trim()) {
+    const r = resolve(opts.repoDir);
+    repoCandidates.push(r);
+    projectDirNames.add(basename(r).toLowerCase());
+  } else if (opts.teamsConfig && typeof opts.teamsConfig === "object") {
+    const hit = resolveTeam(opts.teamsConfig, opts.project);
+    if (hit.kind === "found") {
+      const team = hit.team;
+      const collectPaths = paths => {
+        if (!Array.isArray(paths)) return;
+        for (const p of paths) {
+          if (typeof p !== "string" || !p.trim()) continue;
+          try {
+            const full = rootDir ? resolveProjectPath(p, rootDir) : null;
+            if (full) {
+              repoCandidates.push(full);
+              projectDirNames.add(basename(full).toLowerCase());
+            }
+          } catch { /* ignore unreadable path */ }
+        }
+      };
+      collectPaths(team.paths);
+      if (!repoCandidates.length && Array.isArray(team.lanes)) {
+        for (const l of team.lanes) {
+          if (!l || typeof l !== "object") continue;
+          collectPaths(l.paths);
+          if (typeof l.path === "string") collectPaths([l.path]);
+        }
+      }
+    }
+  }
+
+  const repoDir = repoCandidates[0] ?? null;
+  if (!repoDir || !projectDirNames.size) return null;
+  return { homeDir, agentsDir, projectKey, repoDir, projectDirNames };
+}
+
+function aggregateUnits(records, scope, mergesByUnit) {
+  const byUnit = new Map();
+  for (const r of records) {
+    if (!r) continue;
+    if (!scope.projectDirNames.has(r.projectDir.toLowerCase())) continue;
+    if (r.team !== null && !same(r.team, scope.projectKey)) continue;
+
+    let agg = byUnit.get(r.unit);
+    if (!agg) {
+      agg = {
+        unit: r.unit,
+        writerStartAt: null,
+        lastEventAt: null,
+        writerFeature: null,
+        writerFeatureAt: Infinity,
+        anyFeature: null,
+        anyFeatureAt: Infinity,
+        writerKind: null,
+        writerKindAt: Infinity,
+        anyKind: null,
+        anyKindAt: Infinity,
+      };
+      byUnit.set(r.unit, agg);
+    }
+
+    const orderAt = r.createdAt ?? Infinity;
+    if (r.isWriter && r.createdAt !== null) {
+      if (agg.writerStartAt === null || r.createdAt < agg.writerStartAt) agg.writerStartAt = r.createdAt;
+    }
+    if (r.lastEventAt !== null) {
+      if (agg.lastEventAt === null || r.lastEventAt > agg.lastEventAt) agg.lastEventAt = r.lastEventAt;
+    }
+    if (r.feature !== null) {
+      if (r.isWriter && orderAt < agg.writerFeatureAt) {
+        agg.writerFeature = r.feature;
+        agg.writerFeatureAt = orderAt;
+      }
+      if (orderAt < agg.anyFeatureAt) {
+        agg.anyFeature = r.feature;
+        agg.anyFeatureAt = orderAt;
+      }
+    }
+    if (r.kind !== null) {
+      if (r.isWriter && orderAt < agg.writerKindAt) {
+        agg.writerKind = r.kind;
+        agg.writerKindAt = orderAt;
+      }
+      if (orderAt < agg.anyKindAt) {
+        agg.anyKind = r.kind;
+        agg.anyKindAt = orderAt;
+      }
+    }
+  }
+
+  const units = [];
+  for (const agg of byUnit.values()) {
+    let landedAt = null;
+    let landedSha = null;
+    if (agg.writerStartAt !== null) {
+      const merges = mergesByUnit.get(agg.unit);
+      if (merges) {
+        for (const m of merges) {
+          if (m.ts > agg.writerStartAt && (landedAt === null || m.ts > landedAt)) {
+            landedAt = m.ts;
+            landedSha = m.sha;
+          }
+        }
+      }
+    }
+    units.push({
+      unit: agg.unit,
+      feature: agg.writerFeature ?? agg.anyFeature ?? null,
+      kind: agg.writerKind ?? agg.anyKind ?? null,
+      writerStartAt: agg.writerStartAt,
+      lastEventAt: agg.lastEventAt,
+      landedAt,
+      landedSha,
+    });
+  }
+
+  units.sort((a, b) => {
+    const bt = b.lastEventAt ?? b.writerStartAt ?? 0;
+    const at = a.lastEventAt ?? a.writerStartAt ?? 0;
+    if (bt !== at) return bt - at;
+    return a.unit.localeCompare(b.unit);
+  });
+  return units;
+}
+
+export async function scanTimelineHistory(opts = {}) {
+  const scope = resolveScope(opts);
+  if (!scope) return null;
+  const cache = opts.cache ?? sharedCache;
+  const now = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
+  const maxAgeMs = typeof opts.maxAgeMs === "number" ? opts.maxAgeMs : HISTORY_MAX_AGE_MS;
+  const cutoff = now - maxAgeMs;
+
+  let fileCache = cache.filesByDir.get(scope.agentsDir);
+  if (!fileCache) {
+    fileCache = new Map();
+    cache.filesByDir.set(scope.agentsDir, fileCache);
+  }
+
+  const mergesPromise = loadMergesByUnit(scope.repoDir, opts.gitLogFn);
+  const records = [];
+  let names = [];
+  try {
+    names = (await readdir(scope.agentsDir)).filter(name => name.endsWith(".jsonl"));
+  } catch {
+    names = [];
+  }
+
+  const seen = new Set(names);
+  for (const key of fileCache.keys()) {
+    if (!seen.has(key)) fileCache.delete(key);
+  }
+
+  await mapLimit(names, READ_CONCURRENCY, async name => {
+    const fullPath = join(scope.agentsDir, name);
+    let st;
+    try {
+      st = await lstat(fullPath);
+    } catch {
+      fileCache.delete(name);
+      return;
+    }
+    if (!st.isFile() || st.mtimeMs < cutoff) {
+      fileCache.delete(name);
+      return;
+    }
+    const cached = fileCache.get(name);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      if (cached.record) records.push(cached.record);
+      return;
+    }
+    const record = await readAgentRecord(fullPath, st.size, opts.onFileRead);
+    fileCache.set(name, { mtimeMs: st.mtimeMs, size: st.size, record });
+    if (record) records.push(record);
+  });
+
+  const mergesByUnit = await mergesPromise;
+  const units = aggregateUnits(records, scope, mergesByUnit);
+  const generatedAt = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
+  return { generatedAt, units };
+}
+
+export function getTimelineHistory(opts = {}) {
+  try {
+    const scope = resolveScope(opts);
+    if (!scope) return null;
+    const cache = opts.cache ?? sharedCache;
+    const key = `${scope.agentsDir}\0${scope.projectKey}\0${scope.repoDir}`;
+    let entry = cache.projects.get(key);
+    if (!entry) {
+      entry = { snapshot: null, lastScanStartedAt: null, inFlight: null };
+      cache.projects.set(key, entry);
+    }
+    const now = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
+    const refreshIntervalMs = typeof opts.refreshIntervalMs === "number"
+      ? opts.refreshIntervalMs
+      : HISTORY_REFRESH_INTERVAL_MS;
+    if (!entry.inFlight && (entry.lastScanStartedAt === null || now - entry.lastScanStartedAt >= refreshIntervalMs)) {
+      entry.lastScanStartedAt = now;
+      entry.inFlight = scanTimelineHistory({ ...opts, cache })
+        .then(snap => {
+          if (snap) entry.snapshot = snap;
+        })
+        .catch(() => {
+          // Leave previous snapshot (or null before first scan) intact.
+        })
+        .finally(() => {
+          entry.inFlight = null;
+        });
+    }
+    return entry.snapshot;
+  } catch {
+    return null;
+  }
+}

@@ -1440,6 +1440,10 @@ html[data-vibe="boring"] .boring-project-desk {
   border-radius: 18px;
   background: radial-gradient(ellipse at 70% 0%, color-mix(in srgb, var(--living-warm) 12%, transparent), transparent 72%), var(--surface-1);
 }
+/* idea-3140: completed lanes fold under the Lanes strip, closed by default. */
+html[data-vibe="boring"] .boring-done-lanes,
+html[data-vibe="boring"] .boring-done-lanes-list { display: grid; gap: 12px; }
+html[data-vibe="boring"] .boring-done-lanes-toggle { justify-self: start; display: inline-flex; align-items: center; min-height: 24px; padding: 4px 8px 4px 0; }
 html[data-vibe="boring"] .boring-project-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 html[data-vibe="boring"] .boring-project-heading h2,
 html[data-vibe="boring"] .boring-project-lane-strip h2 { margin: 0; color: var(--text-1); font-size: 1.15rem; }
@@ -3557,6 +3561,15 @@ html[data-vibe="boring"] .boring-composer-send .composer-interrupt-btn {
   gap: 6px;
 }
 
+/* UX R5 M2 (ported from e5ac4c708): the Direction-queue copy of an ask is a one-line jump row while the Needs-you column owns the controls. */
+html[data-vibe="boring"] .boring-decision-compact { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; }
+/* UX R2 major 1: a long ask keeps to one ellipsised line inside the card; the jump button wraps under it, never out of the card. */
+html[data-vibe="boring"] .boring-decision-compact .boring-decision-ask { flex: 1 1 8rem; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-vibe="boring"] .boring-decision-compact { flex-direction: row; flex-wrap: wrap; } /* the card base is a column: without row the ask's 8rem basis becomes a 128px-tall empty band */
+html[data-vibe="boring"] .boring-decision-compact .boring-decision-staged-mark { flex: 1 0 100%; font-size: 0.85em; color: var(--accent, var(--text-2)); }
+html[data-vibe="boring"] .boring-decision-compact .dc-decides,
+html[data-vibe="boring"] .boring-decision-compact .decision-apply-slot { flex: 1 0 100%; }
+
 /* Phone Decide confirmation uses the cockpit's existing viewport gate. */
 html[data-vibe="boring"] .phone-action-diff {
   border: 1px solid var(--line);
@@ -3594,12 +3607,3 @@ html[data-vibe="boring"] .phone-action-slide-handle {
   cursor: grab;
   touch-action: none;
 }
-
-/* UX R5 M2 (ported from e5ac4c708): the Direction-queue copy of an ask is a one-line jump row while the Needs-you column owns the controls. */
-html[data-vibe="boring"] .boring-decision-compact { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; }
-/* UX R2 major 1: a long ask keeps to one ellipsised line inside the card; the jump button wraps under it, never out of the card. */
-html[data-vibe="boring"] .boring-decision-compact .boring-decision-ask { flex: 1 1 8rem; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-html[data-vibe="boring"] .boring-decision-compact { flex-direction: row; flex-wrap: wrap; } /* the card base is a column: without row the ask's 8rem basis becomes a 128px-tall empty band */
-html[data-vibe="boring"] .boring-decision-compact .boring-decision-staged-mark { flex: 1 0 100%; font-size: 0.85em; color: var(--accent, var(--text-2)); }
-html[data-vibe="boring"] .boring-decision-compact .dc-decides,
-html[data-vibe="boring"] .boring-decision-compact .decision-apply-slot { flex: 1 0 100%; }

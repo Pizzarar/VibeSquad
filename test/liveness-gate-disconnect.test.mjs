@@ -39,9 +39,9 @@ async function open(openPage, baseUrl, url) {
   return page;
 }
 
-test("cockpit: rail, header and Build Flow drop live claims when the runner disconnects", { skip, timeout: 90_000 }, async t => {
+test("cockpit: rail, header and Build Flow drop live claims when the runner disconnects", { skip }, async t => {
   mkdirSync(OUT, { recursive: true });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const page = await open(openPage, baseUrl, "/?team=vibesquad&focus=1");
     const rail = page.locator('[data-rail-project="vibesquad"]');
     const header = page.locator(".shell-v2-project-state");
@@ -77,8 +77,8 @@ test("cockpit: rail, header and Build Flow drop live claims when the runner disc
   });
 });
 
-test("Timeline Waves, Board tile and inspector drop live claims when the runner disconnects", { skip, timeout: 90_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Timeline Waves, Board tile and inspector drop live claims when the runner disconnects", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const page = await open(openPage, baseUrl, "/?team=vibesquad&focus=1&agent=station%3Atimeline");
     const timeline = page.getByTestId("shell-v2-timeline");
     await timeline.waitFor();

@@ -9,6 +9,9 @@ import { ContextAnswerForm } from "./ContextAnswerForm";
 import { findPinForAgent } from "./PinIdeas";
 import { isHubPin } from "./pins";
 import { ChatDecisionContext, DecisionCard, DecisionStickyStack, useChatDecisions, usePinnedDecision, type ChatDecisionState } from "./DecisionCard";
+import { canDismissPinnedAnswer } from "./decisionLogic";
+import { dismissDecision, isDecisionDismissed } from "./pinActions";
+import { getDeviceRole, getLocalReadOnly } from "./userName";
 import { getPaseoState, removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
 import { runnerSpawn } from "./runnerBridge";
 import { vsListDirectory } from "./vsFiles";
@@ -39,7 +42,7 @@ import { openAgentInTab, paneOfAgent } from "./panes";
 import { setLastBrainstormProfile } from "./pinActions";
 import { useTimeline, Timeline, TimelineErrorBoundary, stripBootPreamble } from "./Timeline";
 import { PermissionCard } from "./PermissionCard";
-import { Composer, formatBtwPrompt, shouldQueueOnSend } from "./Composer";
+import { Composer, FALLBACK_COMMANDS, formatBtwPrompt, shouldQueueOnSend } from "./Composer";
 import { CouncilAskModal, CouncilVerbHost, draftCouncilVerb } from "./CouncilAskModal";
 import { contextMessages, useCouncilAsks } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
@@ -473,6 +476,19 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     const base = overrideText !== undefined ? overrideText : draft.trim() ? draft : imgs.images.length ? "(image)" : "";
     const formattedBase = formatBtwPrompt(base);
     const typed = draft;
+    const sendTargetId = agent.id;
+    const pinnedAnswer = pinnedDecision;
+    const dismissPinnedAfterSend =
+      !stickyDecisions &&
+      canDismissPinnedAnswer(pinnedAnswer, {
+        agentId: sendTargetId,
+        predecessorId,
+        typedText: typed,
+        slashCommands: FALLBACK_COMMANDS,
+        overrideText,
+        alreadyDismissed: pinnedAnswer ? isDecisionDismissed(pinnedAnswer.id) : false,
+        canAnswer: getDeviceRole() === "owner" && !getLocalReadOnly(),
+      });
     setSendError(null);
     lastBehavior.current = behavior;
 
@@ -603,6 +619,9 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
           imgs.clear();
         } else {
           await sendMessage(agent.id, text, undefined, { activeTurnBehavior: behavior });
+        }
+        if (dismissPinnedAfterSend && pinnedAnswer && !isDecisionDismissed(pinnedAnswer.id)) {
+          dismissDecision(pinnedAnswer.id);
         }
         atts.clear();
         ctxSrc.clear();

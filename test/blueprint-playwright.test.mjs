@@ -78,7 +78,7 @@ async function checkGeometryAndContrast(root) {
   assert.deepEqual(problems, []);
 }
 
-test("Blueprint opens as a project station and inspects, filters, refreshes, fits the graph and dispatches rewires across themes", { timeout: 115000 }, async (t) => {
+test("Blueprint opens as a project station and inspects, filters, refreshes, fits the graph and dispatches rewires across themes", async (t) => {
   const pw = resolvePlaywright({ npx: false });
   const exe = findBrowser();
   assert.ok(pw?.chromium && exe, "Playwright and a Chromium browser are required for the Blueprint smoke test");
@@ -102,7 +102,7 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, fit
   const requests = [];
   const dispatches = [];
   const pageErrors = [];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensureTimeoutMs: 70000 }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 115000, chromium: pw.chromium, exe, ensureTimeoutMs: 70000 }, async ({ baseUrl, openPage }) => {
     let graphResponse = "normal";
     let roster = agents;
     const { page } = await openPage({

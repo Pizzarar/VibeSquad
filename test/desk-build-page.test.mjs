@@ -60,8 +60,8 @@ async function textContrast(page, foreground, background) {
   }, { foreground, background });
 }
 
-test("Build page has a 140px flow, focused left rail and spacious chat in dark and light themes", { skip, timeout: 60_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Build page has a 140px flow, focused left rail and spacious chat in dark and light themes", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       defaultTimeout: 6000,
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
@@ -94,7 +94,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     await timeline.getByTestId("shell-v2-build-node-queued").first().waitFor();
     const gated = timeline.getByTestId("shell-v2-build-node-gated").first();
     await gated.waitFor();
-    assert.match(await gated.getByRole("button").getAttribute("aria-label"), /Gated — open in the right rail/);
+    assert.match(await gated.getByRole("button").getAttribute("aria-label"), /Gated — Open in Decide/);
     assert.ok(await timeline.getByTestId("shell-v2-build-node-active").count() >= 1);
     assert.ok(await overview.locator(".shell-v2-build-slices li").count() >= 3);
     assert.equal(await page.getByTestId("shell-v2-build-presence").getAttribute("data-quiet"), null);
@@ -122,7 +122,8 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.ok(Math.abs(overviewBox.y - (timelineBox.y + timelineBox.height + 6)) <= 1);
     const chatShare = chatBox.width / (chatBox.width + centerBox.width + 6);
     t.diagnostic(`2560px: ${Math.round(overviewBox.width)}px overview / ${Math.round(centerBox.width)}px center / ${Math.round(chatBox.width)}px chat (${(chatShare * 100).toFixed(1)}%); ${await grid.evaluate(node => getComputedStyle(node).gridTemplateColumns)}`);
-    assert.ok(chatShare >= .20 && chatShare <= .24, `chat share ${chatShare}`);
+    // Chat default is 25% of the cockpit grid (owner 12-22: about 1/4 to 1/5 wide), so about 26% of chat + center here.
+    assert.ok(chatShare >= .20 && chatShare <= .27, `chat share ${chatShare}`);
     assert.ok(centerBox.width > chatBox.width * 2, "center is the widest column");
     assert.ok(chatBox.x > centerBox.x + centerBox.width);
 
@@ -135,9 +136,6 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     const mintRatio = await textContrast(page, ".shell-v2-build-shipped > summary", ".shell-v2-build-shipped");
     assert.ok(mintRatio >= 4.5, `shipped text contrast ${mintRatio}`);
 
-    // A blocked promise is listed in the rail: its tile opens that row there. The pinned chip reveals the rail\'s Needs you.
-    await gated.getByRole("button").click();
-    await page.waitForFunction(() => document.activeElement?.closest('[data-need-id="blocked:owner-gate"]'));
     assert.equal(await timeline.locator("header").getByRole("button", { name: /gated.*Needs you/i }).count(), 0, "no gated pill in the flow header");
     await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).waitFor();
 
@@ -163,10 +161,14 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.equal(await chatToggle.evaluate(node => getComputedStyle(node, "::after").content), '"Needs you and Overlord chat"');
     await chatToggle.click();
     await chat.getByRole("region", { name: "Overlord chat" }).waitFor();
+
+    // Clicking a gated Build tile jumps to the Decide page.
+    await gated.getByRole("button").click();
+    await page.getByTestId("boring-decisions-view").waitFor();
   });
 });
 
-test("Build keeps gates in view during flow overflow and caps the Needs you rail", { skip, timeout: 45_000 }, async t => {
+test("Build keeps gates in view during flow overflow and caps the Needs you rail", { skip }, async t => {
   const busyWork = [
     ...work,
     ...Array.from({ length: 12 }, (_, index) => ({
@@ -178,7 +180,7 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
       state: "blocked", nextAction: `Build gate ${index + 1}`,
     })),
   ];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 45_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const buildUrl = baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1";
     const { page } = await openPage({
       defaultTimeout: 6000,
@@ -241,8 +243,8 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
   });
 });
 
-test("Build quiet state is loud, needs-you auto-hides, and a failed status never claims idle", { skip, timeout: 45_000 }, async () => {
-  await withBrowserSession({ chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Build quiet state is loud, needs-you auto-hides, and a failed status never claims idle", { skip }, async () => {
+  await withBrowserSession({ workTimeoutMs: 45_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let failStatus = false;
     let decisions = [];
     const { page } = await openPage({

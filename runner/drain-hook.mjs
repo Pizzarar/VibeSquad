@@ -69,6 +69,30 @@ export function drainDetachRefusalText(drain) {
     '(and the runner stops any that slips through). Run it in the foreground without & / nohup only if it is short; otherwise end your turn (leads/Buddies: arm `vs watch add --restart` first; workers: just finish) and rerun it after the restart.';
 }
 
+// idea-3396: a background Bash/PowerShell suite run the harness kills at its default 30 min timeout loses the suite slot (Bug59).
+// Fails toward refusal (Bug128): no command parsing. Raw text naming a suite runner or --queue is refused unless timeout >= 2 h,
+// or it names an explicit test file (targeted runs). Over-refusal costs one retry with `timeout: 7200000`.
+export const SUITE_BG_MIN_TIMEOUT_MS = 7200000;
+const SUITE_WORDS = /\b(?:npm\s+(?:run\s+)?test|npm\s+t|pnpm\s+test|yarn\s+test)\b|run-tests\.mjs|--queue/;
+const TEST_FILE = /\.test\.(?:m?js|ts)\b|(?:^|[\s"'=/])test\/\S/;
+export function isFullSuiteCommand(command) {
+  const t = String(command ?? '');
+  return SUITE_WORDS.test(t) && !TEST_FILE.test(t);
+}
+export function suiteBgRefusal(input) {
+  try {
+    if (input?.tool_name !== 'Bash' && input?.tool_name !== 'PowerShell') return null;
+    const ti = input?.tool_input;
+    if (ti?.run_in_background !== true || !isFullSuiteCommand(ti?.command)) return null;
+    const to = Number(ti?.timeout);
+    if (Number.isFinite(to) && to >= SUITE_BG_MIN_TIMEOUT_MS) return null;
+    return `background full-suite run (npm test / run-tests.mjs / --queue) needs \`timeout: ${SUITE_BG_MIN_TIMEOUT_MS}\` (2 h): the harness kills a background command at its default 30 min, ` +
+      'which loses your FIFO suite slot while queued or running. This check refuses any such command text without a test file named, so if yours is a targeted run, just add the timeout. Rerun with timeout 7200000 (and run_in_background true).';
+  } catch {
+    return null; // fail open, like the other guards
+  }
+}
+
 /** Pure: the refusal text when `input` (the hook's stdin JSON) is a background launch during an unexpired drain, else null. */
 export function drainHookDecision(input, drain, now = Date.now()) {
   if (!drain || !Number.isFinite(drain.until) || now >= drain.until) return null;
@@ -128,7 +152,8 @@ if (process.argv[1] && norm(fileURLToPath(import.meta.url)) === norm(process.arg
   const drain = activeDrain(drainPath);
   const draining = Boolean(drain);
   const sourceGuard = argv.includes('--source-guard');
-  if (!draining && !gitGuard && !sourceGuard) process.exit(0);
+  const suiteGuard = argv.includes('--suite-guard'); // idea-3396: installed for every Claude agent by adapters/claude.mjs
+  if (!draining && !gitGuard && !sourceGuard && !suiteGuard) process.exit(0);
   let raw = '';
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (c) => { raw += c; });
@@ -137,6 +162,7 @@ if (process.argv[1] && norm(fileURLToPath(import.meta.url)) === norm(process.arg
     let input = null;
     try { input = JSON.parse(raw); } catch { process.exit(0); }
     let why = draining ? drainHookDecision(input, drain) : null;
+    if (!why && suiteGuard) why = suiteBgRefusal(input);
     if (!why && sourceGuard) {
       try {
         const { sourceToolRefusal } = await import('./source-guard.mjs');

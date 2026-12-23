@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { rolldown } from "rolldown";
 import { seedConferenceDraft } from "../src/conferenceDraftSeed.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 // idea-3166 FC2a: the Pitch composer is its own component. Draft text (drafts.ts, per room) and attached images
 // (owned by the parent) survive the composer unmounting, rooms never share them, and it is styled with no .conference ancestor.
@@ -43,7 +44,7 @@ test("composer styles stand on .conf-composer, not the bare .conference scope", 
   assert.doesNotMatch(css, /\.conference \.conf-pitch-form/);
 });
 
-test("composer keeps text and images across unmount, never shares them between rooms, and renders styled outside .conference", { timeout: 60_000, skip: skipBrowser }, async (t) => {
+test("composer keeps text and images across unmount, never shares them between rooms, and renders styled outside .conference", { timeout: 60_000 + BROWSER_SLOT_WAIT_MS, skip: skipBrowser }, async (t) => {
   const entry = fileURLToPath(new URL("./conf-composer-fc2a-harness.jsx", import.meta.url));
   const bundle = await rolldown({
     input: entry,
@@ -88,7 +89,7 @@ test("composer keeps text and images across unmount, never shares them between r
     const { output } = await bundle.generate({ format: "iife" });
     const js = output.find(o => o.type === "chunk").code;
     const css = readFileSync(new URL("../src/ConferenceRoom.css", import.meta.url), "utf8");
-    await withBrowserSession({ chromium: pw.chromium, exe, signal: t.signal, ensure: null, serve: null }, async ({ openPage }) => {
+    await withBrowserSession({ chromium: pw.chromium, exe, signal: t.signal, workTimeoutMs: 60_000, ensure: null, serve: null }, async ({ openPage }) => {
       const { page } = await openPage({ routes: null });
       // A real origin: about:blank denies localStorage, which drafts.ts and profiles read.
       await page.route("http://fc2a.test/", route => route.fulfill({ contentType: "text/html", body: "<!doctype html><html><body></body></html>" }));

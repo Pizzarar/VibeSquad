@@ -15,10 +15,10 @@ const stamp = new Date(1700000000000).toISOString();
 const offer = "```vs:decision\nsummary: Hub fallback choice\ndo: Take the hub path\nalt: Hold the hub path\n```";
 
 test("M1: a hub-fallback offer is answerable in the expanded fallback chat and is not listed as a project row", {
-  skip: browserSkipReason({ pw, exe }), timeout: 120_000,
+  skip: browserSkipReason({ pw, exe }),
 }, async t => {
   const entries = [{ item: { type: "assistant_message", text: offer }, timestamp: stamp, seqStart: 1 }];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({ onPageError: e => console.log("PE", e.stack?.slice(0,700)),
       contextOptions: { viewport: { width: 1920, height: 1080 } },
       initScript: `

@@ -68,8 +68,8 @@ const fullyVisible = async (page, loc) => {
 };
 const reveal = (page, id) => page.evaluate(i => window.dispatchEvent(new CustomEvent("vs:rail-reveal-need", { detail: { id: i, n: 900 + Math.floor(Math.random() * 1e6) } })), id);
 
-test("L1 r4: One Decide reaches every decision, answers stay readable, rail has no Needs you list", { skip, timeout: 280_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("L1 r4: One Decide reaches every decision, answers stay readable, rail has no Needs you list", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 280_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     await t.test("UX major: every answer of an open decision is fully visible on Decide at 1280x800 and 1440x900; rail chat stays usable", async () => {
       for (const url of ["/?team=vibesquad&focus=1", "/?team=vibesquad&focus=1&agent=station%3Atimeline"]) {
         for (const [viewport, scheme] of [[{ width: 1280, height: 800 }, "dark"], [{ width: 1280, height: 800 }, "light"], [{ width: 1440, height: 900 }, "dark"]]) {

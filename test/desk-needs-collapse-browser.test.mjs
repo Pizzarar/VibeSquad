@@ -13,7 +13,7 @@ const COCKPIT = "/?demo=1&riff=1&calm=1&team=vibesquad";
 const DESK = COCKPIT + "&view=decisions";
 
 async function visit(t, items, path, body) {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
@@ -29,7 +29,7 @@ async function visit(t, items, path, body) {
 }
 const railCount = page => page.getByTestId("shell-v2-right-stack").locator(".shell-v2-right-count").first().innerText();
 
-test("0 asks: no Needs-you column or chip; the rail lists nothing; the centre keeps the width", { skip, timeout: 90_000 }, async t => {
+test("0 asks: no Needs-you column or chip; the rail lists nothing; the centre keeps the width", { skip }, async t => {
   await visit(t, [], COCKPIT, async page => {
     const stack = page.getByTestId("shell-v2-right-stack");
     assert.equal(await stack.getByRole("region", { name: "Needs you" }).getByRole("listitem").count(), 0, "nothing listed in the rail");
@@ -41,7 +41,7 @@ test("0 asks: no Needs-you column or chip; the rail lists nothing; the centre ke
   });
 });
 
-test("asks in another project count in the one number and point to the Decision Desk; never hidden by filter", { skip, timeout: 90_000 }, async t => {
+test("asks in another project count in the one number and point to the Decision Desk; never hidden by filter", { skip }, async t => {
   const other = [ask("h1", "studio"), ask("h2", "studio")];
   await visit(t, [ask("a1"), ...other], COCKPIT, async page => {
     const needs = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" });
@@ -55,7 +55,7 @@ test("asks in another project count in the one number and point to the Decision 
   });
 });
 
-test("1+ asks: only the cards are on screen in the rail, with More closed", { skip, timeout: 90_000 }, async t => {
+test("1+ asks: only the cards are on screen in the rail, with More closed", { skip }, async t => {
   await visit(t, [ask("a1"), ask("a2")], COCKPIT, async page => {
     const stack = page.getByTestId("shell-v2-right-stack");
     assert.equal(await stack.getByRole("region", { name: "Needs you" }).getByRole("listitem").count(), 2);
@@ -66,7 +66,7 @@ test("1+ asks: only the cards are on screen in the rail, with More closed", { sk
   });
 });
 
-test("the batch box shows only once an answer is queued (Decision Desk page)", { skip, timeout: 90_000 }, async t => {
+test("the batch box shows only once an answer is queued (Decision Desk page)", { skip }, async t => {
   await visit(t, [ask("a1"), ask("a2")], DESK, async page => {
     const bar = page.getByTestId("boring-decision-bar");
     assert.equal(await bar.count(), 0);
@@ -76,7 +76,7 @@ test("the batch box shows only once an answer is queued (Decision Desk page)", {
   });
 });
 
-test("More holds the filters, Live status and Done recently (they moved to the Decision Desk page; the rail keeps its own More)", { skip, timeout: 90_000 }, async t => {
+test("More holds the filters, Live status and Done recently (they moved to the Decision Desk page; the rail keeps its own More)", { skip }, async t => {
   const holds = async (more, button) => {
     await button.click();
     assert.equal(await button.getAttribute("aria-expanded"), "true");

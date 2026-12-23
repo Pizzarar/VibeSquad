@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -210,6 +211,16 @@ function checkAuthorization(auth, revision) {
   }
 }
 
+export const LANDING_KINDS = Object.freeze(["landed", "part-landed"]);
+function checkLanding(landing, revision) {
+  checkObject(landing, "landing");
+  if (!LANDING_KINDS.includes(landing.kind)) fail("Invalid landing kind");
+  if (!isTargetSha(landing.sha)) fail("Invalid landing SHA");
+  if (!Number.isSafeInteger(landing.revision) || landing.revision < 1 || landing.revision > revision) fail("Invalid landing revision");
+  timestamp(landing.landedAt);
+  author(landing.landedBy);
+}
+
 function checkSource(entry) {
   checkObject(entry, "source");
   text(entry.sourceRef, "sourceRef", MAX_REF_LENGTH);
@@ -245,6 +256,15 @@ function checkProposal(record) {
   timestamp(record.updatedAt);
   if (refs(record.refs).length !== record.refs.length) fail("Duplicate refs");
   if (record.promise !== undefined) checkPromise(record.promise);
+  if (record.landing !== undefined) checkLanding(record.landing, record.revision);
+  if (record.landingLog !== undefined) {
+    if (!Array.isArray(record.landingLog) || record.landingLog.length > MAX_ITEMS_PER_PROPOSAL) fail("Invalid landing log");
+    for (const entry of record.landingLog) {
+      checkObject(entry, "landing log entry");
+      if (!["land", "unland"].includes(entry.action)) fail("Invalid landing log action");
+      checkLanding({ kind: entry.kind, sha: entry.sha, revision: entry.revision, landedAt: entry.at, landedBy: entry.by }, record.revision);
+    }
+  }
   if (record.choices === undefined) record.choices = []; // Pre-promise schema v1 documents.
   checkRecords(record.choices, MAX_CHOICES, checkChoice);
   checkRecords(record.comparisons, MAX_ITEMS_PER_PROPOSAL, checkComparison);
@@ -646,4 +666,80 @@ export function draftWavePromise(teamId, laneId, input, actor, rootDir, baseDir)
     if (e?.code !== "PROPOSAL_EXISTS") throw e;
     return { proposal: readLaneProposals(teamId, laneId, rootDir, baseDir).proposals.find(p => p.id === id), created: false };
   }
+}
+
+/**
+ * idea-3479: the landing lead (or the Overlord, or the owner) stamps an authorized Promise "landed" or "part-landed" with
+ * the merge commit. The SHA must already be on the project's local origin/master (no fetch). Never inferred from merge
+ * subjects or done work rows. The stamp binds the authorized revision: a re-authorized revision ignores it. Every stamp and
+ * undo is kept in landingLog (who, when, sha, kind).
+ */
+const LANDING_ROLES = Object.freeze(["lead"]);
+const LANDING_LOG_CAP = MAX_ITEMS_PER_PROPOSAL;
+
+function assertLandingActor(actor) {
+  const who = author(actor);
+  if (who.kind !== "owner" && !LANDING_ROLES.includes(who.role)) {
+    fail("Only a lane lead, the Overlord or the owner may stamp a Promise landed", "PROPOSAL_LANDING_FORBIDDEN", 403);
+  }
+  return who;
+}
+
+/** Resolves sha to a full commit id when it is an ancestor of (or equal to) the local origin/master ref; null otherwise. */
+export function shaOnOriginMaster(repoDir, sha) {
+  const git = (...args) => spawnSync("git", ["-C", repoDir, ...args], { encoding: "utf8", windowsHide: true, timeout: 10000 });
+  const full = git("rev-parse", "--verify", "--quiet", `${sha}^{commit}`);
+  if (full.status !== 0) return null;
+  const commit = full.stdout.trim();
+  return git("merge-base", "--is-ancestor", commit, "refs/remotes/origin/master").status === 0 ? commit : null;
+}
+
+function pushLandingLog(proposal, entry) {
+  const log = (proposal.landingLog ??= []);
+  log.push(entry);
+  if (log.length > LANDING_LOG_CAP) log.splice(0, log.length - LANDING_LOG_CAP);
+}
+
+export function landProposal(teamId, laneId, input, actor, rootDir, baseDir, opts = {}) {
+  checkObject(input, "landing request");
+  const who = assertLandingActor(actor);
+  checkId(input.proposalId);
+  if (!isTargetSha(input.sha)) fail("Expected --sha <merge commit>", "PROPOSAL_LANDING_SHA_INVALID");
+  if (input.part !== undefined && typeof input.part !== "boolean") fail("Invalid part flag");
+  const kind = input.part ? "part-landed" : "landed";
+  const repoDir = dirname(dirname(dirname(laneArtifactDir(teamId, laneId, rootDir, baseDir))));
+  const sha = (opts.verifyShaFn ?? shaOnOriginMaster)(repoDir, input.sha.toLowerCase());
+  if (!sha || !isTargetSha(sha)) {
+    fail(`Commit ${input.sha} is not on origin/master in this project`, "PROPOSAL_LANDING_NOT_ON_MASTER", 409);
+  }
+  return mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
+    const proposal = findProposal(records, input.proposalId);
+    const reason = promiseAuthorizationReason(proposal);
+    if (reason) fail(`Only an authorized Promise can land (${reason})`, "PROPOSAL_NOT_AUTHORIZED", 409);
+    const revision = proposal.buildAuthorization.revision;
+    proposal.landing = { kind, sha: sha.toLowerCase(), revision, landedAt: now, landedBy: who };
+    pushLandingLog(proposal, { action: "land", kind, sha: proposal.landing.sha, revision, at: now, by: who });
+    return { proposal, landing: proposal.landing };
+  }, { preserveRevision: true });
+}
+
+export function unlandProposal(teamId, laneId, input, actor, rootDir, baseDir) {
+  checkObject(input, "landing request");
+  const who = assertLandingActor(actor);
+  checkId(input.proposalId);
+  return mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
+    const proposal = findProposal(records, input.proposalId);
+    const prior = proposal.landing;
+    if (!prior) fail("This Promise has no landing stamp", "PROPOSAL_NOT_LANDED", 409);
+    pushLandingLog(proposal, { action: "unland", kind: prior.kind, sha: prior.sha, revision: prior.revision, at: now, by: who });
+    delete proposal.landing;
+    return { proposal, landing: null };
+  }, { preserveRevision: true });
+}
+
+/** The stamp that applies now: only one made on the currently authorized revision. */
+export function currentLanding(proposal) {
+  const landing = proposal?.landing;
+  if (!landing || proposalBuildAuthState(proposal) !== "authorized") return null;
+  return landing.revision === proposal.buildAuthorization.revision ? landing : null;
 }

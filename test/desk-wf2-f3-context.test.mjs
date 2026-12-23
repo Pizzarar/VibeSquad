@@ -65,9 +65,11 @@ test("a legacy logged question can jump to its tool call in the originating chat
   assert.equal(findContextEntry([prior, logged], agentId, { question: ask, askedAt: Date.parse(timestamp) }), logged);
 });
 
-test("a later composer message clears an answer pin in its chat only", () => {
+test("an explicit transfer reply clears an answer pin in its chat only", () => {
   const question = entry(`\`\`\`vs:decision\nkind: answer\nsummary: ${ask}\n\`\`\``);
-  const reply = { item: { type: "user_message", text: "Keep 14 days." } };
+  const plain = { item: { type: "user_message", text: "Keep 14 days." } };
+  const reply = { item: { type: "user_message", text: encodeChatTransfer("Keep 14 days.", sourceRef) } };
+  assert.ok(decisionFromEntries(agentId, [question, plain]));
   assert.equal(decisionFromEntries(agentId, [question, reply]), null);
   assert.ok(decisionFromEntries(agentId, [question, { ...reply, sourceAgentId: "rn-other" }]));
   assert.equal(decisionFromEntries(agentId, [question, reply, entry("Done.")]), null);

@@ -25,13 +25,13 @@ const row = (text, index, type = "assistant_message") => ({
 });
 
 test("rail chat is container-sized, Follow output never covers text, decision buttons never clip", {
-  skip: browserSkipReason({ pw, exe }), timeout: 120_000,
+  skip: browserSkipReason({ pw, exe }),
 }, async t => {
   const entries = [
     row(decision, 0),
     ...Array.from({ length: 40 }, (_, i) => row("Chat update " + i + ": the quick brown fox jumps over the lazy dog and keeps on running past the fence line.", i + 1)),
   ];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1920, height: 1080 } },
       initScript: `

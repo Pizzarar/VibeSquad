@@ -110,6 +110,7 @@ stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 writeFileSync(join(dir, "shellV2AttentionCounts.mjs"), transformSync("shellV2AttentionCounts.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "shellV2AttentionCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("shellV2Logic.mjs", `
 export const cockpitTrack = () => ({ slots: [] });
+export const SHELL_SELECT_CARD_EVENT = "vs:shell-select-card";
 export const slotStateLabel = () => undefined;
 export const trackMode = () => ({ showSlots: false, hasScheduledWork: false });
 export const exploringLanes = () => [];

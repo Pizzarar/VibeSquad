@@ -86,3 +86,14 @@ test("Mark complete is safe to retry after the lead retire throws", async () => 
   assert.deepEqual(retired, ["bs", "lead"]);
   assert.equal(pinsForSquad({ team: teams[0], lanes: [{ lane: lane2, members: [] }], members: [] }).done.length, 1);
 });
+
+// idea-3140: with the Promise track gone, the Project overview Lanes strip (pinsForSquad(view).pinned) is the lane list. A lane the
+// registry marks removed or hidden gets no row there; a lane the registry doesn't know (dynamic, from live agents) keeps its row.
+test("idea-3140: pinsForSquad drops removed and hidden lanes, keeps an unregistered (dynamic) lane", () => {
+  const team = { id: "sq", name: "Squad", paths: [], lanes: [{ id: "gone", name: "Gone", state: "removed" }, { id: "shy", name: "Shy", hidden: true }, { id: "ok", name: "Ok" }] };
+  const lanes = [...team.lanes, { id: "legacy", name: "Legacy", dynamic: true }].map((lane) => ({ lane, members: [] }));
+  const { pinned, done } = pinsForSquad({ team, lanes, members: [] });
+  assert.deepEqual(pinned.map((p) => p.lane.id), ["ok", "legacy"]);
+  assert.deepEqual(done, []);
+  assert.deepEqual(pinsForSquad({ team, lanes, members: [] }, { includeHidden: true }).pinned.map((p) => p.lane.id), ["shy", "ok", "legacy"], "removed never comes back");
+});

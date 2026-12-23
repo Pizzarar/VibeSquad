@@ -10,8 +10,9 @@ import { requiresSeparateAuthority, checkStudioSpawnGate, reconcileSlots, valida
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { assertAuthorizedPromise, isTargetSha, readLaneProposals } from "./proposals.mjs";
+import { assertAuthorizedPromise, currentLanding, isTargetSha, readLaneProposals } from "./proposals.mjs";
 import { readOpenUnitsSync, nextUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
+import { getTimelineHistory } from "./timeline-history.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { storePath } from "./playable-store.mjs";
@@ -255,6 +256,13 @@ function resolveScoped(cfg, opts) {
   return out;
 }
 
+function promiseState(workIds, landing) {
+  const stamp = landing ? { landing: landing.kind, landedSha: landing.sha, landedAt: landing.landedAt } : {};
+  if (landing?.kind === "landed") return { state: "landed", ...stamp };
+  if (workIds.length) return { state: "in-progress", ...stamp };
+  return { state: landing ? "part-landed" : "awaiting-start", ...stamp };
+}
+
 // Authorized Promises (assertAuthorizedPromise against the lane's real store; stale/revoked excluded). Creates no work rows.
 function listPromises(cfg, work, opts) {
   const out = [];
@@ -276,12 +284,20 @@ function listPromises(cfg, work, opts) {
         const workIds = work
           .filter(w => w.state !== "done" && w.promiseRef === `proposal:${p.id}` && w.authRevision != null && String(w.authRevision) === String(revision) && registryNames(cfg, w).row === t && same(registryNames(cfg, w).lane, l.id))
           .map(w => w.workId);
+        // Read-only pass-through of recorded dependency ids (never stored or synthesized here).
+        const depsSrc = Array.isArray(p.promise?.dependencies) ? p.promise.dependencies
+          : Array.isArray(p.promise?.dependsOn) ? p.promise.dependsOn
+          : Array.isArray(p.dependsOn) ? p.dependsOn : [];
+        const dependencies = depsSrc.filter(d => typeof d === "string" && d.trim()).map(d => d.trim());
         out.push({
           project: t.id, lane: l.id, proposalId: p.id, title: p.title ?? null,
           revision, authorizedAt: p.buildAuthorization?.authorizedAt ?? null,
           kind: r.kind ?? p.promise.kind ?? null, spendingLimit: r.spendingLimit ?? p.promise.spendingLimit ?? null,
           deadlineAt: r.deadlineAt ?? p.promise.deadlineAt ?? null,
-          state: workIds.length ? "in-progress" : "awaiting-start", workIds,
+          ...(dependencies.length ? { dependencies } : {}),
+          // idea-3479: an explicit lead stamp on this authorized revision. "landed" wins over live rows (the lead said done);
+          // live work under "part-landed" stays in-progress and carries the landing fields.
+          ...promiseState(workIds, currentLanding(p)), workIds,
         });
       }
     } catch { /* unreadable lane store: no entry */ }
@@ -297,7 +313,13 @@ function listLaneNext(cfg, opts) {
     try {
       const dir = String(l.id || "vibesquad").trim().replace(/[^A-Za-z0-9_-]+/g, "-") || "vibesquad";
       const units = readOpenUnitsSync(join(base, "docs", "lanes", dir, "TASKS.json"), base, nextUnitsOf).slice(0, LANE_NEXT_CAP)
-        .map(u => ({ id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo") }));
+        .map(u => {
+          const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter(d => typeof d === "string" && d.trim()).map(d => d.trim()) : [];
+          return {
+            id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo"),
+            ...(dependsOn.length ? { dependsOn } : {}),
+          };
+        });
       if (units.length) out[`${t.id}/${l.id}`] = units;
     } catch { /* bad lane path: omitted */ }
   }
@@ -316,6 +338,7 @@ export function schedulerStatus(opts = {}) {
     work: Object.values(work).filter(w => !opts.project || same(w.project, opts.project)),
     promises: safely(() => listPromises(cfg, Object.values(work), opts), []),
     laneNext: safely(() => listLaneNext(cfg, opts), {}),
+    history: safely(() => getTimelineHistory({ ...opts, teamsConfig: cfg }), null),
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,
     // Effects that need the owner (e.g. a legacy release with no frozen scope): one card each on status/Desk.
     ownerChecks: ownerChecks.filter(c => !opts.project || same(c.project, opts.project)),

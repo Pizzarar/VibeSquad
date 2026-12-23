@@ -33,6 +33,10 @@ export type BoardItem = {
   state?: string;
   /** Blocked only: plain-language reason and whether it was actually recorded (false = the placeholder). */
   reason?: string;
+  /** Blocked only: the machine reason code (e.g. PROMISE_UNAUTHORIZED) when the scheduler recorded one (idea-3420). */
+  reasonCode?: string;
+  /** Blocked work only: the unit stopped with a needs-owner record but is not held, so there is nothing to answer (waitsOn stays "other"). */
+  stopped?: true;
   /** Blocked only: the original text when `reason` is a plain-language summary of a raw error. */
   rawReason?: string;
   reasonRecorded?: boolean;
@@ -116,6 +120,34 @@ function holdReason(w: SchedulerWork, state: "held" | "parked"): string {
   const summary = clean(cp?.summary);
   // With no reason given the scheduler writes the bare event word.
   return summary === "hold" || summary === "park" ? "" : summary;
+}
+
+const CODE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
+const CODE_EXPLAIN: Record<string, string> = {
+  PROMISE_UNAUTHORIZED: "the Promise has no owner authorization yet, so the wave unit could not start",
+  PROMISE_STALE: "the authorized Promise changed after it was approved; it needs a fresh OK",
+  INTEGRATION_FOREIGN: "the integration branch moved outside this wave",
+  STALE_BRANCH: "the unit's branch is out of date with the integration branch",
+  RETRY_CAP: "it failed too many times and was parked",
+  ORPHANED: "an earlier work record was left behind and was retired",
+  DIRTY_CHECKOUT: "the checkout has uncommitted changes",
+  NON_FF: "the branch cannot be fast-forwarded",
+  RECEIPT_MISMATCH: "the build receipt does not match the branch",
+  REVIEW_NOT_INDEPENDENT: "no independent reviewer was available",
+  OPEN_FINDINGS: "review left open findings",
+  SPAWN_UNCONFIRMED: "the worker start could not be confirmed",
+};
+/** idea-3420: the scheduler keeps a wave unit's reason code in work.retired.reason / work.dispatch.reason, not in blockReason or a scheduler checkpoint. */
+function recordedCode(w: SchedulerWork): { code: string; waitsOwner: boolean } | null {
+  const r = clean(w.retired?.reason);
+  if (r) return { code: r, waitsOwner: w.retired?.outcome === "needs-owner" };
+  const d = clean(w.dispatch?.reason);
+  return d ? { code: d, waitsOwner: w.dispatch?.status === "needs-owner" } : null;
+}
+export function explainCode(code: string): string { return CODE_EXPLAIN[code] ?? "the scheduler recorded this code and no plain explanation is known yet"; }
+/** "PROMISE_UNAUTHORIZED · the Promise has no ..." for a bare code; free text passes through. */
+export function codeReason(raw: string): { reason: string; reasonCode?: string } {
+  return CODE.test(raw) ? { reason: `${raw} · ${explainCode(raw)}`, reasonCode: raw } : { reason: raw };
 }
 
 /** The last dispatch attempt that has no outcome yet. */
@@ -236,8 +268,13 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
       }
     } else if (slotState === "blocked" || slotState === "held" || slotState === "parked") {
       // Held waits on the owner to resume. Blocked and parked wait on the scheduler or something else.
-      items.push({ ...base, key: slot.key, bucket: "blocked", source: "work", ...reasonOf(slotState === "blocked" ? w.blockReason : holdReason(w, slotState) || w.blockReason),
-        waitsOn: slotState === "held" ? "owner" : "other" });
+      const rec = recordedCode(w);
+      const text = (slotState === "blocked" ? clean(w.blockReason) : holdReason(w, slotState) || clean(w.blockReason)) || (rec?.code ?? "");
+      const parsed = reasonOf(text);
+      const coded = parsed.reasonRecorded && !parsed.rawReason ? codeReason(text) : {};
+      items.push({ ...base, key: slot.key, bucket: "blocked", source: "work", ...parsed, ...coded,
+        // Only held work waits on the owner. A stopped row whose record says needs-owner (PROMISE_UNAUTHORIZED) has nothing to answer.
+        waitsOn: slotState === "held" ? "owner" : "other", ...(slotState !== "held" && rec?.waitsOwner ? { stopped: true } : {}) });
     } else if (w.workId.startsWith("promise:")) {
       coming.push({ ...base, key: slot.key, bucket: "coming", source: "promise", rank: comingRank.promise });
     } else {

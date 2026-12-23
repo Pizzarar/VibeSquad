@@ -83,9 +83,13 @@ test("weird-layer slot sizes match the @art contract and plain mode hides conten
   for (const rule of css.split("\n").filter(line => /^html\[data-vibe/.test(line))) {
     assert.match(rule, /shell-v2|data-shell="v2"|station-spend/, rule);
   }
-  const frame = ["BoringShellV2", "ShellV2PromiseTrack"].map(name =>
+  // The stamp row moved from the removed Promise track card to the Timeline inspector (idea-3140).
+  const frame = ["BoringShellV2", "ShellV2PromiseTrack", "ShellV2Timeline"].map(name =>
     readFileSync(new URL(`../src/${name}.tsx`, import.meta.url), "utf8")).join("\n");
+  // Slots are mounted through the shared components, never as loose markup.
   for (const slot of ["mascot", "chrome", "stamp"]) assert.ok(!frame.includes(`data-weird-slot="${slot}"`), slot);
+  assert.match(frame, /<ChromeStrip /);
+  assert.match(frame, /<StampRow /);
 });
 
 test("spend sums the project's recorded work spend against its cap", () => {
@@ -135,7 +139,7 @@ test("the Promise track keeps one stationary segment per card and jumps to block
 test("Hold Card, Lane and All use the existing scheduler hold and unhold routes", () => {
   const HOLD = "/__vibesquad/scheduler/hold", UNHOLD = "/__vibesquad/scheduler/unhold";
   const none = holdTargets(status, { projectId: "studio", projectName: "Studio", laneId: null, workId: null });
-  assert.equal(none.card.disabled, "Select a card on the Promise track first");
+  assert.equal(none.card.disabled, "Pick a card first: open the project's Timeline and pick a Features row or a card in the Board view");
   assert.equal(none.lane.disabled, "Open a lane or select a card first");
   assert.equal(none.all.disabled, null);
   assert.deepEqual(none.all.place, [{ path: HOLD, body: { project: "studio", reason: "Hold all (Shell v2)" } }]);
@@ -161,7 +165,7 @@ test("Hold Card, Lane and All use the existing scheduler hold and unhold routes"
 
   assert.equal(holdTargets(status, { projectId: "studio", laneId: "nope", workId: "w1" }).lane.disabled, "No scheduled work in nope to hold");
   assert.equal(holdTargets(status, { projectId: "studio", laneId: null, workId: "w1" }).card.disabled, "A done card cannot be held");
-  assert.equal(holdTargets(status, { projectId: "studio", laneId: null, workId: "o1" }).card.disabled, "Select a card on the Promise track first");
+  assert.equal(holdTargets(status, { projectId: "studio", laneId: null, workId: "o1" }).card.disabled, "Pick a card first: open the project's Timeline and pick a Features row or a card in the Board view");
   assert.equal(holdTargets(status, { projectId: "other", laneId: null, workId: null }).all.held, true);
   assert.equal(holdTargets(status, { projectId: null, laneId: null, workId: null }).all.disabled, "Open a project to hold all of its work");
   assert.equal(holdTargets(null, { projectId: "studio", laneId: null, workId: null }).all.disabled, "Scheduler status is not loaded");

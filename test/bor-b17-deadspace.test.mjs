@@ -319,9 +319,9 @@ const edges = (page) => page.evaluate(() => {
   return { convo: e(".boring-convo-col"), composer: e(".composer > *"), perm: e(".perm-card"), pinned: e('[data-testid="tl-pinned-todo"]') };
 });
 
-test("browser: left/right edges of composer, perm card and pinned todo line up at 1600x900 (and every size), column cap 1680", { skip, timeout: 300000 }, async (t) => {
+test("browser: left/right edges of composer, perm card and pinned todo line up at 1600x900 (and every size), column cap 1680", { skip }, async (t) => {
   await withBrowserSession(
-    { signal: t.signal, chromium, exe, stepTimeoutMs: STEP_MS },
+    { signal: t.signal, workTimeoutMs: 300000, chromium, exe, stepTimeoutMs: STEP_MS },
     async ({ baseUrl, step, openPage }) => {
       for (const [w, hh, dpr] of [[1280, 720, 1], [1600, 900, 1], [2560, 1440, 1], [3200, 1800, 1.2]]) {
         const label = `edges-${w}x${hh}`;
@@ -354,9 +354,9 @@ test("browser: left/right edges of composer, perm card and pinned todo line up a
   );
 });
 
-test("browser: split picker in the real app: strip matches station attention count, names readable, dormant pills show the lane's empty card, keyboard, contrast, Psycho untouched", { skip, timeout: 400000 }, async (t) => {
+test("browser: split picker in the real app: strip matches station attention count, names readable, dormant pills show the lane's empty card, keyboard, contrast, Psycho untouched", { skip }, async (t) => {
   await withBrowserSession(
-    { signal: t.signal, chromium, exe, stepTimeoutMs: STEP_MS },
+    { signal: t.signal, workTimeoutMs: 400000, chromium, exe, stepTimeoutMs: STEP_MS },
     async ({ baseUrl, step, openPage }) => {
       for (const [w, hh, dpr, theme] of [[1280, 720, 1, "dark"], [2560, 1440, 1, "dark"], [2560, 1440, 1, "light"], [3200, 1800, 1.2, "dark"], [3200, 1800, 1.2, "light"]]) {
         const label = `picker-${w}x${hh}-${theme}`;

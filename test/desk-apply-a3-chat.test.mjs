@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { rolldown } from "rolldown";
 import { findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 import { negatedApplyIds, negatedProseApplyIds, decisionApplyProposal, applyProposalIn, parsePromiseFence, proposalIdsIn } from "../src/proposalChatLogic.ts";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 test("vs:promise body needs a well-formed proposal id; lane is optional and validated", () => {
   assert.deepEqual(parsePromiseFence("proposal: prop-83bab5ab"), { proposalId: "prop-83bab5ab" });
@@ -135,7 +136,7 @@ test("negated prose suppresses only the proposals governed by the negated Apply"
   assert.deepEqual(negatedProseApplyIds(`Skip review and apply ${first}.`), []);
 });
 
-test("the docked pin reopens a Not-now Apply slot after its host unmounts and returns (idea-3257)", { timeout: 45_000 }, async t => {
+test("the docked pin reopens a Not-now Apply slot after its host unmounts and returns (idea-3257)", { timeout: 45_000 + BROWSER_SLOT_WAIT_MS }, async t => {
   const entry = fileURLToPath(new URL("./decision-reopen-harness.jsx", import.meta.url));
   const stubs = {
     "./paseo": 'export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => { globalThis.sent++; }; export const clearNeedsYou = async () => {};',
@@ -187,7 +188,7 @@ test("the docked pin reopens a Not-now Apply slot after its host unmounts and re
   try {
     const { output } = await bundle.generate({ format: "iife" });
     const { chromium } = resolvePlaywright({ npx: false });
-    await withBrowserSession({ chromium, exe: findBrowser(), signal: t.signal, ensure: null, serve: null }, async ({ openPage }) => {
+    await withBrowserSession({ chromium, exe: findBrowser(), signal: t.signal, workTimeoutMs: 45_000, ensure: null, serve: null }, async ({ openPage }) => {
       const { page } = await openPage({ routes: null });
       await page.addScriptTag({ content: output[0].code });
       const render = props => page.evaluate(props => globalThis.renderChat(props), props);

@@ -9,7 +9,7 @@ const skip = browserSkipReason({ pw, exe });
 const startingRevision = "a".repeat(40);
 
 async function desk(t, run) {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     await run(async ({ width, readOnly = false, shell = "classic", lane = false }) => {
       const registry = structuredClone(TEAMS_REGISTRY);
       registry.revision = startingRevision;
@@ -46,7 +46,7 @@ async function desk(t, run) {
   });
 }
 
-test("owner flips the lane in the Shell v2 header, using the refreshed revision for the reverse flip", { skip, timeout: 180_000 }, async t => {
+test("owner flips the lane in the Shell v2 header, using the refreshed revision for the reverse flip", { skip }, async t => {
   await desk(t, async open => {
     const { page, patches, registry } = await open({ width: 1920, shell: "v2", lane: true });
     const flip = page.getByTestId("shell-v2-frame").getByTestId("lane-controller-flip-btn");
@@ -61,7 +61,7 @@ test("owner flips the lane in the Shell v2 header, using the refreshed revision 
   });
 });
 
-test("owner flips the desktop project default from Overview", { skip, timeout: 180_000 }, async t => {
+test("owner flips the desktop project default from Overview", { skip }, async t => {
   await desk(t, async open => {
     const { page, patches } = await open({ width: 1920 });
     const flip = page.getByTestId("boring-project-view").getByTestId("project-controller-flip-btn");
@@ -71,7 +71,7 @@ test("owner flips the desktop project default from Overview", { skip, timeout: 1
   });
 });
 
-test("project flip at 320px survives remount and keeps its label after a rejected write", { skip, timeout: 180_000 }, async t => {
+test("project flip at 320px survives remount and keeps its label after a rejected write", { skip }, async t => {
   await desk(t, async open => {
     const { page, patches, fail } = await open({ width: 320 });
     await page.getByTestId("phone-cockpit").evaluate(node => node.style.setProperty("--phone-safe-top", "28px"));
@@ -96,7 +96,7 @@ test("project flip at 320px survives remount and keeps its label after a rejecte
   });
 });
 
-test("phone lane flip names the lane in both directions beside the project action", { skip, timeout: 180_000 }, async t => {
+test("phone lane flip names the lane in both directions beside the project action", { skip }, async t => {
   await desk(t, async open => {
     const { page, patches } = await open({ width: 320, lane: true });
     const more = page.getByTestId("phone-more");
@@ -116,7 +116,7 @@ test("phone lane flip names the lane in both directions beside the project actio
   });
 });
 
-test("read-only views hide the lane and project flips", { skip, timeout: 180_000 }, async t => {
+test("read-only views hide the lane and project flips", { skip }, async t => {
   await desk(t, async open => {
     for (const lane of [false, true]) {
       const { page, patches } = await open({ width: 1920, readOnly: true, lane });
