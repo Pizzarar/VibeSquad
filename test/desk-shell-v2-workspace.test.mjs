@@ -72,7 +72,7 @@ test("Shell v2 desktop workspace (Decide, batch box, Chat) fits narrow viewports
       if (width >= 768) {
         if (!(await workspace.getByTestId("boring-decision-desk").count())) await id("boring-station-bar").getByRole("button", { name: /^Decide/ }).click();
         await workspace.getByTestId("boring-decision-desk").waitFor();
-        assert.match(await workspace.getByRole("region", { name: "Chat", exact: true }).innerText(), /Open a lane to chat/);
+        assert.equal(await workspace.getByRole("region", { name: "Chat", exact: true }).count(), 0, "One Decide occupies the full workspace without a side-by-side Chat column");
         await id("shell-v2-back-classic").click();
         assert.equal(await workspace.count(), 0);
         await id("boring-decisions-view").waitFor();
