@@ -165,6 +165,12 @@ Everything sits behind **one** local switch: `localStorage["vs.skin"] = "final-m
 5. **What looks missing:** real signals only, as in row 12. An empty section shows one quiet line.
 6. **Wireframe polish** idea-3547 goes in B7. Chat follow-up idea-3548 goes in B1.
 7. **Chat reloads between screens** (idea-3520, owner 12-22, 8:20 PM ET) goes in B1. The right stack is mounted in two separate trees (`BoringShellV2.tsx:390`) and `useTimeline` keeps no cache, so switching screens remounts the chat. B1 mounts it once, above the screen switch. Done when a browser test moves between Timeline, Decide and Wireframe in one project with the same chat DOM node, scroll position, unsent draft and no second timeline fetch.
+8. **Timeline first, then the swarm, watched on the Timeline** (owner, 12-22 late evening ET: "get the timeline done so i can watch, then swarm build the rest"). Goal: he sees A) how swarm building goes and B) how useful the Timeline is for following it.
+   - No B3-B12 worker starts until B2 is live and the owner knows where to open it. Prep that doesn't build is fine.
+   - Wave 1, all at once in today's frame (no shared files): B6 Conference, B8 Blueprint + Gallery, B9 Darkroom, B10 Storybook, B12 Try. B1 starts with them if One Decide and the chat work have landed. They pick up the frame when B1 lands, as B2 does.
+   - Wave 2: B3, B4, B5, B7, B11 as their dependencies land.
+   - Every page is its own feature with its own title, so it gets its own Timeline row. Real dependencies are recorded so the connectors show.
+   - Swarm record per page: start, first review result, fix rounds, landed time, file clashes. Afterwards ask the owner what the Timeline failed to tell him.
 
 ---
 
