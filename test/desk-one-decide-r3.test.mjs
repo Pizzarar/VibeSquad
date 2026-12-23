@@ -347,3 +347,30 @@ test("F7: clicking Open chat on a Waiting row moves focus into the opened chat",
     }, { timeout: 5_000 });
   });
 });
+
+test("F8: Waiting in chat rows display age from needs-you-at, permission timestamp, or attentionTimestamp, and omit when unknown", { skip, timeout: 120_000 }, async (t) => {
+  const now = Date.now();
+  const agents = [
+    lead("alpha"),
+    worker("rn-label-age", "alpha", "main", "Pick label", {
+      title: "Main · label",
+      updatedAt: undefined,
+      labels: { team: "alpha", lane: "main", role: "worker", "needs-you": "pick", "needs-you-reason": "Pick label", "needs-you-at": new Date(now - 7 * 60_000).toISOString() },
+    }),
+    worker("rn-att-age", "alpha", "main", "Pick att", {
+      title: "Main · att",
+      updatedAt: undefined,
+      attentionTimestamp: new Date(now - 3 * 60_000).toISOString(),
+    }),
+    worker("rn-no-age", "alpha", "main", "No timestamp", {
+      title: "Main · noage",
+      updatedAt: undefined,
+    }),
+  ];
+  await openMockPage(t, { items: [ask("a1", "alpha")], agents }, async (page) => {
+    await page.getByTestId("decide-waiting-in-chat").waitFor({ timeout: 10_000 });
+    assert.match(await page.getByTestId("decide-waiting-in-chat-rn-label-age").locator(".boring-decision-age").innerText(), /^[67]m$/);
+    assert.match(await page.getByTestId("decide-waiting-in-chat-rn-att-age").locator(".boring-decision-age").innerText(), /^[23]m$/);
+    assert.equal(await page.getByTestId("decide-waiting-in-chat-rn-no-age").locator(".boring-decision-age").count(), 0);
+  });
+});

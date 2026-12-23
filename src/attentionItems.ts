@@ -175,7 +175,12 @@ export function itemSince(item: AttentionItem): number | null {
   const a = item.agent as PaseoAgent & { lastActivityAt?: string | null };
   const labels = (a.labels ?? {}) as Record<string, string>;
   const stamp = item.kind === "label" ? Date.parse(labels["needs-you-at"] ?? "") : NaN;
-  const t = Number.isNaN(stamp) ? Date.parse(a.updatedAt ?? a.lastActivityAt ?? "") : stamp;
+  const permStamp = item.kind === "permission" ? Date.parse((a.pendingPermissions?.[0] as { timestamp?: string } | undefined)?.timestamp ?? "") : NaN;
+  const attStamp = Date.parse(a.attentionTimestamp ?? "");
+  const t = !Number.isNaN(stamp) ? stamp
+    : !Number.isNaN(permStamp) ? permStamp
+    : !Number.isNaN(attStamp) ? attStamp
+    : Date.parse(a.updatedAt ?? a.lastActivityAt ?? "");
   return Number.isNaN(t) ? null : t;
 }
 
