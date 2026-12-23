@@ -11,7 +11,7 @@ import { openDarkroom } from "./darkroomNavigation";
 import { clampCtxMenu, rootZoom } from "./pinMenuPlace";
 import { isStorybookMissing, openStorybook, useStorybookProbes } from "./StorybookView";
 import { paletteWindow } from "./paletteWindow";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { LaneStageBadges, useLaneStages } from "./LaneStageBadges";
 import { runnerFetchTimeline } from "./runnerBridge";
 import { DEMO } from "./demoFlag";
@@ -390,10 +390,18 @@ function ContextMenuHost() {
       window.removeEventListener("keydown", onKey);
     };
   }, [s]);
+  // The menu's real size in zoomed CSS px. The guess below only places the first, never painted, frame.
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
+  useLayoutEffect(() => {
+    const box = menuRef.current?.getBoundingClientRect();
+    const zoom = rootZoom();
+    setSize(box ? { w: box.width / zoom, h: box.height / zoom } : null);
+  }, [s]);
   if (!s) return null;
-  const pos = clampCtxMenu(s.x, s.y, { w: 250, h: 40 * s.items.length + 12 }, { w: window.innerWidth, h: window.innerHeight }, rootZoom());
+  const pos = clampCtxMenu(s.x, s.y, size ?? { w: 250, h: 40 * s.items.length + 12 }, { w: window.innerWidth, h: window.innerHeight }, rootZoom());
   return (
-    <div className="ctx-menu" data-testid="custom-context-menu" role="menu" style={pos} onContextMenu={(e) => e.preventDefault()}>
+    <div ref={menuRef} className="ctx-menu" data-testid="custom-context-menu" role="menu" style={pos} onContextMenu={(e) => e.preventDefault()}>
       {s.items.map((it) => (
         <button
           key={it.label}
