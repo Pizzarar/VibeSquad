@@ -961,7 +961,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock
   order: 1;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer > .one-chat-armed {
-  align-self: flex-start;
+  width: fit-content; /* boring.css gives every composer child width: 100% */
   max-width: 100%;
   margin: 2px 0 6px max(0px, calc((100% - var(--measure-col)) / 2));
   border-radius: 0;
