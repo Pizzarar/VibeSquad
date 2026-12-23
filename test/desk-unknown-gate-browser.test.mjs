@@ -49,7 +49,7 @@ async function visit(t, { sched, link, width, height, asks = 0, url = "/?team=vi
   let flakyFail = false;
   const items = Array.from({ length: asks }, (_, i) => ask(i + 1));
   const events = link === "none" ? [] : [{ kind: link }];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: "dark" },
       initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");${extraInit}
@@ -138,7 +138,7 @@ const SURFACES = [
 
 for (const cond of CONDITIONS) {
   for (const s of SURFACES) {
-    test(`unknown gate: ${cond.name} @ ${s.id}: no emptiness/zero/activity claim, no green or teal status`, { skip, timeout: 90_000 }, async t => {
+    test(`unknown gate: ${cond.name} @ ${s.id}: no emptiness/zero/activity claim, no green or teal status`, { skip }, async t => {
       await visit(t, { ...cond, ...s, asks: cond.link === "none" ? 2 : 0,
         shot: SHOTS ? `${SHOTS}/${s.id}-${cond.sched}-${cond.link}.png` : "" }, async page => {
         const bad = await claims(page);
@@ -152,7 +152,7 @@ for (const cond of CONDITIONS) {
 }
 
 for (const s of SURFACES) {
-  test(`unknown gate: healthy @ ${s.id}: no amber, no unknown copy, real counts`, { skip, timeout: 90_000 }, async t => {
+  test(`unknown gate: healthy @ ${s.id}: no amber, no unknown copy, real counts`, { skip }, async t => {
     await visit(t, { ...HEALTHY, ...s, asks: 0, shot: SHOTS ? `${SHOTS}/${s.id}-healthy.png` : "" }, async page => {
       assert.equal(await page.locator("[data-unknown]").count(), 0, "no data-unknown element when healthy");
       assert.doesNotMatch(await page.locator("body").innerText(), /Status unknown|last known|Runner status unknown|Runner offline|Reconnecting/i);
@@ -183,7 +183,7 @@ const hueOf = css => { const m = css.match(/[\d.]+/g).map(Number); const [r, g, 
   const h = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; return [((h * 60) + 360) % 360, d / mx]; };
 const WAVES = 'localStorage.setItem("vs.timeline.view.v1","waves");';
 for (const cond of CONDITIONS) {
-  test(`unknown gate: ${cond.name}: Waves view pulse and selected card say unknown, never Nothing building or plain Blocked`, { skip, timeout: 90_000 }, async t => {
+  test(`unknown gate: ${cond.name}: Waves view pulse and selected card say unknown, never Nothing building or plain Blocked`, { skip }, async t => {
     await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
       const pulse = page.locator(".tl-build-pulse");
       await pulse.waitFor();
@@ -198,7 +198,7 @@ for (const cond of CONDITIONS) {
       for (const label of await page.locator(".tl-space-activity").allInnerTexts()) assert.doesNotMatch(label, /^(Idle|\d+ building|Working)$/, "row activity is a scheduler claim");
     });
   });
-  test(`unknown gate: ${cond.name}: non-blocked active card and waves card label never say Building`, { skip, timeout: 90_000 }, async t => {
+  test(`unknown gate: ${cond.name}: non-blocked active card and waves card label never say Building`, { skip }, async t => {
     await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
       const card = page.locator("[data-timeline-card]:not([data-blocked])", { hasText: "Build page layout" }).first();
       if (!await card.count()) { assert.equal(cond.sched, "down", "cards exist whenever the scheduler is up"); return; } // scheduler down: no cards
@@ -211,7 +211,7 @@ for (const cond of CONDITIONS) {
       for (const small of await page.locator(".tl-related small").allInnerTexts()) assert.doesNotMatch(small, /^(Building|Held|Queued for build)$/i, "waves related-card label");
     });
   });
-  test(`unknown gate: ${cond.name}: a selected Waves card shows the UnknownNote, never 'can be built on its own' or 'Nothing is waiting'`, { skip, timeout: 90_000 }, async t => {
+  test(`unknown gate: ${cond.name}: a selected Waves card shows the UnknownNote, never 'can be built on its own' or 'Nothing is waiting'`, { skip }, async t => {
     await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
       const cards = page.locator("[data-timeline-card]");
       const count = await cards.count();
@@ -228,12 +228,12 @@ for (const cond of CONDITIONS) {
       assert.ok(notes > 0, "at least one selected card has an empty Waits on / Unblocks section that renders the UnknownNote");
     });
   });
-  test(`unknown gate: ${cond.name}: Nothing is blocked is not claimed`, { skip, timeout: 90_000 }, async t => {
+  test(`unknown gate: ${cond.name}: Nothing is blocked is not claimed`, { skip }, async t => {
     await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
       assert.doesNotMatch(await page.locator(".tl-inspector-body").innerText(), /Nothing is blocked/);
     });
   });
-  test(`unknown gate: ${cond.name}: blocked tile is amber, not coral`, { skip, timeout: 90_000 }, async t => {
+  test(`unknown gate: ${cond.name}: blocked tile is amber, not coral`, { skip }, async t => {
     await visit(t, { ...cond, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "timeline-board" }, async page => {
       const tile = page.locator('.tb-tile[data-bucket="blocked"]');
       const cs = await tile.evaluate(el => { const c = getComputedStyle(el); return { color: c.color, border: c.borderTopColor, unknown: el.hasAttribute("data-unknown") }; });
@@ -242,7 +242,7 @@ for (const cond of CONDITIONS) {
       assert.ok(h >= 25 && h <= 55 && sat > 0.25, `blocked tile border is amber, got ${cs.border}`);
     });
   });
-  test(`unknown gate: ${cond.name}: build-flow nodes carry no raw scheduler label`, { skip, timeout: 90_000 }, async t => {
+  test(`unknown gate: ${cond.name}: build-flow nodes carry no raw scheduler label`, { skip }, async t => {
     await visit(t, { ...cond, width: 1440, height: 900 }, async page => {
       const nodes = page.locator(".shell-v2-build-flow li");
       const n = await nodes.count();
@@ -260,7 +260,7 @@ for (const cond of CONDITIONS) {
     });
   });
 }
-test("unknown gate: healthy: Waves view keeps the plain Blocked label", { skip, timeout: 90_000 }, async t => {
+test("unknown gate: healthy: Waves view keeps the plain Blocked label", { skip }, async t => {
   await visit(t, { ...HEALTHY, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
     await page.locator("[data-timeline-card][data-blocked]").first().click();
     assert.equal((await page.locator(".tl-inspector-head span").first().innerText()).trim(), "Blocked");
@@ -268,7 +268,7 @@ test("unknown gate: healthy: Waves view keeps the plain Blocked label", { skip, 
 });
 
 // desk118 (Grok review H1/H2/H3).
-test("unknown gate: board rows after a 503 refresh with the link up read last known, not BUILD/no agent running", { skip, timeout: 90_000 }, async t => {
+test("unknown gate: board rows after a 503 refresh with the link up read last known, not BUILD/no agent running", { skip }, async t => {
   await visit(t, { sched: "flaky", link: "connected", width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline", wait: "timeline-board" }, async page => {
     const board = page.getByTestId("timeline-board");
     assert.ok(await board.locator(".tb-tile[data-unknown]").count() > 0, "the tiles are unknown after the failed refresh");
@@ -288,7 +288,7 @@ test("unknown gate: board rows after a 503 refresh with the link up read last kn
     }
   });
 });
-test("unknown gate: Ready-only project under unknown lists the last-known Ready row, not 'no active or ready work'", { skip, timeout: 90_000 }, async t => {
+test("unknown gate: Ready-only project under unknown lists the last-known Ready row, not 'no active or ready work'", { skip }, async t => {
   const work = [{ workId: "r1", project: "vibesquad", lane: "hub", state: "ready", nextAction: "Wire the footer" }];
   await visit(t, { sched: "up", link: "disconnected", width: 1440, height: 900, work }, async page => {
     const flow = page.locator(".shell-v2-build-flow");
@@ -299,12 +299,12 @@ test("unknown gate: Ready-only project under unknown lists the last-known Ready 
     assert.doesNotMatch(await page.locator('[data-testid="shell-v2-build-timeline"]').innerText(), /no active or ready work/i);
   });
 });
-test("unknown gate: Usage station with the scheduler down shows no Live badge", { skip, timeout: 90_000 }, async t => {
+test("unknown gate: Usage station with the scheduler down shows no Live badge", { skip }, async t => {
   await visit(t, { sched: "down", link: "connected", width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Ausage", wait: "shell-v2-track" }, async page => {
     assert.equal(await page.locator(".shell-v2-station-badge", { hasText: /^Live$/ }).count(), 0, "no Live badge");
   });
 });
-test("unknown gate: Usage station healthy keeps the Live badge", { skip, timeout: 90_000 }, async t => {
+test("unknown gate: Usage station healthy keeps the Live badge", { skip }, async t => {
   await visit(t, { ...HEALTHY, width: 1440, height: 900, url: "/?team=vibesquad&focus=1&agent=station%3Ausage", wait: "shell-v2-track" }, async page => {
     assert.ok(await page.locator(".shell-v2-station-badge", { hasText: /^Live$/ }).count() > 0, "Live badge when healthy");
   });
@@ -313,7 +313,7 @@ test("unknown gate: Usage station healthy keeps the Live badge", { skip, timeout
 // residual-sweep: fold (more than 3 active rows), Waves empty column, Ask prefill under unknown.
 const MANY = Array.from({ length: 5 }, (_, i) => ({ workId: `m${i}`, project: "vibesquad", lane: "desk", state: "active", nextAction: `Row ${i}` }));
 const BOARD = "/?team=vibesquad&focus=1&agent=station%3Atimeline";
-test("unknown gate: more than 3 active rows fold, and the fold never says 'no agent running' under unknown", { skip, timeout: 90_000 }, async t => {
+test("unknown gate: more than 3 active rows fold, and the fold never says 'no agent running' under unknown", { skip }, async t => {
   await visit(t, { sched: "up", link: "none", width: 1440, height: 900, url: BOARD, wait: "timeline-board", work: MANY }, async page => {
     const fold = page.getByTestId("timeline-board").locator(".tb-fold").first();
     assert.equal(await fold.count(), 1, "the active side folds past 3 rows");
@@ -322,7 +322,7 @@ test("unknown gate: more than 3 active rows fold, and the fold never says 'no ag
     assert.doesNotMatch(text, /no agent running/i);
   });
 });
-test("unknown gate: Ask about this prefills last-known wording, never 'no agent confirmed running'", { skip, timeout: 90_000 }, async t => {
+test("unknown gate: Ask about this prefills last-known wording, never 'no agent confirmed running'", { skip }, async t => {
   await visit(t, { sched: "up", link: "none", width: 1440, height: 900, url: BOARD, wait: "timeline-board", work: MANY }, async page => {
     await page.getByTestId("timeline-board").locator("button.tb-it[data-bucket='active']").first().click();
     await page.getByRole("button", { name: "Ask about this" }).click();
@@ -334,12 +334,12 @@ test("unknown gate: Ask about this prefills last-known wording, never 'no agent 
     assert.doesNotMatch(text, /no agent confirmed running/i);
   });
 });
-test("unknown gate: healthy fold keeps the 'no agent running' count for rows without an agent", { skip, timeout: 90_000 }, async t => {
+test("unknown gate: healthy fold keeps the 'no agent running' count for rows without an agent", { skip }, async t => {
   await visit(t, { ...HEALTHY, width: 1440, height: 900, url: BOARD, wait: "timeline-board", work: MANY }, async page => {
     assert.match(await page.getByTestId("timeline-board").locator(".tb-fold").first().innerText(), /\+2 more.*no agent running/i);
   });
 });
-test("unknown gate: Waves empty Shipped column says 'Status unknown' under unknown, 'nothing yet' when healthy", { skip, timeout: 90_000 }, async t => {
+test("unknown gate: Waves empty Shipped column says 'Status unknown' under unknown, 'nothing yet' when healthy", { skip }, async t => {
   await visit(t, { sched: "up", link: "none", width: 1440, height: 900, url: BOARD, wait: "shell-v2-timeline", extraInit: WAVES, work: MANY }, async page => {
     const none = page.locator(".tl-none");
     assert.ok(await none.count() > 0, "an empty Shipped column renders");
@@ -350,7 +350,7 @@ test("unknown gate: Waves empty Shipped column says 'Status unknown' under unkno
     assert.match((await page.locator(".tl-none").allInnerTexts()).join(" "), /nothing yet/i);
   });
 });
-test("unknown gate: Waves lens counts and fact tiles show a dash, not zero, under unknown", { skip, timeout: 90_000 }, async t => {
+test("unknown gate: Waves lens counts and fact tiles show a dash, not zero, under unknown", { skip }, async t => {
   await visit(t, { sched: "up", link: "none", width: 1440, height: 900, url: BOARD, wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
     const lens = page.locator(".tl-lens:not([data-lens='all']) b");
     assert.ok(await lens.count() > 0, "lens counts render");

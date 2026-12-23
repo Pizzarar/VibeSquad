@@ -24,9 +24,9 @@ const registry = revision => {
   return reg;
 };
 
-async function session(t, viewport, server, body) {
+async function session(t, viewport, server, body, workTimeoutMs = 90_000) {
   mkdirSync(screenshots, { recursive: true });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
     const patches = [];
     const { page } = await openPage({
       routeHandlers: [
@@ -94,7 +94,7 @@ const inViewport = async (locator, width) => {
   assert.equal(clipped, false, "content not clipped");
 };
 
-test("revert asks first with count and effect; Escape cancels with nothing sent; keyboard confirm sends the guarded write", { timeout: 90_000, skip }, async t => {
+test("revert asks first with count and effect; Escape cancels with nothing sent; keyboard confirm sends the guarded write", { skip }, async t => {
   await session(t, { width: 1440, height: 900 }, committing(), async ({ page, patches, focused, id }) => {
     const trigger = id("shell-v2-revert-classic");
     assert.equal(await trigger.innerText(), "Revert One Chat (1)");
@@ -145,7 +145,7 @@ test("revert asks first with count and effect; Escape cancels with nothing sent;
   });
 });
 
-test("at 601px (the narrowest desk; phones get the cockpit) the confirm and a failure note fit the viewport, unclipped; a 409 says so and keeps focus on the trigger", { timeout: 90_000, skip }, async t => {
+test("at 601px (the narrowest desk; phones get the cockpit) the confirm and a failure note fit the viewport, unclipped; a 409 says so and keeps focus on the trigger", { skip }, async t => {
   const reg = registry(REV_A);
   const server = { get: () => reg, patch: () => ({ status: 409, json: { error: "teams.json changed", ...reg } }) };
   await session(t, { width: 601, height: 844 }, server, async ({ page, patches, focused, id }) => {
@@ -168,7 +168,7 @@ test("at 601px (the narrowest desk; phones get the cockpit) the confirm and a fa
   });
 });
 
-test("with no usable registry revision the revert refreshes, then refuses without sending an unguarded write", { timeout: 90_000, skip }, async t => {
+test("with no usable registry revision the revert refreshes, then refuses without sending an unguarded write", { skip }, async t => {
   const reg = registry("ui-overlap-guard"); // not a 40-hex revision
   const server = { get: () => reg, patch: () => ({ json: { ok: true, reverted: ["vibesquad"], cleared: ["vibesquad"], revision: REV_B } }) };
   await session(t, { width: 1440, height: 900 }, server, async ({ page, patches, id }) => {
@@ -179,7 +179,7 @@ test("with no usable registry revision the revert refreshes, then refuses withou
   });
 });
 
-test("at every desk width (601-1440px) the confirm and the long failure note lie fully inside the app, unclipped", { timeout: 120_000, skip }, async t => {
+test("at every desk width (601-1440px) the confirm and the long failure note lie fully inside the app, unclipped", { skip }, async t => {
   const reg = registry(REV_A);
   const server = { get: () => reg, patch: () => ({ status: 409, json: { error: "teams.json changed", ...reg } }) };
   await session(t, { width: 601, height: 844 }, server, async ({ page, patches, id }) => {
@@ -200,10 +200,10 @@ test("at every desk width (601-1440px) the confirm and the long failure note lie
     }
     assert.equal(patches.length, 6);
     assert.ok(patches.every(p => p.revision === REV_A));
-  });
+  }, 120_000);
 });
 
-test("a 409 whose follow-up registry read fails keeps the 'changed, check the latest' note and sends nothing more", { timeout: 90_000, skip }, async t => {
+test("a 409 whose follow-up registry read fails keeps the 'changed, check the latest' note and sends nothing more", { skip }, async t => {
   const reg = registry(REV_A);
   let failReads = false;
   const server = {
