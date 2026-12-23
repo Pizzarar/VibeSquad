@@ -657,7 +657,7 @@ export function PhoneCockpit({ views, view, onSquad, ownerCanFlip, runnerConn, b
               disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
           } : null}>
             {shellV2 ? (activeTab === "Needs" && (
-              <div key="decide" style={{ display: "flex", flexDirection: "column" }}>
+              <div key="decide" style={{ display: "flex", flexDirection: "column", padding: "10px 10px calc(10px + env(safe-area-inset-bottom, 0px))", boxSizing: "border-box" }}>
                 {!attention.canDecide
                   ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
                   : <BoringDecisionDesk views={views} scope={direction.scope} now={attention.now} slideConfirm={vibe === "boring"} />}
