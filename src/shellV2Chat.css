@@ -942,3 +942,12 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack[data-chat
     font-size: 12px;
   }
 }
+/* Narrow side chat: the drawn window buttons do nothing, so they make room for the working count. */
+@media (min-width: 1091px) and (max-width: 1699px) {
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-vbar > .mock-win-btns {
+    display: none;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-vbar > button.shell-v2-chat-full-btn {
+    padding-inline: 4px;
+  }
+}

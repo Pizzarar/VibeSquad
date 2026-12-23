@@ -308,3 +308,27 @@ test("top bar parts never overlap or spill between 601 and 1090px", { skip }, as
     }
   });
 });
+
+test("Overlord title says how many agents work in full at 1280, and While you were away has one visible title", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: routes(), url: baseUrl + "/?demo=1&riff=1&team=vibesquad", initScript: init({ shell: "v2" }), defaultTimeout: 10_000,
+      contextOptions: { viewport: { width: 1280, height: 720 }, colorScheme: "dark" },
+    });
+    const lanes = page.locator(".shell-v2-mock-vbar > .shell-v2-right-chat-lanes");
+    for (const width of [1280, 1440, 1600, 1700]) {
+      await page.setViewportSize({ width, height: 800 });
+      await lanes.waitFor();
+      await page.waitForTimeout(200);
+      const fit = await lanes.evaluate(el => ({ text: el.textContent, need: el.scrollWidth, has: el.clientWidth }));
+      assert.match(fit.text, /working$/);
+      assert.ok(fit.need <= fit.has, `${width}: ${JSON.stringify(fit)}`);
+    }
+    await page.goto(baseUrl + "/?demo=1&riff=1&view=return");
+    const heading = page.locator(".return-mock-frame h1");
+    await heading.waitFor();
+    assert.equal(await page.getByRole("heading", { name: "While you were away" }).count(), 1, "screen readers still get the heading");
+    assert.ok((await heading.boundingBox()).width <= 1, "the page body does not repeat the window title");
+    assert.equal((await page.locator(".return-mock-frame .shell-v2-station-ramp-title").innerText()).trim(), "While you were away");
+  });
+});
