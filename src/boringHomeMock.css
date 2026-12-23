@@ -81,6 +81,7 @@ html[data-skin="final-mock"] .home-mock-ramp {
 html[data-skin="final-mock"] .home-mock-ramp-title {
   margin: 0;
   font-family: "DotGothic16", monospace;
+  letter-spacing: 0.1em;
   font-size: 16px;
   line-height: 1.25;
   font-weight: 400;
@@ -209,6 +210,7 @@ button.home-mock-kpi:focus-visible {
 
 html[data-skin="final-mock"] .home-mock-kpi-num {
   font-family: "DotGothic16", monospace;
+  letter-spacing: 0.1em;
   font-size: 32px;
   line-height: 1;
   font-weight: 400;
@@ -281,6 +283,7 @@ html[data-skin="final-mock"] .home-mock-start-copy {
 html[data-skin="final-mock"] .home-mock-start-eyebrow {
   margin: 0;
   font-family: "DotGothic16", monospace;
+  letter-spacing: 0.1em;
   font-size: 16px;
   line-height: 1.25;
   font-weight: 400;
@@ -372,6 +375,7 @@ html[data-skin="final-mock"] .home-mock-tile {
   padding: 0;
   cursor: pointer;
   font-family: "DotGothic16", monospace;
+  letter-spacing: 0.1em;
   font-size: 24px;
   line-height: 1;
   font-weight: 400;
@@ -402,6 +406,7 @@ html[data-skin="final-mock"] .home-mock-project-name {
   padding: 0;
   color: var(--text);
   font-family: "DotGothic16", monospace;
+  letter-spacing: 0.1em;
   font-size: 24px;
   line-height: 1.15;
   font-weight: 400;
@@ -676,6 +681,7 @@ html[data-skin="final-mock"] .home-mock-section-head {
 html[data-skin="final-mock"] .home-mock-section-title {
   margin: 0;
   font-family: "DotGothic16", monospace;
+  letter-spacing: 0.1em;
   font-size: 16px;
   line-height: 1.25;
   font-weight: 400;

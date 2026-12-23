@@ -160,8 +160,10 @@ html[data-vibe="boring"][data-theme="light"][data-skin="final-mock"] {
   --mock-win-close-img: url("/ui/shell-v2/mock/win-btn-close-light.png");
 }
 
+/* DotGothic16 Latin glyphs fill their 0.5em advance, so with the 0.6px shadow neighbours touch: always track it 0.1em. */
 html[data-skin="final-mock"] .mock-px {
   font-family: "DotGothic16", monospace;
+  letter-spacing: 0.1em;
   font-size: 16px;
   line-height: 1.25;
   font-weight: 400;
@@ -170,6 +172,7 @@ html[data-skin="final-mock"] .mock-px {
 
 html[data-skin="final-mock"] .mock-px-kpi {
   font-family: "DotGothic16", monospace;
+  letter-spacing: 0.1em;
   font-size: 32px;
   line-height: 1;
   font-weight: 400;

@@ -115,7 +115,7 @@ function makeUsageFixture(nowMs) {
 function makeSchedulerFixture() {
   return {
     projects: {
-      vibesquad: { project: "vibesquad", held: false, waveNumber: 4, spendingLimit: { maxUsd: 500, maxTokens: 1_000_000 } },
+      vibesquad: { project: "vibesquad", held: false, waveNumber: 4, spendingLimit: { maxUsd: 500, maxTokens: 1_000_000, maxTier: "mid" }, spend: { usd: 4.85, tokens: 54_000, units: 4, minutes: 90 } },
       pixelforge: { project: "pixelforge", held: false, waveNumber: 2 },
       starlight: { project: "starlight", held: false, waveNumber: 1 },
     },
@@ -240,6 +240,34 @@ async function checkTextContrast(page, selector) {
   }, selector);
 }
 
+/** Horizontal gap between the ink of each neighbouring glyph pair in every visible DotGothic16 text. */
+async function pixelGlyphGaps(page) {
+  return page.evaluate(() => {
+    const ctx = document.createElement("canvas").getContext("2d");
+    const texts = [];
+    const touching = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const el = walker.currentNode.parentElement;
+      const text = walker.currentNode.data.trim();
+      const cs = getComputedStyle(el);
+      if (!text || !el.getClientRects().length || !/^"?DotGothic16/.test(cs.fontFamily)) continue;
+      texts.push(text);
+      ctx.font = `${cs.fontWeight} ${cs.fontSize} DotGothic16`;
+      const spacing = parseFloat(cs.letterSpacing) || 0;
+      const shadow = cs.textShadow === "none" ? 0 : parseFloat(cs.textShadow.replace(/^.*\)\s*/, "")) || 0;
+      for (let i = 0; i < text.length - 1; i++) {
+        if (/\s/.test(text[i] + text[i + 1])) continue;
+        const a = ctx.measureText(text[i]);
+        const b = ctx.measureText(text[i + 1]);
+        const gap = a.width + spacing - a.actualBoundingBoxRight - shadow - b.actualBoundingBoxLeft;
+        if (gap <= 0) touching.push({ text, pair: text[i] + text[i + 1], gap: Number(gap.toFixed(2)) });
+      }
+    }
+    return { texts, touching };
+  });
+}
+
 test("Usage mock view (final-mock dark/light/plain) matches spec, enforces honest fallbacks, contrast >= 4.5:1, and prefills Overlord without sending", { skip }, async t => {
   await ensureDist();
   const nowMs = Date.now();
@@ -263,8 +291,16 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       const bannerTitle = await page.getByTestId("usage-mock-banner-title").innerText();
       assert.equal(bannerTitle.trim(), "Alpha runs out first");
 
-      // No "Set a cap" button (no existing cap control)
-      assert.equal(await page.getByRole("button", { name: /set a cap/i }).count(), 0);
+      // "Set a cap" is offered, closed, and has sent nothing
+      assert.equal(await page.getByRole("button", { name: /set a cap/i }).count(), 1);
+      assert.equal(await page.getByTestId("usage-mock-cap").count(), 0);
+
+      // Bars fill by what is used (86% of 25 blocks), and say both numbers
+      const alphaBar = page.getByRole("progressbar", { name: "Alpha weekly" });
+      assert.equal(await alphaBar.getAttribute("aria-valuenow"), "86");
+      assert.equal(await alphaBar.getAttribute("aria-valuetext"), "86% used, 14% left");
+      assert.equal(await alphaBar.locator(".usage-mock-seg").count(), 25);
+      assert.equal(await alphaBar.locator(".usage-mock-seg.is-filled").count(), 22);
 
       // Fresh limits sorted tightest-first; "No limit data" rows follow at bottom
       const rowProviders = await page.getByTestId("usage-mock-limit-row").evaluateAll(els =>
@@ -298,6 +334,11 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       });
       assert.ok(loadedFonts.includes("DotGothic16"), `expected DotGothic16 loaded, got ${JSON.stringify(loadedFonts)}`);
       assert.ok(loadedFonts.includes("Plus Jakarta Sans"), `expected Plus Jakarta Sans loaded, got ${JSON.stringify(loadedFonts)}`);
+
+      // Pixel-font glyphs (ink plus crispness shadow) never touch their neighbours, anywhere on screen
+      const glyphs = await pixelGlyphGaps(page);
+      for (const text of ["14% left", "$4.85", "Overlord"]) assert.ok(glyphs.texts.includes(text), `pixel text "${text}" was not measured: ${JSON.stringify(glyphs.texts)}`);
+      assert.deepEqual(glyphs.touching, [], `Overlapping pixel glyphs: ${JSON.stringify(glyphs.touching)}`);
 
       // Dark contrast check
       const darkFails = await checkTextContrast(page, '.usage-mock-toolbar *, .usage-mock-banner *, .usage-mock-grid h2, .usage-mock-limit-head *, .usage-mock-limit-sub, .usage-mock-cost-label, .usage-mock-cost-value, .usage-mock-sec-total');
@@ -348,6 +389,12 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       const lightFails = await checkTextContrast(page, '.usage-mock-toolbar *, .usage-mock-banner *, .usage-mock-grid h2, .usage-mock-limit-head *, .usage-mock-limit-sub, .usage-mock-cost-label, .usage-mock-cost-value, .usage-mock-sec-total');
       assert.deepEqual(lightFails, [], `Light contrast failures: ${JSON.stringify(lightFails)}`);
       await page.screenshot({ path: join(shotsDir, "usage-light-1920x1040.png"), animations: "disabled" });
+      await page.getByTestId("usage-mock-set-cap").click();
+      await page.getByTestId("usage-mock-cap-input").fill("1");
+      await page.getByTestId("usage-mock-cap-review-btn").click();
+      await page.getByTestId("usage-mock-cap-confirm").waitFor();
+      const lightCapFails = await checkTextContrast(page, ".usage-mock-cap *");
+      assert.deepEqual(lightCapFails, [], `Light cap contrast failures: ${JSON.stringify(lightCapFails)}`);
     }
 
     // --- 3. Skin OFF regression ---
@@ -365,5 +412,195 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       await page.getByTestId("usage-tabs").waitFor({ timeout: 15_000 });
       assert.equal(await page.locator('[data-view="usage-mock"]').count(), 0);
     }
+  });
+});
+
+const DARK_INIT = `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`;
+
+/** A scheduler that keeps caps the way setStudioCaps does: the posted spendingLimit replaces the whole saved one. */
+function statefulScheduler(fixture) {
+  const state = { posts: [], reads: 0, failRead: false, mode: "ok", gate: null };
+  const handler = async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (req.method() === "GET") {
+      state.reads += 1;
+      if (state.failRead) return route.fulfill({ status: 503, json: { error: "scheduler is restarting" } });
+      return route.fulfill({ json: { ok: true, ...structuredClone(fixture), events: [], pending: {} } });
+    }
+    if (path.endsWith("/scheduler/caps")) {
+      const body = req.postDataJSON();
+      state.posts.push(body);
+      if (state.gate) await state.gate;
+      if (state.mode === "refuse") return route.fulfill({ status: 403, json: { error: "scheduler requires owner" } });
+      if (state.mode === "drop") return route.abort();
+      fixture.projects[body.project.toLowerCase()].spendingLimit = body.spendingLimit;
+      if (state.mode === "saved-then-error") return route.fulfill({ status: 503, json: { error: "effects are pending" } });
+    }
+    return route.fulfill({ json: { ok: true } });
+  };
+  return { state, handler };
+}
+
+test("Set a cap: explicit confirm, other limits kept, failures shown, removal; This week only covers real weekly figures", { skip }, async t => {
+  await ensureDist();
+  const scheduler = makeSchedulerFixture();
+  const usage = makeUsageFixture(Date.now());
+  const { state, handler } = statefulScheduler(scheduler);
+  const routes = makeRoutes(usage, scheduler, []).map(([glob, h]) => (glob === "**/__vibesquad/scheduler/**" ? [glob, handler] : [glob, h]));
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: routes,
+      url: `${baseUrl}/?demo=1&riff=1&team=vibesquad`,
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+      initScript: DARK_INIT,
+      defaultTimeout: 10_000,
+    });
+    await openMockUsage(page, baseUrl);
+    const id = name => page.getByTestId(`usage-mock-${name}`);
+    const text = async name => (await id(name).innerText()).trim();
+    const limit = () => scheduler.projects.vibesquad.spendingLimit;
+
+    // Current cap, spend and other limits are shown before anything can change
+    await id("set-cap").click();
+    await id("cap-input").waitFor();
+    assert.match(await text("cap-current"), /Current cap: \$500\..*\$4\.85.*1,000,000 tokens, mid model tier/);
+
+    // Bad input never reaches review
+    for (const bad of ["", "abc", "0", "-5", "1e3", "12,34"]) {
+      await id("cap-input").fill(bad);
+      await id("cap-review-btn").click();
+      assert.match(await text("cap-error"), /above zero/, bad);
+      assert.equal(await id("cap-review").count(), 0, bad);
+    }
+
+    // Reviewing and going back sends nothing; a cap at or below spend warns
+    await id("cap-input").fill("4");
+    await id("cap-input").press("Enter");
+    assert.match(await text("cap-review"), /from \$500 to \$4\?.*running work will stop now/s);
+    await id("cap-back").click();
+    assert.equal(state.posts.length, 0);
+
+    // Confirm posts once, and keeps the other limits
+    await id("cap-input").fill("$1,250.50");
+    await id("cap-review-btn").click();
+    assert.match(await text("cap-review"), /from \$500 to \$1,250\.50\?/);
+    assert.equal(state.posts.length, 0, "review alone must not send");
+    const capFails = await checkTextContrast(page, ".usage-mock-cap *");
+    assert.deepEqual(capFails, []);
+    await page.screenshot({ path: join(shotsDir, "usage-cap-review-1920x1040.png"), animations: "disabled" });
+    let open;
+    state.gate = new Promise(res => { open = res; });
+    await id("cap-confirm").evaluate(b => { b.click(); b.click(); });
+    await page.waitForFunction(() => document.querySelector('[data-testid="usage-mock-cap-confirm"]')?.disabled);
+    open();
+    state.gate = null;
+    await page.getByText("VibeSquad is now capped at $1,250.50.").waitFor();
+    assert.equal(state.posts.length, 1, "double click sends once");
+    assert.deepEqual(state.posts[0].spendingLimit, { maxTokens: 1_000_000, maxTier: "mid", maxUsd: 1250.5 });
+    assert.equal(state.posts[0].project, "vibesquad");
+    assert.ok(state.posts[0].idempotencyKey);
+    assert.match(await text("cap-current"), /Current cap: \$1,250\.50\./);
+
+    // Refused, dropped, and saved-but-errored writes are each reported as what they are
+    const attempt = async (amount, mode) => {
+      state.mode = mode;
+      await id("cap-input").fill(amount);
+      await id("cap-review-btn").click();
+      await id("cap-confirm").click();
+      await id("cap-error").waitFor();
+      return text("cap-error");
+    };
+    assert.match(await attempt("600", "refuse"), /not saved: scheduler requires owner\. It is still \$1,250\.50/);
+    await id("cap-back").click();
+    assert.match(await attempt("600", "drop"), /not saved: .*It is still \$1,250\.50/);
+    await id("cap-back").click();
+    assert.equal(limit().maxUsd, 1250.5);
+    assert.match(await attempt("700", "saved-then-error"), /It was saved, but.*effects are pending/);
+    assert.match(await text("cap-current"), /Current cap: \$700\./);
+    state.mode = "ok";
+
+    // An edit made elsewhere, or an unreadable current cap, stops the save before it is sent
+    let sent = state.posts.length;
+    await id("cap-input").fill("800");
+    await id("cap-review-btn").click();
+    scheduler.projects.vibesquad.spendingLimit = { maxUsd: 650, maxTokens: 9, maxTier: "mid" };
+    await id("cap-confirm").click();
+    await id("cap-error").waitFor();
+    assert.match(await text("cap-error"), /Nothing was changed.*now \$650/);
+    await id("cap-input").fill("800");
+    await id("cap-review-btn").click();
+    state.failRead = true;
+    await id("cap-confirm").click();
+    await id("cap-error").waitFor();
+    assert.match(await text("cap-error"), /Nothing was changed.*scheduler is restarting/);
+    state.failRead = false;
+    assert.equal(state.posts.length, sent);
+    await id("cap-back").click();
+
+    // Removing drops only the dollar cap, and also needs the confirm
+    await id("cap-remove").click();
+    assert.match(await text("cap-review"), /Remove the \$650 cap/);
+    assert.equal(state.posts.length, sent);
+    await id("cap-confirm").click();
+    await page.getByText("The dollar cap on VibeSquad is removed.").waitFor();
+    assert.deepEqual(limit(), { maxTokens: 9, maxTier: "mid" });
+    assert.match(await text("cap-current"), /No dollar cap is set/);
+    assert.equal(await id("cap-remove").count(), 0);
+
+    // Escape closes and returns focus to the button
+    await id("cap-input").press("Escape");
+    assert.equal(await id("cap").count(), 0);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "usage-mock-set-cap");
+
+    // A failed first read offers a retry, never a form over an unknown cap
+    state.failRead = true;
+    await id("set-cap").click();
+    await id("cap-retry").waitFor();
+    assert.match(await text("cap-error"), /Could not read the current cap: scheduler is restarting/);
+    assert.equal(await id("cap-input").count(), 0);
+    state.failRead = false;
+    await id("cap-retry").click();
+    await id("cap-input").waitFor();
+    await id("cap-close").click();
+
+    // This week swaps in the provider figures; Cost per feature keeps its all-time total and says so
+    assert.equal(await text("feature-costs-period"), "All time");
+    assert.equal(await text("project-costs-period"), "All time");
+    await id("period").selectOption("week");
+    assert.equal(await text("week-costs-total"), "$19.60");
+    assert.equal(await id("week-costs-row").count(), 4);
+    assert.match(await text("week-costs-period"), /Last 7 days, all projects/);
+    assert.equal(await id("project-costs").count(), 0);
+    assert.equal(await text("feature-costs-period"), "All time");
+    assert.equal(await text("feature-costs-total"), "$4.85");
+    await page.screenshot({ path: join(shotsDir, "usage-week-1920x1040.png"), animations: "disabled" });
+
+    // 320px: the phone shell's Usage view, cap panel open; nothing is wider than its window
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.goto(`${baseUrl}/?demo=1&riff=1&team=vibesquad&usage=1`, { waitUntil: "domcontentloaded" });
+    await id("set-cap").click();
+    await id("cap-input").waitFor();
+    await page.screenshot({ path: join(shotsDir, "usage-320.png"), animations: "disabled" });
+    const wide = await page.locator('[data-view="usage-mock"]').evaluate(el => {
+      const right = el.getBoundingClientRect().right + 1;
+      return [...el.querySelectorAll("*")].filter(c => c.getBoundingClientRect().right > right).map(c => c.className);
+    });
+    assert.deepEqual(wide, []);
+  });
+
+  // No weekly source in the feed: the choice is not offered at all
+  for (const p of usage.providers) delete p.spend7dUsd;
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: routes,
+      url: `${baseUrl}/?demo=1&riff=1&team=vibesquad`,
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+      initScript: DARK_INIT,
+      defaultTimeout: 10_000,
+    });
+    await openMockUsage(page, baseUrl);
+    assert.equal(await page.getByTestId("usage-mock-period").count(), 0);
   });
 });
