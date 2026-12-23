@@ -45,7 +45,7 @@ function stationAccent(id: string): CSSProperties {
   return { "--station-accent": `hsl(${Math.abs(hash) % 360} 82% 58%)` } as CSSProperties;
 }
 
-export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit }: {
+export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState }: {
   project: { id: string; name: string } | null;
   owner: boolean;
   direction: ReturnType<typeof useDirectionQueue>;
@@ -53,6 +53,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   onDirectionOpened: () => void;
   openAttention: (row: NeedsYouRow) => void;
   renderCockpit?: (controls: ReactNode, station: ReactNode, stationId: string) => ReactNode;
+  selectionState?: [{ id: string; routeId: string | null } | undefined, (next: { id: string; routeId: string | null } | undefined) => void];
+  hiddenByDecideState?: [boolean | undefined, (next: boolean) => void];
 }) {
   const strip = useRef<HTMLElement>(null);
   const disclosure = useRef<HTMLDetailsElement>(null);
@@ -105,8 +107,12 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const routeId = useSyncExternalStore(subscribePanes, readActiveTab, () => null);
   const route = resolveTabKind(routeId);
   const decisionView = useBoringDecisionView();
-  const [hiddenByDecide, setHiddenByDecide] = useState(decisionView);
-  const [selection, setSelection] = useState<{ id: string; routeId: string | null }>();
+  const internalHidden = useState(decisionView);
+  const internalSelection = useState<{ id: string; routeId: string | null } | undefined>();
+  const selection = selectionState ? selectionState[0] : internalSelection[0];
+  const setSelection = selectionState ? selectionState[1] : internalSelection[1];
+  const hiddenByDecide = hiddenByDecideState ? (hiddenByDecideState[0] ?? decisionView) : internalHidden[0];
+  const setHiddenByDecide = hiddenByDecideState ? hiddenByDecideState[1] : internalHidden[1];
   if (selection && selection.routeId !== routeId) setSelection(undefined);
   const wasDecision = useRef(decisionView);
   useLayoutEffect(() => {
@@ -116,14 +122,14 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       setHiddenByDecide(true);
     } else if (!decisionView && prev) {
       setHiddenByDecide(false);
-      if (resolveTabKind(routeId)) setSelection({ id: "try", routeId });
+      if (resolveTabKind(routeId) || selection) setSelection({ id: "try", routeId });
     }
-  }, [decisionView, routeId]);
+  }, [decisionView, routeId, selection, setHiddenByDecide, setSelection]);
   useLayoutEffect(() => {
     const onShowDecide = () => setHiddenByDecide(true);
     window.addEventListener(SHOW_DECIDE_EVENT, onShowDecide);
     return () => window.removeEventListener(SHOW_DECIDE_EVENT, onShowDecide);
-  }, []);
+  }, [setHiddenByDecide]);
   useLayoutEffect(() => {
     if (!directionRequested || !direction.canDecide || cockpit) return;
     setSelection({ id: "direction", routeId });
@@ -186,7 +192,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, routeId, focusTab, collapsed, cockpit]);
+  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit]);
 
   const commitOrder = (next: string[]) => {
     setOrder(next);

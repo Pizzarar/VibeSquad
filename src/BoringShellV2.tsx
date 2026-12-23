@@ -361,6 +361,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   const direction = useDirectionQueue(projectViews.find(view => view.team.id === project?.id), attention);
   const [directionRequested, setDirectionRequested] = useState(false);
   const directionOpened = useCallback(() => setDirectionRequested(false), []);
+  const stationSelectionState = useState<{ id: string; routeId: string | null } | undefined>();
+  const stationHiddenState = useState<boolean | undefined>(undefined);
   const homeRail = !cockpit && workspace;
   const railProjects = cockpit || homeRail ? projectRailItems(projectViews, projectFolders, attention.counts, feed.status) : [];
   const railProject = railProjects.find(item => item.id === project?.id);
@@ -443,7 +445,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   );
 
   if (cockpit && project) return <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} renderCockpit={(tabs, station, stationId) => <>
+    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} renderCockpit={(tabs, station, stationId) => <>
     {attention.observers}
     {frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
@@ -461,5 +463,5 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
   return <>{attention.observers}
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} /></div>}
     {frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} />)}{track}{right}{navigate}</>;
+    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} />)}{track}{right}{navigate}</>;
 }
