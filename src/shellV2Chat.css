@@ -923,6 +923,10 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack[data-chat
   margin-inline: auto;
   box-sizing: border-box;
 }
+/* The side chat sizes a tool row to its text; full size keeps it on the 820px column. */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack[data-chat-full="true"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-chat .timeline button.tl-tool[aria-expanded] {
+  width: 100%;
+}
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack[data-chat-full="true"] .shell-v2-right-chat .timeline .shell-v2-chat-traffic {
   align-items: flex-end;
 }

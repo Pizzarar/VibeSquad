@@ -287,9 +287,9 @@ test("Timeline Go to Decide: row whose ask is gone opens Decide cleanly with no 
     await page.getByTestId("decide-held-work").waitFor({ timeout: 10_000 });
     assert.equal(await page.getByTestId("decide-held-work-count").innerText(), "1");
     await assertInViewAndTargeted(page, "held:w-held-no-ask");
-    assert.equal(await page.getByTestId("one-decide-count").innerText(), "1 ask needs you");
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "Decide: 1 waiting");
     assert.equal(await page.locator('[data-ask-id="dec-beta-only"][data-targeted="true"]').count(), 0);
-    await page.locator('[data-ask-id="dec-beta-only"]').waitFor({ timeout: 5_000 });
+    await page.getByTestId("decide-mock-q-dec-beta-only").waitFor({ timeout: 5_000 });
   });
 
   // Decision present when Timeline loads, removed before Decide refreshes -> gone notice shown.
@@ -346,6 +346,9 @@ test("Timeline Go to Decide: row with several asks opens Decide on this project'
     await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
     await assertInViewAndTargeted(page, "dec-multi-1");
     assert.equal(await page.locator('[data-ask-id="dec-beta-dup"][data-targeted="true"]').count(), 0);
+    // The final-mock Decide page opens one question at a time; the others wait in its queue, one click away.
+    assert.equal(await page.getByTestId("decide-mock-q-dec-multi-1").getAttribute("aria-current"), "true");
+    await page.getByTestId("decide-mock-q-dec-multi-2").click();
     await page.locator('[data-ask-id="dec-multi-2"]').waitFor({ timeout: 5_000 });
   });
 });
