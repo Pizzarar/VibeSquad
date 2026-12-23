@@ -2241,6 +2241,11 @@ function OneDecideChatAskCard({
           </div>
         </>
       )}
+      {busy && (
+        <span className="boring-decision-bar-status" role="status" data-testid={`decide-chat-sending-${offer.id}`}>
+          Sending…
+        </span>
+      )}
       {err && <div className="boring-decision-row-err" role="alert">{err}</div>}
     </article>
   );
