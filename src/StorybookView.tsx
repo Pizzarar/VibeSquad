@@ -1499,12 +1499,11 @@ function FinalMockStorybookMap({
               const from = nodeById.get(edge.from);
               const to = nodeById.get(edge.to);
               if (!from || !to) return null;
-              const isSelectedEdge = edge.from === selected.id || edge.to === selected.id;
-              const isPathEdge = pathSet.has(edge.from) && pathSet.has(edge.to);
+              const isPlayed = path.some((id, i) => id === edge.from && path[i + 1] === edge.to);
               const bothMatch = nodeMatchesFollow(from) && nodeMatchesFollow(to);
               const tone = !bothMatch ? "dim"
                 : edge.broken ? "broken"
-                : isSelectedEdge || isPathEdge ? "active"
+                : isPlayed ? "active"
                 : "default";
               return (
                 <path
