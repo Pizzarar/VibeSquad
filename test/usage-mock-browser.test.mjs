@@ -240,6 +240,34 @@ async function checkTextContrast(page, selector) {
   }, selector);
 }
 
+/** Horizontal gap between the ink of each neighbouring glyph pair in every visible DotGothic16 text. */
+async function pixelGlyphGaps(page) {
+  return page.evaluate(() => {
+    const ctx = document.createElement("canvas").getContext("2d");
+    const texts = [];
+    const touching = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const el = walker.currentNode.parentElement;
+      const text = walker.currentNode.data.trim();
+      const cs = getComputedStyle(el);
+      if (!text || !el.getClientRects().length || !/^"?DotGothic16/.test(cs.fontFamily)) continue;
+      texts.push(text);
+      ctx.font = `${cs.fontWeight} ${cs.fontSize} DotGothic16`;
+      const spacing = parseFloat(cs.letterSpacing) || 0;
+      const shadow = cs.textShadow === "none" ? 0 : parseFloat(cs.textShadow.replace(/^.*\)\s*/, "")) || 0;
+      for (let i = 0; i < text.length - 1; i++) {
+        if (/\s/.test(text[i] + text[i + 1])) continue;
+        const a = ctx.measureText(text[i]);
+        const b = ctx.measureText(text[i + 1]);
+        const gap = a.width + spacing - a.actualBoundingBoxRight - shadow - b.actualBoundingBoxLeft;
+        if (gap <= 0) touching.push({ text, pair: text[i] + text[i + 1], gap: Number(gap.toFixed(2)) });
+      }
+    }
+    return { texts, touching };
+  });
+}
+
 test("Usage mock view (final-mock dark/light/plain) matches spec, enforces honest fallbacks, contrast >= 4.5:1, and prefills Overlord without sending", { skip }, async t => {
   await ensureDist();
   const nowMs = Date.now();
@@ -306,6 +334,11 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       });
       assert.ok(loadedFonts.includes("DotGothic16"), `expected DotGothic16 loaded, got ${JSON.stringify(loadedFonts)}`);
       assert.ok(loadedFonts.includes("Plus Jakarta Sans"), `expected Plus Jakarta Sans loaded, got ${JSON.stringify(loadedFonts)}`);
+
+      // Pixel-font glyphs (ink plus crispness shadow) never touch their neighbours, anywhere on screen
+      const glyphs = await pixelGlyphGaps(page);
+      for (const text of ["14% left", "$4.85", "Overlord"]) assert.ok(glyphs.texts.includes(text), `pixel text "${text}" was not measured: ${JSON.stringify(glyphs.texts)}`);
+      assert.deepEqual(glyphs.touching, [], `Overlapping pixel glyphs: ${JSON.stringify(glyphs.touching)}`);
 
       // Dark contrast check
       const darkFails = await checkTextContrast(page, '.usage-mock-toolbar *, .usage-mock-banner *, .usage-mock-grid h2, .usage-mock-limit-head *, .usage-mock-limit-sub, .usage-mock-cost-label, .usage-mock-cost-value, .usage-mock-sec-total');

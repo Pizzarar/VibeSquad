@@ -531,6 +531,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-vbar > h2 {
   flex: none;
   margin: 0;
   font-family: "DotGothic16", monospace;
+  letter-spacing: 0.1em;
   font-size: 16px;
   font-weight: 400;
   line-height: 1.25;
@@ -684,6 +685,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock
   gap: 8px;
   margin: 0 0 4px;
   font-family: "DotGothic16", monospace;
+  letter-spacing: 0.1em;
   font-size: 16px;
   font-weight: 400;
   color: var(--text);
@@ -691,6 +693,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock
   line-height: 1.25;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-chat-meta > time {
+  letter-spacing: normal;
   font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   font-size: 12px;
   font-weight: 400;
