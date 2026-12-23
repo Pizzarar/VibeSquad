@@ -2600,7 +2600,7 @@ function matchDecisionFeature(item: DecisionItem, byProject: ReadonlyMap<string,
 }
 
 function readFinalMockSkin(): boolean {
-  if (typeof document !== "undefined" && document.documentElement.dataset.skin === MOCK_SKIN_VALUE) return true;
+  if (typeof document !== "undefined" && document.documentElement?.dataset?.skin === MOCK_SKIN_VALUE) return true;
   try {
     return typeof localStorage !== "undefined" && localStorage.getItem(MOCK_SKIN_KEY) === MOCK_SKIN_VALUE;
   } catch {
@@ -2616,7 +2616,9 @@ function useFinalMockSkin(): boolean {
     window.addEventListener(MOCK_SKIN_EVENT, sync);
     window.addEventListener("storage", sync);
     const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(sync) : null;
-    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
+    if (mo && document.documentElement) {
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
+    }
     return () => {
       window.removeEventListener(MOCK_SKIN_EVENT, sync);
       window.removeEventListener("storage", sync);
@@ -2628,13 +2630,15 @@ function useFinalMockSkin(): boolean {
 
 function useMockTheme(): "dark" | "light" {
   const read = (): "dark" | "light" =>
-    typeof document !== "undefined" && document.documentElement.dataset.theme === "light" ? "light" : "dark";
+    typeof document !== "undefined" && document.documentElement?.dataset?.theme === "light" ? "light" : "dark";
   const [theme, setTheme] = useState<"dark" | "light">(read);
   useEffect(() => {
     const sync = () => setTheme(read());
     sync();
     const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(sync) : null;
-    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    if (mo && document.documentElement) {
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    }
     return () => mo?.disconnect();
   }, []);
   return theme;

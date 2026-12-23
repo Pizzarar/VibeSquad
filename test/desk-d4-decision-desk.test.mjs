@@ -516,7 +516,10 @@ test("D4 r3: no dead .boring-decision-dot.st-waiting rule (waiting lanes render 
 
 test("D4 P2 (UX R38 m2 + m4, idea-1070): wide rail grows past 580px; stacked layout puts feed before scroll-capped strip", () => {
   const dd = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
-  const jsx = dd.slice(dd.indexOf('data-testid="boring-decision-desk"'));
+  const deskJsx = dd.slice(dd.indexOf('data-testid="boring-decision-desk"'));
+  const nonMockStart = deskJsx.indexOf('{!useMockLayout && !isOneDecide && attention}');
+  assert.ok(nonMockStart > 0, "skin-off decision desk branch exists");
+  const jsx = deskJsx.slice(nonMockStart);
   const feedIdx = jsx.indexOf('data-testid="boring-decision-feed"');
   const offscreenIdx = jsx.indexOf('data-testid="boring-decision-offscreen"');
   const stripIdx = jsx.indexOf('{liveStatusSection}');

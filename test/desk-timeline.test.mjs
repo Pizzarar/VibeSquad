@@ -29,7 +29,7 @@ async function loadTimelineModule() {
     "./demoFlag": moduleUrl("export const DEMO = false;"),
     "./drafts": moduleUrl("export const clearDraft = () => {}, getDraft = () => '', setDraft = () => {};"),
     "./prefillOverlordChat": moduleUrl("export const prefillOverlordChat = () => {};"),
-    "./panes": moduleUrl("export const openAgent = () => {};"),
+    "./panes": moduleUrl('export const openAgent = () => {}, featureTabId = (key) => `feature:${key}`;'),
     "./paseo": moduleUrl("export const sendMessage = async () => {};"),
     "./ShellV2PromiseTrack": moduleUrl("export const ApprovalDialog = () => null, usePendingPromises = () => ({ rows: [] });"),
     "./shellV2BugsHits": moduleUrl("export const fetchBugsHits = async () => ({ hits: [], more: 0 }), subscribeBugsHits = () => () => {};"),

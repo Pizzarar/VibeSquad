@@ -19,7 +19,7 @@ async function loadShellTimeline() {
     "react/jsx-runtime": import.meta.resolve("react/jsx-runtime"),
     "./boringBusts": moduleUrl("export const bustUrl = role => `/ui/busts/${role}.png`;"),
     "./prefillOverlordChat": moduleUrl("export const prefillOverlordChat = () => {};"),
-    "./panes": moduleUrl("export const openAgent = () => {};"),
+    "./panes": moduleUrl('export const openAgent = () => {}, featureTabId = (key) => `feature:${key}`;'),
     "./ShellV2PromiseTrack": moduleUrl("export const ApprovalDialog = () => null, usePendingPromises = () => ({ rows: [] });"),
     "./shellV2BugsHits": moduleUrl("export const fetchBugsHits = async () => ({ hits: [], more: 0 }), subscribeBugsHits = () => () => {};"),
     "./shellV2Stamp": new URL("../src/shellV2Stamp.ts", import.meta.url).href,

@@ -362,6 +362,6 @@ test("Single 50px mock top bar across every Shell v2 page, More menu, Settings m
 
     // Wordmark goes Home
     await page.getByTestId("shell-v2-wordmark").click();
-    await page.getByTestId("boring-home-view").or(page.locator(".boring-home")).first().waitFor({ timeout: 5000 }).catch(() => {});
+    await page.getByTestId("boring-home-view").or(page.locator(".boring-home")).first().waitFor({ timeout: 5000 });
   });
 });
