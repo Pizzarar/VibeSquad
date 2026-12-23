@@ -10,6 +10,7 @@ import {
   SB_CATEGORY_HELP, signalCard, buildListItems, chainToMermaid, checkLabel, characterViews, groupCharacterViews, countByCategory, entityCard, entityNavTarget, filterItems, fmtSource,
   FINDING_SCOPE_HELP, FINDING_SCOPE_LABEL, effectiveScope, problemCount, scopeCounts, scopeItems, type FindingScope,
   entityKey, indexEntities, auditCounts, buildTextChanges, canMarkChangesSeen, type SbChanges, interpretLoad, interpretRefresh, questChains, shortSha, toggleCategory, cleanTodo,
+  speakerKeyOf,
   EMPTY_SB_SEL, initialSbNav, isSameSbNav, nextSbNav, readSbNav, sbCloseSteps, sheetBackLabel, type SbNavState, type SbQuestMode, type SbTab,
   type EntityIndex, type LoadState, type SbCategory, type SbEntity, type SbFinding, type SbSnapshot, type ListItem,
 } from "./storybookLogic";
@@ -614,8 +615,1069 @@ export function StorybookView(props: StorybookViewProps) {
     : <EfiStorybookView {...props} />;
 }
 
+// ── final-mock skin (PLAN_FINAL_MOCK_1222.md, Block B10) ────────────────────────
+// Avoid static imports of shellV2Logic / prefillOverlordChat so test/storybook-view-logic.test.mjs
+// (which stubs StorybookView.tsx imports directly) continues to load cleanly.
+const MOCK_SKIN_KEY = "vs.skin";
+const MOCK_SKIN_VALUE = "final-mock";
+const MOCK_SKIN_EVENT = "vs:skin-changed";
+function readMockSkin(): boolean {
+  try {
+    if (typeof document !== "undefined" && document.documentElement.dataset.skin === MOCK_SKIN_VALUE) return true;
+    return typeof localStorage !== "undefined" && localStorage.getItem(MOCK_SKIN_KEY) === MOCK_SKIN_VALUE;
+  } catch { return false; }
+}
+function useFinalMockState(): { finalMock: boolean; lightTheme: boolean } {
+  const readLight = () => typeof document !== "undefined" && document.documentElement.dataset.theme === "light";
+  const [state, setState] = useState(() => ({ finalMock: readMockSkin(), lightTheme: readLight() }));
+  useEffect(() => {
+    const sync = () => setState({ finalMock: readMockSkin(), lightTheme: readLight() });
+    sync();
+    window.addEventListener(MOCK_SKIN_EVENT, sync);
+    window.addEventListener("storage", sync);
+    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(sync) : null;
+    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin", "data-theme"] });
+    return () => {
+      window.removeEventListener(MOCK_SKIN_EVENT, sync);
+      window.removeEventListener("storage", sync);
+      mo?.disconnect();
+    };
+  }, []);
+  return state;
+}
+
+function storyLineSpeaker(e: SbEntity, idx: EntityIndex): string {
+  const link = e.links.find((l) => l.rel === "spoken_by");
+  if (link) {
+    const target = idx.get(link.kind, link.id);
+    if (target?.display) return cleanTodo(target.display);
+    return link.id;
+  }
+  return typeof e.data?.speaker === "string" && e.data.speaker.trim() ? e.data.speaker.trim() : "Speaker";
+}
+
+function storyLineSpeakerKey(e: SbEntity): string {
+  return speakerKeyOf(e) ?? normalizeSpeakerKey(String(e.data?.speaker ?? "speaker"));
+}
+
+const CAST_MASCOT_ROLES = ["coordinator", "implementer", "reviewer", "art-spatial", "side-chores", "ui-designer"] as const;
+function castPortrait(key: string, lightTheme: boolean): string {
+  const k = key.trim().toLowerCase();
+  let h = 0;
+  for (let i = 0; i < k.length; i++) h = ((h * 31) + k.charCodeAt(i)) >>> 0;
+  const role = CAST_MASCOT_ROLES[h % CAST_MASCOT_ROLES.length];
+  return `/ui/shell-v2/mascot-${role}-${lightTheme ? "light" : "dark"}.png`;
+}
+
+export type StoryMapLine = {
+  id: string;
+  speaker: string;
+  speakerKey: string;
+  text: string;
+  entity: SbEntity | null;
+};
+
+export type StoryMapChoice = {
+  label: string;
+  to: string;
+  sets: string | null;
+  needs: string | null;
+  note: string | null;
+};
+
+export type StoryMapCast = {
+  key: string;
+  label: string;
+};
+
+export type StoryMapChangedLine = {
+  id: string;
+  oldText: string | null;
+  newText: string;
+};
+
+export type StoryMapNode = {
+  id: string;
+  title: string;
+  subtitle: string;
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  entity: SbEntity;
+  speakers: string[];
+  lines: StoryMapLine[];
+  choices: StoryMapChoice[];
+  nextStepIds: string[];
+  ending: boolean;
+  unreachable: boolean;
+  deadEnd: boolean;
+  hasError: boolean;
+  offVoice: boolean;
+  changed: boolean;
+  changedLines: StoryMapChangedLine[];
+  minutes: number | null;
+  task: Record<string, any> | null;
+};
+
+export type StoryMapEdge = {
+  id: string;
+  from: string;
+  to: string;
+  dashed: boolean;
+  broken: boolean;
+};
+
+export type StoryMapBreak = {
+  id: string;
+  title: string;
+  desc: string;
+  nodeId: string | null;
+  entity: SbEntity | null;
+  check: string | null;
+  severity: "error" | "warn" | "info";
+};
+
+export type StoryMapData = {
+  mode: "scenes" | "quests" | "empty";
+  startId: string | null;
+  nodes: StoryMapNode[];
+  edges: StoryMapEdge[];
+  cast: StoryMapCast[];
+  breaks: StoryMapBreak[];
+  width: number;
+  height: number;
+  endingCount: number;
+};
+
+const SM_NODE_W = 156;
+const SM_NODE_H = 48;
+const SM_COL_STEP = 196;
+const SM_COL_PAD = 12;
+
+function layoutNodes(nodes: StoryMapNode[]): { width: number; height: number } {
+  const byCol = new Map<number, StoryMapNode[]>();
+  let maxCol = 0;
+  for (const n of nodes) {
+    maxCol = Math.max(maxCol, n.col);
+    const list = byCol.get(n.col);
+    if (list) list.push(n);
+    else byCol.set(n.col, [n]);
+  }
+  const cols = Math.max(1, maxCol + 1);
+  let maxRows = 1;
+  for (const list of byCol.values()) maxRows = Math.max(maxRows, list.length);
+  const height = maxRows <= 3 ? 250 : Math.max(250, 12 + maxRows * 58 + 12);
+  const width = SM_COL_PAD * 2 + (cols - 1) * SM_COL_STEP + SM_NODE_W;
+  for (const [col, list] of byCol.entries()) {
+    list.forEach((node, row) => {
+      node.row = row;
+      node.x = SM_COL_PAD + col * SM_COL_STEP;
+      const count = list.length;
+      if (count === 1) node.y = Math.round((height - SM_NODE_H) / 2);
+      else if (count === 2) node.y = Math.round(row === 0 ? height * 0.2 : height * 0.61);
+      else if (count === 3) node.y = Math.round(row === 0 ? 20 : row === 1 ? (height - SM_NODE_H) / 2 : height - SM_NODE_H - 20);
+      else node.y = 12 + row * 58;
+    });
+  }
+  return { width, height };
+}
+
+function normalizeSpeakerKey(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, "_");
+}
+
+function buildEdgePath(from: StoryMapNode, to: StoryMapNode, bottomY: number): string {
+  const x1 = from.x + SM_NODE_W;
+  const y1 = from.y + SM_NODE_H / 2;
+  const x2 = to.x;
+  const y2 = to.y + SM_NODE_H / 2;
+  if (to.col > from.col) {
+    const midX = to.col - from.col === 1 ? x1 + 20 : x2 - 20;
+    return `M${x1} ${y1}H${midX}V${y2}H${x2}`;
+  }
+  const loopY = Math.min(bottomY - 6, Math.max(from.y, to.y) + SM_NODE_H + 14);
+  return `M${x1} ${y1}H${x1 + 14}V${loopY}H${x2 - 14}V${y2}H${x2}`;
+}
+
+export function buildStoryMap(
+  snap: SbSnapshot,
+  idx: EntityIndex,
+  changes: SbChanges | null,
+  textChanges: TextChanges,
+): StoryMapData {
+  const scenes = idx.byKind("scene");
+  const changedByLineId = new Map<string, StoryMapChangedLine>();
+  if (changes && !changes.first) {
+    for (const r of changes.changed ?? []) {
+      const id = r.id ?? r.key;
+      if (!id) continue;
+      changedByLineId.set(entityKey("line", id), {
+        id,
+        oldText: typeof r.old === "string" ? r.old : null,
+        newText: typeof r.new === "string" ? r.new : (typeof r.text === "string" ? r.text : ""),
+      });
+    }
+    for (const r of changes.new ?? []) {
+      const id = r.id ?? r.key;
+      if (!id) continue;
+      changedByLineId.set(entityKey("line", id), {
+        id,
+        oldText: null,
+        newText: typeof r.text === "string" ? r.text : (typeof r.new === "string" ? r.new : ""),
+      });
+    }
+  }
+  const isLineChanged = (e: SbEntity | null): boolean => {
+    if (!e) return false;
+    const ek = entityKey(e.kind, e.id);
+    return changedByLineId.has(ek) || Boolean(textChanges?.changedIds.has(ek)) || Boolean(textChanges?.added.has(ek));
+  };
+  const findingSeverityOrder: Record<string, number> = { error: 0, warn: 1, info: 2 };
+  const entityToNodeId = new Map<string, string>();
+  const castMap = new Map<string, string>();
+  const addCast = (label: string, keyIn?: string): string => {
+    const clean = label.trim() || "Speaker";
+    const key = (keyIn || normalizeSpeakerKey(clean)).toLowerCase();
+    if (!castMap.has(key)) castMap.set(key, clean);
+    return key;
+  };
+
+  if (scenes.length > 0) {
+    const sceneIds = new Set(scenes.map(s => s.id));
+    const rawChoices = (s: SbEntity): StoryMapChoice[] => {
+      const arr = Array.isArray(s.data?.choices) ? s.data.choices : [];
+      const out: StoryMapChoice[] = [];
+      for (const c of arr) {
+        if (!c || typeof c !== "object") continue;
+        const to = typeof c.to === "string" ? c.to : typeof c.next === "string" ? c.next : "";
+        if (!to || !sceneIds.has(to)) continue;
+        out.push({
+          label: String(c.label ?? c.text ?? c.title ?? to),
+          to,
+          sets: typeof c.sets === "string" && c.sets.trim() ? c.sets.trim() : null,
+          needs: typeof c.needs === "string" && c.needs.trim() ? c.needs.trim() : null,
+          note: typeof c.note === "string" && c.note.trim() ? c.note.trim() : null,
+        });
+      }
+      if (out.length === 0) {
+        for (const l of s.links) {
+          if ((l.rel === "choice" || l.rel === "next" || l.rel === "leads_to") && sceneIds.has(l.id)) {
+            const target = idx.get("scene", l.id);
+            out.push({ label: target ? cleanTodo(target.display) : l.id, to: l.id, sets: null, needs: null, note: null });
+          }
+        }
+      }
+      return out;
+    };
+
+    const flagSetters = new Map<string, boolean>();
+    const choicesById = new Map<string, StoryMapChoice[]>();
+    for (const s of scenes) {
+      const ch = rawChoices(s);
+      choicesById.set(s.id, ch);
+      for (const c of ch) if (c.sets) flagSetters.set(c.sets, true);
+    }
+
+    const explicitStart = scenes.find(s => s.data?.start === true || s.data?.isStart === true);
+    const incoming = new Set<string>();
+    for (const ch of choicesById.values()) for (const c of ch) incoming.add(c.to);
+    const startId = explicitStart?.id ?? scenes.find(s => !incoming.has(s.id))?.id ?? scenes[0].id;
+
+    // BFS columns (choices locked by an unset flag are still structurally traced as dashed edges)
+    const colOf = new Map<string, number>();
+    const queue: { id: string; col: number }[] = [{ id: startId, col: 0 }];
+    colOf.set(startId, 0);
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const curChoices = choicesById.get(cur.id) ?? [];
+      for (const c of curChoices) {
+        if (!colOf.has(c.to)) {
+          colOf.set(c.to, Math.min(cur.col + 1, 8));
+          queue.push({ id: c.to, col: Math.min(cur.col + 1, 8) });
+        }
+      }
+    }
+    // Recompute true reachability excluding choices whose required flag is never set anywhere
+    const trulyReachable = new Set<string>([startId]);
+    const rq = [startId];
+    while (rq.length > 0) {
+      const id = rq.shift()!;
+      for (const c of choicesById.get(id) ?? []) {
+        if (c.needs && !flagSetters.has(c.needs)) continue;
+        if (!trulyReachable.has(c.to)) {
+          trulyReachable.add(c.to);
+          rq.push(c.to);
+        }
+      }
+    }
+    // Assign disconnected scenes cleanly after max reachable col
+    let fallbackCol = 1;
+    for (const s of scenes) {
+      if (!colOf.has(s.id)) {
+        const nextCol = scenes.find(x => (choicesById.get(x.id) ?? []).some(c => c.to === s.id));
+        colOf.set(s.id, nextCol && colOf.has(nextCol.id) ? (colOf.get(nextCol.id)! + 1) : fallbackCol);
+        fallbackCol = Math.max(fallbackCol, colOf.get(s.id)!);
+      }
+    }
+
+    const nodes: StoryMapNode[] = scenes.map(s => {
+      entityToNodeId.set(entityKey(s.kind, s.id), s.id);
+      const ch = choicesById.get(s.id) ?? [];
+      const lines: StoryMapLine[] = [];
+      const rawLines = Array.isArray(s.data?.lines) ? s.data.lines : [];
+      rawLines.forEach((l: any, i: number) => {
+        if (!l || typeof l !== "object") return;
+        const who = String(l.speaker ?? l.who ?? "Speaker");
+        const key = addCast(who, typeof l.speakerId === "string" ? l.speakerId : undefined);
+        lines.push({
+          id: `${s.id}:l${i}`,
+          speaker: who,
+          speakerKey: key,
+          text: cleanTodo(String(l.text ?? l.line ?? "")),
+          entity: null,
+        });
+      });
+      if (lines.length === 0) {
+        for (const e of idx.byKind("line")) {
+          if (e.links.some(lk => lk.kind === "scene" && lk.id === s.id)) {
+            const who = storyLineSpeaker(e, idx);
+            const key = addCast(who, storyLineSpeakerKey(e));
+            lines.push({
+              id: e.id,
+              speaker: who,
+              speakerKey: key,
+              text: cleanTodo(String(e.data?.text ?? e.display)),
+              entity: e,
+            });
+          }
+        }
+      }
+      const speakers = [...new Set(lines.map(l => l.speakerKey))];
+      const ending = s.data?.ending === true || s.data?.type === "ending";
+      const unreachable = !trulyReachable.has(s.id);
+      const deadEnd = !ending && ch.length === 0;
+      const changedLines: StoryMapChangedLine[] = [];
+      let changed = Boolean(s.data?.changed);
+      for (const l of lines) {
+        if (isLineChanged(l.entity)) {
+          changed = true;
+          const cl = l.entity ? changedByLineId.get(entityKey(l.entity.kind, l.entity.id)) : null;
+          if (cl) changedLines.push(cl);
+        }
+      }
+      if (s.data?.diff && typeof s.data.diff === "object" && typeof s.data.diff.newText === "string") {
+        changed = true;
+        changedLines.push({
+          id: s.id,
+          oldText: typeof s.data.diff.oldText === "string" ? s.data.diff.oldText : null,
+          newText: s.data.diff.newText,
+        });
+      }
+      const ownFindings = snap.findings.filter(f => f.entityRef?.kind === "scene" && f.entityRef.id === s.id);
+      const hasError = ownFindings.some(f => f.severity === "error");
+      const offVoice = ownFindings.some(f => f.check === "#11" || f.check === "#12" || f.check === "#13" || /voice|character|never-says/i.test(f.msg));
+      const baseSub = String(s.data?.when ?? s.data?.location ?? s.data?.subtitle ?? (ending ? "Ending" : ""));
+      const subtitle = unreachable ? "Can’t be reached"
+        : deadEnd ? "Dead end"
+        : offVoice ? "Off voice"
+        : changed ? "Changed"
+        : ending ? "Ending"
+        : baseSub;
+      const minutes = typeof s.data?.minutes === "number" && Number.isFinite(s.data.minutes) ? s.data.minutes : null;
+      return {
+        id: s.id,
+        title: cleanTodo(s.display),
+        subtitle,
+        col: colOf.get(s.id) ?? 0,
+        row: 0,
+        x: 0,
+        y: 0,
+        entity: s,
+        speakers,
+        lines,
+        choices: ch,
+        nextStepIds: ch.map(c => c.to),
+        ending,
+        unreachable,
+        deadEnd,
+        hasError,
+        offVoice,
+        changed,
+        changedLines,
+        minutes,
+        task: null,
+      };
+    });
+
+    const nodeById = new Map(nodes.map(n => [n.id, n]));
+    const { width, height } = layoutNodes(nodes);
+    const edges: StoryMapEdge[] = [];
+    const seenEdge = new Set<string>();
+    for (const s of scenes) {
+      for (const c of choicesById.get(s.id) ?? []) {
+        const key = `${s.id}->${c.to}`;
+        if (seenEdge.has(key)) continue;
+        seenEdge.add(key);
+        const lockedUnreachable = Boolean(c.needs && !flagSetters.has(c.needs));
+        const tgt = nodeById.get(c.to);
+        edges.push({
+          id: key,
+          from: s.id,
+          to: c.to,
+          dashed: lockedUnreachable || Boolean(tgt?.unreachable),
+          broken: lockedUnreachable || Boolean(tgt?.unreachable),
+        });
+      }
+    }
+
+    const breaks: StoryMapBreak[] = [];
+    for (const n of nodes) {
+      if (n.unreachable) {
+        const incomingChoice = [...choicesById.entries()]
+          .flatMap(([, list]) => list)
+          .find(c => c.to === n.id && c.needs && !flagSetters.has(c.needs));
+        breaks.push({
+          id: `unreachable:${n.id}`,
+          title: `Nobody can reach ${n.title}`,
+          desc: incomingChoice?.needs
+            ? `It needs “${incomingChoice.needs}”, and no scene ever sets that.`
+            : "No choice leads to this scene.",
+          nodeId: n.id,
+          entity: n.entity,
+          check: null,
+          severity: "error",
+        });
+      }
+      if (n.deadEnd) {
+        breaks.push({
+          id: `deadend:${n.id}`,
+          title: `${n.title} goes nowhere`,
+          desc: "No choices, and it isn’t marked as an ending.",
+          nodeId: n.id,
+          entity: n.entity,
+          check: null,
+          severity: "error",
+        });
+      }
+    }
+    snap.findings.forEach((f, i) => {
+      const ent = f.entityRef ? idx.get(f.entityRef.kind, f.entityRef.id) : null;
+      const nodeId = f.entityRef ? (entityToNodeId.get(entityKey(f.entityRef.kind, f.entityRef.id)) ?? null) : null;
+      breaks.push({
+        id: `f:${i}`,
+        title: ent ? `${checkLabel(f.check)}: ${cleanTodo(ent.display)}` : checkLabel(f.check),
+        desc: f.msg,
+        nodeId,
+        entity: ent,
+        check: f.check,
+        severity: f.severity,
+      });
+    });
+    breaks.sort((a, b) => (findingSeverityOrder[a.severity] ?? 3) - (findingSeverityOrder[b.severity] ?? 3));
+
+    return {
+      mode: "scenes",
+      startId,
+      nodes,
+      edges,
+      cast: [...castMap.entries()].map(([key, label]) => ({ key, label })),
+      breaks,
+      width,
+      height,
+      endingCount: nodes.filter(n => n.ending).length,
+    };
+  }
+
+  // Fallback for real EFI snapshots: render quest_step chains honestly without inventing dialogue choices or endings.
+  const chains = questChains(idx);
+  if (chains.length === 0) {
+    const breaks: StoryMapBreak[] = snap.findings.map((f, i) => {
+      const ent = f.entityRef ? idx.get(f.entityRef.kind, f.entityRef.id) : null;
+      return {
+        id: `f:${i}`,
+        title: ent ? `${checkLabel(f.check)}: ${cleanTodo(ent.display)}` : checkLabel(f.check),
+        desc: f.msg,
+        nodeId: null,
+        entity: ent,
+        check: f.check,
+        severity: f.severity,
+      };
+    });
+    return { mode: "empty", startId: null, nodes: [], edges: [], cast: [], breaks, width: 1000, height: 250, endingCount: 0 };
+  }
+
+  const linesByStep = new Map<string, SbEntity[]>();
+  for (const l of idx.byKind("line")) {
+    for (const lk of l.links) {
+      if (lk.kind === "quest_step") {
+        const list = linesByStep.get(lk.id);
+        if (list) list.push(l);
+        else linesByStep.set(lk.id, [l]);
+      }
+    }
+  }
+  const arcStepById = new Map<string, { stage: number; lines: { id: string; field: string }[]; gates: any[] }>();
+  for (const arc of snap.arc?.arcs ?? []) {
+    for (const st of arc.steps) arcStepById.set(st.id, st);
+  }
+
+  const nodes: StoryMapNode[] = [];
+  const edges: StoryMapEdge[] = [];
+  const errorStepIds = new Set(
+    snap.findings.filter(f => f.severity === "error" && f.entityRef?.kind === "quest_step").map(f => f.entityRef!.id),
+  );
+  const offVoiceStepIds = new Set(
+    snap.findings.filter(f => f.entityRef?.kind === "quest_step" && (f.check === "#11" || f.check === "#12" || f.check === "#13")).map(f => f.entityRef!.id),
+  );
+
+  for (const chain of chains) {
+    const traderName = chain.trader?.display ?? chain.traderId;
+    const traderKey = addCast(traderName, chain.traderId);
+    let prevId: string | null = null;
+    chain.steps.forEach((step, idxInChain) => {
+      entityToNodeId.set(entityKey("quest_step", step.id), step.id);
+      const speakers = new Set<string>([traderKey]);
+      const stepLines: StoryMapLine[] = [];
+      const arcStep = arcStepById.get(step.id);
+      const seenLineIds = new Set<string>();
+      const pushLineEntity = (e: SbEntity) => {
+        if (seenLineIds.has(e.id)) return;
+        seenLineIds.add(e.id);
+        const who = storyLineSpeaker(e, idx);
+        const sk = addCast(who, storyLineSpeakerKey(e));
+        speakers.add(sk);
+        stepLines.push({
+          id: e.id,
+          speaker: who,
+          speakerKey: sk,
+          text: cleanTodo(String(e.data?.text ?? e.display)),
+          entity: e,
+        });
+      };
+      for (const al of arcStep?.lines ?? []) {
+        const le = idx.get("line", al.id);
+        if (le) pushLineEntity(le);
+      }
+      for (const le of linesByStep.get(step.id) ?? []) pushLineEntity(le);
+      if (stepLines.length === 0 && typeof step.data?.story === "string" && step.data.story.trim()) {
+        stepLines.push({
+          id: `${step.id}:story`,
+          speaker: traderName,
+          speakerKey: traderKey,
+          text: cleanTodo(step.data.story),
+          entity: null,
+        });
+      }
+      const changedLines: StoryMapChangedLine[] = [];
+      let changed = false;
+      for (const sl of stepLines) {
+        if (isLineChanged(sl.entity)) {
+          changed = true;
+          const cl = sl.entity ? changedByLineId.get(entityKey(sl.entity.kind, sl.entity.id)) : null;
+          if (cl) changedLines.push(cl);
+        }
+      }
+      const hasError = errorStepIds.has(step.id);
+      const offVoice = offVoiceStepIds.has(step.id);
+      const stepIdx = step.data?.index != null ? `Step ${step.data.index}` : `Step ${idxInChain + 1}`;
+      const locLink = step.links.find(l => l.kind === "location");
+      const locName = locLink ? idx.get("location", locLink.id)?.display : null;
+      const baseSub = locName ? `${traderName}, ${locName}` : `${traderName}, ${stepIdx}`;
+      const subtitle = hasError ? "Broken ref"
+        : offVoice ? "Off voice"
+        : changed ? "Changed"
+        : baseSub;
+      const col = typeof arcStep?.stage === "number" && arcStep.stage >= 0 ? Math.min(arcStep.stage, 8) : idxInChain;
+      nodes.push({
+        id: step.id,
+        title: cleanTodo(step.display),
+        subtitle,
+        col,
+        row: 0,
+        x: 0,
+        y: 0,
+        entity: step,
+        speakers: [...speakers],
+        lines: stepLines,
+        choices: [],
+        nextStepIds: [],
+        ending: false,
+        unreachable: false,
+        deadEnd: false,
+        hasError,
+        offVoice,
+        changed,
+        changedLines,
+        minutes: null,
+        task: step.data?.task ?? null,
+      });
+      if (prevId) {
+        const prevNode = nodes.find(n => n.id === prevId);
+        if (prevNode) prevNode.nextStepIds.push(step.id);
+        edges.push({ id: `${prevId}->${step.id}`, from: prevId, to: step.id, dashed: false, broken: hasError });
+      }
+      prevId = step.id;
+    });
+  }
+
+  const { width, height } = layoutNodes(nodes);
+  const breaks: StoryMapBreak[] = snap.findings.map((f, i) => {
+    const ent = f.entityRef ? idx.get(f.entityRef.kind, f.entityRef.id) : null;
+    const nodeId = f.entityRef ? (entityToNodeId.get(entityKey(f.entityRef.kind, f.entityRef.id)) ?? null) : null;
+    return {
+      id: `f:${i}`,
+      title: ent ? `${checkLabel(f.check)}: ${cleanTodo(ent.display)}` : checkLabel(f.check),
+      desc: f.msg,
+      nodeId,
+      entity: ent,
+      check: f.check,
+      severity: f.severity,
+    };
+  });
+  breaks.sort((a, b) => (findingSeverityOrder[a.severity] ?? 3) - (findingSeverityOrder[b.severity] ?? 3));
+
+  return {
+    mode: "quests",
+    startId: nodes[0]?.id ?? null,
+    nodes,
+    edges,
+    cast: [...castMap.entries()].map(([key, label]) => ({ key, label })),
+    breaks,
+    width,
+    height,
+    endingCount: 0,
+  };
+}
+
+function FinalMockStorybookFrame({ name, onClose, children }: { name: string; onClose: () => void; children: React.ReactNode }) {
+  return (
+    <section className="sb-root sb-mock-win mock-win" data-testid="storybook-view" data-skin-view="final-mock" aria-label={name ? `Storybook: ${name}` : "Storybook"}>
+      <header className="mock-ramp sb-mock-ramp">
+        <span className="mock-px sb-mock-ramp-title">{name ? `Storybook: ${name}` : "Storybook"}</span>
+        <span className="mock-win-btns" aria-hidden="true">
+          <i className="mock-win-btn-min" />
+          <i className="mock-win-btn-max" />
+          <i className="mock-win-btn-close" />
+        </span>
+      </header>
+      <div className="sb-mock-subbar">
+        <div className="sb-mock-subbar-left">
+          <button type="button" className="mock-t sb-mock-standalone-only" data-testid="sb-back" onClick={() => onClose()}>← Back</button>
+        </div>
+      </div>
+      <div className="sb-mock-state-body">{children}</div>
+    </section>
+  );
+}
+
+function FinalMockStorybookTask({ task, idx, renderChip }: { task: Record<string, any>; idx: EntityIndex; renderChip: ChipRenderer }) {
+  const item = task.item_id ? idx.get("item", String(task.item_id)) : null;
+  const enemy = task.enemy_id ? idx.get("enemy", String(task.enemy_id)) : null;
+  const loc = task.location ? idx.get("location", String(task.location)) : null;
+  const verb = [task.type, task.qty ? `×${task.qty}` : ""].filter(Boolean).join(" ").replace(/_/g, " ");
+  return (
+    <div className="sb-mock-task" data-testid="sb-mock-task">
+      <span className="sb-mock-task-lbl">Task</span>
+      {verb && <span>{verb}</span>}
+      {task.item_id && (item ? renderChip(item) : <span>{String(task.item_id).replace(/_/g, " ")}</span>)}
+      {task.enemy_id && (enemy ? renderChip(enemy) : <span>{String(task.enemy_id).replace(/_/g, " ")}</span>)}
+      {task.location && (loc ? renderChip(loc) : <span>{String(task.location).replace(/_/g, " ")}</span>)}
+    </div>
+  );
+}
+
+function FinalMockStorybookMap({
+  map,
+  idx,
+  lightTheme,
+  path,
+  currentFlags,
+  followKey,
+  setFollowKey,
+  onSelectNode,
+  onChoose,
+  onStepTo,
+  onRestart,
+  onBackStep,
+  onRiff,
+  onFixBreak,
+  onOpenViews,
+  onOpenReview,
+  renderChip,
+}: {
+  map: StoryMapData;
+  idx: EntityIndex;
+  lightTheme: boolean;
+  path: string[];
+  currentFlags: string[];
+  followKey: string | null;
+  setFollowKey: (next: string | null) => void;
+  onSelectNode: (id: string) => void;
+  onChoose: (choice: StoryMapChoice) => void;
+  onStepTo: (nodeId: string) => void;
+  onRestart: () => void;
+  onBackStep: () => void;
+  onRiff: (node: StoryMapNode | null) => void;
+  onFixBreak: (b: StoryMapBreak) => void;
+  onOpenViews: () => void;
+  onOpenReview: (e: SbEntity) => void;
+  renderChip: ChipRenderer;
+}) {
+  const nodeById = useMemo(() => new Map(map.nodes.map(n => [n.id, n])), [map.nodes]);
+  const selectedId = path[path.length - 1] ?? map.startId;
+  const selected = selectedId ? (nodeById.get(selectedId) ?? map.nodes[0] ?? null) : null;
+  const pathSet = useMemo(() => new Set(path), [path]);
+  const flagSet = useMemo(() => new Set(currentFlags), [currentFlags]);
+
+  const nodeMatchesFollow = useCallback((node: StoryMapNode): boolean => {
+    if (!followKey) return true;
+    return node.speakers.includes(followKey);
+  }, [followKey]);
+
+  const nextStepNodes = useMemo(
+    () => (selected && map.mode === "quests" ? selected.nextStepIds.map(id => nodeById.get(id)).filter((n): n is StoryMapNode => Boolean(n)) : []),
+    [selected, map.mode, nodeById],
+  );
+
+  if (map.mode === "empty" || !selected) {
+    return (
+      <div className="sb-mock-empty-wrap" data-testid="sb-mock-empty">
+        <p className="sb-mock-empty">No scenes or quest steps in this snapshot yet.</p>
+        <button type="button" className="mock-b2" onClick={onOpenViews}>Browse Storybook views</button>
+        {map.breaks.length > 0 && (
+          <section className="sb-mock-empty-breaks">
+            <div className="sb-mock-sec-head">
+              <h3 className="mock-px sb-mock-aside-h">Breaks to fix {map.breaks.length}</h3>
+              <div className="mock-rule" aria-hidden="true" />
+            </div>
+            {map.breaks.map(b => (
+              <div key={b.id} className="mock-row sb-mock-break-row">
+                <button type="button" className="sb-mock-break-pick" onClick={() => onFixBreak(b)}>
+                  <b className="sb-mock-break-title">{b.title}</b>
+                  <span className="sb-mock-break-desc">{b.desc}</span>
+                </button>
+                <button type="button" className="mock-t sb-mock-fix-btn" onClick={() => onFixBreak(b)}>Fix it</button>
+              </div>
+            ))}
+          </section>
+        )}
+      </div>
+    );
+  }
+
+  const isEnding = selected.ending;
+  const isDeadEnd = selected.deadEnd;
+  const isChainEnd = map.mode === "quests" && nextStepNodes.length === 0;
+  const trail = path.map(id => nodeById.get(id)?.title ?? id).join(", then ");
+  const hasChoices = map.mode === "scenes" && selected.choices.length > 0;
+  const hasNextSteps = map.mode === "quests" && nextStepNodes.length > 0;
+  const activeStepMinutes = selected.minutes != null ? `About ${selected.minutes} min` : null;
+
+  return (
+    <div className="sb-mock-map-layout" data-testid="sb-mock-map-layout">
+      {/* Follow cast filter strip */}
+      {map.cast.length > 0 && (
+        <div className="sb-mock-follow" role="group" aria-label="Follow character" data-testid="sb-mock-follow">
+          <span className="mock-px sb-mock-follow-lbl">Follow</span>
+          {map.cast.map(person => {
+            const on = followKey === person.key;
+            return (
+              <button
+                key={person.key}
+                type="button"
+                className="mock-t sb-mock-cast-btn"
+                aria-pressed={on}
+                data-testid={`sb-mock-follow-${person.key}`}
+                onClick={() => setFollowKey(on ? null : person.key)}
+              >
+                <img
+                  src={castPortrait(person.key, lightTheme)}
+                  alt=""
+                  width={32}
+                  height={32}
+                  className="sb-mock-portrait-sm"
+                />
+                <span>{person.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Horizontal node-edge story map */}
+      <div className="sb-mock-map" aria-label="Story map" data-testid="sb-mock-map">
+        <div
+          className="sb-mock-map-inner"
+          style={{ width: `${map.width}px`, height: `${map.height}px` }}
+        >
+          <svg
+            aria-hidden="true"
+            className="sb-mock-edges"
+            width={map.width}
+            height={map.height}
+            viewBox={`0 0 ${map.width} ${map.height}`}
+          >
+            {map.edges.map(edge => {
+              const from = nodeById.get(edge.from);
+              const to = nodeById.get(edge.to);
+              if (!from || !to) return null;
+              const isSelectedEdge = edge.from === selected.id || edge.to === selected.id;
+              const isPathEdge = pathSet.has(edge.from) && pathSet.has(edge.to);
+              const bothMatch = nodeMatchesFollow(from) && nodeMatchesFollow(to);
+              const tone = !bothMatch ? "dim"
+                : edge.broken ? "broken"
+                : isSelectedEdge || isPathEdge ? "active"
+                : "default";
+              return (
+                <path
+                  key={edge.id}
+                  d={buildEdgePath(from, to, map.height)}
+                  className="sb-mock-edge"
+                  data-tone={tone}
+                  strokeDasharray={edge.dashed ? "6 5" : undefined}
+                  vectorEffect="non-scaling-stroke"
+                />
+              );
+            })}
+          </svg>
+          {map.nodes.map(node => {
+            const cur = node.id === selected.id;
+            const visited = !cur && pathSet.has(node.id);
+            const dimmed = followKey !== null && !nodeMatchesFollow(node);
+            const isBad = node.unreachable || node.deadEnd || node.hasError || node.offVoice;
+            const tone = cur ? "current"
+              : dimmed ? "dim"
+              : isBad ? "bad"
+              : visited ? "visited"
+              : node.ending ? "ending"
+              : node.changed ? "changed"
+              : "default";
+            const subTone = cur ? "current"
+              : dimmed ? "dim"
+              : isBad ? "bad"
+              : node.changed ? "changed"
+              : node.ending ? "ending"
+              : "muted";
+            return (
+              <button
+                key={node.id}
+                type="button"
+                className="sb-mock-node"
+                data-tone={tone}
+                data-dim={dimmed ? "true" : undefined}
+                data-testid={`sb-mock-node-${node.id}`}
+                aria-current={cur ? "true" : undefined}
+                style={{
+                  left: `${node.x}px`,
+                  top: `${node.y}px`,
+                  width: `${SM_NODE_W}px`,
+                  height: `${SM_NODE_H}px`,
+                }}
+                onClick={() => onSelectNode(node.id)}
+              >
+                <span className="sb-mock-node-title">{node.title}</span>
+                {node.subtitle && <span className="sb-mock-node-sub" data-tone={subTone}>{node.subtitle}</span>}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Bottom 2-column scene inspector + breaks/playthrough rail */}
+      <div className="sb-mock-bottom">
+        <article className="sb-mock-scene" data-testid="sb-mock-scene">
+          <div className="sb-mock-scene-head">
+            <h3 className="mock-px sb-mock-scene-title">{selected.title}</h3>
+            {selected.subtitle && <span className="sb-mock-scene-sub">{selected.subtitle}</span>}
+            {activeStepMinutes && <span className="sb-mock-scene-len">{activeStepMinutes}</span>}
+          </div>
+
+          <div className="sb-mock-lines">
+            {selected.lines.length === 0 ? (
+              <p className="sb-mock-quiet">No dialogue lines recorded for this {map.mode === "scenes" ? "scene" : "step"}.</p>
+            ) : selected.lines.map(line => (
+              <div key={line.id} className="sb-mock-line" data-testid="sb-mock-line">
+                <img
+                  src={castPortrait(line.speakerKey, lightTheme)}
+                  alt=""
+                  width={48}
+                  height={48}
+                  className="sb-mock-portrait-lg"
+                />
+                <div className="sb-mock-line-body">
+                  <div className="sb-mock-line-meta">
+                    <span className="mock-px sb-mock-speaker">{line.speaker}</span>
+                    {line.entity && (
+                      <button
+                        type="button"
+                        className="mock-t sb-mock-line-review"
+                        onClick={() => onOpenReview(line.entity!)}
+                      >
+                        Review row →
+                      </button>
+                    )}
+                  </div>
+                  <p className="sb-mock-line-text">{line.text}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {selected.task && <FinalMockStorybookTask task={selected.task} idx={idx} renderChip={renderChip} />}
+
+          {hasChoices && (
+            <div className="sb-mock-choices-sec" data-testid="sb-mock-choices">
+              <h4 className="mock-px sb-mock-subhead">What does the player do?</h4>
+              <div className="sb-mock-choices">
+                {selected.choices.map((c, i) => {
+                  const locked = Boolean(c.needs && !flagSet.has(c.needs));
+                  const note = locked
+                    ? `Locked, needs “${c.needs}”`
+                    : c.sets
+                      ? `Remembers “${c.sets}”`
+                      : c.note ?? "";
+                  return (
+                    <button
+                      key={`${i}:${c.to}`}
+                      type="button"
+                      className="mock-row sb-mock-choice"
+                      data-locked={locked ? "true" : undefined}
+                      data-testid={`sb-mock-choice-${i}`}
+                      aria-disabled={locked || undefined}
+                      onClick={() => { if (!locked) onChoose(c); }}
+                    >
+                      <span className="mock-px sb-mock-choice-k">{i + 1}</span>
+                      <b className="sb-mock-choice-lbl">{c.label}</b>
+                      {note && <span className="sb-mock-choice-note" data-tone={locked ? "locked" : undefined}>{note}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {hasNextSteps && (
+            <div className="sb-mock-choices-sec" data-testid="sb-mock-next-steps">
+              <h4 className="mock-px sb-mock-subhead">Next in this chain</h4>
+              <div className="sb-mock-choices">
+                {nextStepNodes.map((n, i) => (
+                  <button
+                    key={n.id}
+                    type="button"
+                    className="mock-row sb-mock-choice"
+                    data-testid={`sb-mock-next-${i}`}
+                    onClick={() => onStepTo(n.id)}
+                  >
+                    <span className="mock-px sb-mock-choice-k">{i + 1}</span>
+                    <b className="sb-mock-choice-lbl">{n.title}</b>
+                    {n.subtitle && <span className="sb-mock-choice-note">{n.subtitle}</span>}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {isEnding && (
+            <div className="sb-mock-endrow" data-testid="sb-mock-ending">
+              <b className="sb-mock-ending-txt">Ending reached. {path.length} {path.length === 1 ? "scene" : "scenes"}.</b>
+              <button type="button" className="mock-b1" onClick={onRestart}>Play again</button>
+            </div>
+          )}
+
+          {!isEnding && isDeadEnd && (
+            <div className="sb-mock-endrow" data-testid="sb-mock-deadend">
+              <b className="sb-mock-deadend-txt">Dead end. No choices lead out of this scene.</b>
+              <button type="button" className="mock-b1" onClick={onRestart}>Play again</button>
+            </div>
+          )}
+
+          {isChainEnd && (
+            <div className="sb-mock-endrow" data-testid="sb-mock-chain-end">
+              <span className="sb-mock-quiet">End of this quest chain.</span>
+              <button type="button" className="mock-t" onClick={() => onRiff(selected)}>Riff on this step</button>
+            </div>
+          )}
+        </article>
+
+        <aside className="sb-mock-aside" data-testid="sb-mock-aside">
+          <section>
+            <div className="sb-mock-sec-head">
+              <h3 className="mock-px sb-mock-aside-h">Breaks to fix {map.breaks.length}</h3>
+              <div className="mock-rule" aria-hidden="true" />
+            </div>
+            {map.breaks.length === 0 ? (
+              <p className="sb-mock-quiet">No breaks found in this snapshot.</p>
+            ) : (
+              <div className="sb-mock-breaks" data-testid="sb-mock-breaks">
+                {map.breaks.map(b => (
+                  <div key={b.id} className="mock-row sb-mock-break-row" data-testid="sb-mock-break-row">
+                    <button
+                      type="button"
+                      className="sb-mock-break-pick"
+                      onClick={() => {
+                        if (b.nodeId) onSelectNode(b.nodeId);
+                        else onFixBreak(b);
+                      }}
+                    >
+                      <b className="sb-mock-break-title">{b.title}</b>
+                      <span className="sb-mock-break-desc">{b.desc}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="mock-t sb-mock-fix-btn"
+                      data-testid="sb-mock-fix-btn"
+                      onClick={() => onFixBreak(b)}
+                    >
+                      Fix it
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {selected.changed && selected.changedLines.length > 0 && (
+            <section data-testid="sb-mock-changed">
+              <div className="sb-mock-sec-head">
+                <h3 className="mock-px sb-mock-aside-h">Changed by agents</h3>
+                <div className="mock-rule" aria-hidden="true" />
+              </div>
+              {selected.changedLines.map(cl => (
+                <div key={cl.id} className="sb-mock-changed-item">
+                  {cl.oldText && <p className="sb-mock-diff-old">{cl.oldText}</p>}
+                  <p className="sb-mock-diff-new">{cl.newText}</p>
+                </div>
+              ))}
+            </section>
+          )}
+
+          <section data-testid="sb-mock-playthrough">
+            <div className="sb-mock-sec-head">
+              <h3 className="mock-px sb-mock-aside-h">This playthrough</h3>
+              <div className="mock-rule" aria-hidden="true" />
+            </div>
+            <p className="sb-mock-trail" data-testid="sb-mock-trail">{trail}</p>
+            {currentFlags.length > 0 && (
+              <div className="sb-mock-flags" data-testid="sb-mock-flags">
+                {currentFlags.map(f => (
+                  <span key={f} className="sb-mock-flag" data-testid="sb-mock-flag">{f}</span>
+                ))}
+              </div>
+            )}
+            <p className="sb-mock-quiet" data-testid="sb-mock-flags-note">
+              {currentFlags.length > 0 ? "What the game remembers so far." : "Nothing remembered yet."}
+            </p>
+          </section>
+        </aside>
+      </div>
+    </div>
+  );
+}
+
 /** Registry not settled yet (slow or unreachable server): still a takeover you can leave with Back or Esc. */
 function StorybookLoading({ onClose }: { onClose: () => void }) {
+  const { finalMock } = useFinalMockState();
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
@@ -626,6 +1688,13 @@ function StorybookLoading({ onClose }: { onClose: () => void }) {
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [onClose]);
+  if (finalMock) {
+    return (
+      <FinalMockStorybookFrame name="" onClose={onClose}>
+        <p role="status" className="sb-mock-empty">Loading Storybook…</p>
+      </FinalMockStorybookFrame>
+    );
+  }
   return (
     <div className="sb-root" data-testid="storybook-view">
       <header className="sb-head">
@@ -637,7 +1706,14 @@ function StorybookLoading({ onClose }: { onClose: () => void }) {
 }
 
 function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onNeedsYou }: StorybookViewProps) {
+  const { finalMock, lightTheme } = useFinalMockState();
   const [state, setState] = useState<LoadState>(initial ? { kind: "ok", snap: initial } : { kind: "loading" });
+  const [mockView, setMockView] = useState<"map" | "tabs">("map");
+  const [viewsOpen, setViewsOpen] = useState(false);
+  const [followKey, setFollowKey] = useState<string | null>(null);
+  const [playPath, setPlayPath] = useState<string[]>([]);
+  const [flagsHistory, setFlagsHistory] = useState<string[][]>([[]]);
+  const [mockChatNote, setMockChatNote] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [checked, setChecked] = useState<string | null>(null);
   const [jump, setJump] = useState<string | null>(null);
@@ -808,6 +1884,25 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   }, [projectId, snapSha, loadChanges]);
   const textChanges = useMemo<TextChanges>(() => buildTextChanges(changes), [changes]);
   const idx = useMemo(() => indexEntities(snap?.entities ?? []), [snap]);
+  const storyMap = useMemo<StoryMapData | null>(
+    () => (finalMock && snap ? buildStoryMap(snap, idx, changes, textChanges) : null),
+    [finalMock, snap, idx, changes, textChanges],
+  );
+  useEffect(() => {
+    if (!storyMap || !storyMap.startId) {
+      setPlayPath([]);
+      setFlagsHistory([[]]);
+      setFollowKey(null);
+      return;
+    }
+    const validIds = new Set(storyMap.nodes.map(n => n.id));
+    setPlayPath(prev => {
+      if (prev.length > 0 && prev.every(id => validIds.has(id))) return prev;
+      setFlagsHistory([[]]);
+      return [storyMap.startId!];
+    });
+    setFollowKey(prev => (prev && storyMap.cast.some(c => c.key === prev) ? prev : null));
+  }, [storyMap]);
   const marks = useMarks(projectId, idx); // V6 owner marks
   const items = useMemo(() => (snap ? buildListItems(snap, (e) => marks.stateOf(e).kind) : []), [snap, marks.stateOf]);
   const problems = useMemo(() => problemCount(items), [items]);
@@ -944,8 +2039,8 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   useEffect(() => {
     if (!snap || guideCheckedFor.current === projectId) return;
     guideCheckedFor.current = projectId;
-    if (shouldAutoOpenGuide(projectId)) setGuideOpen(true);
-  }, [snap, projectId]);
+    if (!finalMock && shouldAutoOpenGuide(projectId)) setGuideOpen(true);
+  }, [snap, projectId, finalMock]);
   const closeGuide = useCallback(() => {
     setGuideOpen(false);
     setGuideDismissed(projectId);
@@ -953,6 +2048,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const [guideFlash, setGuideFlash] = useState<{ testId: string; fallback?: string; highlight?: boolean; n: number } | null>(null);
   const onGuideShowMe = useCallback((step: GuideStep) => {
     const t = step.target;
+    if (finalMock) setMockView("tabs");
     if (t.tab === "review") setPreset({ only: t.presetOnly ?? null, n: Date.now() });
     if (t.findingScope) setActiveProblems(new Set());
     pushNav({
@@ -962,7 +2058,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     }, { skipScroll: Boolean(t.scrollTestId) });
     closeGuide();
     if (t.scrollTestId) setGuideFlash({ testId: t.scrollTestId, fallback: t.fallbackScrollTestId, highlight: t.highlight, n: Date.now() });
-  }, [closeGuide, pushNav]);
+  }, [closeGuide, pushNav, finalMock]);
 
   useEffect(() => {
     if (!guideFlash) return;
@@ -1013,6 +2109,205 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     return null;
   });
 
+  const draftToOverlord = useCallback((text: string) => {
+    const targetId = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId;
+    if (!targetId) {
+      setMockChatNote("Open Overlord chat to add this draft. Nothing was sent.");
+      return;
+    }
+    void import("./prefillOverlordChat")
+      .then((m) => {
+        m.prefillOverlordChat(targetId, text);
+        setMockChatNote("Added to the Overlord chat draft. Nothing was sent.");
+      })
+      .catch(() => {
+        setMockChatNote("Could not open the Overlord chat draft. Nothing was sent.");
+      });
+  }, []);
+
+  const mockSummaryText = useMemo(() => {
+    if (!storyMap || !snap) return "";
+    if (storyMap.mode === "empty") return `${snap.entities.length} items · ${snap.ref} @ ${shortSha(snap.sha)}`;
+    const unit = storyMap.mode === "scenes" ? "scene" : "step";
+    const parts = [`${storyMap.nodes.length} ${unit}${storyMap.nodes.length === 1 ? "" : "s"}`];
+    if (storyMap.endingCount > 0) parts.push(`${storyMap.endingCount} ending${storyMap.endingCount === 1 ? "" : "s"}`);
+    parts.push(`${storyMap.breaks.length} break${storyMap.breaks.length === 1 ? "" : "s"}`);
+    return parts.join(", ");
+  }, [storyMap, snap]);
+
+  const activeTabContent = snap && (
+    <>
+      {snap.warnings.length > 0 && <details className="sb-warn"><summary>{snap.warnings.length} adapter warning{snap.warnings.length === 1 ? "" : "s"}</summary><ul>{snap.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
+      <nav className="sb-tabs" role="tablist" aria-label="Storybook views">
+        {TABS.filter((t) => t.built).map(({ id: t, label }) => (
+          <button key={t} type="button" role="tab" aria-selected={tab === t} className="sb-tab" data-testid={`sb-tab-${t}`} onClick={() => pushNav({ tab: t }, { restoreTabScroll: true })}>
+            {label}{t === "problems" && <span className="sb-count" data-testid="sb-problem-count" title="Broken references and story issues only; text is under Review, writing gaps under Coverage, drift under Other checks">{problems}</span>}
+          </button>
+        ))}
+      </nav>
+      <main className="sb-body">
+        {backLabel && (
+          <div className="sb-sheet-crumb" data-testid="sb-sheet-crumb">
+            <button type="button" className="sb-crumb-btn" data-testid="sb-sheet-back" onClick={goBackFromSheet}>{backLabel}</button>
+          </div>
+        )}
+        {tab === "home" && <StorybookHome snap={snap} items={items} onTab={(t) => pushNav({ tab: t as Tab }, { restoreTabScroll: true })} onFindings={(sc) => { if (sc === "text") { setPreset({ only: "unreviewed", n: Date.now() }); pushNav({ tab: "review" }); } else { setActiveProblems(new Set()); pushNav({ tab: "problems", scope: sc, checks: null }); } }} onSignal={onSignal} changes={changes} onChanges={() => { setPreset({ only: "changed", n: Date.now() }); pushNav({ tab: "review" }); }} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} seenError={seenError} hasReviewSession={marks.state.exists || Boolean(marks.lastCommit)} onContracts={() => { setPreset({ only: "contracts", n: Date.now() }); pushNav({ tab: "review" }); }} renderChip={renderChip} progress={liveProgress} onProgressArea={openProgressArea} onOpenGuide={() => setGuideOpen(true)} suggestions={suggestionsSummary} onFlagged={() => { setPreset({ only: "flagged", n: Date.now() }); pushNav({ tab: "review" }); }} />}
+        {tab === "review" && <StorybookText rows={reviewRows} idx={idx} changes={textChanges} preset={preset} onPresetConsumed={clearTextPreset} focus={textFocus} onFocusConsumed={clearTextFocus} renderChip={renderChip}
+          progress={liveProgress} rowStatusBucket={rowStatusBucket}
+          suggestions={suggestionsSummary} onAdoptSuggestion={adoptSuggestion} onAdoptSuggestionGroup={adoptSuggestionGroup} onDismissSuggestion={dismissSuggestion} onUndoDismissSuggestion={undoDismissSuggestion} adoptDisabled={marks.busy || hasSessionError(marks.error, marks.state)}
+          header={<MarksBar m={marks} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />} mineTest={mineTest} renderActions={(r) => <MarkButtons e={rowEntity(r)} m={marks} />}
+          renderGroupExtra={(g) => <MarkBatch entities={g.rows.map(rowEntity).filter((x): x is SbEntity => Boolean(x))} label={g.label} m={marks} />} />}
+        {tab === "quests" && <QuestsTab snap={snap} idx={idx} card={card} sel={sel.quests} setSel={pick("quests")} onGo={goTo} openLine={openReviewRow} renderChip={renderChip} marks={marks} mode={questMode} setMode={changeQuestMode} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />}
+        {tab === "world" && <Locations idx={idx} findings={snap.findings} sel={sel.world} setSel={pick("world")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
+        {tab === "cast" && <Characters idx={idx} findings={snap.findings} sel={sel.cast} setSel={pick("cast")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
+        {tab === "items" && <StorybookItems idx={idx} findings={snap.findings} sel={sel.items} setSel={pick("items")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
+        {tab === "problems" && <Findings items={items} idx={idx} card={card} active={activeProblems} setActive={setActiveProblems} scope={scope} setScope={(s) => pushNav({ tab: "problems", scope: s, checks: null })} scopes={["problems", "story", "coverage", "other", "toolong", "dev"]} goTo={goTo} checks={checks} clearChecks={() => { const cur = navRef.current; pushNav({ tab: "problems", scope: effectiveScope(cur.scope, null), checks: null }); }} />}
+        {tab === "glossary" && <StorybookGlossary snap={snap} idx={idx} onGo={goTo} onReview={openReviewRow} />}
+      </main>
+    </>
+  );
+
+  if (finalMock) {
+    const curFlags = flagsHistory[flagsHistory.length - 1] ?? [];
+    const currentNode = storyMap && playPath.length > 0 ? (storyMap.nodes.find(n => n.id === playPath[playPath.length - 1]) ?? null) : null;
+    const handleSelectNode = (id: string) => {
+      setPlayPath([id]);
+      setFlagsHistory([[]]);
+    };
+    const handleRestart = () => {
+      if (storyMap?.startId) {
+        setPlayPath([storyMap.startId]);
+        setFlagsHistory([[]]);
+      }
+    };
+    const handleBackStep = () => {
+      if (playPath.length > 1) {
+        setPlayPath(prev => prev.slice(0, -1));
+        setFlagsHistory(prev => (prev.length > 1 ? prev.slice(0, -1) : [[]]));
+      }
+    };
+    const handleChoose = (c: StoryMapChoice) => {
+      const nextFlags = c.sets && !curFlags.includes(c.sets) ? [...curFlags, c.sets] : curFlags;
+      setPlayPath(prev => [...prev, c.to]);
+      setFlagsHistory(prev => [...prev, nextFlags]);
+    };
+    const handleStepTo = (nodeId: string) => {
+      setPlayPath(prev => [...prev, nodeId]);
+      setFlagsHistory(prev => [...prev, curFlags]);
+    };
+    const handleRiff = (node: StoryMapNode | null) => {
+      const sceneLabel = node ? `${node.title}${node.subtitle ? ` (${node.subtitle})` : ""}` : name;
+      draftToOverlord(`Riff on Storybook scene: ${sceneLabel}\nProject: ${name}\n`);
+    };
+    const handleFixBreak = (b: StoryMapBreak) => {
+      draftToOverlord(`Fix Storybook break: ${b.title}\n${b.desc}\nProject: ${name}\n`);
+    };
+    const openClassicTab = (t: Tab) => {
+      setViewsOpen(false);
+      setMockView("tabs");
+      pushNav({ tab: t }, { restoreTabScroll: true });
+    };
+    const openReviewFromMap = (e: SbEntity) => {
+      setMockView("tabs");
+      openReviewRow(e);
+    };
+
+    return (
+      <section ref={rootRef} className="sb-root sb-mock-win mock-win" data-testid="storybook-view" data-skin-view="final-mock" aria-label={`Storybook: ${name}`}>
+        <header className="mock-ramp sb-mock-ramp">
+          <span className="mock-px sb-mock-ramp-title">{name ? `Storybook: ${name}` : "Storybook"}</span>
+          <span className="mock-win-btns" aria-hidden="true">
+            <i className="mock-win-btn-min" />
+            <i className="mock-win-btn-max" />
+            <i className="mock-win-btn-close" />
+          </span>
+        </header>
+
+        <div className="sb-mock-subbar">
+          <div className="sb-mock-subbar-left">
+            <button type="button" className="mock-t sb-mock-standalone-only" data-testid="sb-back" onClick={() => onClose()}>← Back</button>
+            {mockView === "map" ? (
+              <>
+                <button type="button" className="mock-t" data-testid="sb-mock-restart" disabled={!storyMap?.startId} onClick={handleRestart}>Play from the start</button>
+                <button type="button" className="mock-t" data-testid="sb-mock-back-step" disabled={playPath.length <= 1} onClick={handleBackStep}>Back a step</button>
+                <button type="button" className="mock-t" data-testid="sb-mock-riff" disabled={!snap} onClick={() => handleRiff(currentNode)}>Riff on this scene</button>
+              </>
+            ) : (
+              <button type="button" className="mock-t" data-testid="sb-mock-to-map" onClick={() => setMockView("map")}>← Story map</button>
+            )}
+            <div className="sb-mock-views-wrap">
+              <button type="button" className="mock-t" data-testid="sb-mock-views-btn" aria-expanded={viewsOpen} onClick={() => setViewsOpen(o => !o)}>Views ▾</button>
+              {viewsOpen && (
+                <div className="sb-mock-views-menu" role="menu" aria-label="Storybook views" data-testid="sb-mock-views-menu">
+                  <button type="button" role="menuitem" className="mock-t" aria-current={mockView === "map" ? "true" : undefined} onClick={() => { setViewsOpen(false); setMockView("map"); }}>Story map</button>
+                  {TABS.filter(t => t.built).map(({ id: t, label }) => (
+                    <button key={t} type="button" role="menuitem" className="mock-t" data-testid={`sb-mock-view-${t}`} aria-current={mockView === "tabs" && tab === t ? "true" : undefined} onClick={() => openClassicTab(t)}>
+                      {label}{t === "problems" ? ` (${problems})` : ""}
+                    </button>
+                  ))}
+                  {snap && <button type="button" role="menuitem" className="mock-t" onClick={() => { setViewsOpen(false); setGuideOpen(true); }}>How to use</button>}
+                </div>
+              )}
+            </div>
+            <button type="button" className="mock-t" data-testid="sb-refresh" aria-busy={busy} disabled={busy || state.kind === "loading"} onClick={() => void refresh()}>
+              {busy ? "Refreshing…" : "Refresh"}
+            </button>
+          </div>
+          <div className="sb-mock-subbar-right">
+            {needsYou > 0 && onNeedsYou && (
+              <button type="button" className="mock-t sb-mock-needs" data-testid="sb-needs-you" onClick={onNeedsYou}>{needsYou} need{needsYou === 1 ? "s" : ""} you</button>
+            )}
+            {snap && mockSummaryText && (
+              <span className="sb-mock-summary" data-testid="sb-mock-summary" title={`${snap.ref} @ ${snap.sha} · generated ${snap.generatedAt}`}>
+                {mockSummaryText}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {(mockChatNote || notice || checked) && (
+          <div className="sb-mock-notice" role="status" data-testid="sb-mock-notice">
+            <span>{mockChatNote ?? notice ?? checked}</span>
+            <button type="button" className="mock-t" onClick={() => { setMockChatNote(null); setNotice(null); setChecked(null); }}>Dismiss</button>
+          </div>
+        )}
+
+        {state.kind === "loading" && <p className="sb-mock-empty">Loading Storybook…</p>}
+        {state.kind === "none" && <p className="sb-mock-empty" data-testid="sb-none">{NO_STORYBOOK}. Storybook needs a registered adapter for the project’s repo; ask the squad lead to add one.</p>}
+        {state.kind === "error" && <p className="sb-mock-empty sb-err" role="alert">Couldn’t load Storybook: {state.message}</p>}
+
+        {snap && mockView === "map" && storyMap && (
+          <FinalMockStorybookMap
+            map={storyMap}
+            idx={idx}
+            lightTheme={lightTheme}
+            path={playPath}
+            currentFlags={curFlags}
+            followKey={followKey}
+            setFollowKey={setFollowKey}
+            onSelectNode={handleSelectNode}
+            onChoose={handleChoose}
+            onStepTo={handleStepTo}
+            onRestart={handleRestart}
+            onBackStep={handleBackStep}
+            onRiff={handleRiff}
+            onFixBreak={handleFixBreak}
+            onOpenViews={() => setViewsOpen(true)}
+            onOpenReview={openReviewFromMap}
+            renderChip={renderChip}
+          />
+        )}
+
+        {snap && mockView === "tabs" && (
+          <div className="sb-mock-tabs-scroll">{activeTabContent}</div>
+        )}
+
+        <StorybookGuide open={guideOpen} onClose={closeGuide} onShowMe={onGuideShowMe} />
+        {card.node}
+      </section>
+    );
+  }
+
   return (
     <div ref={rootRef} className="sb-root" data-testid="storybook-view">
       <header className="sb-head">
@@ -1040,37 +2335,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       {state.kind === "loading" && <p className="sb-empty">Loading Storybook…</p>}
       {state.kind === "none" && <p className="sb-empty" data-testid="sb-none">{NO_STORYBOOK}. Storybook needs a registered adapter for the project’s repo; ask the squad lead to add one.</p>}
       {state.kind === "error" && <p className="sb-empty sb-err" role="alert">Couldn’t load Storybook: {state.message}</p>}
-      {snap && (
-        <>
-          {snap.warnings.length > 0 && <details className="sb-warn"><summary>{snap.warnings.length} adapter warning{snap.warnings.length === 1 ? "" : "s"}</summary><ul>{snap.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
-          <nav className="sb-tabs" role="tablist" aria-label="Storybook views">
-            {TABS.filter((t) => t.built).map(({ id: t, label }) => (
-              <button key={t} type="button" role="tab" aria-selected={tab === t} className="sb-tab" data-testid={`sb-tab-${t}`} onClick={() => pushNav({ tab: t }, { restoreTabScroll: true })}>
-                {label}{t === "problems" && <span className="sb-count" data-testid="sb-problem-count" title="Broken references and story issues only; text is under Review, writing gaps under Coverage, drift under Other checks">{problems}</span>}
-              </button>
-            ))}
-          </nav>
-          <main className="sb-body">
-            {backLabel && (
-              <div className="sb-sheet-crumb" data-testid="sb-sheet-crumb">
-                <button type="button" className="sb-crumb-btn" data-testid="sb-sheet-back" onClick={goBackFromSheet}>{backLabel}</button>
-              </div>
-            )}
-            {tab === "home" && <StorybookHome snap={snap} items={items} onTab={(t) => pushNav({ tab: t as Tab }, { restoreTabScroll: true })} onFindings={(sc) => { if (sc === "text") { setPreset({ only: "unreviewed", n: Date.now() }); pushNav({ tab: "review" }); } else { setActiveProblems(new Set()); pushNav({ tab: "problems", scope: sc, checks: null }); } }} onSignal={onSignal} changes={changes} onChanges={() => { setPreset({ only: "changed", n: Date.now() }); pushNav({ tab: "review" }); }} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} seenError={seenError} hasReviewSession={marks.state.exists || Boolean(marks.lastCommit)} onContracts={() => { setPreset({ only: "contracts", n: Date.now() }); pushNav({ tab: "review" }); }} renderChip={renderChip} progress={liveProgress} onProgressArea={openProgressArea} onOpenGuide={() => setGuideOpen(true)} suggestions={suggestionsSummary} onFlagged={() => { setPreset({ only: "flagged", n: Date.now() }); pushNav({ tab: "review" }); }} />}
-            {tab === "review" && <StorybookText rows={reviewRows} idx={idx} changes={textChanges} preset={preset} onPresetConsumed={clearTextPreset} focus={textFocus} onFocusConsumed={clearTextFocus} renderChip={renderChip}
-              progress={liveProgress} rowStatusBucket={rowStatusBucket}
-              suggestions={suggestionsSummary} onAdoptSuggestion={adoptSuggestion} onAdoptSuggestionGroup={adoptSuggestionGroup} onDismissSuggestion={dismissSuggestion} onUndoDismissSuggestion={undoDismissSuggestion} adoptDisabled={marks.busy || hasSessionError(marks.error, marks.state)}
-              header={<MarksBar m={marks} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />} mineTest={mineTest} renderActions={(r) => <MarkButtons e={rowEntity(r)} m={marks} />}
-              renderGroupExtra={(g) => <MarkBatch entities={g.rows.map(rowEntity).filter((x): x is SbEntity => Boolean(x))} label={g.label} m={marks} />} />}
-            {tab === "quests" && <QuestsTab snap={snap} idx={idx} card={card} sel={sel.quests} setSel={pick("quests")} onGo={goTo} openLine={openReviewRow} renderChip={renderChip} marks={marks} mode={questMode} setMode={changeQuestMode} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />}
-            {tab === "world" && <Locations idx={idx} findings={snap.findings} sel={sel.world} setSel={pick("world")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
-            {tab === "cast" && <Characters idx={idx} findings={snap.findings} sel={sel.cast} setSel={pick("cast")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
-            {tab === "items" && <StorybookItems idx={idx} findings={snap.findings} sel={sel.items} setSel={pick("items")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
-            {tab === "problems" && <Findings items={items} idx={idx} card={card} active={activeProblems} setActive={setActiveProblems} scope={scope} setScope={(s) => pushNav({ tab: "problems", scope: s, checks: null })} scopes={["problems", "story", "coverage", "other", "toolong", "dev"]} goTo={goTo} checks={checks} clearChecks={() => { const cur = navRef.current; pushNav({ tab: "problems", scope: effectiveScope(cur.scope, null), checks: null }); }} />}
-            {tab === "glossary" && <StorybookGlossary snap={snap} idx={idx} onGo={goTo} onReview={openReviewRow} />}
-          </main>
-        </>
-      )}
+      {activeTabContent}
       <StorybookGuide open={guideOpen} onClose={closeGuide} onShowMe={onGuideShowMe} />
       {card.node}
     </div>
