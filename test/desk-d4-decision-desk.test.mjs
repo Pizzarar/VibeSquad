@@ -194,6 +194,7 @@ export const parseExploringLaneKey = () => null;
 export const resolveSelectedWork = () => null;
 export const spendSummary = () => null; export const hasRecordedSpend = () => false; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ShellV2PromiseTrack.mjs", `export const explorationStages = {}; export const liveLaneState = () => "Idle";`); // BoringAde reads the track's shared state rule
+stub("ShellV2BuildTimelineStrip.mjs", `export const blockedWorkNeeds = () => [];`); // BoringAde reads blocked work for Decide
 stub("WorkingSignal.mjs", `export const reportStationSchedulerFresh = () => {};`); // BoringAde reports scheduler freshness to the shared liveness gate
 stub("ContextChip.mjs", "export function ContextChip() { return null; }");
 stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");
