@@ -12,6 +12,7 @@ import {
   formatEtHour,
   formatEtTime,
   gapsToShow,
+  ideaInProject,
   HOUR_MS,
   NO_GUESS_LABEL,
   plainOwnerReason,
@@ -189,10 +190,7 @@ function ideaTitle(card: InboxCard): string {
   return firstLine.length > 56 ? `${firstLine.slice(0, 55).trimEnd()}…` : firstLine || "Untitled idea";
 }
 
-export const ideaInProject = (card: InboxCard, projectId?: string): boolean =>
-  !projectId || !card.teamId || card.teamId.toLowerCase() === projectId.toLowerCase();
-
-export function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
+function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
   const { timeline, rows: tMap, finishedRows, landedTodayRows, todayStartEtMs } = timing;
   const out: GanttRow[] = [];
   const seen = new Set<string>();

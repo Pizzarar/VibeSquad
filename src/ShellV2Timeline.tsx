@@ -8,10 +8,10 @@ import {
 import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
 import { FeatureTimelineView } from "./FeatureTimelineView";
-import { FeatureGantt, ideaInProject, type TimelineDecideTarget } from "./FeatureGantt";
+import { FeatureGantt, type TimelineDecideTarget } from "./FeatureGantt";
 import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
 import { workWaitsOnOwner } from "./timelineBoardLogic";
-import { buildFeatureTimelineTiming } from "./featureTimelineTiming";
+import { buildFeatureTimelineTiming, ideaInProject } from "./featureTimelineTiming";
 import { useInboxCards } from "./IdeaInbox";
 import { openDecideAt } from "./decideLink";
 import { useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";

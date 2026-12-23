@@ -173,6 +173,10 @@ export type TimelineGap = {
   refId?: string;
 };
 
+/** Whether an inbox idea belongs to this project; an idea with no project recorded counts. */
+export const ideaInProject = (card: { teamId?: string | null }, projectId?: string): boolean =>
+  !projectId || !card.teamId || sameStr(card.teamId, projectId);
+
 /** The gaps the page has room for: stopped features first, so unlinked preview reports never push them out. */
 export function gapsToShow(gaps: readonly TimelineGap[], max = 3): TimelineGap[] {
   const stopped = (g: TimelineGap) => g.kind === "errored-no-retry";
