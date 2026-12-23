@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { effectiveBindings, parseOverrides, serializeOverrides, type Bindings, type KeyOverrides } from "./keymap.ts";
 import { parseThemePref, parseVibePref, resolveTheme, type ThemePref, type VibePref } from "./theme.ts";
+import { announceSkin, applySkin } from "./skin.ts";
 import { etClock, etDate, etDateTime } from "./etTime.ts";
 
 // App-level preferences, per device. One typed registry (PREF_DEFS) drives the store, the Settings home,
@@ -614,7 +615,12 @@ export function applyPrefsToDom(): void {
   root.dataset.density = getPref("app.density");
   root.dataset.accent = getPref("app.accent");
   root.dataset.theme = resolveTheme(parseThemePref(getPref("app.theme")), systemPrefersDark());
-  root.dataset.vibe = parseVibePref(getPref("app.vibe"));
+  const vibe = parseVibePref(getPref("app.vibe"));
+  const vibeChanged = root.dataset.vibe !== vibe;
+  root.dataset.vibe = vibe;
+  // Psycho mode keeps the new look off, so a vibe change can switch it. Runs after data-vibe is set: readSkin reads it.
+  if (vibeChanged) announceSkin();
+  else applySkin();
   root.style.setProperty("--chat-font-size", `${getPref("chat.fontSize")}px`);
   root.style.setProperty("--mono", MONO_STACK[getPref("chat.monoFont")]);
   const w = getPref("chat.maxWidth");

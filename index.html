@@ -15,7 +15,10 @@
         var dark = !window.matchMedia || matchMedia("(prefers-color-scheme: dark)").matches;
         document.documentElement.dataset.theme = p === "dark" || p === "light" ? p : dark ? "dark" : "light";
         document.documentElement.dataset.vibe = v === "fun" ? "fun" : "boring";
-        try { if (localStorage.getItem("vs.skin") === "final-mock") document.documentElement.dataset.skin = "final-mock"; } catch (e) {}
+        // New look unless it was turned off, or Psycho mode is on (mirrors skin.ts readSkin; test/shell-v2-mock-skin-switch.test.mjs).
+        var s = null;
+        try { s = localStorage.getItem("vs.skin"); } catch (e) {}
+        if (s !== "off" && v !== "fun") document.documentElement.dataset.skin = "final-mock";
       })();
     </script>
     <title>VibeSquad</title>

@@ -1,7 +1,7 @@
 /* Final Mock Skin (docs/PLAN_FINAL_MOCK_1222.md, Block B0).
  *
  * All rules below (except @font-face) are strictly scoped under html[data-skin="final-mock"],
- * driven by localStorage["vs.skin"] = "final-mock". Off by default; when off, nothing changes.
+ * on by default; localStorage["vs.skin"] = "off" turns it off (skin.ts), and then nothing here applies.
  *
  * Shared classes for B1 (frame) and B2+ (stations):
  *   .mock-stars     Tiled pixel starfield background (--bg + stars PNG)

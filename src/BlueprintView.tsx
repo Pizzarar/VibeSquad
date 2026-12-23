@@ -12,33 +12,12 @@ import {
 } from "./blueprintRewire";
 import { DEMO } from "./demoFlag";
 import { ProjectTabs } from "./ProjectTabs";
-import { SKIN_EVENT, SKIN_VALUE } from "./shellV2Logic";
+import { useSkin } from "./useSkin";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import { useStorybookPresent } from "./StorybookView";
 import { vsListProjectMedia } from "./vsFiles";
 import type { TeamView } from "./teams";
 import "./blueprint.css";
-
-function isFinalMockActive(): boolean {
-  if (typeof document === "undefined") return false;
-  return document.documentElement?.dataset?.skin === SKIN_VALUE;
-}
-
-function useFinalMockSkin(): boolean {
-  const [on, setOn] = useState(isFinalMockActive);
-  useEffect(() => {
-    const sync = () => setOn(isFinalMockActive());
-    sync();
-    window.addEventListener(SKIN_EVENT, sync);
-    const observer = new MutationObserver(sync);
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
-    return () => {
-      window.removeEventListener(SKIN_EVENT, sync);
-      observer.disconnect();
-    };
-  }, []);
-  return on;
-}
 
 type PlacedBox = { node: BlueprintNode; x: number; y: number; width: number; height: number };
 
@@ -392,7 +371,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   onClose: () => void;
   targets: RewireTargets;
 }) {
-  const skinOn = useFinalMockSkin();
+  const skinOn = useSkin();
   const inMockFrame = useStationMockFrame();
   useStationFrameTitle(skinOn && inMockFrame ? "Blueprint: how the screens connect" : null);
   const storybookPresent = useStorybookPresent(projectId);

@@ -42,6 +42,7 @@ export {
   type AnswerNotice, type AnswerOwners, type AnswerSurfaceKind, type DraftState,
 } from "./decisionDrafts";
 import { isViewAsleep } from "./boringFolders";
+import { useSkin } from "./useSkin";
 import {
   applyActivePreset,
   applyAllPreset,
@@ -2491,11 +2492,6 @@ function OneDecideChatAskCard({
   );
 }
 
-const MOCK_SKIN_KEY = "vs.skin";
-const MOCK_SKIN_VALUE = "final-mock";
-const MOCK_SKIN_EVENT = "vs:skin-changed";
-
-
 type DecisionAttachment = { url: string; caption?: string; label?: string };
 function isSafeAttachmentUrl(raw: string): boolean {
   const s = raw.trim();
@@ -2541,35 +2537,6 @@ function getDecisionRationale(item: Pick<DecisionItem, "payload">): string | nul
   if (!p || typeof p !== "object") return null;
   const raw = typeof p.rationale === "string" ? p.rationale : typeof p.reason === "string" ? p.reason : "";
   return raw.trim() ? raw.trim() : null;
-}
-
-function readFinalMockSkin(): boolean {
-  if (typeof document !== "undefined" && document.documentElement?.dataset?.skin === MOCK_SKIN_VALUE) return true;
-  try {
-    return typeof localStorage !== "undefined" && localStorage.getItem(MOCK_SKIN_KEY) === MOCK_SKIN_VALUE;
-  } catch {
-    return false;
-  }
-}
-
-function useFinalMockSkin(): boolean {
-  const [on, setOn] = useState<boolean>(readFinalMockSkin);
-  useEffect(() => {
-    const sync = () => setOn(readFinalMockSkin());
-    sync();
-    window.addEventListener(MOCK_SKIN_EVENT, sync);
-    window.addEventListener("storage", sync);
-    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(sync) : null;
-    if (mo && document.documentElement) {
-      mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
-    }
-    return () => {
-      window.removeEventListener(MOCK_SKIN_EVENT, sync);
-      window.removeEventListener("storage", sync);
-      mo?.disconnect();
-    };
-  }, []);
-  return on;
 }
 
 function useMockTheme(): "dark" | "light" {
@@ -2692,7 +2659,7 @@ export function BoringDecisionDesk({
   const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const canAnswer = getDeviceRole() === "owner" && !getLocalReadOnly();
   const isOneDecide = !cardsOnly && !moreOnly && !embedded;
-  const mockSkin = useFinalMockSkin();
+  const mockSkin = useSkin();
   const useMockLayout = isOneDecide && mockSkin;
   const inMockFrame = useMockLayout && Boolean(mockFrame);
   const mockTheme = useMockTheme();

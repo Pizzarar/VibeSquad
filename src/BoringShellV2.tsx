@@ -22,13 +22,14 @@ import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import { AnswerNoticeDock } from "./BoringDecisionDesk";
 import {
-  applyPlain, applySkin, cockpitTrack, formatUsd, hasRecordedSpend, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, readSkin, revertConfirmText, revertLabel, revertNote,
-  revertProjectToClassic, revertState, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SHELL_EVENT, SKIN_EVENT, spendSummary, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
+  applyPlain, cockpitTrack, formatUsd, hasRecordedSpend, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
+  revertProjectToClassic, revertState, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SHELL_EVENT, spendSummary, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import { featureName } from "./featureTimelineLogic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
 import "./boringShellV2.css";
 import "./shellV2Weird.css";
+import { useSkin } from "./useSkin";
 import "./shellV2MockSkin.css";
 import { ChromeStrip, PlainToggle } from "./ShellV2Weird";
 import type { OpenSuccessor } from "./handoffDraft";
@@ -49,7 +50,7 @@ const subscribeShell = (notify: () => void) => {
 /** The new look has one layout, so it always uses Shell v2. The saved Classic choice is kept and applies again when the skin is off. */
 export function useShellMode(): [ShellMode, (mode: ShellMode) => void, boolean] {
   const saved = useSyncExternalStore(subscribeShell, readShell, () => "classic" as const);
-  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const skinOn = useSkin();
   return [skinOn ? "v2" : saved, writeShell, useShellV2Workspace()];
 }
 
@@ -66,29 +67,6 @@ export function usePlainAttribute() {
     };
   }, []);
 }
-
-/** Keeps html[data-skin] in step with vs.skin (this tab's writes and other tabs'). */
-export function useSkinAttribute() {
-  useEffect(() => {
-    const sync = () => applySkin();
-    sync();
-    window.addEventListener(SKIN_EVENT, sync);
-    window.addEventListener("storage", sync);
-    return () => {
-      window.removeEventListener(SKIN_EVENT, sync);
-      window.removeEventListener("storage", sync);
-    };
-  }, []);
-}
-
-const subscribeSkin = (notify: () => void) => {
-  window.addEventListener(SKIN_EVENT, notify);
-  window.addEventListener("storage", notify);
-  return () => {
-    window.removeEventListener(SKIN_EVENT, notify);
-    window.removeEventListener("storage", notify);
-  };
-};
 
 const readActivePaneTab = () => activeTabId(getPanes());
 const knownStationTabIds = new Set(stationTabs.map(item => item.id));
@@ -698,7 +676,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
+export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -739,6 +717,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   setSelected: (id: string | null) => void;
   onOpenLane: (projectId: string, laneId: string) => void;
   onClassic: () => void;
+  onOldLook: () => void;
   onCockpit?: () => void;
   /** Navigate → Project overview is on screen: an open station hides (stays mounted) so the overview shows. */
   overview?: boolean;
@@ -751,8 +730,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
     onOverview?: () => void;
   };
 }) {
-  useSkinAttribute();
-  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const skinOn = useSkin();
   const [projOpen, setProjOpen] = useState(false);
   const projRef = useRef<HTMLDivElement | null>(null);
   const projTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -932,6 +910,10 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
           onClick={() => { closeMoreRef.current?.(); cockpit.onOverview?.(); }}>
           <span>Project overview</span>
         </button>}
+        <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-old-look"
+          onClick={() => { closeMoreRef.current?.(); onOldLook(); }}>
+          <span>Use the old look</span>
+        </button>
         {cockpit && controllerFlip && <div className="shell-v2-mock-more-flip">{controllerFlip}</div>}
       </>
     ),

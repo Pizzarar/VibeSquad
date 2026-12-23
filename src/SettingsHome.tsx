@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
-  PLAIN_EVENT, readPlain, readShell, readSkin, revertConfirmText, revertLabel, revertNote, revertProjectToClassic,
-  revertState, SHELL_EVENT, SKIN_EVENT, writePlain, writeShell, writeSkin,
+  PLAIN_EVENT, readPlain, readShell, revertConfirmText, revertLabel, revertNote, revertProjectToClassic,
+  revertState, SHELL_EVENT, writePlain, writeShell,
 } from "./shellV2Logic";
+import { writeSkin } from "./skin";
+import { useSkinChoice } from "./useSkin";
 import { getCurrentSquadId } from "./currentSquad";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams } from "./teams";
 import { Modal } from "./TeamActions";
@@ -168,7 +170,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
             {n.id === "notifications" && <SoundTest />}
             {n.id === "app" && (
               <>
-                <FinalMockSkinToggle />
+                <LookToggle />
                 <ShellModeToggle />
                 <PlainModeToggle />
                 <RevertOneChatSetting />
@@ -423,31 +425,20 @@ function RestartRunnerButton() {
   );
 }
 
-function FinalMockSkinToggle() {
-  const on = useSyncExternalStore(
-    (notify) => {
-      window.addEventListener(SKIN_EVENT, notify);
-      window.addEventListener("storage", notify);
-      return () => {
-        window.removeEventListener(SKIN_EVENT, notify);
-        window.removeEventListener("storage", notify);
-      };
-    },
-    readSkin,
-    () => false,
-  );
+function LookToggle() {
+  const on = useSkinChoice();
   return (
     <div className="settings-row" data-setting-id="final-mock-skin">
       <div className="settings-row-text">
-        <div className="settings-row-label">Final mock skin (preview)</div>
-        <div className="muted small">Reversible pixel chrome and theme tokens behind vs.skin. Off by default.</div>
+        <div className="settings-row-label">Look</div>
+        <div className="muted small">Choose the new look or go back to the old one. You can switch at any time. Psycho mode keeps its own look.</div>
       </div>
-      <div className="settings-row-control" data-testid="settings-final-mock-skin-toggle" role="group" aria-label="Final mock skin" style={{ display: "flex", gap: 6 }}>
+      <div className="settings-row-control" data-testid="settings-final-mock-skin-toggle" role="group" aria-label="Look" style={{ display: "flex", gap: 6 }}>
         <button type="button" className={`btn small ${!on ? "on" : "ghost"}`} aria-pressed={!on} data-testid="settings-final-mock-skin-off" onClick={() => writeSkin(false)}>
-          Off
+          Old look
         </button>
         <button type="button" className={`btn small ${on ? "on" : "ghost"}`} aria-pressed={on} data-testid="settings-final-mock-skin-on" onClick={() => writeSkin(true)}>
-          On
+          New look
         </button>
       </div>
     </div>
