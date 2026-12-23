@@ -405,6 +405,7 @@ export function parseArgs(argv) {
     "limit", "nextAction",
   ]);
   const booleans = new Set([
+    "part",
     "protected", "allowDomainMismatch", "dualExperiential", "dualHighReversal",
     "sinceMe",
     "quiet",
@@ -470,7 +471,7 @@ export function parseArgs(argv) {
     const pref = flags._[0] === "pref";
     const review = ["evidence", "version", "judgment", "review-waiver"].includes(flags._[0]);
     if (pref && key === "force" && inline !== undefined) throw new Error("--force takes no value");
-    const commandValue = (proposal && PROPOSAL_FIELDS.has(key))
+    const commandValue = (proposal && (PROPOSAL_FIELDS.has(key) || key === "sha"))
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
       || (flags._[0] === "commitment" && commitmentFields.has(key))
       || (flags._[0] === "evidence" && key === "summary")
@@ -784,6 +785,8 @@ Usage:
   vs proposal choice <proposalId> --summary <text> --rationale <text> [--category <text>] --reversible <true|false> --within-budget <true|false> [--lane <lane>] [--team <team>] [--json]
   vs proposal compare <proposalId> [--id <cmpId>] [--label <label>] [--today <text>] [--proposed <text>] [--impact <text>] [--lane <lane>] [--team <team>] [--json]
   vs proposal assume <proposalId> [--id <asmId>] [--text <text>] [--status <unverified|verified|invalidated>] [--evidence <text>] [--lane <lane>] [--team <team>] [--json]
+  vs proposal landed <proposalId> --sha <merge-sha> [--part] [--lane <lane>] [--team <team>] [--json]   lead/Overlord/owner: stamp an authorized Promise landed (or part-landed); the merge must be on origin/master
+  vs proposal unland <proposalId> [--lane <lane>] [--team <team>] [--json]   clear the landing stamp (kept in the proposal's landingLog)
   vs proposal dissent <proposalId> [--id <disId>] [--position <text>] [--rationale <text>] [--status <open|addressed|overruled>] [--resolution <text>] [--lane <lane>] [--team <team>] [--json]
   vs provider list [<id>] | vs provider mode <id> <active|manual-only|off>   show or set routing modes for providers, pools and models
   vs provider reconcile <pool> <additional-usd>   record missing spend for this UTC month after all turns stop (owner only)
@@ -3433,11 +3436,33 @@ function proposalAuthStatus(result) {
   return lines.join("\n");
 }
 
+// idea-3479: the landing lead stamps an authorized Promise landed (or part-landed) with its merge commit on origin/master.
+async function commandProposalLanding(sub, id, extra, flags) {
+  if (extra.length) throw new Error(`vs proposal ${sub} got unexpected arguments`);
+  if (!id?.trim()) throw new Error(`vs proposal ${sub} needs a proposal id`);
+  const allowed = new Set(["_", "lane", "team", "teamList", "json", ...(sub === "landed" ? ["sha", "part"] : [])]);
+  for (const [key, value] of Object.entries(flags)) {
+    if (!allowed.has(key) && !(Array.isArray(value) && value.length === 0)) throw new Error(`--${key} is not supported by vs proposal ${sub}`);
+  }
+  if (sub === "landed" && !flags.sha?.trim()) throw new Error("usage: vs proposal landed <proposalId> --sha <merge-sha> [--part]");
+  const body = { action: sub === "landed" ? "land-promise" : "unland-promise", proposalId: id };
+  if (flags.lane !== undefined) body.lane = flags.lane;
+  if (flags.team !== undefined) body.team = flags.team;
+  if (sub === "landed") Object.assign(body, { sha: flags.sha.trim(), ...(flags.part && { part: true }) });
+  const result = await postToVsServer(createContext(), "/__vibesquad/proposals", body);
+  const l = result.landing;
+  process.stdout.write((flags.json ? JSON.stringify(result, null, 2)
+    : l ? `Stamped ${result.proposal.id} ${l.kind} at ${l.sha.slice(0, 12)} (revision ${l.revision})`
+      : `Cleared the landing stamp on ${result.proposal.id}`) + "\n");
+  return 0;
+}
+
 async function commandProposal(flags) {
   const [sub, id, ...extra] = flags._;
+  if (sub === "landed" || sub === "unland") return commandProposalLanding(sub, id, extra, flags);
   const write = Object.hasOwn(PROPOSAL_WRITES, sub) ? PROPOSAL_WRITES[sub] : null;
   if (!write && !["list", "show", "auth-status"].includes(sub)) {
-    throw new Error("usage: vs proposal list | show | auth-status | set | promise | choice | compare | assume | dissent (see vs --help)");
+    throw new Error("usage: vs proposal list | show | auth-status | set | promise | choice | compare | assume | dissent | landed | unland (see vs --help)");
   }
   if (extra.length || (sub === "list" && id !== undefined)) throw new Error(`vs proposal ${sub} got unexpected arguments`);
   if (!["list", "set", "auth-status"].includes(sub) && !id?.trim()) throw new Error(`vs proposal ${sub} needs a proposal id`);

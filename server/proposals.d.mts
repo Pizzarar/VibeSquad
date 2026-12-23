@@ -85,6 +85,13 @@ export interface ChoiceRecord {
   createdAt: string;
 }
 
+export const LANDING_KINDS: readonly ["landed", "part-landed"];
+export type LandingKind = (typeof LANDING_KINDS)[number];
+export interface ProposalLanding { kind: LandingKind; sha: string; revision: number; landedAt: string; landedBy: ProposalActor }
+export interface ProposalLandingLogEntry {
+  action: "land" | "unland"; kind: LandingKind; sha: string; revision: number; at: string; by: ProposalActor;
+}
+
 export interface ProposalRecord {
   targetSha?: string;
   corrections?: Array<{ type: "correction"; revision: number; ts: string; text: string }>;
@@ -93,6 +100,8 @@ export interface ProposalRecord {
   promise?: ProposalPromise;
   choices: ChoiceRecord[];
   buildAuthorization?: BuildAuthorization;
+  landing?: ProposalLanding;
+  landingLog?: ProposalLandingLogEntry[];
   id: string;
   title: string;
   summary: string;
@@ -212,3 +221,15 @@ export function draftWavePromise(
       spendingLimit: SpendingLimit; deadlineAt?: string } },
   actor: ProposalActor, rootDir?: string, baseDir?: string,
 ): { proposal: ProposalRecord; created: boolean };
+
+export function shaOnOriginMaster(repoDir: string, sha: string): string | null;
+export function landProposal(
+  teamId: string, laneId: string, input: { proposalId: string; sha: string; part?: boolean },
+  actor: ProposalActor, rootDir?: string, baseDir?: string,
+  opts?: { verifyShaFn?: (repoDir: string, sha: string) => string | null },
+): { proposal: ProposalRecord; landing: ProposalLanding; doc: LaneProposals };
+export function unlandProposal(
+  teamId: string, laneId: string, input: { proposalId: string },
+  actor: ProposalActor, rootDir?: string, baseDir?: string,
+): { proposal: ProposalRecord; landing: null; doc: LaneProposals };
+export function currentLanding(proposal?: ProposalRecord | null): ProposalLanding | null;

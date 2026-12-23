@@ -10,7 +10,7 @@ import { requiresSeparateAuthority, checkStudioSpawnGate, reconcileSlots, valida
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { assertAuthorizedPromise, isTargetSha, readLaneProposals } from "./proposals.mjs";
+import { assertAuthorizedPromise, currentLanding, isTargetSha, readLaneProposals } from "./proposals.mjs";
 import { readOpenUnitsSync, nextUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { updateJsonFile, withFileLock } from "./file-lock.mjs";
@@ -255,6 +255,13 @@ function resolveScoped(cfg, opts) {
   return out;
 }
 
+function promiseState(workIds, landing) {
+  const stamp = landing ? { landing: landing.kind, landedSha: landing.sha, landedAt: landing.landedAt } : {};
+  if (landing?.kind === "landed") return { state: "landed", ...stamp };
+  if (workIds.length) return { state: "in-progress", ...stamp };
+  return { state: landing ? "part-landed" : "awaiting-start", ...stamp };
+}
+
 // Authorized Promises (assertAuthorizedPromise against the lane's real store; stale/revoked excluded). Creates no work rows.
 function listPromises(cfg, work, opts) {
   const out = [];
@@ -281,7 +288,9 @@ function listPromises(cfg, work, opts) {
           revision, authorizedAt: p.buildAuthorization?.authorizedAt ?? null,
           kind: r.kind ?? p.promise.kind ?? null, spendingLimit: r.spendingLimit ?? p.promise.spendingLimit ?? null,
           deadlineAt: r.deadlineAt ?? p.promise.deadlineAt ?? null,
-          state: workIds.length ? "in-progress" : "awaiting-start", workIds,
+          // idea-3479: an explicit lead stamp on this authorized revision. "landed" wins over live rows (the lead said done);
+          // live work under "part-landed" stays in-progress and carries the landing fields.
+          ...promiseState(workIds, currentLanding(p)), workIds,
         });
       }
     } catch { /* unreadable lane store: no entry */ }
