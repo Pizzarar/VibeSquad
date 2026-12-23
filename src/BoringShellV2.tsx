@@ -734,6 +734,8 @@ export function BoringShellV2({ project, onNeedsProject, projectViews, projectFo
     navigation: ReactNode;
     exposure: ReactNode;
     onOverview?: () => void;
+    /** Navigate → Project overview content shown inside the cockpit grid so the rail and station stay mounted (idea-3567). */
+    overview?: ReactNode;
   };
 }) {
   const skinOn = useSkin();
@@ -1015,23 +1017,26 @@ export function BoringShellV2({ project, onNeedsProject, projectViews, projectFo
     && !!activeRoute.featureKey
     && !(stationSelectionState[0] && stationSelectionState[0].routeId === activeRouteId);
   if (cockpit && project) return <><ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} mockBar={mockBar} renderCockpit={(tabs, station, stationId) => <>
+    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} mockBar={mockBar} renderCockpit={(tabs, station, stationId, stationHidden) => <>
     {attention.observers}
     {skinOn ? tabs : frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} right={right}
         station={featureRouteActive && activeRoute?.featureKey
-          ? <MockWindowFrame
-              title={`Feature${project.name ? `: ${project.name}` : ""}`}
-              testId="feature-detail-frame"
-              className="fd-mock-frame"
-            >
-              <FeatureDetailView project={project.id} projectName={project.name} featureKey={activeRoute.featureKey}
-                onBack={() => openAgent("station:timeline")} onOpenTry={() => openAgent("station:try")} onOpenAgent={id => openAgent(id)} />
-            </MockWindowFrame>
+          ? <div className="shell-v2-feature-host" hidden={stationHidden || undefined}>
+              <MockWindowFrame
+                title={`Feature${project.name ? `: ${project.name}` : ""}`}
+                testId="feature-detail-frame"
+                className="fd-mock-frame"
+              >
+                <FeatureDetailView project={project.id} projectName={project.name} featureKey={activeRoute.featureKey}
+                  onBack={() => openAgent("station:timeline")} onOpenTry={() => openAgent("station:try")} onOpenAgent={id => openAgent(id)} />
+              </MockWindowFrame>
+            </div>
           : station}
         stationId={featureRouteActive ? "feature" : stationId}
+        stationHidden={stationHidden} overview={cockpit.overview}
         rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}
         status={feed.status} error={feed.error} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
         onRefresh={() => { pending.refresh(); feed.refresh(); }}

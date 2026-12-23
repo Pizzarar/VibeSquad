@@ -110,7 +110,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   directionRequested: boolean;
   onDirectionOpened: () => void;
   openAttention: (row: NeedsYouRow) => void;
-  renderCockpit?: (controls: ReactNode, station: ReactNode, stationId: string) => ReactNode;
+  renderCockpit?: (controls: ReactNode, station: ReactNode, stationId: string, stationHidden: boolean) => ReactNode;
   selectionState?: [{ id: string; routeId: string | null } | undefined, (next: { id: string; routeId: string | null } | undefined) => void];
   hiddenByDecideState?: [boolean | undefined, (next: boolean) => void];
   /** Navigate → Project overview is on screen: the station panel stays mounted but hidden until a station button is pressed. */
@@ -284,7 +284,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const [overviewStation, setOverviewStation] = useState(false);
   if (!overview && overviewStation) setOverviewStation(false);
   const hiddenByOverview = !!overview && !overviewStation;
-  const panelHidden = open && (hiddenByDecide || hiddenByOverview) && !cockpit;
+  const panelHidden = open && (hiddenByOverview || (!cockpit && hiddenByDecide));
 
   // Final mock, wide spacing: with room for it, More reads the name of the open station that lives in it.
   const moreStationLabel = isMock && !panelHidden ? moreTabs.find(item => item.id === activeTabIdForUi)?.label : undefined;
@@ -722,7 +722,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     screenId={tab.id === route?.kind ? route?.screenId : undefined}
     artifactId={tab.id === route?.kind ? route?.artifactId : undefined} />) : null;
 
-  return renderCockpit ? renderCockpit(stripContent, panel, tab.id) : <>
+  return renderCockpit ? renderCockpit(stripContent, panel, tab.id, panelHidden) : <>
     {stripContent}
     {panel && host?.isConnected && createPortal(panel, host)}
   </>;
