@@ -360,6 +360,34 @@ test("idea-1059: `vs worktree sweep` prints progress on stderr (stdout stays JSO
     assert.ok(existsSync(wt), "dry run removes nothing");
   }));
 
+test("idea-3484 L1: `vs worktree sweep --keeps [--json]` lists kept unmerged/dirty trees, removes nothing; usage names it", () =>
+  withTmp((root) => {
+    const repo = join(root, "repo");
+    const sanct = join(root, "sanct");
+    const home = join(root, "home");
+    mkdirSync(join(home, "runner", "agents"), { recursive: true });
+    initRepo(repo);
+    const merged = addWorktree(repo, sanct, "unit-m");
+    commitFile(merged, "m.txt", "m\n");
+    git(["merge", "-q", "--no-ff", "-m", "Merge branch 'unit-m'", "unit-m"], repo);
+    const unmerged = addWorktree(repo, sanct, "unit-u");
+    commitFile(unmerged, "u.txt", "u\n");
+    const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: sanct, VIBESQUAD_HOME: home, VIBESQUAD_AGENT_ID: "", VIBESQUAD_AGENT_TOKEN: "" };
+    const run = (extra) => spawnSync(process.execPath, [CLI, "worktree", "sweep", "--here", "--quiet", ...extra], { cwd: repo, env, encoding: "utf8", timeout: 60_000 });
+    const json = run(["--keeps", "--json"]);
+    assert.equal(json.status, 0, json.stderr);
+    const rep = JSON.parse(json.stdout);
+    assert.equal(rep.total, 1, json.stdout);
+    assert.deepEqual(rep.lanes.map((l) => [l.lane, l.items.map((i) => [i.branch, i.reason, i.ahead])]), [["?", [["unit-u", "unmerged", 1]]]]);
+    const text = run(["--keeps"]);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /^# Land or drop: 1 kept worktree\(s\)/m);
+    assert.match(text.stdout, /^\| unit-u \| unmerged \| 1 \|/m);
+    assert.ok(existsSync(merged) && existsSync(unmerged), "--keeps is read-only");
+    const help = spawnSync(process.execPath, [CLI, "--help"], { env, encoding: "utf8", timeout: 30_000 });
+    assert.match(help.stdout + help.stderr, /worktree create .*\| sweep \[--apply\] \[--here\] \[--keeps \[--json\]\] \|/);
+  }));
+
 test("Review-Gemini 1043 r1 #1: sweep git reads take no optional lock (status never rewrites the index; step calls run with GIT_OPTIONAL_LOCKS=0)", () =>
   withTmp((root) => {
     const repo = join(root, "repo");
