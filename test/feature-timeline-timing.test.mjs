@@ -627,8 +627,8 @@ test("history: exact matching, startedAt/endedAt rules, distinct ET finishedToda
   assert.equal(res4.samplesByKind.deliver.medianMs, null);
   assert.equal(res4.rows["work:w-no-fuzzy"].estimate.bucket, null);
   assert.equal(res4.rows["work:w-no-fuzzy"].estimate.label, NO_GUESS_LABEL);
-  // finishedToday: 4 units share feature "Past feature A" (1) + "bad-eq" (1) + "bad-rev" (1) = 3; bad-old & bad-future excluded.
-  assert.equal(res4.finishedToday, 3);
+  // finishedToday: distinct recorded completions landed today in ET: 4 hist-* units + bad-eq + bad-rev = 6 (never collapsed by title).
+  assert.equal(res4.finishedToday, 6);
 
   // 5 valid samples + exact matches (all-landed, partial-landed, unit-id, non-fuzzy).
   const res5 = buildFeatureTimelineTiming({
@@ -662,8 +662,8 @@ test("history: exact matching, startedAt/endedAt rules, distinct ET finishedToda
   assert.equal(res5.rows["work:w-partial"].startedAt, null);
   assert.equal(res5.rows["work:w-partial"].endedAt, null);
 
-  // Exact unit id match fills missing startedAt, never sets endedAt on an active row.
-  assert.equal(res5.rows["work:w-by-id"].startedAt, now - 90 * MIN);
+  // Active row with only a prior landed history unit and no attempt/revision link keeps startedAt unknown (H6).
+  assert.equal(res5.rows["work:w-by-id"].startedAt, null);
   assert.equal(res5.rows["work:w-by-id"].endedAt, null);
 
   // Fuzzy feature title must not match "Timeline".
@@ -673,8 +673,8 @@ test("history: exact matching, startedAt/endedAt rules, distinct ET finishedToda
   assert.equal(res5.rows["work:w-no-fuzzy"].estimate.bucket, "under an hour");
   assert.equal(res5.rows["work:w-no-fuzzy"].estimate.label, "under an hour");
 
-  // finishedToday: distinct features landed today in ET: Auth, Search, w-by-id (no feature -> itself), Timeline view = 4.
-  assert.equal(res5.finishedToday, 4);
+  // finishedToday: distinct recorded landings today in ET: auth-1, auth-2, search-1, w-by-id, tl-fuzzy = 5 (never collapsed by title).
+  assert.equal(res5.finishedToday, 5);
 });
 
 test("H3: older landing with same title never ends a running row or completes an active dependency", () => {
@@ -954,4 +954,238 @@ test("schedulerStatus passes through recorded promise dependencies and laneNext 
   assert.deepEqual(st.promises[0].dependencies, ["p0"]);
   assert.deepEqual(st.laneNext["site/art"].find(u => u.id === "u1")?.dependsOn, ["u0"]);
   assert.equal("dependsOn" in st.laneNext["site/art"].find(u => u.id === "u2"), false);
+});
+
+test("H4: single landing across work, promise, and history counts once; distinct unit ids and SHAs sharing a title count separately", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 15, 0, 0);
+  const fullSha = "abc123def4567890abc123def4567890abc123de";
+  const shortSha = "abc123d";
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      promises: [
+        {
+          project: P,
+          lane: "core",
+          proposalId: "p-ship",
+          title: "Unified feature",
+          kind: "deliver",
+          state: "landed",
+          landedSha: fullSha,
+          landedAt: iso(now - 30 * MIN),
+          workIds: [],
+        },
+      ],
+      work: [
+        work("w-ship", "core", "done", {
+          kind: "deliver",
+          nextAction: "Unified feature",
+          dispatch: { attempts: [{ ts: iso(now - 90 * MIN) }] },
+          publish: { state: "published", sha: fullSha, finishedAt: iso(now - 30 * MIN) },
+        }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{ lane: laneDef("core"), members: [] }])],
+    now,
+    history: {
+      generatedAt: now,
+      units: [
+        // Same landing (exact full SHA) -> deduplicated into work:w-ship.
+        { unit: "hist-exact-sha", feature: "Unified feature", kind: "deliver", writerStartAt: now - 90 * MIN, lastEventAt: now - 30 * MIN, landedAt: now - 30 * MIN, landedSha: fullSha },
+        // Same landing (short SHA matching full SHA) -> deduplicated into work:w-ship.
+        { unit: "hist-same-sha", feature: "Unified feature", kind: "deliver", writerStartAt: now - 90 * MIN, lastEventAt: now - 30 * MIN, landedAt: now - 30 * MIN, landedSha: shortSha },
+        // Two distinct landings with different unit ids and SHAs sharing title "Same Title" -> count BOTH.
+        { unit: "hist-dup-title-1", feature: "Same Title", kind: "deliver", writerStartAt: now - 4 * HOUR_MS, lastEventAt: now - 3 * HOUR_MS, landedAt: now - 3 * HOUR_MS, landedSha: "1111111aaaaaaa" },
+        { unit: "hist-dup-title-2", feature: "Same Title", kind: "deliver", writerStartAt: now - 3 * HOUR_MS, lastEventAt: now - 2 * HOUR_MS, landedAt: now - 2 * HOUR_MS, landedSha: "2222222bbbbbbb" },
+      ],
+    },
+  });
+
+  // 1 unified landing (work+promise+history) + 2 distinct same-title history landings = 3.
+  assert.equal(res.finishedToday, 3);
+  assert.equal(res.samplesByKind.deliver.count, 3);
+  assert.equal(res.finishedRows.length, 1);
+  assert.equal(res.finishedRows[0].key, "work:w-ship");
+  assert.equal(res.timeline.counts.done, 1);
+});
+
+test("H5: promise dependencies and aliases are carried onto its scheduler work row (and grouped rows)", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 15, 0, 0);
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      promises: [
+        {
+          project: P,
+          lane: "core",
+          proposalId: "p-blocker",
+          title: "Blocker feature",
+          revision: 1,
+          kind: "deliver",
+          state: "in-progress",
+          workIds: ["w-blocker"],
+        },
+        {
+          project: P,
+          lane: "core",
+          proposalId: "p-dep",
+          title: "Dependent feature",
+          revision: 1,
+          kind: "deliver",
+          state: "in-progress",
+          dependencies: ["p-blocker"],
+          workIds: ["w-dep-1", "w-dep-2"],
+        },
+        {
+          project: P,
+          lane: "core",
+          proposalId: "p-after",
+          title: "After dependent",
+          revision: 1,
+          kind: "deliver",
+          state: "awaiting-start",
+          dependsOn: ["proposal:p-dep"],
+          workIds: [],
+        },
+      ],
+      work: [
+        work("w-blocker", "core", "active", {
+          nextAction: "Blocker feature",
+          dispatch: { attempts: [{ agentId: "a-b", ts: iso(now - 30 * MIN) }] },
+        }),
+        work("w-dep-1", "core", "active", {
+          nextAction: "Dependent part 1",
+          promiseRef: "proposal:p-dep",
+          authRevision: 1,
+          dependencies: [],
+          dispatch: { attempts: [{ agentId: "a-d1", ts: iso(now - 20 * MIN) }] },
+        }),
+        work("w-dep-2", "core", "active", {
+          nextAction: "Dependent part 2",
+          promiseRef: "proposal:p-dep",
+          authRevision: 1,
+          dependencies: ["w-blocker"],
+          dispatch: { attempts: [{ agentId: "a-d2", ts: iso(now - 10 * MIN) }] },
+        }),
+        // Stopped refusal must NOT steal alias p-blocker.
+        work("w-blocker-refused", "core", "parked", {
+          promiseRef: "proposal:p-blocker",
+          nextAction: "Old refusal",
+          parkedAt: iso(now - 40 * MIN),
+          retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: iso(now - 40 * MIN) },
+        }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{
+      lane: laneDef("core"),
+      members: [
+        member(agent("a-b")),
+        member(agent("a-d1")),
+        member(agent("a-d2")),
+      ],
+    }])],
+    now,
+  });
+
+  const depRow = res.rows["work:w-dep-1"];
+  assert.ok(depRow, "grouped work row exists");
+  assert.deepEqual(depRow.dependsOn, ["work:w-blocker"]);
+  assert.deepEqual(res.rows["work:w-blocker"].holdsUp, ["work:w-dep-1"]);
+  assert.deepEqual(res.rows["work:promise:p-after"].dependsOn, ["work:w-dep-1"]);
+  assert.deepEqual(depRow.holdsUp, ["work:promise:p-after"]);
+  assert.equal(depRow.kind, "deliver");
+});
+
+test("H6: running writer in a reused worktree never inherits start time from prior landing or before agent creation", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 16, 0, 0);
+  const createdAt = now - 10 * MIN;
+  const priorStart = now - 100 * MIN;
+  const priorLanded = now - 50 * MIN;
+
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      work: [
+        work("w-current", "core", "active", {
+          kind: "deliver",
+          nextAction: "New task in reused wt",
+          dispatch: { attempts: [{ agentId: "a-new" }] },
+        }),
+        work("w-explicit-ok", "core", "active", {
+          kind: "deliver",
+          nextAction: "Explicit linked task",
+          dispatch: { attempts: [{ agentId: "a-ok" }] },
+        }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{
+      lane: laneDef("core"),
+      members: [
+        member(agent("a-new", {
+          cwd: "/home/u/.vibesquad/worktrees/site/reused-wt",
+          createdAt: iso(createdAt),
+          labels: { profile: "Implement", unit: "reused-wt" },
+        })),
+        member(agent("a-ok", {
+          cwd: "/home/u/.vibesquad/worktrees/site/ok-wt",
+          createdAt: iso(createdAt),
+          labels: { profile: "Implement", unit: "ok-wt" },
+        })),
+      ],
+    }])],
+    now,
+    history: {
+      generatedAt: now,
+      units: [
+        // Prior landing in the same reused worktree folder -> MUST NOT leak start time.
+        {
+          unit: "reused-wt",
+          feature: "Prior landing",
+          kind: "deliver",
+          writerStartAt: priorStart,
+          lastEventAt: priorLanded,
+          landedAt: priorLanded,
+          landedSha: "prior-sha-1",
+        },
+        // Unlanded history entry with only worktree name, no attempt/agent/workId link -> MUST NOT leak start time.
+        {
+          unit: "reused-wt",
+          feature: "Unlinked unlanded",
+          kind: "deliver",
+          writerStartAt: priorStart,
+          lastEventAt: now - 5 * MIN,
+          landedAt: null,
+          landedSha: null,
+        },
+        // Explicit agentId link with start before agent.createdAt -> MUST NOT leak start time.
+        {
+          unit: "reused-wt",
+          agentId: "a-new",
+          feature: "Too early",
+          kind: "deliver",
+          writerStartAt: priorStart,
+          lastEventAt: now - 5 * MIN,
+          landedAt: null,
+          landedSha: null,
+        },
+        // Explicit agentId link, unlanded, start >= agent.createdAt -> valid.
+        {
+          unit: "ok-wt",
+          agentId: "a-ok",
+          feature: "Explicit linked task",
+          kind: "deliver",
+          writerStartAt: now - 8 * MIN,
+          lastEventAt: now - 2 * MIN,
+          landedAt: null,
+          landedSha: null,
+        },
+      ],
+    },
+  });
+
+  assert.equal(res.rows["work:w-current"].startedAt, null, "reused worktree writer must keep startedAt unknown");
+  assert.equal(res.rows["work:w-explicit-ok"].startedAt, now - 8 * MIN, "explicitly linked unlanded attempt fills startedAt");
 });

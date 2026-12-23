@@ -428,3 +428,247 @@ test("H1: reviewer with explicit vs.promise-ref stays on its own promise despite
   assert.ok(rowOwnB, "reviewer stays on promise:p-own");
   assert.deepEqual(rowOwnB.agentIds, ["r-own"]);
 });
+
+test("H2: two scheduler rows plus hand-started worker on same promise+revision give one moving row; distinct revisions stay separate", () => {
+  const s = status({
+    promises: [promise("p-grp", "Grouped promise", { state: "in-progress", revision: 2, workIds: ["wrk_1", "wrk_2"] })],
+    work: [
+      {
+        workId: "wrk_1",
+        project: P,
+        lane: "ui",
+        state: "active",
+        promiseRef: "proposal:p-grp",
+        authRevision: 2,
+        nextAction: "Part one",
+        dispatch: { attempts: [{ agentId: "w-s1" }] },
+      },
+      {
+        workId: "wrk_2",
+        project: P,
+        lane: "ui",
+        state: "active",
+        promiseRef: "proposal:p-grp",
+        authRevision: 2,
+        nextAction: "Part two",
+        dispatch: { attempts: [{ agentId: "w-s2" }] },
+      },
+    ],
+  });
+  const v = view([
+    {
+      lane: L("ui"),
+      members: [
+        member(agent("w-s1", { labels: { profile: "Implement", "vs.promise-ref": "proposal:p-grp" } })),
+        member(agent("w-s2", { labels: { profile: "Implement", "vs.promise-ref": "proposal:p-grp" } })),
+        member(agent("w-hand", { labels: { profile: "Implement", "vs.promise-ref": "proposal:p-grp" } })),
+      ],
+    },
+  ]);
+
+  const tl = run(s, [v]);
+  assert.equal(tl.shown.length, 1, `expected 1 grouped moving row, got ${tl.shown.map(r => r.key).join(", ")}`);
+  assert.deepEqual([...tl.shown[0].agentIds].sort(), ["w-hand", "w-s1", "w-s2"]);
+  assert.deepEqual([...(tl.shown[0].workIds ?? [])].sort(), ["wrk_1", "wrk_2"]);
+  assert.equal(tl.counts.now, 1);
+  assert.equal(tl.approved.length, 0);
+
+  // Opposite revision case: rev-1 work row must stay separate from rev-2 work row and rev-2 hand-started worker.
+  const sRev = status({
+    promises: [promise("p-grp", "Grouped promise", { state: "in-progress", revision: 2, workIds: ["wrk_2"] })],
+    work: [
+      {
+        workId: "wrk_old_r1",
+        project: P,
+        lane: "ui",
+        state: "active",
+        promiseRef: "proposal:p-grp",
+        authRevision: 1,
+        nextAction: "Old rev 1",
+        dispatch: { attempts: [{ agentId: "w-r1" }] },
+      },
+      {
+        workId: "wrk_2",
+        project: P,
+        lane: "ui",
+        state: "active",
+        promiseRef: "proposal:p-grp",
+        authRevision: 2,
+        nextAction: "New rev 2",
+        dispatch: { attempts: [{ agentId: "w-r2" }] },
+      },
+    ],
+  });
+  const vRev = view([
+    {
+      lane: L("ui"),
+      members: [
+        member(agent("w-r1", { labels: { profile: "Implement" } })),
+        member(agent("w-r2", { labels: { profile: "Implement" } })),
+        member(agent("w-hand", { labels: { profile: "Implement", "vs.promise-ref": "proposal:p-grp" } })),
+      ],
+    },
+  ]);
+  const tlRev = run(sRev, [vRev]);
+  assert.equal(tlRev.shown.length, 2, `expected 2 rows split by revision, got ${tlRev.shown.map(r => r.key).join(", ")}`);
+  const rowR1 = tlRev.shown.find(r => r.key === "work:wrk_old_r1");
+  const rowR2 = tlRev.shown.find(r => r.key === "work:wrk_2");
+  assert.ok(rowR1 && rowR2);
+  assert.deepEqual(rowR1.agentIds, ["w-r1"]);
+  assert.deepEqual([...rowR2.agentIds].sort(), ["w-hand", "w-r2"]);
+});
+
+test("H2: distinct approved promises and coming items sharing a title with an active row or each other stay visible", () => {
+  const s = status({
+    promises: [
+      promise("p-approved-1", "Shared title", { lane: "ui", state: "awaiting-start", workIds: [] }),
+      promise("p-approved-2", "Shared title", { lane: "ui", state: "awaiting-start", workIds: [] }),
+    ],
+    work: [
+      {
+        workId: "wrk_active",
+        project: P,
+        lane: "ui",
+        state: "active",
+        nextAction: "Shared title",
+        dispatch: { attempts: [{ agentId: "w-run" }] },
+      },
+      {
+        workId: "wrk_q1",
+        project: P,
+        lane: "ui",
+        state: "queued",
+        nextAction: "Shared queued",
+      },
+      {
+        workId: "wrk_q2",
+        project: P,
+        lane: "ui",
+        state: "queued",
+        nextAction: "Shared queued",
+      },
+    ],
+  });
+  const v = view([
+    {
+      lane: L("ui"),
+      members: [member(agent("w-run", { labels: { profile: "Implement" } }))],
+    },
+  ]);
+
+  const tl = run(s, [v]);
+  assert.equal(tl.shown.length, 1);
+  assert.equal(tl.approved.length, 2, `expected both distinct approved promises, got ${tl.approved.map(r => r.key).join(", ")}`);
+  assert.deepEqual(tl.approved.map(r => r.key).sort(), ["work:promise:p-approved-1", "work:promise:p-approved-2"]);
+  assert.equal(tl.coming.length, 2, `expected both distinct queued work rows, got ${tl.coming.map(r => r.key).join(", ")}`);
+  assert.equal(tl.counts.coming, 2);
+});
+
+test("H3: refusal with no recorded revision stays visible when running work predates refusal or supersession lacks newer revision", () => {
+  const tAuthBefore = "2026-12-23T01:00:00Z";
+  const tRefused = "2026-12-23T02:00:00Z";
+  const tAuthAfter = "2026-12-23T03:00:00Z";
+
+  // Case 1: running work has authRevision 1 authorized BEFORE the refusal; refusal has no recorded revision.
+  const sBefore = status({
+    promises: [
+      promise("p-old-auth", "Old auth promise", { state: "in-progress", revision: 1, authorizedAt: tAuthBefore, workIds: ["wrk_run_1"] }),
+    ],
+    work: [
+      {
+        workId: "wrk_run_1",
+        project: P,
+        lane: "ui",
+        state: "active",
+        promiseRef: "proposal:p-old-auth",
+        authRevision: 1,
+        nextAction: "Running rev 1",
+        dispatch: { attempts: [{ agentId: "w1", ts: tAuthBefore }] },
+      },
+      {
+        workId: "wrk_refused_norev",
+        project: P,
+        lane: "ui",
+        state: "parked",
+        promiseRef: "proposal:p-old-auth",
+        nextAction: "Refused no rev",
+        parkedAt: tRefused,
+        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: tRefused },
+      },
+      {
+        workId: "wrk_refused_sup_same_rev",
+        project: P,
+        lane: "ui",
+        state: "parked",
+        promiseRef: "proposal:p-old-auth",
+        nextAction: "Refused with supersession same rev",
+        supersession: { type: "supersession", revision: 1, ts: tRefused },
+        parkedAt: tRefused,
+        retired: { outcome: "needs-owner", reason: "PROMISE_STALE", ts: tRefused },
+      },
+    ],
+  });
+  const vBefore = view([{ lane: L("ui"), members: [member(agent("w1", { labels: { profile: "Implement" } }))] }]);
+  const tlBefore = run(sBefore, [vBefore]);
+  assert.ok(tlBefore.quiet.some(r => r.key === "work:wrk_refused_norev"), "refusal with no rev must remain visible when running auth predates refusal");
+  assert.ok(tlBefore.quiet.some(r => r.key === "work:wrk_refused_sup_same_rev"), "supersession at same rev as running row must remain visible");
+
+  // Case 2: authorization strictly AFTER the refusal (and matching running work) suppresses the no-rev refusal.
+  const sAfter = status({
+    promises: [
+      promise("p-new-auth", "New auth promise", { state: "in-progress", revision: 2, authorizedAt: tAuthAfter, workIds: ["wrk_run_2"] }),
+    ],
+    work: [
+      {
+        workId: "wrk_run_2",
+        project: P,
+        lane: "ui",
+        state: "active",
+        promiseRef: "proposal:p-new-auth",
+        authRevision: 2,
+        nextAction: "Running rev 2",
+        dispatch: { attempts: [{ agentId: "w2", ts: tAuthAfter }] },
+      },
+      {
+        workId: "wrk_refused_old",
+        project: P,
+        lane: "ui",
+        state: "parked",
+        promiseRef: "proposal:p-new-auth",
+        nextAction: "Refused before re-auth",
+        parkedAt: tRefused,
+        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: tRefused },
+      },
+    ],
+  });
+  const vAfter = view([{ lane: L("ui"), members: [member(agent("w2", { labels: { profile: "Implement" } }))] }]);
+  const tlAfter = run(sAfter, [vAfter]);
+  assert.equal(tlAfter.quiet.some(r => r.key === "work:wrk_refused_old"), false, "newer authorization after refusal suppresses old no-rev refusal");
+
+  // Case 3: explicit supersededBy pointing to a running work row suppresses refusal even with no revision.
+  const sExplicit = status({
+    work: [
+      {
+        workId: "wrk_run_succ",
+        project: P,
+        lane: "ui",
+        state: "active",
+        nextAction: "Explicit successor",
+        dispatch: { attempts: [{ agentId: "w3", ts: tAuthBefore }] },
+      },
+      {
+        workId: "wrk_refused_supby",
+        project: P,
+        lane: "ui",
+        state: "parked",
+        supersededBy: "wrk_run_succ",
+        nextAction: "Explicitly superseded",
+        parkedAt: tRefused,
+        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: tRefused },
+      },
+    ],
+  });
+  const vExplicit = view([{ lane: L("ui"), members: [member(agent("w3", { labels: { profile: "Implement" } }))] }]);
+  const tlExplicit = run(sExplicit, [vExplicit]);
+  assert.equal(tlExplicit.quiet.some(r => r.key === "work:wrk_refused_supby"), false, "explicit supersededBy running work suppresses refusal");
+});

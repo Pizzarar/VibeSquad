@@ -223,7 +223,7 @@ test("coming: promise, work, proposal, laneNext; recorded order within; duplicat
   });
   const t = run(s, [v], pend);
   assert.deepEqual(t.coming.map(c => [c.source, c.name]), [
-    ["promise", "Promise one"], ["promise", "Promise two"], ["work", "Queued thing"], ["work", "Second queued"], ["proposal", "Prop one"], ["laneNext", "Next one"], ["laneNext", "Next three"],
+    ["promise", "Promise one"], ["promise", "Promise two"], ["work", "Queued thing"], ["work", "Second queued"], ["proposal", "Prop one"], ["laneNext", "Next one"], ["laneNext", "Queued thing"], ["laneNext", "Next three"],
   ]);
   assert.equal(t.counts.coming, t.coming.length);
   assert.equal(t.coming.find(c => c.source === "proposal").awaitingOwnerOk, true);
