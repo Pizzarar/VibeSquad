@@ -3,6 +3,8 @@
 // Never invents starts, ETAs, providers, dependencies, gaps, or counts.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
+  endOfThisWeekEtMs,
+  endOfTonightEtMs,
   etParts,
   formatAgoShort,
   formatDurationShort,
@@ -33,17 +35,20 @@ const PAST_SPAN_HOURS = GANTT_NOW_PCT / GANTT_HOUR_PCT;
 const STUB_WIDTH_PCT = 6;
 const MAX_MASCOTS = 3;
 
-const BUCKET_END_PCT: Record<"under an hour" | "tonight" | "this week", number> = {
-  "under an hour": 60,
-  "tonight": 74,
-  "this week": 88,
-};
-
-const BUCKET_START_PCT: Record<"under an hour" | "tonight" | "this week", number> = {
-  "under an hour": 46,
-  "tonight": 60,
-  "this week": 74,
-};
+/** Chart columns right of Now: Next hour 46-60, Tonight 60-74, This week 74-88. A real estimate lands inside its column. */
+export function futurePct(ts: number, now: number): number {
+  const hourEnd = now + HOUR_MS;
+  const tonightEnd = Math.max(hourEnd, endOfTonightEtMs(now));
+  const weekEnd = Math.max(tonightEnd, endOfThisWeekEtMs(now));
+  const within = (from: number, to: number, left: number) => left + (to > from ? clamp((ts - from) / (to - from), 0, 1) : 1) * 14;
+  if (ts <= hourEnd) return within(now, hourEnd, GANTT_NOW_PCT);
+  if (ts <= tonightEnd) return within(hourEnd, tonightEnd, 60);
+  return within(tonightEnd, weekEnd, 74);
+}
+/** Room between a blocker's bar and the bar waiting on it, so the connector can turn there (mock: 57 -> 60). */
+const DEP_GAP_PCT = 3;
+/** The connector turns this far before the waiting bar starts (mock: 58.5 for a bar at 60). */
+const ELBOW_BACK_PCT = 1.5;
 
 export type GanttRow = {
   key: string;
@@ -439,15 +444,17 @@ function computeBar(row: GanttRow, now: number): BarGeometry {
 
   if (row.category === "planned") {
     const b = row.estimate.bucket;
-    if (b === "under an hour" || b === "tonight" || b === "this week") {
-      const s = BUCKET_START_PCT[b];
-      const e = BUCKET_END_PCT[b];
-      const label = row.awaitingOwnerOk ? `${b}, needs your OK` : b;
-      return { ...empty, dashedLeftPct: s, dashedWidthPct: e - s, dashedLabel: label, dashedLabelLeftPct: e };
+    const endMs = row.estimate.projectedEndMs;
+    if (endMs !== null && (b === "under an hour" || b === "tonight" || b === "this week")) {
+      const e = Math.max(GANTT_NOW_PCT + 1.5, futurePct(endMs, now));
+      const after = row.estimate.placedAfterMs;
+      const from = after !== null && after > now ? futurePct(after, now) + DEP_GAP_PCT : GANTT_NOW_PCT;
+      const s = Math.max(GANTT_NOW_PCT, Math.min(from, e - 1.5));
+      return { ...empty, dashedLeftPct: s, dashedWidthPct: e - s, dashedLabel: b, dashedLabelLeftPct: e };
     }
     return {
       ...empty,
-      dashedLabel: row.awaitingOwnerOk ? `${NO_GUESS_LABEL}, needs your OK` : NO_GUESS_LABEL,
+      dashedLabel: NO_GUESS_LABEL,
       dashedLabelLeftPct: GANTT_NOW_PCT,
       dashedLabelMuted: true,
     };
@@ -523,8 +530,9 @@ function computeBar(row: GanttRow, now: number): BarGeometry {
   const hasStart = row.startedAt !== null;
   const startPct = hasStart ? Math.min(pastPct(row.startedAt!, now), GANTT_NOW_PCT - 1.5) : GANTT_NOW_PCT - STUB_WIDTH_PCT;
   const b = row.estimate.bucket;
-  if (b === "under an hour" || b === "tonight" || b === "this week") {
-    const e = BUCKET_END_PCT[b];
+  const endMs = row.estimate.projectedEndMs;
+  if (endMs !== null && (b === "under an hour" || b === "tonight" || b === "this week")) {
+    const e = Math.max(GANTT_NOW_PCT + 1.5, futurePct(endMs, now));
     return {
       solidLeftPct: startPct,
       solidWidthPct: Math.max(1.5, GANTT_NOW_PCT - startPct),
@@ -537,19 +545,6 @@ function computeBar(row: GanttRow, now: number): BarGeometry {
       dashedLabelMuted: false,
     };
   }
-  if (b === "longer than usual") {
-    return {
-      solidLeftPct: startPct,
-      solidWidthPct: Math.max(1.5, GANTT_NOW_PCT - startPct),
-      isStub: !hasStart,
-      edgePct: GANTT_NOW_PCT,
-      dashedLeftPct: GANTT_NOW_PCT,
-      dashedWidthPct: 8,
-      dashedLabel: b,
-      dashedLabelLeftPct: GANTT_NOW_PCT + 8,
-      dashedLabelMuted: false,
-    };
-  }
   return {
     solidLeftPct: startPct,
     solidWidthPct: Math.max(1.5, GANTT_NOW_PCT - startPct),
@@ -557,7 +552,7 @@ function computeBar(row: GanttRow, now: number): BarGeometry {
     edgePct: GANTT_NOW_PCT,
     dashedLeftPct: null,
     dashedWidthPct: null,
-    dashedLabel: NO_GUESS_LABEL,
+    dashedLabel: b === "longer than usual" ? b : NO_GUESS_LABEL,
     dashedLabelLeftPct: GANTT_NOW_PCT,
     dashedLabelMuted: true,
   };
@@ -631,12 +626,8 @@ export function FeatureGantt({
   const [edges, setEdges] = useState<DepEdge[]>([]);
   const [labelClear, setLabelClear] = useState<Readonly<Record<string, { leftPx?: number; above?: boolean }>>>({});
   const [svgSize, setSvgSize] = useState<{ w: number; h: number }>({ w: 1000, h: 400 });
-  const [scrollMaxHeight, setScrollMaxHeight] = useState<number | null>(null);
 
-  const chartSlotRef = useRef<HTMLDivElement>(null);
-  const chartScrollRef = useRef<HTMLDivElement>(null);
   const chartInnerRef = useRef<HTMLDivElement>(null);
-  const axisRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef(new Map<string, HTMLButtonElement>());
   const barAnchorRefs = useRef(new Map<string, HTMLSpanElement>());
 
@@ -700,9 +691,16 @@ export function FeatureGantt({
         const y2 = chRect.top - cRect.top + chRect.height / 2;
         const x2 = chBarRect.left - cRect.left;
 
-        const childBar = barsByKey.get(child.key);
-        const isNoGuess = !!childBar?.dashedLabel && childBar.dashedLabel.startsWith(NO_GUESS_LABEL);
-        let maxIncomingRight = -Infinity;
+        const trackRect = childAnchor.parentElement?.getBoundingClientRect();
+        const turnBack = ((trackRect?.width ?? 0) * ELBOW_BACK_PCT) / 100;
+        const trackLeft = (trackRect?.left ?? cRect.left) - cRect.left;
+        const clearLabel = (key: string, turnX: number) => {
+          const bar = barsByKey.get(key);
+          if (!trackRect || !bar?.dashedLabel || bar.dashedLabelLeftPct === null) return;
+          const px = Math.ceil(turnX - trackLeft);
+          if (px <= (bar.dashedLabelLeftPct / 100) * trackRect.width || px <= (nextLabelClear[key]?.leftPx ?? 0)) return;
+          nextLabelClear[key] = trackRect.width - px >= 96 ? { leftPx: px } : { above: true };
+        };
 
         for (const parentKey of child.dependsOn) {
           if (!rowByKey.has(parentKey)) continue;
@@ -714,23 +712,12 @@ export function FeatureGantt({
           const y1 = pRect.top - cRect.top + pRect.height / 2;
           const x1 = pBarRect.right - cRect.left;
           const active = selectedKey === parentKey || selectedKey === child.key;
-          const elbowX = x1 + 8;
+          // Turn just before the waiting bar; only when it starts no later than the blocker ends, turn right after the blocker.
+          const elbowX = x2 - turnBack > x1 ? x2 - turnBack : x1 + 8;
           const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y2.toFixed(1)} L ${Math.max(0, x2).toFixed(1)} ${y2.toFixed(1)}`;
           nextEdges.push({ key: `${parentKey}->${child.key}`, d, active });
-          if (isNoGuess) maxIncomingRight = Math.max(maxIncomingRight, elbowX, x2);
-        }
-
-        if (isNoGuess && Number.isFinite(maxIncomingRight)) {
-          const trackRect = childAnchor.parentElement?.getBoundingClientRect();
-          if (trackRect) {
-            const labelBasePx = ((childBar!.dashedLabelLeftPct ?? GANTT_NOW_PCT) / 100) * trackRect.width;
-            const clearRightPx = maxIncomingRight + cRect.left - trackRect.left + 6;
-            if (clearRightPx > labelBasePx) {
-              nextLabelClear[child.key] = trackRect.width - clearRightPx >= 96
-                ? { leftPx: Math.ceil(clearRightPx) }
-                : { above: true };
-            }
-          }
+          clearLabel(parentKey, elbowX);
+          if (x2 <= elbowX) clearLabel(child.key, elbowX);
         }
       }
       // Draw inactive lines first, active selected lines last (on top).
@@ -763,45 +750,6 @@ export function FeatureGantt({
       window.removeEventListener("resize", recompute);
     };
   }, [allRows, rowByKey, selectedKey, depSignature, barsByKey]);
-
-  // Snap the chart scroll viewport height to whole rows when overflowing so no row title is sliced at rest.
-  useLayoutEffect(() => {
-    const snap = () => {
-      const slot = chartSlotRef.current;
-      const scroll = chartScrollRef.current;
-      const inner = chartInnerRef.current;
-      if (!slot || !scroll || !inner || !allRows.length) {
-        setScrollMaxHeight(null);
-        return;
-      }
-      const avail = slot.clientHeight;
-      if (avail <= 0) return;
-      const axisH = axisRef.current?.offsetHeight || 30;
-      const firstRowEl = rowRefs.current.get(allRows[0].key);
-      const rowH = firstRowEl?.offsetHeight || 48;
-      const contentH = axisH + allRows.length * rowH;
-      if (contentH > avail + 1) {
-        const wholeRows = Math.max(1, Math.floor((avail - axisH) / rowH));
-        const nextMax = axisH + wholeRows * rowH;
-        setScrollMaxHeight(prev => (prev === nextMax ? prev : nextMax));
-      } else {
-        setScrollMaxHeight(prev => (prev === null ? prev : null));
-      }
-    };
-    snap();
-    const slot = chartSlotRef.current;
-    if (!slot || typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", snap);
-      return () => window.removeEventListener("resize", snap);
-    }
-    const ro = new ResizeObserver(snap);
-    ro.observe(slot);
-    window.addEventListener("resize", snap);
-    return () => {
-      ro.disconnect();
-      window.removeEventListener("resize", snap);
-    };
-  }, [allRows]);
 
   const toggleFilter = (cat: GanttCategory) => setFilter(cur => (cur === cat ? null : cat));
 
@@ -994,17 +942,15 @@ export function FeatureGantt({
       </div>
 
       {/* 4–10. Scrollable Gantt chart with sticky time axis */}
-      <div className="fg-chart-slot" ref={chartSlotRef}>
+      <div className="fg-chart-slot">
       <div
         className="fg-chart-scroll"
         data-testid="fg-chart-scroll"
-        ref={chartScrollRef}
-        style={scrollMaxHeight !== null ? { maxHeight: `${scrollMaxHeight}px`, flex: "0 0 auto" } : undefined}
       >
         <div className="fg-chart-inner" ref={chartInnerRef}>
           <div className="fg-grid-layer" aria-hidden="true">
             <div className="fg-future-tint" />
-            {hourTicks.map(tick => (
+            {hourTicks.filter(tick => tick.leftPct >= 1).map(tick => (
               <span key={tick.label} className="fg-grid-line" style={{ left: `${tick.leftPct}%` }} />
             ))}
             <span className="fg-grid-line" style={{ left: "60%" }} />
@@ -1013,18 +959,17 @@ export function FeatureGantt({
             <span className="fg-now-line" />
           </div>
 
-          <div className="fg-axis" role="presentation" ref={axisRef}>
+          <div className="fg-axis" role="presentation">
             <div className="fg-axis-label" />
             <div className="fg-axis-track">
-              <div className="fg-axis-future-bg" aria-hidden="true" />
               {hourTicks.map(tick => (
                 <span key={tick.label} className="fg-axis-tick" style={{ left: `${tick.leftPct}%` }}>{tick.label}</span>
               ))}
               <span className="mock-px fg-axis-now">Now</span>
-              <span className="fg-axis-tick" style={{ left: "46%" }}>Next hour</span>
-              <span className="fg-axis-tick" style={{ left: "60%" }}>Tonight</span>
-              <span className="fg-axis-tick" style={{ left: "74%" }}>This week</span>
-              <span className="fg-axis-tick" style={{ left: "88%" }}>Later</span>
+              <span className="fg-axis-tick" style={{ left: "48.5%" }}>Next hour</span>
+              <span className="fg-axis-tick" style={{ left: "61%" }}>Tonight</span>
+              <span className="fg-axis-tick" style={{ left: "75%" }}>This week</span>
+              <span className="fg-axis-tick" style={{ left: "89%" }}>Later</span>
             </div>
           </div>
 
@@ -1167,19 +1112,16 @@ export function FeatureGantt({
                     )}
 
                     {bar.dashedLabel && bar.dashedLabelLeftPct !== null && (() => {
-                      const hasOutgoingEdge = row.holdsUp.some(k => rowByKey.has(k));
-                      const hasIncomingEdge = row.dependsOn.some(k => rowByKey.has(k));
                       const clear = labelClear[row.key];
                       const style = clear?.leftPx !== undefined
-                        ? { left: `${clear.leftPx}px`, marginLeft: 0 }
+                        ? { left: `${clear.leftPx}px` }
                         : clear?.above
-                          ? { left: `${bar.dashedLabelLeftPct}%`, top: 2, transform: "none" }
+                          ? { left: `${bar.dashedLabelLeftPct}%`, top: 0 }
                           : { left: `${bar.dashedLabelLeftPct}%` };
                       return (
                         <span
                           className="fg-bar-label"
                           data-muted={bar.dashedLabelMuted || undefined}
-                          data-has-edge={hasOutgoingEdge || hasIncomingEdge || undefined}
                           style={style}
                           title={bar.dashedLabel}
                         >
@@ -1193,8 +1135,6 @@ export function FeatureGantt({
             })}
           </div>
         </div>
-      </div>
-      </div>
 
       {/* 11–13. Bottom 3-column inspector strip */}
       <footer className="fg-bottom">
@@ -1349,6 +1289,8 @@ export function FeatureGantt({
           )}
         </section>
       </footer>
+      </div>
+      </div>
     </section>
   );
 }
