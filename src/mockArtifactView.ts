@@ -1,6 +1,6 @@
 // @Dra M3a: pure helpers for MockArtifactPane (tested without a DOM).
 /** createdBy: "import" (pasted/imported), "snapshot" (captured screen), "seat" (model-written), or legacy "owner"; all require "Run it" before scripts run. */
-export type MockVersion = { version: number; title?: string | null; createdAt?: string; createdBy?: string | null; html?: string };
+export type MockVersion = { version: number; title?: string | null; createdAt?: string; createdBy?: string | null; html?: string; note?: string | null; file?: string };
 
 export type UiPackRegion = {
   id: string;
