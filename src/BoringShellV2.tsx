@@ -18,6 +18,7 @@ import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
 import { ShellV2TransportBar } from "./ShellV2TransportBar";
 import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
+import { AnswerNoticeDock } from "./BoringDecisionDesk";
 import {
   applyPlain, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
   revertProjectToClassic, revertState, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
@@ -463,6 +464,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, projectLo
         status={feed.status} error={feed.error} work={work} selectedLaneId={selectedLaneId} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
         onRefresh={() => { pending.refresh(); feed.refresh(); }}
         more={<ShellV2NeedsMore queue={direction} onOpen={openAttention} />} />
+      {/* idea-3424: answer notices with no answer surface mounted; in flow under the grid, so they cover nothing */}
+      <AnswerNoticeDock />
     </main>
   </>} />;
 
