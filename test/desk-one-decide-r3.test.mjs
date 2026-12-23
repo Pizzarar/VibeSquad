@@ -125,7 +125,7 @@ async function openMockPage(t, { items = [], agents = [], work = [], proposals =
               state.log.push({
                 _team: item.squad,
                 ts: new Date().toISOString(),
-                agent: "Aub",
+                agent: "you",
                 lane: item.lane,
                 type: "you",
                 text: deliveryLogSummary(item, normAns, { deliveredTo: `lead-${item.squad}`, via: "asker" }),
@@ -199,8 +199,8 @@ test("F1: phone Open chat opens the worker chat with permission prompt, deep lin
 
 test("F2: answered ask appears under Done recently as ask → choice, plain owner messages excluded, no nested closed fold", { skip, timeout: 120_000 }, async (t) => {
   const initialLog = [
-    { _team: "alpha", ts: new Date(Date.now() - 120_000).toISOString(), agent: "Aub", lane: "main", type: "you", text: "Just a normal owner message" },
-    { _team: "alpha", ts: new Date(Date.now() - 110_000).toISOString(), agent: "Aub", lane: "main", type: "you", text: "Idea note", refs: ["idea-42"] },
+    { _team: "alpha", ts: new Date(Date.now() - 120_000).toISOString(), agent: "you", lane: "main", type: "you", text: "Just a normal owner message" },
+    { _team: "alpha", ts: new Date(Date.now() - 110_000).toISOString(), agent: "you", lane: "main", type: "you", text: "Idea note", refs: ["idea-42"] },
   ];
   await openMockPage(t, { items: [ask("a1", "alpha")], agents: [lead("alpha")], log: initialLog }, async (page) => {
     await page.getByTestId("boring-decision-alt-a1-0").click();
