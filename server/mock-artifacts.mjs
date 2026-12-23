@@ -57,6 +57,7 @@ function checkHtml(html) {
 const toSummary = e => ({
   artifactId: e.meta.artifactId, version: e.meta.version, evidenceId: e.evidenceId, bytes: e.meta.bytes,
   sha256: e.meta.sha256, title: e.meta.title ?? null, createdAt: e.createdAt, createdBy: e.createdBy ?? null, file: e.uri,
+  note: typeof e.meta.note === "string" ? e.meta.note : null,
 });
 
 // Only rows whose uri is exactly the computed <artifactDir>/vN.html are trusted.
@@ -79,13 +80,24 @@ function serialize(key, fn) {
 // @Dra L2: pasted/imported HTML defaults to "import", and no new version may be minted as legacy "owner".
 const normalizeCreatedBy = (createdBy) => (createdBy === null || createdBy === undefined || createdBy === "owner" ? "import" : createdBy);
 
+const MAX_NOTE = 140;
+/** One short plain-text line saying what a version changed (the owner's riff). Control and bidi characters go, spaces collapse, long text is cut. null = no note. */
+export function shortNote(note) {
+  if (typeof note !== "string") return null;
+  const line = note.slice(0, 2000).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s]+/gu, " ").trim();
+  if (!line) return null;
+  const chars = [...line];
+  return chars.length > MAX_NOTE ? `${chars.slice(0, MAX_NOTE - 1).join("").trimEnd()}…` : line;
+}
+
 // @Dra seat fix M3: `cancelled` (seat riffs only): () => true once the owner's request closed. Checked before the HTML is
 // staged and again at the evidence commit boundary (inside the store lock, which a riff can wait on); an abort there commits
 // no row and removes the staged file, so a closed request never saves a version.
 const cancelledError = () => new MockArtifactError("SEAT_CANCELLED", "Request closed; nothing saved");
-async function addVersion(project, id, html, { title = null, createdBy = "import", cancelled = null } = {}, options) {
+async function addVersion(project, id, html, { title = null, createdBy = "import", cancelled = null, note = null } = {}, options) {
   const origin = normalizeCreatedBy(createdBy);
   const bytes = checkHtml(html);
+  const caption = shortNote(note);
   if (title !== null && (typeof title !== "string" || title.length > 200 || title.includes("\0"))) fail("INVALID_TITLE", "Invalid title");
   const dir = artifactDir(project, id, options);
   const isCancelled = () => typeof cancelled === "function" && cancelled() === true;
@@ -115,7 +127,7 @@ async function addVersion(project, id, html, { title = null, createdBy = "import
       const rec = await registerEvidence({
         project, kind: "playable", domain: "interaction", objectRef: `mock:${id}`, uri: file,
         summary: `Mock ${id} v${version}`, createdBy: origin,
-        meta: { mockArtifact: true, artifactId: id, version, bytes, sha256, title },
+        meta: { mockArtifact: true, artifactId: id, version, bytes, sha256, title, ...(caption ? { note: caption } : {}) },
       }, cancelled === null ? options : { ...options, beforeCommit: () => { if (isCancelled()) throw cancelledError(); } });
       return toSummary(rec);
     } catch (err) {
