@@ -114,6 +114,21 @@ export async function promiseWriters(cwd, labels, review, agents, unitCwd = cwd)
   return (await promiseWriterEvidence(cwd, labels, review, agents, unitCwd)).families;
 }
 
+async function scanBaseRefOf(cwd, base) {
+  if (!base) return "";
+  for (const [ref, label] of [
+    ["refs/remotes/origin/master", "origin/master"],
+    ["refs/remotes/origin/main", "origin/main"],
+    ["refs/heads/master", "master"],
+    ["refs/heads/main", "main"],
+  ]) {
+    const sha = (await defaultGit(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))?.trim();
+    if (sha === base) return label;
+    if (sha && (await defaultGit(cwd, ["merge-base", "--is-ancestor", base, sha])) === "") return label;
+  }
+  return "";
+}
+
 // `cwd` is only the git context (linked worktrees share one object store and
 // ref namespace). `unitCwd` is the reviewed unit's own spawn directory: its
 // worktree name is one of the branch names writer runs are looked up by.
@@ -125,9 +140,20 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
   const lines = log?.trim().split("\n") ?? [];
   if (!log || lines.length > MAX_BRANCH_COMMITS) throw new Error("Incomplete Tier A commit history");
   const branches = new Set([review.branch]);
+  const unpushedBranches = [];
+  const seenUnpushed = new Set();
+  const branchTips = new Map();
   const all = lines.map(line => {
     const [sha, author, committer, parents, refs = ""] = line.split("\x1f");
-    for (const match of refs.matchAll(/refs\/heads\/([^, ]+)/g)) branches.add(match[1]);
+    for (const match of refs.matchAll(/refs\/heads\/([^, ]+)/g)) {
+      const name = match[1];
+      branches.add(name);
+      if (!branchTips.has(name)) branchTips.set(name, sha);
+      if (name !== review.branch && name !== "master" && name !== "main" && !seenUnpushed.has(name)) {
+        seenUnpushed.add(name);
+        unpushedBranches.push(name);
+      }
+    }
     // Keep merges in the evidence check. The parent count is for diagnostics only.
     return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true,
       isMerge: parents.includes(" ") };
@@ -140,13 +166,55 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
   // idea-2840: writer runs are matched by their worktree's git branch and by where the commits were made, not only by the
   // worktree's name (w2-2-a committed to onechat-w2-2-a).
   const worktrees = await loadRunWorktrees(cwd, agents);
-  return cumulativeWriters({ labels, cwd: unitCwd, branches, agents, commits, worktrees,
+  const result = await cumulativeWriters({ labels, cwd: unitCwd, branches, agents, commits, worktrees,
     namesBranch: (run, names) => runLogNamesBranch(run.id, names), activityFor: async runs => {
     if (!await sameRepoAsRuns(cwd, runs, defaultGit, { allowSwept: true })) throw new Error("Cannot verify Tier A writer repositories");
     const activity = {};
     for (const run of runs) activity[run.id] = await readRunActivity(run.id);
     return activity;
   }, describeUnexplained: (unexplained, runs) => describeUnexplained(cwd, unexplained, runs, review.stakes) });
+  // idea-3552: capture why Tier A cumulative scope widened so mixed-writer refusals are self-explaining.
+  const scanBaseRef = (await scanBaseRefOf(cwd, review.base)) || "base";
+  const rawRange = REVIEW_RANGE_LABEL_KEYS.map(k => String(labels?.[k] ?? "").trim()).find(Boolean) || "";
+  const rawRangeBase = reviewRangeBaseOf(labels);
+  const requestedBaseSha = rawRangeBase
+    ? (await defaultGit(cwd, ["rev-parse", "--verify", "--quiet", `${rawRangeBase}^{commit}`]))?.trim() || ""
+    : "";
+  const requestedRange = rawRange
+    ? (rawRange.includes("..") ? rawRange : `${rawRange}..${review.tip.slice(0, 9)}`)
+    : "";
+  const fpLog = unpushedBranches.length > 1
+    ? await defaultGit(cwd, ["log", "--first-parent", "--decorate=full", "--format=%D",
+      `--max-count=${MAX_BRANCH_COMMITS + 1}`, ...review.range, "--"])
+    : null;
+  const firstParentBranches = [];
+  for (const line of fpLog?.trim().split("\n") ?? []) {
+    for (const match of line.matchAll(/refs\/heads\/([^, ]+)/g)) {
+      if (!firstParentBranches.includes(match[1])) firstParentBranches.push(match[1]);
+    }
+  }
+  const unpushedBaseBranch =
+    unpushedBranches.find(b => requestedBaseSha && branchTips.get(b) === requestedBaseSha)
+    || firstParentBranches.find(b => unpushedBranches.includes(b))
+    || unpushedBranches[0]
+    || "";
+  const pathCaps = new Map();
+  for (const m of review.matches ?? []) {
+    if (!pathCaps.has(m.path)) pathCaps.set(m.path, new Set());
+    pathCaps.get(m.path).add(m.capability);
+  }
+  const elevatingPaths = [...pathCaps.entries()].map(([p, caps]) => ({ path: p, capabilities: [...caps].sort() }));
+  const promiseContext = {
+    scanBaseRef,
+    scanBaseSha: String(review.base || "").slice(0, 9),
+    requestedRange,
+    riskClasses: [...(review.capabilities ?? [])],
+    elevatingPaths,
+    unpushedBranches,
+    unpushedBaseBranch,
+    contributors: result.contributors ?? [],
+  };
+  return { ...result, promiseContext };
 }
 
 // A prospective writer can use its own labels for admission only. Review

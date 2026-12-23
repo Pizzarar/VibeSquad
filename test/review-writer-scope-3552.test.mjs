@@ -11,7 +11,14 @@ import test from "node:test";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { MAX_BRANCH_COMMITS, defaultGitResult, loadWriterEvidence } from "../server/review-writer-evidence.mjs";
-import { branchWriterRuns, resolveWriterFamilies } from "../server/review-writer.mjs";
+import { inspectReview, promiseWriterEvidence } from "../server/review-risk.mjs";
+import {
+  branchWriterRuns,
+  formatPromiseScopeMetrics,
+  formatPromiseScopeNote,
+  formatReviewWaits,
+  resolveWriterFamilies,
+} from "../server/review-writer.mjs";
 import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 
 const UNIT = "unit-3552-test";
@@ -21,6 +28,7 @@ const MIN = 60 * 1000;
 const git = (cwd, args) => execFileSync("git", args, { cwd, encoding: "utf8" });
 
 function commitWithTime(cwd, file, body, ms, extraMsg = "") {
+  mkdirSync(join(cwd, file, ".."), { recursive: true });
   writeFileSync(join(cwd, file), body, "utf8");
   git(cwd, ["add", file]);
   const secs = String(Math.floor(ms / 1000));
@@ -40,12 +48,12 @@ function commitWithTime(cwd, file, body, ms, extraMsg = "") {
   return git(cwd, ["rev-parse", "HEAD"]).trim();
 }
 
-function writeLog(home, id, cwd, startMs, endMs, writes = []) {
+function writeLog(home, id, cwd, startMs, endMs, writes = [], file = "a.txt") {
   const dir = join(home, "agents");
   mkdirSync(dir, { recursive: true });
   const lines = [
     { type: "created", ts: startMs, cwd },
-    ...writes.map((ts) => ({ type: "tool", phase: "call", ts, name: "Write", input: { file_path: join(cwd, "a.txt") } })),
+    ...writes.map((ts) => ({ type: "tool", phase: "call", ts, name: "Write", input: { file_path: join(cwd, file) } })),
     { type: "turn_done", ts: endMs },
   ];
   writeFileSync(join(dir, `${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join("\n") + "\n", "utf8");
@@ -232,8 +240,16 @@ test("agent-duties hook logs review-writer-scope: range-failed instead of silent
     on: (name, fn) => { on.set(name, fn); return () => on.delete(name); },
   };
   const stop = createPlugin({
-    usageProviders: () => [{ id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 }],
-    cappedProviders: { [OPENCODE_GO_POOL]: { capped: true } },
+    usageProviders: () => [
+      { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 },
+      { id: "codex", status: "exhausted", usedPct: 100 },
+      { id: "grok-sub", status: "exhausted", usedPct: 100 },
+    ],
+    cappedProviders: {
+      [OPENCODE_GO_POOL]: { capped: true, reason: "cli cap" },
+      codex: { capped: true, reason: "cli cap", resetsAt: "2026-12-26T21:57:00.000Z" },
+      "grok-sub": { capped: true, reason: "cli cap" },
+    },
     log: () => {},
   })(server);
   try {
@@ -270,3 +286,188 @@ test("agent-duties hook logs review-writer-scope: range-failed instead of silent
     stop?.();
   }
 }));
+
+test("stacked-on-unpushed-batch promise refusal is self-explaining and still refuses as claude+gemini", withTempRepo(async ({ vsHome, runnerHome, repo }) => {
+  const prevRunner = process.env.VIBESQUAD_RUNNER_HOME;
+  process.env.VIBESQUAD_RUNNER_HOME = runnerHome;
+  const rootSha = git(repo, ["rev-parse", "master"]).trim();
+  // Simulate origin/master sitting at rootSha while hub58-land-c is unpushed.
+  git(repo, ["update-ref", "refs/remotes/origin/master", rootSha]);
+
+  // Claude wrote an elevating path on desk-answer-store.
+  git(repo, ["checkout", "-q", "-b", "desk-answer-store", rootSha]);
+  commitWithTime(repo, "runner/limits.mjs", "export const LIMIT = 1;\n", T0 + 2 * MIN);
+  commitWithTime(repo, "server/desk-answer-store.mjs", "export const store = {};\n", T0 + 3 * MIN);
+  writeLog(runnerHome, "rn-claude1", repo, T0, T0 + 5 * MIN, [T0 + 1 * MIN, T0 + 2 * MIN + 30_000], "runner/limits.mjs");
+
+  // Unpushed batch branch merges desk-answer-store.
+  git(repo, ["checkout", "-q", "-b", "hub58-land-c", rootSha]);
+  execFileSync("git", ["merge", "-q", "--no-ff", "desk-answer-store", "-m", "merge desk-answer-store"], {
+    cwd: repo,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Dev",
+      GIT_AUTHOR_EMAIL: "dev@example.com",
+      GIT_COMMITTER_NAME: "Dev",
+      GIT_COMMITTER_EMAIL: "dev@example.com",
+      GIT_AUTHOR_DATE: `${Math.floor((T0 + 6 * MIN) / 1000)} +0000`,
+      GIT_COMMITTER_DATE: `${Math.floor((T0 + 6 * MIN) / 1000)} +0000`,
+    },
+  });
+  const batchBase = git(repo, ["rev-parse", "HEAD"]).trim();
+
+  // Gemini-only non-elevating commit stacked on top of hub58-land-c.
+  git(repo, ["checkout", "-q", "-b", "batch2-fixes", batchBase]);
+  const tip = commitWithTime(repo, "docs/note.txt", "tiny gemini fix\n", T0 + 12 * MIN);
+  writeLog(runnerHome, "rn-gemini1", repo, T0 + 10 * MIN, T0 + 15 * MIN, [T0 + 11 * MIN], "docs/note.txt");
+
+  const agents = [
+    makeRun("rn-claude1", "claude", "claude-opus-5-5", repo, { labels: { branch: "desk-answer-store" } }),
+    makeRun("rn-gemini1", "antigravity-cli", "gemini-helium-high", repo, { labels: { branch: "batch2-fixes" } }),
+  ];
+  const reviewRange = `${batchBase.slice(0, 9)}..${tip.slice(0, 9)}`;
+  const reqLabels = {
+    team: "vibesquad",
+    lane: "vibesquad",
+    role: "worker",
+    profile: "Review",
+    branch: "batch2-fixes",
+    reviewRange,
+  };
+
+  // Verify data structure returned by promiseWriterEvidence and resolveWriterFamilies.
+  const risk = await inspectReview(repo, reqLabels);
+  assert.equal(risk.elevated, true);
+  assert.equal(risk.stakes, "tierA-invariant");
+  const ev = await promiseWriterEvidence(repo, reqLabels, risk, agents);
+  assert.deepEqual(ev.families, ["claude", "gemini"]);
+  assert.equal(ev.promiseContext.scanBaseRef, "origin/master");
+  assert.equal(ev.promiseContext.scanBaseSha, rootSha.slice(0, 9));
+  assert.equal(ev.promiseContext.requestedRange, reviewRange);
+  assert.deepEqual(ev.promiseContext.riskClasses, ["persistence", "spending-controls"]);
+  assert.ok(ev.promiseContext.elevatingPaths.some((p) => p.path === "runner/limits.mjs"));
+  assert.ok(ev.promiseContext.elevatingPaths.some((p) => p.path === "server/desk-answer-store.mjs"));
+  assert.ok(ev.promiseContext.unpushedBranches.includes("hub58-land-c"));
+  assert.ok(ev.promiseContext.unpushedBranches.includes("desk-answer-store"));
+  assert.equal(ev.promiseContext.unpushedBaseBranch, "hub58-land-c");
+  assert.ok(ev.promiseContext.contributors.some((c) => c.id === "rn-claude1" && c.branch === "desk-answer-store" && c.families.includes("claude")));
+  assert.ok(ev.promiseContext.contributors.some((c) => c.id === "rn-gemini1" && c.branch === "batch2-fixes" && c.families.includes("gemini")));
+
+  const resolved = await resolveWriterFamilies({
+    labels: reqLabels,
+    cwd: repo,
+    agents: [],
+    promise: { families: ev.families, branch: risk.branch, tip: risk.tip, promiseContext: ev.promiseContext },
+  });
+  assert.equal(resolved.scope, "promise");
+  assert.deepEqual(resolved.promiseContext, ev.promiseContext);
+
+  // Full hook refusal test: pin claude on claude+gemini stacked promise scope.
+  const before = new Map();
+  const on = new Map();
+  const server = {
+    before: (name, fn) => { before.set(name, fn); return () => before.delete(name); },
+    on: (name, fn) => { on.set(name, fn); return () => on.delete(name); },
+  };
+  const stop = createPlugin({
+    usageProviders: () => [
+      { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 },
+      { id: "codex", status: "exhausted", usedPct: 100 },
+      { id: "grok-sub", status: "exhausted", usedPct: 100 },
+    ],
+    cappedProviders: {
+      [OPENCODE_GO_POOL]: { capped: true, reason: "cli cap" },
+      codex: { capped: true, reason: "cli cap", resetsAt: "2026-12-26T21:57:00.000Z" },
+      "grok-sub": { capped: true, reason: "cli cap" },
+    },
+    log: () => {},
+  })(server);
+  try {
+    const paseo = {
+      agents: {
+        list: async () => ({ entries: agents.map((agent) => ({ agent })) }),
+        ref: () => ({ send: async () => {}, setLabels: async () => {}, archive: async () => {} }),
+        get: async () => null,
+        setLabels: async () => {},
+      },
+    };
+    try {
+      await on.get("agent.created")?.({ agent: { id: "rn-attach", labels: {}, cwd: "/tmp/none" } }, { paseo });
+    } catch {
+      // Attach client only.
+    }
+    const req = {
+      config: { title: "Rev", cwd: repo, provider: "claude", model: "claude-opus-5-5" },
+      prompt: "review",
+      labels: reqLabels,
+    };
+    let caught = null;
+    try {
+      await inspectSpawn(routingFixture(before.get("agent.create")), req);
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, "expected Review spawn to be refused");
+    assert.equal(caught.code, "REVIEW_WAITS_WRITER_FAMILY");
+    const msg = String(caught.message);
+    assert.match(msg, /writer=claude\+gemini/);
+    assert.match(msg, /runner\/limits\.mjs \(spending-controls\)/);
+    assert.match(msg, /server\/desk-answer-store\.mjs \(persistence\)/);
+    assert.ok(msg.includes(`origin/master ${rootSha.slice(0, 9)}`), `missing scan base in:\n${msg}`);
+    assert.ok(msg.includes(`not reviewRange ${reviewRange}`), `missing requested range in:\n${msg}`);
+    assert.match(msg, /unpushed merged branches: .*hub58-land-c/);
+    assert.match(msg, /unpushed merged branches: .*desk-answer-store/);
+    assert.match(msg, /claude: rn-claude1 \(desk-answer-store\)/);
+    assert.match(msg, /gemini: rn-gemini1 \(batch2-fixes\)/);
+    assert.match(msg, /land hub58-land-c on master first, or use review override auth/);
+
+    const logFile = join(vsHome, "teams", "vibesquad", "log.jsonl");
+    const entries = readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    const texts = entries.map((e) => e.text);
+    assert.ok(texts.some((t) => t === "review-writer-scope: promise branch=batch2-fixes writer=claude+gemini"), texts.join("\n"));
+    assert.ok(texts.some((t) => t.startsWith("review-writer: refused Review writer=claude+gemini") && t.includes("scope=promise")), texts.join("\n"));
+    assert.ok(texts.some((t) => t.startsWith("review-writer-promise: elevated=persistence,spending-controls") && t.includes("runner/limits.mjs")), texts.join("\n"));
+    assert.ok(texts.some((t) => t.startsWith(`review-writer-promise: base=origin/master@${rootSha.slice(0, 9)}`) && t.includes("hub58-land-c")), texts.join("\n"));
+    assert.ok(texts.some((t) => t.startsWith("review-writer-promise: writers=") && t.includes("rn-claude1@desk-answer-store")), texts.join("\n"));
+    for (const e of entries.filter((x) => x.text.startsWith("review-writer-promise:"))) {
+      assert.ok(e.text.length <= 240, `metric exceeds 240 chars: ${e.text.length}`);
+    }
+  } finally {
+    stop?.();
+    if (prevRunner === undefined) delete process.env.VIBESQUAD_RUNNER_HOME;
+    else process.env.VIBESQUAD_RUNNER_HOME = prevRunner;
+  }
+}));
+
+test("promise scope formatter caps elevating paths and unpushed branches at 5 + count, and skips single-writer", () => {
+  const ctx = {
+    scanBaseRef: "origin/master",
+    scanBaseSha: "87e763029",
+    requestedRange: "ff9152520..83d58e711",
+    riskClasses: ["persistence", "spending-controls"],
+    elevatingPaths: Array.from({ length: 7 }, (_, i) => ({ path: `server/store-${i}.mjs`, capabilities: ["persistence"] })),
+    unpushedBranches: Array.from({ length: 7 }, (_, i) => `branch-${i}`),
+    unpushedBaseBranch: "branch-0",
+    contributors: [
+      { id: "rn-c1", branch: "branch-1", families: ["claude"] },
+      { id: "rn-g1", branch: "top-unit", families: ["gemini"] },
+    ],
+  };
+  assert.equal(formatPromiseScopeNote(ctx, ["gemini"]), "");
+  assert.deepEqual(formatPromiseScopeMetrics(ctx, ["gemini"]), []);
+
+  const text = formatReviewWaits({ writer: ["claude", "gemini"], pinned: "claude", promiseContext: ctx });
+  assert.match(text, /\+2 more \(7 total\)/);
+  assert.match(text, /server\/store-4\.mjs/);
+  assert.doesNotMatch(text, /server\/store-5\.mjs/);
+  assert.match(text, /branch-4/);
+  assert.doesNotMatch(text, /branch-5/);
+  assert.match(text, /land branch-0 on master first, or use review override auth/);
+
+  const metrics = formatPromiseScopeMetrics(ctx, ["claude", "gemini"]);
+  assert.equal(metrics.length, 3);
+  assert.equal(metrics[0].refs.length, 7);
+  assert.equal(metrics[1].refs.length, 7);
+  for (const m of metrics) assert.ok(m.text.length <= 240, `metric exceeds 240: ${m.text}`);
+});

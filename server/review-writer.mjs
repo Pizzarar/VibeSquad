@@ -1369,7 +1369,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * runner-log record of who wrote the branch (or the range from `base`, reviewRangeBaseOf). With it, a candidate run counts
  * only when writerRunsByEvidence says it wrote the scope, and the result carries `scope` per branch
  * ("range" | "branch" | "fallback"). A loader that throws or returns null = every candidate counts (pre-1782).
- * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: (explainedTip: string) => Promise<{families: string[], unknownCoauthor: boolean} | null>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string} | null, runWorktrees?: ((runs: any[]) => Promise<Map<string, {branches: string[], made: Set<string>, unreadable: boolean}>>) | null, namesBranch?: ((run: any, names: string[]) => Promise<boolean | null>) | null}} [opts]
+ * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: (explainedTip: string) => Promise<{families: string[], unknownCoauthor: boolean} | null>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string, promiseContext?: Record<string, any> | null} | null, runWorktrees?: ((runs: any[]) => Promise<Map<string, {branches: string[], made: Set<string>, unreadable: boolean}>>) | null, namesBranch?: ((run: any, names: string[]) => Promise<boolean | null>) | null}} [opts]
  * idea-2840: `runWorktrees` (loadRunWorktrees) widens a branch's runs by worktree git state; `namesBranch` (runLogNamesBranch)
  * judges a run whose worktree is gone.
  * idea-1798: also `writerModels` (Claude model lines: branch record UNION labels), `writerModelsKnown` (EVERY branch looked up
@@ -1385,7 +1385,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * B3 (`perFamily: true`, the hook's call; off keeps the pre-B3 shape): `lines` = { [family]: { writerModels, records, writerModelsKnown } } for every writer family with model lines (claude's
  * equal the top-level fields); `unresolved` = no attribution, fallback Git credits or an ambiguous run (no cross-line grant);
  * `invalid` (r2 H2) = unknown explicit writer tokens or unresolved Co-Authored-By credits (the spawn refuses).
- * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, rangeFailures?: Array<{branch: string, reason: string}>, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>, lines: Record<string, {writerModels: string[], records: string[][], writerModelsKnown: boolean}>, unresolved?: boolean, invalid?: string[]}>}
+ * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, rangeFailures?: Array<{branch: string, reason: string}>, promiseContext?: Record<string, any>, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>, lines: Record<string, {writerModels: string[], records: string[][], writerModelsKnown: boolean}>, unresolved?: boolean, invalid?: string[]}>}
  */
 export async function resolveWriterFamilies({ labels, cwd, agents, evidence, rangeWriters, perFamily = false, promise = null, runWorktrees = null, namesBranch = null } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
@@ -1396,10 +1396,10 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
   // Report scope="promise" so metrics never confuse Tier A full-promise scope
   // with a non-Tier-A range falling back to branch scope (idea-3552).
   if (promise) {
-    const { families, branch, tip } = promise;
+    const { families, branch, tip, promiseContext } = promise;
     return { families, branch, tipBranch: branch, source: fromLabel.length ? "label+branch" : "branch",
       scope: "promise", tips: { [branch]: tip }, writerModels: [], records: [], writerModelsKnown: false,
-      lines: {}, invalid, unresolved: false };
+      lines: {}, invalid, unresolved: false, ...(promiseContext ? { promiseContext } : {}) };
   }
   const branches = reviewBranchesOf(labels, cwd);
   const branch = branch0(branches);
@@ -1696,13 +1696,137 @@ export function splitReviewWaits(families, exclusions = {}, opts = {}) {
   };
 }
 
+const PROMISE_DETAIL_CAP = 5;
+const PROMISE_METRIC_MAX = 240;
+
+function fitMetricList(prefix, items, refsCount = items.length, sep = ",") {
+  let shown = items.slice(0, PROMISE_DETAIL_CAP);
+  const build = (list) => {
+    const rem = refsCount - list.length;
+    return `${prefix}${list.join(sep)}${rem > 0 ? `${sep}+${rem}more` : ""}`;
+  };
+  let text = build(shown);
+  while (text.length > PROMISE_METRIC_MAX && shown.length > 1) {
+    shown = shown.slice(0, -1);
+    text = build(shown);
+  }
+  return text.length > PROMISE_METRIC_MAX ? text.slice(0, PROMISE_METRIC_MAX) : text;
+}
+
+/**
+ * idea-3552: short self-explaining block appended when an elevated (promise) review is refused for mixed writers.
+ * Names (a) elevating paths & risk classes (capped at 5 + count), (b) scan base vs requested reviewRange and unpushed
+ * merged branches between them, (c) contributing writer run ids and branches per family, and one actionable line.
+ * @param {Record<string, any> | null | undefined} promiseContext
+ * @param {string | string[]} writer
+ */
+export function formatPromiseScopeNote(promiseContext, writer) {
+  if (!promiseContext || typeof promiseContext !== "object") return "";
+  const writerList = [...new Set((Array.isArray(writer) ? writer : String(writer ?? "").split("+")).map((w) => String(w ?? "").trim()).filter(Boolean))];
+  if (writerList.length <= 1) return "";
+  const caps = Array.isArray(promiseContext.riskClasses) ? promiseContext.riskClasses : [];
+  const paths = Array.isArray(promiseContext.elevatingPaths) ? promiseContext.elevatingPaths : [];
+  const pathParts = paths.slice(0, PROMISE_DETAIL_CAP).map((p) => {
+    const pcaps = Array.isArray(p?.capabilities) && p.capabilities.length ? ` (${p.capabilities.join(",")})` : "";
+    return `${p?.path ?? ""}${pcaps}`;
+  });
+  const pathMore = paths.length > PROMISE_DETAIL_CAP ? `, +${paths.length - PROMISE_DETAIL_CAP} more (${paths.length} total)` : "";
+  const elevatedLine = paths.length
+    ? `Promise scope elevated by ${caps.join(", ") || "path risk"}: ${pathParts.join(", ")}${pathMore}`
+    : "Promise scope elevated by explicit Tier A stakes.";
+
+  const baseLabel = `${promiseContext.scanBaseRef || "base"} ${promiseContext.scanBaseSha || "?"}`.trim();
+  const rangeNot = promiseContext.requestedRange ? `, not reviewRange ${promiseContext.requestedRange}` : "";
+  const unpushed = Array.isArray(promiseContext.unpushedBranches) ? promiseContext.unpushedBranches : [];
+  const uShown = unpushed.slice(0, PROMISE_DETAIL_CAP);
+  const uMore = unpushed.length > PROMISE_DETAIL_CAP ? `, +${unpushed.length - PROMISE_DETAIL_CAP} more (${unpushed.length} total)` : "";
+  const unpushedText = unpushed.length ? `; unpushed merged branches: ${uShown.join(", ")}${uMore}` : "";
+  const baseLine = `Scan base is ${baseLabel}${rangeNot}${unpushedText}`;
+
+  const contributors = Array.isArray(promiseContext.contributors) ? promiseContext.contributors : [];
+  const famParts = [];
+  for (const fam of writerList) {
+    const runs = contributors.filter((c) => Array.isArray(c?.families) && c.families.includes(fam));
+    if (!runs.length) continue;
+    const rShown = runs.slice(0, PROMISE_DETAIL_CAP).map((r) => `${r.id || "?"} (${r.branch || "unknown"})`);
+    const rMore = runs.length > PROMISE_DETAIL_CAP ? `, +${runs.length - PROMISE_DETAIL_CAP} more` : "";
+    famParts.push(`${fam}: ${rShown.join(", ")}${rMore}`);
+  }
+  const writersLine = famParts.length ? `Writers: ${famParts.join("; ")}` : "";
+
+  const target = promiseContext.unpushedBaseBranch || "the unpushed base branch";
+  const actionLine = `Action: land ${target} on master first, or use review override auth.`;
+  return [elevatedLine, baseLine, writersLine, actionLine].filter(Boolean).join("\n");
+}
+
+/**
+ * idea-3552: compact metric lines (each <= 240 chars to survive appendLog MAX_TEXT) for a mixed-writer promise refusal.
+ * Full path / branch / contributor lists are preserved in each line's `refs`.
+ * @param {Record<string, any> | null | undefined} promiseContext
+ * @param {string | string[]} writer
+ * @returns {Array<{text: string, refs: string[]}>}
+ */
+export function formatPromiseScopeMetrics(promiseContext, writer) {
+  if (!promiseContext || typeof promiseContext !== "object") return [];
+  const writerList = [...new Set((Array.isArray(writer) ? writer : String(writer ?? "").split("+")).map((w) => String(w ?? "").trim()).filter(Boolean))];
+  if (writerList.length <= 1) return [];
+  const out = [];
+  const caps = Array.isArray(promiseContext.riskClasses) ? promiseContext.riskClasses : [];
+  const paths = Array.isArray(promiseContext.elevatingPaths) ? promiseContext.elevatingPaths : [];
+  const pathRefs = paths.map((p) => String(p?.path ?? "")).filter(Boolean);
+  const pathItems = paths.map((p) => {
+    const pcaps = Array.isArray(p?.capabilities) && p.capabilities.length ? `(${p.capabilities.join(",")})` : "";
+    return `${p?.path ?? ""}${pcaps}`;
+  });
+  out.push({
+    text: pathItems.length
+      ? fitMetricList(`review-writer-promise: elevated=${caps.join(",") || "path-risk"} paths=`, pathItems)
+      : `review-writer-promise: elevated=explicit-stakes`,
+    refs: pathRefs,
+  });
+
+  const unpushed = Array.isArray(promiseContext.unpushedBranches) ? promiseContext.unpushedBranches : [];
+  const basePrefix = `review-writer-promise: base=${promiseContext.scanBaseRef || "base"}@${promiseContext.scanBaseSha || "?"}${promiseContext.requestedRange ? ` not=${promiseContext.requestedRange}` : ""}`;
+  out.push({
+    text: unpushed.length
+      ? fitMetricList(`${basePrefix} unpushed=`, unpushed)
+      : basePrefix.slice(0, PROMISE_METRIC_MAX),
+    refs: unpushed,
+  });
+
+  const contributors = Array.isArray(promiseContext.contributors) ? promiseContext.contributors : [];
+  const byFam = [];
+  for (const fam of writerList) {
+    const runs = contributors.filter((c) => Array.isArray(c?.families) && c.families.includes(fam));
+    if (!runs.length) continue;
+    byFam.push({ fam, runs, items: runs.map((r) => `${r.id || "?"}@${r.branch || "unknown"}`) });
+  }
+  if (byFam.length) {
+    const allRefs = contributors.map((c) => `${c?.id || "?"}@${c?.branch || "unknown"}`);
+    const combined = `review-writer-promise: writers=${byFam.map(({ fam, items }) => `${fam}:${items.slice(0, PROMISE_DETAIL_CAP).join(",")}${items.length > PROMISE_DETAIL_CAP ? `,+${items.length - PROMISE_DETAIL_CAP}more` : ""}`).join(";")}`;
+    if (combined.length <= PROMISE_METRIC_MAX) {
+      out.push({ text: combined, refs: allRefs });
+    } else {
+      for (const { fam, runs, items } of byFam) {
+        out.push({
+          text: fitMetricList(`review-writer-promise: writer=${fam} runs=`, items),
+          refs: runs.map((r) => `${r?.id || "?"}@${r?.branch || "unknown"}`),
+        });
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * The refusal text: "review waits: <family> capped until <reset ISO>" + the retry hint (no needs-you required).
  * idea-2217 `crossReason`: the claude-cross refusal of a pinned Claude reviewer (same-model:<line> free=<lines>) names the
  * free lines in the hint. B3 `family`: whose lines crossReason names (default claude: "Claude line"; gemini: "Gemini line").
- * @param {{writer?: string | string[], independent?: boolean, waitingOn?: string[], reservedOn?: string[], reservedReasons?: Record<string, string>, resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string, family?: string, disabledOn?: string[], structuralReasons?: Record<string, string>}} [opts]
+ * @param {{writer?: string | string[], independent?: boolean, waitingOn?: string[], reservedOn?: string[], reservedReasons?: Record<string, string>, resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string, family?: string, disabledOn?: string[], structuralReasons?: Record<string, string>, promiseContext?: Record<string, any> | null}} [opts]
  */
-export function formatReviewWaits({ writer, independent = false, waitingOn = [], reservedOn = [], reservedReasons = {}, disabledOn = [], structuralReasons = {}, resets = {}, pinned = "", details = {}, crossReason = "", family = DEFAULT_REVIEW_FAMILY } = {}) {
+export function formatReviewWaits({ writer, independent = false, waitingOn = [], reservedOn = [], reservedReasons = {}, disabledOn = [], structuralReasons = {}, resets = {}, pinned = "", details = {}, crossReason = "", family = DEFAULT_REVIEW_FAMILY, promiseContext = null } = {}) {
+  const promiseNote = formatPromiseScopeNote(promiseContext, writer);
+  const withPromise = (msg) => (promiseNote ? `${msg}\n${promiseNote}` : msg);
   const w = (Array.isArray(writer) ? writer : [writer]).filter(Boolean).join("+") || "?";
   // U4 (review-rule.mjs reviewRuleFor): a writer token naming no known family fails closed, pinned or not.
   const toks = (Array.isArray(writer) ? writer : [writer]).flatMap((x) => String(x ?? "").split("+")).map((x) => x.trim());
@@ -1723,7 +1847,7 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
       : ambiguous
         ? `${fam} self-review refused: ${crossReason}`
         : "Unpin, or pin another family";
-    return `review waits: pinned provider "${pinned}" is the writer's own family; ${rule}. ${tail}.`;
+    return withPromise(`review waits: pinned provider "${pinned}" is the writer's own family; ${rule}. ${tail}.`);
   }
   const cappedParts = waitingOn.map((f) => `${f} capped${resets[f] ? ` until ${resets[f]}` : " (no reset time known)"}${details[f] ? ` (${details[f]})` : ""}`);
   const reservedParts = reservedOn.map((f) => reservedReasons[f] === "canary-in-flight"
@@ -1749,7 +1873,7 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
   }
   if (disabledOn.length && (reservedOn.length || waitingOn.length)) hint += `; ${disabledFix}`;
   const why = ambiguous ? ` ${fam} self-review refused: ${crossReason}.` : "";
-  return `review waits: ${parts.join(", ")}; ${rule}.${why} No same-family substitute; ${hint}.`;
+  return withPromise(`review waits: ${parts.join(", ")}; ${rule}.${why} No same-family substitute; ${hint}.`);
 }
 
 // Tier A has one cumulative record. No range filters, first-parent exclusions,
@@ -1758,6 +1882,16 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
 // scope's commits were made (widenBranchRuns); a run whose worktree is gone and whose log cannot be read is an extra writer.
 // idea-2950 A r2 (rn-1db3cb58c13a): Tier A never takes a host observation. An end-state git snapshot cannot prove an opaque
 // command wrote nothing (H1/H3), so every late may-write call counts here exactly as before idea-2950 (no `observed` key).
+function runBranchLabel(run, worktrees) {
+  const labeled = String(run?.labels?.branch || "").replace(/^origin\//, "").trim();
+  if (labeled) return labeled;
+  const wt = run?.cwd && worktrees?.get(run.cwd)?.branches?.[0];
+  if (wt) return wt;
+  const unit = String(run?.labels?.unit || "").replace(/^origin\//, "").trim();
+  if (unit) return unit;
+  return worktreeNameOfCwd(run?.cwd) || "unknown";
+}
+
 export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null }) {
   const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
   let runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents, worktrees)))];
@@ -1772,10 +1906,12 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
   }
   const families = new Set(explicitWriterFamilies(labels));
   const writers = [...judged.runs, ...extras.filter(run => !judged.runs.includes(run))];
+  const contributors = [];
   for (const run of writers) {
     const writer = writerFamiliesOfRun(run);
     if (writer.unresolved || !writer.families.length) throw new Error("Unknown Tier A writer family");
     for (const family of writer.families) families.add(family);
+    contributors.push({ id: String(run?.id ?? ""), branch: runBranchLabel(run, worktrees), families: [...writer.families] });
   }
-  return { families: [...families].sort(), writerLabels: writers.map(run => run.labels) };
+  return { families: [...families].sort(), writerLabels: writers.map(run => run.labels), contributors };
 }
