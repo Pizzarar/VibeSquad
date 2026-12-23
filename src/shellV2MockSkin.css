@@ -434,6 +434,10 @@ html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:ha
 html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:has(> .shell-v2-home-rail) > .shell-v2-frame {
   margin-inline-start: -66px;
 }
+/* Even if chat mode is active underneath, never show the chat header above an open station panel. */
+html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"] > .boring-main:has(> .shell-v2-workspace > .shell-v2-station-panel:not([hidden])) > .boring-topbar {
+  display: none;
+}
 
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar {
   box-sizing: border-box;
@@ -800,6 +804,55 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar button.sh
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar button.shell-v2-mock-more-action:hover,
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar button.shell-v2-mock-more-action[aria-pressed="true"] {
   background: var(--panel-hi);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2-mock-more-actions button.boring-crunch-pill {
+  width: 100%;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 400;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0;
+  white-space: nowrap;
+  text-align: left;
+  opacity: 1;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2-mock-more-actions button.boring-crunch-pill .boring-crunch-label {
+  flex: 0 0 auto;
+  white-space: pre;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2-mock-more-actions button.boring-crunch-pill .boring-crunch-squad {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2-mock-more-actions button.boring-crunch-pill:hover:not(:disabled) {
+  background: var(--panel-hi);
+  color: var(--text);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2-mock-more-actions button.boring-crunch-pill[aria-pressed="true"].on {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel-hi));
+  box-shadow: inset 3px 0 0 var(--accent);
+  font-weight: 600;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2-mock-more-actions button.boring-crunch-pill:disabled {
+  cursor: progress;
+  opacity: 1;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2-mock-more-actions button.boring-crunch-pill[data-failed],
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2-mock-more-actions button.boring-crunch-pill[data-failed][aria-pressed]:hover:not(:disabled) {
+  color: var(--st-err, var(--hot-pink));
+  font-weight: 600;
 }
 
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-measure {

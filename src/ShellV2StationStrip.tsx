@@ -58,7 +58,8 @@ export type MockBarChrome = {
   projectSwitcher: ReactNode;
   rightCluster: ReactNode;
   moreActions: ReactNode;
-  closeMoreRef?: MutableRefObject<(() => void) | null>;
+  closeMoreRef?: MutableRefObject<((opts?: { restoreFocus?: boolean }) => void) | null>;
+  onMoreOpen?: () => void;
 };
 
 function mockDefaultOrder(stationIds: readonly string[]): string[] {
@@ -134,11 +135,11 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const [fitCount, setFitCount] = useState<number>(primaryTabs.length);
 
   if (mockBar?.closeMoreRef) {
-    mockBar.closeMoreRef.current = () => {
+    mockBar.closeMoreRef.current = (opts) => {
       const more = moreRef.current;
       if (more?.open) {
         more.open = false;
-        more.querySelector("summary")?.focus();
+        if (opts?.restoreFocus !== false) more.querySelector("summary")?.focus();
       }
     };
   }
@@ -549,6 +550,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
           {visiblePrimary.map((item, index) => renderTab(item, index, primaryTabs, groups.primary))}
         </nav>
         <details ref={moreRef} className="shell-v2-station-more shell-v2-mock-more" data-active={moreActive || undefined}
+          onToggle={event => {
+            if (event.currentTarget.open) mockBar.onMoreOpen?.();
+          }}
           onKeyDown={event => {
             if (event.key !== "Escape" || !event.currentTarget.open) return;
             event.preventDefault();
@@ -556,7 +560,11 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
             event.currentTarget.open = false;
             event.currentTarget.querySelector("summary")?.focus();
           }}>
-          <summary className="shell-v2-station-more-summary shell-v2-mock-more-summary" aria-label="More stations" data-testid="shell-v2-mock-more-trigger">More ▾</summary>
+          <summary className="shell-v2-station-more-summary shell-v2-mock-more-summary" aria-label="More stations" data-testid="shell-v2-mock-more-trigger"
+            onClick={event => {
+              const details = event.currentTarget.closest("details");
+              if (details && !details.open) mockBar.onMoreOpen?.();
+            }}>More ▾</summary>
           <div className="shell-v2-station-more-menu shell-v2-mock-more-menu" role="group" aria-label="More stations" data-testid="shell-v2-mock-more-menu">
             {overflowPrimary.length > 0 && <div className="shell-v2-mock-more-group" data-testid="shell-v2-mock-overflow-tabs">
               {overflowPrimary.map((item, index) => renderTab(item, fitCount + index, primaryTabs, groups.primary, true))}
