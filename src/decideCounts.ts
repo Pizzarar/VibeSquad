@@ -1,5 +1,6 @@
 import { matchesChatDecision } from "./attentionItems.ts";
 import { isViewAsleep } from "./boringFolders.ts";
+import { messageSource } from "./contextChipLogic.ts";
 import type { DecisionItem } from "./BoringDecisionDesk";
 import type { ChatDecisionState } from "./DecisionCard";
 import { scopedChatAskId } from "./decisionLogic.ts";
@@ -138,6 +139,7 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
     unloggedChatOffersByProject.set(projectId, unlogged);
     if (asleepProjects.has(projectId)) {
       asleepOfferCount += unlogged.length;
+      for (const offer of unlogged) noteAsleepTs(Date.parse(messageSource(offer.sourceRef)?.timestamp ?? ""));
     } else {
       awakeOfferCount += unlogged.length;
       byProject.set(projectId, (byProject.get(projectId) ?? 0) + unlogged.length);

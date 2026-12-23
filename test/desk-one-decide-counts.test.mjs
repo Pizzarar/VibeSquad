@@ -148,3 +148,32 @@ test("computeDecideCounts: waiting proposals join awake total and byProject; asl
   assert.equal(counts.byProject.has("sleepy"), false, "asleep project excluded from byProject");
   assert.equal(counts.asleepCount, 4, "1 asleep decision + 3 asleep proposals");
 });
+
+test("idea-3596: asleepOldestTs includes unlogged chat ask sourceRef timestamps", () => {
+  const views = [makeView("vibesquad"), makeView("sleepy", "Sleep")];
+  const folders = [{ name: "Sleep", asleep: true }];
+  const chatTs = Date.UTC(2026, 11, 23, 12, 0, 0);
+  const chatRef = `message:rn-sleep-chat/${new Date(chatTs).toISOString()}`;
+  const chatOnly = computeDecideCounts({
+    decisions: [],
+    views,
+    folders,
+    chatOffersByProject: new Map([
+      ["sleepy", [{ id: "c-sleep", summary: "Sleep chat?", action: "Yes", alternatives: [], answered: false, riffLane: null, sourceRef: chatRef }]],
+    ]),
+    decisionsKnown: true,
+  });
+  assert.equal(chatOnly.asleepCount, 1);
+  assert.equal(chatOnly.asleepOldestTs, chatTs, "asleep project with only a chat ask reports its age");
+
+  const withNewerLog = computeDecideCounts({
+    decisions: [{ id: "d-sleep", squad: "sleepy", lane: "desk", ask: "Newer", kind: "yesno", ts: chatTs + 60_000 }],
+    views,
+    folders,
+    chatOffersByProject: new Map([
+      ["sleepy", [{ id: "c-sleep", summary: "Older chat?", action: "Yes", alternatives: [], answered: false, riffLane: null, sourceRef: chatRef }]],
+    ]),
+    decisionsKnown: true,
+  });
+  assert.equal(withNewerLog.asleepOldestTs, chatTs, "older unlogged chat ask beats newer logged decision");
+});

@@ -3527,7 +3527,15 @@ export function BoringDecisionDesk({
       ? `${hiddenAsleepParts[0]} and ${hiddenAsleepParts[1]}`
       : `${hiddenAsleepParts.slice(0, -1).join(", ")} and ${hiddenAsleepParts[hiddenAsleepParts.length - 1]}`;
   const hiddenAsleepOldest = [
-    ...(decideCounts.asleepOldestTs ? [{ ts: decideCounts.asleepOldestTs, label: "ask" }] : []),
+    ...decideCounts.asleepDecisions.flatMap((item) =>
+      hiddenAsleepIds.has(item.squad.toLowerCase()) && Number.isFinite(item.ts) && item.ts > 0 ? [{ ts: item.ts, label: "ask" }] : []),
+    ...[...(decideCounts.unloggedChatOffersByProject?.entries() ?? [])].flatMap(([projectId, offers]) =>
+      hiddenAsleepIds.has(projectId.toLowerCase())
+        ? offers.flatMap((offer) => {
+          const ts = Date.parse(messageSource(offer.sourceRef)?.timestamp ?? "");
+          return Number.isFinite(ts) && ts > 0 ? [{ ts, label: "ask" }] : [];
+        })
+        : []),
     ...hiddenAsleepWaitingRows.flatMap((r) => (Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "waiting" }] : [])),
     ...hiddenAsleepStoppedRows.flatMap((r) => (Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "stopped" }] : [])),
     ...hiddenAsleepHeldRows.flatMap((r) => (r.since && Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "held" }] : [])),
@@ -3983,7 +3991,7 @@ export function BoringDecisionDesk({
       {isOneDecide && hasHiddenAsleep && (
         <div className="boring-one-decide-scope" data-testid="decide-asleep-scope">
           {anyAsleepShown ? "Heading counts awake projects only" : "Awake projects only"} · {hiddenAsleepSummary} in {anyAsleepShown ? "other " : ""}asleep projects not shown
-          {!anyAsleepShown && hiddenAsleepOldest ? ` (oldest ${hiddenAsleepOldest.label} ${formatAge(hiddenAsleepOldest.ts, now)})` : ""} ·{" "}
+          {hiddenAsleepOldest ? ` (oldest ${hiddenAsleepOldest.label} ${formatAge(hiddenAsleepOldest.ts, now)})` : ""} ·{" "}
           <button type="button" className="boring-decision-offscreen-link" data-testid="decide-show-asleep" onClick={() => {
             const firstHidden = hiddenAsleepPills.find((p) => asleepAskCount(p.squadId) > 0) ?? hiddenAsleepPills[0];
             if (firstHidden) setRevealSquad(firstHidden.squadId);
