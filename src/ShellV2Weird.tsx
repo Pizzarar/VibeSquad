@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { FOREHEAD_OVERLAYS, MASCOT_FOREHEAD, mascotFile, mascotSrcSet, overlayFile, type MascotRole, type MascotState } from "./shellV2Weird";
+import { FOREHEAD_OVERLAYS, MASCOT_FOREHEAD, mascotFile, mascotSrcSet, overlayFile, type MascotRole, type MascotState } from "./shellV2WeirdAssets";
 import { PLAIN_EVENT, readPlain, writePlain } from "./shellV2Logic";
 
 /** Mascot slot (40x40 + 24px "+N" box). Art is aria-hidden; "+N" is read-layer text outside the art box. */
