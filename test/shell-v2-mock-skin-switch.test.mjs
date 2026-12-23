@@ -7,7 +7,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { PNG } from "pngjs";
 import { browserSkipReason, findBrowser, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
-import { applySkin, readSkin, SKIN_EVENT, SKIN_KEY, SKIN_VALUE, writeSkin } from "../src/shellV2Logic.ts";
+import { applySkin, readSkin, readSkinChoice, SKIN_EVENT, SKIN_KEY, SKIN_OFF_VALUE, SKIN_VALUE, writeSkin } from "../src/skin.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const SCRATCH = "/home/brimblebean/.vibesquad/scratch/VibeSquad/mock-b0";
@@ -23,56 +23,99 @@ function makeMemoryStorage() {
   };
 }
 
-test("vs.skin switch helper defaults off, toggles localStorage + html[data-skin], and emits event", () => {
-  const prevStorage = globalThis.localStorage;
-  const prevDoc = globalThis.document;
-  const prevWin = globalThis.window;
+function withGlobals(globals, fn) {
+  const prev = Object.fromEntries(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  for (const [k, value] of Object.entries(globals)) Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
+  try { return fn(); } finally {
+    for (const [k, d] of Object.entries(prev)) {
+      if (d) Object.defineProperty(globalThis, k, d);
+      else delete globalThis[k];
+    }
+  }
+}
+
+test("vs.skin is on unless it is \"off\", toggles localStorage + html[data-skin], and emits event", () => {
   const storage = makeMemoryStorage();
   const dataset = {};
   const events = [];
-  globalThis.localStorage = storage;
-  globalThis.document = { documentElement: { dataset } };
-  globalThis.window = { dispatchEvent: (e) => events.push(e.type) };
-  try {
+  withGlobals({ localStorage: storage, document: { documentElement: { dataset } }, window: { dispatchEvent: (e) => events.push(e.type) } }, () => {
     assert.equal(SKIN_KEY, "vs.skin");
     assert.equal(SKIN_VALUE, "final-mock");
-    assert.equal(readSkin(), false);
+    assert.equal(SKIN_OFF_VALUE, "off");
+    assert.equal(readSkin(), true, "unset means the new look");
     applySkin();
-    assert.equal(dataset.skin, undefined);
+    assert.equal(dataset.skin, "final-mock");
 
     storage.setItem(SKIN_KEY, "other");
+    assert.equal(readSkin(), true, "an unknown value means the new look");
+
+    writeSkin(false);
+    assert.equal(storage.get(SKIN_KEY), "off");
     assert.equal(readSkin(), false);
+    assert.equal("skin" in dataset, false);
+    assert.deepEqual(events, [SKIN_EVENT]);
 
     writeSkin(true);
     assert.equal(storage.get(SKIN_KEY), "final-mock");
     assert.equal(readSkin(), true);
     assert.equal(dataset.skin, "final-mock");
-    assert.deepEqual(events, [SKIN_EVENT]);
-
-    writeSkin(false);
-    assert.equal(storage.has(SKIN_KEY), false);
-    assert.equal(readSkin(), false);
-    assert.equal(dataset.skin, undefined);
     assert.deepEqual(events, [SKIN_EVENT, SKIN_EVENT]);
-  } finally {
-    globalThis.localStorage = prevStorage;
-    globalThis.document = prevDoc;
-    globalThis.window = prevWin;
-  }
+  });
 });
 
-test("index.html pre-paint script mirrors vs.skin=final-mock before first paint and leaves off unset", () => {
+test("Psycho mode keeps the new look off but remembers the choice", () => {
+  const dataset = { vibe: "fun", skin: "final-mock" };
+  withGlobals({ localStorage: makeMemoryStorage(), document: { documentElement: { dataset } }, window: { dispatchEvent() {} } }, () => {
+    writeSkin(true);
+    assert.equal(readSkin(), false);
+    assert.equal(readSkinChoice(), true);
+    assert.equal("skin" in dataset, false);
+    dataset.vibe = "boring";
+    applySkin();
+    assert.equal(dataset.skin, "final-mock");
+  });
+});
+
+test("blocked storage still gets the new look, and the switch works in this tab", () => {
+  const storage = makeMemoryStorage();
+  const refuse = () => { throw new Error("denied"); };
+  const dataset = {};
+  withGlobals({ localStorage: { getItem: refuse, setItem: refuse }, document: { documentElement: { dataset } }, window: { dispatchEvent() {} } }, () => {
+    assert.equal(readSkin(), true);
+    writeSkin(false);
+    assert.equal(readSkin(), false);
+    assert.equal("skin" in dataset, false);
+    // A write that saves clears the in-memory choice, so later tests read storage again.
+    globalThis.localStorage = storage;
+    writeSkin(true);
+    assert.equal(readSkin(), true);
+  });
+});
+
+test("index.html pre-paint script agrees with skin.ts for every saved value, vibe and blocked storage", () => {
   const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
   const code = /<script>([\s\S]*?)<\/script>/.exec(html)[1];
-  for (const val of [null, "", "other", "final-mock"]) {
-    const documentElement = { dataset: {} };
-    vm.runInNewContext(code, {
-      document: { documentElement },
-      localStorage: { getItem: (k) => (k === "vs.skin" ? val : null) },
-      window: { matchMedia: () => ({ matches: true }) },
-      matchMedia: () => ({ matches: true }),
-    });
-    assert.equal(documentElement.dataset.skin, val === "final-mock" ? "final-mock" : undefined);
+  const blocked = Symbol("blocked");
+  for (const vibe of [null, "boring", "fun"]) {
+    for (const val of [null, "", "other", "final-mock", "off", blocked]) {
+      const localStorage = { getItem: (k) => {
+        if (k === "vs.skin") { if (val === blocked) throw new Error("denied"); return val; }
+        if (k === "vs.prefs.v1") return JSON.stringify(vibe ? { "app.vibe": vibe } : {});
+        return k === "vs.vibeMigratedNormal" ? "1" : null;
+      } };
+      const documentElement = { dataset: {} };
+      vm.runInNewContext(code, {
+        document: { documentElement },
+        localStorage,
+        window: { matchMedia: () => ({ matches: true }) },
+        matchMedia: () => ({ matches: true }),
+      });
+      const label = `vibe=${vibe} skin=${String(val)}`;
+      const on = val !== "off" && vibe !== "fun";
+      assert.equal(documentElement.dataset.vibe, vibe === "fun" ? "fun" : "boring", label);
+      assert.equal(documentElement.dataset.skin, on ? "final-mock" : undefined, label);
+      assert.equal(withGlobals({ localStorage, document: { documentElement } }, readSkin), on, `skin.ts ${label}`);
+    }
   }
 });
 
