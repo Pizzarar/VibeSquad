@@ -1183,7 +1183,7 @@ test("One Chat composer exposes Provider switcher, handoff-to-provider button, a
   assert.match(composerSrc, /Switching to \{boringConfig\.effectiveProv\.name\} on your next message/);
 
   // ComposerMore renders provider on the config toggle button
-  assert.match(composerMoreSrc, /config\.provider && <span className="shell-v2-chat-config-provider">\{config\.provider\}<\/span>/);
+  assert.match(composerMoreSrc, /config\.provider && <span className="shell-v2-chat-config-provider" data-staged=\{config\.staged \|\| undefined\}>\{config\.provider\}<\/span>/);
 
   // BoringAde -> BoringShellV2 -> ShellV2RightStack -> AgentDrawer wires onSuccessor for Overlord One Chat
   assert.match(boringAdeSrc, /<BoringShellV2[\s\S]*?onSuccessor=\{onSuccessor\}/);
