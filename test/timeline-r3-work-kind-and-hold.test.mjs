@@ -126,10 +126,16 @@ test("timeline-history carries vs.work-id and vs.work-kind; vs.work-kind wins; l
   }
   assert.equal(byUnit.get("folder-rev").kind, null);
   assert.equal("workId" in byUnit.get("folder-rev"), false);
-  assert.equal(byUnit.get("folder-conflict").kind, null);
-  assert.equal("workId" in byUnit.get("folder-conflict"), false);
-  assert.equal("runId" in byUnit.get("folder-conflict"), false);
-  assert.equal("agentId" in byUnit.get("folder-conflict"), false, "conflicting writer agentIds must be omitted");
+  // Distinct writer workIds in the same worktree stay as separate runs (hub122 H4), never collapsed.
+  const conflicts = snap.units.filter(u => u.unit === "folder-conflict");
+  assert.equal(conflicts.length, 2, "distinct workIds in one worktree must emit separate units");
+  const cfA = conflicts.find(u => u.workId === "wrk_a");
+  const cfB = conflicts.find(u => u.workId === "wrk_b");
+  assert.ok(cfA && cfB);
+  assert.equal(cfA.kind, "deliver");
+  assert.equal(cfA.agentId, "rn-cf-1");
+  assert.equal(cfB.kind, "explore");
+  assert.equal(cfB.agentId, "rn-cf-2");
 });
 
 test("timeline-history emits runId, attemptId, agentId, promiseId and revision only when recorded and unambiguous", async t => {
@@ -208,9 +214,14 @@ test("timeline-history emits runId, attemptId, agentId, promiseId and revision o
     assert.equal(k in bare, false, `missing/reviewer ${k} must be omitted`);
   }
 
-  const pconf = byUnit.get("u-pconflict");
-  assert.equal("promiseId" in pconf, false);
-  assert.equal("revision" in pconf, false, "revision must not emit when promiseId conflicts");
+  // Distinct promiseIds in the same worktree stay as separate runs (hub122 H4), never collapsed.
+  const pconfs = snap.units.filter(u => u.unit === "u-pconflict");
+  assert.equal(pconfs.length, 2, "distinct promiseIds in one worktree must emit separate units");
+  const pA = pconfs.find(u => u.promiseId === "p-a");
+  const pB = pconfs.find(u => u.promiseId === "p-b");
+  assert.ok(pA && pB);
+  assert.equal(pA.revision, 2);
+  assert.equal("revision" in pB, false);
 
   const alt = byUnit.get("u-alt");
   assert.equal(alt.agentId, "rn-explicit-id");

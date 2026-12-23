@@ -24,6 +24,11 @@ import { ROLE_KEYS } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { REVIEWABLE_ROLES } from "../server/review-rule.mjs";
 
+export type ActionableItem =
+  | { kind: "held-work"; id: string; text: string }
+  | { kind: "blocked-unit"; id: string; text: string }
+  | { kind: "ask-agent"; id: string; text: string };
+
 export type FeatureRow = {
   key: string; name: string;
   nameSource: "work" | "promise" | "proposal" | "unit" | "job" | "lane";
@@ -44,6 +49,12 @@ export type FeatureRow = {
   workIds?: string[];
   /** Recorded promise ids (lowercase) linked to this row at a compatible revision (additive). */
   promiseIds?: string[];
+  /** Revision-qualified promise keys (e.g. "p@1", "p@2") linked to this row (additive). */
+  promiseGroups?: string[];
+  /** Every actionable item that makes this row "needs-owner" (additive). */
+  actionableItems?: ActionableItem[];
+  /** Exact held work id to target when unambiguous (sole actionable item is held-work); null when multiple or non-work (additive). */
+  actionableWorkId?: string | null;
 };
 export type AgentError = { id: string; reason: string; name: string };
 export type ComingRow = { key: string; name: string; source: "promise" | "work" | "proposal" | "laneNext"; state: string; awaitingOwnerOk: boolean; laneId: string };
@@ -85,6 +96,94 @@ const SOURCE_OF: Record<Rank, NameSource> = { work: "work", promise: "promise", 
 const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const low = (v: string) => v.toLowerCase();
 const sameStr = (a?: string | null, b?: string | null) => typeof a === "string" && typeof b === "string" && low(a) === low(b);
+
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+/** Shared identity helpers (used for row grouping, fallback keys, landing times, dependencies, and history). */
+export function parseRevision(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && /^\d+$/.test(v.trim())) return Number(v.trim());
+  return null;
+}
+export function promiseGroupKey(proposalId: string, revision: number | null): string {
+  return `${low(clean(proposalId).replace(/^proposal:/i, ""))}@${revision === null ? "?" : revision}`;
+}
+export function shasMatch(a: string, b: string): boolean {
+  const la = low(clean(a));
+  const lb = low(clean(b));
+  if (!la || !lb) return false;
+  if (la === lb) return true;
+  return HEX_SHA_RE.test(la) && HEX_SHA_RE.test(lb) && (la.startsWith(lb) || lb.startsWith(la));
+}
+export function shaSetHas(set: ReadonlySet<string>, sha: string): boolean {
+  const ls = low(clean(sha));
+  if (!ls) return false;
+  if (set.has(ls)) return true;
+  if (!HEX_SHA_RE.test(ls)) return false;
+  for (const s of set) {
+    if (shasMatch(s, ls)) return true;
+  }
+  return false;
+}
+export function shaSetsOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  for (const sha of a) if (shaSetHas(b, sha)) return true;
+  return false;
+}
+export function shaSetsConflict(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  return a.size > 0 && b.size > 0 && !shaSetsOverlap(a, b);
+}
+export function revisionsConflict(a: number | null, b: number | null): boolean {
+  return a !== null && b !== null && a !== b;
+}
+export function promiseRevisionSetsConflict(a: ReadonlySet<number | null>, b: ReadonlySet<number | null>): boolean {
+  const aKnown = [...a].filter((x): x is number => x !== null);
+  const bKnown = [...b].filter((x): x is number => x !== null);
+  if (!aKnown.length || !bKnown.length) return false;
+  return !aKnown.some(r => bKnown.includes(r));
+}
+export function promiseRevisionMapsConflict(
+  a: ReadonlyMap<string, ReadonlySet<number | null>>,
+  b: ReadonlyMap<string, ReadonlySet<number | null>>,
+): boolean {
+  for (const [pid, aRevs] of a.entries()) {
+    const bRevs = b.get(pid);
+    if (bRevs && promiseRevisionSetsConflict(aRevs, bRevs)) return true;
+  }
+  return false;
+}
+export type RecordedIdentity = {
+  workIds: ReadonlySet<string>;
+  runIds: ReadonlySet<string>;
+  shas: ReadonlySet<string>;
+  rawUnitIds?: ReadonlySet<string>;
+  promiseRevs: ReadonlyMap<string, ReadonlySet<number | null>>;
+};
+/**
+ * One shared rule for "are these two records the same thing":
+ * work id, run id, landing SHA, promise id WITH revision.
+ * Different SHAs or different revisions for the same promise never merge.
+ */
+export function sameRecordedIdentity(a: RecordedIdentity, b: RecordedIdentity): boolean {
+  if (shaSetsConflict(a.shas, b.shas)) return false;
+  if (promiseRevisionMapsConflict(a.promiseRevs, b.promiseRevs)) return false;
+  if (shaSetsOverlap(a.shas, b.shas)) return true;
+  for (const id of a.workIds) if (b.workIds.has(id)) return true;
+  for (const id of a.runIds) if (b.runIds.has(id)) return true;
+  if (a.rawUnitIds && b.rawUnitIds) {
+    for (const id of a.rawUnitIds) if (b.workIds.has(id)) return true;
+    for (const id of b.rawUnitIds) if (a.workIds.has(id)) return true;
+    for (const id of a.rawUnitIds) if (b.rawUnitIds.has(id)) return true;
+  } else {
+    if (a.rawUnitIds) for (const id of a.rawUnitIds) if (b.workIds.has(id)) return true;
+    if (b.rawUnitIds) for (const id of b.rawUnitIds) if (a.workIds.has(id)) return true;
+  }
+  for (const [pid, aRevs] of a.promiseRevs.entries()) {
+    const bRevs = b.promiseRevs.get(pid);
+    if (!bRevs) continue;
+    for (const r of aRevs) if (bRevs.has(r)) return true;
+  }
+  return false;
+}
 
 /** A worker name ("Desk160"), a raw id (rn-…, work-…, uuid, long hex, proposal:…) or a path/branch: never shown as a feature name. */
 function unshowable(text: string): boolean {
@@ -168,7 +267,8 @@ type Acc = {
   key: string; cands: Cand[]; states: { state: WorkState; dismiss?: AgentError; stopped?: boolean }[];
   next: string | null; reason: string | null; reasonCode: string | null; ask: FeatureRow["ask"]; tool: FeatureRow["tool"];
   agentIds: string[]; laneIds: string[]; ids: Set<string>; rawNext: string | null;
-  workIds: string[]; promiseIds: string[];
+  workIds: string[]; promiseIds: string[]; promiseGroups: string[];
+  actionableItems: ActionableItem[];
 };
 const STATE_RANK: Record<WorkState, number> = { "needs-owner": 0, running: 1, errored: 2, unknown: 3, idle: 4, done: 5 };
 
@@ -238,20 +338,22 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   const work = (status?.work ?? []).filter(w => sameStr(w.project, projectId));
   const workById = new Map(work.map(w => [w.workId, w]));
   type PromiseEntry = NonNullable<SchedulerStatus["promises"]>[number];
-  const parseRev = (v: unknown): number | null => {
-    if (typeof v === "number" && Number.isFinite(v)) return v;
-    if (typeof v === "string" && /^\d+$/.test(v.trim())) return Number(v.trim());
-    return null;
-  };
+  const parseRev = parseRevision;
   const promiseById = new Map<string, PromiseEntry>();
   const promiseByIdRev = new Map<string, PromiseEntry>();
+  const promiseRevisions = new Map<string, Set<number>>();
   const projectPromises: PromiseEntry[] = [];
   for (const p of status?.promises ?? []) {
     if (sameStr(p.project, projectId) && clean(p.proposalId)) {
       projectPromises.push(p);
       const id = low(clean(p.proposalId));
       const rev = parseRev(p.revision);
-      if (rev !== null && !promiseByIdRev.has(`${id}@${rev}`)) promiseByIdRev.set(`${id}@${rev}`, p);
+      if (rev !== null) {
+        if (!promiseByIdRev.has(`${id}@${rev}`)) promiseByIdRev.set(`${id}@${rev}`, p);
+        const set = promiseRevisions.get(id) ?? new Set<number>();
+        set.add(rev);
+        promiseRevisions.set(id, set);
+      }
       const prev = promiseById.get(id);
       if (!prev) promiseById.set(id, p);
       else {
@@ -260,15 +362,31 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       }
     }
   }
+  const hasMultipleRevs = (proposalId: string): boolean => (promiseRevisions.get(low(clean(proposalId)))?.size ?? 0) > 1;
+  const isCurrentPromiseRev = (proposalId: string, rev: number | null): boolean => {
+    const pid = low(clean(proposalId));
+    const cur = promiseById.get(pid);
+    const curRev = parseRev(cur?.revision);
+    if (hasMultipleRevs(pid)) return rev !== null && curRev !== null && rev === curRev;
+    return rev === null || curRev === null || rev === curRev;
+  };
+  const promiseFallbackKey = (proposalId: string, rev: number | null): string => {
+    const pid = low(clean(proposalId));
+    if (rev !== null && (hasMultipleRevs(pid) || !isCurrentPromiseRev(pid, rev))) {
+      return `promise:${pid}@${rev}`;
+    }
+    return `promise:${pid}`;
+  };
   const agentPromiseRev = (m: Member): number | null => {
     const l = labelsOf(m.agent);
-    return parseRev(l["vs.promise-rev"] ?? l["vs.promise-revision"]);
+    return parseRev(l["vs.promise-rev"] ?? l["vs.promise-revision"] ?? l["vs.auth-revision"]);
   };
   const promiseOfAgent = (m: Member): PromiseEntry | undefined => {
     const ref = low(clean(labelsOf(m.agent)["vs.promise-ref"]).replace(/^proposal:/i, ""));
     if (!ref) return undefined;
     const rev = agentPromiseRev(m);
     if (rev !== null) return promiseByIdRev.get(`${ref}@${rev}`);
+    if (hasMultipleRevs(ref)) return undefined;
     return promiseById.get(ref);
   };
   const proposalTitleById = (proposalId: string): string => {
@@ -359,13 +477,17 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   const accs = new Map<string, Acc>();
   const acc = (key: string, lane: string): Acc => {
     let a = accs.get(key);
-    if (!a) { a = { key, cands: [], states: [], next: null, reason: null, reasonCode: null, ask: null, tool: null, agentIds: [], laneIds: [], ids: new Set(), rawNext: null, workIds: [], promiseIds: [] }; accs.set(key, a); }
+    if (!a) { a = { key, cands: [], states: [], next: null, reason: null, reasonCode: null, ask: null, tool: null, agentIds: [], laneIds: [], ids: new Set(), rawNext: null, workIds: [], promiseIds: [], promiseGroups: [], actionableItems: [] }; accs.set(key, a); }
     if (lane && !a.laneIds.some(l => sameStr(l, lane))) a.laneIds.push(lane);
     return a;
   };
   const addAgent = (a: Acc, id: string) => { if (!a.agentIds.includes(id)) a.agentIds.push(id); };
   const addWorkId = (a: Acc, id: string) => { if (id && !a.workIds.includes(id)) a.workIds.push(id); };
   const addPromiseId = (a: Acc, pid: string) => { if (pid && !a.promiseIds.includes(pid)) a.promiseIds.push(pid); };
+  const addPromiseGroup = (a: Acc, gk: string) => { if (gk && !a.promiseGroups.includes(gk)) a.promiseGroups.push(gk); };
+  const addActionable = (a: Acc, item: ActionableItem) => {
+    if (!a.actionableItems.some(x => x.kind === item.kind && x.id === item.id)) a.actionableItems.push(item);
+  };
   const workKeyByPromiseGroup = new Map<string, string>();
   const workKeysByPromise = new Map<string, string[]>();
   const recordWorkPromise = (pid: string, key: string, groupKey?: string) => {
@@ -392,10 +514,16 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       addWorkId(a, w.workId);
       if (canGroup) {
         for (const g of groups) {
-          if (g.matchesCurrent) {
+          addPromiseGroup(a, g.groupKey);
+          a.ids.add(`promise:${g.groupKey}`);
+          if (g.matchesCurrent && !hasMultipleRevs(g.pid)) {
             a.ids.add(`promise:${g.pid}`);
             addPromiseId(a, g.pid);
             recordWorkPromise(g.pid, a.key, g.groupKey);
+          } else if (g.matchesCurrent) {
+            a.ids.add(`promise:${g.pid}`);
+            addPromiseId(a, g.pid);
+            workKeyByPromiseGroup.set(g.groupKey, a.key);
           } else {
             workKeyByPromiseGroup.set(g.groupKey, a.key);
           }
@@ -423,7 +551,10 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
         const realAsk = item.waitsOn === "owner" && workWaitsOnOwner(w);
         a.states.push(realAsk ? { state: "needs-owner" } : { state: "errored", stopped: item.stopped === true });
         a.reason = a.reason ?? (item.reason ?? NO_REASON); a.reasonCode = a.reasonCode ?? (item.reasonCode ?? null);
-        if (realAsk && !a.ask) a.ask = { id: null, text: item.reason ?? NO_REASON };
+        if (realAsk) {
+          addActionable(a, { kind: "held-work", id: w.workId, text: item.reason ?? NO_REASON });
+          if (!a.ask) a.ask = { id: null, text: item.reason ?? NO_REASON };
+        }
       }
       // Agents the work names (any dispatch attempt) that are still in the roster.
       for (const att of w.dispatch?.attempts ?? []) if (att?.agentId && rosterById.has(att.agentId)) addAgent(a, att.agentId);
@@ -434,7 +565,10 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       const goal = featureName(item.title); if (goal) a.cands.push({ rank: "unit", text: goal });
       a.states.push({ state: item.waitsOn === "owner" ? "needs-owner" : "errored" });
       a.reason = item.reason ?? NO_REASON; a.reasonCode = item.reasonCode ?? null;
-      if (item.waitsOn === "owner") a.ask = { id: null, text: item.reason ?? NO_REASON };
+      if (item.waitsOn === "owner") {
+        addActionable(a, { kind: "blocked-unit", id, text: item.reason ?? NO_REASON });
+        a.ask = { id: null, text: item.reason ?? NO_REASON };
+      }
     }
   }
   const workKeyOfAgent = new Map<string, string>();
@@ -473,28 +607,49 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     if (rev !== null) {
       const exactGroup = workKeyByPromiseGroup.get(promiseGroupKey(id, rev));
       if (exactGroup && accs.has(exactGroup)) return exactGroup;
+      if (hasMultipleRevs(id) || !isCurrentPromiseRev(id, rev)) {
+        return promiseFallbackKey(id, rev);
+      }
     }
     const p = rev !== null ? promiseByIdRev.get(`${id}@${rev}`) : promiseById.get(id);
     const pRev = parseRev(p?.revision);
     const revGroup = workKeyByPromiseGroup.get(promiseGroupKey(id, pRev));
     if (revGroup && accs.has(revGroup)) return revGroup;
+    if (hasMultipleRevs(id)) return promiseFallbackKey(id, rev ?? pRev);
     const direct = accs.get(`work:promise:${id}`);
-    if (direct) return direct.key;
-    const workMatches = workKeysByPromise.get(id);
-    if (workMatches?.length) return workMatches[0];
-    const byId = [...accs.values()].filter(a => a.ids.has(`promise:${id}`));
-    return byId.length === 1 ? byId[0].key : `promise:${id}`;
+    if (direct) {
+      const dw = workById.get(`promise:${id}`) as WorkMeta | undefined;
+      const dwRev = parseRev(dw?.authRevision);
+      if (!revisionsConflict(rev ?? pRev, dwRev)) return direct.key;
+    }
+    const workMatches = (workKeysByPromise.get(id) ?? []).filter(k => {
+      const accRow = accs.get(k);
+      if (!accRow) return false;
+      const targetRev = rev ?? pRev;
+      if (targetRev === null) return true;
+      return !accRow.workIds.some(wid => {
+        const w = workById.get(wid) as WorkMeta | undefined;
+        return revisionsConflict(targetRev, parseRev(w?.authRevision));
+      });
+    });
+    if (workMatches.length) return workMatches[0];
+    const byId = [...accs.values()].filter(a => a.ids.has(`promise:${id}`) && (rev === null || !a.promiseGroups.some(gk => gk.startsWith(`${id}@`) && gk !== promiseGroupKey(id, rev) && !gk.endsWith("@?"))));
+    return byId.length === 1 ? byId[0].key : promiseFallbackKey(id, rev ?? pRev);
   };
   const seedPromise = (a: Acc, p: PromiseEntry) => {
     const pid = low(clean(p.proposalId));
-    const key = `promise:${pid}`;
-    addPromiseId(a, pid);
-    if (a.ids.has(key)) return;
-    a.ids.add(key);
+    const pRev = parseRev(p.revision);
+    const gk = promiseGroupKey(pid, pRev);
+    addPromiseGroup(a, gk);
+    const revKey = `promise:${gk}`;
+    if (isCurrentPromiseRev(pid, pRev)) addPromiseId(a, pid);
+    if (a.ids.has(revKey)) return;
+    a.ids.add(revKey);
+    if (isCurrentPromiseRev(pid, pRev)) a.ids.add(`promise:${pid}`);
     const pt = featureName(p.title);
-    if (pt) a.cands.push({ rank: "promise", text: pt });
+    if (pt && !a.cands.some(c => c.rank === "promise" && c.text === pt)) a.cands.push({ rank: "promise", text: pt });
     const pp = proposalTitleById(p.proposalId);
-    if (pp) a.cands.push({ rank: "proposal", text: pp });
+    if (pp && !a.cands.some(c => c.rank === "proposal" && c.text === pp)) a.cands.push({ rank: "proposal", text: pp });
   };
   /** The row an agent names by itself: a work item that lists it, vs.promise-ref matching a project promise (unless an explicit differing labels.feature claims its own row), a recorded unit, or labels.feature. */
   const ownTarget = (m: Member & { lane: string }): string | null => {
@@ -584,7 +739,10 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     addAgent(a, m.agent.id);
     if (m.lane) acc(a.key, m.lane);
     a.states.push({ state: st.state, dismiss: st.dismiss });
-    if (st.ask) a.ask = a.ask ?? { id: m.agent.id, text: st.ask };
+    if (st.ask) {
+      addActionable(a, { kind: "ask-agent", id: m.agent.id, text: st.ask });
+      a.ask = a.ask ?? { id: m.agent.id, text: st.ask };
+    }
     const unit = clean(labelsOf(m.agent).unit);
     const u = unit ? units.get(low(unit)) : undefined;
     if (u) { a.ids.add(low(unit)); if (featureName(u.goal)) a.cands.push({ rank: "unit", text: featureName(u.goal) }); }
@@ -627,7 +785,9 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const p = !workKeyOfAgent.get(m.agent.id) ? promiseOfAgent(m) : undefined;
     if (p) {
       const pid = low(clean(p.proposalId));
-      coveredPromiseIds.add(`promise:${pid}`);
+      const pRev = parseRev(p.revision);
+      coveredPromiseIds.add(`promise:${promiseGroupKey(pid, pRev)}`);
+      if (isCurrentPromiseRev(pid, pRev)) coveredPromiseIds.add(`promise:${pid}`);
       if (st.state === "running") runningPromiseIds.add(pid);
       if (a.key === promiseKeyOfAgent(p)) seedPromise(a, p);
     }
@@ -687,14 +847,28 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const first = errors[0];
     const dismiss = state === "errored" && first ? { id: first.id, reason: first.reason } : null;
     const finalName = name || (laneName.get(low(lane)) ?? "Unnamed work");
+    const actionableItems = state === "needs-owner" ? [...a.actionableItems] : [];
+    const actionableWorkId = state === "needs-owner" && actionableItems.length === 1 && actionableItems[0].kind === "held-work"
+      ? actionableItems[0].id
+      : null;
+    const resolvedAsk: FeatureRow["ask"] = state !== "needs-owner"
+      ? null
+      : actionableItems.length > 1
+        ? { id: null, text: a.ask?.text ?? actionableItems[0].text }
+        : actionableItems.length === 1
+          ? { id: actionableItems[0].kind === "ask-agent" ? actionableItems[0].id : null, text: actionableItems[0].text }
+          : a.ask;
     rows.push({
       key: a.key, name: finalName, nameSource: pick ? SOURCE_OF[pick.rank] : "lane", state,
       next: nextLine(a.rawNext, finalName), reason: state === "needs-owner" || state === "errored" || state === "idle" ? a.reason : null,
       reasonCode: state === "needs-owner" || state === "errored" ? a.reasonCode : null,
-      ask: state === "needs-owner" ? a.ask : null, tool: state === "running" ? a.tool : null,
+      ask: resolvedAsk, tool: state === "running" ? a.tool : null,
       agentIds: a.agentIds, laneIds: a.laneIds, dismissAgent: dismiss, errors, onlyErrors, stopped: state === "errored" && a.states.filter(x => x.state === "errored").every(x => x.stopped === true),
       ...(a.workIds.length ? { workIds: [...a.workIds] } : {}),
       ...(a.promiseIds.length ? { promiseIds: [...a.promiseIds] } : {}),
+      ...(a.promiseGroups.length ? { promiseGroups: [...a.promiseGroups] } : {}),
+      ...(actionableItems.length ? { actionableItems } : {}),
+      ...(state === "needs-owner" ? { actionableWorkId } : {}),
       _lane: lane,
       hasOneTapAction: errors.length > 0, id: a.key,
     } as FeatureRow & { _lane: string });
@@ -802,7 +976,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     // Promise record state: "landed" is done. Any promise whose row is already on the page (via its promise:<id> row,
     // a linked worker's vs.promise-ref, or one of its workIds) is dropped from coming/approved, whatever its recorded state.
     if (entry && entry.state === "landed") continue;
-    if (entry && [`promise:${entry.proposalId}`, ...(entry.workIds ?? [])].some(id => featureIds.has(low(clean(id))))) continue;
+    if (entry && [`promise:${promiseGroupKey(entry.proposalId, parseRev(entry.revision))}`, ...(hasMultipleRevs(entry.proposalId) ? [] : [`promise:${low(clean(entry.proposalId))}`]), ...(entry.workIds ?? [])].some(id => featureIds.has(low(clean(id))))) continue;
     const inProgress = entry?.state === "in-progress";
     const w = i.workId ? workById.get(i.workId) : undefined;
     const laneId = i.lane === "_nolane" ? "" : i.lane;
@@ -816,7 +990,11 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const recIds: string[] = [];
     if (i.source === "promise" && entry) {
       const pid = low(clean(entry.proposalId));
-      if (pid) recIds.push(`promise:${pid}`, `proposal:${pid}`);
+      const pRev = parseRev(entry.revision);
+      if (pid) {
+        recIds.push(`promise:${promiseGroupKey(pid, pRev)}`);
+        if (!hasMultipleRevs(pid) || isCurrentPromiseRev(pid, pRev)) recIds.push(`promise:${pid}`, `proposal:${pid}`);
+      }
       for (const wid of entry.workIds ?? []) {
         const k = low(clean(wid));
         if (k) recIds.push(`work:${k}`);
@@ -824,7 +1002,10 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     } else if (i.source === "work" && w) {
       const wid = low(clean(w.workId));
       if (wid) recIds.push(`work:${wid}`);
-      for (const pid of workPromiseIds(w)) recIds.push(`promise:${pid}`, `proposal:${pid}`);
+      for (const g of workPromiseGroups(w)) {
+        recIds.push(`promise:${g.groupKey}`);
+        if (g.matchesCurrent && !hasMultipleRevs(g.pid)) recIds.push(`promise:${g.pid}`, `proposal:${g.pid}`);
+      }
     } else if (i.source === "proposal") {
       const parts = i.key.split(":");
       const propId = low(clean(parts.length >= 4 ? parts.slice(3).join(":") : parts.slice(2).join(":")));
@@ -871,16 +1052,18 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     if (sha) landedShas.add(sha);
   }
   let landedPromises = 0;
-  const seenLandedPromiseIds = new Set<string>();
+  const seenLandedPromiseKeys = new Set<string>();
   for (const e of projectPromises) {
     if (e.state !== "landed") continue;
     const pid = low(clean(e.proposalId));
-    if (pid && seenLandedPromiseIds.has(`promise:${pid}`)) continue;
+    const pRev = parseRev(e.revision);
+    const pKey = hasMultipleRevs(pid) && pRev !== null ? `promise:${pid}@${pRev}` : `promise:${pid}`;
+    if (pid && seenLandedPromiseKeys.has(pKey)) continue;
     const sha = low(clean(e.landedSha));
     const dupWork = (e.workIds ?? []).some(id => landedIds.has(low(clean(id))));
     const dupSha = !!sha && landedShas.has(sha);
     if (dupWork || dupSha) continue;
-    if (pid) seenLandedPromiseIds.add(`promise:${pid}`);
+    if (pid) seenLandedPromiseKeys.add(pKey);
     if (sha) landedShas.add(sha);
     landedPromises++;
   }

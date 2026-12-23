@@ -337,9 +337,12 @@ test("Timeline Go to Decide: row with several asks opens Decide on this project'
     const row = gantt.getByTestId("fg-row").filter({ hasText: "Multi ask feature" });
     await row.waitFor({ timeout: 10_000 });
     await row.click();
-    const goBtn = gantt.getByTestId("fg-selected").getByRole("button", { name: "Go to Decide" });
-    await goBtn.waitFor({ timeout: 5_000 });
-    await goBtn.click();
+    const sel = gantt.getByTestId("fg-selected");
+    assert.equal(await sel.getByRole("button", { name: "Go to Decide", exact: true }).count(), 0, "multi-ask row must never offer one silent Go to Decide button");
+    const firstChoice = sel.getByRole("button", { name: /Go to Decide: First multi ask/ });
+    await firstChoice.waitFor({ timeout: 5_000 });
+    await sel.getByRole("button", { name: /Go to Decide: Second multi ask/ }).waitFor({ timeout: 5_000 });
+    await firstChoice.click();
     await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
     await assertInViewAndTargeted(page, "dec-multi-1");
     assert.equal(await page.locator('[data-ask-id="dec-beta-dup"][data-targeted="true"]').count(), 0);

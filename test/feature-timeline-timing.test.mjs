@@ -816,15 +816,17 @@ test("H4: finishedToday and samples combine scheduler and history, deduplicated 
       units: [
         // Same merge SHA as w-shipped -> deduplicated.
         { unit: "hist-dup-sha", feature: "Timeline", kind: "deliver", writerStartAt: now - 2 * HOUR_MS, lastEventAt: now - 30 * MIN, landedAt: now - 30 * MIN, landedSha: pubSha },
-        // Same unit id as w-shipped -> deduplicated.
-        { unit: "w-shipped", feature: "Timeline", kind: "deliver", writerStartAt: now - 2 * HOUR_MS, lastEventAt: now - 25 * MIN, landedAt: now - 25 * MIN, landedSha: "different-sha" },
+        // Same unit id as w-shipped with no conflicting SHA -> deduplicated.
+        { unit: "w-shipped", feature: "Timeline", kind: "deliver", writerStartAt: now - 2 * HOUR_MS, lastEventAt: now - 25 * MIN, landedAt: now - 25 * MIN, landedSha: null },
+        // Same unit id as w-shipped BUT conflicting SHA -> kept separate per hub122 identity rule.
+        { unit: "w-shipped", feature: "Timeline", kind: "deliver", writerStartAt: now - 2 * HOUR_MS, lastEventAt: now - 20 * MIN, landedAt: now - 20 * MIN, landedSha: "different-sha" },
         // Different unit id & SHA, same title "Timeline" -> distinct recorded completion, counted.
         { unit: "hist-distinct", feature: "Timeline", kind: "deliver", writerStartAt: now - 3 * HOUR_MS, lastEventAt: now - HOUR_MS, landedAt: now - HOUR_MS, landedSha: "unique-sha-99" },
       ],
     },
   });
-  assert.equal(combined.finishedToday, 2);
-  assert.equal(combined.samplesByKind.deliver.count, 2);
+  assert.equal(combined.finishedToday, 3);
+  assert.equal(combined.samplesByKind.deliver.count, 3);
 });
 
 test("H5: one stalled worker marks its badge frozen without freezing the feature when another worker is active", () => {

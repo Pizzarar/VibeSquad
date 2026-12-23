@@ -323,123 +323,226 @@ function resolveScope(opts) {
   return { homeDir, agentsDir, projectKey, repoDir, projectDirNames };
 }
 
+function hasExplicitIdentity(r) {
+  return r.workId !== null || r.runId !== null || r.attemptId !== null || r.promiseId !== null;
+}
+
+function makeAgg(unit) {
+  return {
+    unit,
+    writerStartAt: null,
+    lastEventAt: null,
+    writerFeature: null,
+    writerFeatureAt: Infinity,
+    anyFeature: null,
+    anyFeatureAt: Infinity,
+    writerWorkIds: new Map(),
+    writerRunIds: new Map(),
+    writerAttemptIds: new Map(),
+    writerAgentIds: new Map(),
+    writerPromiseIds: new Map(),
+    writerPromiseRevs: new Map(),
+    writerRevisions: new Set(),
+    writerExplicitKinds: new Set(),
+    writerFallbackKinds: new Set(),
+    hasExplicit: false,
+    landedAt: null,
+    landedSha: null,
+  };
+}
+
+function recordIdentityConflicts(agg, r) {
+  if (r.workId !== null && agg.writerWorkIds.size > 0 && !agg.writerWorkIds.has(r.workId.toLowerCase())) return true;
+  if (r.runId !== null && agg.writerRunIds.size > 0 && !agg.writerRunIds.has(r.runId.toLowerCase())) return true;
+  if (r.attemptId !== null && agg.writerAttemptIds.size > 0 && !agg.writerAttemptIds.has(r.attemptId.toLowerCase())) return true;
+  if (r.promiseId !== null) {
+    const pid = r.promiseId.toLowerCase();
+    if (agg.writerPromiseIds.size > 0 && !agg.writerPromiseIds.has(pid)) return true;
+    const existingRevs = agg.writerPromiseRevs.get(pid);
+    if (existingRevs && existingRevs.size > 0 && r.revision !== null) {
+      const known = [...existingRevs].filter(x => x !== null);
+      if (known.length > 0 && !known.includes(r.revision)) return true;
+    }
+  }
+  return false;
+}
+
+function recordIdentityMatches(agg, r) {
+  if (recordIdentityConflicts(agg, r)) return false;
+  if (r.workId !== null && agg.writerWorkIds.has(r.workId.toLowerCase())) return true;
+  if (r.runId !== null && agg.writerRunIds.has(r.runId.toLowerCase())) return true;
+  if (r.attemptId !== null && agg.writerAttemptIds.has(r.attemptId.toLowerCase())) return true;
+  if (r.promiseId !== null) {
+    const pid = r.promiseId.toLowerCase();
+    const existingRevs = agg.writerPromiseRevs.get(pid);
+    if (existingRevs && existingRevs.has(r.revision)) return true;
+  }
+  return false;
+}
+
+function absorbRecord(agg, r) {
+  const orderAt = r.createdAt ?? Infinity;
+  if (r.isWriter && r.createdAt !== null) {
+    if (agg.writerStartAt === null || r.createdAt < agg.writerStartAt) agg.writerStartAt = r.createdAt;
+  }
+  if (r.lastEventAt !== null) {
+    if (agg.lastEventAt === null || r.lastEventAt > agg.lastEventAt) agg.lastEventAt = r.lastEventAt;
+  }
+  if (r.feature !== null) {
+    if (r.isWriter && orderAt < agg.writerFeatureAt) {
+      agg.writerFeature = r.feature;
+      agg.writerFeatureAt = orderAt;
+    }
+    if (orderAt < agg.anyFeatureAt) {
+      agg.anyFeature = r.feature;
+      agg.anyFeatureAt = orderAt;
+    }
+  }
+  if (r.isWriter) {
+    if (hasExplicitIdentity(r)) agg.hasExplicit = true;
+    if (r.workId !== null) {
+      const k = r.workId.toLowerCase();
+      if (!agg.writerWorkIds.has(k)) agg.writerWorkIds.set(k, r.workId);
+    }
+    if (r.runId !== null) {
+      const k = r.runId.toLowerCase();
+      if (!agg.writerRunIds.has(k)) agg.writerRunIds.set(k, r.runId);
+    }
+    if (r.attemptId !== null) {
+      const k = r.attemptId.toLowerCase();
+      if (!agg.writerAttemptIds.has(k)) agg.writerAttemptIds.set(k, r.attemptId);
+    }
+    if (r.agentId !== null) {
+      const k = r.agentId.toLowerCase();
+      if (!agg.writerAgentIds.has(k)) agg.writerAgentIds.set(k, r.agentId);
+    }
+    if (r.promiseId !== null) {
+      const k = r.promiseId.toLowerCase();
+      if (!agg.writerPromiseIds.has(k)) agg.writerPromiseIds.set(k, r.promiseId);
+      let revs = agg.writerPromiseRevs.get(k);
+      if (!revs) { revs = new Set(); agg.writerPromiseRevs.set(k, revs); }
+      revs.add(r.revision);
+    }
+    if (r.revision !== null) agg.writerRevisions.add(r.revision);
+    if (r.kind !== null) {
+      if (r.kindExplicit) agg.writerExplicitKinds.add(r.kind);
+      else agg.writerFallbackKinds.add(r.kind);
+    }
+  }
+}
+
 function aggregateUnits(records, scope, mergesByUnit) {
   const byUnit = new Map();
   for (const r of records) {
     if (!r) continue;
     if (!scope.projectDirNames.has(r.projectDir.toLowerCase())) continue;
     if (r.team !== null && !same(r.team, scope.projectKey)) continue;
-
-    let agg = byUnit.get(r.unit);
-    if (!agg) {
-      agg = {
-        unit: r.unit,
-        writerStartAt: null,
-        lastEventAt: null,
-        writerFeature: null,
-        writerFeatureAt: Infinity,
-        anyFeature: null,
-        anyFeatureAt: Infinity,
-        writerWorkIds: new Map(),
-        writerRunIds: new Map(),
-        writerAttemptIds: new Map(),
-        writerAgentIds: new Map(),
-        writerPromiseIds: new Map(),
-        writerRevisions: new Set(),
-        writerExplicitKinds: new Set(),
-        writerFallbackKinds: new Set(),
-      };
-      byUnit.set(r.unit, agg);
-    }
-
-    const orderAt = r.createdAt ?? Infinity;
-    if (r.isWriter && r.createdAt !== null) {
-      if (agg.writerStartAt === null || r.createdAt < agg.writerStartAt) agg.writerStartAt = r.createdAt;
-    }
-    if (r.lastEventAt !== null) {
-      if (agg.lastEventAt === null || r.lastEventAt > agg.lastEventAt) agg.lastEventAt = r.lastEventAt;
-    }
-    if (r.feature !== null) {
-      if (r.isWriter && orderAt < agg.writerFeatureAt) {
-        agg.writerFeature = r.feature;
-        agg.writerFeatureAt = orderAt;
-      }
-      if (orderAt < agg.anyFeatureAt) {
-        agg.anyFeature = r.feature;
-        agg.anyFeatureAt = orderAt;
-      }
-    }
-    if (r.isWriter) {
-      if (r.workId !== null) {
-        const k = r.workId.toLowerCase();
-        if (!agg.writerWorkIds.has(k)) agg.writerWorkIds.set(k, r.workId);
-      }
-      if (r.runId !== null) {
-        const k = r.runId.toLowerCase();
-        if (!agg.writerRunIds.has(k)) agg.writerRunIds.set(k, r.runId);
-      }
-      if (r.attemptId !== null) {
-        const k = r.attemptId.toLowerCase();
-        if (!agg.writerAttemptIds.has(k)) agg.writerAttemptIds.set(k, r.attemptId);
-      }
-      if (r.agentId !== null) {
-        const k = r.agentId.toLowerCase();
-        if (!agg.writerAgentIds.has(k)) agg.writerAgentIds.set(k, r.agentId);
-      }
-      if (r.promiseId !== null) {
-        const k = r.promiseId.toLowerCase();
-        if (!agg.writerPromiseIds.has(k)) agg.writerPromiseIds.set(k, r.promiseId);
-      }
-      if (r.revision !== null) agg.writerRevisions.add(r.revision);
-      if (r.kind !== null) {
-        if (r.kindExplicit) agg.writerExplicitKinds.add(r.kind);
-        else agg.writerFallbackKinds.add(r.kind);
-      }
-    }
+    let list = byUnit.get(r.unit);
+    if (!list) { list = []; byUnit.set(r.unit, list); }
+    list.push(r);
   }
 
   const singleValue = map => (map.size === 1 ? [...map.values()][0] : null);
   const units = [];
-  for (const agg of byUnit.values()) {
-    let landedAt = null;
-    let landedSha = null;
-    if (agg.writerStartAt !== null) {
-      const merges = mergesByUnit.get(agg.unit);
-      if (merges) {
-        for (const m of merges) {
-          if (m.ts > agg.writerStartAt && (landedAt === null || m.ts > landedAt)) {
-            landedAt = m.ts;
-            landedSha = m.sha;
+
+  for (const [unit, unitRecords] of byUnit.entries()) {
+    const writers = unitRecords.filter(r => r.isWriter).sort((a, b) => {
+      const at = a.createdAt ?? Infinity;
+      const bt = b.createdAt ?? Infinity;
+      if (at !== bt) return at - bt;
+      return (a.agentId ?? "").localeCompare(b.agentId ?? "");
+    });
+    const nonWriters = unitRecords.filter(r => !r.isWriter).sort((a, b) => {
+      const at = a.createdAt ?? Infinity;
+      const bt = b.createdAt ?? Infinity;
+      if (at !== bt) return at - bt;
+      return (a.agentId ?? "").localeCompare(b.agentId ?? "");
+    });
+    const merges = [...(mergesByUnit.get(unit) ?? [])].sort((a, b) => a.ts - b.ts);
+    const hasMergeBetween = (startTs, nextTs) =>
+      startTs !== null && nextTs !== null && merges.some(m => m.ts > startTs && m.ts <= nextTs);
+
+    const groups = [];
+    for (const r of writers) {
+      let target = null;
+      if (hasExplicitIdentity(r)) {
+        target = groups.find(g => g.hasExplicit && recordIdentityMatches(g, r)) ?? null;
+      } else {
+        target = [...groups].reverse().find(g => !g.hasExplicit && !hasMergeBetween(g.writerStartAt, r.createdAt)) ?? null;
+      }
+      if (!target) {
+        target = makeAgg(unit);
+        groups.push(target);
+      }
+      absorbRecord(target, r);
+    }
+
+    if (!groups.length && nonWriters.length) {
+      const fallback = makeAgg(unit);
+      for (const r of nonWriters) absorbRecord(fallback, r);
+      groups.push(fallback);
+    } else {
+      for (const r of nonWriters) {
+        let target = null;
+        if (hasExplicitIdentity(r)) {
+          target = groups.find(g => g.hasExplicit && recordIdentityMatches(g, r)) ?? null;
+        } else if (groups.length === 1) {
+          target = groups[0];
+        } else if (r.createdAt !== null) {
+          const startedBefore = groups.filter(g => g.writerStartAt !== null && g.writerStartAt <= r.createdAt);
+          if (startedBefore.length) {
+            startedBefore.sort((a, b) => a.writerStartAt - b.writerStartAt);
+            target = startedBefore[startedBefore.length - 1];
           }
         }
+        if (target) absorbRecord(target, r);
       }
     }
-    const workId = singleValue(agg.writerWorkIds);
-    const runId = singleValue(agg.writerRunIds);
-    const attemptId = singleValue(agg.writerAttemptIds);
-    const agentId = singleValue(agg.writerAgentIds);
-    const promiseId = singleValue(agg.writerPromiseIds);
-    const revision = agg.writerPromiseIds.size <= 1 && agg.writerRevisions.size === 1
-      ? [...agg.writerRevisions][0] : null;
-    const kind = agg.writerExplicitKinds.size === 1 ? [...agg.writerExplicitKinds][0]
-      : agg.writerExplicitKinds.size > 1 ? null
-      : agg.writerFallbackKinds.size === 1 ? [...agg.writerFallbackKinds][0]
-      : null;
-    units.push({
-      unit: agg.unit,
-      ...(workId ? { workId } : {}),
-      ...(runId ? { runId } : {}),
-      ...(attemptId ? { attemptId } : {}),
-      ...(agentId ? { agentId } : {}),
-      ...(promiseId ? { promiseId } : {}),
-      ...(revision !== null ? { revision } : {}),
-      feature: agg.writerFeature ?? agg.anyFeature ?? null,
-      kind,
-      writerStartAt: agg.writerStartAt,
-      lastEventAt: agg.lastEventAt,
-      landedAt,
-      landedSha,
-    });
+
+    // Associate each merge landing with the latest writer run in this worktree that started strictly before it.
+    const startedGroups = groups
+      .filter(g => g.writerStartAt !== null)
+      .sort((a, b) => a.writerStartAt - b.writerStartAt);
+    for (const m of merges) {
+      let owner = null;
+      for (const g of startedGroups) {
+        if (g.writerStartAt < m.ts) owner = g;
+        else break;
+      }
+      if (owner && (owner.landedAt === null || m.ts > owner.landedAt)) {
+        owner.landedAt = m.ts;
+        owner.landedSha = m.sha;
+      }
+    }
+
+    for (const agg of groups) {
+      const workId = singleValue(agg.writerWorkIds);
+      const runId = singleValue(agg.writerRunIds);
+      const attemptId = singleValue(agg.writerAttemptIds);
+      const agentId = singleValue(agg.writerAgentIds);
+      const promiseId = singleValue(agg.writerPromiseIds);
+      const revision = agg.writerPromiseIds.size <= 1 && agg.writerRevisions.size === 1
+        ? [...agg.writerRevisions][0] : null;
+      const kind = agg.writerExplicitKinds.size === 1 ? [...agg.writerExplicitKinds][0]
+        : agg.writerExplicitKinds.size > 1 ? null
+        : agg.writerFallbackKinds.size === 1 ? [...agg.writerFallbackKinds][0]
+        : null;
+      units.push({
+        unit: agg.unit,
+        ...(workId ? { workId } : {}),
+        ...(runId ? { runId } : {}),
+        ...(attemptId ? { attemptId } : {}),
+        ...(agentId ? { agentId } : {}),
+        ...(promiseId ? { promiseId } : {}),
+        ...(revision !== null ? { revision } : {}),
+        feature: agg.writerFeature ?? agg.anyFeature ?? null,
+        kind,
+        writerStartAt: agg.writerStartAt,
+        lastEventAt: agg.lastEventAt,
+        landedAt: agg.landedAt,
+        landedSha: agg.landedSha,
+      });
+    }
   }
 
   units.sort((a, b) => {
