@@ -185,6 +185,12 @@ export function sameRecordedIdentity(a: RecordedIdentity, b: RecordedIdentity): 
   return false;
 }
 
+/** Row line for a finished feature. No recorded time: just "Live" (or "Finished"), never a dangling "Live since". */
+export function finishedSubLabel(word: "Live since" | "Finished", when: string | null): string {
+  if (when) return `${word} ${when}`;
+  return word === "Live since" ? "Live" : word;
+}
+
 /** A worker name ("Desk160"), a raw id (rn-…, work-…, uuid, long hex, proposal:…) or a path/branch: never shown as a feature name. */
 function unshowable(text: string): boolean {
   return !text || /^[A-Za-z]+\d+$/.test(text) || /^(?:rn|work|wrk|wk|run|agent|promise|proposal|unit|idea)[-_:]/i.test(text)

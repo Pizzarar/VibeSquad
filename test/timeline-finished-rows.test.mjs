@@ -1,0 +1,35 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { buildFeatureTimelineTiming, etWallTimeToUtcMs } from "../src/featureTimelineTiming.ts";
+import { finishedSubLabel } from "../src/featureTimelineLogic.ts";
+
+const now = etWallTimeToUtcMs(2026, 12, 22, 20, 36, 0);
+const end = etWallTimeToUtcMs(2026, 12, 22, 19, 20, 0);
+const iso = ms => new Date(ms).toISOString();
+const views = [{ team: { id: "vibesquad", name: "VibeSquad", lanes: [{ id: "ui", name: "UI" }] }, lanes: [{ lane: { id: "ui", name: "UI" }, members: [] }] }];
+const build = ({ work = [], promises = [], units = [] }) => buildFeatureTimelineTiming({
+  status: { projects: {}, work, promises }, projectId: "vibesquad", pending: [], views, now,
+  history: { generatedAt: now, units },
+});
+const work = { workId: "w-rail", project: "vibesquad", lane: "ui", state: "done", nextAction: "Project rail folder grouping", publish: { state: "published", finishedAt: iso(end) } };
+const promise = { project: "vibesquad", lane: "ui", proposalId: "p-rail", revision: 1, title: "Project rail folder grouping", state: "landed", landedAt: iso(end), landedSha: "abc1234", workIds: [] };
+const unit = { unit: "w-rail", workId: "w-rail", feature: "Project rail folder grouping", writerStartAt: end - 3_600_000, lastEventAt: end, landedAt: end, landedSha: "abc1234" };
+
+test("a finished feature with no recorded time reads Live, never a bare Live since", () => {
+  assert.equal(finishedSubLabel("Live since", null), "Live");
+  assert.equal(finishedSubLabel("Finished", null), "Finished");
+  assert.equal(finishedSubLabel("Live since", "7:20 PM"), "Live since 7:20 PM");
+});
+
+test("history that ties a work record to its landed promise leaves one finished row", () => {
+  const t = build({ work: [work], promises: [promise], units: [unit] });
+  assert.deepEqual(t.finishedRows.map(r => r.key), ["work:w-rail"]);
+  assert.equal(t.finishedToday, 1);
+});
+
+test("same-named finished features without a recorded link, or with different landings, stay separate", () => {
+  assert.equal(build({ work: [work], promises: [promise] }).finishedRows.length, 2);
+  const other = { ...work, publish: { ...work.publish, sha: "fff9999" } };
+  assert.equal(build({ work: [other], promises: [promise], units: [unit] }).finishedRows.length, 2);
+});
