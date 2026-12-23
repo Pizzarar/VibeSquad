@@ -175,12 +175,14 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     assert.equal(await page.getByRole("button", { name: /Make the .* missing/i }).count(), 0);
     assert.doesNotMatch(await page.locator(".dr-mock-root").textContent(), /being painted|The harbor|Harbor master|Lighthouse/i);
 
-    // Select Signal Shed and verify side-by-side take compare.
+    // Select Signal Shed and verify side-by-side take compare (Keeping first, matching the mock).
     await page.locator(".dr-mock-tile", { hasText: "Signal Shed" }).click();
     const compare = page.getByRole("group", { name: "Compare takes" });
     assert.equal(await compare.getByRole("button").count(), 2);
     await compare.getByRole("button", { name: /Keeping/ }).waitFor();
     await compare.getByRole("button", { name: /Take 2/ }).waitFor();
+    assert.match(await compare.getByRole("button").first().textContent(), /Keeping/);
+    await page.mouse.move(0, 0);
 
     // Screenshot: dark 1920x1040
     await page.screenshot({ path: join(shotsDir, "darkroom-mock-dark-1920x1040.png"), fullPage: false });
@@ -260,6 +262,8 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
         sample(".dr-mock-summary", ".dr-mock-viewbar"),
         sample(".dr-mock-viewbar button[aria-pressed='true']", ".dr-mock-viewbar button[aria-pressed='true']"),
         sample(".dr-mock-aside-muted", ".dr-mock-aside"),
+        sample(".dr-mock-aside-note", ".dr-mock-aside"),
+        sample(".dr-mock-take-label", ".dr-mock-take"),
         sample(".dr-mock-missing-box", ".dr-mock-main"),
       ];
     });
@@ -285,13 +289,21 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     assert.equal(plainStyles.missingBorderStyle, "solid");
     await page.screenshot({ path: join(shotsDir, "darkroom-mock-plain-1920x1040.png"), fullPage: false });
 
-    // Verify skin OFF reverts cleanly to legacy ArtBoard DOM.
+    // Verify filtering keeps the unit summary consistent (does not mix filtered made with unfiltered missing).
+    await page.getByRole("button", { name: "Filter", exact: true }).click();
+    await page.getByRole("searchbox", { name: "Search art" }).fill("Signal");
+    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "8 made, 1 to review, 3 missing");
+    await page.getByRole("searchbox", { name: "Search art" }).fill("");
+    await page.getByRole("button", { name: "Filter", exact: true }).click();
+
+    // Verify skin OFF reverts cleanly to legacy ArtBoard DOM and preserves Missing-only + Add Slot.
     await page.evaluate(() => {
       delete document.documentElement.dataset.plain;
       delete document.documentElement.dataset.skin;
     });
     await page.locator(".dr-board-controls").waitFor();
     assert.equal(await page.locator(".dr-mock-body").count(), 0);
+    assert.equal(await page.getByRole("button", { name: "+ Add Slot", exact: true }).count(), 0);
     assert.equal(generationPosts, 0, "Browser test must never trigger generation posts");
     assert.deepEqual(errors, []);
   });

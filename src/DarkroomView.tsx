@@ -633,11 +633,15 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     }
     return groups.sort((a, b) => kindOrder(a.rawKind) - kindOrder(b.rawKind) || a.title.localeCompare(b.title));
   }, [overviewSubjects, visibleSlots]);
-  const summaryCounts = useMemo(() => ({
-    good: overviewSubjects.filter((item) => item.isGood).length,
-    review: overviewSubjects.filter((item) => !item.isGood).length,
-    missing: scopedMissing.length,
-  }), [overviewSubjects, scopedMissing]);
+  const summaryCounts = useMemo(() => {
+    let good = 0;
+    let review = 0;
+    for (const card of scopedSubjects) {
+      if (card.buckets.Good?.some((item) => !item.manifest?.pruned)) good++;
+      else if (card.buckets["Needs Review"]?.some((item) => !item.manifest?.pruned)) review++;
+    }
+    return { good, review, missing: scopedMissing.length };
+  }, [scopedSubjects, scopedMissing]);
   const paletteSwatches = useMemo(() => extractPaletteSwatches(scopedAssets), [scopedAssets]);
   const styleAnchor = useMemo(() => findStyleAnchor(scopedAssets), [scopedAssets]);
   const matchGroups = useMemo(() => mockGroups.filter((group) => group.items.some((item) => item.kind === "subject")), [mockGroups]);
@@ -661,6 +665,14 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   const activeTake = selectedTakes.find((item) => assetKey(item) === pickedTakeKey)
     ?? (selectedCard && subjectPrimaryAsset(selectedCard))
     ?? selectedTakes[0];
+  const orderedSelectedTakes = useMemo(() => selectedTakes
+    .map((take, idx) => {
+      const verdict = takeVerdict(take, verdicts);
+      const keeping = verdict === "PASS" || Boolean(take.manifest?.pinned) || Boolean(take.manifest?.promotedTo);
+      return { take, idx, verdict, keeping, label: keeping ? "Keeping" : selectedTakeLabels[idx] };
+    })
+    .sort((a, b) => Number(b.keeping) - Number(a.keeping) || a.idx - b.idx),
+  [selectedTakes, selectedTakeLabels, verdicts]);
 
   useLayoutEffect(() => {
     if (!hidden && scroll.current) {
@@ -781,7 +793,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
           try { localStorage.setItem(tileSizeKey, value); } catch { /* Keep the current view usable. */ }
         }}>{value}</button>)}
     </div>
-    {(!mockSkin || (mockMode === "status" && tab === "Missing")) && <button type="button" popoverTarget="dr-add-slot">+ Add Slot</button>}
+    {tab === "Missing" && (!mockSkin || mockMode === "status") && <button type="button" popoverTarget="dr-add-slot">+ Add Slot</button>}
     {tab === "Old / Cleanup" && (!mockSkin || mockMode === "status") && <DeleteButton key={deleteScope} disabled={!selected.length || pending || DEMO}
       label={`Delete Selected (${formatFileSize(selectedBytes)})`} onDelete={() => void mutate("prune", selected)} />}
     {notice && <span role="status">{notice}</span>}
@@ -1048,13 +1060,9 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             </div>
             {selectedCard && activeTake && <>
               <div className="dr-mock-takes" data-single={selectedTakes.length === 1 || undefined} role="group" aria-label="Compare takes">
-                {selectedTakes.map((take, idx) => {
+                {orderedSelectedTakes.map(({ take, verdict, label }) => {
                   const key = assetKey(take);
                   const isPicked = key === assetKey(activeTake);
-                  const verdict = takeVerdict(take, verdicts);
-                  const label = verdict === "PASS" || take.manifest?.pinned || take.manifest?.promotedTo
-                    ? "Keeping"
-                    : selectedTakeLabels[idx];
                   return <button key={key} type="button" className="dr-mock-take" aria-pressed={isPicked}
                     title={take.path + " · " + verdict}
                     onClick={() => { setPickedTakeKey(key); setMockTweakOpen(false); }}>
@@ -1536,7 +1544,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         hidden={stageOpen} onOpen={openSubject} planned={planned} artAgent={artAgent} mockSkin={mockSkin}
         loading={!index || !generatedIndex || (cleanupOpen && !noise)}
         truncated={index?.truncated || generatedIndex?.truncated || (cleanupOpen && (noise?.project.truncated || noise?.generated.truncated))}
-        error={error || generatedError || (cleanupOpen && noiseError) || (tab === "Missing" && slotError) || ""}
+        error={error || generatedError || (cleanupOpen && noiseError) || ((tab === "Missing" || mockSkin) && slotError) || ""}
         retry={error ? () => { setError(""); setLoadAttempt(loadAttempt + 1); }
           : generatedError ? () => { setGeneratedError(""); setGeneratedLoadAttempt(generatedLoadAttempt + 1); }
           : cleanupOpen && noiseError ? () => { setNoiseError(""); setNoiseAttempt(noiseAttempt + 1); } : undefined}
