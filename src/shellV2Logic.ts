@@ -117,10 +117,10 @@ export type SchedulerWork = {
   blockReason?: string | null; createdAt?: string; updatedAt?: string; resumedAt?: string | null;
   publish?: { state?: string; sha?: string; startedAt?: string; finishedAt?: string } | null;
   /** Scheduler history. A hold or park writes one with actor "scheduler", ts = heldAt/parkedAt and the reason as its summary. */
-  checkpoints?: { ts?: string; summary?: string; actor?: string }[]; heldAt?: string; parkedAt?: string;
+  checkpoints?: { id?: string; ts?: string; summary?: string; actor?: string }[]; heldAt?: string; parkedAt?: string;
 };
 export type SchedulerProject = {
-  project?: string; held?: boolean; posture?: string; spendingLimit?: Limit;
+  project?: string; held?: boolean; heldAt?: string | null; posture?: string; spendingLimit?: Limit;
   waveNumber?: number; kickoffCount?: number;
   today?: { landed?: number; hitsFixed?: number; decided?: number };
   agentSpend?: AgentSpend[];
@@ -585,17 +585,42 @@ export function cockpitTrack(status: SchedulerStatus | null, projectId: string |
 }
 
 export type HoldScope = "card" | "lane" | "all";
-export type HoldRequest = { path: "/__vibesquad/scheduler/hold" | "/__vibesquad/scheduler/unhold"; body: { workId?: string; project?: string; reason: string } };
+export type HoldRequest = { path: "/__vibesquad/scheduler/hold" | "/__vibesquad/scheduler/unhold"; body: { workId?: string; project?: string; reason: string; holdId?: string } };
 export type HoldTarget = {
   scope: HoldScope; label: string; held: boolean;
   /** Why the control is off; null when it can be used. */
   disabled: string | null;
+  /** Latest human-readable hold reason for display if a hold changes under an open confirmation. */
+  holdReason?: string;
+  holdReasons?: Record<string, string>;
   place: HoldRequest[]; lift: HoldRequest[];
 };
 
 const HOLDABLE = ["active", "queued", "blocked"];
 const hold = (body: HoldRequest["body"]): HoldRequest => ({ path: "/__vibesquad/scheduler/hold", body });
 const unhold = (body: HoldRequest["body"]): HoldRequest => ({ path: "/__vibesquad/scheduler/unhold", body });
+
+/** Matches server/studio-scheduler.mjs workHoldId: scheduler checkpoint id at heldAt, else heldAt. */
+export function workHoldId(w: SchedulerWork | null | undefined): string | null {
+  if (!w || w.state !== "held") return null;
+  const at = typeof w.heldAt === "string" && w.heldAt ? w.heldAt : null;
+  if (!at) return null;
+  const cp = Array.isArray(w.checkpoints)
+    ? w.checkpoints.filter(c => c && c.actor === "scheduler" && c.ts === at).at(-1)
+    : null;
+  return typeof cp?.id === "string" && cp.id ? cp.id : at;
+}
+
+function workHoldReason(w: SchedulerWork | null | undefined): string {
+  const at = typeof w?.heldAt === "string" && w.heldAt ? w.heldAt : null;
+  if (!w || !at || !Array.isArray(w.checkpoints)) return "";
+  const cp = w.checkpoints.filter(c => c && c.actor === "scheduler" && c.ts === at).at(-1);
+  const summary = typeof cp?.summary === "string" ? cp.summary.trim() : "";
+  return summary === "hold" || summary === "park" ? "" : summary;
+}
+
+const projectHoldId = (p: SchedulerProject | undefined): string | null =>
+  typeof p?.heldAt === "string" && p.heldAt ? p.heldAt : null;
 
 /**
  * What each Hold control would do right now. Card = one work item, Lane = every holdable work item in the
@@ -624,27 +649,40 @@ export function holdTargets(status: SchedulerStatus | null, o: {
   const pickCardHint = finalMock
     ? "Pick a row on the Timeline chart first"
     : "Pick a card first: open the project's Timeline and pick a Features row or a card in the Board view";
+  const cardHoldId = card ? workHoldId(card) : null;
+  const cardHoldReason = card?.state === "held" ? workHoldReason(card) : "";
+  const laneHoldReasons: Record<string, string> = {};
+  for (const w of laneHeld) {
+    const reason = workHoldReason(w);
+    if (reason) laneHoldReasons[`w:${w.workId}`] = reason;
+  }
+  const allHoldId = project?.held === true ? projectHoldId(project) : null;
   return {
     card: {
       scope: "card", label: card ? card.nextAction?.trim() || card.workId : "card", held: card?.state === "held",
       disabled: loading ?? (o.workId?.startsWith(AUTHORIZED_WORK_PREFIX) ? "No work started yet"
         : !card ? pickCardHint
         : card.state !== "held" && !HOLDABLE.includes(card.state) ? `A ${card.state} card cannot be held` : null),
+      ...(cardHoldReason ? { holdReason: cardHoldReason, holdReasons: { [`w:${card!.workId}`]: cardHoldReason } } : {}),
       place: card ? [hold({ workId: card.workId, reason: "Hold card (Shell v2)" })] : [],
-      lift: card ? [unhold({ workId: card.workId, reason: "Lift card hold (Shell v2)" })] : [],
+      lift: card ? [unhold({ workId: card.workId, reason: "Lift card hold (Shell v2)", ...(cardHoldId ? { holdId: cardHoldId } : {}) })] : [],
     },
     lane: {
       scope: "lane", label: laneName ?? "lane", held: laneOpen.length === 0 && laneHeld.length > 0,
       disabled: loading ?? (!laneId ? "Open a lane or select a card first"
         : laneOpen.length + laneHeld.length === 0 ? `No scheduled work in ${laneName} to hold` : null),
+      ...(Object.keys(laneHoldReasons).length ? { holdReasons: laneHoldReasons } : {}),
       place: laneOpen.map(w => hold({ workId: w.workId, reason: "Hold lane (Shell v2)" })),
-      lift: laneHeld.map(w => unhold({ workId: w.workId, reason: "Lift lane hold (Shell v2)" })),
+      lift: laneHeld.map(w => {
+        const holdId = workHoldId(w);
+        return unhold({ workId: w.workId, reason: "Lift lane hold (Shell v2)", ...(holdId ? { holdId } : {}) });
+      }),
     },
     all: {
       scope: "all", label: projectName ?? "project", held: project?.held === true,
       disabled: loading ?? (!o.projectId ? "Open a project to hold all of its work" : null),
       place: o.projectId ? [hold({ project: o.projectId, reason: "Hold all (Shell v2)" })] : [],
-      lift: o.projectId ? [unhold({ project: o.projectId, reason: "Lift hold on all (Shell v2)" })] : [],
+      lift: o.projectId ? [unhold({ project: o.projectId, reason: "Lift hold on all (Shell v2)", ...(allHoldId ? { holdId: allHoldId } : {}) })] : [],
     },
   };
 }

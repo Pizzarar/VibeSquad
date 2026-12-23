@@ -139,6 +139,16 @@ async function readStatusNow(): Promise<SchedulerStatus> {
 
 type Lifting = { scope: HoldScope; label: string; requests: HoldRequest[]; sig: string };
 const liftSig = (t: HoldTarget) => JSON.stringify([t.held, t.label, t.lift]);
+const requestTargetKey = (r: HoldRequest) => (r.body.workId ? `w:${r.body.workId}` : `p:${r.body.project ?? ""}`);
+function changedHoldTargets(prev: HoldRequest[], next: HoldRequest[]): HoldRequest[] {
+  if (prev.length !== next.length) return [];
+  const changed: HoldRequest[] = [];
+  for (let i = 0; i < prev.length; i++) {
+    if (requestTargetKey(prev[i]) !== requestTargetKey(next[i])) return [];
+    if ((prev[i].body.holdId ?? null) !== (next[i].body.holdId ?? null)) changed.push(next[i]);
+  }
+  return changed;
+}
 
 export function HoldControls({ targets, resolve, onDone, placement, request }: {
   targets: Record<HoldScope, HoldTarget>;
@@ -164,9 +174,24 @@ export function HoldControls({ targets, resolve, onDone, placement, request }: {
     refocus.current = null;
     if (button && (!document.activeElement || document.activeElement === document.body)) button.focus();
   }, [busy]);
-  // The confirmation is about the target it opened on. If the selection, project or held state moves, it closes.
+  // The confirmation is about the target and hold it opened on. If the selection, project or held state moves, it closes.
   useEffect(() => {
-    if (lifting && liftSig(targets[lifting.scope]) !== lifting.sig) setLifting(null);
+    if (!lifting) return;
+    const next = targets[lifting.scope];
+    if (liftSig(next) === lifting.sig) return;
+    if (next.held) {
+      const changed = changedHoldTargets(lifting.requests, next.lift);
+      if (changed.length) {
+        const reason = changed.map(r => next.holdReasons?.[requestTargetKey(r)]).find(Boolean) || next.holdReason || "";
+        setError(reason
+          ? `The hold changed before you confirmed. New reason: ${reason}`
+          : "The hold changed before you confirmed. Review the new hold before resuming.");
+      }
+    }
+    setLifting(null);
+    if (document.activeElement && keep.current?.parentElement?.contains(document.activeElement)) {
+      buttons.current[lifting.scope]?.focus();
+    }
   }, [lifting, targets]);
   const closeLift = () => {
     const scope = lifting?.scope;

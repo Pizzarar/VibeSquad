@@ -7,7 +7,7 @@ import { OPEN_DECIDE_EVENT } from "./decideLink";
 import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
@@ -239,14 +239,34 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [utilityTab, setUtilityTab] = useState<"Try" | "Projects" | null>(null);
   const attention = useCockpitAttention(views, shellV2, folders);
   const decideScope = useDecisionScope(views, folders, null);
+  const pick = useCallback((s: PhoneSurface) => {
+    setUtilityTab(null);
+    setWorkerAgentId(null);
+    setWorkerTeamParam(null);
+    setWorkerFromDecide(false);
+    setBoringShownAgent(null);
+    setSurface(s);
+    setMenu(false);
+    setSquadMenu(false);
+  }, []);
   useEffect(() => {
     const onOpenDecide = () => {
-      setUtilityTab(null);
-      setSurface("decide");
+      if (typeof history !== "undefined" && typeof location !== "undefined") {
+        const params = new URLSearchParams(location.search);
+        if (params.has("agent")) {
+          params.delete("team");
+          params.delete("agent");
+          params.set("view", "decisions");
+          const qs = params.toString();
+          history.pushState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+        }
+      }
+      setAttentionAgentId(undefined);
+      pick("decide");
     };
     window.addEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
     return () => window.removeEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
-  }, []);
+  }, [pick]);
   const [attentionAgentId, setAttentionAgentId] = useState<string>();
   const attentionAgent = view?.members.find(({ agent }) => agent.id === attentionAgentId)?.agent;
   const [undoHost, setUndoHost] = useState<HTMLDivElement | null>(null);
@@ -520,16 +540,6 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     }
   };
 
-  const pick = (s: PhoneSurface) => {
-    setUtilityTab(null);
-    setWorkerAgentId(null);
-    setWorkerTeamParam(null);
-    setWorkerFromDecide(false);
-    setBoringShownAgent(null);
-    setSurface(s);
-    setMenu(false);
-    setSquadMenu(false);
-  };
   const pickShellTab = (next: ShellV2PhoneTab) => {
     setAttentionAgentId(undefined);
     if (next === "Needs") pick("decide");
