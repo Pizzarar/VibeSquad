@@ -46,15 +46,23 @@ const PLAIN_CODE_REASON: Record<string, string> = {
   SPAWN_UNCONFIRMED: "The worker may not have started cleanly",
 };
 
+const PLAIN_REFUSAL_NO_ASK_REASON: Record<string, string> = {
+  PROMISE_UNAUTHORIZED: "No approved Promise covered this start",
+  PROMISE_STALE: "The Promise changed after approval",
+};
+
 const RAW_REASON_CODE = /^([A-Z][A-Z0-9_]{2,})(?:\s*·\s*(.*))?$/;
 
 /** Plain owner-facing wording for a scheduler reason string/code (used by FeatureGantt only). */
-export function plainOwnerReason(raw: string | null | undefined, code?: string | null): string {
+export function plainOwnerReason(raw: string | null | undefined, code?: string | null, opts?: { askOpen?: boolean }): string {
+  const noOpenAsk = opts?.askOpen === false;
   const c = clean(code);
+  if (c && noOpenAsk && PLAIN_REFUSAL_NO_ASK_REASON[c]) return PLAIN_REFUSAL_NO_ASK_REASON[c];
   if (c && PLAIN_CODE_REASON[c]) return PLAIN_CODE_REASON[c];
   const text = clean(raw);
   const m = RAW_REASON_CODE.exec(text);
   if (m && (PLAIN_CODE_REASON[m[1]] || m[1].includes("_") || m[2] !== undefined)) {
+    if (noOpenAsk && PLAIN_REFUSAL_NO_ASK_REASON[m[1]]) return PLAIN_REFUSAL_NO_ASK_REASON[m[1]];
     if (PLAIN_CODE_REASON[m[1]]) return PLAIN_CODE_REASON[m[1]];
     const tail = clean(m[2]);
     return tail ? tail.charAt(0).toUpperCase() + tail.slice(1) : "Stopped without a plain explanation yet";
@@ -85,6 +93,13 @@ export type TimelineHistoryUnit = {
   lastEventAt: number | null;
   landedAt: number | null;
   landedSha: string | null;
+  /** Optional recorded attempt/revision links when emitted by a history producer. */
+  workId?: string | null;
+  runId?: string | null;
+  attemptId?: string | null;
+  agentId?: string | null;
+  promiseId?: string | null;
+  revision?: number | string | null;
 };
 
 export type TimelineHistory = {
@@ -127,6 +142,12 @@ export type FeatureRowTiming = {
   dependsOn: string[];
   /** Direct resolved feature keys that depend on this row (reverse of dependsOn). */
   holdsUp: string[];
+  /** True when a stopped refusal never ran (no agent, dispatch attempt, writer provenance, or publish timestamp). */
+  neverStarted?: boolean;
+  /** True when an owner answer is open on this row. */
+  askOpen?: boolean;
+  /** Single plain-words reason shared across header/row/detail/"What looks missing". */
+  plainReason?: string;
 };
 
 export type TimelineGapKind = "unassigned-hit" | "errored-no-retry" | "empty-planned-with-ideas";
@@ -177,6 +198,7 @@ export type FeatureTimelineTiming = {
 
 const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const low = (v: string): string => v.toLowerCase();
+const normFeature = (v: unknown): string => low(clean(v).replace(/\s+/g, " "));
 const sameStr = (a?: string | null, b?: string | null) =>
   typeof a === "string" && typeof b === "string" && low(a) === low(b);
 
@@ -236,12 +258,24 @@ export function etWallTimeToUtcMs(year: number, month: number, day: number, hour
   return guess - etOffsetMs(first);
 }
 
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
+
 /** Format an epoch ms timestamp as 12-hour ET wall-clock time (e.g. "8:36 PM"). */
 export function formatEtTime(ms: number): string {
   const p = etParts(ms);
   const h12 = p.hour % 12 === 0 ? 12 : p.hour % 12;
   const ampm = p.hour >= 12 ? "PM" : "AM";
   return `${h12}:${String(p.minute).padStart(2, "0")} ${ampm}`;
+}
+
+/** Format an epoch ms timestamp as short ET time ("8:19 AM") when today in ET, or "Dec 17, 8:19 AM" when earlier. */
+export function formatEtDateTimeShort(ms: number, todayStartEtMs?: number): string {
+  if (todayStartEtMs !== undefined && ms >= todayStartEtMs) {
+    return formatEtTime(ms);
+  }
+  const p = etParts(ms);
+  const month = SHORT_MONTHS[p.month - 1] ?? String(p.month);
+  return `${month} ${p.day}, ${formatEtTime(ms)}`;
 }
 
 /** Format an epoch ms timestamp as a short ET hour label (e.g. "5 PM", "12 AM"). */
@@ -348,9 +382,44 @@ export function classifyEstimateBucket(opts: {
   return { bucket: null, projectedEndMs };
 }
 
+const ROUTING_STAKES = new Set(["normal", "mechanical", "tiera-invariant", "tiera-security"]);
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+function parseRev(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && /^\d+$/.test(v.trim())) return Number(v.trim());
+  return null;
+}
+
+function shasMatch(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return HEX_SHA_RE.test(a) && HEX_SHA_RE.test(b) && (a.startsWith(b) || b.startsWith(a));
+}
+
+function shaSetHas(set: ReadonlySet<string>, sha: string): boolean {
+  if (!sha) return false;
+  if (set.has(sha)) return true;
+  if (!HEX_SHA_RE.test(sha)) return false;
+  for (const s of set) {
+    if (shasMatch(s, sha)) return true;
+  }
+  return false;
+}
+
+function shaSetsOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  for (const sha of a) if (shaSetHas(b, sha)) return true;
+  return false;
+}
+
+function normalizeKind(raw: unknown): string | null {
+  const k = clean(raw).toLowerCase();
+  if (!k || ROUTING_STAKES.has(k)) return null;
+  return k;
+}
+
 function workKind(w: SchedulerWork | undefined): string | null {
-  const k = clean(w?.kind).toLowerCase();
-  return k || null;
+  return normalizeKind(w?.kind);
 }
 
 function isFinishedWork(w: SchedulerWork): boolean {
@@ -444,18 +513,38 @@ function collectRoster(views: readonly TeamView[], projectId: string): {
   const agentLastSign = new Map<string, number>();
   const view = views.find(v => sameStr(v.team.id, projectId));
   if (!view) return { rosterById, memberById, agentLastSign };
+  const record = (m: Member) => {
+    const a = m.agent as PaseoAgent & { lastActivityAt?: string | null };
+    if (!a?.id || rosterById.has(a.id)) return;
+    rosterById.set(a.id, a);
+    memberById.set(a.id, m);
+    const candidates = [parseMs(a.lastActivityAt), parseMs(a.updatedAt), parseMs(a.lastUserMessageAt), parseMs(a.openToolSince)]
+      .filter((x): x is number => x !== null);
+    if (candidates.length) agentLastSign.set(a.id, Math.max(...candidates));
+  };
   for (const lane of view.lanes ?? []) {
-    for (const m of lane.members ?? []) {
-      const a = m.agent as PaseoAgent & { lastActivityAt?: string | null };
-      if (!a?.id) continue;
-      rosterById.set(a.id, a);
-      memberById.set(a.id, m);
-      const candidates = [parseMs(a.lastActivityAt), parseMs(a.updatedAt), parseMs(a.lastUserMessageAt), parseMs(a.openToolSince)]
-        .filter((x): x is number => x !== null);
-      if (candidates.length) agentLastSign.set(a.id, Math.max(...candidates));
-    }
+    for (const m of lane.members ?? []) record(m);
   }
+  for (const m of view.members ?? []) record(m);
   return { rosterById, memberById, agentLastSign };
+}
+
+function isWorkerMember(m: Member | undefined): boolean {
+  return !!m && m.kind === "worker";
+}
+
+function hasWorkRunEvidence(works: readonly SchedulerWork[], agentIds: readonly string[]): boolean {
+  if (agentIds.length > 0) return true;
+  for (const w of works) {
+    if ((w.dispatch?.attempts ?? []).some(att => !!clean(att?.agentId))) return true;
+    if ((w.writerProvenance ?? []).length > 0) return true;
+    if (parseMs(w.publish?.startedAt) !== null || parseMs(w.publish?.finishedAt) !== null) return true;
+  }
+  return false;
+}
+
+function agentLabels(a: PaseoAgent | undefined): Record<string, string> {
+  return (a?.labels ?? {}) as Record<string, string>;
 }
 
 function recordedProviders(
@@ -494,27 +583,29 @@ function badgeRoleOf(m: Member | undefined): FeatureAgentBadge["role"] {
   return "worker";
 }
 
-function exactUnitIdsForRow(key: string, work?: SchedulerWork): Set<string> {
-  const ids = new Set<string>();
-  const add = (raw: string | undefined | null) => {
-    const t = clean(raw);
-    if (t) ids.add(low(t));
-  };
-  add(key);
-  if (key.startsWith("work:")) add(key.slice(5));
-  else if (key.startsWith("unit:")) add(key.slice(5));
-  else if (key.startsWith("promise:")) add(key.slice(8));
-  else if (key.startsWith("next:")) add(key.split(":").slice(2).join(":"));
-  else if (key.startsWith("proposal:")) {
-    const parts = key.split(":");
-    add(parts.length >= 4 ? parts.slice(3).join(":") : parts.slice(2).join(":"));
-  }
-  add(work?.workId);
-  return ids;
-}
-
 function promiseDeps(p: SchedulerPromise): string[] {
   return depList(p.dependencies ?? p.dependsOn);
+}
+
+function workAuthRevision(w: SchedulerWork | undefined): number | null {
+  return parseRev((w as (SchedulerWork & { authRevision?: unknown }) | undefined)?.authRevision);
+}
+
+function workRunIds(w: SchedulerWork): string[] {
+  const out: string[] = [];
+  const wMeta = w as SchedulerWork & { runId?: unknown; attemptId?: unknown };
+  for (const v of [wMeta.runId, wMeta.attemptId]) {
+    const s = low(clean(v));
+    if (s && !out.includes(s)) out.push(s);
+  }
+  for (const att of w.dispatch?.attempts ?? []) {
+    const aMeta = att as { runId?: unknown; attemptId?: unknown; id?: unknown };
+    for (const v of [aMeta.runId, aMeta.attemptId, aMeta.id]) {
+      const s = low(clean(v));
+      if (s && !out.includes(s)) out.push(s);
+    }
+  }
+  return out;
 }
 
 /** Build the pure timing, estimate, dependency, finished-today, and gap view for a Timeline. */
@@ -526,11 +617,57 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   const projectWork = (status?.work ?? []).filter(w => sameStr(w.project, projectId));
   const workById = new Map<string, SchedulerWork>(projectWork.map(w => [w.workId, w]));
   const projectPromises = (status?.promises ?? []).filter(p => sameStr(p.project, projectId));
-  const promiseById = new Map<string, SchedulerPromise>(projectPromises.map(p => [low(p.proposalId), p]));
+  const promiseById = new Map<string, SchedulerPromise>();
+  const promiseByIdRev = new Map<string, SchedulerPromise>();
+  const promisesByWorkId = new Map<string, SchedulerPromise[]>();
+  for (const p of projectPromises) {
+    const pid = low(clean(p.proposalId));
+    if (!pid) continue;
+    const rev = parseRev(p.revision);
+    if (rev !== null && !promiseByIdRev.has(`${pid}@${rev}`)) promiseByIdRev.set(`${pid}@${rev}`, p);
+    const prev = promiseById.get(pid);
+    if (!prev) promiseById.set(pid, p);
+    else {
+      const prevRev = parseRev(prev.revision);
+      if (rev !== null && (prevRev === null || rev > prevRev)) promiseById.set(pid, p);
+    }
+    for (const wid of p.workIds ?? []) {
+      const k = low(clean(wid));
+      if (!k) continue;
+      const list = promisesByWorkId.get(k) ?? [];
+      if (!list.includes(p)) list.push(p);
+      promisesByWorkId.set(k, list);
+    }
+  }
+  /** Revision-compatible promises linked to a set of work rows and/or explicit promise ids. */
+  const linkedPromisesFor = (works: readonly SchedulerWork[], explicitIds: readonly string[]): SchedulerPromise[] => {
+    const out: SchedulerPromise[] = [];
+    const add = (p: SchedulerPromise | undefined) => {
+      if (p && !out.includes(p)) out.push(p);
+    };
+    for (const pidRaw of explicitIds) add(promiseById.get(low(clean(pidRaw))));
+    for (const w of works) {
+      const wRev = workAuthRevision(w);
+      for (const p of promisesByWorkId.get(low(w.workId)) ?? []) {
+        const pRev = parseRev(p.revision);
+        if (wRev === null || pRev === null || wRev === pRev) add(p);
+      }
+      const ref = low(clean(w.promiseRef).replace(/^proposal:/i, ""));
+      if (ref) {
+        const revMatch = wRev !== null ? promiseByIdRev.get(`${ref}@${wRev}`) : undefined;
+        if (revMatch) add(revMatch);
+        else {
+          const cur = promiseById.get(ref);
+          const curRev = parseRev(cur?.revision);
+          if (cur && (wRev === null || curRev === null || wRev === curRev)) add(cur);
+        }
+      }
+    }
+    return out;
+  };
   const pendingById = new Map(pending.filter(r => sameStr(r.teamId, projectId)).map(r => [low(r.proposal.id), r]));
   const { rosterById, memberById, agentLastSign } = collectRoster(views, projectId);
   const historyUnits = Array.isArray(input.history?.units) ? input.history.units : [];
-  const hasHistory = historyUnits.length > 0;
   const sampleWindowStartMs = now - HISTORY_SAMPLE_WINDOW_MS;
 
   // Collect unit dependsOn from laneNext (keyed "<project>/<lane>").
@@ -544,66 +681,165 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     }
   }
 
-  // 1. Historical samples from finished work rows with recorded startedAt AND endedAt.
-  const durationsByKind = new Map<string, number[]>();
-  const doneWorkIds = new Set<string>();
-  const finishedKeys: { key: string; endedAt: number | null; startedAt: number | null; lastSignAt: number | null; kind: string | null }[] = [];
+  // 1. Deduplicate confirmed completions across work, promise, and history by recorded identity (SHA / unit id),
+  //    never by title, BEFORE building rows, counts, and ETA samples.
+  type CompletionRec = {
+    key: string;
+    source: "work" | "promise" | "history";
+    name: string;
+    liveWord: FeatureFinishedRow["liveWord"];
+    endedAt: number | null;
+    endedAtFromHistory?: boolean;
+    startedAt: number | null;
+    lastSignAt: number | null;
+    kind: string | null;
+    works: SchedulerWork[];
+    promises: SchedulerPromise[];
+    unitIds: Set<string>;
+    shas: Set<string>;
+  };
+
+  const completions: CompletionRec[] = [];
+  const mergeCompletion = (incoming: CompletionRec) => {
+    const match = completions.find(existing => {
+      if (shaSetsOverlap(existing.shas, incoming.shas)) return true;
+      for (const id of incoming.unitIds) if (existing.unitIds.has(id)) return true;
+      return false;
+    });
+    if (!match) {
+      completions.push(incoming.source === "history" && incoming.endedAt !== null
+        ? { ...incoming, endedAtFromHistory: true }
+        : incoming);
+      return;
+    }
+    if (match.startedAt === null && incoming.startedAt !== null) match.startedAt = incoming.startedAt;
+    if (incoming.source === "history" && incoming.endedAt !== null) {
+      if (!match.endedAtFromHistory || match.endedAt === null) {
+        const wasLatePromiseStamp = match.source === "promise";
+        match.endedAt = incoming.endedAt;
+        match.endedAtFromHistory = true;
+        if (wasLatePromiseStamp) match.lastSignAt = incoming.lastSignAt ?? incoming.endedAt;
+      } else if (incoming.endedAt > match.endedAt) {
+        match.endedAt = incoming.endedAt;
+      }
+    } else if (match.endedAt === null && incoming.endedAt !== null) {
+      match.endedAt = incoming.endedAt;
+    }
+    if (incoming.lastSignAt !== null && (match.lastSignAt === null || incoming.lastSignAt > match.lastSignAt)) {
+      match.lastSignAt = incoming.lastSignAt;
+    }
+    if (match.kind === null && incoming.kind !== null) match.kind = incoming.kind;
+    if (!match.name && incoming.name) match.name = incoming.name;
+    if (incoming.liveWord === "Live since") match.liveWord = "Live since";
+    for (const w of incoming.works) if (!match.works.includes(w)) match.works.push(w);
+    for (const p of incoming.promises) if (!match.promises.includes(p)) match.promises.push(p);
+    for (const id of incoming.unitIds) match.unitIds.add(id);
+    for (const sha of incoming.shas) match.shas.add(sha);
+  };
 
   for (const w of projectWork) {
     if (!isFinishedWork(w)) continue;
-    if (w.state === "done") doneWorkIds.add(w.workId);
-    const startedAt = workStartedAt(w);
-    const endedAt = workEndedAt(w);
-    const lastSignAt = workLastSignAt(w);
-    const kind = workKind(w);
-    finishedKeys.push({ key: `work:${w.workId}`, endedAt, startedAt, lastSignAt, kind });
+    const pubSha = low(clean(w.publish?.sha));
+    const unitIds = new Set<string>();
+    const wid = low(clean(w.workId));
+    if (wid) unitIds.add(wid);
+    const shas = new Set<string>();
+    if (pubSha) shas.add(pubSha);
+    const linked = linkedPromisesFor([w], []);
+    const kind = workKind(w) ?? linked.map(p => normalizeKind(p.kind)).find((k): k is string => k !== null) ?? null;
+    const liveWord: FeatureFinishedRow["liveWord"] =
+      w.publish?.state === "published" || w.retired?.outcome === "merged" ? "Live since" : "Finished";
+    mergeCompletion({
+      key: `work:${w.workId}`,
+      source: "work",
+      name: featureName(w.nextAction) || linked.map(p => featureName(p.title)).find(Boolean) || "",
+      liveWord,
+      endedAt: workEndedAt(w),
+      startedAt: workStartedAt(w),
+      lastSignAt: workLastSignAt(w),
+      kind,
+      works: [w],
+      promises: linked,
+      unitIds,
+      shas,
+    });
   }
 
   for (const p of projectPromises) {
     if (p.state !== "landed") continue;
-    if ((p.workIds ?? []).some(id => doneWorkIds.has(id))) continue;
+    const unitIds = new Set<string>();
+    const pid = low(clean(p.proposalId));
+    if (pid) unitIds.add(`promise:${pid}`);
+    for (const id of p.workIds ?? []) {
+      const k = low(clean(id));
+      if (k) unitIds.add(k);
+    }
+    const shas = new Set<string>();
+    const sha = low(clean(p.landedSha));
+    if (sha) shas.add(sha);
     const endedAt = parseMs(p.landedAt);
-    const kind = clean(p.kind).toLowerCase() || null;
-    finishedKeys.push({ key: `promise:${p.proposalId}`, endedAt, startedAt: null, lastSignAt: endedAt, kind });
+    mergeCompletion({
+      key: `promise:${p.proposalId}`,
+      source: "promise",
+      name: featureName(p.title) || "",
+      liveWord: "Live since",
+      endedAt,
+      startedAt: null,
+      lastSignAt: endedAt,
+      kind: normalizeKind(p.kind),
+      works: [],
+      promises: [p],
+      unitIds,
+      shas,
+    });
   }
 
-  let finishedTodayKeys: string[];
-  if (hasHistory) {
-    // History samples: valid writerStartAt + landedAt, landedAt strictly after writerStartAt,
-    // landed within the last 14 days (and not after now), grouped by normalized kind.
-    for (const u of historyUnits) {
-      const kind = clean(u?.kind).toLowerCase();
-      const start = validEpochMs(u?.writerStartAt);
-      const end = validEpochMs(u?.landedAt);
-      if (!kind || start === null || end === null || end <= start) continue;
-      if (end > now || end < sampleWindowStartMs) continue;
-      const list = durationsByKind.get(kind) ?? [];
-      list.push(end - start);
-      durationsByKind.set(kind, list);
-    }
+  for (const u of historyUnits) {
+    const end = validEpochMs(u?.landedAt);
+    if (end === null) continue;
+    const unitId = low(clean(u?.unit));
+    const uWorkId = low(clean(u?.workId));
+    const uPromiseId = low(clean(u?.promiseId));
+    const sha = low(clean(u?.landedSha));
+    const unitIds = new Set<string>();
+    if (uWorkId) unitIds.add(uWorkId);
+    if (unitId) unitIds.add(unitId);
+    if (uPromiseId) unitIds.add(`promise:${uPromiseId}`);
+    const shas = new Set<string>();
+    if (sha) shas.add(sha);
+    if (!unitIds.size && !shas.size) continue;
+    const key = uWorkId ? `work:${uWorkId}` : unitId ? `unit:${unitId}` : `sha:${sha}`;
+    mergeCompletion({
+      key,
+      source: "history",
+      name: featureName(u?.feature) || "",
+      liveWord: "Live since",
+      endedAt: end,
+      startedAt: validEpochMs(u?.writerStartAt),
+      lastSignAt: validEpochMs(u?.lastEventAt) ?? end,
+      kind: normalizeKind(u?.kind),
+      works: [],
+      promises: [],
+      unitIds,
+      shas,
+    });
+  }
 
-    // finishedToday counts distinct features landed today in ET (<= now), counting a unit without a feature as itself.
-    const seenToday = new Set<string>();
-    for (const u of historyUnits) {
-      const end = validEpochMs(u?.landedAt);
-      if (end === null || end < todayStartEtMs || end > now) continue;
-      const feature = clean(u?.feature);
-      const unitId = clean(u?.unit);
-      if (feature) seenToday.add(`feature:${low(feature)}`);
-      else if (unitId) seenToday.add(`unit:${low(unitId)}`);
+  const durationsByKind = new Map<string, number[]>();
+  const finishedTodayKeys: string[] = [];
+
+  for (const c of completions) {
+    const validDuration = c.source === "history"
+      ? c.startedAt !== null && c.endedAt !== null && c.endedAt > c.startedAt
+      : c.startedAt !== null && c.endedAt !== null && c.endedAt >= c.startedAt;
+    if (c.kind && validDuration && c.endedAt! <= now && c.endedAt! >= sampleWindowStartMs) {
+      const list = durationsByKind.get(c.kind) ?? [];
+      list.push(c.endedAt! - c.startedAt!);
+      durationsByKind.set(c.kind, list);
     }
-    finishedTodayKeys = [...seenToday];
-  } else {
-    for (const f of finishedKeys) {
-      if (f.kind && f.startedAt !== null && f.endedAt !== null && f.endedAt >= f.startedAt) {
-        const list = durationsByKind.get(f.kind) ?? [];
-        list.push(f.endedAt - f.startedAt);
-        durationsByKind.set(f.kind, list);
-      }
+    if (c.endedAt !== null && c.endedAt >= todayStartEtMs && c.endedAt <= now) {
+      finishedTodayKeys.push(c.key);
     }
-    finishedTodayKeys = finishedKeys
-      .filter(item => item.endedAt !== null && item.endedAt >= todayStartEtMs && item.endedAt <= now)
-      .map(item => item.key);
   }
 
   const samplesByKind: Record<string, { count: number; medianMs: number | null }> = {};
@@ -619,102 +855,165 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     key: string;
     name: string;
     state: "running" | "needs-owner" | "errored" | "idle" | "unknown" | "done" | "planned";
+    stopped: boolean;
     kind: string | null;
     startedAt: number | null;
     endedAt: number | null;
     lastSignAt: number | null;
-    anyAgentStalled: boolean;
+    allCurrentWorkersStalled: boolean;
     rawDeps: string[];
     work?: SchedulerWork;
+    works: SchedulerWork[];
+    promises: SchedulerPromise[];
+    shas: Set<string>;
+    agentIds?: string[];
+    linkedAgentIds?: string[];
+    reason?: string | null;
+    reasonCode?: string | null;
+    askOpen?: boolean;
+    neverStarted?: boolean;
+    workLastSignAt?: number | null;
+    toolSince?: number | null;
   };
 
-  const rawRows: (RawRow & { agentIds?: string[] })[] = [];
+  const rawRows: RawRow[] = [];
   const aliases = new Map<string, string>();
   const registerAlias = (id: string | null | undefined, key: string) => {
     const t = clean(id);
     if (t && !aliases.has(low(t))) aliases.set(low(t), key);
   };
+  const registerRowAliases = (r: RawRow) => {
+    registerAlias(r.key, r.key);
+    for (const w of r.works) registerAlias(w.workId, r.key);
+    // Stopped rows never claim promise aliases (avoid stealing aliases from live/planned/finished rows).
+    if (!r.stopped) {
+      for (const p of r.promises) {
+        registerAlias(`promise:${p.proposalId}`, r.key);
+        registerAlias(`proposal:${p.proposalId}`, r.key);
+        registerAlias(p.proposalId, r.key);
+      }
+      if (r.key.startsWith("promise:")) {
+        const pid = r.key.slice(8);
+        registerAlias(`proposal:${pid}`, r.key);
+        registerAlias(pid, r.key);
+      }
+    }
+    if (r.key.startsWith("unit:")) registerAlias(r.key.slice(5), r.key);
+  };
 
   const allFeatureRows = [...timeline.shown, ...timeline.quiet];
   for (const row of allFeatureRows) {
-    const workId = row.key.startsWith("work:") ? row.key.slice(5) : null;
-    const w = workId ? workById.get(workId) : undefined;
-    const promiseId = row.key.startsWith("promise:") ? row.key.slice(8) : null;
-    const p = promiseId ? promiseById.get(low(promiseId)) : undefined;
-    const startedAt = workStartedAt(w);
-    const endedAt = workEndedAt(w);
+    const rowWorkIds = row.workIds ?? (row.key.startsWith("work:") ? [row.key.slice(5)] : []);
+    const works = rowWorkIds.map(id => workById.get(id)).filter((x): x is SchedulerWork => !!x);
+    const w = works[0];
+    const directPromiseId = row.key.startsWith("promise:") ? row.key.slice(8) : null;
+    const explicitPromiseIds = [...(row.promiseIds ?? []), ...(directPromiseId ? [directPromiseId] : [])];
+    const promises = row.stopped ? [] : linkedPromisesFor(works, explicitPromiseIds);
+    const startTimes = works.map(workStartedAt).filter((x): x is number => x !== null);
+    const startedAt = startTimes.length ? Math.min(...startTimes) : null;
+    const endTimes = works.map(workEndedAt).filter((x): x is number => x !== null);
+    const endedAt = endTimes.length ? Math.max(...endTimes) : null;
     const candidates: number[] = [];
-    const wLast = workLastSignAt(w);
-    if (wLast !== null) candidates.push(wLast);
-    if (row.tool?.since != null && Number.isFinite(row.tool.since)) candidates.push(row.tool.since);
+    let workLastSign: number | null = null;
+    for (const wk of works) {
+      const wLast = workLastSignAt(wk);
+      if (wLast !== null) {
+        candidates.push(wLast);
+        workLastSign = workLastSign === null ? wLast : Math.max(workLastSign, wLast);
+      }
+    }
+    const toolSince = row.tool?.since != null && Number.isFinite(row.tool.since) ? row.tool.since : null;
+    if (toolSince !== null) candidates.push(toolSince);
     for (const id of row.agentIds) {
       const ts = agentLastSign.get(id);
       if (ts !== undefined) candidates.push(ts);
     }
-    const rowAgents = row.agentIds.map(id => rosterById.get(id)).filter((a): a is PaseoAgent => !!a);
-    const anyAgentStalled = rowAgents.some(a => stalledReason(a, now) !== null);
+    const askOpen = row.state === "needs-owner" && row.ask !== null;
+    const neverStarted = row.stopped && !askOpen && !hasWorkRunEvidence(works, row.agentIds);
+    const currentWorkers = row.agentIds
+      .filter(id => {
+        const role = badgeRoleOf(memberById.get(id));
+        return role === "worker" || role === "reviewer";
+      })
+      .map(id => rosterById.get(id))
+      .filter((a): a is PaseoAgent => isAgentLive(a));
+    const allCurrentWorkersStalled = currentWorkers.length > 0 && currentWorkers.every(a => stalledReason(a, now) !== null);
     const lastSignAt = candidates.length ? Math.max(...candidates) : null;
-    const rawDeps = w ? depList(w.dependencies)
-      : p ? promiseDeps(p)
-      : row.key.startsWith("unit:") ? (unitDeps.get(low(row.key.slice(5))) ?? []) : [];
+    const rawDeps = [...new Set([
+      ...works.flatMap(wk => depList(wk.dependencies)),
+      ...promises.flatMap(promiseDeps),
+      ...(row.key.startsWith("unit:") ? (unitDeps.get(low(row.key.slice(5))) ?? []) : []),
+      ...works.flatMap(wk => unitDeps.get(low(wk.workId)) ?? []),
+    ])];
+    const shas = new Set<string>();
+    for (const wk of works) {
+      const sha = low(clean(wk.publish?.sha));
+      if (sha) shas.add(sha);
+    }
+    for (const p of promises) {
+      const sha = low(clean(p.landedSha));
+      if (sha) shas.add(sha);
+    }
+    const kind = works.map(workKind).find((k): k is string => k !== null)
+      ?? promises.map(p => normalizeKind(p.kind)).find((k): k is string => k !== null)
+      ?? null;
 
     rawRows.push({
       key: row.key,
       name: row.name,
       state: row.state,
-      kind: w ? workKind(w) : p ? (clean(p.kind).toLowerCase() || null) : null,
+      stopped: row.stopped,
+      kind,
       startedAt,
       endedAt,
       lastSignAt,
-      anyAgentStalled,
+      allCurrentWorkersStalled,
       rawDeps,
       work: w,
+      works,
+      promises,
+      shas,
       agentIds: row.agentIds,
+      reason: row.reason,
+      reasonCode: row.reasonCode,
+      askOpen,
+      neverStarted,
+      workLastSignAt: workLastSign,
+      toolSince,
     });
-    registerAlias(row.key, row.key);
-    if (w) {
-      registerAlias(w.workId, row.key);
-      if (w.promiseRef) {
-        registerAlias(w.promiseRef, row.key);
-        registerAlias(w.promiseRef.replace(/^proposal:/i, ""), row.key);
-      }
-    } else if (promiseId) {
-      registerAlias(`promise:${promiseId}`, row.key);
-      registerAlias(`proposal:${promiseId}`, row.key);
-      registerAlias(promiseId, row.key);
-    } else if (row.key.startsWith("unit:")) {
-      registerAlias(row.key.slice(5), row.key);
-    }
   }
 
   for (const c of [...timeline.coming, ...timeline.approved]) {
     let w: SchedulerWork | undefined;
+    let works: SchedulerWork[] = [];
+    let promises: SchedulerPromise[] = [];
     let kind: string | null = null;
     let rawDeps: string[] = [];
     if (c.source === "work") {
       const id = c.key.startsWith("work:") ? c.key.slice(5) : c.key;
       w = workById.get(id);
-      kind = workKind(w);
-      rawDeps = depList(w?.dependencies);
-      registerAlias(id, c.key);
-      if (w?.promiseRef) {
-        registerAlias(w.promiseRef, c.key);
-        registerAlias(w.promiseRef.replace(/^proposal:/i, ""), c.key);
+      if (w) {
+        works = [w];
+        promises = linkedPromisesFor([w], []);
       }
+      kind = workKind(w) ?? promises.map(p => normalizeKind(p.kind)).find((k): k is string => k !== null) ?? null;
+      rawDeps = [...new Set([
+        ...depList(w?.dependencies),
+        ...promises.flatMap(promiseDeps),
+        ...(unitDeps.get(low(id)) ?? []),
+      ])];
     } else if (c.source === "promise") {
       const id = c.key.replace(/^work:/, "").replace(/^promise:/, "");
       const p = promiseById.get(low(id));
-      kind = clean(p?.kind).toLowerCase() || null;
+      if (p) promises = [p];
+      kind = normalizeKind(p?.kind);
       rawDeps = p ? promiseDeps(p) : [];
-      registerAlias(`promise:${id}`, c.key);
-      registerAlias(`proposal:${id}`, c.key);
-      registerAlias(id, c.key);
     } else if (c.source === "proposal") {
       const parts = c.key.split(":");
       const propId = parts.length >= 4 ? parts.slice(3).join(":") : parts.slice(2).join(":");
       const pendingRow = pendingById.get(low(propId));
       const prop = pendingRow?.proposal;
-      kind = clean(prop?.promise?.kind).toLowerCase() || null;
+      kind = normalizeKind(prop?.promise?.kind);
       rawDeps = depList(prop?.promise?.dependencies ?? prop?.promise?.dependsOn ?? prop?.dependsOn);
       registerAlias(`proposal:${propId}`, c.key);
       registerAlias(propId, c.key);
@@ -723,104 +1022,329 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       rawDeps = unitDeps.get(low(unitId)) ?? [];
       registerAlias(unitId, c.key);
     }
-    registerAlias(c.key, c.key);
     rawRows.push({
       key: c.key,
       name: c.name,
       state: "planned",
+      stopped: false,
       kind,
       startedAt: workStartedAt(w),
       endedAt: null,
       lastSignAt: workLastSignAt(w),
-      anyAgentStalled: false,
+      allCurrentWorkersStalled: false,
       rawDeps,
       work: w,
+      works,
+      promises,
+      shas: new Set(),
     });
   }
 
   const finishedRows: FeatureFinishedRow[] = [];
-  for (const f of finishedKeys) {
-    if (rawRows.some(r => r.key === f.key)) continue;
-    const w = f.key.startsWith("work:") ? workById.get(f.key.slice(5)) : undefined;
-    const p = f.key.startsWith("promise:") ? promiseById.get(low(f.key.slice(8))) : undefined;
-    const rawDeps = w ? depList(w.dependencies) : p ? promiseDeps(p) : [];
-    const readableName = featureName(w?.nextAction) || featureName(p?.title) || "";
-    const liveWord: FeatureFinishedRow["liveWord"] =
-      w?.publish?.state === "published" || w?.retired?.outcome === "merged" || p?.state === "landed" ? "Live since" : "Finished";
-    if (readableName) {
-      finishedRows.push({ key: f.key, name: readableName, endedAt: f.endedAt, liveWord });
+  for (const c of completions) {
+    if (c.source === "history") continue;
+    if (rawRows.some(r => r.key === c.key)) continue;
+    const rawDeps = [...new Set([
+      ...c.works.flatMap(wk => depList(wk.dependencies)),
+      ...c.promises.flatMap(promiseDeps),
+    ])];
+    if (c.name) {
+      finishedRows.push({ key: c.key, name: c.name, endedAt: c.endedAt, liveWord: c.liveWord });
     }
     rawRows.push({
-      key: f.key,
-      name: readableName || f.key,
+      key: c.key,
+      name: c.name || c.key,
       state: "done",
-      kind: f.kind,
-      startedAt: f.startedAt,
-      endedAt: f.endedAt,
-      lastSignAt: f.lastSignAt,
-      anyAgentStalled: false,
+      stopped: false,
+      kind: c.kind,
+      startedAt: c.startedAt,
+      endedAt: c.endedAt,
+      lastSignAt: c.lastSignAt,
+      allCurrentWorkersStalled: false,
       rawDeps,
-      work: w,
+      work: c.works[0],
+      works: c.works,
+      promises: c.promises,
+      shas: c.shas,
     });
-    registerAlias(f.key, f.key);
-    if (w) {
-      registerAlias(w.workId, f.key);
-      if (w.promiseRef) {
-        registerAlias(w.promiseRef, f.key);
-        registerAlias(w.promiseRef.replace(/^proposal:/i, ""), f.key);
+  }
+
+  // Register aliases in priority order: live non-stopped -> planned -> done -> stopped last.
+  const aliasOrder = (r: RawRow) => {
+    if (r.stopped) return 3;
+    if (r.state === "done") return 2;
+    if (r.state === "planned") return 1;
+    return 0;
+  };
+  for (const r of [...rawRows].sort((a, b) => aliasOrder(a) - aliasOrder(b))) {
+    registerRowAliases(r);
+  }
+
+  // 2b. Match history and worker createdAt only by recorded identity:
+  //     - Done rows: matching SHA or exact work id (never conflicting SHA/revision).
+  //     - Non-done, non-planned, non-stopped rows:
+  //       * Recorded dispatch/checkpoint/publish startedAt always wins when already set.
+  //       * Never inherit from a prior landing, another feature, or a reused worktree (H6).
+  //       * When startedAt is still unknown, use the earliest recorded createdAt among workers
+  //         (builders and reviewers alike, including idle/finished/archived; never leads/buddies)
+  //         recorded on the row by same normalized feature label or run id, strictly after any
+  //         earlier finished landing with that same feature label.
+  const lastLandingAtByFeature = new Map<string, number>();
+  const recordFeatureLanding = (rawFeat: unknown, landedAt: number | null) => {
+    const feat = normFeature(rawFeat);
+    if (!feat || landedAt === null || landedAt > now) return;
+    const prev = lastLandingAtByFeature.get(feat);
+    if (prev === undefined || landedAt > prev) lastLandingAtByFeature.set(feat, landedAt);
+  };
+  for (const u of historyUnits) {
+    recordFeatureLanding(u?.feature, validEpochMs(u?.landedAt));
+  }
+  const rosterWorkers: { id: string; agent: PaseoAgent; createdAt: number | null; feat: string; workId: string; runId: string; attemptId: string }[] = [];
+  for (const [id, agent] of rosterById.entries()) {
+    if (!isWorkerMember(memberById.get(id))) continue;
+    const lbl = agentLabels(agent);
+    rosterWorkers.push({
+      id,
+      agent,
+      createdAt: parseMs(agent.createdAt),
+      feat: normFeature(lbl.feature),
+      workId: low(clean(lbl["vs.work-id"])),
+      runId: low(clean(lbl["vs.controller-run"])),
+      attemptId: low(clean(lbl["vs.scheduler-attempt"])),
+    });
+  }
+  for (const c of completions) {
+    if (c.endedAt === null || c.endedAt > now) continue;
+    const finishedWorkIds = new Set(c.works.map(wk => low(clean(wk.workId))).filter(Boolean));
+    for (const wk of c.works) {
+      for (const att of wk.dispatch?.attempts ?? []) {
+        const aid = clean(att?.agentId);
+        if (aid) recordFeatureLanding(agentLabels(rosterById.get(aid)).feature, c.endedAt);
       }
     }
-    if (p) {
-      registerAlias(`proposal:${p.proposalId}`, f.key);
-      registerAlias(p.proposalId, f.key);
+    for (const rw of rosterWorkers) {
+      if (rw.workId && finishedWorkIds.has(rw.workId)) recordFeatureLanding(rw.feat, c.endedAt);
+    }
+    for (const u of historyUnits) {
+      if (!u) continue;
+      const uSha = low(clean(u.landedSha));
+      const uWorkId = low(clean(u.workId));
+      const uUnit = low(clean(u.unit));
+      if ((uSha && shaSetHas(c.shas, uSha)) || (uWorkId && c.unitIds.has(uWorkId)) || (uUnit && c.unitIds.has(uUnit))) {
+        recordFeatureLanding(u.feature, c.endedAt);
+      }
     }
   }
 
-  // 2b. Apply history unit matches (exact feature title or exact unit id only, never fuzzy).
-  if (hasHistory) {
-    const byFeature = new Map<string, TimelineHistoryUnit[]>();
-    const byUnit = new Map<string, TimelineHistoryUnit[]>();
-    for (const u of historyUnits) {
-      const f = clean(u?.feature);
-      if (f) {
-        const key = low(f);
-        const list = byFeature.get(key) ?? [];
-        list.push(u);
-        byFeature.set(key, list);
+  for (const r of rawRows) {
+    const rowWorkIds = new Set(r.works.map(wk => low(clean(wk.workId))).filter(Boolean));
+    const rowAgentIds = new Set((r.agentIds ?? []).map(low));
+    const rowWorkerAgentIds = new Set((r.agentIds ?? []).filter(id => isWorkerMember(memberById.get(id))).map(low));
+    const rowWorkRunIds = new Set(r.works.flatMap(workRunIds));
+    const rowRunIds = new Set(rowWorkRunIds);
+    const rowControllerRunIds = new Set<string>();
+    for (const wk of r.works) {
+      const rId = low(clean((wk as SchedulerWork & { runId?: unknown }).runId));
+      if (rId) rowControllerRunIds.add(rId);
+    }
+    const rowFeatures = new Set<string>();
+    if (r.key.startsWith("feat:")) {
+      const f = normFeature(r.key.slice(5));
+      if (f) rowFeatures.add(f);
+    }
+    for (const id of r.agentIds ?? []) {
+      if (!isWorkerMember(memberById.get(id))) continue;
+      const lbl = agentLabels(rosterById.get(id));
+      const wRun = low(clean(lbl["vs.controller-run"]));
+      if (wRun) {
+        rowRunIds.add(wRun);
+        rowControllerRunIds.add(wRun);
       }
-      const unitId = clean(u?.unit);
-      if (unitId) {
-        const key = low(unitId);
-        const list = byUnit.get(key) ?? [];
-        list.push(u);
-        byUnit.set(key, list);
+      const wWork = low(clean(lbl["vs.work-id"]));
+      const isWorkLinked = (wWork && rowWorkIds.has(wWork))
+        || r.works.some(wk => (wk.dispatch?.attempts ?? []).some(att => sameStr(att?.agentId, id)));
+      if (isWorkLinked) {
+        const f = normFeature(lbl.feature);
+        if (f) rowFeatures.add(f);
       }
     }
-
-    for (const r of rawRows) {
-      const matchedSet = new Set<TimelineHistoryUnit>();
-      const featKey = low(clean(r.name));
-      if (featKey) {
-        for (const u of byFeature.get(featKey) ?? []) matchedSet.add(u);
+    const rowPromiseRevs = new Map<string, number | null>();
+    for (const p of r.promises) {
+      rowPromiseRevs.set(low(clean(p.proposalId)), parseRev(p.revision));
+    }
+    // Recorded link filter for mascots/providers/activity:
+    // workers and reviewers stay on their grouped row; leads and buddies only appear with an explicit
+    // recorded link (dispatch attempt, vs.work-id, vs.controller-run, or matching normalized feature label).
+    if (r.agentIds) {
+      r.linkedAgentIds = r.agentIds.filter(id => {
+        const m = memberById.get(id);
+        if (isWorkerMember(m)) return true;
+        if (!m) return false;
+        const lbl = agentLabels(m.agent);
+        if (r.works.some(wk => (wk.dispatch?.attempts ?? []).some(att => sameStr(att?.agentId, id)))) return true;
+        const lWork = low(clean(lbl["vs.work-id"]));
+        if (lWork && rowWorkIds.has(lWork)) return true;
+        const lRun = low(clean(lbl["vs.controller-run"]));
+        if (lRun && rowControllerRunIds.has(lRun)) return true;
+        const lFeat = normFeature(lbl.feature);
+        if (lFeat && rowFeatures.has(lFeat)) return true;
+        return false;
+      });
+      const signCandidates: number[] = [];
+      if (r.workLastSignAt !== null && r.workLastSignAt !== undefined) signCandidates.push(r.workLastSignAt);
+      if (r.toolSince !== null && r.toolSince !== undefined) signCandidates.push(r.toolSince);
+      for (const id of r.linkedAgentIds) {
+        const ts = agentLastSign.get(id);
+        if (ts !== undefined) signCandidates.push(ts);
       }
-      for (const uid of exactUnitIdsForRow(r.key, r.work)) {
-        for (const u of byUnit.get(uid) ?? []) matchedSet.add(u);
+      r.lastSignAt = signCandidates.length ? Math.max(...signCandidates) : null;
+    }
+    const featureLandingFloor = (feat: string): number | null => {
+      let floor: number | null = null;
+      const consider = (f: string) => {
+        const t = lastLandingAtByFeature.get(f);
+        if (t !== undefined && (floor === null || t > floor)) floor = t;
+      };
+      if (feat) consider(feat);
+      for (const rf of rowFeatures) consider(rf);
+      return floor;
+    };
+
+    const matched = historyUnits.length > 0 ? historyUnits.filter(u => {
+      if (!u) return false;
+      const uSha = low(clean(u.landedSha));
+      const uWorkId = low(clean(u.workId));
+      const uUnit = low(clean(u.unit));
+      const uAgentId = low(clean(u.agentId));
+      const uRunId = low(clean(u.runId));
+      const uAttemptId = low(clean(u.attemptId));
+      const uPromiseId = low(clean(u.promiseId));
+      const uRev = parseRev(u.revision);
+      const uFeat = normFeature(u.feature);
+      const uLanded = validEpochMs(u.landedAt);
+
+      if (r.state === "done") {
+        if (uSha && shaSetHas(r.shas, uSha)) return true;
+        const idMatch = (uWorkId && rowWorkIds.has(uWorkId)) || (!uWorkId && uUnit && rowWorkIds.has(uUnit));
+        if (!idMatch) return false;
+        if (uSha && r.shas.size > 0 && !shaSetHas(r.shas, uSha)) return false;
+        if (uRev !== null) {
+          const matchedWork = r.works.find(wk => low(wk.workId) === (uWorkId || uUnit));
+          const wRev = workAuthRevision(matchedWork);
+          if (wRev !== null && wRev !== uRev) return false;
+        }
+        return true;
       }
-      if (!matchedSet.size) continue;
-      const matched = [...matchedSet];
 
-      const histStarts = matched.map(u => validEpochMs(u.writerStartAt)).filter((x): x is number => x !== null);
-      if (histStarts.length) r.startedAt = Math.min(...histStarts);
+      // Planned or stopped rows never inherit start times from history.
+      if (r.state === "planned" || r.stopped) return false;
+      // Non-done row: never inherit from a prior landing.
+      if (uLanded !== null) return false;
+      // Reject conflicting recorded work/run/attempt identities.
+      if (uWorkId && rowWorkIds.size > 0 && !rowWorkIds.has(uWorkId)) return false;
+      if (uRunId && rowControllerRunIds.size > 0 && !rowControllerRunIds.has(uRunId)) return false;
+      if (uAttemptId && rowWorkRunIds.size > 0 && !rowWorkRunIds.has(uAttemptId)) return false;
+      // Require explicit attempt / run / agent / work / revision / feature link.
+      if (uAgentId && rowAgentIds.has(uAgentId)) return true;
+      if ((uRunId && rowRunIds.has(uRunId)) || (uAttemptId && rowWorkRunIds.has(uAttemptId))) return true;
+      if (uWorkId && rowWorkIds.has(uWorkId)) {
+        const matchedWork = r.works.find(wk => low(wk.workId) === uWorkId);
+        const wRev = workAuthRevision(matchedWork);
+        if (uRev === null || wRev === null || uRev === wRev) return true;
+      }
+      if (uPromiseId && uRev !== null && rowPromiseRevs.has(uPromiseId)) {
+        const pRev = rowPromiseRevs.get(uPromiseId);
+        if (pRev !== null && pRev === uRev) return true;
+      }
+      if (uFeat && rowFeatures.has(uFeat)) return true;
+      return false;
+    }) : [];
 
-      const landedTimes = matched.map(u => validEpochMs(u.landedAt));
-      if (landedTimes.every((t): t is number => t !== null)) {
-        r.endedAt = Math.max(...landedTimes);
+    if (r.startedAt === null) {
+      const startCandidates: number[] = [];
+      for (const u of matched) {
+        const x = validEpochMs(u.writerStartAt);
+        if (x === null) continue;
+        if (r.state === "done") {
+          startCandidates.push(x);
+          continue;
+        }
+        if (x > now) continue;
+        const uAgentId = low(clean(u.agentId));
+        const uAgentKey = uAgentId ? [...rosterById.keys()].find(k => low(k) === uAgentId) : undefined;
+        const uAgentCreatedAt = uAgentKey ? parseMs(rosterById.get(uAgentKey)?.createdAt) : null;
+        if (uAgentCreatedAt !== null && x < uAgentCreatedAt) continue;
+        const uFeat = normFeature(u.feature);
+        const landingFloor = featureLandingFloor(uFeat);
+        if (landingFloor !== null && x <= landingFloor) continue;
+        // Require a worker agent (not lead/buddy) when matched solely by uAgentId.
+        const nonAgentMatch = (() => {
+          const uWorkId = low(clean(u.workId));
+          const uRunId = low(clean(u.runId));
+          const uAttemptId = low(clean(u.attemptId));
+          const uPromiseId = low(clean(u.promiseId));
+          const uRev = parseRev(u.revision);
+          return !!(
+            (uRunId && rowRunIds.has(uRunId))
+            || (uAttemptId && rowWorkRunIds.has(uAttemptId))
+            || (uWorkId && rowWorkIds.has(uWorkId))
+            || (uPromiseId && uRev !== null && rowPromiseRevs.has(uPromiseId))
+            || (uFeat && rowFeatures.has(uFeat))
+          );
+        })();
+        if (!nonAgentMatch && uAgentId && !rowWorkerAgentIds.has(uAgentId)) continue;
+        startCandidates.push(x);
+      }
+
+      if (r.state !== "done" && r.state !== "planned" && !r.stopped) {
+        for (const rw of rosterWorkers) {
+          if (rw.createdAt === null || rw.createdAt > now) continue;
+          const byFeature = !!rw.feat && rowFeatures.has(rw.feat);
+          const byRun = !!rw.runId && rowRunIds.has(rw.runId);
+          const byAttempt = !!rw.attemptId && rowWorkRunIds.has(rw.attemptId);
+          if (!byFeature && !byRun && !byAttempt) continue;
+          if (rw.workId && rowWorkIds.size > 0 && !rowWorkIds.has(rw.workId)) continue;
+          if (rw.runId && rowControllerRunIds.size > 0 && !rowControllerRunIds.has(rw.runId)) continue;
+          if (rw.attemptId && rowWorkRunIds.size > 0 && !rowWorkRunIds.has(rw.attemptId)) continue;
+          const landingFloor = featureLandingFloor(rw.feat);
+          if (landingFloor !== null && rw.createdAt <= landingFloor) continue;
+          startCandidates.push(rw.createdAt);
+        }
+      }
+
+      if (startCandidates.length) r.startedAt = Math.min(...startCandidates);
+    }
+
+    if (matched.length) {
+      if (r.state === "done" && r.endedAt === null) {
+        const landedTimes = matched.map(u => validEpochMs(u.landedAt));
+        if (landedTimes.every((t): t is number => t !== null)) {
+          r.endedAt = Math.max(...landedTimes);
+        }
       }
 
       if (r.kind === null) {
-        const kinds = [...new Set(matched.map(u => clean(u.kind).toLowerCase()).filter(Boolean))];
+        const kinds = [...new Set(matched.map(u => normalizeKind(u.kind)).filter((k): k is string => k !== null))];
         if (kinds.length === 1) r.kind = kinds[0];
       }
+    }
+  }
+
+  // For unstarted planned laneNext units with no timestamps, allow metadata-only kind lookup by exact unit id (never timestamps).
+  if (historyUnits.length > 0) {
+    for (const r of rawRows) {
+      if (r.state !== "planned" || r.kind !== null || !r.key.startsWith("next:")) continue;
+      const unitId = low(clean(r.key.split(":").slice(2).join(":")));
+      if (!unitId) continue;
+      const metaMatches = historyUnits.filter(u =>
+        u &&
+        low(clean(u.unit)) === unitId &&
+        validEpochMs(u.writerStartAt) === null &&
+        validEpochMs(u.landedAt) === null,
+      );
+      if (!metaMatches.length) continue;
+      const kinds = [...new Set(metaMatches.map(u => normalizeKind(u.kind)).filter((k): k is string => k !== null))];
+      if (kinds.length === 1) r.kind = kinds[0];
     }
   }
 
@@ -875,7 +1399,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const samples = r.kind ? (durationsByKind.get(r.kind)?.length ?? 0) : 0;
     const medianMs = sampleInfo?.medianMs ?? null;
 
-    if (r.state === "done" || r.endedAt !== null) {
+    if (r.state === "done") {
       const res: FeatureEstimate = { bucket: null, samples, medianMs, projectedEndMs: r.endedAt, placedAfterMs: null, label: "" };
       estimateMemo.set(key, res);
       return res;
@@ -911,7 +1435,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
         blockedWithoutEta = true;
         break;
       }
-      const depEnd = (depRow.state === "done" || depRow.endedAt !== null)
+      const depEnd = depRow.state === "done"
         ? depRow.endedAt
         : computeEstimate(depKey).projectedEndMs;
       if (depEnd === null) {
@@ -939,13 +1463,15 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
 
   const rows: Record<string, FeatureRowTiming> = {};
   for (const r of rawRows) {
-    const isFrozen = r.state === "errored" || r.anyAgentStalled;
+    const neverStarted = r.neverStarted === true;
+    const askOpen = r.askOpen === true;
+    const isFrozen = !neverStarted && (r.state === "errored" || r.allCurrentWorkersStalled);
     const frozenMs = isFrozen && r.lastSignAt !== null ? Math.max(0, now - r.lastSignAt) : null;
-    const agentIds = r.agentIds ?? [];
+    const agentIds = r.linkedAgentIds ?? r.agentIds ?? [];
     const agentBadges: FeatureAgentBadge[] = agentIds.map(id => {
       const m = memberById.get(id);
       const a = rosterById.get(id);
-      const frozen = isFrozen || (a ? (a.status === "error" || stalledReason(a, now) !== null) : false);
+      const frozen = a ? (a.status === "error" || stalledReason(a, now) !== null) : r.state === "errored";
       return { id, role: badgeRoleOf(m), frozen };
     });
     const workerBadges = agentBadges.filter(b => b.role === "worker" || b.role === "reviewer");
@@ -955,6 +1481,9 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       workState === "in-review" ||
       workState === "evidence-ready" ||
       (workerBadges.length > 0 && workerBadges.every(b => b.role === "reviewer"));
+    const plainReason = (r.reason || r.reasonCode)
+      ? plainOwnerReason(r.reason, r.reasonCode, { askOpen })
+      : undefined;
     rows[r.key] = {
       key: r.key,
       kind: r.kind,
@@ -968,15 +1497,18 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       estimate: computeEstimate(r.key),
       dependsOn: dependsOnMap.get(r.key) ?? [],
       holdsUp: holdsUpMap.get(r.key) ?? [],
+      ...(neverStarted ? { neverStarted: true } : {}),
+      ...(askOpen ? { askOpen: true } : {}),
+      ...(plainReason ? { plainReason } : {}),
     };
   }
 
   // 5. Real "what looks missing" gaps (plan row 12 only). Report no gaps while status is unknown.
   const gaps: TimelineGap[] = [];
   if (timeline.known) {
-    const activeRows = rawRows.filter(r => r.state !== "done" && r.endedAt === null);
+    const activeRows = rawRows.filter(r => r.state !== "done");
     const activeKeys = new Set(activeRows.map(r => r.key));
-    const activeWorkIds = new Set(activeRows.map(r => r.work?.workId).filter((id): id is string => !!id).map(low));
+    const activeWorkIds = new Set(activeRows.flatMap(r => r.works.map(wk => low(wk.workId))));
 
     for (const hit of input.hits ?? []) {
       if (!hit?.id) continue;
@@ -996,13 +1528,16 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
 
     for (const r of allFeatureRows) {
       if (r.state !== "errored") continue;
-      const w = r.key.startsWith("work:") ? workById.get(r.key.slice(5)) : undefined;
-      if (hasActiveRetry(w, rosterById)) continue;
+      const rWorks = (r.workIds ?? (r.key.startsWith("work:") ? [r.key.slice(5)] : []))
+        .map(id => workById.get(id)).filter((x): x is SchedulerWork => !!x);
+      if (rWorks.some(wk => hasActiveRetry(wk, rosterById))) continue;
+      const rt = rows[r.key];
+      const neverStarted = rt?.neverStarted === true;
       gaps.push({
         key: `gap:errored:${r.key}`,
         kind: "errored-no-retry",
-        title: `${r.name} stopped`,
-        description: r.reason || "No active retry recorded.",
+        title: neverStarted ? `${r.name} not started` : `${r.name} stopped`,
+        description: rt?.plainReason ?? (r.reason ? plainOwnerReason(r.reason, r.reasonCode, { askOpen: false }) : "No active retry recorded."),
         actionLabel: "Ask what happened",
         refId: r.key,
       });

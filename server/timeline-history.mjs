@@ -2,6 +2,7 @@
 // from agent JSONL logs and `git log --merges --since=14d`. Never writes, never blocks status polls,
 // and never exposes prompts, message text, paths, or unrelated labels.
 import { execFile } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -25,15 +26,55 @@ const WORKTREE_RE = /\/worktrees\/([^/]+)\/([^/]+)$/;
 const MERGE_SUBJECT_RE = /^Merge\s+([A-Za-z0-9._-]+)(?=$|[\s:(])/;
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
 
+const OPEN_FLAGS =
+  fsConstants.O_RDONLY |
+  (fsConstants.O_NOFOLLOW ?? 0) |
+  (fsConstants.O_NONBLOCK ?? 0);
+const WORK_KINDS = new Set(["deliver", "explore"]);
+
 const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const nonEmpty = v => (typeof v === "string" && v.trim() ? v.trim() : null);
 const finiteNum = v => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
+function readRevision(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (/^\d+$/.test(s)) return Number(s);
+    return null;
+  }
+  return null;
+}
+
+function readWorkKind(raw) {
+  const k = nonEmpty(raw);
+  if (!k) return null;
+  const lk = k.toLowerCase();
+  return WORK_KINDS.has(lk) ? lk : null;
+}
+
 function defaultCache() {
-  return { filesByDir: new Map(), projects: new Map() };
+  return { filesByDir: new Map(), dirs: new Map(), projects: new Map() };
 }
 
 let sharedCache = defaultCache();
+let activeReads = 0;
+const readWaiters = [];
+
+async function withReadLimit(fn) {
+  if (activeReads >= READ_CONCURRENCY) {
+    await new Promise(resolveWait => readWaiters.push(resolveWait));
+  } else {
+    activeReads++;
+  }
+  try {
+    return await fn();
+  } finally {
+    const next = readWaiters.shift();
+    if (next) next();
+    else activeReads = Math.max(0, activeReads - 1);
+  }
+}
 
 export function resetTimelineHistoryCache() {
   sharedCache = defaultCache();
@@ -117,44 +158,75 @@ async function readTailLastEventTs(fh, size) {
   return null;
 }
 
-async function readAgentRecord(fullPath, size, onFileRead) {
-  let fh;
-  try {
-    fh = await open(fullPath, "r");
-    if (onFileRead) onFileRead(fullPath);
-    const first = await readFirstLine(fh, size);
-    if (!first || !first.line.trim()) return null;
-    let obj;
-    try { obj = JSON.parse(first.line); } catch { return null; }
-    if (!obj || typeof obj !== "object" || obj.type !== "created") return null;
+async function readAgentRecord(fullPath, expectedStat, cutoff, onFileRead, openFn = open) {
+  return withReadLimit(async () => {
+    let fh;
+    try {
+      fh = await openFn(fullPath, OPEN_FLAGS);
+      const fst = await fh.stat();
+      if (!fst.isFile() || !Number.isFinite(fst.size) || fst.size < 0 || fst.mtimeMs < cutoff) {
+        return { status: "skip" };
+      }
+      if (expectedStat && (fst.ino !== expectedStat.ino || fst.dev !== expectedStat.dev)) {
+        return { status: "skip" };
+      }
+      if (onFileRead) onFileRead(fullPath);
+      const first = await readFirstLine(fh, fst.size);
+      const base = { status: "ok", mtimeMs: fst.mtimeMs, size: fst.size, ino: fst.ino, dev: fst.dev };
+      if (!first || !first.line.trim()) return { ...base, record: null };
+      let obj;
+      try { obj = JSON.parse(first.line); } catch { return { ...base, record: null }; }
+      if (!obj || typeof obj !== "object" || obj.type !== "created") return { ...base, record: null };
 
-    const wt = parseWorktreeFromCwd(obj.cwd);
-    if (!wt) return null;
+      const wt = parseWorktreeFromCwd(obj.cwd);
+      if (!wt) return { ...base, record: null };
 
-    const meta = obj.meta && typeof obj.meta === "object" ? obj.meta : {};
-    const labels = meta.labels && typeof meta.labels === "object" ? meta.labels : {};
-    const role = (nonEmpty(meta.role) ?? nonEmpty(labels.role) ?? "").toLowerCase();
-    const profile = nonEmpty(meta.profile) ?? nonEmpty(labels.profile) ?? "";
-    const createdAt = finiteNum(obj.ts);
-    const lastEventAt = first.eof ? createdAt : await readTailLastEventTs(fh, size);
+      const meta = obj.meta && typeof obj.meta === "object" ? obj.meta : {};
+      const labels = meta.labels && typeof meta.labels === "object" ? meta.labels : {};
+      const role = (nonEmpty(meta.role) ?? nonEmpty(labels.role) ?? "").toLowerCase();
+      const profile = nonEmpty(meta.profile) ?? nonEmpty(labels.profile) ?? "";
+      const createdAt = finiteNum(obj.ts);
+      const lastEventAt = first.eof ? createdAt : await readTailLastEventTs(fh, fst.size);
 
-    return {
-      projectDir: wt.projectDir,
-      team: nonEmpty(meta.team),
-      unit: wt.unit,
-      feature: nonEmpty(labels.feature),
-      kind: nonEmpty(labels.stakes),
-      isWriter: role === "worker" && isWriterRole(profile),
-      createdAt,
-      lastEventAt,
-    };
-  } catch {
-    return null;
-  } finally {
-    if (fh) {
-      try { await fh.close(); } catch { /* ignore */ }
+      const workId = nonEmpty(labels["vs.work-id"]);
+      const runId = nonEmpty(labels["vs.controller-run"]);
+      const attemptId = nonEmpty(labels["vs.scheduler-attempt"]);
+      const agentId = nonEmpty(obj.agentId) ?? nonEmpty(obj.id) ?? (fullPath.endsWith(".jsonl") ? nonEmpty(basename(fullPath, ".jsonl")) : null);
+      const rawPromiseRef = nonEmpty(labels["vs.promise-ref"]);
+      const promiseId = rawPromiseRef ? nonEmpty(rawPromiseRef.replace(/^proposal:/i, "")) : null;
+      const revision = readRevision(labels["vs.promise-revision"] ?? labels["vs.auth-revision"]);
+      const rawWorkKind = nonEmpty(labels["vs.work-kind"]);
+      const kindExplicit = rawWorkKind !== null;
+      const kind = kindExplicit ? readWorkKind(rawWorkKind) : readWorkKind(labels.kind);
+
+      return {
+        ...base,
+        record: {
+          projectDir: wt.projectDir,
+          team: nonEmpty(meta.team),
+          unit: wt.unit,
+          workId,
+          runId,
+          attemptId,
+          agentId,
+          promiseId,
+          revision,
+          feature: nonEmpty(labels.feature),
+          kind,
+          kindExplicit,
+          isWriter: role === "worker" && isWriterRole(profile),
+          createdAt,
+          lastEventAt,
+        },
+      };
+    } catch {
+      return { status: "skip" };
+    } finally {
+      if (fh) {
+        try { await fh.close(); } catch { /* ignore */ }
+      }
     }
-  }
+  });
 }
 
 async function defaultGitLogMerges(repoDir, ref) {
@@ -268,10 +340,14 @@ function aggregateUnits(records, scope, mergesByUnit) {
         writerFeatureAt: Infinity,
         anyFeature: null,
         anyFeatureAt: Infinity,
-        writerKind: null,
-        writerKindAt: Infinity,
-        anyKind: null,
-        anyKindAt: Infinity,
+        writerWorkIds: new Map(),
+        writerRunIds: new Map(),
+        writerAttemptIds: new Map(),
+        writerAgentIds: new Map(),
+        writerPromiseIds: new Map(),
+        writerRevisions: new Set(),
+        writerExplicitKinds: new Set(),
+        writerFallbackKinds: new Set(),
       };
       byUnit.set(r.unit, agg);
     }
@@ -293,18 +369,36 @@ function aggregateUnits(records, scope, mergesByUnit) {
         agg.anyFeatureAt = orderAt;
       }
     }
-    if (r.kind !== null) {
-      if (r.isWriter && orderAt < agg.writerKindAt) {
-        agg.writerKind = r.kind;
-        agg.writerKindAt = orderAt;
+    if (r.isWriter) {
+      if (r.workId !== null) {
+        const k = r.workId.toLowerCase();
+        if (!agg.writerWorkIds.has(k)) agg.writerWorkIds.set(k, r.workId);
       }
-      if (orderAt < agg.anyKindAt) {
-        agg.anyKind = r.kind;
-        agg.anyKindAt = orderAt;
+      if (r.runId !== null) {
+        const k = r.runId.toLowerCase();
+        if (!agg.writerRunIds.has(k)) agg.writerRunIds.set(k, r.runId);
+      }
+      if (r.attemptId !== null) {
+        const k = r.attemptId.toLowerCase();
+        if (!agg.writerAttemptIds.has(k)) agg.writerAttemptIds.set(k, r.attemptId);
+      }
+      if (r.agentId !== null) {
+        const k = r.agentId.toLowerCase();
+        if (!agg.writerAgentIds.has(k)) agg.writerAgentIds.set(k, r.agentId);
+      }
+      if (r.promiseId !== null) {
+        const k = r.promiseId.toLowerCase();
+        if (!agg.writerPromiseIds.has(k)) agg.writerPromiseIds.set(k, r.promiseId);
+      }
+      if (r.revision !== null) agg.writerRevisions.add(r.revision);
+      if (r.kind !== null) {
+        if (r.kindExplicit) agg.writerExplicitKinds.add(r.kind);
+        else agg.writerFallbackKinds.add(r.kind);
       }
     }
   }
 
+  const singleValue = map => (map.size === 1 ? [...map.values()][0] : null);
   const units = [];
   for (const agg of byUnit.values()) {
     let landedAt = null;
@@ -320,10 +414,27 @@ function aggregateUnits(records, scope, mergesByUnit) {
         }
       }
     }
+    const workId = singleValue(agg.writerWorkIds);
+    const runId = singleValue(agg.writerRunIds);
+    const attemptId = singleValue(agg.writerAttemptIds);
+    const agentId = singleValue(agg.writerAgentIds);
+    const promiseId = singleValue(agg.writerPromiseIds);
+    const revision = agg.writerPromiseIds.size <= 1 && agg.writerRevisions.size === 1
+      ? [...agg.writerRevisions][0] : null;
+    const kind = agg.writerExplicitKinds.size === 1 ? [...agg.writerExplicitKinds][0]
+      : agg.writerExplicitKinds.size > 1 ? null
+      : agg.writerFallbackKinds.size === 1 ? [...agg.writerFallbackKinds][0]
+      : null;
     units.push({
       unit: agg.unit,
+      ...(workId ? { workId } : {}),
+      ...(runId ? { runId } : {}),
+      ...(attemptId ? { attemptId } : {}),
+      ...(agentId ? { agentId } : {}),
+      ...(promiseId ? { promiseId } : {}),
+      ...(revision !== null ? { revision } : {}),
       feature: agg.writerFeature ?? agg.anyFeature ?? null,
-      kind: agg.writerKind ?? agg.anyKind ?? null,
+      kind,
       writerStartAt: agg.writerStartAt,
       lastEventAt: agg.lastEventAt,
       landedAt,
@@ -340,25 +451,14 @@ function aggregateUnits(records, scope, mergesByUnit) {
   return units;
 }
 
-export async function scanTimelineHistory(opts = {}) {
-  const scope = resolveScope(opts);
-  if (!scope) return null;
-  const cache = opts.cache ?? sharedCache;
-  const now = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
-  const maxAgeMs = typeof opts.maxAgeMs === "number" ? opts.maxAgeMs : HISTORY_MAX_AGE_MS;
-  const cutoff = now - maxAgeMs;
-
-  let fileCache = cache.filesByDir.get(scope.agentsDir);
-  if (!fileCache) {
-    fileCache = new Map();
-    cache.filesByDir.set(scope.agentsDir, fileCache);
-  }
-
-  const mergesPromise = loadMergesByUnit(scope.repoDir, opts.gitLogFn);
+async function walkAgentsDir(agentsDir, fileCache, cutoff, opts) {
+  const lstatFn = opts.lstatFn ?? lstat;
+  const openFn = opts.openFn ?? open;
+  if (opts.onDirWalk) opts.onDirWalk(agentsDir);
   const records = [];
   let names = [];
   try {
-    names = (await readdir(scope.agentsDir)).filter(name => name.endsWith(".jsonl"));
+    names = (await readdir(agentsDir)).filter(name => name.endsWith(".jsonl"));
   } catch {
     names = [];
   }
@@ -369,10 +469,10 @@ export async function scanTimelineHistory(opts = {}) {
   }
 
   await mapLimit(names, READ_CONCURRENCY, async name => {
-    const fullPath = join(scope.agentsDir, name);
+    const fullPath = join(agentsDir, name);
     let st;
     try {
-      st = await lstat(fullPath);
+      st = await lstatFn(fullPath);
     } catch {
       fileCache.delete(name);
       return;
@@ -382,15 +482,76 @@ export async function scanTimelineHistory(opts = {}) {
       return;
     }
     const cached = fileCache.get(name);
-    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.ino === st.ino && cached.dev === st.dev) {
       if (cached.record) records.push(cached.record);
       return;
     }
-    const record = await readAgentRecord(fullPath, st.size, opts.onFileRead);
-    fileCache.set(name, { mtimeMs: st.mtimeMs, size: st.size, record });
-    if (record) records.push(record);
+    const result = await readAgentRecord(fullPath, st, cutoff, opts.onFileRead, openFn);
+    if (result.status !== "ok") {
+      fileCache.delete(name);
+      return;
+    }
+    fileCache.set(name, {
+      mtimeMs: result.mtimeMs,
+      size: result.size,
+      ino: result.ino,
+      dev: result.dev,
+      record: result.record,
+    });
+    if (result.record) records.push(result.record);
   });
 
+  return records;
+}
+
+function getDirRecords(agentsDir, cache, now, maxAgeMs, opts) {
+  if (!cache.dirs) cache.dirs = new Map();
+  let dirEntry = cache.dirs.get(agentsDir);
+  if (!dirEntry) {
+    dirEntry = { records: null, lastScanStartedAt: null, lastMaxAgeMs: null, inFlight: null };
+    cache.dirs.set(agentsDir, dirEntry);
+  }
+  if (dirEntry.inFlight) return dirEntry.inFlight;
+  const reuseMs = opts.reuseDirIfFreshMs;
+  if (
+    typeof reuseMs === "number" &&
+    dirEntry.records !== null &&
+    dirEntry.lastScanStartedAt !== null &&
+    dirEntry.lastMaxAgeMs === maxAgeMs &&
+    now - dirEntry.lastScanStartedAt < reuseMs
+  ) {
+    return Promise.resolve(dirEntry.records);
+  }
+
+  let fileCache = cache.filesByDir.get(agentsDir);
+  if (!fileCache) {
+    fileCache = new Map();
+    cache.filesByDir.set(agentsDir, fileCache);
+  }
+
+  const cutoff = now - maxAgeMs;
+  dirEntry.lastScanStartedAt = now;
+  dirEntry.lastMaxAgeMs = maxAgeMs;
+  dirEntry.inFlight = walkAgentsDir(agentsDir, fileCache, cutoff, opts)
+    .then(records => {
+      dirEntry.records = records;
+      return records;
+    })
+    .finally(() => {
+      dirEntry.inFlight = null;
+    });
+  return dirEntry.inFlight;
+}
+
+export async function scanTimelineHistory(opts = {}) {
+  const scope = resolveScope(opts);
+  if (!scope) return null;
+  const cache = opts.cache ?? sharedCache;
+  const now = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
+  const maxAgeMs = typeof opts.maxAgeMs === "number" ? opts.maxAgeMs : HISTORY_MAX_AGE_MS;
+
+  const mergesPromise = loadMergesByUnit(scope.repoDir, opts.gitLogFn);
+  const records = await getDirRecords(scope.agentsDir, cache, now, maxAgeMs, opts);
   const mergesByUnit = await mergesPromise;
   const units = aggregateUnits(records, scope, mergesByUnit);
   const generatedAt = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
@@ -414,7 +575,7 @@ export function getTimelineHistory(opts = {}) {
       : HISTORY_REFRESH_INTERVAL_MS;
     if (!entry.inFlight && (entry.lastScanStartedAt === null || now - entry.lastScanStartedAt >= refreshIntervalMs)) {
       entry.lastScanStartedAt = now;
-      entry.inFlight = scanTimelineHistory({ ...opts, cache })
+      entry.inFlight = scanTimelineHistory({ ...opts, cache, reuseDirIfFreshMs: refreshIntervalMs })
         .then(snap => {
           if (snap) entry.snapshot = snap;
         })

@@ -1395,10 +1395,14 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const cockpit = shellV2 && !!shellProject && !opening && mode === "project" && !projectOverview && overviewTab === "overview"
     && shellProject.id !== UNASSIGNED.id;
   // A card picked on the Timeline board is the selected card (the removed Promise track column used to set it, idea-3140).
+  // An explicit empty string or null clears the selection so Hold card never stays aimed at a previously picked card.
   useEffect(() => {
     const onCard = (e: Event) => {
-      const workId = (e as CustomEvent<{ workId?: unknown }>).detail?.workId;
-      if (typeof workId === "string" && workId) setShellCardId(workId);
+      const detail = (e as CustomEvent<{ workId?: unknown }>).detail;
+      if (!detail || !("workId" in detail)) return;
+      const workId = detail.workId;
+      if (typeof workId === "string") setShellCardId(workId.trim() ? workId : null);
+      else if (workId === null) setShellCardId(null);
     };
     window.addEventListener(SHELL_SELECT_CARD_EVENT, onCard);
     return () => window.removeEventListener(SHELL_SELECT_CARD_EVENT, onCard);
