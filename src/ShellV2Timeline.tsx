@@ -8,11 +8,13 @@ import {
 import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
 import { FeatureTimelineView } from "./FeatureTimelineView";
-import { FeatureGantt } from "./FeatureGantt";
+import { FeatureGantt, type TimelineDecideTarget } from "./FeatureGantt";
 import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
 import { buildFeatureTimelineTiming } from "./featureTimelineTiming";
 import { useInboxCards } from "./IdeaInbox";
-import { NEEDS_CHIP_OPEN_EVENT } from "./shellV2NeedsChip";
+import { openDecideAt } from "./decideLink";
+import { useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
+import { attentionItems, isCountedAttention } from "./attentionItems";
 import { dedupedLoader, listenTabReturn } from "./tabReturn";
 import { FIRST_LOAD_MS, asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
@@ -602,12 +604,48 @@ function useFinalMockSkin(): boolean {
   return on;
 }
 
+/** Resolve a Timeline row's Decide target to the exact data-ask-id used by One Decide (or undefined to open Decide at its heading). */
+export function resolveTimelineDecideTarget(
+  target: TimelineDecideTarget | undefined,
+  ctx: {
+    project: string;
+    openDecisions: readonly Pick<DecisionItem, "id" | "squad" | "asker" | "askerId">[];
+    pending: readonly { teamId: string; laneId: string; proposal: { id: string } }[];
+    work: readonly Pick<SchedulerWork, "workId" | "project" | "state">[];
+    view: TeamView | undefined;
+    now: number;
+  },
+): string | undefined {
+  if (!target) return undefined;
+  const key = target.key ?? "";
+  if (key.startsWith("proposal:") && ctx.pending.some(r => `proposal:${r.teamId.toLowerCase()}:${r.laneId}:${r.proposal.id}` === key)) {
+    return key;
+  }
+  const ids = [target.askId, ...(target.agentIds ?? [])].filter((id): id is string => !!id);
+  if (ids.length > 0) {
+    const matchedDecision = ctx.openDecisions.find(d => same(d.squad, ctx.project) && ids.some(id => d.asker?.id === id || d.askerId === id));
+    if (matchedDecision) return matchedDecision.id;
+    if (ctx.view) {
+      const attn = attentionItems(ctx.view.members, ctx.now).find(item => isCountedAttention(item) && item.kind !== "error" && ids.includes(item.id));
+      if (attn) return `attention:${attn.id}`;
+    }
+  }
+  if (key.startsWith("work:")) {
+    const workId = key.slice(5);
+    if (ctx.work.some(w => w.workId === workId && same(w.project, ctx.project) && w.state === "blocked")) {
+      return `blocked:${workId}`;
+    }
+  }
+  return undefined;
+}
+
 export function ShellV2Timeline({ project }: { project: string }) {
   const finalMock = useFinalMockSkin();
   const inboxCards = useInboxCards();
   const view = useStationProject(project);
   const scheduler = useTimelineScheduler(project, finalMock);
   const pending = usePendingPromises(project ? [project] : []);
+  const openDecisions = useOpenDecisions();
   const previewHits = useTimelineHits(project);
   const [overrides, setOverrides] = useState<TimelineOverrides>(() => readTimelineWaveOverrides(localStorageOrNull(), project));
   const overridesRef = useRef(overrides);
@@ -869,7 +907,16 @@ export function ShellV2Timeline({ project }: { project: string }) {
       else prefillOverlordChat(overlord.id, "");
     }
   };
-  const openDecide = () => window.dispatchEvent(new CustomEvent(NEEDS_CHIP_OPEN_EVENT));
+  const openDecide = (target?: TimelineDecideTarget) => {
+    openDecideAt(resolveTimelineDecideTarget(target, {
+      project,
+      openDecisions,
+      pending: pending.rows,
+      work: scheduler.status?.work ?? [],
+      view,
+      now,
+    }));
+  };
 
   if (finalMock && timing) {
     return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station" data-skin-view="final-mock">
