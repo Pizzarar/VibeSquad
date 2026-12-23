@@ -868,6 +868,16 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     if (!navGen || navGen === navGen0.current || typeof location === "undefined") return;
     setLandedGen(navGen);
     pendingUrl0.current = null; // U1 r2: a pop names its own screen
+    const rawUrl = parseUrlState(location.search);
+    if (rawUrl.agent && resolveTabKind(rawUrl.agent) && !rawUrl.view) {
+      if (rawUrl.team && rawUrl.team !== view?.team.id) {
+        onSelectSquad(rawUrl.team);
+        setShellCardId(undefined);
+      }
+      setProjectOverview(false);
+      setMode("project");
+      return;
+    }
     const land = boringLandingFromUrl(allViews, location.search, (id) => agents.has(id));
     if (!land) return;
     if (land.teamId && land.teamId !== view?.team.id) {

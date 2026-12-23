@@ -186,7 +186,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
       if (typeof stationId !== "string" || !stationId) return;
       if (stationId === "__close__") {
-        setSelection(undefined);
+        setSelection(routeId && resolveTabKind(routeId) ? { id: "__closed__", routeId } : undefined);
         return;
       }
       setSelection({ id: stationId, routeId });
@@ -196,6 +196,26 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     window.addEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
     return () => window.removeEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
   }, [routeId, setSelection, setHiddenByDecide]);
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  useEffect(() => {
+    const onPop = () => {
+      const p = new URLSearchParams(location.search);
+      if (p.get("view") === "home") {
+        const active = readActiveTab();
+        setSelection(active && resolveTabKind(active) ? { id: "__closed__", routeId: active } : undefined);
+        return;
+      }
+      const urlAgent = p.get("agent");
+      if (urlAgent && resolveTabKind(urlAgent)) {
+        const cur = selectionRef.current;
+        if (cur?.id === "__closed__" && cur.routeId === urlAgent) setSelection(undefined);
+        setHiddenByDecide(false);
+      }
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [setSelection, setHiddenByDecide]);
   useLayoutEffect(() => {
     if (!directionRequested || !direction.canDecide || cockpit) return;
     setSelection({ id: "direction", routeId });
