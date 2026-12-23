@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { encodeChatTransfer, messageSourceRef } from "../src/contextChipLogic.ts";
 import {
   alternativeText,
   approvalText,
+  canDismissPinnedAnswer,
   chatDecisionStates,
   decisionFromEntries,
 } from "../src/decisionLogic.ts";
@@ -108,4 +110,47 @@ test("decisionFromEntries: kind answer stays open after unrelated owner message 
   const offer = decisionFromEntries(agentId, [question]);
   assert.ok(offer);
   assert.equal(decisionFromEntries(agentId, [question], (id) => id === offer.id), null);
+});
+
+test("canDismissPinnedAnswer: only a real owner typed reply for this agent's pinned answer dismisses it", () => {
+  const timestamp = "2026-12-22T20:07:00.000Z";
+  const answer = decisionFromEntries(agentId, [askEntry("summary: Keep 14 days?\nkind: answer", timestamp)]);
+  const choice = decisionFromEntries(agentId, [askEntry("summary: Ship now?\ndo: Ship\nalt: Wait", timestamp)]);
+  const otherAgentAnswer = decisionFromEntries("rn-other", [askEntry("summary: Other?\nkind: answer", timestamp)]);
+  assert.ok(answer);
+  assert.ok(choice);
+  assert.ok(otherAgentAnswer);
+
+  const composerSrc = readFileSync(new URL("../src/Composer.tsx", import.meta.url), "utf8");
+  const slashMatch = /export const FALLBACK_COMMANDS = (\[[^\]]+\]);/.exec(composerSrc);
+  assert.ok(slashMatch, "expected FALLBACK_COMMANDS in src/Composer.tsx");
+  const slashCommands = JSON.parse(slashMatch[1]);
+  const ok = { agentId, typedText: "Keep 14 days.", slashCommands };
+  assert.equal(canDismissPinnedAnswer(answer, ok), true);
+  // Missing sourceRef falls back to this agent (matches DecisionCard).
+  assert.equal(canDismissPinnedAnswer({ ...answer, sourceRef: undefined }, ok), true);
+  // Non-answer or missing offer.
+  assert.equal(canDismissPinnedAnswer(null, ok), false);
+  assert.equal(canDismissPinnedAnswer(choice, ok), false);
+  // Files-only / image-only / context-pill-only sends have no typed draft.
+  assert.equal(canDismissPinnedAnswer(answer, { agentId, typedText: "", slashCommands }), false);
+  assert.equal(canDismissPinnedAnswer(answer, { agentId, typedText: "   \n  ", slashCommands }), false);
+  // Side-note /btw, known slash commands, and programmatic override sends do not answer the question.
+  for (const cmd of ["/btw checking logs", "/btw", "/compact", "/compact focus on tests", "/clear", "/help", "/model opus", "/MODEL opus", "/model\nfoo", "/mode plan", "/rewind"]) {
+    assert.equal(canDismissPinnedAnswer(answer, { agentId, typedText: cmd, slashCommands }), false, `expected ${JSON.stringify(cmd)} not to dismiss`);
+  }
+  assert.equal(canDismissPinnedAnswer(answer, { agentId, typedText: "Keep 14 days.", slashCommands, overrideText: "" }), false);
+  // Paths and normal sentences mentioning slash commands are still real replies.
+  for (const reply of ["/home/x is fine", "/compact-notes look good", "use /compact later"]) {
+    assert.equal(canDismissPinnedAnswer(answer, { agentId, typedText: reply, slashCommands }), true, `expected ${JSON.stringify(reply)} to dismiss`);
+  }
+  // Another agent's decision or malformed sourceRef must never be dismissed, except a known predecessor.
+  assert.equal(canDismissPinnedAnswer(otherAgentAnswer, ok), false);
+  assert.equal(canDismissPinnedAnswer(otherAgentAnswer, { ...ok, predecessorId: "rn-other" }), true);
+  assert.equal(canDismissPinnedAnswer(otherAgentAnswer, { ...ok, predecessorId: "rn-different" }), false);
+  assert.equal(canDismissPinnedAnswer({ ...answer, sourceRef: "not-a-valid-ref" }, ok), false);
+  assert.equal(canDismissPinnedAnswer({ ...answer, sourceRef: "not-a-valid-ref" }, { ...ok, predecessorId: "rn-other" }), false);
+  // Read-only / non-owner or already dismissed.
+  assert.equal(canDismissPinnedAnswer(answer, { ...ok, canAnswer: false }), false);
+  assert.equal(canDismissPinnedAnswer(answer, { ...ok, alreadyDismissed: true }), false);
 });

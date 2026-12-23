@@ -51,11 +51,18 @@ test("Shell v2 opens the live Decide sheet from a cold desktop load and restores
     assert.deepEqual(writes, []);
     await send.click();
     await undo.waitFor();
+    const sentOnUnmount = page.waitForResponse(
+      res => res.url().endsWith("/__vibesquad/decisions/answer") && res.request().method() === "POST",
+    );
     await page.keyboard.press("Escape");
     await sheet.waitFor({ state: "detached" });
+    await sentOnUnmount;
     assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
     assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+    const expectedWrites = [{ answers: [{ id: "desk-d5-a", choice: "alt:0" }] }];
+    assert.deepEqual(writes, expectedWrites);
     await page.clock.fastForward(8_100);
-    assert.deepEqual(writes, []);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(writes, expectedWrites);
   });
 });
