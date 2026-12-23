@@ -83,9 +83,9 @@ async function waitRightCardLane(page, expectedLane) {
   );
 }
 
-test("browser B18e m1 + m2: Back to split restores parked split; Shift+click dormant Bugs/Desk opens right-pane card", { skip, timeout: 240000 }, async (t) => {
+test("browser B18e m1 + m2: Back to split restores parked split; Shift+click dormant Bugs/Desk opens right-pane card", { skip }, async (t) => {
   await withBrowserSession(
-    { signal: t.signal, chromium, exe, stepTimeoutMs: STEP_MS },
+    { signal: t.signal, workTimeoutMs: 240000, chromium, exe, stepTimeoutMs: STEP_MS },
     async ({ baseUrl, step, openPage }) => {
       // 1) m1: both panes open -> plain click dormant Bugs -> "Back to split" -> click restores both panes intact
       {

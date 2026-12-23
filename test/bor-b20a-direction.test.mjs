@@ -108,11 +108,11 @@ const registry = { ...TEAMS_REGISTRY, teams: [
 
 for (const theme of ["dark", "light"]) {
   for (const access of ["owner", "read-only"]) {
-    test(`B20a: ${theme} ${access} Overview and chat fit at 1280×720 and 1920×1080`, { timeout: 240_000 }, async t => {
+    test(`B20a: ${theme} ${access} Overview and chat fit at 1280×720 and 1920×1080`, async t => {
       const chromium = resolvePlaywright({ npx: false })?.chromium;
       const exe = findBrowser();
       assert.ok(chromium && exe, "B20a requires Playwright and Chromium");
-      await withBrowserSession({ signal: t.signal, chromium, exe }, async ({ openPage, baseUrl }) => {
+      await withBrowserSession({ signal: t.signal, workTimeoutMs: 240_000, chromium, exe }, async ({ openPage, baseUrl }) => {
         for (const [width, height] of [[1280, 720], [1920, 1080]]) {
           const writes = [];
           let activeRegistry = registry;

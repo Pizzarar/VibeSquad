@@ -60,8 +60,8 @@ async function textContrast(page, foreground, background) {
   }, { foreground, background });
 }
 
-test("Build page has a 140px flow, focused left rail and spacious chat in dark and light themes", { skip, timeout: 60_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Build page has a 140px flow, focused left rail and spacious chat in dark and light themes", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       defaultTimeout: 6000,
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
@@ -166,7 +166,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
   });
 });
 
-test("Build keeps gates in view during flow overflow and caps the Needs you rail", { skip, timeout: 45_000 }, async t => {
+test("Build keeps gates in view during flow overflow and caps the Needs you rail", { skip }, async t => {
   const busyWork = [
     ...work,
     ...Array.from({ length: 12 }, (_, index) => ({
@@ -178,7 +178,7 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
       state: "blocked", nextAction: `Build gate ${index + 1}`,
     })),
   ];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 45_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const buildUrl = baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1";
     const { page } = await openPage({
       defaultTimeout: 6000,
@@ -241,8 +241,8 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
   });
 });
 
-test("Build quiet state is loud, needs-you auto-hides, and a failed status never claims idle", { skip, timeout: 45_000 }, async () => {
-  await withBrowserSession({ chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Build quiet state is loud, needs-you auto-hides, and a failed status never claims idle", { skip }, async () => {
+  await withBrowserSession({ workTimeoutMs: 45_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let failStatus = false;
     let decisions = [];
     const { page } = await openPage({

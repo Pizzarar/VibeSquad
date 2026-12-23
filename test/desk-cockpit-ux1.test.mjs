@@ -14,8 +14,8 @@ async function queueSummaryCount(panel) {
   return await summary.count() ? Number((await summary.first().textContent()).match(/^\d+/)[0]) : 0;
 }
 
-test("an existing project opens without a Setup Checklist in a fresh browser", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("an existing project opens without a Setup Checklist in a fresh browser", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let statusRequests = 0;
     const { page } = await openPage({
       url: baseUrl + "/?team=vibesquad&focus=1",
@@ -39,8 +39,8 @@ test("an existing project opens without a Setup Checklist in a fresh browser", {
   });
 });
 
-test("the setup checklist tolerates missing and malformed Git results", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("the setup checklist tolerates missing and malformed Git results", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let git;
     const { page } = await openPage({
       url: baseUrl + "/",
@@ -69,8 +69,8 @@ test("the setup checklist tolerates missing and malformed Git results", { timeou
   });
 });
 
-test("Done recently ignores malformed log payloads and renders valid entries", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Done recently ignores malformed log payloads and renders valid entries", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const entry = { type: "done", text: "UX audit verified", ts: "2026-12-19T22:00:00Z", agent: "worker" };
     const { page } = await openPage({
       url: baseUrl + "/?view=decisions&focus=1", // Done recently lives on the Decision Desk page only (one-needs-you)
@@ -93,8 +93,8 @@ test("Done recently ignores malformed log payloads and renders valid entries", {
   });
 });
 
-test("station strip offers scroll controls at 1280 and 700px", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("station strip offers scroll controls at 1280 and 700px", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&focus=1",
       initScript: live,
@@ -120,8 +120,8 @@ test("station strip offers scroll controls at 1280 and 700px", { timeout: 60_000
   });
 });
 
-test("phone Needs you matches desktop and Try retries into an empty state", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("phone Needs you matches desktop and Try retries into an empty state", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let digestFails = true;
     let useDemoDecisions = true;
     const { page } = await openPage({
@@ -177,8 +177,8 @@ test("phone Needs you matches desktop and Try retries into an empty state", { ti
   });
 });
 
-test("phone Needs you badge counts action decisions, other decisions, and pending proposals", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("phone Needs you badge counts action decisions, other decisions, and pending proposals", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "vibesquad";
     const decisions = [
       { id: "ny-00000000000000000901", kind: "action", ask: "Review the scratch sweep",

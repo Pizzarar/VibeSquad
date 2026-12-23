@@ -27,10 +27,10 @@ async function serveStaticDist() {
 }
 
 for (const theme of ["dark", "light"]) for (const [w, h] of [[1440, 720], [1920, 900]]) {
-  test(`the Decide page scrolls past the full Needs-you list (${theme} ${w}x${h})`, { skip, timeout: TEST_MS }, async (t) => {
+  test(`the Decide page scrolls past the full Needs-you list (${theme} ${w}x${h})`, { skip }, async (t) => {
     await withBrowserSession(
       {
-        signal: t.signal,
+        signal: t.signal, workTimeoutMs: TEST_MS,
         chromium,
         exe,
         serve: serveStaticDist,

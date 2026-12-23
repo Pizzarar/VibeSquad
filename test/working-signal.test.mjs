@@ -106,9 +106,9 @@ const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 const OUT = join(homedir(), ".vibesquad/scratch/VibeSquad/desk-redesign-mock/signal");
 
-test("three placements animate with running agents, go still under reduced motion", { timeout: 120_000, skip }, async t => {
+test("three placements animate with running agents, go still under reduced motion", { skip }, async t => {
   mkdirSync(join(OUT, "r3"), { recursive: true });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) {
       const { page } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",

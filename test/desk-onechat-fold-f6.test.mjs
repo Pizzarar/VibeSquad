@@ -197,8 +197,8 @@ const statusInView = async (page) => {
 const shot = async (page, name) => { if (SHOTS) { mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: path.join(SHOTS, name) }); } };
 
 for (const theme of ["dark", "light"]) {
-  test(`flag ON (${theme}): Ctrl+K opens One Chat with the draft and the slot selected; no prompt box`, { timeout: 180_000, skip }, async (t) => {
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  test(`flag ON (${theme}): Ctrl+K opens One Chat with the draft and the slot selected; no prompt box`, { skip }, async (t) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
       const page = await openFiles(openPage, baseUrl, { fold: true, theme });
       await openDemoFile(page);
       await ctrlK(page);
@@ -220,8 +220,8 @@ for (const theme of ["dark", "light"]) {
       assert.match(await box.inputValue(), /line 1: add a title\. Only change/);
     });
   });
-  test(`flag OFF (${theme}): the old prompt box still opens in the Files tab`, { timeout: 180_000, skip }, async (t) => {
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  test(`flag OFF (${theme}): the old prompt box still opens in the Files tab`, { skip }, async (t) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
       const page = await openFiles(openPage, baseUrl, { fold: false, theme });
       await openDemoFile(page);
       await ctrlK(page);
@@ -234,8 +234,8 @@ for (const theme of ["dark", "light"]) {
 }
 
 for (const [width, height] of [[1920, 1080]]) {
-  test(`flag ON at ${width}px: draft box is inside the viewport`, { timeout: 180_000, skip }, async (t) => {
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  test(`flag ON at ${width}px: draft box is inside the viewport`, { skip }, async (t) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
       const page = await openFiles(openPage, baseUrl, { fold: true, width, height });
       await openDemoFile(page);
       await ctrlK(page);
@@ -252,8 +252,8 @@ for (const [width, height] of [[1920, 1080]]) {
   });
 }
 
-test("flag ON at 320px: no Files panel or One Chat shell, so Ctrl+K never reaches the fold (phone keeps the old path)", { timeout: 180_000, skip }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("flag ON at 320px: no Files panel or One Chat shell, so Ctrl+K never reaches the fold (phone keeps the old path)", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs",
       contextOptions: { viewport: { width: 320, height: 700 } },

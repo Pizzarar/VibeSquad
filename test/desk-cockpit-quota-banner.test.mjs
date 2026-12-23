@@ -8,8 +8,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("cockpit quota strip preserves details, actions and focus while Classic keeps the banners", { skip, timeout: 120_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("cockpit quota strip preserves details, actions and focus while Classic keeps the banners", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
     const { page, context } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad",

@@ -76,8 +76,8 @@ function fullSummary(scope) {
 }
 
 for (const theme of ["dark", "light"]) {
-  test(`Compact Proposals keep details and owner actions accessible in ${theme}`, { timeout: 240_000, skip }, async t => {
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  test(`Compact Proposals keep details and owner actions accessible in ${theme}`, { skip }, async t => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 240_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
       const openStatePage = async state => {
         const { page, context } = await openPage({
           url: baseUrl + "/?team=studio",
@@ -187,13 +187,13 @@ for (const theme of ["dark", "light"]) {
 }
 
 for (const width of [1920, 320]) {
-  test(`Desk Proposals keep same-ID lane rows and actions independent at ${width}px`, { timeout: 120_000, skip }, async t => {
+  test(`Desk Proposals keep same-ID lane rows and actions independent at ${width}px`, { skip }, async t => {
     const hub = { ...eligible, laneId: "studio", title: "Hub promise" };
     let feature = { ...eligible, laneId: "design", title: "Design promise" };
     const stale = { ...eligible, id: "stale", laneId: "retired", title: "Retired lane promise" };
     const writes = [];
     let failEdit = true;
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
       const { page, context } = await openPage({
         url: baseUrl + "/?team=studio&focus=needs-you",
         routes: null,

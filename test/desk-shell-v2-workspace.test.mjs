@@ -14,9 +14,9 @@ const work = [
   { workId: "beta", project: "vibesquad", lane: "_desk", state: "blocked", nextAction: "Review the first pass", promiseRef: "proposal:prop-14" },
 ];
 
-test("Shell v2 shares its Promise selection with the desktop workspace and fits narrow viewports", { timeout: 120_000, skip }, async t => {
+test("Shell v2 shares its Promise selection with the desktop workspace and fits narrow viewports", { skip }, async t => {
   if (screenshots) mkdirSync(screenshots, { recursive: true });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     for (const [width, height, colorScheme] of [
       [1440, 900, "dark"], [1440, 900, "light"], [1280, 720, "dark"], [1280, 720, "light"], [700, 844, "dark"], [600, 844, "dark"],
     ]) {
@@ -98,9 +98,9 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
   });
 });
 
-test("workspace Chat keeps permission actions and transcript visible at 720p", { timeout: 120_000, skip }, async t => {
+test("workspace Chat keeps permission actions and transcript visible at 720p", { skip }, async t => {
   if (screenshots) mkdirSync(screenshots, { recursive: true });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) {
       for (const [width, height, schedulerError] of [[1280, 720, true], [1280, 720, false], [1440, 900, false]]) {
         const tag = `${width}x${height}-${theme}-${schedulerError ? "error" : "ready"}`;
@@ -168,8 +168,8 @@ test("workspace Chat keeps permission actions and transcript visible at 720p", {
   });
 });
 
-test("Shell v2 clicking a lane row on the Promise track expands inline with its inspector (idea-3147)", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("Shell v2 clicking a lane row on the Promise track expands inline with its inspector (idea-3147)", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
@@ -196,8 +196,8 @@ test("Shell v2 clicking a lane row on the Promise track expands inline with its 
   });
 });
 
-for (const stageFixture of [false, true]) test(`An expanded Live track row keeps its own state and shows one inspector${stageFixture ? " with Exploring proposal stages and no scheduled work" : ""} (idea-3147 W1 M1/R3-M1)`, { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+for (const stageFixture of [false, true]) test(`An expanded Live track row keeps its own state and shows one inspector${stageFixture ? " with Exploring proposal stages and no scheduled work" : ""} (idea-3147 W1 M1/R3-M1)`, { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
@@ -233,8 +233,8 @@ for (const stageFixture of [false, true]) test(`An expanded Live track row keeps
   });
 });
 
-test("Expanded Exploring lane keeps its stage and Open lane opens that lane, not the Desk audit worker (idea-3147 W1 M2/m1)", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("Expanded Exploring lane keeps its stage and Open lane opens that lane, not the Desk audit worker (idea-3147 W1 M2/m1)", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, work, projects: { vibesquad: { project: "vibesquad", held: false } } } })],
@@ -275,8 +275,8 @@ test("Expanded Exploring lane keeps its stage and Open lane opens that lane, not
   });
 });
 
-test("Exploring row for a legacy inbox lane (no registry entry) is selectable and expands inline (idea-3147 W1 code-review M1)", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("Exploring row for a legacy inbox lane (no registry entry) is selectable and expands inline (idea-3147 W1 code-review M1)", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, work, projects: { vibesquad: { project: "vibesquad", held: false } } } })],
@@ -305,8 +305,8 @@ test("Exploring row for a legacy inbox lane (no registry entry) is selectable an
   });
 });
 
-test("a pending proposal replacing the Live rows drops the open lane inspector (idea-3147 W1 code-review M2)", { timeout: 60_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("a pending proposal replacing the Live rows drops the open lane inspector (idea-3147 W1 code-review M2)", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     let calls = 0;
     const pending = { laneId: "desk", authorizationState: "none", proposal: {
       id: "prop-w1m2", title: "Preview build", status: "open", revision: 1,

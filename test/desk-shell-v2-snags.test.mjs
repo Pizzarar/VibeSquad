@@ -19,8 +19,8 @@ const registry = { ...TEAMS_REGISTRY, teams: [{ ...team, lanes: [
   ...realLanes,
 ] }] };
 
-test("Shell v2 owner snags on Home, Project and Decide", { timeout: 120_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Shell v2 owner snags on Home, Project and Decide", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -78,8 +78,8 @@ test("Shell v2 owner snags on Home, Project and Decide", { timeout: 120_000, ski
   });
 });
 
-test("Home Try recovers from a stalled request and renders empty and playable results", { timeout: 120_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Home Try recovers from a stalled request and renders empty and playable results", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let requests = 0;
     const { page } = await openPage({
       url: null,
@@ -109,8 +109,8 @@ test("Home Try recovers from a stalled request and renders empty and playable re
   });
 });
 
-test("cold focus at 320px uses the phone safe area with Shell v2 selected", { timeout: 120_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("cold focus at 320px uses the phone safe area with Shell v2 selected", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, context } = await openPage({
       url: null,
       contextOptions: { viewport: { width: 320, height: 700 }, isMobile: true, hasTouch: true },

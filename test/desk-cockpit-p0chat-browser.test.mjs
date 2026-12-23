@@ -7,8 +7,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("right-stack Overlord composer gives the model and thinking controls room below the draft", { skip, timeout: 120_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("right-stack Overlord composer gives the model and thinking controls room below the draft", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=needs-you",

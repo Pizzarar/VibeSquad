@@ -7,8 +7,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("D-1 uses zoom slots and the existing revision guard, and fits on desktop and phone", { timeout: 90_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("D-1 uses zoom slots and the existing revision guard, and fits on desktop and phone", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "vibesquad";
     const work = [
       { workId: "a", project, lane: "vibesquad", state: "done", nextAction: "Landed card", spend: { usd: 2 } },

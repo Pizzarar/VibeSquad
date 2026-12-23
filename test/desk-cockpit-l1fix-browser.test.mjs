@@ -54,8 +54,8 @@ const inside = async (page, loc) => {
   return !!b && b.y >= l.y - 1 && b.y + b.height <= l.y + l.height + 1;
 };
 
-test("L1 rework: Needs you list size, open rows, reply, links, Direction", { skip, timeout: 280_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("L1 rework: Needs you list size, open rows, reply, links, Direction", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 280_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     await t.test("item 1: three folded rows fit at 1440x900 and 2560x1440; overflow says how many are below", async () => {
       const three = await open(openPage, baseUrl, { items: mk(3), viewport: { width: 1440, height: 900 } });
       await listBox(three).waitFor();

@@ -55,10 +55,10 @@ function fixture() {
 const pw = resolvePlaywright();
 const exe = findBrowser();
 for (const theme of ["dark", "light"]) {
-  test(`Backstage in Normal mode at 1920 × 1080 (${theme})`, { timeout: 240_000 }, async (t) => {
+  test(`Backstage in Normal mode at 1920 × 1080 (${theme})`, async (t) => {
     const unavailable = browserSkipReason({ pw, exe });
     if (unavailable) return t.skip(unavailable);
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 240_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
       const { entries, turn } = fixture();
       const { page } = await openPage({
         url: null,

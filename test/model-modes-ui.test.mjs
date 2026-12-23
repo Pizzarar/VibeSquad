@@ -6,7 +6,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("remote Phone Cockpit reaches registry modes in two taps, with serialized optimistic updates", { skip, timeout: 85000 }, async (t) => {
+test("remote Phone Cockpit reaches registry modes in two taps, with serialized optimistic updates", { skip }, async (t) => {
   const providerId = "fixture-pool";
   const modelId = "fixture-model";
   const initialModel = {
@@ -34,7 +34,7 @@ test("remote Phone Cockpit reaches registry modes in two taps, with serialized o
   let cliRequests = 0;
   const barrier = "At least one auto-routable model must remain active";
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 85000, chromium: pw.chromium, exe }, async ({ openPage }) => {
     try {
       const { page } = await openPage({
         contextOptions: {

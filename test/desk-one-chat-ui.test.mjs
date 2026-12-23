@@ -46,6 +46,7 @@ import {
 } from "../src/oneChatBackstage.ts";
 import { toTimeline } from "../server/backend/runner-backend.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const readSrc = (file) => readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
 
@@ -739,7 +740,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skipBrowser = browserSkipReason({ pw, exe });
 
-test("phone layout at 390x844 and 320x568 keeps mixed-intent ack titles readable and queued wait banner within viewport", { timeout: 180_000, skip: skipBrowser }, async (t) => {
+test("phone layout at 390x844 and 320x568 keeps mixed-intent ack titles readable and queued wait banner within viewport", { timeout: 180_000 + BROWSER_SLOT_WAIT_MS, skip: skipBrowser }, async (t) => {
   const agents = [
     {
       id: "rn-overlord",
@@ -783,7 +784,7 @@ test("phone layout at 390x844 and 320x568 keeps mixed-intent ack titles readable
     ],
   };
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     for (const [width, height] of [[390, 844], [320, 568]]) {
       for (const theme of ["dark", "light"]) {
         await t.test(`${width}x${height} (${theme})`, async () => {
@@ -1237,7 +1238,7 @@ test("backstage keeps provider_switch dividers and unowned assistant replies unc
   assert.notEqual(trailingRun, postRun, "unowned assistant reply must end the backstage run");
 });
 
-test("ComposerMore closes its config popover when providerSwitchBtn is clicked so handoff dialog receives Escape", { timeout: 45_000, skip: skipBrowser }, async (t) => {
+test("ComposerMore closes its config popover when providerSwitchBtn is clicked so handoff dialog receives Escape", { timeout: 45_000 + BROWSER_SLOT_WAIT_MS, skip: skipBrowser }, async (t) => {
   const entry = fileURLToPath(new URL("./composer-more-switch-harness.jsx", import.meta.url));
   const bundle = await rolldown({
     input: entry,
@@ -1303,7 +1304,7 @@ test("ComposerMore closes its config popover when providerSwitchBtn is clicked s
   });
   try {
     const { output } = await bundle.generate({ format: "iife" });
-    await withBrowserSession({ chromium: pw.chromium, exe, signal: t.signal, ensure: null, serve: null }, async ({ openPage }) => {
+    await withBrowserSession({ chromium: pw.chromium, exe, signal: t.signal, workTimeoutMs: 45_000, ensure: null, serve: null }, async ({ openPage }) => {
       const { page } = await openPage({ routes: null });
       await page.addScriptTag({ content: output[0].code });
 

@@ -32,7 +32,7 @@ const restoreProject = { projectId: "relic", name: "Relic", status, decisions: {
 
 const sizes = [[1440, 900], [1280, 720], [601, 900]];
 for (const theme of ["dark", "light"]) for (const [width, height] of sizes) {
-  test(`Compact Return and Home at ${width}x${height} in ${theme}`, { timeout: 120_000 }, async t => {
+  test(`Compact Return and Home at ${width}x${height} in ${theme}`, async t => {
     const { chromium } = resolvePlaywright({ npx: false });
     const dir = join(homedir(), ".cache", "vs-test-tmp", "desk-compact-return-home");
     mkdirSync(dir, { recursive: true });
@@ -47,7 +47,7 @@ for (const theme of ["dark", "light"]) for (const [width, height] of sizes) {
         default: return route.fulfill({ status: 404, json: {} });
       }
     };
-    await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       const open = async path => (await openPage({
         url: baseUrl + path, routes: null, routeHandlers: [[/\/(api|__vibesquad)\//, api]],
         contextOptions: { viewport: { width, height }, colorScheme: theme },
@@ -101,7 +101,7 @@ for (const theme of ["dark", "light"]) for (const [width, height] of sizes) {
   });
 }
 
-test("Restoring a Discovery result beyond the Try cap expands Try and focuses its link", { timeout: 120_000 }, async t => {
+test("Restoring a Discovery result beyond the Try cap expands Try and focuses its link", async t => {
   const { chromium } = resolvePlaywright({ npx: false });
   const api = async route => {
     const url = new URL(route.request().url());
@@ -114,7 +114,7 @@ test("Restoring a Discovery result beyond the Try cap expands Try and focuses it
       default: return route.fulfill({ status: 404, json: {} });
     }
   };
-  await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
     const page = (await openPage({
       url: baseUrl + "/", routes: null, routeHandlers: [[/\/(api|__vibesquad)\//, api]],
       contextOptions: { viewport: { width: 1280, height: 720 } },

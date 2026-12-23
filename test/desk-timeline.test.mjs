@@ -206,8 +206,8 @@ test("Timeline registration is a scoped station with no shell/track/rail overlap
   assert.match(css, /html\[data-theme="light"\] \.shell-v2-timeline \{[^}]*--tl-sky: #0b6aa8/);
 });
 
-test("Timeline lenses, elastic focus, inspector selection, local replan and Undo work live", { timeout: 90_000, skip: browserSkip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Timeline lenses, elastic focus, inspector selection, local replan and Undo work live", { skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, station } = await openTimeline(openPage, baseUrl);
     assert.equal(await station.locator(".tl-lens").count(), 7);
     // Demo roster: 10 running workers (9 in vibesquad + 1 in ui-bois). worker-1 is only in the dispatch fixture with no running roster entry, so it is not counted.
@@ -266,8 +266,8 @@ test("Timeline lenses, elastic focus, inspector selection, local replan and Undo
   });
 });
 
-test("Timeline dependency overlay, completed-space fold, approval control and Overlord prefill stay live", { timeout: 90_000, skip: browserSkip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Timeline dependency overlay, completed-space fold, approval control and Overlord prefill stay live", { skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, station } = await openTimeline(openPage, baseUrl);
     assert.equal(await station.locator(".tl-links > path").count(), 0);
     await station.locator('[data-timeline-card="work:timeline"]').click();
@@ -312,8 +312,8 @@ test("Timeline dependency overlay, completed-space fold, approval control and Ov
   });
 });
 
-test("Timeline handles no cards, malformed local plans and refresh failure without fake content", { timeout: 90_000, skip: browserSkip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Timeline handles no cards, malformed local plans and refresh failure without fake content", { skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const routes = [
       ["**/api/teams", route => route.fulfill({ json: registry })],
       ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: {}, work: [] } })],
@@ -347,8 +347,8 @@ test("Timeline handles no cards, malformed local plans and refresh failure witho
   });
 });
 
-test("Timeline header reads quiet when the whole roster is idle and there are no cards", { timeout: 90_000, skip: browserSkip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Timeline header reads quiet when the whole roster is idle and there are no cards", { skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&idle=1&team=vibesquad&focus=1&agent=station%3Atimeline",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -373,11 +373,10 @@ test("Timeline header reads quiet when the whole roster is idle and there are no
 });
 
 test("Capture 2560px Timeline dark/light and side-by-side mock comparisons", {
-  timeout: 180_000,
   skip: browserSkip || (!shotsDir || !mockPath ? "set TIMELINE_SHOTS_DIR and TIMELINE_MOCK_PATH to capture comparisons" : false),
 }, async t => {
   mkdirSync(shotsDir, { recursive: true });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) {
       const { page, station } = await openTimeline(openPage, baseUrl, {
         viewport: { width: 2560, height: 1369 }, theme,
@@ -646,8 +645,8 @@ async function openBoard(openPage, baseUrl, { status, viewport = { width: 1920, 
 }
 const inView = async (page, locator) => locator.evaluate(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; });
 
-test("Board shows Active, Blocked and Coming from live shapes; filter, toggle, quiet fold, Ask about this", { timeout: 120_000, skip: browserSkip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Board shows Active, Blocked and Coming from live shapes; filter, toggle, quiet fold, Ask about this", { skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, board } = await openBoard(openPage, baseUrl);
     const tile = name => board.locator(`.tb-tile[data-bucket="${name}"]`);
     // Roster running agents count as Active; the open dispatch attempt with nobody running is shown as such and never makes an agent.
@@ -741,9 +740,9 @@ function busyStatus() {
         { id: "c5", goal: "Crowd owner call", reason: "Needs your decision on the budget before anything else can move.", needsOwner: true }],
       ...Object.fromEntries(extra.map(l => [`vibesquad/${l}`, [{ id: `${l}-b`, goal: `${l} approval`, reason: `Waits on you to approve the ${l} plan before work resumes.`, needsOwner: true }]])) } };
 }
-test("Board at 1440x900: a busy lane folds to 3 rows with a working +N control, owner items never fold, filter still works, the blocked reason is on screen", { timeout: 120_000, skip: browserSkip }, async t => {
+test("Board at 1440x900: a busy lane folds to 3 rows with a working +N control, owner items never fold, filter still works, the blocked reason is on screen", { skip: browserSkip }, async t => {
   const status = busyStatus();
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, board } = await openBoard(openPage, baseUrl, { status, viewport: { width: 1440, height: 900 } });
     const lane = board.locator('.tb-lane[data-lane="crowd"]');
     await lane.waitFor();
@@ -794,8 +793,8 @@ test("Board at 1440x900: a busy lane folds to 3 rows with a working +N control, 
   });
 });
 
-test("Board: empty feed, failed feed keeping the last good data, no data yet, Coming with no data says so", { timeout: 120_000, skip: browserSkip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Board: empty feed, failed feed keeping the last good data, no data yet, Coming with no data says so", { skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     // Empty feed: roster work only, and Coming says plainly why it is empty.
     const empty = await openBoard(openPage, baseUrl, { status: { projects: {}, work: [] } });
     await empty.board.getByTestId("timeline-coming-empty").waitFor();
@@ -830,14 +829,14 @@ test("Board: empty feed, failed feed keeping the last good data, no data yet, Co
   });
 });
 
-test("Board: 40 lanes with very long names stay inside the page at 1440 and 840 wide (the shell hides the station below that; 320 is checked on the bare component), light and dark", { timeout: 150_000, skip: browserSkip }, async t => {
+test("Board: 40 lanes with very long names stay inside the page at 1440 and 840 wide (the shell hides the station below that; 320 is checked on the bare component), light and dark", { skip: browserSkip }, async t => {
   const longName = n => `Lane ${n} with an extremely long name that keeps going ${"and going ".repeat(6)}`;
   const lanes = Array.from({ length: 40 }, (_, i) => ({ id: `l${i}`, name: longName(i) }));
   const reg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes, ...lanes] } : tm) };
   const status = { projects: {}, work: lanes.map((l, i) => ({ project: "vibesquad", workId: `w${i}`, lane: l.id, state: i % 3 ? "queued" : "blocked", waveNumber: 1,
     nextAction: `A very long unit title ${i} ${"that must clip with an ellipsis ".repeat(4)}`, blockReason: i % 3 ? undefined : "x".repeat(300) })) };
   const routes = boardRoutes(status).map(r => r[0].endsWith("/api/teams") ? [r[0], route => route.fulfill({ json: reg })] : r);
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 150_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const [width, height, theme] of [[1440, 900, "dark"], [840, 900, "light"]]) {
       const { page, board } = await openBoard(openPage, baseUrl, { routes, viewport: { width, height }, theme });
       await board.locator(".tb-lane").first().waitFor();
@@ -858,13 +857,13 @@ test("Board: 40 lanes with very long names stay inside the page at 1440 and 840 
   });
 });
 
-test("Board rework: blocked and needs-you cards wrap whole, long lane names stop at 3 lines, a hiding filter clears the selection, Close returns focus (UX 2, 3, 9)", { timeout: 150_000, skip: browserSkip }, async t => {
+test("Board rework: blocked and needs-you cards wrap whole, long lane names stop at 3 lines, a hiding filter clears the selection, Close returns focus (UX 2, 3, 9)", { skip: browserSkip }, async t => {
   const longName = "Lane with an extremely long name that keeps going and going and going and going and going and going and going and going";
   const reg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes, { id: "longone", name: longName }] } : tm) };
   const goal = `Rollout of the long-named thing ${"with a title that needs to wrap ".repeat(6)}`, reason = `Waits on the owner to approve ${"the full condition ".repeat(8)}end.`;
   const status = { ...boardStatus, laneBlocked: { ...boardStatus.laneBlocked, "vibesquad/longone": [{ id: "lo1", goal, reason, needsOwner: true }] } };
   const routes = boardRoutes(status).map(r => r[0].endsWith("/api/teams") ? [r[0], route => route.fulfill({ json: reg })] : r);
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 150_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const [width, height] of [[1440, 900], [840, 900]]) {
       const { page, board } = await openBoard(openPage, baseUrl, { routes, viewport: { width, height } });
       const card = board.locator(".tb-it", { hasText: "Rollout of the long-named thing" });
@@ -903,7 +902,7 @@ test("Board rework: blocked and needs-you cards wrap whole, long lane names stop
 const skewInit = "const __now = Date.now.bind(Date); window.__skew = 0; Date.now = () => __now() + window.__skew;";
 const swapRoute = (routes, part, fn) => routes.map(r => r[0].includes(part) ? [r[0], fn] : r);
 
-test("R4: returning to the tab refreshes BOTH feeds and the clock, one request each even when focus and visibilitychange fire together", { timeout: 120_000, skip: browserSkip }, async t => {
+test("R4: returning to the tab refreshes BOTH feeds and the clock, one request each even when focus and visibilitychange fire together", { skip: browserSkip }, async t => {
   const hits = { scheduler: 0, proposals: 0 };
   // The page clock starts at a fixed instant and runs in real time from there, so "6m ago" does not depend on when this module loaded.
   const FIXED = Date.parse("2026-12-20T12:00:00Z");
@@ -914,7 +913,7 @@ test("R4: returning to the tab refreshes BOTH feeds and the clock, one request e
   routes = swapRoute(routes, "scheduler/status", route => route.fulfill({ json: fixedStatus }));
   // The shell has its own scheduler-status consumer; count only the board's request (fetch with cache: "no-store").
   const countInit = `${fixedClock} const __f = window.fetch.bind(window); window.__boardSched = 0; window.fetch = (i, o) => { if (String(i).includes("scheduler/status") && o && o.cache === "no-store") window.__boardSched++; return __f(i, o); };`;
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, board } = await openBoard(openPage, baseUrl, { routes, init: countInit });
     await board.getByText("Open attempt only").waitFor();
     await page.waitForTimeout(1300); // past the de-dupe gap after the first load
@@ -943,10 +942,10 @@ test("R4: returning to the tab refreshes BOTH feeds and the clock, one request e
   });
 });
 
-test("R4: a first load that never answers reaches the partial board with Retry instead of loading forever", { timeout: 120_000, skip: browserSkip }, async t => {
+test("R4: a first load that never answers reaches the partial board with Retry instead of loading forever", { skip: browserSkip }, async t => {
   let hang = true;
   const routes = swapRoute(boardRoutes(), "scheduler/status", route => hang ? new Promise(() => {}) : route.fulfill({ json: boardStatus }));
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
       contextOptions: { viewport: { width: 1920, height: 1080 } }, initScript: boardInit(skewInit), routeHandlers: routes, defaultTimeout: 10_000 });
     const board = page.getByTestId("timeline-board");
@@ -963,11 +962,11 @@ test("R4: a first load that never answers reaches the partial board with Retry i
   });
 });
 
-test("B: the first load stalls at 20 s, and a late first response completes the board by itself", { timeout: 120_000, skip: browserSkip }, async t => {
+test("B: the first load stalls at 20 s, and a late first response completes the board by itself", { skip: browserSkip }, async t => {
   let release = null;
   const held = new Promise(resolve => { release = resolve; });
   const routes = swapRoute(boardRoutes(), "scheduler/status", async route => { await held; return route.fulfill({ json: boardStatus }).catch(() => {}); });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
       contextOptions: { viewport: { width: 1920, height: 1080 } }, initScript: boardInit(skewInit), routeHandlers: routes, defaultTimeout: 10_000 });
     const board = page.getByTestId("timeline-board");
@@ -983,9 +982,9 @@ test("B: the first load stalls at 20 s, and a late first response completes the 
   });
 });
 
-test("M2: a held first load shows the stall and Retry by 21 s of page time with no focus event (one-shot cold timer, not the 30 s tick)", { timeout: 120_000, skip: browserSkip }, async t => {
+test("M2: a held first load shows the stall and Retry by 21 s of page time with no focus event (one-shot cold timer, not the 30 s tick)", { skip: browserSkip }, async t => {
   const routes = swapRoute(boardRoutes(), "scheduler/status", () => new Promise(() => {}));
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({ url: null, contextOptions: { viewport: { width: 1920, height: 1080 } }, initScript: boardInit(), routeHandlers: routes, defaultTimeout: 10_000 });
     await page.clock.install();
     await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline", { waitUntil: "domcontentloaded" });
@@ -998,10 +997,10 @@ test("M2: a held first load shows the stall and Retry by 21 s of page time with 
   });
 });
 
-test("A: the Active tile says how many agents run in visible and in hidden lanes, and no line when none is hidden", { timeout: 120_000, skip: browserSkip }, async t => {
+test("A: the Active tile says how many agents run in visible and in hidden lanes, and no line when none is hidden", { skip: browserSkip }, async t => {
   const hiddenReg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: tm.lanes.map(l => l.id === "riffbot" ? { ...l, hidden: true } : l) } : tm) };
   const routes = swapRoute(boardRoutes(), "/api/teams", r => r.fulfill({ json: hiddenReg }));
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const plain = await openBoard(openPage, baseUrl, { status: boardStatus });
     await plain.board.locator(".tb-lane").first().waitFor();
     const tile = b => b.locator('.tb-tile[data-bucket="active"] i');
@@ -1012,11 +1011,11 @@ test("A: the Active tile says how many agents run in visible and in hidden lanes
   });
 });
 
-test("R5: details follow the current board: a refreshed reason shows in Selected and in Ask about this; a vanished card closes the details", { timeout: 120_000, skip: browserSkip }, async t => {
+test("R5: details follow the current board: a refreshed reason shows in Selected and in Ask about this; a vanished card closes the details", { skip: browserSkip }, async t => {
   let status = boardStatus;
   const routes = swapRoute(boardRoutes(), "scheduler/status", route => route.fulfill({ json: status }));
   const withReason = reason => ({ ...boardStatus, laneBlocked: { "vibesquad/shell": [{ id: "sh1", goal: "Dock rework", reason, needsOwner: true }, { id: "sh2", goal: "Splitters" }] } });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page, board } = await openBoard(openPage, baseUrl, { routes });
     const card = board.locator('[data-item="blocked:shell:sh1"]');
     await card.click();
@@ -1039,12 +1038,12 @@ test("R5: details follow the current board: a refreshed reason shows in Selected
   });
 });
 
-test("R6: Exploring lists Needs you, then Running, then passive rows; +N more is a keyboard button that expands", { timeout: 120_000, skip: browserSkip }, async t => {
+test("R6: Exploring lists Needs you, then Running, then passive rows; +N more is a keyboard button that expands", { skip: browserSkip }, async t => {
   const many = Array.from({ length: 12 }, (_, i) => ({ id: `qa-${i}`, name: `Passive exploration ${i}` }));
   const reg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes, ...many] } : tm) };
   const routes = [...swapRoute(boardRoutes({ projects: {}, work: [{ workId: "p", project: "vibesquad", lane: "shell", state: "queued", nextAction: "Coming task" }] }), "/api/teams", r => r.fulfill({ json: reg })),
     ["**/__vibesquad/proposals/stages", r => r.fulfill({ json: { stages: { vibesquad: Object.fromEntries(many.map(l => [l.id, { stage: "exploring" }])) } } })]];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
       contextOptions: { viewport: { width: 1440, height: 900 } }, initScript: boardInit(), routeHandlers: routes, defaultTimeout: 8000 });
     await page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^Exploring · \d+/ }).click();
@@ -1070,13 +1069,13 @@ test("R6: Exploring lists Needs you, then Running, then passive rows; +N more is
   });
 });
 
-test("R7: the Coming filter wraps titles and lane names in full at 840, 1440 and 2560", { timeout: 150_000, skip: browserSkip }, async t => {
+test("R7: the Coming filter wraps titles and lane names in full at 840, 1440 and 2560", { skip: browserSkip }, async t => {
   const lanes = Array.from({ length: 4 }, (_, i) => ({ id: `rl${i}`, name: `Regional rollout group ${i} for the new desktop project picker with a very long lane name` }));
   const reg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes, ...lanes] } : tm) };
   const status = { ...boardStatus, work: lanes.map((l, i) => ({ project: "vibesquad", workId: `rw${i}`, lane: l.id, state: "queued", waveNumber: 1,
     nextAction: `Verify the desktop project picker after restarting with the old workspace configuration, regional rollout group ${i}` })) };
   const routes = swapRoute(boardRoutes(status), "/api/teams", r => r.fulfill({ json: reg }));
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 150_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const [width, height] of [[840, 900], [1440, 900], [2560, 1440]]) {
       const { page, board } = await openBoard(openPage, baseUrl, { routes, viewport: { width, height }, theme: "light" });
       await board.locator('.tb-lane[data-lane="rl0"]').waitFor();
@@ -1095,14 +1094,14 @@ test("R7: the Coming filter wraps titles and lane names in full at 840, 1440 and
   });
 });
 
-test("Capture T2b board shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: browserSkip || (!shotsOut ? "set T2B_SHOTS_DIR to capture board shots" : false) }, async t => {
+test("Capture T2b board shots (set T2B_SHOTS_DIR)", { skip: browserSkip || (!shotsOut ? "set T2B_SHOTS_DIR to capture board shots" : false) }, async t => {
   mkdirSync(shotsOut, { recursive: true });
   const swap = (routes, fn) => routes.map(r => r[0].includes("scheduler/status") ? [r[0], fn] : r);
   const down = swap(boardRoutes(), route => route.fulfill({ status: 503 }));
   let fail = false;
   const flaky = swap(boardRoutes(), route => fail ? route.fulfill({ status: 503 }) : route.fulfill({ json: boardStatus }));
   const busy = boardRoutes(busyStatus());
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 600_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) {
       for (const [w, h] of [[1440, 900], [2560, 1440], [840, 900]]) {
         const viewport = { width: w, height: h };
@@ -1139,7 +1138,7 @@ test("Capture T2b board shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: br
   });
 });
 
-test("Capture T2b round 3 shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: browserSkip || (!shotsOut ? "set T2B_SHOTS_DIR to capture board shots" : false) }, async t => {
+test("Capture T2b round 3 shots (set T2B_SHOTS_DIR)", { skip: browserSkip || (!shotsOut ? "set T2B_SHOTS_DIR to capture board shots" : false) }, async t => {
   mkdirSync(shotsOut, { recursive: true });
   const out = name => join(shotsOut, name);
   const hiddenReg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes.map(l => l.id === "riffbot" ? { ...l, hidden: true } : l), { id: "sec-audit", name: "Security audit", hidden: true }] } : tm) };
@@ -1152,7 +1151,7 @@ test("Capture T2b round 3 shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: 
   const expReg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes, ...many] } : tm) };
   const expRoutes = [...swapRoute(boardRoutes(), "/api/teams", r => r.fulfill({ json: expReg })),
     ["**/__vibesquad/proposals/stages", r => r.fulfill({ json: { stages: { vibesquad: Object.fromEntries(many.map(l => [l.id, { stage: "exploring" }])) } } })]];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 600_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const [w, h, theme, name] of [[1440, 900, "dark", "normal-1440-dark"], [1440, 900, "light", "normal-1440-light"], [2560, 1440, "dark", "normal-2560-dark"]]) {
       const n = await openBoard(openPage, baseUrl, { status: boardStatus, viewport: { width: w, height: h }, theme });
       await n.board.locator(".tb-lane").first().waitFor();
@@ -1180,8 +1179,8 @@ test("Capture T2b round 3 shots (set T2B_SHOTS_DIR)", { timeout: 600_000, skip: 
   });
 });
 
-test("R4: axis heading names live and finished work; Promise tiles show in full at 1440 and 840; Coming titles wrap on the Board", { timeout: 150_000, skip: browserSkip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("R4: axis heading names live and finished work; Promise tiles show in full at 1440 and 840; Coming titles wrap on the Board", { skip: browserSkip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 150_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) for (const width of [1440, 840]) {
       const { page, board } = await openBoard(openPage, baseUrl, { status: boardStatus, viewport: { width, height: 900 }, theme });
       await board.locator(".tb-lane").first().waitFor();

@@ -9,6 +9,7 @@ import { applyToProposal, assertAuthorizedPromise, authorizeProposalBuild, readL
 import { laneStageBadges } from "../src/laneStage.ts";
 import { directionServer, team } from "./helpers/desk-direction.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const stagePath = "/__vibesquad/proposals/stages";
 const owner = { kind: "owner", id: "owner" };
@@ -193,7 +194,7 @@ test("stage summary authenticates a paired owner without writing auth files", as
   assert.throws(() => readFileSync(join(home, "local-token")), { code: "ENOENT" });
 });
 
-test("Inbox and Palette render real lane stages via GET in dark and light", { timeout: 120_000 }, async (t) => {
+test("Inbox and Palette render real lane stages via GET in dark and light", { timeout: 120_000 + BROWSER_SLOT_WAIT_MS }, async (t) => {
   const { home, base } = await seedStudio(t);
   const laneIds = ["captured", "exploring", "authorized", "stale", "revoked", "combined"];
   writeFileSync(join(home, "inbox.json"), JSON.stringify([...laneIds, "main-game"].map((laneId, i) => ({
@@ -202,7 +203,7 @@ test("Inbox and Palette render real lane stages via GET in dark and light", { ti
     ...(laneId === "revoked" ? { parkedAt: new Date().toISOString() } : {}),
   }))));
   const { chromium } = resolvePlaywright({ npx: false });
-  await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) {
       const proposalCalls = [];
       const api = async route => {

@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { rolldown } from "rolldown";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -230,7 +231,7 @@ const skip = browserSkipReason({ pw, exe });
 // Optional shots. hermetic.mjs drops every other VS_* name, so it must start with VS_TEST_.
 if (process.env.VS_TEST_SHOT_DIR) mkdirSync(process.env.VS_TEST_SHOT_DIR, { recursive: true });
 
-test("One Chat composer: Switching… locks Send, failure offers Retry, settle re-enables; the Classic dialog still works", { timeout: 180_000, skip }, async t => {
+test("One Chat composer: Switching… locks Send, failure offers Retry, settle re-enables; the Classic dialog still works", { timeout: 180_000 + BROWSER_SLOT_WAIT_MS, skip }, async t => {
   const { build, preview } = await import("vite");
   const react = (await import("@vitejs/plugin-react")).default;
   const outDir = mkdtempSync(join(tmpdir(), "one-chat-swap-dist-"));
@@ -256,7 +257,7 @@ test("One Chat composer: Switching… locks Send, failure offers Retry, settle r
     const p = await preview({ configFile: false, root: ROOT, logLevel: "error", build: { outDir }, preview: { port: 0, host: "127.0.0.1" } });
     return { server: p.httpServer, baseUrl: `http://127.0.0.1:${p.httpServer.address().port}` };
   };
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&view=home",
       contextOptions: { viewport: { width: 1440, height: 900 } },

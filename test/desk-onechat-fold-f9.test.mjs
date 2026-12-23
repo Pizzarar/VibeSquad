@@ -57,10 +57,10 @@ async function open({ openPage, baseUrl }, { fold, theme = "dark", width = 1920,
   return { page, context };
 }
 
-const run = (name, fn) => test(name, { timeout: 120_000 }, async (t) => {
+const run = (name, fn) => test(name, async (t) => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable);
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, fn);
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, fn);
 });
 
 run("fold ON (default): One Chat on screen, so the dialog has no prompt box, only the hint; Spawn stays enabled", async (session) => {
