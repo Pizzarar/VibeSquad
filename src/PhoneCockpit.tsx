@@ -357,19 +357,19 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   }, [shellV2, workerAgentId]);
 
   const requestedTeamKnown = !workerTeamParam || views.some((v) => v.team.id.toLowerCase() === workerTeamParam.toLowerCase());
-  const waitingForTeams = Boolean(shellV2 && workerAgentId && workerTeamParam && !requestedTeamKnown && !teamsLoaded);
-  const waitingForRoster = Boolean(shellV2 && workerAgentId && requestedTeamKnown && !rosterLoaded && runnerConn !== "down");
+  const waitingForTeams = Boolean(shellV2 && workerAgentId && !teamsLoaded);
+  const waitingForRoster = Boolean(shellV2 && workerAgentId && teamsLoaded && requestedTeamKnown && !rosterLoaded && runnerConn !== "down");
 
   // Resolve the opened worker (from Waiting in chat or ?agent= deep link) across all loaded squads.
   const workerMatch = useMemo(() => {
-    if (!shellV2 || !workerAgentId) return null;
+    if (!shellV2 || !workerAgentId || !teamsLoaded) return null;
     if (workerTeamParam && !requestedTeamKnown) return null;
     for (const v of views) {
       const member = v.members.find((m) => m.agent.id === workerAgentId);
       if (member) return { view: v, member };
     }
     return null;
-  }, [shellV2, workerAgentId, workerTeamParam, requestedTeamKnown, views]);
+  }, [shellV2, workerAgentId, teamsLoaded, workerTeamParam, requestedTeamKnown, views]);
 
   // When a deep-linked worker belongs to a different squad, align the selected squad pill.
   useEffect(() => {
@@ -559,7 +559,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
 
   let body: ReactNode;
   if (shellV2 && workerAgentId) {
-    const m = workerMatch?.member;
+    const m = waitingForTeams ? null : workerMatch?.member;
     body = m ? (
       <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={closeWorker} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : waitingForTeams || waitingForRoster ? (
@@ -626,13 +626,13 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           data-testid="phone-squad-pill"
           aria-haspopup="listbox"
           aria-expanded={squadMenu}
-          disabled={views.length < 2}
+          disabled={!teamsLoaded || views.length < 2}
           onClick={() => setSquadMenu((v) => !v)}
         >
-          {view?.team.name ?? "No Squad"}{views.length > 1 ? " ▾" : ""}
+          {!teamsLoaded ? "Loading teams…" : `${view?.team.name ?? "No Squad"}${views.length > 1 ? " ▾" : ""}`}
         </button>
-        <span className={`phone-health ${health.tone}`} data-testid="phone-health-dot" title={health.text} role="img" aria-label={health.text} />
-        {health.tone !== "ok" && <span className={`phone-health-word ${health.tone}`} data-testid="phone-health-word">{health.text.split(" · ").pop()}</span>}
+        {teamsLoaded && <span className={`phone-health ${health.tone}`} data-testid="phone-health-dot" title={health.text} role="img" aria-label={health.text} />}
+        {teamsLoaded && health.tone !== "ok" && <span className={`phone-health-word ${health.tone}`} data-testid="phone-health-word">{health.text.split(" · ").pop()}</span>}
         <span className="phone-bar-spacer" />
         {bugSlot && <span className="phone-bug-slot" data-testid="phone-bug-slot">{bugSlot}</span>}
         {onSettings && <button type="button" className="phone-more phone-settings-btn" data-testid="phone-settings-btn" onClick={() => {
@@ -760,7 +760,9 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             <button type="button" className="phone-back-pill" data-testid="phone-back-decide" onClick={closeWorker}>
               {workerFromDecide ? "← Back to Decide" : "← Back"}
             </button>
-            <span className="phone-buddy-name">{workerMatch ? cleanTitle(workerMatch.member.agent.title) : workerAgentId}</span>
+            <span className="phone-buddy-name">
+              {waitingForTeams || waitingForRoster ? "" : workerMatch ? cleanTitle(workerMatch.member.agent.title) : workerAgentId}
+            </span>
           </div>
         )}
         {activeTab === "Chat" && !workerAgentId && shown === "buddy" && (
