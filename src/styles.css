@@ -6511,7 +6511,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-more.phone-settings-btn { flex: none; padding-inline: 8px; font-size: 0.875rem; }
 .phone-squad-pill {
   min-width: 0;
-  min-height: 40px;
+  min-height: 44px;
   flex: 0 1 auto;
   max-width: 55%;
   padding: 0 14px;
@@ -6641,7 +6641,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-cockpit[data-vibe="boring"] .phone-bar { box-shadow: none; }
 .phone-cockpit[data-vibe="boring"] .phone-tab.on { border-top-color: var(--text); }
 .phone-back-pill {
-  min-height: 40px;
+  min-height: 44px;
   padding: 0 14px;
   border: 1px solid var(--violet);
   border-radius: 999px;
