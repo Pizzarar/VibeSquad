@@ -607,3 +607,46 @@ test("Set a cap: explicit confirm, other limits kept, failures shown, removal; T
     assert.equal(await page.getByTestId("usage-mock-period").count(), 0);
   });
 });
+
+test("hub234: Set a cap stays off until a project is picked by filter or URL", { skip }, async t => {
+  await ensureDist();
+  const scheduler = makeSchedulerFixture();
+  const routes = makeRoutes(makeUsageFixture(Date.now()), scheduler, []);
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: routes,
+      url: `${baseUrl}/?demo=1&riff=1&usage=1`,
+      contextOptions: { viewport: { width: 320, height: 800 }, colorScheme: "dark" },
+      initScript: DARK_INIT,
+      defaultTimeout: 10_000,
+    });
+    const id = name => page.getByTestId(`usage-mock-${name}`);
+    await id("set-cap").waitFor();
+    // The phone shell may add ?team= itself; the page under test is one without it.
+    await page.evaluate(() => { const u = new URL(location.href); u.searchParams.delete("team"); history.replaceState(history.state, "", u); });
+    await id("squad-select").selectOption("pixelforge");
+    await id("set-cap").click();
+    await id("cap").waitFor();
+    assert.match(await id("cap").innerText(), /Spending cap for Pixel ?forge/i);
+    await id("squad-select").selectOption("");
+    await id("cap").waitFor({ state: "detached" });
+    assert.equal(await id("set-cap").isDisabled(), true, "All squads and no ?team= must not guess a project");
+    assert.equal(await id("set-cap").getAttribute("aria-expanded"), "false");
+    assert.equal((await id("cap-hint").innerText()).trim(), "Pick a project first");
+    const wide = await page.locator('[data-view="usage-mock"]').evaluate(el => {
+      const right = el.getBoundingClientRect().right + 1;
+      return [...el.querySelectorAll("*")].filter(c => c.getBoundingClientRect().right > right).map(c => c.className);
+    });
+    assert.deepEqual(wide, []);
+    assert.deepEqual(await checkTextContrast(page, '[data-testid="usage-mock-cap-hint"], [data-testid="usage-mock-set-cap"]'), []);
+    await page.screenshot({ path: join(shotsDir, "usage-cap-off-320.png"), animations: "disabled" });
+
+    // A project in the URL is a choice too.
+    await page.goto(`${baseUrl}/?demo=1&riff=1&team=vibesquad&usage=1`, { waitUntil: "domcontentloaded" });
+    await id("set-cap").waitFor();
+    assert.equal(await id("set-cap").isDisabled(), false);
+    assert.equal(await id("cap-hint").count(), 0);
+    await id("set-cap").click();
+    assert.match(await id("cap").innerText(), /Spending cap for VibeSquad/i);
+  });
+});

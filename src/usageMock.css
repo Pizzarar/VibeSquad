@@ -144,7 +144,7 @@ html[data-skin="final-mock"] .usage-mock-shift-btn {
   flex: 0 0 auto;
 }
 
-html[data-skin="final-mock"] .usage-mock-shift-btn:disabled {
+html[data-skin="final-mock"] :is(.usage-mock-shift-btn, .usage-mock-tb-btn):disabled {
   cursor: not-allowed;
   border-image-source: none;
   background: var(--panel);

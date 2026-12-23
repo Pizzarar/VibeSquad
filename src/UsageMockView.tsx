@@ -684,9 +684,10 @@ export function UsageMockView({
   const views = useStationProjects();
   const status = useSchedulerStatusForUsage();
 
-  const urlTeam = useMemo(() => {
-    try { return new URLSearchParams(location.search).get("team"); } catch { return null; }
-  }, []);
+  // Read on every render: a project switch rewrites ?team= without remounting this page.
+  const urlTeam = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("team");
+  // A cap only ever goes to a project somebody picked, never to the first-in-list fallback below.
+  const capProjectId = activeSquad || urlTeam || null;
 
   const currentProjectId = useMemo(() => {
     if (activeSquad) return activeSquad;
@@ -730,6 +731,9 @@ export function UsageMockView({
   const period: UsagePeriod = weekCosts ? periodChoice : "all";
   const [capOpen, setCapOpen] = useState(false);
   const capButtonRef = useRef<HTMLButtonElement>(null);
+  const capHintId = useId();
+  // Losing the project closes the panel, so picking another one later does not pop it open again.
+  useEffect(() => { if (!capProjectId) setCapOpen(false); }, [capProjectId]);
 
   const projectDisplayName = currentView?.team.name ?? (currentProjectId ? squadLabel(currentProjectId) : "Current project");
 
@@ -786,17 +790,22 @@ export function UsageMockView({
             </select>
           </label>
         ) : null}
-        {!detailsOpen && currentProjectId ? (
+        {!detailsOpen ? (
           <button
             ref={capButtonRef}
             type="button"
             className="mock-t usage-mock-tb-btn"
             data-testid="usage-mock-set-cap"
-            aria-expanded={capOpen}
+            aria-expanded={capOpen && !!capProjectId}
+            aria-describedby={capProjectId ? undefined : capHintId}
+            disabled={!capProjectId}
             onClick={() => setCapOpen((open) => !open)}
           >
             Set a cap
           </button>
+        ) : null}
+        {!detailsOpen && !capProjectId ? (
+          <span id={capHintId} className="usage-mock-toolbar-note" data-testid="usage-mock-cap-hint">Pick a project first</span>
         ) : null}
         <button
           type="button"
@@ -851,10 +860,10 @@ export function UsageMockView({
         </div>
       ) : (
         <>
-          {capOpen && currentProjectId ? (
+          {capOpen && capProjectId ? (
             <CapPanel
-              key={currentProjectId.toLowerCase()}
-              projectId={currentProjectId}
+              key={capProjectId.toLowerCase()}
+              projectId={capProjectId}
               projectName={projectDisplayName}
               onClose={() => closeAndRefocus(setCapOpen, capButtonRef)}
             />
