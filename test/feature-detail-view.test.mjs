@@ -783,6 +783,7 @@ test("B3 Feature page browser: recorded plan and Done when show; Park asks, repo
     await detail.getByTestId("fd-done-when").waitFor();
     await page.evaluate(() => document.fonts.ready);
     assert.match(await detail.getByTestId("fd-plan").innerText(), /One header per project/);
+    assert.equal(await page.locator("#station-tab-timeline").getAttribute("aria-pressed"), "true", "the Timeline tab stays lit on a Feature page");
     assert.equal(await detail.locator(".fd-done li").count(), 3);
     assert.doesNotMatch(await detail.getByTestId("fd-done-when").innerText(), /passed|checking/i, "no per-line result is recorded, so none is shown");
     if (SHOTS) {
@@ -821,6 +822,17 @@ test("B3 Feature page browser: recorded plan and Done when show; Park asks, repo
     await page.waitForFunction(() => document.querySelector('[data-testid="fd-park"]')?.textContent === "Park");
     assert.equal(posts[2][0], "unhold");
     assert.equal(posts[2][1].holdId, "cp-hold");
+
+    const lit = () => page.locator(".shell-v2-mock-strip button[aria-pressed='true']").count();
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decisions-view").waitFor();
+    assert.equal(await lit(), 0, "no tab is lit on Decide, though the feature is still the open route");
+    await page.getByTestId("shell-v2-wordmark").click();
+    await page.getByTestId("boring-home-view").waitFor();
+    assert.equal(await lit(), 0, "no tab is lit on Home");
+    await page.goBack();
+    await page.goBack();
+    await detail.waitFor();
 
     await page.setViewportSize({ width: 320, height: 800 });
     await page.waitForTimeout(300);

@@ -1,6 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -113,7 +113,8 @@ test("Single 50px mock top bar across every Shell v2 page, More menu, Settings m
     const state = { scheduler: SCHEDULER_FIXTURE() };
     const writes = [];
     const { page } = await openPage({
-      routeHandlers: makeRoutes(state, writes),
+      // The real fonts: tab widths, and so the spacing, depend on them.
+      routeHandlers: [["**/fonts/*.woff2", route => route.fulfill({ contentType: "font/woff2", body: readFileSync(new URL(`../dist/fonts/${new URL(route.request().url()).pathname.split("/").pop()}`, import.meta.url)) })], ...makeRoutes(state, writes)],
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
       initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
@@ -201,6 +202,34 @@ test("Single 50px mock top bar across every Shell v2 page, More menu, Settings m
     assert.equal(await page.getByTestId("shell-v2-mock-spend").isVisible(), true, "spend must be visible at 1920px");
     assert.equal((await page.getByTestId("shell-v2-mock-spend").innerText()).trim(), "$5.41");
     assert.equal(await page.getByTestId("shell-v2-mock-wave").isVisible(), true, "wave text must be visible at 1920px");
+
+    // The mock's own spacing: 12px a side (16px on the open tab), tabs touching, More on 14px
+    const spacing = () => page.locator(".shell-v2-mock-tabs-slot").evaluate(slot => {
+      const tabs = [...slot.querySelectorAll(".shell-v2-mock-strip button[id^='station-tab-']")];
+      const summary = slot.querySelector(".shell-v2-mock-more-summary");
+      return {
+        open: tabs.filter(b => b.getAttribute("aria-pressed") === "true").map(b => getComputedStyle(b).paddingLeft),
+        shut: [...new Set(tabs.filter(b => b.getAttribute("aria-pressed") !== "true").map(b => getComputedStyle(b).paddingLeft))],
+        gap: Math.round(tabs[1].getBoundingClientRect().left - tabs[0].getBoundingClientRect().right),
+        lead: Math.round(tabs[0].getBoundingClientRect().left - slot.getBoundingClientRect().left),
+        more: getComputedStyle(summary).paddingLeft, label: summary.textContent, name: summary.getAttribute("aria-label"),
+      };
+    });
+    assert.deepEqual(await spacing(), { open: ["16px"], shut: ["12px"], gap: 0, lead: 20, more: "14px", label: "More ▾", name: "More stations" });
+
+    // More reads the open station's name while that station lives in More
+    await page.getByTestId("shell-v2-mock-more-trigger").click();
+    await page.locator("#station-tab-release").click();
+    await page.waitForTimeout(150);
+    assert.deepEqual(await spacing(), { open: [], shut: ["12px"], gap: 0, lead: 20, more: "14px", label: "Release ▾", name: "Release, more stations" });
+    await page.setViewportSize({ width: 1280, height: 1040 });
+    await page.waitForTimeout(150);
+    const tight = await spacing();
+    assert.deepEqual([tight.shut, tight.gap, tight.lead, tight.more, tight.label, tight.name], [["6px"], 2, 0, "10px", "More ▾", "More stations"], "a tight bar keeps its tight spacing");
+    await page.setViewportSize({ width: 1920, height: 1040 });
+    await page.locator("#station-tab-timeline").click();
+    await page.getByTestId("shell-v2-station-panel").waitFor();
+    await page.waitForTimeout(150);
 
     // Only the active tab shows an icon; inactive tabs are text only
     const activeIconState = await page.getByTestId("shell-v2-station-strip").evaluate(strip =>
