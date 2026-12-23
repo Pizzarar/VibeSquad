@@ -23,7 +23,7 @@ const TEAM_GARDEN = { id: "garden", name: "Garden", paths: ["garden"], lanes: [{
 const TEAM_HUB = { id: "vibesquad", name: "VibeSquad", paths: ["vibesquad"], lanes: [{ id: "vibesquad", name: "Hub", hub: true }] };
 const TEAM_ORPHAN = { id: "orphan", name: "Orphan", paths: ["orphan"], lanes: [{ id: "orphan", name: "Orphan desk", hub: true }, { id: "work", name: "Work" }] };
 
-async function runCockpitGuard(t, { teams, agents, initialTeam, bindQuery, bindOption, ask, existingDraft, expectOpenTeam }, check) {
+async function runCockpitGuard(t, { teams, agents, initialTeam, bindQuery, bindOption, ask, existingDraft, expectOpenTeam, allowUnassigned = false }, check) {
   assert.ok(!skip, skip);
   const sends = [];
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
@@ -78,7 +78,9 @@ async function runCockpitGuard(t, { teams, agents, initialTeam, bindQuery, bindO
     await input.fill(bindQuery);
     const row = palette.getByRole("button", { name: bindOption });
     await row.waitFor();
-    assert.ok(!(await row.innerText()).includes("Unassigned"), `test fixture must assign ${bindQuery} to a real team, got: ${await row.innerText()}`);
+    if (!allowUnassigned) {
+      assert.ok(!(await row.innerText()).includes("Unassigned"), `test fixture must assign ${bindQuery} to a real team, got: ${await row.innerText()}`);
+    }
     await input.press("Tab");
     await palette.locator(".boring-palette-chip").waitFor();
     await input.fill(ask);
@@ -89,6 +91,7 @@ async function runCockpitGuard(t, { teams, agents, initialTeam, bindQuery, bindO
 
     const feedback = (await palette.getByRole("status").innerText()).trim();
     const inputValue = await input.inputValue();
+    const urlTeam = await page.evaluate(() => new URLSearchParams(location.search).get("team"));
     const drafts = await page.evaluate(() => Object.fromEntries(Object.entries(localStorage).filter(([k]) => k.startsWith("vs.draft:"))));
     assert.deepEqual(sends, [], "cockpit guard never sends");
 
@@ -103,7 +106,7 @@ async function runCockpitGuard(t, { teams, agents, initialTeam, bindQuery, bindO
       openedChat = { targetId, value: await box.inputValue() };
     }
 
-    await check({ feedback, inputValue, drafts, openedChat });
+    await check({ feedback, inputValue, urlTeam, drafts, openedChat });
   });
 }
 
@@ -203,5 +206,50 @@ test("no resolvable chat keeps the ask in the box and stages nothing", (t) =>
     assert.equal(feedback, "No Garden Worker chat to draft in here. Nothing was sent.");
     assert.equal(inputValue, "nobody home");
     assert.deepEqual(drafts, {});
+  })
+);
+
+test("idea-3582: cross-project bound worker switches URL to that project's chat", (t) =>
+  runCockpitGuard(t, {
+    teams: [TEAM_HUB, TEAM_GARDEN],
+    agents: [
+      mkAgent("rn-hub-ovl", "Hub Overlord", "vibesquad", "vibesquad", "lead"),
+      mkAgent("rn-garden-ovl", "Garden Overlord", "garden", "garden", "lead"),
+      mkAgent("rn-garden-worker", "Garden Worker", "garden", "beds", "worker"),
+    ],
+    initialTeam: "vibesquad",
+    bindQuery: "Garden Worker",
+    bindOption: /^agent Garden Worker/,
+    ask: "check garden from hub",
+  }, ({ feedback, inputValue, urlTeam, drafts }) => {
+    assert.equal(drafts["vs.draft:rn-garden-ovl:draft"], "[agent: Garden Worker] check garden from hub");
+    assert.equal(drafts["vs.draft:rn-hub-ovl:draft"], undefined);
+    assert.equal(urlTeam, "garden", "switches to the project whose One Chat received the draft");
+    assert.equal(feedback, "Added to the Overlord chat draft. Nothing was sent.");
+    assert.equal(inputValue, "");
+  })
+);
+
+test("idea-3582: bound worker in _unassigned drafts to hub Overlord and switches to hub project", (t) =>
+  runCockpitGuard(t, {
+    teams: [TEAM_HUB, TEAM_GARDEN],
+    agents: [
+      mkAgent("rn-hub-ovl", "Hub Overlord", "vibesquad", "vibesquad", "lead"),
+      mkAgent("rn-garden-ovl", "Garden Overlord", "garden", "garden", "lead"),
+      { id: "rn-loose-worker", title: "Loose Worker", status: "idle", provider: "codex", cwd: "/workspace/loose", labels: { team: "_unassigned", role: "worker" } },
+    ],
+    initialTeam: "garden",
+    bindQuery: "Loose Worker",
+    bindOption: /^agent Loose Worker/,
+    ask: "where should this go",
+    allowUnassigned: true,
+    expectOpenTeam: "vibesquad",
+  }, ({ feedback, inputValue, urlTeam, drafts, openedChat }) => {
+    assert.deepEqual(openedChat, { targetId: "rn-hub-ovl", value: "[agent: Loose Worker] where should this go" });
+    assert.equal(drafts["vs.draft:rn-hub-ovl:draft"], "[agent: Loose Worker] where should this go");
+    assert.equal(drafts["vs.draft:rn-garden-ovl:draft"], undefined);
+    assert.equal(urlTeam, "vibesquad", "must switch to hub Overlord's project, never _unassigned");
+    assert.equal(feedback, "Added to the hub Overlord chat draft. Nothing was sent.");
+    assert.equal(inputValue, "");
   })
 );
