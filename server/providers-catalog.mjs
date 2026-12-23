@@ -3294,7 +3294,7 @@ function hasCompleteLoc(unit) {
 }
 
 /** Counterfactual savings vs a solo monolithic Opus workflow. Baselines are commented inline. */
-function buildSavings(merged, totals, lanes, agents, rows, { dated, unknownMergeDate }) {
+function buildSavings(merged, totals, lanes, agents, rows, { dated, unknownMergeDate, coverage = null }) {
   const inputTokens = totals.inputTokens ?? 0;
   const outputTokens = totals.outputTokens ?? 0;
   // (a) Role-tier routing savings (usa-31): price non-Opus tokens at Opus 5.5 tier rates and compare against actual spend.
@@ -3354,9 +3354,13 @@ function buildSavings(merged, totals, lanes, agents, rows, { dated, unknownMerge
   const mergedUnits = merged.length;
   // Keep the historical best-effort calculation for undated requests. A partial LOC sum
   // is still useful for display, but cannot support a dated cost per 100 LOC.
-  const incompleteLoc = dated && !merged.every(hasCompleteLoc);
+  // usa-119: a known unit coverage gap in the window suppresses both unit and LOC ratios.
+  const unitCoverageGap = Boolean(coverage?.hasUnitGap);
+  const unitGapDays = unitCoverageGap ? (coverage.gapDays ?? []).filter((g) => g.reasons.includes("stale-day-count") || g.reasons.includes("day-units-incomplete")).map((g) => g.day) : [];
+  const incompleteLoc = dated && (!merged.every(hasCompleteLoc) || Boolean(coverage?.hasLocGap));
   let ratioNote;
   if (unknownMergeDate) ratioNote = "Both ratios are unavailable because some merge dates are unknown. LOC counts only known merges in the window.";
+  else if (unitCoverageGap) ratioNote = `Both ratios are unavailable because ledger unit coverage is incomplete on ${unitGapDays.join(", ")}.`;
   else if (dated && !mergedUnits) ratioNote = "Both ratios are unavailable because no units merged in the window.";
   else if (incompleteLoc) ratioNote = "Cost per 100 LOC is unavailable because LOC data is incomplete. The LOC total includes only recorded changes.";
   else if (dated && !totalLocChanged) ratioNote = "Cost per 100 LOC is unavailable because the merged units changed zero lines.";
@@ -3374,8 +3378,9 @@ function buildSavings(merged, totals, lanes, agents, rows, { dated, unknownMerge
     activeAgentWorkMs: Math.round(activeAgentWorkMs),
     wallClockActiveSpanMs: Math.round(wallClockActiveSpanMs),
     totalLocChanged,
-    costPer100Loc: !unknownMergeDate && !incompleteLoc && totalLocChanged > 0 ? (actualCostUsd / totalLocChanged) * 100 : null,
-    costPerMergedUnit: !unknownMergeDate && mergedUnits > 0 ? actualCostUsd / mergedUnits : null,
+    costPer100Loc: !unknownMergeDate && !unitCoverageGap && !incompleteLoc && totalLocChanged > 0 ? (actualCostUsd / totalLocChanged) * 100 : null,
+    costPerMergedUnit: !unknownMergeDate && !unitCoverageGap && mergedUnits > 0 ? actualCostUsd / mergedUnits : null,
+    ...(unitCoverageGap && { coverageGap: true }),
     ...(ratioNote && { ratioNote }),
   };
 }
@@ -3445,16 +3450,29 @@ export function buildBurstCohorts(merged) {
   };
 }
 
-/** Last ≤10 merged units (recent) vs the preceding ≤10 (prior); delta = recent - prior per metric. */
-function buildCohorts(merged) {
+/** Last ≤10 merged units (recent) vs the preceding ≤10 (prior); delta = recent - prior per metric.
+ * usa-119: when a known unit-coverage gap overlaps either cohort's UTC date span, hold the comparison deltas. */
+function buildCohorts(merged, coverage = null) {
   const sorted = [...merged].sort((a, b) => (a.mergedAtMs ?? 0) - (b.mergedAtMs ?? 0));
-  const recent = cohortOf(sorted.slice(-10));
-  const prior = cohortOf(sorted.slice(-20, -10));
+  const recentUnits = sorted.slice(-10);
+  const priorUnits = sorted.slice(-20, -10);
+  const recent = cohortOf(recentUnits);
+  const prior = cohortOf(priorUnits);
+  const unitGapDays = coverage?.hasUnitGap
+    ? (coverage.gapDays ?? []).filter((g) => g.reasons.includes("stale-day-count") || g.reasons.includes("day-units-incomplete")).map((g) => g.day)
+    : [];
+  const spanDays = (us) => {
+    const ds = us.map((u) => (u.mergedAtMs != null ? dayOf(u.mergedAtMs) : typeof u.mergedAt === "string" && /^\d{4}-\d{2}-\d{2}/.test(u.mergedAt) ? u.mergedAt.slice(0, 10) : null)).filter(Boolean).sort();
+    return ds.length ? [ds[0], ds[ds.length - 1]] : null;
+  };
+  const spans = [spanDays(priorUnits), spanDays(recentUnits)].filter(Boolean);
+  const overlappingGapDays = unitGapDays.filter((d) => (!spans.length ? true : spans.some(([lo, hi]) => d >= lo && d <= hi)));
+  const comparisonHeld = overlappingGapDays.length > 0;
   const delta = {};
   for (const k of ["firstTryPassRate", "avgReviewRounds", "costPerUnit", "tokensPerUnit", "avgUnitCycleMs", "fixAfterMergeRate"]) {
-    delta[k] = recent[k] === null || prior[k] === null ? null : round2(recent[k] - prior[k]);
+    delta[k] = comparisonHeld || recent[k] === null || prior[k] === null ? null : round2(recent[k] - prior[k]);
   }
-  return { recent, prior, delta };
+  return { recent, prior, delta, ...(comparisonHeld && { comparisonHeld: true, gapDays: overlappingGapDays }) };
 }
 
 /**
@@ -3604,26 +3622,87 @@ export function syncUsageLedger(home, snapshot, now = Date.now, { excluded = nul
   const keys = new Set(existing.map((r) => `${r.kind}\u0000${r.sha ?? r.unit ?? r.day ?? ""}`));
   const costless = new Set(existing.filter((r) => r.kind === "unit" && r.sha && ledgerCostMissing(r)).map((r) => r.sha));
   const unitBySha = new Map(existing.filter((r) => r.kind === "unit" && r.sha).map((r) => [r.sha, r]));
+  const dayByDate = new Map(existing.filter((r) => r.kind === "day" && typeof r.day === "string").map((r) => [r.day, r]));
+  const effectiveUnits = new Map(unitBySha);
   const lines = [];
   if (excluded?.size) {
     for (const r of unitBySha.values()) {
       const why = excluded.get(r.sha);
-      if (why && r.excluded !== why) lines.push(JSON.stringify({ ...r, excluded: why }) + "\n");
+      if (why && r.excluded !== why) {
+        const updated = { ...r, excluded: why };
+        lines.push(JSON.stringify(updated) + "\n");
+        effectiveUnits.set(r.sha, updated);
+      }
     }
   }
+  const dayRecs = [];
   for (const rec of snapshot) {
-    if (rec.kind === "day" && typeof rec.day === "string" && rec.day >= todayUtc) continue; // in-progress day: skip until it completes
+    if (rec.kind === "day") { dayRecs.push(rec); continue; }
     const key = `${rec.kind}\u0000${rec.sha ?? rec.unit ?? rec.day ?? ""}`;
     if (keys.has(key)) {
-      if (rec.kind === "unit" && costless.has(rec.sha) && !ledgerCostMissing(rec)) { costless.delete(rec.sha); lines.push(JSON.stringify(rec) + "\n"); }
-      else if (rec.kind === "unit" && rec.unit && unitBySha.get(rec.sha)?.unit == null) {
+      if (rec.kind === "unit" && costless.has(rec.sha) && !ledgerCostMissing(rec)) {
+        costless.delete(rec.sha);
+        lines.push(JSON.stringify(rec) + "\n");
+        effectiveUnits.set(rec.sha, rec);
+      } else if (rec.kind === "unit" && rec.unit && unitBySha.get(rec.sha)?.unit == null) {
         const old = unitBySha.get(rec.sha);
-        lines.push(JSON.stringify(ledgerCostMissing(old) ? rec : { ...old, unit: rec.unit }) + "\n"); // a costed row keeps its numbers
+        const updated = ledgerCostMissing(old) ? rec : { ...old, unit: rec.unit }; // a costed row keeps its numbers
+        lines.push(JSON.stringify(updated) + "\n");
+        effectiveUnits.set(rec.sha, updated);
       }
       continue;
     }
     keys.add(key);
     lines.push(JSON.stringify(rec) + "\n");
+    if (rec.kind === "unit" && rec.sha) effectiveUnits.set(rec.sha, rec);
+  }
+  // usa-119 (idea-2621): aggregate verified non-excluded unit contributions per UTC day from the effective unit set.
+  const effByDay = new Map();
+  for (const u of effectiveUnits.values()) {
+    if (u.excluded || typeof u.ts !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(u.ts)) continue;
+    const day = u.ts.slice(0, 10);
+    const s = getOrSet(effByDay, day, () => ({ units: 0, loc: 0, locIncompleteUnits: 0 }));
+    s.units += 1;
+    s.loc += (Number.isFinite(u.locAdded) && u.locAdded > 0 ? u.locAdded : 0) + (Number.isFinite(u.locDeleted) && u.locDeleted > 0 ? u.locDeleted : 0);
+    if (!hasCompleteLoc(u)) s.locIncompleteUnits += 1;
+  }
+  const withDayCoverage = (base, unitsMerged, locChanged, locIncompleteUnits) => {
+    const out = { ...base, unitsMerged, locChanged };
+    if (locIncompleteUnits > 0) {
+      out.locIncomplete = true;
+      out.locIncompleteUnits = locIncompleteUnits;
+    } else {
+      delete out.locIncomplete;
+      delete out.locIncompleteUnits;
+    }
+    return out;
+  };
+  for (const rec of dayRecs) {
+    if (typeof rec.day === "string" && rec.day >= todayUtc) continue; // in-progress day: skip until it completes
+    const key = `day\u0000${rec.day ?? ""}`;
+    if (keys.has(key)) continue;
+    keys.add(key);
+    const eff = typeof rec.day === "string" ? effByDay.get(rec.day) : null;
+    const recUnits = Number.isFinite(rec.unitsMerged) ? rec.unitsMerged : 0;
+    const recLoc = Number.isFinite(rec.locChanged) ? rec.locChanged : 0;
+    const written = eff && (eff.units > recUnits || (eff.units === recUnits && eff.loc > recLoc))
+      ? withDayCoverage(rec, Math.max(recUnits, eff.units), Math.max(recLoc, eff.loc), eff.locIncompleteUnits)
+      : rec;
+    lines.push(JSON.stringify(written) + "\n");
+    if (typeof written.day === "string") dayByDate.set(written.day, written);
+  }
+  // Tier A append-only day-row repair: only completed UTC dates (day < todayUtc) with verified missing unit/LOC contributions.
+  // Preserves day cost, tokens, attribution and every other existing field byte-identical; monotonic (never decreases totals).
+  for (const day of [...dayByDate.keys()].sort()) {
+    if (day >= todayUtc) continue;
+    const oldDay = dayByDate.get(day);
+    const eff = effByDay.get(day);
+    if (!oldDay || !eff) continue;
+    const oldUnits = Number.isFinite(oldDay.unitsMerged) ? oldDay.unitsMerged : 0;
+    const oldLoc = Number.isFinite(oldDay.locChanged) ? oldDay.locChanged : 0;
+    if (!(eff.units > oldUnits || (eff.units === oldUnits && eff.loc > oldLoc))) continue;
+    const repaired = withDayCoverage(oldDay, Math.max(oldUnits, eff.units), Math.max(oldLoc, eff.loc), eff.locIncompleteUnits);
+    lines.push(JSON.stringify(repaired) + "\n");
   }
   if (!lines.length) return 0;
   try {
@@ -3631,6 +3710,67 @@ export function syncUsageLedger(home, snapshot, now = Date.now, { excluded = nul
     appendFileSync(usageLedgerPath(dir), lines.join(""));
   } catch { /* best-effort: a failed append must not lose usage */ }
   return lines.length;
+}
+
+/** usa-119 (idea-2621): assess ledger day/unit coverage over an optional inclusive UTC [since, until] window.
+ * Distinguishes confirmed zero (0 archived, 0 effective, no gap flag) from incomplete coverage (stale archived day count,
+ * explicit day-level coverageGap/unitsIncomplete, or incomplete LOC on one or more units). */
+export function assessLedgerCoverage(ledger = [], { since = null, until = null, merged = null } = {}) {
+  const inRange = (day) => typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day) && (!since || day >= since) && (!until || day <= until);
+  const unitBySha = new Map();
+  const dayByDate = new Map();
+  for (const r of ledger ?? []) {
+    if (r?.kind === "unit" && r.sha) {
+      if (r.excluded) unitBySha.delete(r.sha);
+      else unitBySha.set(r.sha, r);
+    } else if (r?.kind === "day" && typeof r.day === "string") {
+      dayByDate.set(r.day, r);
+    }
+  }
+  for (const u of merged ?? []) {
+    if (!u?.sha || u.excluded || unitBySha.has(u.sha)) continue;
+    const ts = u.ts ?? u.mergedAt ?? null;
+    unitBySha.set(u.sha, { ...u, ts });
+  }
+  const unitByDay = new Map();
+  for (const u of unitBySha.values()) {
+    const ts = u.ts ?? u.mergedAt ?? null;
+    if (typeof ts !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(ts)) continue;
+    const day = ts.slice(0, 10);
+    if (!inRange(day)) continue;
+    const s = getOrSet(unitByDay, day, () => ({ units: 0, locIncompleteUnits: 0 }));
+    s.units += 1;
+    if (!hasCompleteLoc(u)) s.locIncompleteUnits += 1;
+  }
+  const candidateDays = new Set();
+  for (const day of dayByDate.keys()) if (inRange(day)) candidateDays.add(day);
+  for (const [day, s] of unitByDay.entries()) if (s.locIncompleteUnits > 0) candidateDays.add(day);
+  const gapDays = [];
+  for (const day of [...candidateDays].sort()) {
+    const dayRow = dayByDate.get(day) ?? null;
+    const uStat = unitByDay.get(day) ?? { units: 0, locIncompleteUnits: 0 };
+    const reasons = [];
+    if (dayRow && Number.isFinite(dayRow.unitsMerged) && uStat.units > dayRow.unitsMerged) reasons.push("stale-day-count");
+    if (dayRow && (dayRow.unitsIncomplete || dayRow.coverageGap)) reasons.push("day-units-incomplete");
+    const locInc = Math.max(Number.isFinite(dayRow?.locIncompleteUnits) ? dayRow.locIncompleteUnits : 0, uStat.locIncompleteUnits);
+    if (dayRow?.locIncomplete || locInc > 0) reasons.push("loc-incomplete");
+    if (!reasons.length) continue;
+    gapDays.push({
+      day,
+      status: "incomplete",
+      reasons,
+      archivedUnits: Number.isFinite(dayRow?.unitsMerged) ? dayRow.unitsMerged : null,
+      effectiveUnits: uStat.units,
+      locIncompleteUnits: locInc,
+    });
+  }
+  const hasUnitGap = gapDays.some((g) => g.reasons.includes("stale-day-count") || g.reasons.includes("day-units-incomplete"));
+  const hasLocGap = gapDays.some((g) => g.reasons.includes("loc-incomplete"));
+  const hasGap = gapDays.length > 0;
+  const note = hasGap
+    ? `Incomplete ledger coverage on ${gapDays.map((g) => `${g.day} (${g.reasons.join(", ")})`).join(", ")}.`
+    : null;
+  return { status: hasGap ? "incomplete" : "complete", hasGap, hasUnitGap, hasLocGap, gapDays, note };
 }
 
 /** usa-129 (idea-2835): team-log handoff / NO-VERDICT index + done restart requests for the unit stage fields. Missing or forbidden home -> logIndex
@@ -3877,11 +4017,13 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
   }
   const unitsByDay = new Map();
   const locByDay = new Map();
+  const locIncompleteByDay = new Map();
   for (const u of merged) {
     const day = u.mergedAt ? u.mergedAt.slice(0, 10) : null;
     if (!day) continue;
     unitsByDay.set(day, (unitsByDay.get(day) ?? 0) + 1);
     locByDay.set(day, (locByDay.get(day) ?? 0) + (u.locAdded ?? 0) + (u.locDeleted ?? 0));
+    if (!hasCompleteLoc(u)) locIncompleteByDay.set(day, (locIncompleteByDay.get(day) ?? 0) + 1);
   }
   const days = [...byDay.values()].map((g) => ({
     kind: "day",
@@ -3896,6 +4038,7 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
     turns: g.turns,
     unitsMerged: unitsByDay.get(g.day) ?? 0,
     locChanged: locByDay.get(g.day) ?? 0,
+    ...(locIncompleteByDay.get(g.day) ? { locIncomplete: true, locIncompleteUnits: locIncompleteByDay.get(g.day) } : {}),
     byProvider: g.byProvider,
     byPool: g.byPool,
     costByFamily: g.costByFamily,
@@ -5888,8 +6031,17 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   for (const list of providerFamiliesByProvider.values()) {
     list.sort((a, b) => b.units - a.units || b.costUsd - a.costUsd || b.runs - a.runs || a.family.localeCompare(b.family));
   }
-  const savings = buildSavings(windowUnits, totalsFinal, lanes, agents, rows, { dated, unknownMergeDate });
-  const cohorts = buildCohorts(merged);
+  const ledgerCoverage = assessLedgerCoverage(ledger, { since, until, merged: windowUnits });
+  const gapByDay = new Map(ledgerCoverage.gapDays.map((g) => [g.day, g]));
+  for (const d of byDayFinal) {
+    const gap = gapByDay.get(d.day);
+    if (!gap) continue;
+    d.coverageGap = true;
+    d.coverageReasons = gap.reasons;
+    if (gap.reasons.includes("loc-incomplete")) d.locIncomplete = true;
+  }
+  const savings = buildSavings(windowUnits, totalsFinal, lanes, agents, rows, { dated, unknownMergeDate, coverage: ledgerCoverage });
+  const cohorts = buildCohorts(merged, ledgerCoverage);
   const burstCohorts = buildBurstCohorts(merged);
   const floor = buildFloor(merged, agents, totalsFinal);
   const compactEvents = readCompactStepEvents(home, { squad, laneTeams });
@@ -5955,6 +6107,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     laneRole: lrRows,
     coordination: split(lrRows),
     merged: { units: merged, perLane },
+    ledgerCoverage,
     attributionCoverage,
     acceptedUnitAccounting: (({ units: unitRows, ...rest }) => ({ ...rest, unitRows }))(acceptedUnitAccounting), // usa-128 E1
     loops: { threshold: LOOP_TURN_THRESHOLD, flagged: loops.sort((a, b) => b.turns - a.turns) },
@@ -6141,6 +6294,15 @@ export function usageToMarkdown(u) {
   lines.push(`- API-equivalent cost: $${round2(t.costUsd ?? 0)}`);
   lines.push(`- tokens: ${t.inputTokens ?? 0} in / ${t.outputTokens ?? 0} out`);
   if (u[EXPORT_SCOPE]) lines.push("", TOTALS_NOTE, HISTORICAL_EXPORT_NOTE);
+  if (u.ledgerCoverage?.hasGap) {
+    lines.push("", "## Coverage gaps");
+    lines.push(`- ${u.ledgerCoverage.note}`);
+    for (const g of u.ledgerCoverage.gapDays) {
+      const counts = g.archivedUnits === null ? `effective ${g.effectiveUnits}` : `archived ${g.archivedUnits} / effective ${g.effectiveUnits}`;
+      const locNote = g.locIncompleteUnits ? `, incomplete LOC ${g.locIncompleteUnits}` : "";
+      lines.push(`- ${g.day}: ${g.reasons.join(", ")} (${counts}${locNote})`);
+    }
+  }
   if (u.actualCostByPool) {
     lines.push("", `## Actual paid by pool${globalScope} — weekly subscription share + metered API`);
     if (weekStartDay && weekEndDay) lines.push(`- week: ${exportRange(weekStartDay, weekEndDay)}`);
@@ -6195,6 +6357,7 @@ export function usageToMarkdown(u) {
   if (c?.recent?.units) {
     lines.push("");
     lines.push("## Cohort trend (last vs prior)");
+    if (c.comparisonHeld) lines.push(`- comparison held: incomplete unit coverage on ${(c.gapDays ?? []).join(", ")}`);
     lines.push(`- first-try PASS: ${c.recent.firstTryPassRate ?? "-"} vs ${c.prior?.firstTryPassRate ?? "-"} (Δ${c.delta?.firstTryPassRate ?? "-"})`);
     lines.push(`- rev rounds/unit: ${c.recent.avgReviewRounds} vs ${c.prior?.avgReviewRounds ?? "-"} (Δ${c.delta?.avgReviewRounds ?? "-"})`);
     lines.push(`- cost/unit: $${c.recent.costPerUnit} vs $${c.prior?.costPerUnit ?? "-"} (Δ${c.delta?.costPerUnit ?? "-"})`);
