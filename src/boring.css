@@ -2669,6 +2669,13 @@ html[data-vibe="boring"] .boring-decision-offscreen-actions {
   gap: 6px;
   flex-shrink: 0;
 }
+html[data-vibe="boring"] .boring-decision-offscreen-row .boring-decision-ask {
+  overflow-wrap: anywhere;
+}
+html[data-vibe="boring"] .boring-decision-offscreen-row[data-row-type="held"] .boring-decision-offscreen-actions {
+  max-width: 65%;
+  min-width: 0;
+}
 
 /* Sticky Send bar */
 html[data-vibe="boring"] .boring-decision-bar {

@@ -120,8 +120,6 @@ html[data-vibe="boring"] .boring-decision-offscreen-actions .shell-v2-hold-error
   overflow-wrap: anywhere;
 }
 html[data-vibe="boring"] .boring-decision-offscreen-actions .shell-v2-lift > span { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
-html[data-vibe="boring"] .boring-decision-offscreen-row[data-row-type="held"] .boring-decision-ask { overflow-wrap: anywhere; }
-html[data-vibe="boring"] .boring-decision-offscreen-row[data-row-type="held"] .boring-decision-offscreen-actions { max-width: 65%; min-width: 0; }
 @media (max-width: 720px) {
   html[data-vibe="boring"] .boring-decision-offscreen-row[data-row-type="held"]:has(.shell-v2-lift, .shell-v2-hold-error) {
     flex-wrap: wrap;

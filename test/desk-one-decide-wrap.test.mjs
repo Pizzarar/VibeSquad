@@ -19,6 +19,10 @@ const LONG_PATH = `/workspace/projects/vibesquad/worktrees/${"unbroken_nested_di
 assert.ok(!/\s/.test(LONG_PATH), "LONG_PATH must contain no whitespace");
 assert.ok(LONG_PATH.length > 280, "LONG_PATH must be long enough to force wrapping at 1440px");
 
+const BLOCKED_TITLE_300 = `${"B".repeat(295)}-ENDX`;
+assert.equal(BLOCKED_TITLE_300.length, 300, "BLOCKED_TITLE_300 must be exactly 300 characters");
+assert.ok(!/\s/.test(BLOCKED_TITLE_300), "BLOCKED_TITLE_300 must contain no whitespace");
+
 const REGISTRY = {
   folders: [],
   teams: [
@@ -193,6 +197,7 @@ for (const [width, height] of [[1440, 900], [390, 844]]) {
       heldWork("held-path", "Held long-path task", LONG_PATH),
       blockedWork("blk-600", "Blocked 600-char task", REASON_600),
       blockedWork("blk-path", "Blocked long-path task", LONG_PATH),
+      blockedWork("blk-title-300", BLOCKED_TITLE_300, ""),
     ];
 
     await openFixture(t, { width, height, agents, work }, async (page) => {
@@ -225,6 +230,7 @@ for (const [width, height] of [[1440, 900], [390, 844]]) {
       await tryCheck(page.getByTestId("decide-held-held:held-path"), ".boring-decision-decides", LONG_PATH, "held-path", { isOffscreen: true });
       await tryCheck(page.getByTestId("decide-blocked-blocked:blk-600"), ".boring-decision-decides", REASON_600, "blocked-600", { isOffscreen: true });
       await tryCheck(page.getByTestId("decide-blocked-blocked:blk-path"), ".boring-decision-decides", LONG_PATH, "blocked-path", { isOffscreen: true });
+      await tryCheck(page.getByTestId("decide-blocked-blocked:blk-title-300"), ".boring-decision-ask", BLOCKED_TITLE_300, "blocked-title-300", { isOffscreen: true });
 
       assert.equal(errors.length, 0, `Wrapping failures:\n- ${errors.join("\n- ")}`);
     });
