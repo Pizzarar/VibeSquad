@@ -477,7 +477,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
     await status("Good").click();
     await card("Frame").click();
     await page.getByRole("button", { name: "1 needs you", exact: true }).click();
-    await page.waitForURL(url => !url.searchParams.has("dr") && url.searchParams.get("agent") === agents[2].id);
+    await page.waitForURL(url => !url.searchParams.has("dr") && url.searchParams.get("view") === "decisions");
     await tab.click();
     await grid.waitFor();
     assert.equal(await grid.getAttribute("data-size"), "L");

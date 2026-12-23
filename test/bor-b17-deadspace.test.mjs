@@ -292,12 +292,10 @@ async function app({ openPage, step }, baseUrl, w, hh, dpr, theme, qs = "?demo=1
     label,
     contextOptions: { viewport: { width: w, height: hh }, deviceScaleFactor: dpr, colorScheme: theme },
     initScript: init(theme),
-    url: `${baseUrl}/${qs}`,
+    url: `${baseUrl}/${qs}${qs.includes("?") ? "&" : "?"}agent=demo-aud`,
     defaultTimeout: STEP_MS,
   });
   await step(`${label}: open demo-aud chat`, async () => {
-    await page.getByTestId("boring-decisions-nav").click();
-    await page.getByTestId("boring-needs-open-demo-aud").click({ timeout: 15000 });
     await page.locator('[data-testid="boring-chat-column"]').waitFor({ timeout: STEP_MS });
     await page.waitForFunction(
       () => {

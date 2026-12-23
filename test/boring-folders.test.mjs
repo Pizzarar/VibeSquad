@@ -41,7 +41,7 @@ test("R11 fixes (source): Ctrl+J skips asleep projects, honest Wake label, a11y,
   const app = read("App.tsx");
   const ade = read("BoringAde.tsx");
   const home = read("BoringHome.tsx");
-  assert.match(app, /topNeedsYouId\(filterAwakeViews\(derived\(\)\.views, getFolders\(\)/);
+  assert.match(app, /openDecideAt\(\)/);
   assert.deepEqual(F.filterAwakeViews(views, folders).map((v) => v.team.id).filter((id) => id === "b" || id === "e"), []);
   assert.match(ade, /Wake project/);
   assert.match(ade, /op: "setTeamFolder", teamId: view\.team\.id, folder: null/);

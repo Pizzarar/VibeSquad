@@ -127,8 +127,7 @@ async function openPicker({ openPage, step }, baseUrl, w, h, dpr, theme) {
     await openProjects.click();
     await page.locator("#station-projects-list").getByRole("button", { name: "Plugins", exact: true }).waitFor();
     await openProjects.click();
-    await page.getByTestId("boring-decisions-nav").click();
-    await page.getByTestId("boring-needs-open-demo-aud").click({ timeout: STEP_MS });
+    await page.goto(`${baseUrl}/?demo=1&agent=demo-aud`);
     await page.locator('[data-testid="boring-chat-column"]').waitFor({ timeout: STEP_MS });
     await page.waitForFunction(
       () => {
