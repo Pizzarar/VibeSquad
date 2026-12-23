@@ -10,7 +10,7 @@ import {
   SB_CATEGORY_HELP, signalCard, buildListItems, chainToMermaid, checkLabel, characterViews, groupCharacterViews, countByCategory, entityCard, entityNavTarget, filterItems, fmtSource,
   FINDING_SCOPE_HELP, FINDING_SCOPE_LABEL, effectiveScope, problemCount, scopeCounts, scopeItems, type FindingScope,
   entityKey, indexEntities, auditCounts, buildTextChanges, canMarkChangesSeen, type SbChanges, interpretLoad, interpretRefresh, questChains, shortSha, toggleCategory, cleanTodo,
-  lineSpeaker, lineSpeakerKey,
+  speakerKeyOf,
   EMPTY_SB_SEL, initialSbNav, isSameSbNav, nextSbNav, readSbNav, sbCloseSteps, sheetBackLabel, type SbNavState, type SbQuestMode, type SbTab,
   type EntityIndex, type LoadState, type SbCategory, type SbEntity, type SbFinding, type SbSnapshot, type ListItem,
 } from "./storybookLogic";
@@ -34,8 +34,6 @@ import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardIt
 import { TEAMS, subscribeTeams, teamsSettledNow, useTeams } from "./teams";
 import { StudioWorkspace } from "./storybook/StudioWorkspace";
 import { storybookProjectFromSearch, storybookUrlWithProject } from "./storybook/studioGraphModel";
-import { SKIN_EVENT, SKIN_VALUE, readSkin } from "./shellV2Logic";
-import { prefillOverlordChat } from "./prefillOverlordChat";
 import "./storybook.css";
 
 // ── open/close store (module-level, like openOverlay) ───────────────────────────
@@ -618,24 +616,48 @@ export function StorybookView(props: StorybookViewProps) {
 }
 
 // ── final-mock skin (PLAN_FINAL_MOCK_1222.md, Block B10) ────────────────────────
+// Avoid static imports of shellV2Logic / prefillOverlordChat so test/storybook-view-logic.test.mjs
+// (which stubs StorybookView.tsx imports directly) continues to load cleanly.
+const MOCK_SKIN_KEY = "vs.skin";
+const MOCK_SKIN_VALUE = "final-mock";
+const MOCK_SKIN_EVENT = "vs:skin-changed";
+function readMockSkin(): boolean {
+  try {
+    if (typeof document !== "undefined" && document.documentElement.dataset.skin === MOCK_SKIN_VALUE) return true;
+    return typeof localStorage !== "undefined" && localStorage.getItem(MOCK_SKIN_KEY) === MOCK_SKIN_VALUE;
+  } catch { return false; }
+}
 function useFinalMockState(): { finalMock: boolean; lightTheme: boolean } {
-  const readMock = () => (typeof document !== "undefined" && document.documentElement.dataset.skin === SKIN_VALUE) || readSkin();
   const readLight = () => typeof document !== "undefined" && document.documentElement.dataset.theme === "light";
-  const [state, setState] = useState(() => ({ finalMock: readMock(), lightTheme: readLight() }));
+  const [state, setState] = useState(() => ({ finalMock: readMockSkin(), lightTheme: readLight() }));
   useEffect(() => {
-    const sync = () => setState({ finalMock: readMock(), lightTheme: readLight() });
+    const sync = () => setState({ finalMock: readMockSkin(), lightTheme: readLight() });
     sync();
-    window.addEventListener(SKIN_EVENT, sync);
+    window.addEventListener(MOCK_SKIN_EVENT, sync);
     window.addEventListener("storage", sync);
     const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(sync) : null;
     mo?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin", "data-theme"] });
     return () => {
-      window.removeEventListener(SKIN_EVENT, sync);
+      window.removeEventListener(MOCK_SKIN_EVENT, sync);
       window.removeEventListener("storage", sync);
       mo?.disconnect();
     };
   }, []);
   return state;
+}
+
+function storyLineSpeaker(e: SbEntity, idx: EntityIndex): string {
+  const link = e.links.find((l) => l.rel === "spoken_by");
+  if (link) {
+    const target = idx.get(link.kind, link.id);
+    if (target?.display) return cleanTodo(target.display);
+    return link.id;
+  }
+  return typeof e.data?.speaker === "string" && e.data.speaker.trim() ? e.data.speaker.trim() : "Speaker";
+}
+
+function storyLineSpeakerKey(e: SbEntity): string {
+  return speakerKeyOf(e) ?? normalizeSpeakerKey(String(e.data?.speaker ?? "speaker"));
 }
 
 const CAST_MASCOT_ROLES = ["coordinator", "implementer", "reviewer", "art-spatial", "side-chores", "ui-designer"] as const;
@@ -728,10 +750,10 @@ export type StoryMapData = {
   endingCount: number;
 };
 
-const SM_NODE_W = 130;
+const SM_NODE_W = 156;
 const SM_NODE_H = 48;
-const SM_COL_STEP = 170;
-const SM_COL_PAD = 10;
+const SM_COL_STEP = 196;
+const SM_COL_PAD = 12;
 
 function layoutNodes(nodes: StoryMapNode[]): { width: number; height: number } {
   const byCol = new Map<number, StoryMapNode[]>();
@@ -746,7 +768,7 @@ function layoutNodes(nodes: StoryMapNode[]): { width: number; height: number } {
   let maxRows = 1;
   for (const list of byCol.values()) maxRows = Math.max(maxRows, list.length);
   const height = maxRows <= 3 ? 250 : Math.max(250, 12 + maxRows * 58 + 12);
-  const width = cols <= 6 ? 1000 : cols * SM_COL_STEP + SM_COL_PAD * 2;
+  const width = SM_COL_PAD * 2 + (cols - 1) * SM_COL_STEP + SM_NODE_W;
   for (const [col, list] of byCol.entries()) {
     list.forEach((node, row) => {
       node.row = row;
@@ -919,8 +941,8 @@ export function buildStoryMap(
       if (lines.length === 0) {
         for (const e of idx.byKind("line")) {
           if (e.links.some(lk => lk.kind === "scene" && lk.id === s.id)) {
-            const who = lineSpeaker(e);
-            const key = addCast(who, lineSpeakerKey(e));
+            const who = storyLineSpeaker(e, idx);
+            const key = addCast(who, storyLineSpeakerKey(e));
             lines.push({
               id: e.id,
               speaker: who,
@@ -1122,8 +1144,8 @@ export function buildStoryMap(
       const pushLineEntity = (e: SbEntity) => {
         if (seenLineIds.has(e.id)) return;
         seenLineIds.add(e.id);
-        const who = lineSpeaker(e);
-        const sk = addCast(who, lineSpeakerKey(e));
+        const who = storyLineSpeaker(e, idx);
+        const sk = addCast(who, storyLineSpeakerKey(e));
         speakers.add(sk);
         stepLines.push({
           id: e.id,
@@ -1392,8 +1414,9 @@ function FinalMockStorybookMap({
           <svg
             aria-hidden="true"
             className="sb-mock-edges"
+            width={map.width}
+            height={map.height}
             viewBox={`0 0 ${map.width} ${map.height}`}
-            preserveAspectRatio="none"
           >
             {map.edges.map(edge => {
               const from = nodeById.get(edge.from);
@@ -1873,8 +1896,11 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       return;
     }
     const validIds = new Set(storyMap.nodes.map(n => n.id));
-    setPlayPath(prev => (prev.length > 0 && prev.every(id => validIds.has(id)) ? prev : [storyMap.startId!]));
-    setFlagsHistory(prev => (prev.length > 0 ? prev : [[]]));
+    setPlayPath(prev => {
+      if (prev.length > 0 && prev.every(id => validIds.has(id))) return prev;
+      setFlagsHistory([[]]);
+      return [storyMap.startId!];
+    });
     setFollowKey(prev => (prev && storyMap.cast.some(c => c.key === prev) ? prev : null));
   }, [storyMap]);
   const marks = useMarks(projectId, idx); // V6 owner marks
@@ -2013,8 +2039,8 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   useEffect(() => {
     if (!snap || guideCheckedFor.current === projectId) return;
     guideCheckedFor.current = projectId;
-    if (shouldAutoOpenGuide(projectId)) setGuideOpen(true);
-  }, [snap, projectId]);
+    if (!finalMock && shouldAutoOpenGuide(projectId)) setGuideOpen(true);
+  }, [snap, projectId, finalMock]);
   const closeGuide = useCallback(() => {
     setGuideOpen(false);
     setGuideDismissed(projectId);
@@ -2022,6 +2048,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const [guideFlash, setGuideFlash] = useState<{ testId: string; fallback?: string; highlight?: boolean; n: number } | null>(null);
   const onGuideShowMe = useCallback((step: GuideStep) => {
     const t = step.target;
+    if (finalMock) setMockView("tabs");
     if (t.tab === "review") setPreset({ only: t.presetOnly ?? null, n: Date.now() });
     if (t.findingScope) setActiveProblems(new Set());
     pushNav({
@@ -2031,7 +2058,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     }, { skipScroll: Boolean(t.scrollTestId) });
     closeGuide();
     if (t.scrollTestId) setGuideFlash({ testId: t.scrollTestId, fallback: t.fallbackScrollTestId, highlight: t.highlight, n: Date.now() });
-  }, [closeGuide, pushNav]);
+  }, [closeGuide, pushNav, finalMock]);
 
   useEffect(() => {
     if (!guideFlash) return;
@@ -2088,8 +2115,14 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       setMockChatNote("Open Overlord chat to add this draft. Nothing was sent.");
       return;
     }
-    prefillOverlordChat(targetId, text);
-    setMockChatNote("Added to the Overlord chat draft. Nothing was sent.");
+    void import("./prefillOverlordChat")
+      .then((m) => {
+        m.prefillOverlordChat(targetId, text);
+        setMockChatNote("Added to the Overlord chat draft. Nothing was sent.");
+      })
+      .catch(() => {
+        setMockChatNote("Could not open the Overlord chat draft. Nothing was sent.");
+      });
   }, []);
 
   const mockSummaryText = useMemo(() => {
@@ -2101,6 +2134,38 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     parts.push(`${storyMap.breaks.length} break${storyMap.breaks.length === 1 ? "" : "s"}`);
     return parts.join(", ");
   }, [storyMap, snap]);
+
+  const activeTabContent = snap && (
+    <>
+      {snap.warnings.length > 0 && <details className="sb-warn"><summary>{snap.warnings.length} adapter warning{snap.warnings.length === 1 ? "" : "s"}</summary><ul>{snap.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
+      <nav className="sb-tabs" role="tablist" aria-label="Storybook views">
+        {TABS.filter((t) => t.built).map(({ id: t, label }) => (
+          <button key={t} type="button" role="tab" aria-selected={tab === t} className="sb-tab" data-testid={`sb-tab-${t}`} onClick={() => pushNav({ tab: t }, { restoreTabScroll: true })}>
+            {label}{t === "problems" && <span className="sb-count" data-testid="sb-problem-count" title="Broken references and story issues only; text is under Review, writing gaps under Coverage, drift under Other checks">{problems}</span>}
+          </button>
+        ))}
+      </nav>
+      <main className="sb-body">
+        {backLabel && (
+          <div className="sb-sheet-crumb" data-testid="sb-sheet-crumb">
+            <button type="button" className="sb-crumb-btn" data-testid="sb-sheet-back" onClick={goBackFromSheet}>{backLabel}</button>
+          </div>
+        )}
+        {tab === "home" && <StorybookHome snap={snap} items={items} onTab={(t) => pushNav({ tab: t as Tab }, { restoreTabScroll: true })} onFindings={(sc) => { if (sc === "text") { setPreset({ only: "unreviewed", n: Date.now() }); pushNav({ tab: "review" }); } else { setActiveProblems(new Set()); pushNav({ tab: "problems", scope: sc, checks: null }); } }} onSignal={onSignal} changes={changes} onChanges={() => { setPreset({ only: "changed", n: Date.now() }); pushNav({ tab: "review" }); }} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} seenError={seenError} hasReviewSession={marks.state.exists || Boolean(marks.lastCommit)} onContracts={() => { setPreset({ only: "contracts", n: Date.now() }); pushNav({ tab: "review" }); }} renderChip={renderChip} progress={liveProgress} onProgressArea={openProgressArea} onOpenGuide={() => setGuideOpen(true)} suggestions={suggestionsSummary} onFlagged={() => { setPreset({ only: "flagged", n: Date.now() }); pushNav({ tab: "review" }); }} />}
+        {tab === "review" && <StorybookText rows={reviewRows} idx={idx} changes={textChanges} preset={preset} onPresetConsumed={clearTextPreset} focus={textFocus} onFocusConsumed={clearTextFocus} renderChip={renderChip}
+          progress={liveProgress} rowStatusBucket={rowStatusBucket}
+          suggestions={suggestionsSummary} onAdoptSuggestion={adoptSuggestion} onAdoptSuggestionGroup={adoptSuggestionGroup} onDismissSuggestion={dismissSuggestion} onUndoDismissSuggestion={undoDismissSuggestion} adoptDisabled={marks.busy || hasSessionError(marks.error, marks.state)}
+          header={<MarksBar m={marks} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />} mineTest={mineTest} renderActions={(r) => <MarkButtons e={rowEntity(r)} m={marks} />}
+          renderGroupExtra={(g) => <MarkBatch entities={g.rows.map(rowEntity).filter((x): x is SbEntity => Boolean(x))} label={g.label} m={marks} />} />}
+        {tab === "quests" && <QuestsTab snap={snap} idx={idx} card={card} sel={sel.quests} setSel={pick("quests")} onGo={goTo} openLine={openReviewRow} renderChip={renderChip} marks={marks} mode={questMode} setMode={changeQuestMode} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />}
+        {tab === "world" && <Locations idx={idx} findings={snap.findings} sel={sel.world} setSel={pick("world")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
+        {tab === "cast" && <Characters idx={idx} findings={snap.findings} sel={sel.cast} setSel={pick("cast")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
+        {tab === "items" && <StorybookItems idx={idx} findings={snap.findings} sel={sel.items} setSel={pick("items")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
+        {tab === "problems" && <Findings items={items} idx={idx} card={card} active={activeProblems} setActive={setActiveProblems} scope={scope} setScope={(s) => pushNav({ tab: "problems", scope: s, checks: null })} scopes={["problems", "story", "coverage", "other", "toolong", "dev"]} goTo={goTo} checks={checks} clearChecks={() => { const cur = navRef.current; pushNav({ tab: "problems", scope: effectiveScope(cur.scope, null), checks: null }); }} />}
+        {tab === "glossary" && <StorybookGlossary snap={snap} idx={idx} onGo={goTo} onReview={openReviewRow} />}
+      </main>
+    </>
+  );
 
   if (finalMock) {
     const curFlags = flagsHistory[flagsHistory.length - 1] ?? [];
@@ -2146,37 +2211,6 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       setMockView("tabs");
       openReviewRow(e);
     };
-    const activeTabContent = snap && (
-      <>
-        {snap.warnings.length > 0 && <details className="sb-warn"><summary>{snap.warnings.length} adapter warning{snap.warnings.length === 1 ? "" : "s"}</summary><ul>{snap.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
-        <nav className="sb-tabs" role="tablist" aria-label="Storybook views">
-          {TABS.filter((t) => t.built).map(({ id: t, label }) => (
-            <button key={t} type="button" role="tab" aria-selected={tab === t} className="sb-tab" data-testid={`sb-tab-${t}`} onClick={() => pushNav({ tab: t }, { restoreTabScroll: true })}>
-              {label}{t === "problems" && <span className="sb-count" data-testid="sb-problem-count" title="Broken references and story issues only; text is under Review, writing gaps under Coverage, drift under Other checks">{problems}</span>}
-            </button>
-          ))}
-        </nav>
-        <main className="sb-body">
-          {backLabel && (
-            <div className="sb-sheet-crumb" data-testid="sb-sheet-crumb">
-              <button type="button" className="sb-crumb-btn" data-testid="sb-sheet-back" onClick={goBackFromSheet}>{backLabel}</button>
-            </div>
-          )}
-          {tab === "home" && <StorybookHome snap={snap} items={items} onTab={(t) => pushNav({ tab: t as Tab }, { restoreTabScroll: true })} onFindings={(sc) => { if (sc === "text") { setPreset({ only: "unreviewed", n: Date.now() }); pushNav({ tab: "review" }); } else { setActiveProblems(new Set()); pushNav({ tab: "problems", scope: sc, checks: null }); } }} onSignal={onSignal} changes={changes} onChanges={() => { setPreset({ only: "changed", n: Date.now() }); pushNav({ tab: "review" }); }} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} seenError={seenError} hasReviewSession={marks.state.exists || Boolean(marks.lastCommit)} onContracts={() => { setPreset({ only: "contracts", n: Date.now() }); pushNav({ tab: "review" }); }} renderChip={renderChip} progress={liveProgress} onProgressArea={openProgressArea} onOpenGuide={() => setGuideOpen(true)} suggestions={suggestionsSummary} onFlagged={() => { setPreset({ only: "flagged", n: Date.now() }); pushNav({ tab: "review" }); }} />}
-          {tab === "review" && <StorybookText rows={reviewRows} idx={idx} changes={textChanges} preset={preset} onPresetConsumed={clearTextPreset} focus={textFocus} onFocusConsumed={clearTextFocus} renderChip={renderChip}
-            progress={liveProgress} rowStatusBucket={rowStatusBucket}
-            suggestions={suggestionsSummary} onAdoptSuggestion={adoptSuggestion} onAdoptSuggestionGroup={adoptSuggestionGroup} onDismissSuggestion={dismissSuggestion} onUndoDismissSuggestion={undoDismissSuggestion} adoptDisabled={marks.busy || hasSessionError(marks.error, marks.state)}
-            header={<MarksBar m={marks} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />} mineTest={mineTest} renderActions={(r) => <MarkButtons e={rowEntity(r)} m={marks} />}
-            renderGroupExtra={(g) => <MarkBatch entities={g.rows.map(rowEntity).filter((x): x is SbEntity => Boolean(x))} label={g.label} m={marks} />} />}
-          {tab === "quests" && <QuestsTab snap={snap} idx={idx} card={card} sel={sel.quests} setSel={pick("quests")} onGo={goTo} openLine={openReviewRow} renderChip={renderChip} marks={marks} mode={questMode} setMode={changeQuestMode} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />}
-          {tab === "world" && <Locations idx={idx} findings={snap.findings} sel={sel.world} setSel={pick("world")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
-          {tab === "cast" && <Characters idx={idx} findings={snap.findings} sel={sel.cast} setSel={pick("cast")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
-          {tab === "items" && <StorybookItems idx={idx} findings={snap.findings} sel={sel.items} setSel={pick("items")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
-          {tab === "problems" && <Findings items={items} idx={idx} card={card} active={activeProblems} setActive={setActiveProblems} scope={scope} setScope={(s) => pushNav({ tab: "problems", scope: s, checks: null })} scopes={["problems", "story", "coverage", "other", "toolong", "dev"]} goTo={goTo} checks={checks} clearChecks={() => { const cur = navRef.current; pushNav({ tab: "problems", scope: effectiveScope(cur.scope, null), checks: null }); }} />}
-          {tab === "glossary" && <StorybookGlossary snap={snap} idx={idx} onGo={goTo} onReview={openReviewRow} />}
-        </main>
-      </>
-    );
 
     return (
       <section ref={rootRef} className="sb-root sb-mock-win mock-win" data-testid="storybook-view" data-skin-view="final-mock" aria-label={`Storybook: ${name}`}>
@@ -2301,37 +2335,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       {state.kind === "loading" && <p className="sb-empty">Loading Storybook…</p>}
       {state.kind === "none" && <p className="sb-empty" data-testid="sb-none">{NO_STORYBOOK}. Storybook needs a registered adapter for the project’s repo; ask the squad lead to add one.</p>}
       {state.kind === "error" && <p className="sb-empty sb-err" role="alert">Couldn’t load Storybook: {state.message}</p>}
-      {snap && (
-        <>
-          {snap.warnings.length > 0 && <details className="sb-warn"><summary>{snap.warnings.length} adapter warning{snap.warnings.length === 1 ? "" : "s"}</summary><ul>{snap.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
-          <nav className="sb-tabs" role="tablist" aria-label="Storybook views">
-            {TABS.filter((t) => t.built).map(({ id: t, label }) => (
-              <button key={t} type="button" role="tab" aria-selected={tab === t} className="sb-tab" data-testid={`sb-tab-${t}`} onClick={() => pushNav({ tab: t }, { restoreTabScroll: true })}>
-                {label}{t === "problems" && <span className="sb-count" data-testid="sb-problem-count" title="Broken references and story issues only; text is under Review, writing gaps under Coverage, drift under Other checks">{problems}</span>}
-              </button>
-            ))}
-          </nav>
-          <main className="sb-body">
-            {backLabel && (
-              <div className="sb-sheet-crumb" data-testid="sb-sheet-crumb">
-                <button type="button" className="sb-crumb-btn" data-testid="sb-sheet-back" onClick={goBackFromSheet}>{backLabel}</button>
-              </div>
-            )}
-            {tab === "home" && <StorybookHome snap={snap} items={items} onTab={(t) => pushNav({ tab: t as Tab }, { restoreTabScroll: true })} onFindings={(sc) => { if (sc === "text") { setPreset({ only: "unreviewed", n: Date.now() }); pushNav({ tab: "review" }); } else { setActiveProblems(new Set()); pushNav({ tab: "problems", scope: sc, checks: null }); } }} onSignal={onSignal} changes={changes} onChanges={() => { setPreset({ only: "changed", n: Date.now() }); pushNav({ tab: "review" }); }} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} seenError={seenError} hasReviewSession={marks.state.exists || Boolean(marks.lastCommit)} onContracts={() => { setPreset({ only: "contracts", n: Date.now() }); pushNav({ tab: "review" }); }} renderChip={renderChip} progress={liveProgress} onProgressArea={openProgressArea} onOpenGuide={() => setGuideOpen(true)} suggestions={suggestionsSummary} onFlagged={() => { setPreset({ only: "flagged", n: Date.now() }); pushNav({ tab: "review" }); }} />}
-            {tab === "review" && <StorybookText rows={reviewRows} idx={idx} changes={textChanges} preset={preset} onPresetConsumed={clearTextPreset} focus={textFocus} onFocusConsumed={clearTextFocus} renderChip={renderChip}
-              progress={liveProgress} rowStatusBucket={rowStatusBucket}
-              suggestions={suggestionsSummary} onAdoptSuggestion={adoptSuggestion} onAdoptSuggestionGroup={adoptSuggestionGroup} onDismissSuggestion={dismissSuggestion} onUndoDismissSuggestion={undoDismissSuggestion} adoptDisabled={marks.busy || hasSessionError(marks.error, marks.state)}
-              header={<MarksBar m={marks} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />} mineTest={mineTest} renderActions={(r) => <MarkButtons e={rowEntity(r)} m={marks} />}
-              renderGroupExtra={(g) => <MarkBatch entities={g.rows.map(rowEntity).filter((x): x is SbEntity => Boolean(x))} label={g.label} m={marks} />} />}
-            {tab === "quests" && <QuestsTab snap={snap} idx={idx} card={card} sel={sel.quests} setSel={pick("quests")} onGo={goTo} openLine={openReviewRow} renderChip={renderChip} marks={marks} mode={questMode} setMode={changeQuestMode} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />}
-            {tab === "world" && <Locations idx={idx} findings={snap.findings} sel={sel.world} setSel={pick("world")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
-            {tab === "cast" && <Characters idx={idx} findings={snap.findings} sel={sel.cast} setSel={pick("cast")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
-            {tab === "items" && <StorybookItems idx={idx} findings={snap.findings} sel={sel.items} setSel={pick("items")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
-            {tab === "problems" && <Findings items={items} idx={idx} card={card} active={activeProblems} setActive={setActiveProblems} scope={scope} setScope={(s) => pushNav({ tab: "problems", scope: s, checks: null })} scopes={["problems", "story", "coverage", "other", "toolong", "dev"]} goTo={goTo} checks={checks} clearChecks={() => { const cur = navRef.current; pushNav({ tab: "problems", scope: effectiveScope(cur.scope, null), checks: null }); }} />}
-            {tab === "glossary" && <StorybookGlossary snap={snap} idx={idx} onGo={goTo} onReview={openReviewRow} />}
-          </main>
-        </>
-      )}
+      {activeTabContent}
       <StorybookGuide open={guideOpen} onClose={closeGuide} onShowMe={onGuideShowMe} />
       {card.node}
     </div>

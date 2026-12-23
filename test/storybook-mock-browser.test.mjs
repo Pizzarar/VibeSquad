@@ -301,7 +301,7 @@ async function openStorybookPage(t, opts, body) {
   const pageErrors = [];
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
-      url: baseUrl + "/?project=vibesquad&station=storybook",
+      url: baseUrl + "/",
       contextOptions: { viewport: { width, height }, colorScheme: theme, reducedMotion: "reduce" },
       initScript: `
         localStorage.setItem("vs.vibePicked", "1");
@@ -329,6 +329,8 @@ async function openStorybookPage(t, opts, body) {
     page.on("console", m => {
       if (m.type() === "error" && !/favicon|404/i.test(m.text())) consoleErrors.push(m.text());
     });
+    await page.locator('[data-rail-project="vibesquad"]').click();
+    await page.locator("#station-tab-storybook").click();
     await body({ page, consoleErrors, pageErrors });
   });
 }
@@ -356,6 +358,40 @@ test("B10 Storybook final-mock dark 1920x1040: layout, Follow filter, playthroug
     // Check no horizontal overflow on root
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     assert.ok(overflow <= 2, `unexpected horizontal overflow: ${overflow}`);
+
+    // Wait for local fonts before checking/screenshotting so DotGothic16 is painted
+    await page.evaluate(() => document.fonts.ready);
+
+    // Verify SVG edge start/end coordinates align pixel-perfectly with node boxes
+    const edgeMismatch = await page.evaluate(() => {
+      const inner = document.querySelector(".sb-mock-map-inner");
+      const svg = document.querySelector(".sb-mock-edges");
+      if (!inner || !svg) return "missing map-inner or svg";
+      const ir = inner.getBoundingClientRect();
+      const sr = svg.getBoundingClientRect();
+      if (Math.abs(ir.width - sr.width) > 1 || Math.abs(ir.height - sr.height) > 1) {
+        return `svg size ${sr.width}x${sr.height} != inner ${ir.width}x${ir.height}`;
+      }
+      const vb = svg.getAttribute("viewBox")?.split(/\s+/).map(Number) || [];
+      if (vb.length === 4 && (Math.abs(vb[2] - sr.width) > 1 || Math.abs(vb[3] - sr.height) > 1)) {
+        return `svg viewBox ${vb[2]}x${vb[3]} != rendered ${sr.width}x${sr.height}`;
+      }
+      return null;
+    });
+    assert.equal(edgeMismatch, null, `edge alignment error: ${edgeMismatch}`);
+
+    // Verify local DotGothic16 pixel display font is loaded and applied to title
+    const titleFont = await page.evaluate(() => {
+      const el = document.querySelector(".sb-mock-scene-title");
+      const cs = el ? getComputedStyle(el) : null;
+      return {
+        family: cs?.fontFamily,
+        size: cs?.fontSize,
+        loaded: [...document.fonts].some(f => f.family.includes("DotGothic16") && f.status === "loaded"),
+      };
+    });
+    assert.match(titleFont.family || "", /DotGothic16/, `expected DotGothic16 on scene title, got ${JSON.stringify(titleFont)}`);
+    assert.equal(titleFont.size, "32px", `expected 32px scene title, got ${JSON.stringify(titleFont)}`);
 
     // Contrast check (dark theme >= 4.5:1)
     const darkContrast = await auditContrast(page, [
@@ -414,7 +450,7 @@ test("B10 Storybook final-mock dark 1920x1040: layout, Follow filter, playthroug
 
     await page.getByTestId("sb-mock-choice-0").click(); // Customs desk -> Locked archive ("Stamped manifest")
     assert.equal(await page.getByTestId("sb-mock-choice-1").getAttribute("aria-disabled"), "true");
-    await page.getByTestId("sb-mock-choice-1").click(); // Locked choice must not navigate
+    await page.getByTestId("sb-mock-choice-1").click({ force: true }); // Locked choice (aria-disabled) must not navigate
     assert.match(await page.getByTestId("sb-mock-scene").textContent() || "", /Locked archive/);
 
     // Back a step pops back to Customs desk
@@ -456,6 +492,7 @@ test("B10 Storybook final-mock light 1920x1040: Pastel Morning palette, light po
   fs.mkdirSync(SHOTS, { recursive: true });
   await openStorybookPage(t, { theme: "light", width: 1920, height: 1040 }, async ({ page, consoleErrors, pageErrors }) => {
     await page.getByTestId("sb-mock-map").waitFor();
+    await page.evaluate(() => document.fonts.ready);
     const lightSrc = await page.locator(".sb-mock-portrait-sm").first().getAttribute("src");
     assert.match(lightSrc || "", /-light\.png$/, `expected light portrait asset, got ${lightSrc}`);
 
