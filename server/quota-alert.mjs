@@ -6,7 +6,9 @@ import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 import { PROVIDERS, ROUTE_POOLS, poolOfKey } from "./provider-registry.mjs";
 import { registryLabel } from "./coordinator-profiles.mjs";
-import { QUOTA_WINDOW_MS, RECENT_BURN_MINUTES } from "./limits-read.mjs";
+import {
+  burnRateExceeds, limitBurnRate, MIN_BURN_SPAN_MS, providerBurnRate, QUOTA_WINDOW_MS, ratioToNumber, RECENT_BURN_MINUTES,
+} from "./limits-read.mjs";
 
 export const QUOTA_ALERT_LEFT_PCT = 2;
 /** provider -> window names ("*" = all windows). */
@@ -139,7 +141,8 @@ export function isoWeek(ms) {
   return `${thu.getUTCFullYear()}-W${String(wk).padStart(2, "0")}`;
 }
 
-const isCooling = (l) => Number.isFinite(l?.recentBurnPctPerHour) && l.recentBurnPctPerHour <= BURN_COOLING_PCT_PER_HOUR;
+const isCooling = (l) => Number.isFinite(l?.recentBurnPctPerHour)
+  && !burnRateExceeds(limitBurnRate(l, "recent"), l.recentBurnPctPerHour, BURN_COOLING_PCT_PER_HOUR);
 
 /** Weekly-window rows (every pool) that burn too fast or used too much right after a rollover. */
 export function burnCrossings(limits, { now = Date.now(), windowMs = QUOTA_WINDOW_MS, perHour = BURN_ALERT_PCT_PER_HOUR, earlyPct = BURN_ALERT_EARLY_PCT, earlyHours = BURN_ALERT_EARLY_HOURS } = {}) {
@@ -156,9 +159,19 @@ export function burnCrossings(limits, { now = Date.now(), windowMs = QUOTA_WINDO
     // cumulative average since the weekly reset, through the last observation.
     if (isCooling(l)) continue;
     const observedAt = Date.parse(l.checkedAt ?? l.at ?? "");
-    const observedHours = (Math.min(now, observedAt) - (reset - winMs)) / 3600_000;
-    const weeklyAverage = observedHours > 0 ? used / observedHours : Number(l.burnPctPerHour);
-    const rate = (l.recentBurnPctPerHour ?? weeklyAverage) > perHour;
+    const observedSpanMs = Number.isFinite(observedAt) ? Math.min(now, observedAt) - (reset - winMs) : null;
+    let weeklyAverage = Number(l.burnPctPerHour);
+    let averageRate = limitBurnRate(l, "overall");
+    if (observedSpanMs !== null && observedSpanMs > 0) {
+      // Match the recent-rate guard: positive cumulative extrapolation needs ten measured minutes.
+      // Missing timestamps never manufacture an average; the existing overall-burn fallback remains.
+      const averageMeasured = used <= 0 || observedSpanMs >= MIN_BURN_SPAN_MS;
+      averageRate = averageMeasured ? providerBurnRate(used, 0, observedSpanMs) : null;
+      weeklyAverage = averageRate ? ratioToNumber(averageRate) : NaN;
+    }
+    const rate = l.recentBurnPctPerHour == null
+      ? burnRateExceeds(averageRate, weeklyAverage, perHour)
+      : burnRateExceeds(limitBurnRate(l, "recent"), l.recentBurnPctPerHour, perHour);
     const early = sinceRoll >= 0 && sinceRoll <= earlyHours * 3600_000 && used > earlyPct;
     if (rate || early) out.push({ ...l, weeklyAverage, reason: rate ? "rate" : "early", sinceRollHours: Math.round(Math.max(0, sinceRoll) / 360_000) / 10 });
   }
@@ -203,10 +216,13 @@ const fmtNum = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n 
 const formatBurnRate = (rate) => Number.isFinite(rate) ? `${Math.round(rate * 100) / 100}%/hr` : "unavailable";
 const burnText = (l, now) => {
   const recent = l.recentBurnPctPerHour;
+  const recentMinutes = Number.isFinite(l.recentBurnSpanMinutes) && l.recentBurnSpanMinutes > 0
+    ? Math.round(l.recentBurnSpanMinutes)
+    : RECENT_BURN_MINUTES;
   const average = Number.isFinite(l.weeklyAverage) ? `${l.weeklyAverage.toFixed(1)}%/hr avg` : "avg unavailable";
   const rates = !Number.isFinite(recent)
     ? `${average} (fallback: insufficient recent samples)`
-    : `${formatBurnRate(recent)} (last ${RECENT_BURN_MINUTES} min) vs ${average}`;
+    : `${formatBurnRate(recent)} (last ${recentMinutes} min) vs ${average}`;
   const early = l.reason === "early" ? ` (${l.sinceRollHours}h after reset)` : "";
   const capAt = now + (recent > 0 ? (100 - l.usedPct) / recent : Infinity) * 3600_000;
   const eta = capAt > now && capAt < Date.parse(l.resetsAt)
@@ -293,12 +309,13 @@ export function activeTripwireAlerts(home, { now = Date.now(), limits = [] } = {
 }
 
 /**
- * Cheap interval watcher: only reads limits.jsonl when its mtime/size changed (quota + burn checks); one check in flight at a time.
+ * Cheap interval watcher: reads limits.jsonl only when the JSONL or checked-sidecar mtime/size changes (quota + burn checks); one check in flight at a time.
  * usa-98: the wow check (deps.readLedger) runs at most once per wowIntervalMs, independent of the limits file.
  */
 export function startQuotaAlertWatcher({ home, intervalMs = 30_000, wowIntervalMs = WOW_CHECK_INTERVAL_MS, stat = (f) => fs.statSync(f), setIntervalFn = setInterval, clearIntervalFn = clearInterval, ...deps } = {}) {
   const dir = home || vibesquadHome();
   const file = path.join(dir, "runner", "limits.jsonl");
+  const checkedFile = path.join(dir, "runner", "limits-checked.json");
   const clock = deps.now ?? Date.now;
   let sig = null, busy = false, timer = null, lastWow = -Infinity;
   const tick = async () => {
@@ -311,7 +328,9 @@ export function startQuotaAlertWatcher({ home, intervalMs = 30_000, wowIntervalM
       }
       let s = null;
       try { const st = stat(file); s = `${st.mtimeMs}:${st.size}`; } catch { s = null; }
-      if (s === null || s === sig) return;
+      if (s === null) return;
+      try { const st = stat(checkedFile); s += `|${st.mtimeMs}:${st.size}`; } catch { s += "|-"; }
+      if (s === sig) return;
       let rows = null; // one limits read per tick, shared by the quota and burn checks
       const readLimits = (h) => rows ?? (rows = deps.readLimits(h, { now: clock() }));
       await checkQuotaAlerts({ home: dir, ...deps, readLimits });

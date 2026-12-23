@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { readLimits } from "../server/limits-read.mjs";
+import { createCodexUsagePoller, LimitStore } from "../runner/limits.mjs";
 import { ANTIGRAVITY_PROVIDER_ID } from "../server/provider-registry.mjs";
 import {
   checkBurnAlerts, checkWowAlerts, burnCrossings, wowCrossings, activeTripwireAlerts, isoWeek, startQuotaAlertWatcher,
@@ -70,6 +71,16 @@ function useLimitSamples(r, { resetsAt, samples, checkedMinutesAgo, provider = w
     fs.writeFileSync(path.join(dir, "limits-checked.json"), JSON.stringify({ [`${provider}|weekly`]: at(checkedMinutesAgo) }));
   }
   r.limits = readLimits(r.home, { now: T });
+}
+
+function useLimitStoreSamples(r, { resetsAt, samples, provider = wk(0, 0, resetsAt).provider }) {
+  const file = path.join(r.home, "runner", "limits.jsonl");
+  for (const [minutesAgo, usedPct, reset = resetsAt] of samples) {
+    // A fresh store models a runner restart: its in-memory dedupe cannot collapse repeated dip samples.
+    new LimitStore(file).record({ provider, window: "weekly", usedPct, resetsAt: reset }, T - minutesAgo * 60_000);
+  }
+  r.limits = readLimits(r.home, { now: T });
+  return file;
 }
 
 const resetAfterRollover = (hours) => new Date(T - hours * 3600_000 + 7 * DAY).toISOString();
@@ -146,6 +157,174 @@ test("burn: a stale check leaves recent burn unknown after all samples leave the
   assert.match(hit.text, /fallback: insufficient recent samples/);
 });
 
+test("burn: 12-16 Claude replay ignores same-reset jitter and measures the real 11-minute span", async () => {
+  const r = rig();
+  const now = Date.parse("2026-12-16T22:30:13.658Z");
+  const resetsAt = "2026-12-17T07:00:00.000Z";
+  const dir = path.join(r.home, "runner");
+  fs.mkdirSync(dir, { recursive: true });
+  const samples = [
+    ["2026-12-16T22:19:02.800Z", 98],
+    ["2026-12-16T22:30:06.800Z", 99],
+    ["2026-12-16T22:30:08.300Z", 98],
+    ["2026-12-16T22:30:10.300Z", 99],
+  ];
+  fs.writeFileSync(path.join(dir, "limits.jsonl"), samples.map(([at, usedPct]) =>
+    JSON.stringify({ provider: "claude", window: "weekly", at, usedPct, resetsAt })).join("\n"));
+  fs.writeFileSync(path.join(dir, "limits-checked.json"), JSON.stringify({ "claude|weekly": "2026-12-16T22:30:13.658Z" }));
+
+  const [limit] = readLimits(r.home, { now });
+  assert.equal(limit.recentBurnSpanMinutes, 11);
+  assert.ok(Math.abs(limit.recentBurnPctPerHour - 3600_000 / 670_858) < 1e-9);
+  assert.equal(limit.burnPctPerHour, 5.39);
+  assert.equal(limit.etaToCap, "2026-12-16T22:41:17.800Z");
+
+  const [hit] = await checkBurnAlerts({ ...r.deps(), readLimits: () => [limit], now: () => now });
+  assert.equal(hit?.reason, "rate", "a measured 5.37%/hr still crosses the unchanged >5 threshold");
+  assert.equal(hit.text, "Claude weekly burning fast: 5.37%/hr (last 11 min) vs 0.6%/hr avg · 99% used · cap in ~11m");
+  assert.ok(!hit.text.includes("671.89"));
+  assert.ok(!hit.text.includes("~0m"));
+});
+
+test("r3 M1: recent provider-tenths arithmetic preserves the strict 5%/hr boundary at millisecond precision", () => {
+  for (const [firstSampleOffsetMs, expectedHits] of [[0, 0], [1, 1], [-1, 0]]) {
+    const r = rig();
+    const resetsAt = inDays(3);
+    const dir = path.join(r.home, "runner");
+    fs.mkdirSync(dir, { recursive: true });
+    const samples = [[-792_000 + firstSampleOffsetMs, 40], [-786_000, 41.1], [-780_000, 40.1], [0, 41.1]];
+    fs.writeFileSync(path.join(dir, "limits.jsonl"), samples.map(([offsetMs, usedPct]) =>
+      JSON.stringify({ provider: "claude", window: "weekly", at: new Date(T + offsetMs).toISOString(), usedPct, resetsAt })).join("\n"));
+    fs.writeFileSync(path.join(dir, "limits-checked.json"), JSON.stringify({ "claude|weekly": new Date(T).toISOString() }));
+
+    const [limit] = readLimits(r.home, { now: T });
+    assert.equal(limit.usedPct, 41.1, "raw reported usage stays unchanged");
+    assert.equal(limit.recentBurnSpanMinutes, 13);
+    if (firstSampleOffsetMs === 0) assert.equal(limit.recentBurnPctPerHour, 5, "1.1% over 792 seconds is exactly 5%/hr");
+    const hits = burnCrossings([limit], { now: T });
+    assert.equal(hits.length, expectedHits, `first-sample offset ${firstSampleOffsetMs}ms`);
+    if (expectedHits) assert.ok(hits[0].recentBurnPctPerHour > 5, "a one-millisecond-shorter span remains a legitimate alert");
+  }
+});
+
+test("r3 M1: weekly fallback provider-tenths arithmetic preserves the strict 5%/hr boundary at millisecond precision", () => {
+  for (const [observedSpanMs, expectedHits] of [[3_384_000, 0], [3_383_999, 1], [3_384_001, 0]]) {
+    const resetsAt = new Date(T - observedSpanMs + 7 * DAY).toISOString();
+    const limit = { ...wk(4.7, 0, resetsAt), at: new Date(T).toISOString(), recentBurnPctPerHour: null };
+    const hits = burnCrossings([limit], { now: T });
+    assert.equal(hits.length, expectedHits, `4.7% over ${observedSpanMs}ms`);
+    if (expectedHits) {
+      assert.equal(hits[0].reason, "rate");
+      assert.ok(hits[0].weeklyAverage > 5, "a one-millisecond-shorter span remains a legitimate alert");
+    }
+  }
+});
+
+const fractionalRecentCases = [
+  { first: 40, last: 42.56, span: 1_843_200, rate: 5, fires: false },
+  { first: 40, last: 42.51, span: 1_800_000, rate: 5.02, fires: true, nearBoundary: false },
+  { first: 40.000005, last: 40.99998, span: 719_982, rate: 5, fires: false },
+  { first: 0, last: 1.0000000000000002, span: 720_000, rate: 5.000000000000001, fires: true },
+  { first: 2e-17, last: 1, span: 720_000, rate: 5, fires: false },
+  { first: 4.999999999999999e-7, last: 1.0000005, span: 720_000, rate: 5, fires: true },
+  { first: 0, last: Number.MIN_VALUE, span: 720_000, rate: 2.5e-323, fires: false, nearBoundary: false },
+];
+for (const { first, last, span, rate, fires, nearBoundary = true } of fractionalRecentCases) {
+  test(`r4: Codex rollout ${first} → ${last} over ${span}ms preserves fractional burn`, async (t) => {
+    const fixture = JSON.parse(fs.readFileSync(new URL("./fixtures/limits/codex-rollout.jsonl", import.meta.url), "utf8"));
+    const resetsAt = T + 3 * DAY;
+    for (const shift of [0, -1, 1]) {
+      const r = rig();
+      t.after(() => fs.rmSync(r.home, { recursive: true, force: true }));
+      const codexHome = path.join(r.home, "codex");
+      const sessions = path.join(codexHome, "sessions", "2026", "12", "13");
+      fs.mkdirSync(sessions, { recursive: true });
+      let now = T - span + shift;
+      const limitStore = new LimitStore(path.join(r.home, "runner", "limits.jsonl"));
+      const poll = createCodexUsagePoller({ limitStore, env: { CODEX_HOME: codexHome }, now: () => now });
+      t.after(() => poll.shutdown());
+      for (const used of [first, last]) {
+        fixture.timestamp = new Date(now).toISOString();
+        Object.assign(fixture.payload.rate_limits.primary, { used_percent: used, resets_at: resetsAt / 1000 });
+        const file = path.join(sessions, "rollout-fractional.jsonl");
+        fs.appendFileSync(file, JSON.stringify(fixture) + "\n");
+        fs.utimesSync(file, now / 1000, now / 1000);
+        await poll.onTurnEnd();
+        now = T;
+      }
+
+      const [limit] = readLimits(r.home, { now: T });
+      assert.equal(limit.provider, "codex");
+      assert.equal(limit.usedPct, last);
+      if (shift === 0) {
+        assert.equal(limit.recentBurnPctPerHour, rate);
+        assert.equal(limit.burnPctPerHour, Math.round(rate * 100) / 100);
+        if (last === 42.56) assert.equal(limit.etaToCap, new Date(T + 41_356_800).toISOString());
+        if (last === Number.MIN_VALUE) assert.equal(limit.etaToCap, null);
+      }
+      const expectedHits = nearBoundary && shift !== 0 ? Number(shift > 0) : Number(fires);
+      assert.equal(burnCrossings([limit], { now: T }).length, expectedHits, `baseline shift ${shift}ms`);
+    }
+  });
+}
+
+for (const [used, exactSpan] of [[4.76, 3_427_200], [4.765025, 3_430_818]]) {
+  test(`r4: weekly fallback ${used}% over ${exactSpan}ms preserves the strict boundary`, () => {
+    for (const shift of [0, -1, 1]) {
+      const span = exactSpan + shift;
+      const limit = { ...wk(used, 0, new Date(T - span + 7 * DAY).toISOString(), "codex"), at: new Date(T).toISOString() };
+      const hits = burnCrossings([limit], { now: T });
+      assert.equal(hits.length, Number(shift < 0), `observed span ${span}ms`);
+      if (shift < 0) assert.ok(hits[0].weeklyAverage > 5);
+      if (shift === 0) assert.equal(burnCrossings([limit], { now: T, perHour: 4 })[0]?.weeklyAverage, 5);
+    }
+  });
+}
+
+test("burn: positive spans under 10 minutes use the insufficient-sample fallback, not seconds extrapolation", () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: inDays(3), samples: [[1 / 6, 40], [0, 90]] });
+  assert.equal(r.limits[0].recentBurnPctPerHour, null);
+  assert.equal(r.limits[0].recentBurnSpanMinutes, null);
+  assert.equal(r.limits[0].burnPctPerHour, 0, "dashboard does not project a 10-second burst");
+  assert.equal(r.limits[0].etaToCap, null);
+  assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+});
+
+test("burn: a short flat sample still cools the early-alert path", () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: resetAfterRollover(3), samples: [[1 / 6, 20], [0, 20]] });
+  assert.equal(r.limits[0].recentBurnPctPerHour, 0);
+  assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+});
+
+test("burn: same-reset downward jitter never produces a negative recent rate", () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: inDays(3), samples: [[30, 40], [1 / 6, 41], [0, 40]] });
+  assert.equal(r.limits[0].recentBurnPctPerHour, 0);
+  assert.equal(r.limits[0].burnPctPerHour, 0);
+  assert.equal(r.limits[0].etaToCap, null);
+});
+
+test("burn: reset changes and unknown resets still identify a new window after a one-point dip", () => {
+  const r = rig();
+  const oldReset = inDays(4), newReset = inDays(3);
+  useLimitSamples(r, { resetsAt: newReset, samples: [[60, 99, oldReset], [30, 98, newReset], [20, 98, newReset], [0, 99, newReset]] });
+  assert.equal(r.limits[0].burnPctPerHour, 2);
+  assert.equal(r.limits[0].recentBurnPctPerHour, 2);
+  assert.equal(r.limits[0].recentBurnSpanMinutes, 30);
+
+  useLimitSamples(r, { resetsAt: null, samples: [[60, 50, null], [30, 49, null], [20, 49, null], [0, 50, null]] });
+  assert.equal(r.limits[0].burnPctPerHour, 2);
+  assert.equal(r.limits[0].recentBurnPctPerHour, 2);
+  assert.equal(r.limits[0].recentBurnSpanMinutes, 30);
+
+  useLimitSamples(r, { resetsAt: newReset, samples: [[60, 80], [30, 70], [20, 70], [0, 90]] });
+  assert.equal(r.limits[0].burnPctPerHour, 40, "a true usage reset still starts a new baseline");
+  assert.equal(r.limits[0].recentBurnPctPerHour, 40);
+  assert.equal(r.limits[0].recentBurnSpanMinutes, 30);
+});
+
 test("burn: persisted samples with unknown usage do not replace a valid reading", () => {
   const r = rig();
   useLimitSamples(r, { resetsAt: inDays(3), samples: [[30, 40], [0, null]] });
@@ -203,6 +382,122 @@ test("12-12 replay: Gemini weekly 21% in <4h after reset fires burn exactly once
   assert.equal(r.pushes.length, 1);
   assert.equal(r.calls.filter((c) => c[0] === "log" && c[1] === "metric").length, 1);
   assert.match(r.pushes[0].title, /^Gemini weekly burning fast: .* · 21% used$/);
+});
+
+test("r2 M1: fresh LimitStore restarts normalize dip plateaus at both lookback boundaries", async () => {
+  for (const firstMinutesAgo of [91, 121]) {
+    for (const dipSamples of [1, 2, 5]) {
+      const r = rig();
+      const resetsAt = inDays(3);
+      const samples = [
+        [firstMinutesAgo, 99],
+        ...Array.from({ length: dipSamples }, (_, i) => [11 - i, 98]),
+        [0, 99],
+      ];
+      const file = useLimitStoreSamples(r, { resetsAt, samples });
+      const [limit] = r.limits;
+      assert.equal(limit.usedPct, 99, "normalization must not change reported usage");
+      assert.equal(limit.recentBurnPctPerHour, 0, `${firstMinutesAgo}m lookback has zero net consumption`);
+      assert.equal(limit.recentBurnSpanMinutes, 11);
+      assert.equal(limit.burnPctPerHour, 0);
+      assert.equal(limit.etaToCap, null);
+      assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+      assert.deepEqual(await r.burn(), []);
+      assert.deepEqual(r.pushes, []);
+
+      const raw = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
+      assert.deepEqual(raw.map((p) => p.usedPct), samples.map((p) => p[1]), "raw history keeps every duplicate dip sample");
+      assert.deepEqual(raw.map((p) => p.at), samples.map(([minutesAgo]) => new Date(T - minutesAgo * 60_000).toISOString()), "normalization preserves observation times");
+    }
+  }
+});
+
+test("r2 M1: longer dip runs and repeated peaks normalize before both time cutoffs", () => {
+  const r = rig();
+  const samples = [[121, 99], [80, 98], [79, 98], [78, 98], [77, 98], [60, 99], [50, 99], [40, 98], [39, 98], [38, 98], [0, 99]];
+  useLimitStoreSamples(r, { resetsAt: inDays(3), samples });
+  const [limit] = r.limits;
+  assert.equal(limit.recentBurnPctPerHour, 0);
+  assert.equal(limit.recentBurnSpanMinutes, 80);
+  assert.equal(limit.burnPctPerHour, 0);
+  assert.equal(limit.etaToCap, null);
+  assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+});
+
+test("r2 M1: a recovery above the old level remains a real rise", () => {
+  const r = rig();
+  useLimitStoreSamples(r, { resetsAt: inDays(3), samples: [[121, 99], [30, 98], [20, 98], [0, 100]] });
+  const [limit] = r.limits;
+  assert.equal(limit.usedPct, 100);
+  assert.equal(limit.recentBurnPctPerHour, 4);
+  assert.equal(limit.recentBurnSpanMinutes, 30);
+  assert.equal(limit.burnPctPerHour, 4);
+});
+
+test("r2 M2: a sidecar-only poll matures the measured span without duplicate delivery", async () => {
+  const r = rig();
+  const resetsAt = inDays(3);
+  useLimitSamples(r, { resetsAt, samples: [[9, 40], [0, 42]] });
+  assert.equal(r.limits[0].recentBurnPctPerHour, null, "nine minutes is not yet measurable");
+
+  let now = T, sidecarVersion = 0, reads = 0;
+  const read = (home) => { reads++; return readLimits(home, { now }); };
+  const stat = (file) => {
+    const st = fs.statSync(file);
+    return { mtimeMs: path.basename(file) === "limits-checked.json" ? sidecarVersion : 1, size: st.size };
+  };
+  const w = startQuotaAlertWatcher({
+    ...r.deps(), now: () => now, readLimits: read, stat,
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+  });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(reads, 1, "a missing sidecar does not block the initial JSONL check");
+  assert.equal(r.pushes.length, 0);
+
+  now += 60_000;
+  sidecarVersion++;
+  fs.writeFileSync(path.join(r.home, "runner", "limits-checked.json"), JSON.stringify({ "gemini|weekly": new Date(now).toISOString() }));
+  const [matured] = readLimits(r.home, { now });
+  assert.equal(matured.recentBurnPctPerHour, 12);
+  assert.equal(matured.recentBurnSpanMinutes, 10);
+  await w.tick();
+  assert.equal(reads, 2, "one shared read covers quota and burn after a sidecar-only change");
+  assert.equal(r.pushes.length, 1);
+  assert.match(r.pushes[0].title, /12%\/hr \(last 10 min\)/);
+
+  await w.tick();
+  assert.equal(reads, 2, "unchanged JSONL and sidecar signatures stay cheap");
+  assert.equal(r.pushes.length, 1);
+
+  now += 30_000;
+  sidecarVersion++;
+  fs.writeFileSync(path.join(r.home, "runner", "limits-checked.json"), JSON.stringify({ "gemini|weekly": new Date(now).toISOString() }));
+  await w.tick();
+  assert.equal(reads, 3);
+  assert.equal(r.pushes.length, 1, "later changed polls remain deduped");
+  assert.equal(r.calls.filter((c) => c[0] === "log" && c[1] === "metric").length, 1);
+  w.stop();
+});
+
+test("r2 M3: weekly fallback waits ten minutes while early usage remains independent", async () => {
+  const shortReset = resetAfterRollover(1 / 360); // ten seconds since rollover
+  const short = rig();
+  useLimitSamples(short, { resetsAt: shortReset, samples: [[1 / 6, 0], [0, 1]] });
+  assert.equal(short.limits[0].recentBurnPctPerHour, null);
+  assert.deepEqual(burnCrossings(short.limits, { now: T }), [], "10 seconds must not extrapolate to 360%/hr");
+
+  const early = rig();
+  useLimitSamples(early, { resetsAt: shortReset, samples: [[1 / 6, 0], [0, 16]] });
+  const [earlyHit] = await early.burn();
+  assert.equal(earlyHit?.reason, "early", "the independent >15% early trigger still fires");
+  assert.match(earlyHit.text, /avg unavailable/);
+  assert.ok(!earlyHit.text.includes("5760.0%/hr"), "early-alert text also suppresses the short positive average");
+
+  const boundary = rig();
+  useLimitSamples(boundary, { resetsAt: resetAfterRollover(1 / 6), samples: [[10, 0], [0, 1]] });
+  const [boundaryHit] = burnCrossings([{ ...boundary.limits[0], recentBurnPctPerHour: null }], { now: T });
+  assert.equal(boundaryHit?.reason, "rate", "the average fallback is eligible at exactly ten minutes");
+  assert.equal(boundaryHit.weeklyAverage, 6);
 });
 
 test("wow: tokens/unit and runs/unit >35% above prior 7d trigger", () => {
