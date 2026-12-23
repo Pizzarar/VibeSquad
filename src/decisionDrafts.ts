@@ -189,14 +189,15 @@ export function notSentText(ask: string, answer: string, reason?: string): strin
   return `Not sent, ${reason && reason !== "already answered" ? `already answered (${reason})` : "already answered"}: ${ask} · ${answer}`;
 }
 /** `ok`: a confirmation ("Sent 1 answer: …"); `warn`: something the owner must see (not sent, no longer open). */
-export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" | "warn" };
+/** `at`: when it was pushed (a list mounting later with old notices does not treat them as new). */
+export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" | "warn"; at: number };
 let notices: readonly AnswerNotice[] = [];
 let noticeSeq = 0;
 const noticeSubs = new Set<() => void>();
 const setNotices = (next: readonly AnswerNotice[]) => { notices = next; noticeSubs.forEach((f) => f()); };
 /** Keep a notice about an ask's answer on screen after its row is gone, until the owner closes it. One per id. */
 export function pushAnswerNotice(id: string, text: string, tone: "ok" | "warn" = "warn"): void {
-  setNotices([...notices.filter((n) => n.id !== id), { key: ++noticeSeq, id, text, tone }]);
+  setNotices([...notices.filter((n) => n.id !== id), { key: ++noticeSeq, id, text, tone, at: Date.now() }]);
 }
 export function dismissAnswerNotice(key: number): void {
   setNotices(notices.filter((n) => n.key !== key));

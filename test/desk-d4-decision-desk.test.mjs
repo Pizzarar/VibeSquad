@@ -1545,6 +1545,30 @@ test("M2: a stale Send now after Undo sends nothing; one after a finished send s
   assert.equal(st.posts.length, 1, "a stale Send now after the send finished sends nothing more");
 });
 
+test("second lock: an ask whose lock was let go in the undo window is claimed again by Send now; no other surface can send it in flight", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("t1", "Let go?"), ask("t2", "Mine?")] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, t1: { choice: "reply", text: "a" }, t2: { choice: "reply", text: "b" } }));
+  const views = [squad("alpha", "Alpha")];
+  const d = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 10_000 });
+  t.after(() => d.unmount());
+  byId(d.render(), "boring-decision-send-btn").props.onClick();
+  const sendNow = byId(d.render(), "boring-decision-send-now-btn").props.onClick;
+  M.unlockDecisionAsks(["t1"]); // some path released this bar's lock early
+  const release = holdPost(st);
+  const p = sendNow();
+  await settle(() => st.posts.length > 0, 10);
+  assert.equal(M.lockDecisionAsks(["t1"]), false, "in flight, t1 is locked again: the rail or phone can't send it too");
+  release();
+  await p;
+  await settle(() => M.getDecisionDrafts().locked.size === 0);
+  assert.equal(st.posts.length, 1);
+  assert.deepEqual(st.posts[0].answers.map((a) => a.id).sort(), ["t1", "t2"]);
+});
+
 test("L1: while the queue's send holds an ask, the column's copy has its input disabled and refuses typing", async (t) => {
   M.resetDecisionStoreForTest();
   t.after(() => M.resetDecisionStoreForTest());
@@ -1598,14 +1622,14 @@ test("L3: remount during the undo window (send went out on unmount): the card sa
   const scope = M.useDecisionScope(views, [], null);
   const first = mount({ views, now: Date.now(), scope, undoMs: 10_000 });
   byId(first.render(), "boring-decision-send-btn").props.onClick();
-  const inUndo = mount({ views, now: Date.now(), scope, undoMs: 10_000 });
+  const inUndo = mount({ views, now: Date.now(), scope, undoMs: 10_000, cardsOnly: true });
   t.after(() => inUndo.unmount());
   inUndo.render();
   assert.match(textOf(byId(inUndo.render(), "boring-decision-locked-r1")), /Undo is in the other Send bar/, "while the window is open, the other bar has Undo");
   inUndo.unmount();
   const release = holdPost(st);
   first.unmount(); // leaving Decide in the countdown sends at once
-  const again = mount({ views, now: Date.now(), scope, undoMs: 10_000 });
+  const again = mount({ views, now: Date.now(), scope, undoMs: 10_000, cardsOnly: true });
   t.after(() => again.unmount());
   again.render();
   assert.equal(textOf(byId(again.render(), "boring-decision-locked-r1")), "Being sent…");

@@ -18,7 +18,7 @@ import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
-  answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest,
+  answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, getDecisionDrafts, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest,
   unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerSurfaceKind, type StagedChoice,
 } from "./decisionDrafts";
@@ -1917,14 +1917,17 @@ export function revealFreshNotice(li: HTMLElement | null | undefined): boolean {
   li.focus?.({ preventScroll: true });
   return true;
 }
+const FRESH_NOTICE_MS = 2000;
 function AnswerNoticeItems({ notices, className, testId }: { notices: readonly AnswerNotice[]; className: string; testId: string }) {
   const listRef = useRef<HTMLUListElement | null>(null);
   const seen = useRef<ReadonlySet<number> | null>(null);
   useEffect(() => {
     const before = seen.current;
     seen.current = new Set(notices.map((n) => n.key));
-    const fresh = notices.filter((n) => n.tone === "warn" && !before?.has(n.key));
-    if (fresh.length) revealFreshNotice(listRef.current?.querySelector<HTMLElement>(`[data-notice-key="${fresh[fresh.length - 1].key}"]`));
+    // Only a notice that just arrived: a list mounting later with old notices (a dock taking over) must not grab focus
+    // or scroll its own first notice away. The first fresh one is revealed, so the top of a stack stays in view.
+    const fresh = notices.filter((n) => n.tone === "warn" && !before?.has(n.key) && Date.now() - n.at < FRESH_NOTICE_MS);
+    if (fresh.length) revealFreshNotice(listRef.current?.querySelector<HTMLElement>(`[data-notice-key="${fresh[0].key}"]`));
   }, [notices]);
   const close = (n: AnswerNotice, btn: HTMLElement) => {
     const hadFocus = typeof document !== "undefined" && document.activeElement === btn;
@@ -2369,6 +2372,19 @@ export function BoringDecisionDesk({
     if (mountedRef.current) focusAfterRef.current = "sent";
     clearPendingTimers();
     const ids = toSend.map((b) => b.id);
+    // Second lock (startSend's is the first; keep both, review round 2): every ask must still be this bar's. An ask
+    // whose lock was let go meanwhile is claimed again; if another surface holds it now, nothing is sent and only this
+    // bar's own locks are released, so the answer never goes out twice.
+    const mine = new Set(heldRef.current);
+    const nowLocked = getDecisionDrafts().locked;
+    const claim = ids.filter((id) => !mine.has(id) || !nowLocked.has(id));
+    if (claim.length && !lockDecisionAsks(claim)) {
+      const lost = new Set(claim);
+      unlockDecisionAsks(ids.filter((id) => !lost.has(id) && mine.has(id)));
+      heldRef.current = [];
+      if (mountedRef.current) setBanner({ tone: "err", text: "Not sent: another place is sending these answers. Your drafts are kept." });
+      return;
+    }
     endUndoWindow(ids);
     heldRef.current = ids;
     // L1: from here on the locks are held, so everything (state updates included) sits inside the try and its finally

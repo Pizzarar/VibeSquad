@@ -17,7 +17,7 @@ const ask = (id, text = `Ask ${id}?`) => ({ id, squad: "vibesquad", lane: "desk"
 const DESK = "/?demo=1&riff=1&calm=1&team=vibesquad&view=decisions";
 
 /** One page on the Decision Desk with a mutable feed; `posts` collects every answer POST. */
-async function visit(t, items, body, width = 1440) {
+async function visit(t, items, body, width = 1440, { shell = "v2" } = {}) {
   const state = { items, posts: [] };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
@@ -34,7 +34,7 @@ async function visit(t, items, body, width = 1440) {
       ],
       url: baseUrl + DESK,
       contextOptions: { viewport: { width, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: shell === "v2" ? 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")' : 'localStorage.setItem("vs.vibePicked", "1"); localStorage.removeItem("vs.shell")',
     });
     await body(page, state);
   });
@@ -282,6 +282,112 @@ test("short window (1440x500): the full first notice and its Close stay on scree
     if (SHOTS) await page.screenshot({ path: join(SHOTS, "short-1440x500-cockpit.png") });
     await page.locator('[data-testid="answer-notice-sent:s1"]').getByRole("button", { name: /^Close/ }).click();
     await page.getByTestId("answer-notice-dock").waitFor({ state: "detached", timeout: 3000 });
+    assert.equal(state.posts.length, 1);
+  });
+});
+
+// ---- desk183 (idea-3424 round 2): code M1, UX majors 1-2, minor 2 ---------------------------------------------------
+const yn = (id, text) => ({ ...ask(id, text), kind: "yesno", lean: "Ship it", alts: ["Hold"] });
+const inViewport = loc => loc.evaluate(e => { const r = e.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.height > 0; });
+
+test("classic shell (no vs.shell=v2): send, go Home in the countdown, the dock shows the Sent notice", { skip, timeout: 120_000 }, async t => {
+  await visit(t, [ask("k1", "Classic ask?")], async (page, state) => {
+    assert.equal(await page.evaluate(() => localStorage.getItem("vs.shell")), null, "the classic shell");
+    const notice = await sendAndLeave(page, "k1", "my typed classic answer");
+    const dock = page.getByTestId("answer-notice-dock");
+    await dock.waitFor({ timeout: 5000 });
+    assert.ok(await dock.locator('[data-testid="answer-notice-sent:k1"]').count(), "the notice is in the classic shell's dock");
+    assert.match(await notice.innerText(), /Sent 1 answer: Classic ask\? · reply "my typed classic answer"/);
+    assert.equal(state.posts.length, 1);
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate(th => { document.documentElement.dataset.theme = th; }, theme);
+      await page.waitForTimeout(80);
+      if (SHOTS) await page.screenshot({ path: join(SHOTS, `classic-dock-1440-${theme}.png`) });
+    }
+  }, 1440, { shell: "classic" });
+});
+
+const LONG_ASK = "Name the overview tab, the credits line, and the release order for the whole weekend so nothing is misread by anybody who skims the list?";
+for (const width of [1440, 1920]) {
+  test(`a long ask's jump row keeps its Answer button inside the card @${width}`, { skip, timeout: 120_000 }, async t => {
+    await visit(t, [yn("j1", "Ship the desk change tonight?"), ask("j2", LONG_ASK), yn("j3", "Keep the old rail link?")], async page => {
+      await page.getByRole("button", { name: /Direction queue/ }).first().click();
+      const row = page.getByTestId("boring-decision-compact-j2");
+      await row.waitFor({ timeout: 8000 });
+      await row.scrollIntoViewIfNeeded();
+      const m = await row.evaluate(card => {
+        const c = card.getBoundingClientRect(), b = card.querySelector('[data-testid="boring-decision-jump-j2"]').getBoundingClientRect(), a = card.querySelector(".boring-decision-ask");
+        return { c: c.toJSON(), b: b.toJSON(), askW: a.getBoundingClientRect().width, clipped: a.scrollWidth > a.clientWidth };
+      });
+      assert.ok(m.b.left >= m.c.left - 0.5 && m.b.right <= m.c.right + 0.5 && m.b.width > 0, `the jump button ${JSON.stringify(m.b)} stays in the card ${JSON.stringify(m.c)}`);
+      assert.ok(m.askW <= m.c.width + 0.5, `the ask (${m.askW}px) fits the card (${m.c.width}px)`);
+      assert.ok(await page.getByTestId("boring-decision-jump-j2").isVisible());
+      // UX minor 3: the column's reply box for the same ask is wide enough to read (Dismiss wraps under it).
+      const box = page.locator('[data-testid="boring-decision-input-j2"]:visible').first();
+      const bw = await box.evaluate(e => ({ w: e.getBoundingClientRect().width, row: e.parentElement.getBoundingClientRect().width }));
+      assert.ok(bw.w >= Math.min(150, bw.row - 1), `the reply box is ${bw.w}px in a ${bw.row}px row`);
+      for (const theme of ["light", "dark"]) {
+        await page.evaluate(th => { document.documentElement.dataset.theme = th; }, theme);
+        await page.waitForTimeout(80);
+        if (SHOTS) {
+          const c = m.c;
+          await page.screenshot({ path: join(SHOTS, `jump-long-ask-${width}-${theme}.png`), clip: { x: Math.max(0, c.x - 8), y: Math.max(0, c.y - 40), width: Math.min(c.width + 16, width), height: 220 } });
+        }
+      }
+    }, width);
+  });
+}
+
+test("an ask closes while typing in it: the notice is scrolled into view and focused; typing elsewhere, nothing moves", { skip, timeout: 120_000 }, async t => {
+  await visit(t, [yn("g1", "Ship the desk change tonight?"), ask("g2", "Name the overview tab?"), ask("g3", "Pick the release name?")], async (page, state) => {
+    await typeAnswer(page, "g2", "Overview, then the credits");
+    await page.locator('[data-testid="boring-decision-input-g2"]:visible').first().focus();
+    state.items = state.items.filter(i => i.id !== "g2");
+    const notice = page.locator('[data-testid="answer-notice-gone:g2"]').first();
+    await notice.waitFor({ timeout: 20_000 }); // the desk's 15 s feed poll
+    await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "answer-notice-gone:g2", null, { timeout: 3000 });
+    assert.ok(await inViewport(notice), "the notice is on screen");
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate(th => { document.documentElement.dataset.theme = th; }, theme);
+      await page.waitForTimeout(80);
+      if (SHOTS) await page.screenshot({ path: join(SHOTS, `gone-revealed-1440-${theme}.png`) });
+    }
+    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+    // Minor 2: Close by keyboard keeps focus on the page (not BODY).
+    await notice.getByRole("button", { name: /^Close/ }).focus();
+    await page.keyboard.press("Enter");
+    await notice.waitFor({ state: "detached", timeout: 3000 });
+    await page.waitForTimeout(50);
+    assert.notEqual(await activeTestId(page), "BODY", "closing the notice by keyboard keeps focus on the page");
+    // Typing in another ask while one closes: focus and scroll stay put.
+    await typeAnswer(page, "g3", "Scarab Spring");
+    const other = page.locator('[data-testid="boring-decision-input-g1"]:visible').first();
+    await other.focus();
+    await page.keyboard.type("note");
+    const y = await page.evaluate(() => [document.scrollingElement.scrollTop, ...[...document.querySelectorAll("*")].filter(e => e.scrollTop > 0).map(e => e.scrollTop)].join(","));
+    state.items = state.items.filter(i => i.id !== "g3");
+    await page.locator('[data-testid="answer-notice-gone:g3"]').first().waitFor({ timeout: 20_000 });
+    await page.waitForTimeout(100);
+    assert.equal(await activeTestId(page), "boring-decision-input-g1", "focus stays in the box the owner is typing in");
+    assert.equal(await page.evaluate(() => [document.scrollingElement.scrollTop, ...[...document.querySelectorAll("*")].filter(e => e.scrollTop > 0).map(e => e.scrollTop)].join(",")), y, "nothing scrolled");
+    assert.equal(state.posts.length, 0);
+  });
+});
+
+test("the bar message's Close by keyboard keeps focus on the bar, not BODY", { skip, timeout: 120_000 }, async t => {
+  await visit(t, [ask("e1", "Ship the desk change tonight?")], async (page, state) => {
+    await typeAnswer(page, "e1", "Ship it");
+    await keyboardSend(page);
+    await waitActive(page, "boring-decision-undo-btn", 3000);
+    await page.getByTestId("boring-decision-send-now-btn").first().click();
+    await page.getByTestId("boring-decision-banner").getByText(/Sent 1 answer/).waitFor({ timeout: 8000 });
+    await page.getByTestId("boring-decision-banner-close").first().focus();
+    await page.keyboard.press("Enter");
+    await page.getByTestId("boring-decision-banner").waitFor({ state: "detached", timeout: 3000 });
+    await page.waitForTimeout(50);
+    const now = await activeTestId(page);
+    assert.notEqual(now, "BODY");
+    assert.equal(now, "boring-decision-bar-status");
     assert.equal(state.posts.length, 1);
   });
 });

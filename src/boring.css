@@ -2552,11 +2552,12 @@ html[data-vibe="boring"] .boring-decision-choice:disabled { cursor: default; col
 /* One-line answer box */
 html[data-vibe="boring"] .boring-decision-answer-row {
   display: flex;
+  flex-wrap: wrap; /* UX R2 minor 3: in a narrow column Dismiss wraps under the box instead of squeezing it to ~90px */
   align-items: center;
   gap: 8px;
 }
 html[data-vibe="boring"] .boring-decision-input {
-  flex: 1 1 auto;
+  flex: 1 1 10rem;
   min-width: 0;
   padding: 7px 11px;
   border: 1px solid var(--border-strong);
