@@ -116,6 +116,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const mockHeaderRef = useRef<HTMLElement>(null);
   const mockSlotRef = useRef<HTMLDivElement>(null);
   const mockMeasureRef = useRef<HTMLDivElement>(null);
+  const mockWideMeasureRef = useRef<HTMLDivElement>(null);
   const pendingFocusTabRef = useRef<string | null>(null);
   const focusedDisclosureTargetRef = useRef<{ kind: "summary" | "more" } | { kind: "tab"; id: string } | null>(null);
   const focusedStripTabRef = useRef<string | null>(null);
@@ -140,6 +141,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const moreTabs = tabsOf(groups.more);
   const moreRef = useRef<HTMLDetailsElement>(null);
   const [fitCount, setFitCount] = useState<number>(primaryTabs.length);
+  const [wideTabs, setWideTabs] = useState(false);
 
   if (mockBar?.closeMoreRef) {
     mockBar.closeMoreRef.current = (opts) => {
@@ -244,27 +246,33 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const hiddenByOverview = !!overview && !overviewStation;
   const panelHidden = open && (hiddenByDecide || hiddenByOverview) && !cockpit;
 
+  // Final mock, wide spacing: with room for it, More reads the name of the open station that lives in it.
+  const moreStationLabel = isMock && !panelHidden ? moreTabs.find(item => item.id === activeTabIdForUi)?.label : undefined;
+
   // Measure how many primary tabs fit in the single 50px bar without clipping; the rest move into More.
+  // Everything is read from the hidden measuring rows, which never change with the result, so the spacing cannot flip back and forth.
   useLayoutEffect(() => {
     if (!isMock) return;
     const calc = () => {
       const slot = mockSlotRef.current;
       const measure = mockMeasureRef.current;
-      const moreEl = moreRef.current;
-      if (!slot || !measure) return;
+      const wideMeasure = mockWideMeasureRef.current;
+      if (!slot || !measure || !wideMeasure) return;
       const slotWidth = slot.getBoundingClientRect().width;
-      const moreWidth = (moreEl?.getBoundingClientRect().width ?? 0) || 68;
+      const children = [...measure.children].map(el => el.getBoundingClientRect().width);
+      const moreWidth = children.pop() || 68;
+      const wide = wideMeasure.getBoundingClientRect().width <= slotWidth - 4;
+      setWideTabs(wide);
       const available = Math.max(0, slotWidth - moreWidth - 4);
-      const widths = [...measure.children].map(el => el.getBoundingClientRect().width);
       let used = 0;
       let count = 0;
-      for (let i = 0; i < widths.length; i += 1) {
-        const next = used + widths[i] + (i > 0 ? 2 : 0);
+      for (let i = 0; i < children.length; i += 1) {
+        const next = used + children[i] + (i > 0 ? 2 : 0);
         if (next > available) break;
         used = next;
         count += 1;
       }
-      setFitCount(prev => (prev === count ? prev : count));
+      setFitCount(wide ? children.length : count);
     };
     calc();
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(calc) : null;
@@ -278,7 +286,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       ro?.disconnect();
       window.removeEventListener("resize", calc);
     };
-  }, [isMock, primaryTabs.length, groups.primary.join(","), reordering, activeTabIdForUi, panelHidden]);
+  }, [isMock, primaryTabs.length, groups.primary.join(","), reordering, activeTabIdForUi, panelHidden, moreStationLabel]);
 
   const [edges, setEdges] = useState({ left: false, right: false });
   const updateEdges = useCallback(() => {
@@ -569,13 +577,20 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     stops[next].focus();
   };
 
+  const measureTabs = isMock && primaryTabs.map(item => (
+    <span key={item.id} className="shell-v2-mock-measure-tab" data-active={(!panelHidden && activeTabIdForUi === item.id) || undefined}>
+      <StationArt item={item} size={16} />
+      <span>{item.label}</span>
+      {reordering && <span className="shell-v2-mock-measure-move" />}
+    </span>
+  ));
   const controls = isMock ? (
     <header ref={mockHeaderRef} className="shell-v2-frame shell-v2-mock-topbar" data-testid="shell-v2-frame" aria-label="Shell v2">
       <div className="shell-v2-mock-left">
         {mockBar.wordmark}
         {mockBar.projectSwitcher}
       </div>
-      <div ref={mockSlotRef} className="shell-v2-mock-tabs-slot" onKeyDown={walkStrip}>
+      <div ref={mockSlotRef} className="shell-v2-mock-tabs-slot" data-wide={wideTabs || undefined} onKeyDown={walkStrip}>
         <nav ref={strip} className="shell-v2-station-strip shell-v2-mock-strip" aria-label="Cockpit stations" data-testid="shell-v2-station-strip">
           {visiblePrimary.map((item, index) => renderTab(item, index, primaryTabs, groups.primary))}
         </nav>
@@ -590,11 +605,11 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
             event.currentTarget.open = false;
             event.currentTarget.querySelector("summary")?.focus();
           }}>
-          <summary className="shell-v2-station-more-summary shell-v2-mock-more-summary" aria-label="More stations" data-testid="shell-v2-mock-more-trigger"
+          <summary className="shell-v2-station-more-summary shell-v2-mock-more-summary" aria-label={wideTabs && moreStationLabel ? `${moreStationLabel}, more stations` : "More stations"} data-testid="shell-v2-mock-more-trigger"
             onClick={event => {
               const details = event.currentTarget.closest("details");
               if (details && !details.open) mockBar.onMoreOpen?.();
-            }}>More ▾</summary>
+            }}>{wideTabs && moreStationLabel ? moreStationLabel : "More"} ▾</summary>
           <div className="shell-v2-station-more-menu shell-v2-mock-more-menu" role="group" aria-label="More stations" data-testid="shell-v2-mock-more-menu">
             {overflowPrimary.length > 0 && <div className="shell-v2-mock-more-group" data-testid="shell-v2-mock-overflow-tabs">
               {overflowPrimary.map((item, index) => renderTab(item, fitCount + index, primaryTabs, groups.primary, true))}
@@ -616,13 +631,12 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
           </div>
         </details>
         <div ref={mockMeasureRef} className="shell-v2-mock-measure" aria-hidden="true">
-          {primaryTabs.map(item => (
-            <span key={item.id} className="shell-v2-mock-measure-tab" data-active={(!panelHidden && activeTabIdForUi === item.id) || undefined}>
-              <StationArt item={item} size={16} />
-              <span>{item.label}</span>
-              {reordering && <span className="shell-v2-mock-measure-move" />}
-            </span>
-          ))}
+          {measureTabs}
+          <span className="shell-v2-mock-measure-more">More ▾</span>
+        </div>
+        <div ref={mockWideMeasureRef} className="shell-v2-mock-measure" data-wide="true" aria-hidden="true">
+          {measureTabs}
+          <span className="shell-v2-mock-measure-more">{moreStationLabel ?? "More"} ▾</span>
         </div>
       </div>
       <div className="shell-v2-mock-right">

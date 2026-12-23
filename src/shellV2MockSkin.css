@@ -1113,6 +1113,33 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-measure-tab {
   font-weight: 600;
   white-space: nowrap;
 }
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-measure-more {
+  padding: 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+}
+/* The mock's own spacing, only while every tab fits with it. The measuring row carries the same numbers. */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-tabs-slot[data-wide],
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-tabs-slot[data-wide] > .shell-v2-mock-strip,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-measure[data-wide] {
+  gap: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-tabs-slot[data-wide] > .shell-v2-mock-strip,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-measure[data-wide] {
+  padding-left: 20px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-tabs-slot[data-wide] > .shell-v2-mock-strip .shell-v2-station-tab > button[id^="station-tab-"],
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-measure[data-wide] > .shell-v2-mock-measure-tab {
+  padding: 0 12px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-tabs-slot[data-wide] > .shell-v2-mock-strip .shell-v2-station-tab > button[id^="station-tab-"][aria-pressed="true"],
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-measure[data-wide] > .shell-v2-mock-measure-tab[data-active="true"] {
+  padding: 0 16px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-tabs-slot[data-wide] > .shell-v2-mock-more > .shell-v2-mock-more-summary,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-measure[data-wide] > .shell-v2-mock-measure-more {
+  padding: 0 14px;
+}
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-measure-move {
   width: 52px;
   height: 1px;
