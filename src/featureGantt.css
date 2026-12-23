@@ -557,6 +557,10 @@ html[data-skin="final-mock"][data-theme="light"] .fg-pill[data-tone="frozen"] {
   color: var(--mock-ink, #2b1840);
 }
 
+html[data-skin="final-mock"][data-theme="light"] .fg-axis-now {
+  color: #0b5f5a;
+}
+
 html[data-skin="final-mock"] .fg-empty-chart {
   margin: 0;
   padding: 28px 18px;

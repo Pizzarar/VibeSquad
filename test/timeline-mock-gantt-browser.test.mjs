@@ -758,10 +758,14 @@ test("timeline mock match: real estimate ends, short connectors, axis, tint, pan
     for (const [mode, attrs] of [["light", { theme: "light" }], ["plain", { theme: "dark", plain: "1" }]]) {
       await page.evaluate(a => { document.documentElement.removeAttribute("data-plain"); Object.assign(document.documentElement.dataset, a); }, attrs);
       await page.waitForTimeout(300);
-      const pairs = await page.evaluate(() => [...document.querySelectorAll(".fg-kpi-label, .fg-row-title, .fg-row-sub, .fg-bar-label, .fg-axis-tick, .fg-axis-now")].map(e => {
+      const pairs = await page.evaluate(() => {
+        const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+        const rgb = css => { ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = css; ctx.fillRect(0, 0, 1, 1); const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data; return `rgb(${r}, ${g}, ${b})`; };
+        return [...document.querySelectorAll(".fg-kpi-label, .fg-row-title, .fg-row-sub, .fg-bar-label, .fg-axis-tick, .fg-axis-now")].map(e => {
         const bgSel = e.matches(".fg-kpi-label") ? ".fg-kpis" : e.matches(".fg-bar-label") ? ".fg-future-tint" : ".fg-chart-scroll";
-        return [e.className + ":" + e.textContent, getComputedStyle(e).color, getComputedStyle(document.querySelector(bgSel)).backgroundColor];
-      }));
+        return [e.className + ":" + e.textContent, rgb(getComputedStyle(e).color), rgb(getComputedStyle(document.querySelector(bgSel)).backgroundColor)];
+        });
+      });
       const low = pairs.map(([n, c, b]) => [n, +contrastRatio(parseRgb(c), parseRgb(b)).toFixed(2)]).filter(x => x[1] < 4.5);
       assert.deepEqual(low, [], `${mode} text contrast`);
       if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `gantt-${mode}-1920.png`) });
