@@ -1,5 +1,7 @@
 import type { DecisionItem } from "./BoringDecisionDesk";
 import type { ReturnDigest, ReturnPlayable } from "./returnDigest";
+import type { SchedulerStatus } from "./shellV2Logic";
+import type { BoxBar, BoxStatus } from "./usageHelpers";
 
 export const DISCOVERY_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const LANDING_KEY = "vs.home.landing";
@@ -113,4 +115,143 @@ export function buildHomePortfolio(
     }
   }
   return { decide: decisions, active, discovery, watch };
+}
+
+export type PromisedProgress = { pct: number | null; done: number; total: number };
+
+const DONE_STATES = new Set(["done", "landed", "merged"]);
+
+/** Computes % of authorized promises built from SchedulerStatus. Returns pct=null when no promises are tracked. */
+export function computePromisedProgress(scheduler: SchedulerStatus | null): PromisedProgress {
+  const promises = scheduler?.promises;
+  if (!scheduler || !Array.isArray(promises) || promises.length === 0) {
+    return { pct: null, done: 0, total: 0 };
+  }
+  const workState = new Map<string, string>();
+  for (const w of scheduler.work) workState.set(w.workId, w.state.toLowerCase());
+  let done = 0;
+  for (const p of promises) {
+    const landing = typeof p.landing === "string" ? p.landing.toLowerCase() : "";
+    const state = typeof p.state === "string" ? p.state.toLowerCase() : "";
+    const linkedDone = Array.isArray(p.workIds) && p.workIds.length > 0
+      && p.workIds.every(id => DONE_STATES.has(workState.get(id) ?? ""));
+    if (landing === "landed" || DONE_STATES.has(state) || linkedDone) done += 1;
+  }
+  return { pct: Math.round((done / promises.length) * 100), done, total: promises.length };
+}
+
+/** Sums recorded USD spend across scheduler work rows (falling back to project agentSpend). Returns null if none recorded. */
+export function computePortfolioSpend(scheduler: SchedulerStatus | null): number | null {
+  if (!scheduler) return null;
+  let workTotal = 0;
+  let seenWork = false;
+  for (const w of scheduler.work) {
+    const usd = w.spend?.usd;
+    if (typeof usd === "number" && Number.isFinite(usd) && usd >= 0) {
+      workTotal += usd;
+      seenWork = true;
+    }
+  }
+  if (seenWork) return workTotal;
+  let agentTotal = 0;
+  let seenAgent = false;
+  for (const proj of Object.values(scheduler.projects)) {
+    for (const row of proj.agentSpend ?? []) {
+      if (typeof row.usd === "number" && Number.isFinite(row.usd) && row.usd >= 0) {
+        agentTotal += row.usd;
+        seenAgent = true;
+      }
+    }
+  }
+  return seenAgent ? agentTotal : null;
+}
+
+export type HomeAwayRow = {
+  key: string;
+  projectId: string;
+  projectName: string;
+  kind: "pass" | "merge";
+  at: string;
+  text: string;
+};
+
+/** Flattens and sorts real "While you were away" change entries from ReturnDigest (newest first). */
+export function recentAwayEntries(digest: ReturnDigest | null, limit = 5): HomeAwayRow[] {
+  if (!digest?.projects?.length) return [];
+  const rows: (HomeAwayRow & { ts: number })[] = [];
+  for (const project of digest.projects) {
+    for (const change of project.changes ?? []) {
+      for (const entry of change.entries ?? []) {
+        if (!entry.text) continue;
+        const parsed = Date.parse(entry.at);
+        const ts = Number.isFinite(parsed) ? parsed : 0;
+        rows.push({
+          key: `${project.projectId}:${entry.kind}:${entry.at}:${entry.text}`,
+          projectId: project.projectId,
+          projectName: project.name,
+          kind: entry.kind,
+          at: entry.at,
+          text: entry.text,
+          ts,
+        });
+      }
+    }
+  }
+  rows.sort((a, b) => b.ts - a.ts);
+  return rows.slice(0, limit).map(({ ts: _ts, ...row }) => row);
+}
+
+/** Human-readable elapsed wait duration from a real timestamp, or null when timestamp is missing/invalid. */
+export function formatWaitingDuration(sinceMs: number | null | undefined, nowMs: number): string | null {
+  if (typeof sinceMs !== "number" || !Number.isFinite(sinceMs) || sinceMs <= 0 || sinceMs > nowMs) return null;
+  const mins = Math.floor((nowMs - sinceMs) / 60_000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+export type HomeLimitBoxInput = {
+  id: string;
+  label: string;
+  status: BoxStatus;
+  bars: readonly Pick<BoxBar, "kind" | "window" | "leftPct" | "leftText" | "resetText" | "stale">[];
+};
+
+export type HomeLimitRow = {
+  id: string;
+  label: string;
+  window: string;
+  leftPct: number;
+  leftText: string;
+  resetText: string;
+  stale: boolean;
+  tone: "pink" | "amber" | "mint";
+};
+
+/** Selects the tightest real limit bar per active provider box for Home's compact Limits panel. */
+export function homeLimitsRows(boxes: readonly HomeLimitBoxInput[], limit = 4): HomeLimitRow[] {
+  const rows: HomeLimitRow[] = [];
+  for (const box of boxes) {
+    if (box.status === "off" || box.status === "not installed") continue;
+    const limitBars = box.bars.filter(b => b.kind === "limit");
+    if (!limitBars.length) continue;
+    const tightest = limitBars.reduce((min, b) => (b.leftPct < min.leftPct ? b : min), limitBars[0]);
+    const leftPct = Math.round(Math.max(0, Math.min(100, tightest.leftPct)));
+    const tone: HomeLimitRow["tone"] = leftPct < 20 ? "pink" : leftPct < 50 ? "amber" : "mint";
+    rows.push({
+      id: box.id,
+      label: box.label,
+      window: tightest.window,
+      leftPct,
+      leftText: tightest.leftText,
+      resetText: tightest.resetText,
+      stale: Boolean(tightest.stale),
+      tone,
+    });
+    if (rows.length >= limit) break;
+  }
+  return rows;
 }

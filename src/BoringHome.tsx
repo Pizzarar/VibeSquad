@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from "react";
 import type { DecisionItem } from "./BoringDecisionDesk";
-import { NEEDS_YOU_VISIBLE, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
+import { NEEDS_YOU_VISIBLE, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import { openDecideAt } from "./decideLink";
 import { computeDecideCounts, formatDecideCount } from "./decideCounts";
 import { useProposalCounts } from "./proposalCounts";
 import {
-  buildHomePortfolio, readTryHistory, recordTryVisit,
-  rememberUndatedResults, saveTryHistory, type HomeTryRow,
+  buildHomePortfolio, computePortfolioSpend, computePromisedProgress,
+  formatWaitingDuration, homeLimitsRows, readTryHistory, recentAwayEntries,
+  recordTryVisit, rememberUndatedResults, saveTryHistory, type HomeTryRow,
 } from "./homePortfolio";
 import { fetchReturnDigest, type ReturnDigest } from "./returnDigest";
 import { refreshTeams, saveTeams, SLEEP_FOLDER_NAME, UNASSIGNED, type FolderDef, type TeamDef, type TeamView } from "./teams";
@@ -21,7 +22,24 @@ import { knownFolderNames, projectOrder } from "./projectOrderActions";
 import { MainMarker } from "./MainMarker";
 import { isThrowawayLane } from "../server/lane-pure.mjs";
 import { UtilityIcon } from "./utilityIcons";
+import { formatUsd, readSkin, SKIN_EVENT, type SchedulerStatus } from "./shellV2Logic";
+import { useSchedulerStatus } from "./BoringShellV2";
+import { useUsage } from "./UsageDashboard";
+import { providerBoxes } from "./usageHelpers";
+import { railInitials } from "./shellV2RailInitials";
+import { inkFor } from "./pixel";
 import "./boringHome.css";
+import "./boringHomeMock.css";
+
+const subscribeSkin = (notify: () => void) => {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener(SKIN_EVENT, notify);
+  window.addEventListener("storage", notify);
+  return () => {
+    window.removeEventListener(SKIN_EVENT, notify);
+    window.removeEventListener("storage", notify);
+  };
+};
 
 type Props = {
   owner: string;
@@ -49,6 +67,7 @@ export const HOME_PROJECTS_VISIBLE = 6;
 const HOME_DIGEST_TIMEOUT_MS = 15_000;
 
 export function BoringHome({ owner, inWorkspace, decisions, decideCount, decideCountsByProject, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
+  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
   const [history, setHistory] = useState(() => readTryHistory(owner));
   const [error, setError] = useState(false);
@@ -93,6 +112,38 @@ export function BoringHome({ owner, inWorkspace, decisions, decideCount, decideC
     setHistory(current => recordTryVisit(current, row.id, action, Date.now()));
   const projectButton = (id: string, name: string) =>
     <button type="button" className="home-project-link" onClick={() => onOpenProject(id)}>{name}</button>;
+
+  if (skinOn) {
+    return (
+      <HomeMockView
+        digest={digest}
+        error={error}
+        onRetry={() => setRequest(value => value + 1)}
+        decideRows={decideRows}
+        badgeCount={badgeCount}
+        active={active}
+        discovery={discovery}
+        watch={watch}
+        showAllTry={showAllTry}
+        setShowAllTry={setShowAllTry}
+        moreTry={moreTry}
+        record={record}
+        restoredFocus={restoredFocus}
+        views={views}
+        folders={folders}
+        projectModel={projectModel}
+        renderDirection={renderDirection}
+        now={now}
+        onNewProject={onNewProject}
+        onOpenProject={onOpenProject}
+        onOpenLane={onOpenLane}
+        onOpenAttention={onOpenAttention}
+        onOpenAttentionRow={onOpenAttentionRow}
+        onOpenMain={onOpenMain}
+        decideCountsByProject={countsByProject}
+      />
+    );
+  }
 
   return (
     <div className="home-portfolio" data-testid="boring-home-view">
@@ -164,12 +215,377 @@ export function BoringHome({ owner, inWorkspace, decisions, decideCount, decideC
   );
 }
 
+type DecideEntry =
+  | { row: NeedsYouRow; since: number; priority: number }
+  | { item: DecisionItem; since: number; priority: number };
+
+type HomeMockViewProps = {
+  digest: ReturnDigest | null;
+  error: boolean;
+  onRetry: () => void;
+  decideRows: DecideEntry[];
+  badgeCount: number | null;
+  active: HomeTryRow[];
+  discovery: HomeTryRow[];
+  watch: ReturnType<typeof buildHomePortfolio>["watch"];
+  showAllTry: boolean;
+  setShowAllTry: (value: boolean | ((prev: boolean) => boolean)) => void;
+  moreTry: number;
+  record: (row: HomeTryRow, action: "openedAt" | "restoredAt") => void;
+  restoredFocus: React.MutableRefObject<string | null>;
+  views: TeamView[];
+  folders: FolderDef[];
+  projectModel: typeof boringSidebarModel;
+  renderDirection: (team: TeamDef) => ReactNode;
+  now: number;
+  onNewProject?: () => void;
+  onOpenProject: (projectId: string) => void;
+  onOpenLane: (view: TeamView, laneId: string, model: ReturnType<typeof boringSidebarModel>) => void;
+  onOpenAttention: () => void;
+  onOpenAttentionRow: (row: NeedsYouRow) => void;
+  onOpenMain: (view: TeamView) => void;
+  decideCountsByProject: ReadonlyMap<string, number>;
+};
+
+function HomeMockView({
+  digest, error, onRetry, decideRows, badgeCount, active, discovery, watch,
+  showAllTry, setShowAllTry, moreTry, record, restoredFocus,
+  views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject,
+  onOpenLane, onOpenAttention, onOpenAttentionRow, onOpenMain, decideCountsByProject,
+}: HomeMockViewProps) {
+  const schedulerFeed = useSchedulerStatus(true);
+  const usage = useUsage(null);
+  const [projectsMenuOpen, setProjectsMenuOpen] = useState(false);
+  const [newFolderSignal, setNewFolderSignal] = useState(0);
+  const projectsMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!projectsMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (projectsMenuRef.current && !projectsMenuRef.current.contains(event.target as Node)) {
+        setProjectsMenuOpen(false);
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setProjectsMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [projectsMenuOpen]);
+
+  const scheduler: SchedulerStatus | null = schedulerFeed.status;
+  const promised = useMemo(() => computePromisedProgress(scheduler), [scheduler]);
+  const totalSpend = useMemo(() => computePortfolioSpend(scheduler), [scheduler]);
+  const awayEntries = useMemo(() => recentAwayEntries(digest, 5), [digest]);
+  const limitRows = useMemo(() => {
+    const boxes = providerBoxes(usage.data?.providers, now);
+    return homeLimitsRows(boxes, 4);
+  }, [usage.data?.providers, now]);
+
+  const agentsWorking = views.reduce((sum, v) => sum + (v.running > 0 ? v.running : 0), 0);
+  const topDecide = decideRows[0] ?? null;
+  const topHeadline = topDecide
+    ? ("row" in topDecide ? needsYouReason(topDecide.row.item) || topDecide.row.who : topDecide.item.ask)
+    : "Nothing needs you right now";
+  const topMeta = (() => {
+    if (!topDecide) return "All open decisions are cleared. New items will show up here.";
+    const wait = formatWaitingDuration(topDecide.since, now);
+    if ("row" in topDecide) {
+      return [topDecide.row.project, wait ? `waiting ${wait}` : null, topDecide.row.who].filter(Boolean).join(", ");
+    }
+    const base = [topDecide.item.squadName ?? topDecide.item.squad, wait ? `waiting ${wait}` : null].filter(Boolean).join(", ");
+    const decides = topDecide.item.decides?.trim();
+    return decides ? `${base}. ${decides}` : base;
+  })();
+  const openTopDecide = () => {
+    if (!topDecide) {
+      onOpenAttention();
+      return;
+    }
+    if ("row" in topDecide) {
+      if (topDecide.row.chatDecisionId) openDecideAt(topDecide.row.chatDecisionId);
+      else openNeedsYouRow(topDecide.row, onOpenAttentionRow);
+      return;
+    }
+    openDecideAt(topDecide.item.id);
+  };
+
+  return (
+    <div className="home-portfolio home-mock-shell mock-win" data-testid="boring-home-view">
+      <header className="mock-ramp home-mock-ramp">
+        <h1 className="home-mock-ramp-title">Home: all projects</h1>
+        <span className="mock-win-btns" aria-hidden="true">
+          <span className="mock-win-btn-min" />
+          <span className="mock-win-btn-max" />
+          <span className="mock-win-btn-close" />
+        </span>
+      </header>
+
+      <div className="home-mock-toolbar" role="toolbar" aria-label="Home actions">
+        <div className="home-mock-toolbar-left">
+          {onNewProject && (
+            <button type="button" id="home-new-project" className="mock-t" onClick={onNewProject}>
+              New project
+            </button>
+          )}
+          <button type="button" className="mock-t" onClick={() => setNewFolderSignal(n => n + 1)}>
+            New folder
+          </button>
+          <div className="home-mock-projects-menu-wrap" ref={projectsMenuRef}>
+            <button
+              type="button"
+              className="mock-t"
+              aria-haspopup="menu"
+              aria-expanded={projectsMenuOpen}
+              onClick={() => setProjectsMenuOpen(open => !open)}
+            >
+              Projects ▾
+            </button>
+            {projectsMenuOpen && (
+              <div className="home-mock-projects-menu" role="menu" aria-label="Jump to project">
+                {views.length > 0 ? views.map(view => (
+                  <button
+                    key={view.team.id}
+                    type="button"
+                    role="menuitem"
+                    className="mock-t"
+                    onClick={() => {
+                      setProjectsMenuOpen(false);
+                      onOpenProject(view.team.id);
+                    }}
+                  >
+                    <span>{view.team.name}</span>
+                    {view.running > 0 && <span className="home-mock-lane-state">{view.running} active</span>}
+                  </button>
+                )) : <div className="home-mock-projects-menu-empty">No projects</div>}
+              </div>
+            )}
+          </div>
+        </div>
+        {totalSpend !== null && (
+          <span className="home-mock-toolbar-spend" data-testid="home-mock-spend">
+            {formatUsd(totalSpend)} spent
+          </span>
+        )}
+      </div>
+
+      <section className="home-mock-kpi-strip" aria-label="Studio status">
+        <button type="button" className="home-mock-kpi" data-tone="pink" data-testid="home-kpi-decide" onClick={onOpenAttention}>
+          <span className="home-mock-kpi-num">{formatDecideCount(badgeCount)}</span>
+          <span className="home-mock-kpi-label">to decide</span>
+        </button>
+        <div className="home-mock-kpi" data-tone="amber" data-testid="home-kpi-try">
+          <span className="home-mock-kpi-num">{digest ? active.length : "—"}</span>
+          <span className="home-mock-kpi-label">to try</span>
+        </div>
+        <div className="home-mock-kpi" data-tone="mint" data-testid="home-kpi-working">
+          <span className="home-mock-kpi-num">{agentsWorking}</span>
+          <span className="home-mock-kpi-label">agents working</span>
+        </div>
+        <div
+          className="home-mock-kpi"
+          data-tone="muted"
+          data-testid="home-kpi-promised"
+          title={promised.pct !== null ? `${promised.done} of ${promised.total} promised items built` : "No promised work tracked yet"}
+        >
+          <span className="home-mock-kpi-num">{promised.pct !== null ? `${promised.pct}%` : "—"}</span>
+          <span className="home-mock-kpi-label">
+            {promised.pct !== null ? "of promised work built" : "promised work not tracked"}
+          </span>
+        </div>
+      </section>
+
+      <div className="home-mock-body">
+        {error && (
+          <p className="home-mock-error" role="alert">
+            <span>Could not load playable results or project status.</span>
+            <button type="button" className="mock-b2" onClick={onRetry}>Retry</button>
+          </p>
+        )}
+
+        <section className="home-mock-start" aria-labelledby="home-start-heading" data-testid="home-start-here">
+          <div className="home-mock-start-copy">
+            <h2 id="home-start-heading" className="home-mock-start-eyebrow">Start here</h2>
+            <p className="home-mock-start-title">{topHeadline}</p>
+            <p className="home-mock-start-meta">{topMeta}</p>
+          </div>
+          <button
+            type="button"
+            className={topDecide ? "mock-b1 home-mock-start-cta" : "mock-b2 home-mock-start-cta"}
+            onClick={openTopDecide}
+          >
+            Decide
+          </button>
+        </section>
+
+        <HomeProjects
+          views={views}
+          folders={folders}
+          projectModel={projectModel}
+          renderDirection={renderDirection}
+          now={now}
+          onNewProject={onNewProject}
+          onOpenProject={onOpenProject}
+          onOpenLane={onOpenLane}
+          onOpenAttention={onOpenAttention}
+          onOpenMain={onOpenMain}
+          decideCountsByProject={decideCountsByProject}
+          watch={watch}
+          mockLayout
+          newFolderSignal={newFolderSignal}
+        />
+
+        <div className="home-mock-bottom-grid">
+          <section className="home-mock-section" aria-labelledby="home-try">
+            <div className="home-mock-section-head">
+              <h2 id="home-try" className="home-mock-section-title">Ready to try</h2>
+              <span className="mock-rule" aria-hidden="true" />
+            </div>
+            {active.length ? (
+              <ul className="home-mock-list" aria-label="Unopened results">
+                {(showAllTry ? active : active.slice(0, HOME_TRY_VISIBLE)).map(row => (
+                  <li className="home-mock-try-row" key={row.id}>
+                    <div className="home-mock-try-main">
+                      <span className="home-mock-dot" data-tone="amber" aria-hidden="true" />
+                      <span className="home-mock-try-label">{row.label}</span>
+                      <button type="button" className="home-mock-try-project" onClick={() => onOpenProject(row.projectId)}>
+                        {row.projectName}
+                      </button>
+                      {row.noteCount > 0 && <span className="home-mock-count-pill">{row.noteCount} {row.noteCount === 1 ? "note" : "notes"}</span>}
+                    </div>
+                    <a
+                      className="mock-b2 home-mock-try-btn"
+                      href={row.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      ref={link => {
+                        if (link && restoredFocus.current === row.id) {
+                          link.focus();
+                          restoredFocus.current = null;
+                        }
+                      }}
+                      onClick={() => record(row, "openedAt")}
+                      onAuxClick={event => { if (event.button === 1) record(row, "openedAt"); }}
+                    >
+                      Try it
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            ) : !error && (
+              <p className="home-mock-empty" role="status">
+                {digest ? "No unopened results" : "Loading playable results…"}
+              </p>
+            )}
+            {moreTry > 0 && (
+              <button type="button" className="mock-t home-mock-lane-more" aria-expanded={showAllTry}
+                onClick={() => setShowAllTry(value => !value)}>
+                {showAllTry ? "▾ Show fewer" : `▸ +${moreTry} more results`}
+              </button>
+            )}
+            {!!discovery.length && (
+              <details className="home-mock-discovery">
+                <summary>Discovery <span className="home-mock-count-pill">{discovery.length}</span></summary>
+                <ul className="home-mock-list">
+                  {discovery.map(row => (
+                    <li className="home-mock-try-row" key={row.id}>
+                      <div className="home-mock-try-main">
+                        <span className="home-mock-dot" data-tone="muted" aria-hidden="true" />
+                        <span className="home-mock-try-label">{row.label}</span>
+                        <button type="button" className="home-mock-try-project" onClick={() => onOpenProject(row.projectId)}>
+                          {row.projectName}
+                        </button>
+                      </div>
+                      <button type="button" className="mock-t" aria-label={`Restore ${row.label}`} onClick={() => {
+                        restoredFocus.current = row.id;
+                        if (active.length >= HOME_TRY_VISIBLE) setShowAllTry(true);
+                        record(row, "restoredAt");
+                      }}>
+                        Restore
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </section>
+
+          <section className="home-mock-section" aria-labelledby="home-away">
+            <div className="home-mock-section-head">
+              <h2 id="home-away" className="home-mock-section-title">While you were away</h2>
+              <span className="mock-rule" aria-hidden="true" />
+            </div>
+            {awayEntries.length > 0 ? (
+              <ul className="home-mock-list">
+                {awayEntries.map(entry => {
+                  const tone = entry.kind === "merge" ? "mint" : /block/i.test(entry.text) ? "pink" : "cyan";
+                  return (
+                    <li className="home-mock-away-row" key={entry.key}>
+                      <span className="home-mock-dot" data-tone={tone} aria-hidden="true" />
+                      <span>
+                        <strong>{entry.text}</strong>{" "}
+                        <span className="home-mock-away-meta">{entry.projectName}</span>
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="home-mock-empty">
+                {digest ? "No recent updates recorded." : error ? "Updates unavailable." : "Loading recent updates…"}
+              </p>
+            )}
+          </section>
+
+          <section className="home-mock-section" aria-labelledby="home-limits" data-testid="home-limits-panel">
+            <div className="home-mock-section-head">
+              <h2 id="home-limits" className="home-mock-section-title">Limits</h2>
+              <span className="mock-rule" aria-hidden="true" />
+            </div>
+            {limitRows.length > 0 ? (
+              <ul className="home-mock-limits">
+                {limitRows.map(row => (
+                  <li
+                    className="home-mock-limit-row"
+                    key={row.id}
+                    data-tone={row.tone}
+                    data-stale={row.stale || undefined}
+                    title={`${row.label} (${row.window}): ${row.leftText} · ${row.resetText}${row.stale ? " · stale" : ""}`}
+                  >
+                    <span className="home-mock-limit-name">{row.label}</span>
+                    <span className="home-mock-limit-track" aria-hidden="true">
+                      <span className="home-mock-limit-fill" style={{ width: `${row.leftPct}%` }} />
+                    </span>
+                    <span className="home-mock-limit-pct">
+                      {row.stale ? `${row.leftPct}%*` : row.leftText}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="home-mock-empty">
+                {usage.error ? "Limit data unavailable." : usage.data ? "No limit data yet." : "Loading limits…"}
+              </p>
+            )}
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "attention" | "onOpenAttentionRow" | "decideCount"> & {
   decideCountsByProject: ReadonlyMap<string, number>;
   watch: ReturnType<typeof buildHomePortfolio>["watch"];
+  mockLayout?: boolean;
+  newFolderSignal?: number;
 };
 
-function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, watch }: ProjectsProps) {
+function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, watch, mockLayout, newFolderSignal }: ProjectsProps) {
   // Only the Home cards use this roster. Project actions still receive the full view.
   const cardViews = new Map(views.map((view): [TeamView, TeamView] => {
     const lanes = view.lanes.filter(({ lane }) => !lane.id.toLowerCase().startsWith("bk-") && !isThrowawayLane(lane.id));
@@ -272,6 +688,13 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     const name = window.prompt("New folder name")?.trim();
     if (name) void update(() => changeFolder({ op: "createFolder", name }));
   };
+  const lastFolderSignal = useRef(0);
+  useEffect(() => {
+    if (newFolderSignal && newFolderSignal !== lastFolderSignal.current) {
+      lastFolderSignal.current = newFolderSignal;
+      createFolder();
+    }
+  }, [newFolderSignal]);
   const renameFolder = (folder: FolderDef) => {
     const name = window.prompt("Rename folder", folder.name)?.trim();
     if (name && name !== folder.name) void update(async () => {
@@ -349,6 +772,154 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     const isMain = view === main;
     const reorderable = !isMain && team.id !== UNASSIGNED.id;
     const group = folder?.name ?? "";
+    if (mockLayout) {
+      const tileColor = team.color || "#9b72e8";
+      const tileInk = inkFor(tileColor);
+      const isRunning = cardView.running > 0 || Boolean(status?.running);
+      const isHeld = Boolean(status?.held) || heldByDirection;
+      const subState = projectErr ? "error" : isHeld ? "held" : isRunning ? "running" : "idle";
+      const subLead = projectErr
+        ? "Needs attention"
+        : isHeld
+          ? "On hold"
+          : isRunning
+            ? (cardView.running > 0 ? `${cardView.running} ${cardView.running === 1 ? "agent" : "agents"} working` : "Building")
+            : (folder?.asleep ? "Asleep" : "Idle");
+      return (
+        <article
+          className="home-mock-project-card"
+          key={team.id}
+          data-testid={`home-project-${team.id}`}
+          data-main={isMain || undefined}
+          data-order-id={reorderable ? team.id : undefined}
+          data-order-group={group}
+          data-drop={drag?.over === team.id ? drag?.where : undefined}
+        >
+          <div className="home-mock-project-head">
+            <button
+              type="button"
+              className="home-mock-tile"
+              data-main={isMain || undefined}
+              style={{ background: tileColor, color: tileInk }}
+              aria-label={`Open ${team.name}`}
+              onClick={() => onOpenProject(team.id)}
+            >
+              {railInitials(team.name)}
+            </button>
+            <div className="home-mock-project-head-copy">
+              <div className="home-mock-project-title-row">
+                <button type="button" className="home-mock-project-name" onClick={() => onOpenProject(team.id)}>
+                  {team.name}
+                </button>
+                {isMain && <MainMarker />}
+                <span className="home-mock-card-tools">
+                  {reorderable && (
+                    <span
+                      className="home-drag-grip"
+                      aria-hidden="true"
+                      title="Drag to reorder (or use Move up and Move down in Actions)"
+                      onPointerDown={event => {
+                        if (event.button !== 0 || dragRef.current) return;
+                        event.currentTarget.setPointerCapture(event.pointerId);
+                        updateDrag({ id: team.id, group, grip: event.currentTarget, pointer: event.pointerId, where: "before" });
+                      }}
+                      onPointerMove={moveDrag}
+                      onPointerUp={event => { if (dragRef.current?.pointer === event.pointerId) finishDrag(true); }}
+                      onPointerCancel={event => { if (dragRef.current?.pointer === event.pointerId) finishDrag(false); }}
+                      onLostPointerCapture={event => { if (dragRef.current?.pointer === event.pointerId) finishDrag(false); }}
+                    >
+                      ⠿
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="home-mock-icon-btn"
+                    aria-label={`${team.name} actions`}
+                    aria-haspopup="menu"
+                    disabled={pending}
+                    onClick={event => {
+                      const trigger = event.currentTarget;
+                      openContextMenu(event, [...teamCtxItems(view, { folders }), {
+                        label: "Remove project…", danger: true, separatorBefore: true,
+                        run: () => { setError(""); setRemoving({ team, returnTo: captureFocusReturn(trigger) }); },
+                      }]);
+                    }}
+                  >
+                    ⋯
+                  </button>
+                </span>
+              </div>
+              <div className="home-mock-project-sub" data-state={subState}>
+                <span>{subLead}</span>
+                {projectDecideCount > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      className="home-mock-need-btn"
+                      aria-label={`${projectDecideCount} need you in ${team.name}`}
+                      onClick={onOpenAttention}
+                    >
+                      {projectDecideCount} need you
+                    </button>
+                  </>
+                )}
+                {renderDirection(team)}
+              </div>
+            </div>
+          </div>
+
+          <span className="mock-rule home-mock-project-rule" aria-hidden="true" />
+
+          <ul className="home-mock-lane-list" aria-label={`${team.name} lanes`}>
+            {(expanded ? sortedLanes : sortedLanes.slice(0, laneLimit)).map(lane => {
+              const statusText = lane.err ? "error" : lane.needsYou ? "needs you" : lane.running ? "building"
+                : lane.brainstormStatus === "none" && lane.leadStatus === "none" ? "ready to start" : "idle";
+              const dotTone = lane.err ? "pink" : lane.needsYou ? "amber" : lane.running ? "cyan"
+                : statusText === "ready to start" ? "hollow" : "muted";
+              return (
+                <li className="home-mock-lane-row" key={lane.laneId}>
+                  <button type="button" className="home-mock-lane-btn" onClick={() => onOpenLane(view, lane.laneId, model)}>
+                    <span className="home-mock-dot" data-tone={dotTone} aria-hidden="true" />
+                    <span className="home-mock-lane-name">{lane.name}</span>
+                    <span className="home-mock-lane-state" data-status={statusText}>{statusText}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          {moreLanes > 0 && (
+            <button
+              type="button"
+              className="mock-t home-mock-lane-more"
+              aria-expanded={expanded}
+              onClick={() => setExpandedLanes(current => ({ ...current, [team.id]: !expanded }))}
+            >
+              {expanded ? "▾ Show fewer" : `▸ ${moreLanes} more`}
+            </button>
+          )}
+          <div className="home-mock-card-actions">
+            <button
+              type="button"
+              className="mock-b2"
+              aria-label={isMain ? `Open ${team.name} Buddy chat` : `Open ${team.name}`}
+              onClick={() => isMain ? onOpenMain(view) : onOpenProject(team.id)}
+            >
+              Open
+            </button>
+            <button
+              type="button"
+              className="mock-t"
+              disabled={pending}
+              aria-label={`${sleepAction} ${team.name}`}
+              onClick={() => void toggleProjectSleep(team, folder)}
+            >
+              {sleepAction}
+            </button>
+          </div>
+        </article>
+      );
+    }
     return (
       <article className="home-column home-project-card" key={team.id} data-testid={`home-project-${team.id}`}
         data-main={isMain || undefined} data-order-id={reorderable ? team.id : undefined} data-order-group={group}
@@ -404,6 +975,69 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
       </article>
     );
   };
+
+  if (mockLayout) {
+    return (
+      <section aria-label="Projects" className="home-mock-projects-section">
+        {error && !removing && <p className="home-mock-error" role="alert">{error}</p>}
+        {(main || allActive.length > 0) && (
+          <div className="home-mock-projects-grid">
+            {main && card(main, folders.find(folder => folder.name === main.team.folder))}
+            {activeViews.map(view => card(view))}
+          </div>
+        )}
+        {hiddenProjects > 0 && (
+          <button type="button" className="mock-t home-mock-lane-more" aria-expanded={showAllProjects}
+            onClick={() => setShowAllProjects(value => !value)}>
+            {showAllProjects ? "▾ Show fewer" : `▸ +${hiddenProjects} more projects`}
+          </button>
+        )}
+        {folderGroups.map(({ folder, views: projects, needsYou, err }) => (
+          <section key={folder.name} aria-label={folder.name} className="home-mock-folder">
+            {folder.name !== SLEEP_FOLDER_NAME && (
+              <div className="home-mock-folder-controls">
+                <button type="button" className="mock-t" disabled={pending} aria-label={`${folder.name} folder actions`} aria-haspopup="menu"
+                  onClick={event => openContextMenu(event, [
+                    { label: "Rename folder…", run: () => renameFolder(folder) },
+                    { label: "Delete folder", danger: true, run: () => deleteFolder(folder) },
+                  ])}>⋯</button>
+                <button type="button" className="mock-t" disabled={pending}
+                  aria-label={`${folder.asleep ? "Wake" : "Sleep"} folder ${folder.name}`}
+                  onClick={() => void update(() => changeFolder({ op: "setFolderAsleep", name: folder.name, asleep: !folder.asleep }))}>
+                  {folder.asleep ? "Wake folder" : "Sleep folder"}
+                </button>
+              </div>
+            )}
+            <details open={openFolders[folder.name] ?? !folder.asleep} onToggle={event => {
+              const expanded = event.currentTarget.open;
+              setOpenFolders(current => {
+                if ((current[folder.name] ?? !folder.asleep) === expanded) return current;
+                return rememberOpenFolders({ ...current, [folder.name]: expanded });
+              });
+            }}>
+              <summary>
+                {folder.name} <span className="home-mock-count-pill">{projects.length}</span>
+                {folder.asleep && <span className="home-mock-count-pill">Asleep</span>}
+                {needsYou > 0 && <span className="home-mock-count-pill" data-status={err ? "error" : "needs you"}>{needsYou} need you</span>}
+              </summary>
+              {projects.length > 0 ? <div className="home-mock-projects-grid">{projects.map(view => card(view, folder))}</div>
+                : <p className="home-mock-empty">No projects</p>}
+            </details>
+          </section>
+        ))}
+        {!main && allActive.length === 0 && folderGroups.length === 0 && <p className="home-mock-empty">No projects</p>}
+        {removing && createPortal(
+          <Modal title={`Remove ${removing.team.name}?`} onClose={pending ? () => {} : dismiss} footer={<>
+            <button type="button" className="btn ghost small" disabled={pending} onClick={dismiss}>Cancel</button>
+            <button type="button" className="btn bad small" disabled={pending}
+              onClick={() => void confirmRemove(removing.team)}>{pending ? "Removing…" : "Remove project"}</button>
+          </>}>
+            <p>Removes the project from the shared registry. Agents and files are kept.</p>
+            {error && <p role="alert">{error}</p>}
+          </Modal>, document.body)}
+      </section>
+    );
+  }
 
   return (
     <section aria-labelledby="home-projects" className="home-projects">
