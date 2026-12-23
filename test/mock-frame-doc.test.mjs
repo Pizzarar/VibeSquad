@@ -114,7 +114,8 @@ test("shell: fixed CSP shell, mock only inside one escaped srcdoc attribute, inn
   // Hostile title cannot break out either, and buildMockShell defaults to inert sandbox "".
   const t = buildMockShell("<p>x</p>", `"><script>alert(1)</script>`);
   assert.ok(!t.includes("<script>"), "title escaped");
-  assert.match(t, /<iframe sandbox="" csp=/, "buildMockShell defaults to inert sandbox");
+  assert.match(t, /<iframe sandbox="" tabindex="-1" csp=/, "buildMockShell defaults to inert sandbox");
+  assert.doesNotMatch(t, /<iframe[^>]*\binert\b/, "scripts-off iframe omits inert so wheel scroll works");
   assert.equal(escapeAttr(`a&"<>'`), "a&amp;&quot;&lt;&gt;'");
 });
 
@@ -126,6 +127,8 @@ test("MockFrame.tsx spreads the module props and adds no sandbox/sanitizer of it
   assert.ok(!/sandbox\s*=/.test(src), "sandbox comes only from mockFrameDoc.ts");
   assert.ok(!/sanitizeHtmlPreview|from "\.\/FilePreview"/.test(src), "must not reuse FilePreview's sanitizer");
   assert.ok(!/\bsrc\s*=/.test(src), "srcdoc only, never src");
+  assert.ok(!/\binert\b/.test(src.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "")), "outer frame omits inert so wheel scroll works");
+  assert.match(src, /tabIndex=\{scripts \? undefined : -1\}/, "outer frame keeps tabIndex=-1 while scripts are off");
 });
 
 // @Dra seat fix H2 + L2: scripts default to off (empty sandbox on outer and inner frame); explicit scripts:true enables allow-scripts.
@@ -136,7 +139,8 @@ test("H2: scripts default to off (empty sandbox on outer and inner frame); expli
   assert.equal(off.props.sandbox, MOCK_SANDBOX_INERT); assert.equal(off.props.sandbox, "");
   assert.equal(off.props.csp, MOCK_CSP);
   assert.doesNotMatch(off.props.srcDoc, /allow-scripts/);
-  assert.match(off.props.srcDoc, /<iframe sandbox="" csp=/);
+  assert.match(off.props.srcDoc, /<iframe sandbox="" tabindex="-1" csp=/);
+  assert.doesNotMatch(off.props.srcDoc, /<iframe[^>]*\binert\b/);
   const on = getMockFrameProps("<p>x</p>", "T", { scripts: true });
   assert.equal(on.props.sandbox, MOCK_SANDBOX);
   assert.match(on.props.srcDoc, /<iframe sandbox="allow-scripts" csp=/);
@@ -163,7 +167,8 @@ test("L2: full self-contained HTML page renders script-less with styles/markup i
   assert.equal(off.props.sandbox, "");
   assert.equal(off.props.csp, MOCK_CSP);
   assert.doesNotMatch(off.props.srcDoc, /allow-scripts/);
-  assert.match(off.props.srcDoc, /<iframe sandbox="" csp=/);
+  assert.match(off.props.srcDoc, /<iframe sandbox="" tabindex="-1" csp=/);
+  assert.doesNotMatch(off.props.srcDoc, /<iframe[^>]*\binert\b/);
   assert.ok(off.props.mockDoc.startsWith(MOCK_PROLOGUE));
   assert.equal(off.props.mockDoc.slice(MOCK_PROLOGUE.length), fullPage);
   assert.ok(off.props.srcDoc.includes("background:#121212"));

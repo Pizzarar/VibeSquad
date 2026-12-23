@@ -529,3 +529,56 @@ test("scripts-off default: page renders with inline styles and its script does n
     await ctx.close().catch(() => {});
   }
 });
+
+test("scripts-off default: 600x400 frame holding a 3000px mock scrolls with the mouse wheel", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { ctx, page } = await openParent();
+  try {
+    const html = [
+      "<!doctype html>",
+      "<html><head><style>html,body{margin:0;padding:0}#tall{height:3000px;background:linear-gradient(#123,#abc)}</style></head>",
+      '<body><div id="tall">top</div></body></html>',
+    ].join("");
+    const markup = renderToStaticMarkup(React.createElement(MockFrame, { html, title: "Tall inert preview" }));
+    assert.match(markup, /data-scripts="off"/);
+    assert.match(markup, /sandbox=""/);
+    assert.doesNotMatch(markup, /allow-scripts/);
+
+    const attrs = await page.evaluate(({ markup }) => {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = markup;
+      const f = tpl.content.firstElementChild;
+      f.id = "tall-inert-mock";
+      f.style.width = "600px";
+      f.style.height = "400px";
+      f.style.display = "block";
+      f.style.border = "0";
+      document.getElementById("host").appendChild(f);
+      return Object.fromEntries([...f.attributes].map((a) => [a.name, a.value]));
+    }, { markup });
+    assert.equal(attrs.sandbox, "");
+    assert.equal(attrs.tabindex, "-1");
+    assert.equal("inert" in attrs, false, "outer iframe must not be inert");
+
+    const innerFrame = page.frameLocator("#tall-inert-mock").locator("iframe");
+    const innerAttrs = await innerFrame.evaluate((el) => Object.fromEntries([...el.attributes].map((a) => [a.name, a.value])));
+    assert.equal(innerAttrs.sandbox, "");
+    assert.equal(innerAttrs.tabindex, "-1");
+    assert.equal("inert" in innerAttrs, false, "inner iframe must not be inert");
+
+    const innerDoc = page.frameLocator("#tall-inert-mock").frameLocator("iframe");
+    await innerDoc.locator("#tall").waitFor({ state: "visible", timeout: 10_000 });
+    const before = await innerDoc.locator("html").evaluate(() => window.scrollY);
+    assert.equal(before, 0);
+
+    const box = await page.locator("#tall-inert-mock").boundingBox();
+    assert.ok(box && box.width === 600 && box.height === 400);
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, 600);
+    await page.waitForTimeout(250);
+    const after = await innerDoc.locator("html").evaluate(() => window.scrollY);
+    assert.ok(after > 0, `expected wheel to scroll scripts-off mock, got scrollY=${after}`);
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+});

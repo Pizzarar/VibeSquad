@@ -2617,7 +2617,11 @@ async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
     if (sm && read) {
       const r = await mockRoutes.getScreenPngHandler(project, decodeURIComponent(sm[1]), o);
       if (r.status !== 200) return send(r);
-      res.writeHead(200, { "content-type": "image/png", "cache-control": "private, max-age=60" });
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "x-content-type-options": "nosniff",
+        "cache-control": "private, max-age=60",
+      });
       return res.end(r.body);
     }
     if (route === "/from-screen" && !read) return send(await mockRoutes.createFromScreenHandler(project, { screenId: body.screenId ?? body.id }, o));

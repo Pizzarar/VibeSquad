@@ -52,7 +52,13 @@ export function resolveWireframeRoute(opts: {
     };
   }
 
-  const screenId = opts.defaultScreen ?? "settings";
+  if (!opts.defaultScreen) {
+    return {
+      defaultView: "mock",
+    };
+  }
+
+  const screenId = opts.defaultScreen;
   const artifactId = opts.linkedArtifactForScreen?.(screenId);
   const validLinked = artifactId && ARTIFACT_ID_RE.test(artifactId) ? artifactId : undefined;
   return {
