@@ -423,7 +423,7 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
     ];
     const activeConfirm = confirm ? confirmBody(confirm) : null;
     return (
-      <div ref={holdRef} className="shell-v2-hold shell-v2-mock-hold" role="group" aria-label="Hold" data-testid="shell-v2-hold"
+      <div ref={holdRef} className="shell-v2-hold" role="group" aria-label="Hold" data-testid="shell-v2-hold"
         data-project-held={allTarget.held || undefined}
         data-owns-escape={(menuOpen || !!confirm) || undefined}
         onKeyDown={event => {
