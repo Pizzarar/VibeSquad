@@ -999,7 +999,7 @@ export function BoringShellV2({ project, onNeedsProject, projectViews, projectFo
       {cockpit.navigation}
       {controllerFlip}
       {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="menu" />}
-      {project && <CrunchToggle key={project.id} teamId={project.id} variant="boring" />}
+      {project && <CrunchToggle key={`crunch:${project.id}`} teamId={project.id} variant="boring" />}
       {revert}
       {classic}
       <PlainToggle />
