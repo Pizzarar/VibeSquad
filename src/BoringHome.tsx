@@ -20,6 +20,8 @@ import type { boringSidebarModel } from "./BoringAde";
 import { mainView } from "./projectOrder";
 import { knownFolderNames, projectOrder } from "./projectOrderActions";
 import { MainMarker } from "./MainMarker";
+import { usePendingPromises } from "./ShellV2PromiseTrack";
+import type { WaitingRow } from "./proposalsWaiting";
 import { isThrowawayLane } from "../server/lane-pure.mjs";
 import { UtilityIcon } from "./utilityIcons";
 import { formatUsd, readSkin, SKIN_EVENT, type SchedulerStatus } from "./shellV2Logic";
@@ -258,6 +260,9 @@ function HomeMockView({
   useStationFrameTitle(inMockFrame ? "Home: all projects" : null);
   const schedulerFeed = useSchedulerStatus(true);
   const usage = useUsage(null);
+  // Sorted so a drag reorder does not restart the feed.
+  const okProjectIds = useMemo(() => views.map(view => view.team.id).filter(id => id !== UNASSIGNED.id).sort(), [views]);
+  const waitingOk = usePendingPromises(okProjectIds);
   const [projectsMenuOpen, setProjectsMenuOpen] = useState(false);
   const [newFolderSignal, setNewFolderSignal] = useState(0);
   const projectsMenuRef = useRef<HTMLDivElement>(null);
@@ -414,6 +419,21 @@ function HomeMockView({
         </div>
       </section>
 
+      <section className="home-mock-start" aria-labelledby="home-start-heading" data-testid="home-start-here">
+        <div className="home-mock-start-copy">
+          <h2 id="home-start-heading" className="home-mock-start-eyebrow">Start here</h2>
+          <p className="home-mock-start-title">{topHeadline}</p>
+          <p className="home-mock-start-meta">{topMeta}</p>
+        </div>
+        <button
+          type="button"
+          className={topDecide ? "mock-b1 home-mock-start-cta" : "mock-b2 home-mock-start-cta"}
+          onClick={openTopDecide}
+        >
+          Decide
+        </button>
+      </section>
+
       <div className="home-mock-body">
         {error && (
           <p className="home-mock-error" role="alert">
@@ -421,21 +441,12 @@ function HomeMockView({
             <button type="button" className="mock-b2" onClick={onRetry}>Retry</button>
           </p>
         )}
-
-        <section className="home-mock-start" aria-labelledby="home-start-heading" data-testid="home-start-here">
-          <div className="home-mock-start-copy">
-            <h2 id="home-start-heading" className="home-mock-start-eyebrow">Start here</h2>
-            <p className="home-mock-start-title">{topHeadline}</p>
-            <p className="home-mock-start-meta">{topMeta}</p>
-          </div>
-          <button
-            type="button"
-            className={topDecide ? "mock-b1 home-mock-start-cta" : "mock-b2 home-mock-start-cta"}
-            onClick={openTopDecide}
-          >
-            Decide
-          </button>
-        </section>
+        {waitingOk.error && (
+          <p className="home-mock-feed-note" role="status" data-testid="home-ok-feed-error">
+            <span>Plans waiting for your OK could not refresh.</span>
+            <button type="button" className="mock-t" aria-label="Retry loading plans waiting for your OK" onClick={waitingOk.refresh}>Retry</button>
+          </p>
+        )}
 
         <HomeProjects
           views={views}
@@ -454,6 +465,7 @@ function HomeMockView({
           newFolderSignal={newFolderSignal}
           scheduler={scheduler}
           activeTryRows={active}
+          waitingOkRows={waitingOk.rows}
           onRecordTry={record}
         />
 
@@ -603,10 +615,11 @@ type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "atten
   newFolderSignal?: number;
   scheduler?: SchedulerStatus | null;
   activeTryRows?: readonly HomeTryRow[];
+  waitingOkRows?: readonly WaitingRow[];
   onRecordTry?: (row: HomeTryRow, action: "openedAt" | "restoredAt") => void;
 };
 
-function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, watch, mockLayout, newFolderSignal, scheduler = null, activeTryRows = [], onRecordTry }: ProjectsProps) {
+function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, watch, mockLayout, newFolderSignal, scheduler = null, activeTryRows = [], waitingOkRows = [], onRecordTry }: ProjectsProps) {
   // Only the Home cards use this roster. Project actions still receive the full view.
   const cardViews = new Map(views.map((view): [TeamView, TeamView] => {
     const lanes = view.lanes.filter(({ lane }) => !lane.id.toLowerCase().startsWith("bk-") && !isThrowawayLane(lane.id));
@@ -802,6 +815,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
         scheduler,
         view: cardView,
         activeTryRows,
+        pending: waitingOkRows,
         now,
       });
       const hasBuildingWork = featureRows.some(row => row.state === "building" || row.state === "checking");
@@ -925,7 +939,11 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
                     <button
                       type="button"
                       className="home-mock-lane-btn"
-                      onClick={() => feature.state === "needs you" ? onOpenAttention() : onOpenProject(team.id)}
+                      onClick={() => {
+                        if (feature.decideId) openDecideAt(feature.decideId);
+                        else if (feature.state === "needs you" || feature.state === "needs your ok") onOpenAttention();
+                        else onOpenProject(team.id);
+                      }}
                     >
                       <span className="home-mock-dot" data-tone={feature.dotTone} aria-hidden="true" />
                       <span className="home-mock-lane-name">{feature.name}</span>
