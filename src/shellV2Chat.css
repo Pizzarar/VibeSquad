@@ -993,8 +993,10 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock
   flex: 1 0 100%;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer-row > .shell-v2-chat-config-toggle {
-  flex: 0 1 auto;
-  margin-inline: -8px auto;
+  flex: 1 1 64px; /* a long name shortens with … before it pushes Send to another line */
+  max-width: max-content;
+  margin-inline: 0;
+  gap: 4px;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer-row > .shell-v2-chat-dictate {
   flex: none;
@@ -1077,4 +1079,61 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer > .one-chat-armed:not([data-tone="blocking"], [data-tone="err"]) > :is(span, button, button:hover) {
   background: none;
   color: var(--mock-ink);
+}
+
+/* The context line, Tools and the turn buttons in the mock's flat, square style. `.composer` outranks the 34px floor in shellV2RightStack.css. */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .shell-v2-chat-status > .btn {
+  border: 0;
+  border-radius: 0;
+  background: var(--panel-hi);
+  color: var(--mock-body);
+  font-size: 13px;
+  font-weight: 600;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .composer-row > :is(.boring-composer-icon, .composer-stop-btn, .composer-interrupt-btn) {
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 0;
+  background: var(--panel-hi);
+  color: var(--mock-body);
+  font-size: 13px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .composer-row > .shell-v2-chat-config-toggle {
+  min-height: 28px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer :is(.shell-v2-chat-status > .btn, .composer-row > .boring-composer-icon, .composer-row > .composer-stop-btn, .composer-row > .composer-interrupt-btn):is(:hover, :focus-visible, [aria-expanded="true"]):not(:disabled) {
+  background: var(--violet);
+  color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .composer-row > .composer-interrupt-btn:disabled {
+  color: var(--muted);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-chat-dictate > svg { display: none; }
+/* These widths are inside the message box's frame, so they differ from the old look's cutoffs above.
+   Mid-turn in a side column, Dictate is a microphone, so the buttons, the model and Send share one line. */
+@container one-chat-row (max-width: 360px) {
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .composer-row:has(> .composer-stop-btn) > .shell-v2-chat-dictate {
+    min-width: 28px;
+    padding: 4px 6px;
+
+    > svg { display: block; }
+    > span { display: none; }
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .composer-row > .shell-v2-chat-config-toggle { padding-inline: 4px; }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .composer-interrupt-label { display: none; }
+}
+@container one-chat-row (max-width: 254px) {
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .composer-row > .shell-v2-chat-dictate {
+    min-width: 28px;
+    padding: 4px 6px;
+
+    > svg { display: block; }
+    > span { display: none; }
+  }
+  /* The turn buttons take their own line, with room for the word; model, Dictate and Send share the next. */
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .composer-row > .composer-interrupt-btn { flex: 1 0 auto; }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .composer-interrupt-label { display: inline; }
 }

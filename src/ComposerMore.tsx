@@ -112,7 +112,7 @@ export function ComposerMore({ items, compact, config }: { items: ComposerMoreIt
         data-testid="composer-more-btn"
         onClick={() => (open ? close() : setOpen(true))}
       >
-        {config && mock ? <span>{mockPickerLabel(config)} <span aria-hidden="true">▾</span></span> : config ? (
+        {config && mock ? <><span className="shell-v2-chat-config-model">{mockPickerLabel(config)}</span><span aria-hidden="true">▾</span></> : config ? (
           <>
             {config.provider && <span className="shell-v2-chat-config-provider" data-staged={config.staged || undefined}>{config.provider}</span>}
             <span className="shell-v2-chat-config-model">{config.model}</span>

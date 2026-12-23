@@ -965,8 +965,11 @@ export function Composer({
           ]}
         />}
         {mock && dictation.supported && (
-          <button type="button" className="shell-v2-chat-dictate" data-testid="one-chat-dictate" aria-pressed={dictation.listening} disabled={busy || switching}
-            title={dictation.listening ? "Stop listening" : "Speak instead of typing. Nothing is sent until you press Send."} onClick={dictation.toggle}>{dictation.listening ? "Stop" : "Dictate"}</button>
+          <button type="button" className="shell-v2-chat-dictate" data-testid="one-chat-dictate" aria-pressed={dictation.listening} aria-label={dictation.listening ? "Stop dictating" : "Dictate"} disabled={busy || switching}
+            title={dictation.listening ? "Stop listening" : "Speak instead of typing. Nothing is sent until you press Send."} onClick={dictation.toggle}>
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><rect x="6" y="1.5" width="4" height="8" rx="2" /><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5" /></svg>
+            <span>{dictation.listening ? "Stop" : "Dictate"}</span>
+          </button>
         )}
         <button className={compactOverlordChat ? "btn shell-v2-chat-send" : "btn"} disabled={busy || draftEmpty || sendOff} onClick={send} title={sendBlocked ? sendBlocked : running ? "Queue for after current turn (or click Send this now to steer)" : undefined}>
           {switching ? "Switching…" : running && !compactOverlordChat ? "Queue" : "Send"}
