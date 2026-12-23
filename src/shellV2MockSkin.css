@@ -421,18 +421,181 @@ html[data-skin="final-mock"][data-plain="1"] .mock-row:focus-visible {
   background-color: var(--panel-hi);
 }
 
-/* Single 50px top strip (Block B1 top bar) under final-mock on every Shell v2 page. */
+/* Single 50px top strip (Block B1 top bar) and starfield shell frame under final-mock on every Shell v2 page. */
 html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"] {
   grid-template-rows: 0 50px minmax(0, 1fr);
+  background: var(--bg) var(--mock-stars-img);
+  image-rendering: pixelated;
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  color: var(--text);
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .boring-app[data-shell="v2"] {
+  background-image: none;
+  background-color: var(--bg);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"][data-cockpit] {
   grid-template-rows: 50px minmax(0, 1fr);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:has(> .shell-v2-home-rail) > .shell-v2-home-rail {
   inset-block-start: 50px;
+  background: transparent;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:has(> .shell-v2-home-rail) > .shell-v2-frame {
   margin-inline-start: -66px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"] > .boring-main {
+  background: transparent;
+}
+@media (min-width: 1091px) {
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]) {
+    --shell-v2-right-width: clamp(350px, 25vw, 480px);
+    column-gap: 6px;
+    padding-inline-end: 8px;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]):has(> .shell-v2-right-stack) > .shell-v2-right-stack {
+    margin-block-end: 8px;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]):has(> .shell-v2-right-stack) > .boring-main {
+    margin-block-end: 8px;
+  }
+  /* Full size chat on non-cockpit views (Home, Decide, etc.). */
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]):has(> .shell-v2-right-stack[data-chat-full="true"]) > .boring-main {
+    display: none;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]):has(> .shell-v2-right-stack[data-chat-full="true"]) > .shell-v2-right-stack {
+    grid-area: 3 / 1 / 4 / -1;
+  }
+  /* Cockpit grid spacing & splitter matching the mock. */
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid {
+    gap: 6px;
+    padding: 0 8px 8px 0;
+    background: transparent;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid:not([data-build]) {
+    grid-template-columns: 66px minmax(0, 1fr) 0 var(--cockpit-chat-width, clamp(350px, 25vw, 480px));
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid[data-build="true"] {
+    grid-template-columns: 66px minmax(0, 1fr) 0 var(--cockpit-chat-width, clamp(350px, 25vw, 480px));
+  }
+  /* Collapse double gap around the 0-wide splitter track so station-to-chat matches the mock's 6px gutter. */
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid > .shell-v2-right-stack:not([data-chat-full="true"]) {
+    margin-inline-start: -6px;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid .shell-v2-splitter {
+    position: relative;
+    z-index: 10;
+    width: 12px;
+    margin-inline: -9px -3px;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid .shell-v2-splitter::after {
+    background: transparent;
+    width: 2px;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid .shell-v2-splitter:is(:hover, :focus-visible, [data-dragging])::after {
+    background: var(--cyan);
+  }
+  /* Full size chat on cockpit views (keeps 66px rail and 50px top bar). */
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid:has(> .shell-v2-right-stack[data-chat-full="true"]) {
+    grid-template-columns: 66px minmax(0, 1fr);
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid:has(> .shell-v2-right-stack[data-chat-full="true"]) > :is(.shell-v2-cockpit-center, .shell-v2-build-timeline, .shell-v2-splitter) {
+    display: none;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid:has(> .shell-v2-right-stack[data-chat-full="true"]) > .shell-v2-right-stack {
+    grid-area: 1 / 2 / -1 / -1;
+  }
+}
+/* Station panel .win / .ramp frame under final-mock (Timeline owns its own locked .fg-win.mock-win). */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel[data-mock-own-frame="true"] {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-win {
+  border-style: solid;
+  border-width: 0;
+  border-radius: 0;
+  border-image: var(--mock-win-img) 16 / 16px repeat;
+  padding: 6px 10px 10px 6px;
+  background: var(--panel) content-box;
+  color: var(--text);
+  overflow: hidden;
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-station-panel.mock-win {
+  border-image: none;
+  border: 1px solid var(--line);
+  padding: 5px 9px 9px 5px;
+  background: var(--panel);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-win > .shell-v2-station-header.mock-ramp {
+  flex: none;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 6px 3px 10px;
+  border: 0;
+  border-radius: 0;
+  gap: 10px;
+  flex-wrap: nowrap;
+  color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-ramp-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px 0 6px;
+  background: var(--panel-hi);
+  border-bottom: 1px solid var(--line);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar > .shell-v2-station-actions {
+  margin-inline-start: 0;
+  gap: 2px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar > .shell-v2-station-actions button.mock-t {
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--mock-body);
+  font-size: 13px;
+  font-weight: 600;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar > .shell-v2-station-actions button.mock-t:hover:not(:disabled),
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar > .shell-v2-station-actions button.mock-t[aria-pressed="true"] {
+  background: var(--violet);
+  color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar-meta .shell-v2-station-badge {
+  border-radius: 0;
+  font-size: 12px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel[data-mock-own-frame="true"] > .shell-v2-station-body {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-win > .shell-v2-station-body {
+  background: transparent;
 }
 /* Even if chat mode is active underneath, never show the chat header above an open station panel. */
 html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"] > .boring-main:has(> .shell-v2-workspace > .shell-v2-station-panel:not([hidden])) > .boring-topbar {
@@ -447,9 +610,9 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar {
   height: 50px;
   min-height: 50px;
   max-height: 50px;
-  padding: 0 10px;
+  padding: 0 16px 0 12px;
   background: var(--bg);
-  border-bottom: 2px solid var(--line);
+  border-bottom: 0;
   color: var(--text);
   position: relative;
   z-index: 20;

@@ -1,10 +1,11 @@
 import { WorkingSignal, useRunnerLink } from "./WorkingSignal";
 import { liveProjectState } from "./workingSignalLogic";
-import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type DragEvent, type FormEvent } from "react";
 import { useOpenDecisions } from "./BoringDecisionDesk";
 import { migrateLastFolder, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { refreshTeams, SLEEP_FOLDER_NAME, snapshotTeams, type FolderDef } from "./teams";
 import { setPref } from "./prefs";
+import { readSkin, SKIN_EVENT } from "./shellV2Logic";
 import { useTheme } from "./useBotFace";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { initials, inkFor } from "./pixel";
@@ -63,6 +64,15 @@ function readCollapsed(): Record<string, boolean> {
   return {};
 }
 
+const subscribeSkin = (notify: () => void) => {
+  window.addEventListener(SKIN_EVENT, notify);
+  window.addEventListener("storage", notify);
+  return () => {
+    window.removeEventListener(SKIN_EVENT, notify);
+    window.removeEventListener("storage", notify);
+  };
+};
+
 export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, onProject, onNewProject, onSettings, onDecide, variant }: {
   projects: RailProject[];
   decideCount: number | null;
@@ -76,6 +86,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
   variant?: "cockpit";
 }) {
   const link = useRunnerLink();
+  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
   const openDecisions = useOpenDecisions();
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [moreBelow, setMoreBelow] = useState(false);
@@ -286,7 +297,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
           <WorkingSignal marker="label" running={railRunning} className="shell-v2-rail-working-label" testId="rail-working-label" />
           <span className="shell-v2-rail-state">{live.short}</span>
         </button>
-        {needsYou > 0 && <button type="button" className="shell-v2-rail-decide-jump"
+        {!skinOn && needsYou > 0 && <button type="button" className="shell-v2-rail-decide-jump"
           aria-label={`Open in Decide (${name})`} title="Open in Decide"
           onClick={() => openProjectInDecide(id)}>Open in Decide</button>}
         {canEdit && <button type="button" className="shell-v2-rail-action" aria-label={`Move ${name} to folder…`}
@@ -411,8 +422,8 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
           </div>
         </details>
         <span className="shell-v2-rail-spacer" aria-hidden="true" />
-        {canEdit && <RailDecide count={decideCount} onDecide={onDecide} />}
-        <button type="button" className="shell-v2-rail-gear" aria-label="Settings" title="Settings" onClick={onSettings}>⚙</button>
+        {canEdit && !skinOn && <RailDecide count={decideCount} onDecide={onDecide} />}
+        <button type="button" className="shell-v2-rail-gear" aria-label="Settings" title="Settings" onClick={onSettings}>{skinOn ? "Settings" : "⚙"}</button>
       </> : <div className="shell-v2-rail-utilities" role="group" aria-label="Cockpit utilities">
         {onNewProject && <button type="button" className="shell-v2-rail-new-project" title="New project"
           aria-label="New project" aria-haspopup="dialog" data-testid="shell-v2-new-project-btn"

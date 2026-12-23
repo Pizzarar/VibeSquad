@@ -27,6 +27,9 @@ import { resolveRightChatTarget } from "./skyZonesLogic";
 import type { TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
+import { readSkin, SKIN_EVENT } from "./shellV2Logic";
+import { useRunnerLink } from "./WorkingSignal";
+import { liveRunning } from "./workingSignalLogic";
 import { getOneChatArmed, oneChatFoldOn, setOneChatChip, useOneChatArmed, type OneChatChip } from "./oneChatPrefill";
 import { useOneChatReceipts } from "./oneChatReceipts";
 import { focusOneChat } from "./prefillOverlordChat";
@@ -34,6 +37,14 @@ import "./shellV2RightStack.css";
 import "./shellV2Chat.css";
 
 const pendingAnswers = new Set<string>();
+const subscribeSkin = (notify: () => void) => {
+  window.addEventListener(SKIN_EVENT, notify);
+  window.addEventListener("storage", notify);
+  return () => {
+    window.removeEventListener(SKIN_EVENT, notify);
+    window.removeEventListener("storage", notify);
+  };
+};
 /** One Chat's own composer. A minimized chat still shows it (only the transcript folds), so it can still take a reply. */
 const ONE_CHAT_COMPOSER = "#shell-v2-overlord-chat .composer textarea";
 const composerOnScreen = (selector: string) => !!document.querySelector<HTMLElement>(selector)?.offsetParent;
@@ -400,6 +411,9 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
 }) {
   const items = useOpenDecisions();
   const refreshError = useDecisionRefreshError();
+  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const link = useRunnerLink();
+  const [chatFull, setChatFull] = useState(false);
   const [ready, setReady] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
@@ -454,6 +468,12 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const noteFallback = target.kind !== "project-overlord" && target.note !== null;
   const laneCount = chatView?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
   const directingLanes = `directing ${laneCount} ${laneCount === 1 ? "lane" : "lanes"}`;
+  const workingCount = projectId === null
+    ? views.reduce((sum, item) => sum + liveRunning(item.running, link), 0)
+    : liveRunning(chatView?.running ?? 0, link);
+  const workingAgentsLabel = link === "up"
+    ? `${workingCount} ${workingCount === 1 ? "agent" : "agents"} working`
+    : "";
   const chatLabel = !overlord ? "Chat" : target.kind === "project-overlord" ? "Overlord chat" : `${target.label.split(" · ")[0]} chat`;
   const bugs = quickBugsPinForSquad(view);
   const role = useDeviceRole();
@@ -608,7 +628,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   }, []);
 
   return (
-    <aside ref={stack} className="shell-v2-right-stack" data-compact={compact || undefined} aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
+    <aside ref={stack} className="shell-v2-right-stack" data-compact={compact || undefined} data-chat-full={skinOn && chatFull ? "true" : undefined} aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
       <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded} data-chat-label={chatLabel}
         aria-describedby={canDecide && decisionCount > 0 ? toggleCountId : undefined}
         onClick={() => setExpanded(value => !value)}>
@@ -621,16 +641,45 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
         {showPanels && <BugsHitsPanel key={projectId} projectId={projectId} decisionOpen={false} openBugs={bugs && view && (
           <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>
         )} />}
-        <section id="shell-v2-overlord-chat" className="shell-v2-right-chat-panel" aria-label={overlord ? chatLabel : "Chat"}>
-          <header>
-            <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />{isOverlord || !overlord ? "Overlord" : "Chat"}</h2>
-            {target.kind === "hub-overlord" && hubFallback && <span className="shell-v2-right-chat-lanes" data-wrap title="This project has no running Overlord, so you are talking to the hub Overlord. Messages here go to the hub, not to this project.">hub chat · this project has no Overlord</span>}
-            {overlord && !isOverlord && <span className="shell-v2-right-chat-lanes" data-wrap title="The hub Overlord isn't running, so this chat goes to the lead named in the To line.">{target.label}</span>}
-            {isOverlord && !hubFallback && <span className="shell-v2-right-chat-lanes" title={directingLanes}>{directingLanes}</span>}
-            {overlord && <button type="button" aria-expanded={!chatClosed} onClick={() => setChatClosed(value => !value)}>
-              {chatClosed ? "Expand chat" : "Minimize chat"}
-            </button>}
-          </header>
+        <section id="shell-v2-overlord-chat" className={skinOn ? "shell-v2-right-chat-panel mock-win" : "shell-v2-right-chat-panel"} aria-label={overlord ? chatLabel : "Chat"}>
+          {skinOn ? (
+            <header className="mock-vbar shell-v2-mock-vbar" data-testid="shell-v2-chat-vbar">
+              <h2 className="mock-px">{isOverlord || !overlord ? "Overlord" : "Chat"}</h2>
+              {target.kind === "hub-overlord" && hubFallback && <span className="shell-v2-right-chat-lanes" data-wrap title="This project has no running Overlord, so you are talking to the hub Overlord. Messages here go to the hub, not to this project.">hub chat · no Overlord</span>}
+              {overlord && !isOverlord && <span className="shell-v2-right-chat-lanes" data-wrap title="The hub Overlord isn't running, so this chat goes to the lead named in the To line.">{target.label}</span>}
+              {isOverlord && !hubFallback && workingAgentsLabel && <span className="shell-v2-right-chat-lanes" title={`${workingAgentsLabel} · ${directingLanes}`}>{workingAgentsLabel}</span>}
+              <button
+                type="button"
+                className="mock-t shell-v2-chat-full-btn"
+                data-testid="shell-v2-chat-full-toggle"
+                aria-pressed={chatFull}
+                onClick={() => {
+                  setChatFull(value => {
+                    const next = !value;
+                    if (next) setChatClosed(false);
+                    return next;
+                  });
+                }}
+              >
+                {chatFull ? "Back to side" : "Full size"}
+              </button>
+              <span className="mock-win-btns" aria-hidden="true">
+                <span className="mock-win-btn-min" />
+                <span className="mock-win-btn-max" />
+                <span className="mock-win-btn-close" />
+              </span>
+            </header>
+          ) : (
+            <header>
+              <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />{isOverlord || !overlord ? "Overlord" : "Chat"}</h2>
+              {target.kind === "hub-overlord" && hubFallback && <span className="shell-v2-right-chat-lanes" data-wrap title="This project has no running Overlord, so you are talking to the hub Overlord. Messages here go to the hub, not to this project.">hub chat · this project has no Overlord</span>}
+              {overlord && !isOverlord && <span className="shell-v2-right-chat-lanes" data-wrap title="The hub Overlord isn't running, so this chat goes to the lead named in the To line.">{target.label}</span>}
+              {isOverlord && !hubFallback && <span className="shell-v2-right-chat-lanes" title={directingLanes}>{directingLanes}</span>}
+              {overlord && <button type="button" aria-expanded={!chatClosed} onClick={() => setChatClosed(value => !value)}>
+                {chatClosed ? "Expand chat" : "Minimize chat"}
+              </button>}
+            </header>
+          )}
           {overlord
             ? <>
               <p className="shell-v2-right-chat-to" data-testid="shell-v2-right-chat-to" data-target-id={overlord.id} data-explicit={noteFallback || undefined}>To: <strong>{target.label}</strong>{target.kind === "hub-overlord" ? (hubFallback ? " (this project has none)" : "") : target.note && ` — ${target.note}`}</p>

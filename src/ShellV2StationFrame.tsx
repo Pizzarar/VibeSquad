@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { UnknownNote, useRunnerLink, useStationSchedulerFresh } from "./WorkingSignal";
 import { DEMO } from "./demoFlag";
 import { getDraft } from "./drafts";
@@ -9,6 +9,7 @@ import { oneChatOnScreen } from "./paletteOneChat";
 import { isLive, pinsForSquad } from "./pins";
 import { getPaseoState, sendMessage } from "./paseo";
 import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
+import { readSkin, SKIN_EVENT } from "./shellV2Logic";
 import { MascotBadge } from "./ShellV2Weird";
 import { mascotRoleFor } from "./shellV2WeirdAssets";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -20,6 +21,14 @@ import { getDeviceRole, getLocalReadOnly, useLocalReadOnly } from "./userName";
 
 const pending = new Set<string>();
 const LANE_ASK = "Review this part of the station and draft a Promise for owner approval before building.";
+const subscribeSkin = (notify: () => void) => {
+  window.addEventListener(SKIN_EVENT, notify);
+  window.addEventListener("storage", notify);
+  return () => {
+    window.removeEventListener(SKIN_EVENT, notify);
+    window.removeEventListener("storage", notify);
+  };
+};
 
 export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner, hideTitle, hidden }: {
   tab: StationTab;
@@ -35,6 +44,8 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   hidden?: boolean;
 }) {
   const view = useStationProject(project);
+  const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
+  const ownMockFrame = skinOn && tab.id === "timeline";
   const [pin, setPin] = useState(false);
   const [tag, setTag] = useState("");
   const [menu, setMenu] = useState(false);
@@ -114,9 +125,52 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
     }
   }
 
+  const mockTitle = projectName ? `${label}: ${projectName}` : label;
+  const mockFrame = skinOn && !ownMockFrame;
+
   return (
-    <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" data-looking-at={lookingAt} hidden={hidden || undefined} aria-labelledby={`station-tab-${tab.id}`}>
-      <header className="shell-v2-station-header">
+    <section
+      className={mockFrame ? "shell-v2-station-panel mock-win" : "shell-v2-station-panel"}
+      data-testid="shell-v2-station-panel"
+      data-looking-at={lookingAt}
+      data-mock-own-frame={ownMockFrame || undefined}
+      hidden={hidden || undefined}
+      aria-labelledby={`station-tab-${tab.id}`}
+    >
+      {!ownMockFrame && (mockFrame ? <>
+        <header className="shell-v2-station-header mock-ramp" data-testid="shell-v2-station-ramp">
+          <span className="mock-px shell-v2-station-ramp-title">{mockTitle}</span>
+          <span className="mock-win-btns" aria-hidden="true">
+            <span className="mock-win-btn-min" />
+            <span className="mock-win-btn-max" />
+            <span className="mock-win-btn-close" />
+          </span>
+        </header>
+        <div className="shell-v2-station-subbar" data-testid="shell-v2-station-subbar">
+          {!displayOnly && <div className="shell-v2-station-actions">
+            <button type="button" className="mock-t" aria-pressed={pin} onClick={() => { setPin(!pin); setMenu(false); }}>
+              {pin ? "Click what’s wrong" : "Pin a hit"}
+            </button>
+            <button type="button" className="mock-t" title="Add this to the right-side chat draft. Nothing is sent."
+              onClick={() => {
+                setMenu(false);
+                const id = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId ?? overlord?.agent.id;
+                if (!id) { setResult({ text: "No chat is open to add this to.", error: true }); return; }
+                setOneChatRecipient(null);
+                prefillOverlordChat(id, `${spot}\n`);
+                setResult({ text: "Added to the Overlord chat draft. Nothing was sent." });
+              }}>Ask Overlord</button>
+            <button type="button" className="mock-t" aria-expanded={menu} disabled={!canSend} onClick={() => { setMenu(!menu); setPin(false); }}>
+              Send to lane ▾
+            </button>
+          </div>}
+          <div className="shell-v2-station-subbar-meta">
+            {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
+            {(!Body || (link === "up" && schedulerFresh)) ? <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>
+              : <UnknownNote className="shell-v2-station-unknown" testId="shell-v2-station-unknown" />}
+          </div>
+        </div>
+      </> : <header className="shell-v2-station-header">
         {mascot && <MascotBadge role={mascot} more={moreLanes} moreLabel={`${moreLanes} more live ${moreLanes === 1 ? "lane" : "lanes"}`} />}
         {!hideTitle && <strong>{label}</strong>}
         {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
@@ -141,8 +195,8 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
             Send to lane ▾
           </button>
         </div>}
-      </header>
-      {menu && <div className="shell-v2-station-menu" aria-label="Send to lane">
+      </header>)}
+      {!ownMockFrame && menu && <div className="shell-v2-station-menu" aria-label="Send to lane">
         {lanes.length === 0 && <span>No live lanes in this project.</span>}
         {inChat && lanes.length > 0 && <span>Adds this to the One Chat draft. Nothing is sent until you press Send in One Chat. For:</span>}
         {lanes.map(({ id, label: lane, agent }) =>
@@ -151,8 +205,8 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
             void toLane(agent.id, lane);
           }}>{lane}</button>)}
       </div>}
-      {!displayOnly && pin && <div className="shell-v2-station-for">Click what looks wrong, then Ask Overlord.</div>}
-      {Body && forLine && <p className="shell-v2-station-for">{forLine}</p>}
+      {!ownMockFrame && !displayOnly && pin && <div className="shell-v2-station-for">Click what looks wrong, then Ask Overlord.</div>}
+      {!ownMockFrame && !mockFrame && Body && forLine && <p className="shell-v2-station-for">{forLine}</p>}
       <div className="shell-v2-station-body" data-pinning={pin || undefined} onClickCapture={event => {
         if (!pin || !(event.target instanceof Element)) return;
         event.preventDefault();
