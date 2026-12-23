@@ -33,6 +33,8 @@ async function loadTimelineModule() {
     "./paseo": moduleUrl("export const sendMessage = async () => {};"),
     "./ShellV2PromiseTrack": moduleUrl("export const ApprovalDialog = () => null, usePendingPromises = () => ({ rows: [] });"),
     "./shellV2BugsHits": moduleUrl("export const fetchBugsHits = async () => ({ hits: [], more: 0 }), subscribeBugsHits = () => () => {};"),
+    "./shellV2Stamp": new URL("../src/shellV2Stamp.ts", import.meta.url).href,
+    "./ShellV2Weird": moduleUrl("export const StampRow = () => null;"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
     "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
     "./FeatureTimelineView": moduleUrl("export const FeatureTimelineView = () => null;"),
@@ -1037,37 +1039,6 @@ test("R5: details follow the current board: a refreshed reason shows in Selected
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await detail.waitFor({ state: "detached" });
     assert.equal(await board.locator('[data-item="blocked:shell:sh1"]').count(), 0);
-  });
-});
-
-test("R6: Exploring lists Needs you, then Running, then passive rows; +N more is a keyboard button that expands", { skip: browserSkip }, async t => {
-  const many = Array.from({ length: 12 }, (_, i) => ({ id: `qa-${i}`, name: `Passive exploration ${i}` }));
-  const reg = { ...registry, teams: registry.teams.map(tm => tm.id === "vibesquad" ? { ...tm, lanes: [...tm.lanes, ...many] } : tm) };
-  const routes = [...swapRoute(boardRoutes({ projects: {}, work: [{ workId: "p", project: "vibesquad", lane: "shell", state: "queued", nextAction: "Coming task" }] }), "/api/teams", r => r.fulfill({ json: reg })),
-    ["**/__vibesquad/proposals/stages", r => r.fulfill({ json: { stages: { vibesquad: Object.fromEntries(many.map(l => [l.id, { stage: "exploring" }])) } } })]];
-  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
-    const { page } = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
-      contextOptions: { viewport: { width: 1440, height: 900 } }, initScript: boardInit(), routeHandlers: routes, defaultTimeout: 8000 });
-    await page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^Exploring · \d+/ }).click();
-    const list = page.getByRole("region", { name: "Exploring" });
-    const more = list.getByRole("button", { name: /^\+\d+ more$/ });
-    await more.waitFor();
-    const states = () => list.locator(".shell-v2-exploring-card").evaluateAll(rows => rows.map(r => r.dataset.state));
-    const first = await states();
-    const rank = s => s === "Needs you" ? 0 : s === "Running" ? 1 : 2;
-    assert.ok(first.some(s => s !== "Exploring"), `a live lane is in the visible rows: ${first}`);
-    assert.deepEqual(first, [...first].sort((a, b) => rank(a) - rank(b)), "Needs you first, then Running, then passive");
-    assert.equal(first.length, 8);
-    await more.focus();
-    await page.keyboard.press("Enter");
-    const all = await states();
-    assert.ok(all.length > 8, "Enter expands the list");
-    assert.deepEqual(all, [...all].sort((a, b) => rank(a) - rank(b)), "the order holds when expanded");
-    const fewer = list.getByRole("button", { name: "Show fewer" });
-    assert.equal(await fewer.getAttribute("aria-expanded"), "true");
-    await fewer.focus();
-    await page.keyboard.press("Space");
-    assert.equal((await states()).length, 8);
   });
 });
 

@@ -42,10 +42,10 @@ test("Shell v2 owner snags on Home, Project and Decide", { skip }, async t => {
         const bounds = await id("shell-v2-frame").boundingBox();
         assert.ok(bounds.height <= 120, `Shell frame is ${bounds.height}px tall`);
       };
+      // Home has no Promise track column since 12-22 (idea-3140); its list is Timeline's Coming.
       const track = id("shell-v2-track");
-      await track.locator(".shell-v2-track-heading").getByText("Live", { exact: true }).waitFor();
-      await track.getByTestId("shell-v2-live-lane").first().waitFor();
-      assert.equal(await track.getByTestId("shell-v2-promise-slot").count(), 0);
+      await card.waitFor();
+      assert.equal(await track.count(), 0);
       await checkFrame();
       await card.getByRole("button", { name: "VibeSquad", exact: true }).click();
       await id("shell-v2-cockpit-grid").waitFor();
