@@ -2372,6 +2372,7 @@ function OneDecideChatAskCard({
     forgetAskSend(sendKey);
   };
 
+  const errDetail = err || (failed && sendState?.error ? sendState.error : "");
   const shownErr = err || (failed && sendState?.error ? `Could not send: ${sendState.error}` : "");
 
   return (
@@ -2472,7 +2473,7 @@ function OneDecideChatAskCard({
           </div>
           {uncertainFail && (
             <div className="boring-decision-row-err" role="alert" data-testid={`decide-chat-uncertain-${offer.id}`}>
-              We didn&apos;t get a clear answer from the server, so your first try may have arrived. Editing is locked — tap Send again to retry the same reply, or Not now to dismiss.
+              We didn&apos;t get a clear answer from the server, so your first try may have arrived. Editing is locked — tap Send again to retry the same reply, or Not now to dismiss.{errDetail ? ` (${errDetail})` : ""}
             </div>
           )}
         </>
@@ -2482,7 +2483,7 @@ function OneDecideChatAskCard({
           Sending…
         </span>
       )}
-      {shownErr && <div className="boring-decision-row-err" role="alert">{shownErr}</div>}
+      {!(uncertainFail && canAnswer) && shownErr && <div className="boring-decision-row-err" role="alert">{shownErr}</div>}
     </article>
   );
 }

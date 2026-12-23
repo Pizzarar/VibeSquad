@@ -425,6 +425,8 @@ test("A (hub141): rejected vs uncertain failed chat ask — edited retry gets ne
   assert.doesNotMatch(cardSrc, /if\s*\(!canAnswer\s*\|\|\s*sending\s*\|\|\s*failed\)\s*return/, "dismiss handler must allow dismissing after failure");
   assert.doesNotMatch(cardSrc, /disabled=\{sending\s*\|\|\s*failed\}/, "Not now button must stay enabled after failure");
   assert.match(cardSrc, /if\s*\(e\.key\s*===\s*"Enter"\s*&&\s*!inputsLocked\s*&&\s*reply\.trim\(\)\)/, "Enter handler must honor inputsLocked");
+  assert.match(cardSrc, /\{!\(uncertainFail\s*&&\s*canAnswer\)\s*&&\s*shownErr\s*&&\s*<div className="boring-decision-row-err" role="alert">\{shownErr\}<\/div>\}/, "uncertain failure must not render a second alert alongside the uncertain warning");
+  assert.match(cardSrc, /data-testid=\{`decide-chat-uncertain-\$\{offer\.id\}`\}[\s\S]*?errDetail/, "uncertain alert includes the failure detail");
 
   // 2. runnerBridge status classification check (real module).
   const rbDir = mkdtempSync(join(tmpdir(), "vs-rb-hub141-"));
