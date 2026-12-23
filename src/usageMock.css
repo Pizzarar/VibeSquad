@@ -117,7 +117,7 @@ html[data-skin="final-mock"] .usage-mock-banner-copy {
   min-width: 0;
 }
 
-html[data-skin="final-mock"] .usage-mock-banner-title {
+html[data-skin="final-mock"] .usage-mock .usage-mock-banner-title {
   font-size: 24px;
   line-height: 1.15;
   color: var(--pink-t);
@@ -181,7 +181,7 @@ html[data-skin="final-mock"] .usage-mock-sec-title {
   white-space: nowrap;
 }
 
-html[data-skin="final-mock"] .usage-mock-sec-total {
+html[data-skin="final-mock"] .usage-mock .usage-mock-sec-total {
   font-size: 24px;
   line-height: 1;
   color: var(--text);
@@ -319,7 +319,7 @@ html[data-skin="final-mock"] .usage-mock-limit-win {
   font-weight: 400;
 }
 
-html[data-skin="final-mock"] .usage-mock-limit-pct {
+html[data-skin="final-mock"] .usage-mock .usage-mock-limit-pct {
   font-size: 24px;
   line-height: 1;
   white-space: nowrap;

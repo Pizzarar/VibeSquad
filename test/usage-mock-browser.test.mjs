@@ -335,6 +335,9 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       assert.ok(loadedFonts.includes("DotGothic16"), `expected DotGothic16 loaded, got ${JSON.stringify(loadedFonts)}`);
       assert.ok(loadedFonts.includes("Plus Jakarta Sans"), `expected Plus Jakarta Sans loaded, got ${JSON.stringify(loadedFonts)}`);
 
+      const pctSizes = await page.locator(".usage-mock-limit-pct").evaluateAll(els => els.map(el => getComputedStyle(el).fontSize));
+      assert.ok(pctSizes.length > 0 && pctSizes.every(size => size === "24px"), `limit percentages are 24px: ${pctSizes}`);
+
       // Pixel-font glyphs (ink plus crispness shadow) never touch their neighbours, anywhere on screen
       const glyphs = await pixelGlyphGaps(page);
       for (const text of ["14% left", "$4.85", "Overlord"]) assert.ok(glyphs.texts.includes(text), `pixel text "${text}" was not measured: ${JSON.stringify(glyphs.texts)}`);
