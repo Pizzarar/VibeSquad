@@ -1,7 +1,9 @@
 import { notifyBugsHits } from "./shellV2BugsHits.ts";
-import type { ReturnDigest } from "./returnDigest";
+import type { ReturnDigest, ReturnPlayable, ReturnProject } from "./returnDigest";
 
 export type TryBuild = { versionId: string; label: string; href: string };
+/** A ready build with what the return digest knows about it, for the final-mock Try page. */
+export type TryBuildEntry = TryBuild & { createdAt: string; keptRefs: string[] };
 export type TryTag = { clickedPoint: { x: number; y: number }; viewport: { w: number; h: number } };
 
 export function selectTryBuild(digest: ReturnDigest, projectId: string): TryBuild | null {
@@ -9,18 +11,47 @@ export function selectTryBuild(digest: ReturnDigest, projectId: string): TryBuil
   const results = digest.projects.find(project => project.projectId.toLowerCase() === projectId.toLowerCase())?.playable ?? [];
   // The digest lists newest versions first. Only a ready version can resolve to a commit in Riff intake.
   for (const result of results) {
-    if (result.kind !== "version" || result.status !== "ready" || !result.href
-      || !/^pv_[a-z0-9_-]{6,32}$/.test(result.versionId)) continue;
-    try {
-      const url = new URL(result.href);
-      if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
-        return { versionId: result.versionId, label: result.label, href: url.href };
-      }
-    } catch {
-      // An obsolete or malformed registry link cannot serve as a preview.
-    }
+    const build = playableBuild(result);
+    if (build) return build;
   }
   return null;
+}
+
+function playableBuild(result: ReturnPlayable): TryBuild | null {
+  if (result.kind !== "version" || result.status !== "ready" || !result.href
+    || !/^pv_[a-z0-9_-]{6,32}$/.test(result.versionId)) return null;
+  try {
+    const url = new URL(result.href);
+    if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
+      return { versionId: result.versionId, label: result.label, href: url.href };
+    }
+  } catch {
+    // An obsolete or malformed registry link cannot serve as a preview.
+  }
+  return null;
+}
+
+/** Every playable build, newest first, by the same rules as selectTryBuild. */
+export function listTryBuilds(digest: ReturnDigest, projectId: string): TryBuildEntry[] {
+  if (!Array.isArray(digest?.projects) || digest.registryFault) throw new Error("Playable results unavailable");
+  const results = digest.projects.find(project => project.projectId.toLowerCase() === projectId.toLowerCase())?.playable ?? [];
+  return results.flatMap(result => {
+    const build = playableBuild(result);
+    if (!build || result.kind !== "version") return [];
+    const keptRefs = (result.verdicts ?? []).filter(verdict => verdict.kind === "keep" && verdict.status === "active")
+      .flatMap(verdict => verdict.objectRef ? [verdict.objectRef] : []);
+    return [{ ...build, createdAt: result.createdAt, keptRefs }];
+  });
+}
+
+/** What merged after the build before this one and up to this one. Empty unless both build times are known. */
+export function landedInBuild(changes: ReturnProject["changes"], build: TryBuildEntry, previous?: TryBuildEntry): string[] {
+  const from = Date.parse(previous?.createdAt ?? "");
+  const to = Date.parse(build.createdAt);
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return [];
+  return changes.flatMap(group => group.entries)
+    .filter(entry => entry.kind === "merge" && Date.parse(entry.at) > from && Date.parse(entry.at) <= to)
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).map(entry => entry.text);
 }
 
 export function tagTryPoint(x: number, y: number, w: number, h: number): TryTag | null {
@@ -31,20 +62,159 @@ export function tagTryPoint(x: number, y: number, w: number, h: number): TryTag 
   };
 }
 
+export type TryShape = "mark" | "circle" | "arrow" | "note";
+export type TryBucket = "keep" | "change" | "next";
+/** Fractions of the stage, 0 to 1. */
+export type TryPoint = { x: number; y: number };
+/** Travels in telemetry.mark. versionId is repeated here because intake drops one it cannot resolve to a commit. */
+export type TryMarkShape = { shape: TryShape; from: TryPoint; to: TryPoint; at: number; session: string; versionId: string };
+export type TryMark = {
+  cardId: string; n: number; text: string; bucket: TryBucket | null; status: TryMarkStatus; versionId: string | null;
+  mark: { shape: TryShape; from: TryPoint; to: TryPoint; at: number | null; session: string | null };
+};
+export type TryMarkStatus = "Kept" | "Saved for next" | "Saved" | "Waiting for Bugs" | "With Bugs" | "Handed off" | "Closed" | "Turned down";
+
+const fraction = (value: number) => Math.round(Math.min(1, Math.max(0, value)) * 1000) / 1000;
+/** Under this much of a drag, the gesture was a click. */
+const CLICK_SPAN = 0.02;
+
+/** Turn a press and release (stage fractions) into a shape. A click with a drag tool gets a default size around the spot. */
+export function shapeFromDrag(shape: TryShape, start: TryPoint, end: TryPoint): { from: TryPoint; to: TryPoint } | null {
+  if (![start.x, start.y, end.x, end.y].every(Number.isFinite)) return null;
+  const at = (x: number, y: number) => ({ x: fraction(x), y: fraction(y) });
+  if (shape === "mark" || shape === "note") return { from: at(end.x, end.y), to: at(end.x, end.y) };
+  if (Math.hypot(end.x - start.x, end.y - start.y) >= CLICK_SPAN) return { from: at(start.x, start.y), to: at(end.x, end.y) };
+  return shape === "circle"
+    ? { from: at(start.x - 0.08, start.y - 0.1), to: at(start.x + 0.08, start.y + 0.1) }
+    : { from: at(start.x + 0.1, start.y - 0.1), to: at(start.x, start.y) };
+}
+
+/** The spot a shape talks about: an arrow's head, or the middle of anything else. */
+export function shapeSpot({ shape, from, to }: { shape: TryShape; from: TryPoint; to: TryPoint }): TryPoint {
+  return shape === "arrow" ? to : { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
+}
+
+export function defaultMarkText(mark: { shape: TryShape; from: TryPoint; to: TryPoint }): string {
+  const spot = shapeSpot(mark);
+  const verb = { mark: "Marked", circle: "Circled", arrow: "Pointed at", note: "Note at" }[mark.shape];
+  return `${verb} ${Math.round(100 * spot.x)}% across, ${Math.round(100 * spot.y)}% down`;
+}
+
+export function formatPlayed(seconds: number): string {
+  const whole = Math.max(0, Math.floor(seconds));
+  const minutes = Math.floor(whole / 60);
+  const rest = String(whole % 60).padStart(2, "0");
+  return minutes < 60 ? `${minutes}:${rest}` : `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}:${rest}`;
+}
+
+/** Where the stage sits inside a captured frame of this tab. Null when the frame does not have this tab's proportions. */
+export function stillCrop(
+  stage: { left: number; top: number; width: number; height: number },
+  page: { width: number; height: number },
+  frame: { width: number; height: number },
+): { x: number; y: number; width: number; height: number } | null {
+  if (!(page.width > 0 && page.height > 0 && frame.width > 0 && frame.height > 0)) return null;
+  const sx = frame.width / page.width;
+  const sy = frame.height / page.height;
+  if (Math.abs(sx / sy - 1) > 0.02) return null;
+  const left = Math.max(0, stage.left);
+  const top = Math.max(0, stage.top);
+  const width = Math.min(page.width, stage.left + stage.width) - left;
+  const height = Math.min(page.height, stage.top + stage.height) - top;
+  if (!(width > 0 && height > 0)) return null;
+  return { x: Math.round(left * sx), y: Math.round(top * sy), width: Math.round(width * sx), height: Math.round(height * sy) };
+}
+
+type InboxCard = {
+  id?: string; teamId?: string; source?: string; status?: string; intent?: string; text?: string; title?: string;
+  createdAt?: string; deliveredAt?: string;
+  telemetry?: {
+    versionId?: string; bucket?: string; clickedPoint?: { x?: number; y?: number }; viewport?: { w?: number; h?: number };
+    mark?: { shape?: string; from?: Partial<TryPoint>; to?: Partial<TryPoint>; at?: number; session?: string; versionId?: string };
+  };
+};
+
+/** The inbox proves that a card is closed, never that the fix is right. No status here says "Fixed". */
+export function tryMarkStatus(card: Pick<InboxCard, "status" | "intent" | "deliveredAt" | "telemetry">): TryMarkStatus {
+  const note = card.intent === "note";
+  if (note && card.telemetry?.bucket === "keep") return "Kept";
+  if (card.status === "rejected") return "Turned down";
+  if (card.status === "archived") return "Closed";
+  if (card.status === "handed-off") return "Handed off";
+  if (card.deliveredAt) return "With Bugs";
+  if (note) return card.telemetry?.bucket === "next" ? "Saved for next" : "Saved";
+  return "Waiting for Bugs";
+}
+
+function readPoint(point?: Partial<TryPoint>): TryPoint | null {
+  return Number.isFinite(point?.x) && Number.isFinite(point?.y) ? { x: fraction(point!.x!), y: fraction(point!.y!) } : null;
+}
+
+function readShape(telemetry: NonNullable<InboxCard["telemetry"]>): TryMark["mark"] | null {
+  const { mark, clickedPoint, viewport } = telemetry;
+  const from = readPoint(mark?.from);
+  const to = readPoint(mark?.to);
+  if (mark && from && to && ["mark", "circle", "arrow", "note"].includes(mark.shape ?? "")) {
+    return {
+      shape: mark.shape as TryShape, from, to,
+      at: Number.isFinite(mark.at) ? mark.at! : null, session: typeof mark.session === "string" ? mark.session : null,
+    };
+  }
+  // A pin filed by the older Try view carries only the clicked pixel.
+  if (!(viewport?.w && viewport.h)) return null;
+  const spot = readPoint({ x: clickedPoint?.x! / viewport.w, y: clickedPoint?.y! / viewport.h });
+  return spot && { shape: "mark", from: spot, to: spot, at: null, session: null };
+}
+
+/** Every preview mark on the project, oldest first and numbered in that order, so a mark keeps its number when it closes. */
+export function readTryMarks(cards: (InboxCard | null)[], projectId: string): TryMark[] {
+  const found = cards.flatMap(card => {
+    if (!card?.id || card.teamId?.toLowerCase() !== projectId.toLowerCase() || !card.telemetry
+      || (card.source !== "owner-playtest" && card.source !== "alpha-tester")
+      || !Number.isFinite(Date.parse(card.createdAt ?? ""))) return [];
+    const mark = readShape(card.telemetry);
+    return mark ? [{ card, mark, telemetry: card.telemetry }] : [];
+  });
+  found.sort((a, b) => Date.parse(a.card.createdAt!) - Date.parse(b.card.createdAt!));
+  return found.map(({ card, mark, telemetry }, index) => {
+    // The first line is the intake's author stamp, and the telemetry block follows the report.
+    const body = card.text ?? "";
+    const end = body.lastIndexOf("\n\n**Telemetry**\n");
+    const text = body.includes("\n") ? body.slice(body.indexOf("\n") + 1, end < 0 ? undefined : end).trim() : "";
+    const bucket = telemetry.bucket;
+    return {
+      cardId: card.id!, n: index + 1, text: text || card.title || "Preview mark",
+      bucket: bucket === "keep" || bucket === "change" || bucket === "next" ? bucket : null,
+      status: tryMarkStatus(card), versionId: telemetry.versionId ?? telemetry.mark?.versionId ?? null, mark,
+    };
+  });
+}
+
+export async function fetchTryMarks(projectId: string, signal: AbortSignal, request = fetch): Promise<TryMark[]> {
+  const response = await request(`/__vibesquad/inbox?${new URLSearchParams({ teamId: projectId })}`, { signal, cache: "no-store" });
+  if (!response.ok) throw new Error("Could not load marks.");
+  const result = await response.json();
+  if (result?.ok !== true || !Array.isArray(result.cards)) throw new Error("Could not load marks.");
+  return readTryMarks(result.cards, projectId);
+}
+
 export class TryHitError extends Error {}
 
-export async function sendTryHit({ projectId, build, text, tag, clientReportId }: {
+export async function sendTryHit({ projectId, build, text, tag, clientReportId, bucket, mark, still }: {
   projectId: string; build: TryBuild; text: string; tag: TryTag | null; clientReportId: string;
-}, request = fetch): Promise<{ cardId: string; delivered: boolean }> {
+  bucket?: TryBucket; mark?: TryMarkShape; still?: string | null;
+}, request = fetch): Promise<{ cardId: string; delivered: boolean; stillMissing?: true }> {
   const response = await request("/__vibesquad/tester/report", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       teamId: projectId,
       clientReportId,
-      intent: "apply",
+      // Only Change asks for work now. Keep and Next are inert notes.
+      intent: bucket && bucket !== "change" ? "note" : "apply",
       text: text.trim(),
-      telemetry: { versionId: build.versionId, ...tag },
+      telemetry: { versionId: build.versionId, ...tag, ...(bucket && { bucket }), ...(mark && { mark }) },
+      ...(still && { screenshotBase64: still }),
     }),
   });
   if (response.status === 401 || response.status === 403) {
@@ -53,8 +223,40 @@ export async function sendTryHit({ projectId, build, text, tag, clientReportId }
   if (response.status === 409) throw new TryHitError("This project has no Bugs intake lane.");
   const result = await response.json().catch(() => null);
   if (!response.ok || result?.ok !== true || typeof result.cardId !== "string" || !result.cardId) {
-    throw new TryHitError("Couldn't confirm the pin was filed. Press Retry pin.");
+    throw new TryHitError(mark ? "Couldn't confirm the mark was filed. It is still here, so send it again."
+      : "Couldn't confirm the pin was filed. Press Retry pin.");
   }
   notifyBugsHits(projectId);
-  return { cardId: result.cardId, delivered: result.delivered === true };
+  return {
+    cardId: result.cardId, delivered: result.delivered === true,
+    ...(still && result.screenshotAttached !== true && { stillMissing: true as const }),
+  };
+}
+
+export const buildKeepRef = (versionId: string) => `version:${versionId}`;
+export const markKeepRef = (cardId: string) => `card:${cardId}`;
+
+/** Record "keep" for a build, or for one closed mark as it plays in that build. */
+export async function keepTry(projectId: string, versionId: string, objectRef: string, request = fetch): Promise<void> {
+  const response = await request("/__vibesquad/judgments", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ project: projectId.toLowerCase(), objectRef, versionId, kind: "keep" }),
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || result?.ok !== true) throw new Error("Couldn't save that. Try again.");
+}
+
+/** Reopen a closed mark, then tell Bugs. A delivered card is never sent twice, so the thread line is what reaches the agent. */
+export async function reopenTryMark(projectId: string, mark: TryMark, build: TryBuild, request = fetch): Promise<{ told: boolean }> {
+  const post = (path: string, body: object) => request(path, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const reopened = await post("/__vibesquad/inbox/triage", { action: "update", cardId: mark.cardId, patch: { status: "accepted" } });
+  if (!reopened.ok) throw new Error("Couldn't reopen the mark. Try again.");
+  const told = await post("/__vibesquad/tester/thread", {
+    teamId: projectId, cardId: mark.cardId, text: `Still off in ${build.label}: ${mark.text}`,
+  }).then(response => response.ok, () => false);
+  notifyBugsHits(projectId);
+  return { told };
 }
