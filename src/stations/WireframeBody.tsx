@@ -47,6 +47,17 @@ function initialSlot(route: { screenId?: string; artifactId?: string }): Slot {
   return pickerSlot();
 }
 
+type RemountState = {
+  activeScreenId?: string;
+  unlinkedArtifactId?: string;
+  view: WireframeView;
+  visitedSlots: Slot[];
+};
+
+// Preserve the active screen and view across shell remounts (e.g. BoringShellV2 switching between cockpit and portal on Project overview).
+const remountCache = new Map<string, RemountState>();
+const routeKeyOf = (project: string, screenId?: string, artifactId?: string) => `${project}\0${screenId ?? ""}\0${artifactId ?? ""}`;
+
 export default function WireframeBody(props: { project: string; screenId?: string; artifactId?: string }) {
   const computeRoute = () =>
     resolveWireframeRoute({
@@ -56,16 +67,26 @@ export default function WireframeBody(props: { project: string; screenId?: strin
       linkedScreenForArtifact: (a) => linkedScreenForArtifact(props.project, a),
     });
 
+  const routeKey = routeKeyOf(props.project, props.screenId, props.artifactId);
+  const restored = useRef(remountCache.get(routeKey));
   const initial = useRef(computeRoute());
-  const [activeScreenId, setActiveScreenId] = useState<string | undefined>(initial.current.screenId);
-  const [unlinkedArtifactId, setUnlinkedArtifactId] = useState<string | undefined>(
-    initial.current.screenId ? undefined : initial.current.artifactId,
+  const [activeScreenId, setActiveScreenId] = useState<string | undefined>(
+    restored.current ? restored.current.activeScreenId : initial.current.screenId,
   );
-  const [view, setView] = useState<WireframeView>(initial.current.defaultView);
+  const [unlinkedArtifactId, setUnlinkedArtifactId] = useState<string | undefined>(
+    restored.current
+      ? restored.current.unlinkedArtifactId
+      : initial.current.screenId ? undefined : initial.current.artifactId,
+  );
+  const [view, setView] = useState<WireframeView>(
+    restored.current ? restored.current.view : initial.current.defaultView,
+  );
   // null value means explicitly unlinked in this session (do not fall back to initial route)
   const [linkedOverrides, setLinkedOverrides] = useState<Record<string, string | null>>({});
   const [customScreenNames, setCustomScreenNames] = useState<Record<string, string>>({});
-  const [visitedSlots, setVisitedSlots] = useState<Slot[]>(() => [initialSlot(initial.current)]);
+  const [visitedSlots, setVisitedSlots] = useState<Slot[]>(() =>
+    restored.current?.visitedSlots.length ? restored.current.visitedSlots : [initialSlot(initial.current)],
+  );
   const [uiPackScreens, setUiPackScreens] = useState<UiPackScreen[]>([]);
   const [uiPackLoading, setUiPackLoading] = useState(false);
   const [uiPackError, setUiPackError] = useState<string | null>(null);
@@ -86,6 +107,15 @@ export default function WireframeBody(props: { project: string; screenId?: strin
       .finally(() => { if (!cancelled) setUiPackLoading(false); });
     return () => { cancelled = true; };
   }, [props.project]);
+
+  const isRouteSynced =
+    prevProps.current.project === props.project &&
+    prevProps.current.screenId === props.screenId &&
+    prevProps.current.artifactId === props.artifactId;
+  useEffect(() => {
+    if (!isRouteSynced) return;
+    remountCache.set(routeKey, { activeScreenId, unlinkedArtifactId, view, visitedSlots });
+  }, [isRouteSynced, routeKey, activeScreenId, unlinkedArtifactId, view, visitedSlots]);
 
   useEffect(() => {
     const prev = prevProps.current;

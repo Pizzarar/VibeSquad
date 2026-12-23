@@ -11,7 +11,7 @@ import {
   mockProjectFromSearch,
   startMockMountLoad,
 } from "../src/mockStationLogic.ts";
-import { addMockVersion, createMock, getMock, listMockVersions, pinMock } from "../src/mockApi.ts";
+import { addMockVersion, createMock, getMock, listMockVersions, listUiPackScreens, pinMock } from "../src/mockApi.ts";
 
 test("looksLikeHtml", () => {
   assert.equal(looksLikeHtml("<!doctype html><p>x"), true);
@@ -99,6 +99,10 @@ test("api client: urls, bodies, error mapping", async () => {
   await assert.rejects(getMock("game", "mock_x", 1, bad), /Unknown mock artifact/);
   const html = async () => ({ ok: false, status: 502, json: async () => { throw new Error("x"); } });
   await assert.rejects(getMock("game", "mock_x", 1, html), /Request failed \(502\)/);
+  const noScreens = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  assert.deepEqual(await listUiPackScreens("game", noScreens), []);
+  const badScreens = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, screens: "oops" }) });
+  assert.deepEqual(await listUiPackScreens("game", badScreens), []);
 });
 
 // @Dra seat fix H2 + L2: per-version script gate (MockStation state).
