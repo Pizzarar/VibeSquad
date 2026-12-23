@@ -1309,7 +1309,7 @@ function FinalMockStorybookFrame({ name, onClose, children }: { name: string; on
   const inMockFrame = useStationMockFrame();
   useStationFrameTitle(inMockFrame ? (name ? `Storybook: ${name}` : "Storybook") : null);
   return (
-    <section className={inMockFrame ? "sb-root sb-mock-win sb-mock-in-frame" : "sb-root sb-mock-win mock-win"} data-testid="storybook-view" data-skin-view="final-mock" aria-label={name ? `Storybook: ${name}` : "Storybook"}>
+    <section className={inMockFrame ? "sb-root sb-mock-win" : "sb-root sb-mock-win mock-win"} data-testid="storybook-view" data-skin-view="final-mock" aria-label={name ? `Storybook: ${name}` : "Storybook"}>
       {!inMockFrame && (
         <header className="mock-ramp sb-mock-ramp">
           <span className="mock-px sb-mock-ramp-title">{name ? `Storybook: ${name}` : "Storybook"}</span>
@@ -2337,7 +2337,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     );
 
     return (
-      <section ref={rootRef} className={inMockFrame ? "sb-root sb-mock-win sb-mock-in-frame" : "sb-root sb-mock-win mock-win"} data-testid="storybook-view" data-skin-view="final-mock" aria-label={`Storybook: ${name}`}>
+      <section ref={rootRef} className={inMockFrame ? "sb-root sb-mock-win" : "sb-root sb-mock-win mock-win"} data-testid="storybook-view" data-skin-view="final-mock" aria-label={`Storybook: ${name}`}>
         {!inMockFrame && (
           <header className="mock-ramp sb-mock-ramp">
             <span className="mock-px sb-mock-ramp-title">{name ? `Storybook: ${name}` : "Storybook"}</span>

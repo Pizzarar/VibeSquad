@@ -278,6 +278,7 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
         if (url.pathname.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
         if (url.pathname === "/__vibesquad/files") return route.fulfill({ json: { cwd, files: [], truncated: false } });
         if (url.pathname === "/__vibesquad/blueprint/graph") return route.fulfill({ json: graph });
+        if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
         if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
         return route.continue();
       }),
@@ -497,6 +498,7 @@ test("Blueprint final-mock skin renders a 40-screen graph cleanly", { skip }, as
         if (url.pathname.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
         if (url.pathname === "/__vibesquad/files") return route.fulfill({ json: { cwd, files: [], truncated: false } });
         if (url.pathname === "/__vibesquad/blueprint/graph") return route.fulfill({ json: graph });
+        if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
         if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
         return route.continue();
       }),

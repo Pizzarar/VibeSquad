@@ -847,7 +847,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     })}
   </div>;
 
-  const filterBar = <div className="dr-toolbar dr-mock-filter-row">
+  const filterBar = <div className="dr-toolbar">
     <input type="search" aria-label="Search art" placeholder="Search art…" value={search} onChange={(e) => { setSearch(e.target.value); setChecked(new Set()); }} />
     <select aria-label="Kind" value={activeKind} onChange={(e) => { setKind(e.target.value); setChecked(new Set()); }}>
       <option value="">All kinds</option>
@@ -983,7 +983,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
       </div>
     );
 
-    return <section className="dr-board dr-mock-board" aria-label="Art Board" hidden={hidden}>
+    return <section className="dr-board" aria-label="Art Board" hidden={hidden}>
       {inMockFrame && !hidden ? <StationSubbar>{placeToolbar}</StationSubbar> : placeToolbar}
       {addSlotPopover}
       <div className="dr-mock-viewbar">
@@ -1029,7 +1029,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             !mockGroups.length
               ? <p className="dr-mock-empty">{search || activeKind ? "No matching art." : "No art or missing slots yet."}</p>
               : <div className="dr-mock-groups">
-                {mockGroups.map((group) => <section key={group.key} className="dr-mock-group">
+                {mockGroups.map((group) => <section key={group.key}>
                   <div className="dr-mock-group-head">
                     <h3 className="mock-px">{group.title}</h3>
                     <span className="dr-mock-group-count">{group.goodCount} of {group.items.length}</span>
@@ -1174,7 +1174,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
           )}
         </div>
         <aside className="dr-mock-aside" aria-label="Take compare and look">
-          <section className="dr-mock-aside-sec">
+          <section>
             <div className="dr-mock-aside-head">
               <h3 className="mock-px">{selectedCard?.title ?? selectedSlot?.title ?? "Selection"}</h3>
               <div className="mock-rule" aria-hidden="true" />
@@ -1248,7 +1248,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             </>}
             {!selectedCard && !selectedSlot && <p className="dr-mock-aside-muted">Select an item to compare takes.</p>}
           </section>
-          <section className="dr-mock-aside-sec">
+          <section>
             <div className="dr-mock-aside-head">
               <h3 className="mock-px">{lookTitle}</h3>
               <div className="mock-rule" aria-hidden="true" />

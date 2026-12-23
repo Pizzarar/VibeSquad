@@ -909,7 +909,7 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-stage .dr-board
   object-fit: contain;
   image-rendering: pixelated;
 }
-html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-missing-box {
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-missing .dr-mock-missing-box {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -920,7 +920,7 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-missing-box {
   font-size: 13px;
   font-weight: 400;
 }
-html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-missing-box[data-asked] {
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-missing .dr-mock-missing-box[data-asked] {
   border-color: var(--dr-active);
   color: var(--dr-active);
 }

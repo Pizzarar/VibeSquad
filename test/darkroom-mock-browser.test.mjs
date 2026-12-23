@@ -152,6 +152,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
           return route.fulfill({ contentType: "application/json", body: JSON.stringify({ slots: fixtures.slots }) });
         }
         if (url.pathname === "/__vibesquad/fs/read") return route.fulfill({ status: 404, json: { error: "not found" } });
+        if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
         if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
         return route.continue();
       }),
