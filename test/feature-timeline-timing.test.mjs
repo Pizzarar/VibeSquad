@@ -654,18 +654,17 @@ test("history: exact matching, startedAt/endedAt rules, distinct ET finishedToda
   assert.equal(res5.samplesByKind.deliver.count, 5);
   assert.equal(res5.samplesByKind.deliver.medianMs, HOUR_MS);
 
-  // Auth: both landed -> startedAt earliest, endedAt latest, label "".
-  assert.equal(res5.rows["work:w-all"].startedAt, now - 5 * HOUR_MS);
-  assert.equal(res5.rows["work:w-all"].endedAt, now - 2 * HOUR_MS);
-  assert.equal(res5.rows["work:w-all"].estimate.label, "");
+  // Auth/Search: running rows must NOT match older history units by title.
+  assert.equal(res5.rows["work:w-all"].startedAt, null);
+  assert.equal(res5.rows["work:w-all"].endedAt, null);
+  assert.equal(res5.rows["work:w-all"].estimate.bucket, "under an hour");
 
-  // Search: partial landing -> startedAt earliest, endedAt null.
-  assert.equal(res5.rows["work:w-partial"].startedAt, now - 3 * HOUR_MS);
+  assert.equal(res5.rows["work:w-partial"].startedAt, null);
   assert.equal(res5.rows["work:w-partial"].endedAt, null);
 
-  // Exact unit id match.
+  // Exact unit id match fills missing startedAt, never sets endedAt on an active row.
   assert.equal(res5.rows["work:w-by-id"].startedAt, now - 90 * MIN);
-  assert.equal(res5.rows["work:w-by-id"].endedAt, now - 30 * MIN);
+  assert.equal(res5.rows["work:w-by-id"].endedAt, null);
 
   // Fuzzy feature title must not match "Timeline".
   assert.equal(res5.rows["work:w-no-fuzzy"].startedAt, null);
@@ -676,6 +675,250 @@ test("history: exact matching, startedAt/endedAt rules, distinct ET finishedToda
 
   // finishedToday: distinct features landed today in ET: Auth, Search, w-by-id (no feature -> itself), Timeline view = 4.
   assert.equal(res5.finishedToday, 4);
+});
+
+test("H3: older landing with same title never ends a running row or completes an active dependency", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 15, 0, 0);
+  const fiveDeliverSamples = [1, 2, 3, 4, 5].map(i => ({
+    unit: `sample-${i}`,
+    feature: "Past Sample",
+    kind: "deliver",
+    writerStartAt: now - (i + 3) * HOUR_MS,
+    lastEventAt: now - (i + 2) * HOUR_MS,
+    landedAt: now - (i + 2) * HOUR_MS,
+    landedSha: `s${i}`,
+  }));
+
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      work: [
+        work("w-auth-live", "core", "active", {
+          kind: "deliver",
+          nextAction: "Auth",
+          dispatch: { attempts: [{ ts: iso(now - 20 * MIN) }] },
+        }),
+        work("w-after-auth", "core", "queued", {
+          kind: "deliver",
+          nextAction: "Profile",
+          dependencies: ["w-auth-live"],
+        }),
+        work("w-done-missing-end", "core", "done", {
+          kind: "deliver",
+          nextAction: "Done Missing End",
+        }),
+        work("w-active-same-id", "core", "active", {
+          kind: "deliver",
+          nextAction: "Active Same Id",
+          dispatch: { attempts: [{ ts: iso(now - 10 * MIN) }] },
+        }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{ lane: laneDef("core"), members: [] }])],
+    now,
+    history: {
+      generatedAt: now,
+      units: [
+        ...fiveDeliverSamples,
+        // Older landing sharing title "Auth".
+        {
+          unit: "auth-old-run",
+          feature: "Auth",
+          kind: "deliver",
+          writerStartAt: now - 6 * HOUR_MS,
+          lastEventAt: now - 5 * HOUR_MS,
+          landedAt: now - 5 * HOUR_MS,
+          landedSha: "old-auth-sha",
+        },
+        // Matching unit id for done row missing endedAt -> fills missing timestamps.
+        {
+          unit: "w-done-missing-end",
+          feature: "Done Missing End",
+          kind: "deliver",
+          writerStartAt: now - 2 * HOUR_MS,
+          lastEventAt: now - HOUR_MS,
+          landedAt: now - HOUR_MS,
+          landedSha: "done-sha",
+        },
+        // Older landing matching active row's id -> must NOT overwrite startedAt or set endedAt.
+        {
+          unit: "w-active-same-id",
+          feature: "Active Same Id",
+          kind: "deliver",
+          writerStartAt: now - 4 * HOUR_MS,
+          lastEventAt: now - 3 * HOUR_MS,
+          landedAt: now - 3 * HOUR_MS,
+          landedSha: "old-active-sha",
+        },
+      ],
+    },
+  });
+
+  // Active row "Auth" keeps its own start time, stays unfinished, and holds up dependent "Profile".
+  const auth = res.rows["work:w-auth-live"];
+  assert.equal(auth.startedAt, now - 20 * MIN);
+  assert.equal(auth.endedAt, null);
+  assert.equal(auth.estimate.projectedEndMs, now + 40 * MIN);
+
+  const profile = res.rows["work:w-after-auth"];
+  assert.equal(profile.estimate.placedAfterMs, now + 40 * MIN);
+  assert.equal(profile.estimate.projectedEndMs, now + 100 * MIN);
+
+  // Done row with missing timestamps IS filled from matching history unit.
+  assert.equal(res.rows["work:w-done-missing-end"].startedAt, now - 2 * HOUR_MS);
+  assert.equal(res.rows["work:w-done-missing-end"].endedAt, now - HOUR_MS);
+
+  // Active row with recorded startedAt is NOT overwritten by older landing with same unit id.
+  assert.equal(res.rows["work:w-active-same-id"].startedAt, now - 10 * MIN);
+  assert.equal(res.rows["work:w-active-same-id"].endedAt, null);
+});
+
+test("H4: finishedToday and samples combine scheduler and history, deduplicated by recorded identity", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 15, 0, 0);
+  const pubSha = "abc123def456";
+  const baseWork = [
+    work("w-shipped", "core", "done", {
+      kind: "deliver",
+      nextAction: "Timeline",
+      dispatch: { attempts: [{ ts: iso(now - 90 * MIN) }] },
+      publish: { state: "published", sha: pubSha, finishedAt: iso(now - 30 * MIN) },
+    }),
+  ];
+
+  // Unrelated, unlanded history unit must NOT wipe finishedToday from 1 to 0.
+  const withUnlanded = buildFeatureTimelineTiming({
+    status: status({ work: baseWork }),
+    projectId: P,
+    pending: [],
+    views: [view([{ lane: laneDef("core"), members: [] }])],
+    now,
+    history: {
+      generatedAt: now,
+      units: [
+        { unit: "other-open", feature: null, kind: null, writerStartAt: now - HOUR_MS, lastEventAt: now - MIN, landedAt: null, landedSha: null },
+      ],
+    },
+  });
+  assert.equal(withUnlanded.finishedToday, 1);
+  assert.deepEqual(withUnlanded.finishedTodayKeys, ["work:w-shipped"]);
+  assert.equal(withUnlanded.samplesByKind.deliver.count, 1);
+
+  // Deduplicate by recorded SHA and unit id, NOT by title across sources.
+  const combined = buildFeatureTimelineTiming({
+    status: status({ work: baseWork }),
+    projectId: P,
+    pending: [],
+    views: [view([{ lane: laneDef("core"), members: [] }])],
+    now,
+    history: {
+      generatedAt: now,
+      units: [
+        // Same merge SHA as w-shipped -> deduplicated.
+        { unit: "hist-dup-sha", feature: "Timeline", kind: "deliver", writerStartAt: now - 2 * HOUR_MS, lastEventAt: now - 30 * MIN, landedAt: now - 30 * MIN, landedSha: pubSha },
+        // Same unit id as w-shipped -> deduplicated.
+        { unit: "w-shipped", feature: "Timeline", kind: "deliver", writerStartAt: now - 2 * HOUR_MS, lastEventAt: now - 25 * MIN, landedAt: now - 25 * MIN, landedSha: "different-sha" },
+        // Different unit id & SHA, same title "Timeline" -> distinct recorded completion, counted.
+        { unit: "hist-distinct", feature: "Timeline", kind: "deliver", writerStartAt: now - 3 * HOUR_MS, lastEventAt: now - HOUR_MS, landedAt: now - HOUR_MS, landedSha: "unique-sha-99" },
+      ],
+    },
+  });
+  assert.equal(combined.finishedToday, 2);
+  assert.equal(combined.samplesByKind.deliver.count, 2);
+});
+
+test("H5: one stalled worker marks its badge frozen without freezing the feature when another worker is active", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 16, 0, 0);
+  const stalledTs = now - (STALL_THRESHOLD_MS + 2 * MIN);
+  const freshTs = now - 1_000;
+
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      work: [
+        work("w-mixed", "core", "active", {
+          nextAction: "Mixed workers",
+          dispatch: {
+            attempts: [
+              { ts: iso(now - 30 * MIN), agentId: "a-stalled" },
+              { ts: iso(now - 20 * MIN), agentId: "a-fresh" },
+            ],
+          },
+        }),
+        work("w-all-stalled", "core", "active", {
+          nextAction: "All stalled",
+          dispatch: {
+            attempts: [
+              { ts: iso(now - 30 * MIN), agentId: "a-s1" },
+              { ts: iso(now - 30 * MIN), agentId: "a-s2" },
+            ],
+          },
+        }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{
+      lane: laneDef("core"),
+      members: [
+        member(agent("a-stalled", { updatedAt: iso(stalledTs) })),
+        member(agent("a-fresh", { updatedAt: iso(freshTs) })),
+        member(agent("a-s1", { updatedAt: iso(stalledTs) })),
+        member(agent("a-s2", { updatedAt: iso(stalledTs - 3 * MIN) })),
+      ],
+    }])],
+    now,
+  });
+
+  const mixed = res.rows["work:w-mixed"];
+  assert.equal(mixed.frozenMs, null, "active worker keeps feature unfrozen");
+  assert.equal(mixed.agentBadges.find(b => b.id === "a-stalled")?.frozen, true);
+  assert.equal(mixed.agentBadges.find(b => b.id === "a-fresh")?.frozen, false);
+
+  const allStalled = res.rows["work:w-all-stalled"];
+  assert.equal(allStalled.frozenMs, now - stalledTs, "all current workers stalled freezes the feature");
+  assert.equal(allStalled.agentBadges.every(b => b.frozen), true);
+});
+
+test("M1: routing stakes in old history samples count as unknown and never feed work-kind estimates", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 15, 0, 0);
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      work: [
+        work("w-deliver", "core", "active", {
+          kind: "deliver",
+          nextAction: "Deliver item",
+          dispatch: { attempts: [{ ts: iso(now - 20 * MIN) }] },
+        }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{ lane: laneDef("core"), members: [] }])],
+    now,
+    history: {
+      generatedAt: now,
+      units: [
+        // 5 old samples carrying routing stakes instead of work kind.
+        ...["normal", "mechanical", "tierA-invariant", "tierA-security", "normal"].map((stakes, i) => ({
+          unit: `old-${i}`,
+          feature: `Old ${i}`,
+          kind: stakes,
+          writerStartAt: now - (i + 3) * HOUR_MS,
+          lastEventAt: now - (i + 2) * HOUR_MS,
+          landedAt: now - (i + 2) * HOUR_MS,
+          landedSha: `old-${i}`,
+        })),
+      ],
+    },
+  });
+
+  assert.equal(res.samplesByKind.normal, undefined);
+  assert.equal(res.samplesByKind.mechanical, undefined);
+  assert.equal(res.samplesByKind["tiera-invariant"], undefined);
+  assert.equal(res.samplesByKind["tiera-security"], undefined);
+  assert.equal(res.samplesByKind.deliver, undefined);
+  assert.equal(res.rows["work:w-deliver"].estimate.bucket, null);
+  assert.equal(res.rows["work:w-deliver"].estimate.label, NO_GUESS_LABEL);
 });
 
 test("schedulerStatus passes through recorded promise dependencies and laneNext dependsOn read-only", () => {

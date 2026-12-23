@@ -1,7 +1,8 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { open as fsOpen } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -151,7 +152,7 @@ test("matching, exact contract keys, non-writer ignored, main checkout & other p
   assert.deepEqual(alpha, {
     unit: "alpha",
     feature: "Timeline",
-    kind: "normal",
+    kind: null,
     writerStartAt: now - 400_000,
     lastEventAt: now - 10_000,
     landedAt: mergeSec * 1000,
@@ -404,4 +405,181 @@ test("real git repo fallback from origin/master to master works without shell", 
   assert.equal(snap.units.length, 1);
   assert.equal(snap.units[0].landedSha, mergeSha);
   assert.equal(snap.units[0].landedAt, Math.floor(Date.parse(mergeDate) / 1000) * 1000);
+});
+
+test("M1: history emits recorded labels.kind, never routing stakes or reviewer kind", async t => {
+  const { root, agentsDir, teamsConfig } = mkSandbox(t);
+  const now = 1_800_000_000_000;
+  const wt = unit => `/home/u/.vibesquad/worktrees/VibeSquad/${unit}`;
+
+  // Writer with labels.kind="deliver" and stakes="normal"; earlier reviewer with labels.kind="audit".
+  writeAgent(agentsDir, "rn-rev-k", [
+    createdLine({ ts: now - 500_000, cwd: wt("u-deliver"), profile: "Review", labels: { kind: "audit", stakes: "tierA-security" } }),
+  ], now - 10_000);
+  writeAgent(agentsDir, "rn-w-k", [
+    createdLine({ ts: now - 400_000, cwd: wt("u-deliver"), profile: "Implement", labels: { kind: "DELIVER", stakes: "normal" } }),
+  ], now - 10_000);
+
+  // Writer with only stakes (no labels.kind) -> null.
+  writeAgent(agentsDir, "rn-w-stakes-only", [
+    createdLine({ ts: now - 400_000, cwd: wt("u-stakes-only"), profile: "Implement", labels: { stakes: "normal" } }),
+  ], now - 10_000);
+
+  // Writer with no labels.kind, reviewer with labels.kind="pre-check" -> null (don't borrow reviewer kind).
+  writeAgent(agentsDir, "rn-rev-only", [
+    createdLine({ ts: now - 500_000, cwd: wt("u-rev-kind"), profile: "Review", labels: { kind: "pre-check" } }),
+  ], now - 10_000);
+  writeAgent(agentsDir, "rn-w-nokind", [
+    createdLine({ ts: now - 400_000, cwd: wt("u-rev-kind"), profile: "Implement" }),
+  ], now - 10_000);
+
+  // Writer with a stakes value mistakenly stored in labels.kind -> null.
+  writeAgent(agentsDir, "rn-w-badkind", [
+    createdLine({ ts: now - 400_000, cwd: wt("u-bad-kind"), profile: "Implement", labels: { kind: "normal" } }),
+  ], now - 10_000);
+
+  const snap = await scanTimelineHistory({
+    homeDir: root, rootDir: root, teamsConfig, project: "vibesquad",
+    nowFn: () => now, gitLogFn: async () => "",
+  });
+
+  assert.equal(snap.units.find(u => u.unit === "u-deliver").kind, "deliver");
+  assert.equal(snap.units.find(u => u.unit === "u-stakes-only").kind, null);
+  assert.equal(snap.units.find(u => u.unit === "u-rev-kind").kind, null);
+  assert.equal(snap.units.find(u => u.unit === "u-bad-kind").kind, null);
+});
+
+test("M2: two projects polling at once share one directory walk and bound total read concurrency", async t => {
+  const { root, agentsDir } = mkSandbox(t);
+  const now = 1_800_000_000_000;
+  const repoA = join(root, "ProjA");
+  const repoB = join(root, "ProjB");
+  mkdirSync(repoA, { recursive: true });
+  mkdirSync(repoB, { recursive: true });
+  const cache = { filesByDir: new Map(), dirs: new Map(), projects: new Map() };
+
+  for (let i = 0; i < 40; i++) {
+    const isA = i % 2 === 0;
+    writeAgent(agentsDir, `rn-m2-${i}`, [
+      createdLine({
+        ts: now - 100_000,
+        cwd: `/home/u/.vibesquad/worktrees/${isA ? "ProjA" : "ProjB"}/u-${i}`,
+        team: isA ? "proja" : "projb",
+        profile: "Implement",
+      }),
+    ], now - 10_000);
+  }
+
+  let dirWalks = 0;
+  let reads = 0;
+  let inFlightReads = 0;
+  let maxConcurrentReads = 0;
+  const openFn = async (p, flags) => {
+    inFlightReads++;
+    if (inFlightReads > maxConcurrentReads) maxConcurrentReads = inFlightReads;
+    await new Promise(r => setTimeout(r, 2));
+    const fh = await fsOpen(p, flags);
+    const origClose = fh.close.bind(fh);
+    fh.close = async () => {
+      inFlightReads--;
+      return origClose();
+    };
+    return fh;
+  };
+
+  const [snapA, snapB] = await Promise.all([
+    scanTimelineHistory({
+      homeDir: root, agentsDir, repoDir: repoA, project: "proja", cache,
+      nowFn: () => now, gitLogFn: async () => "",
+      onDirWalk: () => { dirWalks++; },
+      onFileRead: () => { reads++; },
+      openFn,
+    }),
+    scanTimelineHistory({
+      homeDir: root, agentsDir, repoDir: repoB, project: "projb", cache,
+      nowFn: () => now, gitLogFn: async () => "",
+      onDirWalk: () => { dirWalks++; },
+      onFileRead: () => { reads++; },
+      openFn,
+    }),
+  ]);
+
+  assert.equal(dirWalks, 1, "two cold projects polling at once must perform one directory walk");
+  assert.equal(reads, 40, "each file must be read once across both projects");
+  assert.ok(maxConcurrentReads <= 16, `expected <= 16 concurrent reads, got ${maxConcurrentReads}`);
+  assert.equal(snapA.units.length, 20);
+  assert.equal(snapB.units.length, 20);
+
+  // Also verify getTimelineHistory reuses fresh dir snapshot for a second project polling inside refreshIntervalMs.
+  const optsB = {
+    homeDir: root, agentsDir, repoDir: repoB, project: "projb", cache,
+    nowFn: () => now + 1000, gitLogFn: async () => "",
+    onDirWalk: () => { dirWalks++; },
+    reuseDirIfFreshMs: HISTORY_REFRESH_INTERVAL_MS,
+  };
+  await scanTimelineHistory(optsB);
+  assert.equal(dirWalks, 1, "fresh directory snapshot must be reused within refreshIntervalMs");
+});
+
+test("M3: open uses O_NOFOLLOW and validates handle (rejects swapped symlink, swapped file, and directory)", async t => {
+  const { root, agentsDir, teamsConfig } = mkSandbox(t);
+  const now = 1_800_000_000_000;
+  const wt = unit => `/home/u/.vibesquad/worktrees/VibeSquad/${unit}`;
+
+  // File that will be swapped with a symlink right between lstat and open.
+  const symRaceFile = writeAgent(agentsDir, "rn-sym-race", [
+    createdLine({ ts: now - 100_000, cwd: wt("orig-sym"), profile: "Implement" }),
+  ], now - 10_000);
+  const secretTarget = join(root, "secret.jsonl");
+  writeFileSync(secretTarget, JSON.stringify(createdLine({ ts: now - 50_000, cwd: wt("secret-unit"), profile: "Implement" })) + "\n");
+
+  // File that will be swapped with a brand-new regular file (different inode) right between lstat and open.
+  const swapRaceFile = writeAgent(agentsDir, "rn-swap-race", [
+    createdLine({ ts: now - 100_000, cwd: wt("orig-swap"), profile: "Implement" }),
+  ], now - 10_000);
+  const origSwapIno = statSync(swapRaceFile).ino;
+  const replacementTmp = join(root, "replacement.jsonl");
+  writeFileSync(replacementTmp, JSON.stringify(createdLine({ ts: now - 50_000, cwd: wt("swapped-unit"), profile: "Implement" })) + "\n");
+  utimesSync(replacementTmp, (now - 10_000) / 1000, (now - 10_000) / 1000);
+  assert.notEqual(statSync(replacementTmp).ino, origSwapIno, "replacement file must have distinct inode");
+
+  // Directory masquerading with .jsonl suffix.
+  mkdirSync(join(agentsDir, "rn-dir.jsonl"), { recursive: true });
+
+  // Normal untouched file.
+  writeAgent(agentsDir, "rn-good", [
+    createdLine({ ts: now - 100_000, cwd: wt("good-unit"), profile: "Implement" }),
+  ], now - 10_000);
+
+  const readPaths = [];
+  const openFlagsSeen = [];
+  const openFn = async (p, flags) => {
+    openFlagsSeen.push(flags);
+    if (p === symRaceFile) {
+      unlinkSync(symRaceFile);
+      symlinkSync(secretTarget, symRaceFile);
+    } else if (p === swapRaceFile) {
+      renameSync(replacementTmp, swapRaceFile);
+    }
+    return fsOpen(p, flags);
+  };
+
+  const snap = await scanTimelineHistory({
+    homeDir: root, rootDir: root, teamsConfig, project: "vibesquad",
+    nowFn: () => now, gitLogFn: async () => "",
+    onFileRead: p => readPaths.push(p),
+    openFn,
+  });
+
+  assert.deepEqual(snap.units.map(u => u.unit), ["good-unit"]);
+  assert.equal(readPaths.includes(symRaceFile), false, "symlink race target must never be read");
+  assert.equal(readPaths.includes(swapRaceFile), false, "swapped file must never be read");
+  assert.equal(openFlagsSeen.length >= 1, true);
+  // On Linux, O_NOFOLLOW is non-zero and must be passed to open().
+  const { constants } = await import("node:fs");
+  if (constants.O_NOFOLLOW) {
+    for (const f of openFlagsSeen) {
+      assert.equal((f & constants.O_NOFOLLOW) !== 0, true, "open must pass O_NOFOLLOW");
+    }
+  }
 });
