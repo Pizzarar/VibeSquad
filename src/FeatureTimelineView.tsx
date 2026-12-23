@@ -141,7 +141,11 @@ function FeatureRowView({ row, live, clockNow, selected, onSelect, canJump, onJu
 
 const QUIET_GLYPH: Record<WorkState, string> = { idle: "·", done: "✓", errored: "⚠", running: "•", "needs-owner": "!", unknown: "?" };
 
-export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onSelect, onAsk, onOpenAgent, onOpenTry, laneName, asOf, viewToggle, problems, onRetry, loading = false }: {
+/** One-tap actions on a Coming (or approved) row. approve: a pending proposal, opens the Approve Promise dialog (the action the removed
+ *  Promise track column offered). open: the row's lane conversation. Either is absent when it has no target. */
+export type ComingActions = { approve?: () => void; open?: () => void };
+
+export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onSelect, onAsk, onOpenAgent, onOpenTry, laneName, asOf, viewToggle, problems, onRetry, loading = false, comingActions }: {
   timeline: FeatureTimeline;
   /** Scheduler snapshot fresh and runner link up. False: every count is a dash and every state is last known. */
   live: boolean;
@@ -157,6 +161,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   problems?: readonly string[];
   onRetry?: () => void;
   loading?: boolean;
+  comingActions?: (row: ComingRow) => ComingActions;
 }) {
   const rootRef = useRef<HTMLElement>(null);
   const [list, setList] = useState<FeatureList>("now");
@@ -229,6 +234,14 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     "idle, done or errored with nothing to tap",
     !stoppedN && quiet.every(row => row.state !== "needs-owner") ? "nothing needs you" : "",
   ].filter(Boolean).join(" · ");
+  const rowActions = (c: ComingRow) => {
+    const act = comingActions?.(c);
+    if (!act?.approve && !act?.open) return null;
+    return <span className="fx-cact">
+      {act.approve && <button type="button" className="fx-approve" data-testid="fx-coming-approve" onClick={act.approve} title={`Approve Promise: ${c.name}`}>Approve</button>}
+      {act.open && <button type="button" data-testid="fx-coming-open" onClick={act.open} title={`Open the conversation for ${c.name}`}>Open</button>}
+    </span>;
+  };
   const listBody = (() => {
     if (loading && !timeline.known) return <p className="fx-empty" role="status">Loading the timeline…</p>;
     if (list === "coming") {
@@ -239,6 +252,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
         <ul className="fx-coming fx-approved-list">{approved.map(c => <li key={c.key} data-testid="fx-approved-row">
           <span className="fx-cname">{c.name}</span>
           <em className="fx-src">{SOURCE_LABEL[c.source]}</em>
+          {rowActions(c)}
         </li>)}</ul>
       </section>;
       if (!timeline.coming.length) return <>
@@ -251,6 +265,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
           <span className="fx-cname">{c.name}</span>
           <em className="fx-src">{SOURCE_LABEL[c.source]}</em>
           {c.awaitingOwnerOk ? <span className="fx-await" data-testid="fx-await">waiting for your OK</span> : comingStateLabel(c.state) ? <small data-testid="fx-cstate">{comingStateLabel(c.state)}</small> : null}
+          {rowActions(c)}
         </li>)}
       </ol>{approvedGroup}</>;
     }

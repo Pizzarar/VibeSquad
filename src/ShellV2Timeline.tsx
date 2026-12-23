@@ -8,7 +8,7 @@ import {
 import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
 import { FeatureTimelineView } from "./FeatureTimelineView";
-import { buildFeatureTimeline, type FeatureRow } from "./featureTimelineLogic";
+import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
 import { dedupedLoader, listenTabReturn } from "./tabReturn";
 import { FIRST_LOAD_MS, asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
@@ -680,6 +680,15 @@ export function ShellV2Timeline({ project }: { project: string }) {
     row.next ? `Next: ${row.next}` : "", row.reasonCode ? `Reason code: ${row.reasonCode}` : row.reason ? `Reason: ${row.reason}` : "",
     row.ask ? `Asks the owner: ${row.ask.text}` : "", row.laneIds.length ? `Lanes: ${row.laneIds.map(id => `@${id}`).join(", ")}` : "",
   ].filter(Boolean).join("\n"));
+  // Coming rows carry what the removed Promise track column offered: Approve on a pending proposal (same dialog), Open on the lane.
+  const proposedByKey = useMemo(() => new Map(cockpitTrack(scheduler.status, project, pending.rows).slots
+    .filter((slot): slot is ProposedSlot => slot.state === "proposed").map(slot => [slot.key, slot])), [scheduler.status, project, pending.rows]);
+  const comingActions = (row: ComingRow) => {
+    const slot = canEdit && row.source === "proposal" ? proposedByKey.get(row.key) : undefined;
+    const lead = row.laneId ? view?.lanes.find(({ lane }) => same(lane.id, row.laneId))?.lead?.agent : undefined;
+    const leadId = lead && !lead.archived && !lead.archivedAt && lead.status !== "closed" ? lead.id : null;
+    return { approve: slot ? () => setApproval(slot) : undefined, open: leadId ? () => openAgent(leadId) : undefined };
+  };
   const askAboutSelection = () => askAbout(`${contextPrompt("")}\n`);
   const chooseView = (mode: TimelineViewMode) => { setViewMode(mode); writeViewMode(localStorageOrNull(), mode); };
   const boardFeed = {
@@ -769,7 +778,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
     onDragEnd={() => setDragId(null)}
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
     {viewMode === "features" && <>
-      <FeatureTimelineView timeline={features} live={gate.known} gateNote={gate.note} selectedKey={featurePick} onSelect={setFeaturePick}
+      <FeatureTimelineView timeline={features} live={gate.known} comingActions={comingActions} gateNote={gate.note} selectedKey={featurePick} onSelect={setFeaturePick}
         onAsk={askAboutFeature} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} laneName={laneName}
         asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} loading={scheduler.loading && !scheduler.status}
         problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh."].filter((x): x is string => !!x)}
