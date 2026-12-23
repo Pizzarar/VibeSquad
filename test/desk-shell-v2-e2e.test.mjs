@@ -153,10 +153,11 @@ for (const theme of ["dark", "light"]) {
         assert.match(await id("shell-v2-selection").innerText(), /^Card: Shell v2 frame · .* · active$/);
         await id("shell-v2-hold-card").click();
         await page.getByRole("button", { name: "Lift hold: Card (Shell v2 frame)" }).waitFor();
-        // The held card gets its stamp, in flow beside the same words.
+        // The held card gets its stamp in the Timeline inspector (the removed track's open card carried it), in flow beside the same words.
+        await slot("stamp").waitFor();
         assert.equal(await slot("stamp").getAttribute("data-stamp"), "HELD");
         assert.deepEqual(await box(slot("stamp")), [72, 20]);
-        assert.equal(await id("shell-v2-stamp-row").innerText(), "On hold.");
+        assert.equal(await id("shell-v2-stamp-row").innerText(), "On hold");
         if (viewport.width === 1920) {
           const holdCard = id("shell-v2-hold-card");
           await page.mouse.move(0, 0);

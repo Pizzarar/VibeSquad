@@ -83,7 +83,8 @@ test("weird-layer slot sizes match the @art contract and plain mode hides conten
   for (const rule of css.split("\n").filter(line => /^html\[data-vibe/.test(line))) {
     assert.match(rule, /shell-v2|data-shell="v2"|station-spend/, rule);
   }
-  const frame = ["BoringShellV2", "ShellV2PromiseTrack"].map(name =>
+  // The stamp row moved from the removed Promise track card to the Timeline inspector (idea-3140).
+  const frame = ["BoringShellV2", "ShellV2PromiseTrack", "ShellV2Timeline"].map(name =>
     readFileSync(new URL(`../src/${name}.tsx`, import.meta.url), "utf8")).join("\n");
   // Slots are mounted through the shared components, never as loose markup.
   for (const slot of ["mascot", "chrome", "stamp"]) assert.ok(!frame.includes(`data-weird-slot="${slot}"`), slot);

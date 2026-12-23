@@ -16,6 +16,8 @@ import { prefillOverlordChat } from "./prefillOverlordChat";
 import { openAgent } from "./panes";
 import { ApprovalDialog, usePendingPromises } from "./ShellV2PromiseTrack";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
+import { stampFor } from "./shellV2Stamp";
+import { StampRow } from "./ShellV2Weird";
 import {
   cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, publishShellCard, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH,
   type CockpitSlot, type ProposedSlot, type SchedulerStatus, type SchedulerWork,
@@ -650,6 +652,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const done = model.cards.filter(card => card.wave === "shipped").length;
   const runnerLink = useRunnerLink();
   const gate = liveness(runnerLink, !!scheduler.status && !scheduler.error);
+  const selectedStamp = gate.known && selectedCard && selectedCard.slot.state !== "proposed" ? stampFor(selectedCard.slot.work, scheduler.status?.promises) : null;
   const building = liveRunning(timelineLiveAgents(model), runnerLink);
   const working = liveRunning(model.pulse.working, runnerLink);
   const blocked = model.cards.filter(card => card.blocked).length;
@@ -868,6 +871,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
             <strong>{projectPulse}</strong><span>{projectDetails}</span>
           </p>}
           {selectedCard ? <>
+            {/* The stamp the removed Promise track's open card carried (1c172cc86): only from a fresh, known feed. */}
+            {selectedStamp && <StampRow stamp={selectedStamp} />}
             <div className="tl-card-location"><button type="button" onClick={() => selectSpace(selectedCard.spaceId)}>{selectedCard.spaceName}</button><span>{selectedCard.wave}</span><AvatarStack agents={selectedCard.agents} /></div>
             <Segments segments={selectedCard.segments} large />
             <FactTiles facts={[["Wave", selectedCard.wave], ["Progress", selectedCard.progress === null ? "—" : `${selectedCard.progress}%`],
