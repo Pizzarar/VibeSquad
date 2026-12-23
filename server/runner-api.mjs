@@ -13,7 +13,7 @@ import { ownerReviewWaiver } from "./review-waiver.mjs";
 import { SEAT_OWNER_READ, isSeatTranscript, redactSeatStreamEvent, redactSeatTimeline, seatOfStreamEvent } from "../runner/seat-transcript.mjs";
 import { onCommitmentChange } from "./commitments.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
-import { chatGrantPostSink, handleChatGrantOwnerInput } from "./chat-grant.mjs";
+import { chatGrantPostSink, handleChatGrantOwnerInput, hasPendingChatGrantFor } from "./chat-grant.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
@@ -175,10 +175,15 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             });
             return sendResult;
           };
+          const serverMsgAt = caller?.kind === "owner" && !steerOnly ? Date.now() : undefined;
           const r = pilot ? await sendPilotChat(pilot, () => backend.listAgents(), inputText, send) : await send(inputText);
           if (pilot && !r.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
-          if (caller?.kind === "owner" && !steerOnly) {
-            await handleChatGrantOwnerInput({ actor: caller, targetAgentId: id, text: inputText, msgId: body?.clientMsgId, postChat: chatGrantPostSink(backend, appendLog), homeDir });
+          if (caller?.kind === "owner" && !steerOnly && hasPendingChatGrantFor(id)) {
+            try {
+              await handleChatGrantOwnerInput({ actor: caller, targetAgentId: id, text: inputText, msgId: body?.clientMsgId, msgAt: serverMsgAt, postChat: chatGrantPostSink(backend, appendLog), homeDir });
+            } catch (err) {
+              console.warn(`[vibesquad] chat-grant hook failed for ${id}: ${err?.message ?? err}`);
+            }
           }
           if (steerOnly) return sendJson(res, 200, { ok: true, delivered: r?.delivered === true, ...(r?.reason ? { reason: r.reason } : {}) });
           const ack = pilot ? sendResult : r;

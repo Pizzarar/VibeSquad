@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
@@ -133,9 +133,10 @@ beforeEach(() => {
   chatGrant._resetChatGrantsForTest();
 });
 
-test("happy path: Overlord registers ask, server posts exact wording, owner yes mints one single-use grant", async () => {
+test("happy path: server posts binding line, owner yes mints single-use grant, decision log omits grant ref", async () => {
   const backend = makeBackend();
-  const wording = "Grant ONE Review override for @lane-x (branch feat/try-x, agent rn-lead-x)? Reply yes to approve.";
+  // Even if Overlord wording falsely claims "@ui", server appends its own binding line from the bound record.
+  const wording = "Grant ONE Review override for @ui? Reply yes to approve.";
   const askRes = await callAsk(backend, overlordCaller, {
     caller: "rn-lead-x",
     lane: "lane-x",
@@ -146,10 +147,14 @@ test("happy path: Overlord registers ask, server posts exact wording, owner yes 
   assert.equal(askRes.body.ok, true);
   assert.equal(askRes.body.openCount, 1);
 
-  // Server itself posted the exact wording to owner chat (Overlord thread)
+  // Server itself posted wording + binding line built from bound record (M2)
   assert.equal(backend.sent.length, 1);
   assert.equal(backend.sent[0].id, "rn-ov");
-  assert.equal(backend.sent[0].text, wording);
+  assert.ok(backend.sent[0].text.startsWith(wording));
+  assert.match(
+    backend.sent[0].text,
+    /^Grants: one Review round-cap override · @lane-x · Lead X \(rn-lead-x\) · branch feat\/try-x · expires \d{1,2}:\d{2} [AP]M E[SD]T$/m,
+  );
   assert.equal(backend.sent[0].opts.serverPing, true);
 
   // Owner sends plain yes (case + punct insensitive)
@@ -162,13 +167,21 @@ test("happy path: Overlord registers ask, server posts exact wording, owner yes 
   assert.equal(live[0].lane, "lane-x");
   assert.equal(live[0].caller, "rn-lead-x");
 
-  // Server confirmation reply names lane, agent, expiry and grant ref
+  // Server confirmation reply to Overlord names lane, agent, ET expiry and grant ref
   const confirm = backend.sent.at(-1);
   assert.equal(confirm.id, "rn-ov");
   assert.match(confirm.text, /@lane-x/);
   assert.match(confirm.text, /rn-lead-x/);
-  assert.match(confirm.text, /expires /);
+  assert.match(confirm.text, /expires \d{1,2}:\d{2} [AP]M E[SD]T/);
   assert.ok(confirm.text.includes(`grant:${live[0].id}`));
+
+  // L1: Squad-wide decision log must NOT contain grant:<id> or the raw grant id
+  assert.ok(backend.logs.length >= 2);
+  for (const entry of backend.logs) {
+    assert.equal(entry.text.includes(`grant:${live[0].id}`), false, `log leaked grant ref: ${entry.text}`);
+    assert.equal(entry.text.includes(live[0].id), false, `log leaked grant id: ${entry.text}`);
+  }
+  assert.match(backend.logs.at(-1).text, /granted.*refHash [0-9a-f]{12}/);
 
   // Bound strictly to lane-x + rn-lead-x (not Overlord or lane-y)
   const ref = `grant:${live[0].id}`;
@@ -179,6 +192,45 @@ test("happy path: Overlord registers ask, server posts exact wording, owner yes 
   const second = grants.consumeGrant({ team: "sq", ref, caller: "rn-lead-x", lane: "lane-x" });
   assert.equal(second.ok, false);
   assert.match(second.reason, /already used/);
+});
+
+test("H1: normal owner yes/do it/send it to any agent with no pending ask is silent with zero I/O", async () => {
+  const backend = makeBackend();
+  // Register an open ask on rn-ov to prove other targets stay completely untouched and silent.
+  await callAsk(backend, overlordCaller, { caller: "rn-lead-x", lane: "lane-x", branch: "b1", wording: "Approve @lane-x?" });
+  const sentBefore = backend.sent.length;
+  const logsBefore = backend.logs.length;
+
+  for (const [targetId, text] of [
+    ["rn-worker", "yes"],
+    ["rn-worker", "do it"],
+    ["rn-lead-x", "send it"],
+    ["rn-buddy", "ok"],
+  ]) {
+    const r = await callChatInput(backend, ownerCaller, targetId, { text });
+    assert.equal(r.status, 200);
+    // Direct check with throwing postChat guarantees zero I/O
+    const direct = await chatGrant.handleChatGrantOwnerInput({
+      actor: ownerCaller,
+      targetAgentId: targetId,
+      text,
+      postChat: async () => { throw new Error("must not be called"); },
+      homeDir: home,
+    });
+    assert.deepEqual(direct, { handled: false, minted: false });
+  }
+  assert.equal(backend.sent.length, sentBefore + 4); // only the 4 owner messages themselves
+  assert.equal(backend.logs.length, logsBefore);
+  assert.equal(grants._liveGrantsForTest().length, 0);
+
+  // Also silent for the Overlord itself when it has NO open ask
+  chatGrant._resetChatGrantsForTest();
+  const s0 = backend.sent.length;
+  const l0 = backend.logs.length;
+  await callChatInput(backend, ownerCaller, "rn-ov", { text: "do it" });
+  assert.equal(backend.sent.length, s0 + 1);
+  assert.equal(backend.logs.length, l0);
+  assert.equal(chatGrant.hasPendingChatGrantFor("rn-ov"), false);
 });
 
 test("clear yes fixed set accepts whole-message variants and rejects quotes/substrings/questions", () => {
@@ -217,20 +269,69 @@ test("forged agent send 'yes' (even with body.owner=true) mints no grant", async
   assert.equal(grants._liveGrantsForTest().length, 0);
 });
 
-test("quoted/forwarded yes and longer messages mint no grant and server replies unclear", async () => {
-  const backend = makeBackend();
-  await callAsk(backend, overlordCaller, { caller: "rn-lead-x", lane: "lane-x", branch: "b1", wording: "Approve @lane-x?" });
+test("M1: any non-yes owner message closes the ask without pinging Overlord; later yes is silent and mints nothing", async () => {
+  for (const text of ["> yes", "\"yes\"", "yeah sure go ahead with that", "> earlier\nyes", "yes?", "how is the build?"]) {
+    chatGrant._resetChatGrantsForTest();
+    grants._resetGrantsForTest();
+    const backend = makeBackend();
+    await callAsk(backend, overlordCaller, { caller: "rn-lead-x", lane: "lane-x", branch: "b1", wording: "Approve @lane-x?" });
+    const sentBefore = backend.sent.length;
+    const logsBefore = backend.logs.length;
 
-  for (const text of ["> yes", "\"yes\"", "yeah sure go ahead with that", "> earlier\nyes", "yes?"]) {
-    const before = backend.sent.length;
     await callChatInput(backend, ownerCaller, "rn-ov", { text });
     assert.equal(grants._liveGrantsForTest().length, 0, `must not mint for ${JSON.stringify(text)}`);
-    assert.ok(backend.sent.length > before);
-    assert.match(backend.sent.at(-1).text, /unclear/i);
+    // No server ping / extra message to the Overlord (only the owner message itself)
+    assert.equal(backend.sent.length, sentBefore + 1, `unexpected server message for ${JSON.stringify(text)}`);
+    // One short server note recorded in the log
+    assert.equal(backend.logs.length, logsBefore + 1);
+    assert.match(backend.logs.at(-1).text, /Ask closed, nothing granted/);
+    assert.equal(chatGrant.hasPendingChatGrantFor("rn-ov"), false);
+
+    // A later plain yes does NOT mint and sends no server reply/log
+    const sAfter = backend.sent.length;
+    const lAfter = backend.logs.length;
+    await callChatInput(backend, ownerCaller, "rn-ov", { text: "yes", clientMsgId: "msg-after-close" });
+    assert.equal(grants._liveGrantsForTest().length, 0);
+    assert.equal(backend.sent.length, sAfter + 1);
+    assert.equal(backend.logs.length, lAfter);
   }
 });
 
-test("replay of the same message id mints no second grant (even for a new ask or after restart)", async () => {
+test("M1 production path: handleRunnerApi uses server-assigned msgAt, ignores spoofed client msgAt", async () => {
+  const backend = makeBackend();
+  const origSend = backend.sendAgentPrompt.bind(backend);
+  let registerDuringSend = true;
+  backend.sendAgentPrompt = async (id, text, opts = {}) => {
+    const res = await origSend(id, text, opts);
+    if (registerDuringSend) {
+      registerDuringSend = false;
+      // Wait >1ms so ask.registeredAt is strictly after runner-api's serverMsgAt.
+      await new Promise((r) => setTimeout(r, 15));
+      const askRes = await callAsk(backend, overlordCaller, { caller: "rn-lead-x", lane: "lane-x", branch: "b-race", wording: "Approve @lane-x?" });
+      assert.equal(askRes.status, 200);
+    }
+    return res;
+  };
+
+  // Owner "yes" arrived BEFORE the ask was registered; spoofed future msgAt in body must be ignored.
+  const firstRes = await callChatInput(backend, ownerCaller, "rn-ov", {
+    text: "yes",
+    clientMsgId: "msg-prod-race-1",
+    msgAt: Date.now() + 60_000,
+    timestamp: Date.now() + 60_000,
+  });
+  assert.equal(firstRes.status, 200);
+  assert.equal(grants._liveGrantsForTest().length, 0);
+  assert.equal(chatGrant.hasPendingChatGrantFor("rn-ov"), true);
+
+  // Next owner "yes" sent AFTER the ask was registered mints the grant through handleRunnerApi.
+  const secondRes = await callChatInput(backend, ownerCaller, "rn-ov", { text: "yes", clientMsgId: "msg-prod-race-2" });
+  assert.equal(secondRes.status, 200);
+  assert.equal(grants._liveGrantsForTest().length, 1);
+  assert.equal(grants._liveGrantsForTest()[0].lane, "lane-x");
+});
+
+test("replay of the same message id mints no second grant (even for a new ask or after restart) and L4 prunes >24h ledger files", async () => {
   const backend = makeBackend();
   const msgId = "msg-replay-42";
   const askRes = await callAsk(backend, overlordCaller, { caller: "rn-lead-x", lane: "lane-x", branch: "b1", wording: "Ask 1?" });
@@ -239,24 +340,34 @@ test("replay of the same message id mints no second grant (even for a new ask or
   assert.equal(grants._liveGrantsForTest().length, 1);
 
   // Verify O_EXCL ledger file exists
-  const ledgerPath = join(grants.grantDir("sq", home), `chat-msg-${msgId}.json`);
+  const dir = grants.grantDir("sq", home);
+  const ledgerPath = join(dir, `chat-msg-${msgId}.json`);
   const ledger = JSON.parse(readFileSync(ledgerPath, "utf8"));
   assert.equal(ledger.msgId, msgId);
 
-  // Replay against closed ask -> no second grant
-  await callChatInput(backend, ownerCaller, "rn-ov", { text: "yes", clientMsgId: msgId });
-  assert.equal(grants._liveGrantsForTest().length, 1);
+  // Seed an old (>24h) ledger file and a card-*.json marker to verify L4 pruning.
+  const oldLedger = join(dir, "chat-msg-old-entry.json");
+  const cardMarker = join(dir, "card-keep-me.json");
+  writeFileSync(oldLedger, JSON.stringify({ msgId: "old-entry" }));
+  writeFileSync(cardMarker, JSON.stringify({ cardId: "keep-me" }));
+  const oldDate = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  utimesSync(oldLedger, oldDate, oldDate);
+  utimesSync(cardMarker, oldDate, oldDate);
 
-  // Simulate restart + new ask, replay SAME msgId -> blocked by ledger, ask stays ungranted
+  // Simulate restart + new ask, replay SAME msgId -> blocked by ledger, and opportunistic prune removes old entry only
   chatGrant._resetChatGrantsForTest();
   const askRes2 = await callAsk(backend, overlordCaller, { caller: "rn-lead-x", lane: "lane-x", branch: "b2", wording: "Ask 2?" });
   assert.equal(askRes2.status, 200);
   await callChatInput(backend, ownerCaller, "rn-ov", { text: "yes", clientMsgId: msgId });
   assert.equal(grants._liveGrantsForTest().length, 1);
   assert.match(backend.sent.at(-1).text, /already used/i);
+  assert.equal(existsSync(oldLedger), false, "expected >24h chat-msg ledger file to be pruned");
+  assert.equal(existsSync(ledgerPath), true, "expected recent chat-msg ledger file to be kept");
+  assert.equal(existsSync(cardMarker), true, "expected card-*.json marker never to be pruned");
+  rmSync(cardMarker, { force: true });
 });
 
-test("yes after expiry mints nothing and reports expired once", async () => {
+test("yes after expiry (<15m) mints nothing and reports expired once; non-yes or >15m is silent", async () => {
   let now = 1_700_000_000_000;
   const backend = makeBackend();
   await callAsk(backend, overlordCaller, { caller: "rn-lead-x", lane: "lane-x", branch: "b1", wording: "Ask expiring?", ttlMs: 5_000 }, { now: () => now });
@@ -286,29 +397,98 @@ test("yes after expiry mints nothing and reports expired once", async () => {
     homeDir: home,
   });
   assert.equal(later.handled, false);
+
+  // Expired >15m ago -> completely silent even on "yes"
+  await callAsk(backend, overlordCaller, { caller: "rn-lead-x", lane: "lane-x", branch: "b2", wording: "Ask old?", ttlMs: 5_000 }, { now: () => now });
+  now += 5_000 + 16 * 60 * 1000;
+  assert.equal(chatGrant.hasPendingChatGrantFor("rn-ov", now), false);
+  const oldExp = await chatGrant.handleChatGrantOwnerInput({
+    actor: ownerCaller,
+    targetAgentId: "rn-ov",
+    text: "yes",
+    postChat: async () => { throw new Error("must be silent past 15m"); },
+    now,
+    homeDir: home,
+  });
+  assert.deepEqual(oldExp, { handled: false, minted: false });
+
+  // Expired <15m ago with a non-yes -> silent and dropped so a later "yes" doesn't fire stale notice
+  await callAsk(backend, overlordCaller, { caller: "rn-lead-x", lane: "lane-x", branch: "b3", wording: "Ask nonyes?", ttlMs: 5_000 }, { now: () => now });
+  now += 6_000;
+  const nonYes = await chatGrant.handleChatGrantOwnerInput({
+    actor: ownerCaller,
+    targetAgentId: "rn-ov",
+    text: "status?",
+    postChat: async () => { throw new Error("must be silent on non-yes after expiry"); },
+    now,
+    homeDir: home,
+  });
+  assert.deepEqual(nonYes, { handled: false, minted: false });
+  assert.equal(chatGrant.hasPendingChatGrantFor("rn-ov", now), false);
 });
 
-test("two open asks mint nothing and server explains in chat", async () => {
+test("L2: one open ask per Overlord (409 on 2nd) and global cap of 10 across Squads (429)", async () => {
   const backend = makeBackend();
   const a1 = await callAsk(backend, overlordCaller, { caller: "rn-lead-x", lane: "lane-x", branch: "bx", wording: "Approve @lane-x?" });
-  const a2 = await callAsk(backend, overlordCaller, { caller: "rn-lead-y", lane: "lane-y", branch: "by", wording: "Approve @lane-y?" });
   assert.equal(a1.status, 200);
-  assert.equal(a2.status, 200);
-  assert.equal(a2.body.openCount, 2);
+  const sentBefore = backend.sent.length;
+  const a2 = await callAsk(backend, overlordCaller, { caller: "rn-lead-y", lane: "lane-y", branch: "by", wording: "Approve @lane-y?" });
+  assert.equal(a2.status, 409);
+  assert.equal(backend.sent.length, sentBefore);
 
-  await callChatInput(backend, ownerCaller, "rn-ov", { text: "yes", clientMsgId: "msg-two-1" });
+  // Closing the first ask allows a new one for the same Overlord
+  await callChatInput(backend, ownerCaller, "rn-ov", { text: "never mind" });
+  assert.equal(chatGrant.hasPendingChatGrantFor("rn-ov"), false);
+  const a3 = await callAsk(backend, overlordCaller, { caller: "rn-lead-y", lane: "lane-y", branch: "by", wording: "Approve @lane-y?" });
+  assert.equal(a3.status, 200);
+
+  // Global cap: 9 more distinct Squads/Overlords fill the cap to 10; the 10th extra (11th total) gets 429
+  const extraTeams = [...teams];
+  for (let i = 1; i <= 10; i++) {
+    extraTeams.push({ id: `sq-${i}`, name: `Squad ${i}`, lanes: [{ id: "hub", name: "Hub", hub: true }] });
+  }
+  const origHomeTeams = readFileSync(join(home, "teams.json"), "utf8");
+  writeFileSync(join(home, "teams.json"), JSON.stringify({ teams: extraTeams }, null, 2));
+  try {
+    for (let i = 1; i <= 10; i++) {
+      const tId = `sq-${i}`;
+      const ovId = `rn-ov-cap-${i}`;
+      const capBackend = makeBackend([{ id: ovId, title: `OV ${i}`, status: "idle", labels: { team: tId, lane: "hub", role: "lead", overlord: "true" } }]);
+      const r = await callAsk(
+        capBackend,
+        { kind: "agent", id: ovId, role: "lead", team: tId, lane: "hub", overlord: true },
+        { caller: ovId, lane: "hub", branch: `b-${i}`, wording: `Ask ${i}?` },
+      );
+      assert.equal(r.status, i <= 9 ? 200 : 429, `squad ${i} expected ${i <= 9 ? 200 : 429}, got ${r.status}`);
+    }
+  } finally {
+    writeFileSync(join(home, "teams.json"), origHomeTeams);
+  }
+});
+
+test("L3: hook error does not fail owner message delivery (keeps 200)", async () => {
+  const badHome = join(baseTmp, "bad-home");
+  mkdirSync(badHome, { recursive: true });
+  // Place a regular file where override-grants directory must be created so claimMessageLedger throws.
+  writeFileSync(join(badHome, "override-grants"), "not-a-dir");
+
+  const backend = makeBackend();
+  const askRes = await callAsk(backend, overlordCaller, { caller: "rn-lead-x", lane: "lane-x", branch: "b-err", wording: "Approve @lane-x?" }, { homeDir: badHome });
+  assert.equal(askRes.status, 200);
+
+  const inRes = await callChatInput(backend, ownerCaller, "rn-ov", { text: "yes", clientMsgId: "msg-l3-err" }, { homeDir: badHome });
+  assert.equal(inRes.status, 200);
+  assert.equal(inRes.body.ok, true);
   assert.equal(grants._liveGrantsForTest().length, 0);
-  assert.match(backend.sent.at(-1).text, /2 open review-override asks/i);
-  assert.match(backend.sent.at(-1).text, /@lane-x/);
-  assert.match(backend.sent.at(-1).text, /@lane-y/);
 });
 
 test("yes meant for a different question: wrong chat does not mint, and ask registered after yes is not satisfied", async () => {
   const backend = makeBackend();
-  // Owner says yes BEFORE any ask exists -> no grant + server says so
+  // Owner says yes BEFORE any ask exists -> no grant + silent (H1)
+  const s0 = backend.sent.length;
   await callChatInput(backend, ownerCaller, "rn-ov", { text: "yes", clientMsgId: "msg-early-1" });
   assert.equal(grants._liveGrantsForTest().length, 0);
-  assert.match(backend.sent.at(-1).text, /No open review-override ask/i);
+  assert.equal(backend.sent.length, s0 + 1);
 
   // Ask registered AFTER the yes -> still open, not satisfied by earlier yes
   await callAsk(backend, overlordCaller, { caller: "rn-lead-x", lane: "lane-x", branch: "bx", wording: "Approve @lane-x?" });
@@ -317,8 +497,9 @@ test("yes meant for a different question: wrong chat does not mint, and ask regi
   // Yes sent to a DIFFERENT chat (lane-y) -> does not mint lane-x's ask
   await callChatInput(backend, ownerCaller, "rn-lead-y", { text: "yes", clientMsgId: "msg-other-chat-1" });
   assert.equal(grants._liveGrantsForTest().length, 0);
+  assert.equal(chatGrant.hasPendingChatGrantFor("rn-ov"), true);
 
-  // Delayed message with msgAt before ask.registeredAt -> does not mint
+  // Delayed message with msgAt before ask.registeredAt -> does not mint and does not close ask
   const delayed = await chatGrant.handleChatGrantOwnerInput({
     actor: ownerCaller,
     targetAgentId: "rn-ov",
@@ -329,8 +510,9 @@ test("yes meant for a different question: wrong chat does not mint, and ask regi
     homeDir: home,
   });
   assert.equal(delayed.minted, false);
-  assert.equal(delayed.reason, "no-open-ask");
+  assert.equal(delayed.handled, false);
   assert.equal(grants._liveGrantsForTest().length, 0);
+  assert.equal(chatGrant.hasPendingChatGrantFor("rn-ov"), true);
 
   // Normal unrelated message with NO open ask does not spam
   chatGrant._resetChatGrantsForTest();
