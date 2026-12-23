@@ -29,7 +29,7 @@ test("ComposerMore trigger exposes data-testid=composer-more-btn and descriptive
   assert.match(src, /More composer controls/);
 });
 
-test("Phone One Chat at 390x844 and 360x800 has visible >=44x44 attach button, PNG attach, 0 horizontal overflow, and full-width textarea", { timeout: 180_000, skip: unavailable }, async (t) => {
+test("Phone One Chat at 390x844 and 360x800 has visible >=44x44 attach button, PNG attach, 0 horizontal overflow, and full-width textarea", { skip: unavailable }, async (t) => {
   const agents = [
     {
       id: "rn-overlord",
@@ -62,7 +62,7 @@ test("Phone One Chat at 390x844 and 360x800 has visible >=44x44 attach button, P
   ];
   const entries = toTimeline(events);
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     for (const [width, height] of [[390, 844], [360, 800]]) {
       await t.test(`${width}x${height}`, async () => {
         const { page } = await openPage({
@@ -170,7 +170,7 @@ test("Phone One Chat at 390x844 and 360x800 has visible >=44x44 attach button, P
   });
 });
 
-test("Phone One Chat Shift+Tab sends only one mode-change request", { timeout: 120_000, skip: unavailable }, async (t) => {
+test("Phone One Chat Shift+Tab sends only one mode-change request", { skip: unavailable }, async (t) => {
   const agents = [
     {
       id: "rn-overlord",
@@ -191,7 +191,7 @@ test("Phone One Chat Shift+Tab sends only one mode-change request", { timeout: 1
   const teams = [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", name: "Hub", hub: true }] }];
   const modeRequests = [];
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       url: null,
       contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },

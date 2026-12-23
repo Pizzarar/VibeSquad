@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 // One Chat fold F4 (idea-3240): a context question's free text is typed in One Chat, behind the "Context question" chip.
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -15,7 +16,7 @@ const skip = browserSkipReason({ pw, exe });
 const shots = process.env.VS_TEST_SHOT_DIR;
 if (shots) mkdirSync(shots, { recursive: true });
 
-test("context answer: chip in One Chat, countdown in the form, old box without the fold", { timeout: 180_000, skip }, async t => {
+test("context answer: chip in One Chat, countdown in the form, old box without the fold", { timeout: 180_000 + BROWSER_SLOT_WAIT_MS, skip }, async t => {
   const { build, preview } = await import("vite");
   const react = (await import("@vitejs/plugin-react")).default;
   const outDir = mkdtempSync(join(tmpdir(), "onechat-fold-f4-dist-"));
@@ -44,7 +45,7 @@ test("context answer: chip in One Chat, countdown in the form, old box without t
     const p = await preview({ configFile: false, root: ROOT, logLevel: "error", build: { outDir }, preview: { port: 0, host: "127.0.0.1" } });
     return { server: p.httpServer, baseUrl: `http://127.0.0.1:${p.httpServer.address().port}` };
   };
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe, ensure: null, serve }, async ({ openPage, baseUrl }) => {
     const routeHandlers = [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]];
     const wide = { width: 1920, height: 1080 }, narrow = { width: 1000, height: 900 };
     // In a lane One Chat docks beside the chat from 1091px; narrower it is a closed bottom drawer. The context panel is closed: open (its

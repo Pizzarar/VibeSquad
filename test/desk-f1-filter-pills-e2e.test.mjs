@@ -95,7 +95,7 @@ async function serveDemo() {
 }
 
 function withDesk(t, cfg, fn) {
-  return withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDemo, stepTimeoutMs: 30_000 }, async ({ baseUrl, step, openPage }) => {
+  return withBrowserSession({ signal: t.signal, workTimeoutMs: 360_000, chromium: pw.chromium, exe, serve: serveDemo, stepTimeoutMs: 30_000 }, async ({ baseUrl, step, openPage }) => {
     const { page, errs } = await openDesk({ openPage, step, baseUrl }, cfg);
     return step(`drive ${cfg.name ?? "desk"}`, () => fn(page, errs), 120_000);
   });
@@ -134,7 +134,7 @@ for (const cfg of [
   { name: "dark-3200", theme: "dark", width: 3200, height: 1800, dpr: 1.2, fullDrive: false },
   { name: "light-3200", theme: "light", width: 3200, height: 1800, dpr: 1.2, fullDrive: false },
 ]) {
-  test(`F1 Done-check (${cfg.name}): 5-project demo (2 asleep) filter pills`, { timeout: 360_000 }, async (t) => {
+  test(`F1 Done-check (${cfg.name}): 5-project demo (2 asleep) filter pills`, async (t) => {
     if (unavailable) { t.skip(unavailable); return; }
     resetBackend();
     await withDesk(t, cfg, async (page, errs) => {
@@ -244,7 +244,7 @@ for (const cfg of [
   });
 }
 
-test("F1 Done-check (on-hold only): hidden decisions are excluded and the empty state offers Show all", { timeout: 360_000 }, async (t) => {
+test("F1 Done-check (on-hold only): hidden decisions are excluded and the empty state offers Show all", async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
   state.items = state.items.filter((i) => i.squad === "forework" || i.squad === "sbb");

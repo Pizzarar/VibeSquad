@@ -7,8 +7,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("right-stack Overlord composer gives the model and thinking controls room below the draft", { skip, timeout: 120_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("right-stack Overlord composer gives the model and thinking controls room below the draft", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=needs-you",
@@ -59,7 +59,7 @@ test("right-stack Overlord composer gives the model and thinking controls room b
     for (const width of [304, 320, 364]) {
       await sizing.evaluate((style, width) => {
         style.textContent = `html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) {
-          grid-template-columns: 310px minmax(0, 1fr) ${width}px;
+          grid-template-columns: minmax(0, 1fr) ${width}px; /* two-column shell: workspace, then the rail (idea-3140 removed the 310px Promise track) */
         }`;
       }, width);
       await checkComposer(width);

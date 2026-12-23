@@ -36,8 +36,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("Gallery, Usage, and Inbox render Live inside the D-6 station frame", { timeout: 60_000, skip }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Gallery, Usage, and Inbox render Live inside the D-6 station frame", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&focus=1&team=vibesquad",
       contextOptions: { viewport: { width: 1280, height: 800 } },

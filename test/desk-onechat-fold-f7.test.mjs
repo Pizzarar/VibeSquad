@@ -31,7 +31,7 @@ const compile = (name, outName, map) => {
   writeFileSync(path.join(dir, outName), code);
 };
 compile("MockFrame.tsx", "MockFrame.mjs", { mockFrameDoc: tsUrl("mockFrameDoc.ts") });
-compile("MockArtifactPane.tsx", "Pane.mjs", { MockFrame: pathToFileURL(path.join(dir, "MockFrame.mjs")).href, mockArtifactView: tsUrl("mockArtifactView.ts"), prefillOverlordChat: "data:text/javascript,export const focusOneChat=()=>{}", oneChatPrefill: tsUrl("oneChatPrefill.ts"), mockRiffChip: tsUrl("mockRiffChip.ts") });
+compile("MockArtifactPane.tsx", "Pane.mjs", { MockFrame: pathToFileURL(path.join(dir, "MockFrame.mjs")).href, mockArtifactView: tsUrl("mockArtifactView.ts"), prefillOverlordChat: "data:text/javascript,export const focusOneChat=()=>{}", openOneChat: "data:text/javascript,export const openOneChat=async()=>null", oneChatPrefill: tsUrl("oneChatPrefill.ts"), mockRiffChip: tsUrl("mockRiffChip.ts") });
 const { default: Pane } = await import(pathToFileURL(path.join(dir, "Pane.mjs")).href);
 rmSync(dir, { recursive: true, force: true });
 
@@ -45,7 +45,7 @@ test("chip label names the artifact, falling back to the version", () => {
   assert.equal(riffChipLabel("  ", 1), "Riffing: Mock v1");
 });
 
-test("flag f7 defaults ON; 'off' and '0' restore the old input", () => {
+test("flag f7 defaults ON; 'off' and '0' turn the fold off", () => {
   assert.equal(oneChatFoldOn("f7"), true);
   for (const v of ["off", "0"]) { localStorage.setItem("vs.onechat.fold.f7", v); assert.equal(oneChatFoldOn("f7"), false); }
   localStorage.removeItem("vs.onechat.fold.f7");
@@ -58,19 +58,30 @@ test("oneChatOnScreen: absent, present, minimized", () => {
   composer = { minimized: true }; assert.equal(oneChatOnScreen(), false);
 });
 
-test("render: One Chat on screen folds the riff box; spec intake untouched", () => {
+test("render: One Chat on screen shows the arm button and no riff input; spec intake untouched", () => {
   composer = { minimized: false };
   const h = render({});
-  assert.match(h, /data-testid="mock-riff-folded"/); assert.match(h, /data-testid="mock-riff-arm"/);
+  assert.match(h, /data-testid="mock-riff-arm"/);
+  assert.doesNotMatch(h, /data-testid="mock-riff-arm"[^>]*disabled/);
+  assert.match(render({ busy: true }), /data-testid="mock-riff-arm"[^>]*disabled/);
   assert.doesNotMatch(h, /data-testid="mock-riff-input"/);
   assert.match(render({ versions: [], selectedVersion: null }), /data-testid="mock-spec-input"/);
 });
 
-test("render: no One Chat, minimized One Chat, or flag off keeps the old input", () => {
-  composer = null; assert.match(render({}), /data-testid="mock-riff-input"/);
-  composer = { minimized: true }; assert.match(render({}), /data-testid="mock-riff-input"/);
-  composer = { minimized: false }; localStorage.setItem("vs.onechat.fold.f7", "off");
-  const h = render({}); assert.match(h, /data-testid="mock-riff-input"/); assert.doesNotMatch(h, /mock-riff-folded/);
+test("render: no One Chat, minimized One Chat, or flag off shows open-chat button and no riff input", () => {
+  for (const setup of [
+    () => { composer = null; },
+    () => { composer = { minimized: true }; },
+    () => { composer = { minimized: false }; localStorage.setItem("vs.onechat.fold.f7", "off"); },
+  ]) {
+    setup();
+    const idle = render({});
+    assert.doesNotMatch(idle, /data-testid="mock-riff-input"/);
+    assert.doesNotMatch(idle, /data-testid="mock-riff-arm"/);
+    assert.match(idle, /data-testid="mock-open-chat"/);
+    assert.doesNotMatch(idle, /data-testid="mock-open-chat"[^>]*disabled/);
+    assert.match(render({ busy: true }), /data-testid="mock-open-chat"[^>]*disabled/);
+  }
   localStorage.removeItem("vs.onechat.fold.f7");
 });
 

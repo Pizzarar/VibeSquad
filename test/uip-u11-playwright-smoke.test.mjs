@@ -128,10 +128,10 @@ async function expandPinRail(page) {
   if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
 }
 
-test("U11: live click-through of the 5 core UI flows", { skip, timeout: 180000 }, async (t) => {
+test("U11: live click-through of the 5 core UI flows", { skip }, async (t) => {
   await withBrowserSession(
     {
-      signal: t.signal,
+      signal: t.signal, workTimeoutMs: 180000,
       chromium: pw.chromium,
       exe: executablePath,
       stepTimeoutMs: STEP_MS,

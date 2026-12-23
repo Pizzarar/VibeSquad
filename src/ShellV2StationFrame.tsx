@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useRunnerLink, useStationSchedulerFresh } from "./WorkingSignal";
+import { UnknownNote, useRunnerLink, useStationSchedulerFresh } from "./WorkingSignal";
 import { DEMO } from "./demoFlag";
 import { getDraft } from "./drafts";
 import { foldTarget, useFoldReady } from "./oneChatFoldReady";
@@ -21,7 +21,7 @@ import { getDeviceRole, getLocalReadOnly, useLocalReadOnly } from "./userName";
 const pending = new Set<string>();
 const LANE_ASK = "Review this part of the station and draft a Promise for owner approval before building.";
 
-export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner, hideTitle }: {
+export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner, hideTitle, hidden }: {
   tab: StationTab;
   station?: StationDescriptor;
   project: string;
@@ -31,6 +31,8 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   owner: boolean;
   /** Cockpit: the strip already names the station, so the panel header drops its own title. */
   hideTitle?: boolean;
+  /** Keep the station mounted (preserving unsaved state such as Wireframe drafts) while Decide is shown. */
+  hidden?: boolean;
 }) {
   const view = useStationProject(project);
   const [pin, setPin] = useState(false);
@@ -113,12 +115,13 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   }
 
   return (
-    <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" data-looking-at={lookingAt} aria-labelledby={`station-tab-${tab.id}`}>
+    <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" data-looking-at={lookingAt} hidden={hidden || undefined} aria-labelledby={`station-tab-${tab.id}`}>
       <header className="shell-v2-station-header">
         {mascot && <MascotBadge role={mascot} more={moreLanes} moreLabel={`${moreLanes} more live ${moreLanes === 1 ? "lane" : "lanes"}`} />}
         {!hideTitle && <strong>{label}</strong>}
         {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
-        {(!Body || (link === "up" && schedulerFresh)) && <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>}
+        {(!Body || (link === "up" && schedulerFresh)) ? <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>
+          : <UnknownNote className="shell-v2-station-unknown" testId="shell-v2-station-unknown" />}
         <span className="shell-v2-station-badge">{projectName}</span>
         {!displayOnly && <div className="shell-v2-station-actions">
           <button type="button" aria-pressed={pin} onClick={() => { setPin(!pin); setMenu(false); }}>

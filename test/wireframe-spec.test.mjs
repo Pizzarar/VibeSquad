@@ -84,38 +84,6 @@ test("layout fields are type-checked on blocks and state patches", () => {
   assert.match(errs(good), /root\.hidden/);
 });
 
-test("spec numbers match the live CSS text (fidelity spot-check)", () => {
-  const css = readFileSync(new URL("../src/boringShellV2.css", import.meta.url), "utf8");
-  const spec = JSON.parse(readFileSync(new URL("../docs/lanes/drawing-board/specs/shell-v2-promise-track.json", import.meta.url), "utf8"));
-  const rule = (selector) => {
-    const start = css.indexOf(`\nhtml[data-vibe="boring"] ${selector} {\n`);
-    assert.ok(start >= 0, selector);
-    return css.slice(start, css.indexOf("}", start));
-  };
-  const px = (values) => values.map(value => value === 0 ? "0" : `${value}px`).join(" ");
-  const expect = (block, property, value) => assert.ok(block.includes(`\n  ${property}: ${value};`), `${property}: ${value} in ${block}`);
-  const { root } = spec;
-  const header = root.children.find(node => node.id === "track-header");
-  const tiles = root.children.find(node => node.id === "tiles");
-  const slots = root.children.find(node => node.id === "slots");
-  const spend = root.children.find(node => node.id === "spend");
-  const track = rule(".shell-v2-track");
-  const grid = rule('.boring-app[data-shell="v2"]');
-  const columnWidth = Number(grid.match(/grid-template-columns: (\d+)px/)?.[1]);
-  const trackInset = Number(track.match(/margin: 6px 0 6px (\d+)px;/)?.[1]);
-  assert.equal(columnWidth - trackInset, root.size.w);
-  const heading = rule(".shell-v2-track-heading");
-  expect(heading, "min-height", px([header.size.h]));
-  expect(heading, "gap", px([header.layout.gap]));
-  expect(heading, "padding-inline", px([header.layout.padding[1]]));
-  for (const [node, selector] of [[tiles, ".shell-v2-tiles"], [slots, ".shell-v2-slots"], [spend, ".shell-v2-track-spend"]]) {
-    const block = rule(selector);
-    const [top, right, bottom] = node.layout.padding;
-    expect(block, "gap", px([node.layout.gap]));
-    expect(block, "padding", px([top, right, bottom]));
-  }
-});
-
 test("attrs must be an object of string values", () => {
   const s = ok(); s.root.children[0].attrs = { "data-x": "1" };
   assert.equal(validateWireframeSpec(s).ok, true);

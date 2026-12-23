@@ -34,7 +34,7 @@ function silentWav(seconds) {
   return bytes;
 }
 
-test("Darkroom project and generated media support navigation, annotations, crops, and dispatch", { timeout: 75000 }, async (t) => {
+test("Darkroom project and generated media support navigation, annotations, crops, and dispatch", async (t) => {
   const pw = resolvePlaywright({ npx: false });
   const exe = findBrowser();
   assert.ok(pw?.chromium && exe, "Playwright and a Chromium browser are required for the Darkroom smoke test");
@@ -91,7 +91,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
   const mutations = [];
   const noise = { source: "repo-scratch", path: "shots/noisy.webm" };
   const retry = Promise.withResolvers();
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 75000, chromium: pw.chromium, exe, ensure: null }, async ({ baseUrl, openPage }) => {
     const errors = [];
     const { page } = await openPage({
       label: "darkroom",
@@ -698,7 +698,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
   });
 });
 
-test("Darkroom restores contact-sheet scroll and focus after Stage", { timeout: 75000 }, async (t) => {
+test("Darkroom restores contact-sheet scroll and focus after Stage", async (t) => {
   const pw = resolvePlaywright({ npx: false });
   const exe = findBrowser();
   assert.ok(pw?.chromium && exe, "Playwright and a Chromium browser are required for the Darkroom smoke test");
@@ -708,7 +708,7 @@ test("Darkroom restores contact-sheet scroll and focus after Stage", { timeout: 
   const second = filesIn("beta", 90);
   const promotedTo = second.at(-1);
   const generated = { source: "generated", path: "draft/clip.webm", promotedTo };
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 75000, chromium: pw.chromium, exe, ensure: null }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       label: "darkroom-batches",
       url: null,

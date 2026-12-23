@@ -83,7 +83,7 @@ for (const theme of ["dark", "light"]) {
       const { page } = await openPage({
         url: `${baseUrl}/?demo=1&riff=1&team=vibesquad&focus=1`,
         contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v2", "waves"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         routeHandlers: [
           ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
           ["**/__vibesquad/scheduler/**", route => route.fulfill({ json: { ok: true, ...scheduler(), events: [], pending: {} } })],
@@ -132,31 +132,37 @@ for (const theme of ["dark", "light"]) {
       await readable(more, "+N");
       await crop(panel.locator(".shell-v2-station-header"), "mascot");
 
-      // Stamps: only in the open card, in flow, beside words that say the same thing.
+      // Stamps (idea-3140: the Promise track and its open card are gone): only in the Timeline inspector for the selected
+      // card (Waves view), in flow, beside words that say the same thing.
+      await page.locator("#station-tab-timeline").click();
+      const inspector = page.getByRole("complementary", { name: "Timeline inspector" });
+      await inspector.waitFor();
       const row = page.getByTestId("shell-v2-stamp-row");
-      for (const [title, stamp, words] of [["Shell v2 frame", "PROMISED", STAMP_TEXT.PROMISED], ["Cast drawer", "HELD", "On hold."], ["Station bar", "CROSS-CHECKED", STAMP_TEXT["CROSS-CHECKED"]]]) {
-        const card = page.locator(".shell-v2-track-row").filter({ hasText: title });
-        const toggle = card.getByTestId("shell-v2-promise-slot");
-        if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
-        const art = card.locator('[data-weird-slot="stamp"]');
+      const pick = async (workId, title) => {
+        await page.locator(`[data-timeline-card="work:${workId}"]`).first().click();
+        await page.waitForFunction(t => document.querySelector('[aria-label="Timeline inspector"] .tl-inspector-head strong')?.textContent === t, title);
+      };
+      for (const [workId, title, stamp] of [["w-promised", "Shell v2 frame", "PROMISED"], ["w-held", "Cast drawer", "HELD"], ["w-checked", "Station bar", "CROSS-CHECKED"]]) {
+        await pick(workId, title);
+        const art = inspector.locator('[data-weird-slot="stamp"]');
         await art.waitFor();
-        assert.equal(await row.count(), 1);
+        await page.waitForFunction(s => document.querySelector('[data-weird-slot="stamp"]')?.getAttribute("data-stamp") === s, stamp);
+        assert.equal(await row.count(), 1, `${stamp}: one stamp row`);
         assert.equal(await art.getAttribute("data-stamp"), stamp);
         assert.match(await style(art, "backgroundImage"), new RegExp(`stamp-${stamp.toLowerCase()}-${theme}`));
         assert.equal(await style(art, "position"), "static");
         const said = row.locator(".shell-v2-stamp-text");
-        assert.equal(await said.innerText(), words);
+        assert.equal(await said.innerText(), STAMP_TEXT[stamp]);
         await readable(said, stamp);
-        const [a, b, r] = [await art.boundingBox(), await said.boundingBox(), await card.boundingBox()];
+        const [a, b, r] = [await art.boundingBox(), await said.boundingBox(), await inspector.boundingBox()];
         assert.deepEqual([a.width, a.height], [72, 20]);
         assert.ok(a.x >= b.x + b.width || a.y >= b.y + b.height, `${stamp} art never covers its words`);
-        assert.ok(a.x + a.width <= r.x + r.width, `${stamp} stays inside the card`);
-        await crop(card, `stamp-${stamp.toLowerCase()}`);
+        assert.ok(a.x >= r.x && a.y >= r.y && a.x + a.width <= r.x + r.width && a.y + a.height <= r.y + r.height, `${stamp} stays inside the inspector`);
+        await crop(inspector, `stamp-${stamp.toLowerCase()}`);
       }
-      const plain = page.locator(".shell-v2-track-row").filter({ hasText: "Phone tabs" });
-      await plain.getByTestId("shell-v2-promise-slot").click();
-      await plain.locator(".shell-v2-slot-detail").waitFor();
+      await pick("w-plain", "Phone tabs");
       assert.equal(await slot("stamp").count(), 0, "a queued card with no Promise has no stamp");
+      assert.equal(await row.count(), 0, "and no stamp row");
       for (const node of await page.locator("[data-weird-slot]").all()) {
         assert.equal(await node.getAttribute("aria-hidden"), "true");
         assert.equal(await style(node, "pointerEvents"), "none");

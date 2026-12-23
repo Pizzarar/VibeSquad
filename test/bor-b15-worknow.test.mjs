@@ -66,7 +66,7 @@ const page = (strip, perm = false) => `<!doctype html><html data-vibe="boring" d
 
 async function measure(signal, strip, perm = false) {
   return withBrowserSession(
-    { signal, chromium, exe, ensure: false, serve: false, stepTimeoutMs: STEP_MS },
+    { signal, workTimeoutMs: TEST_MS, chromium, exe, ensure: false, serve: false, stepTimeoutMs: STEP_MS },
     async ({ step, openPage }) => {
       const { context, page: p } = await openPage({
         label: "b15-measure",
@@ -89,7 +89,7 @@ async function measure(signal, strip, perm = false) {
   );
 }
 
-test("DOM: single-agent strip is one compact line (<=48px), full drawer width, directly under the header, above chat + panel", { skip, timeout: TEST_MS }, async (t) => {
+test("DOM: single-agent strip is one compact line (<=48px), full drawer width, directly under the header, above chat + panel", { skip }, async (t) => {
   const m = await measure(t.signal, render(me, [run("w1")], 1));
   assert.ok(m.strip.h <= 48 && m.strip.h >= 44, `strip height ${m.strip.h}`);
   assert.equal(m.strip.w, m.drawer.w);
@@ -101,7 +101,7 @@ test("DOM: single-agent strip is one compact line (<=48px), full drawer width, d
   assert.equal(m.bottom, "1px");
 });
 
-test("DOM: multi-agent strip grows the focal bust to 48px and shows a row of 30px busts, still full width", { skip, timeout: TEST_MS }, async (t) => {
+test("DOM: multi-agent strip grows the focal bust to 48px and shows a row of 30px busts, still full width", { skip }, async (t) => {
   const m = await measure(t.signal, render(me, [run("w1"), run("w2"), run("w3"), run("w4")], 0));
   assert.equal(m.strip.w, m.drawer.w);
   assert.equal(Math.round(m.big.w), 48);
@@ -110,16 +110,16 @@ test("DOM: multi-agent strip grows the focal bust to 48px and shows a row of 30p
   assert.ok(m.scrollW <= m.clientW + 1, "no horizontal overflow");
 });
 
-test("DOM: strip with a pending permission is collapsed (n8) and the perm stack stays in the chat column", { skip, timeout: TEST_MS }, async (t) => {
+test("DOM: strip with a pending permission is collapsed (n8) and the perm stack stays in the chat column", { skip }, async (t) => {
   const perm = { ...me, pendingPermissions: [{}] };
   const m = await measure(t.signal, render(perm, [], 0), true);
   assert.equal(m.strip.display, "none");
   assert.ok(m.col.w < m.drawer.w, "perm stack lives inside the chat column, not full width");
 });
 
-test("DOM: Normal-only — without data-vibe=boring the strip rules do not apply (Psycho untouched)", { skip, timeout: TEST_MS }, async (t) => {
+test("DOM: Normal-only — without data-vibe=boring the strip rules do not apply (Psycho untouched)", { skip }, async (t) => {
   await withBrowserSession(
-    { signal: t.signal, chromium, exe, ensure: false, serve: false, stepTimeoutMs: STEP_MS },
+    { signal: t.signal, workTimeoutMs: TEST_MS, chromium, exe, ensure: false, serve: false, stepTimeoutMs: STEP_MS },
     async ({ step, openPage }) => {
       const { context, page: p } = await openPage({
         label: "b15-fun",

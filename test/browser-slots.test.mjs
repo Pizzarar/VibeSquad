@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { acquireBrowserSlot, browserSlotCount, browserSlotsDir, DEFAULT_BROWSER_SLOTS } from "../scripts/ui-overlap/browser-slots.mjs";
 
-const mk = () => fs.mkdtempSync(path.join(os.tmpdir(), "vs-slots-"));
+const mk = () => fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "vs-slots-"));
 
 test("browserSlotCount: default, override, junk falls back", () => {
   assert.equal(browserSlotCount({}), DEFAULT_BROWSER_SLOTS);
@@ -175,4 +175,86 @@ test("idea-3367: a browser crash or disconnect frees the slot (context/server cl
   } finally {
     for (const [k, v] of [["VS_BROWSER_SLOTS_DIR", prev.d], ["VS_BROWSER_SLOTS", prev.n]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
+});
+
+test("idea-3501: queued session passes when slot wait exceeds workTimeoutMs, and slot-wait cap fails with clear error", async () => {
+  const { withBrowserSession } = await import("../scripts/ui-overlap/env.mjs");
+  const dir = mk();
+  const prev = { d: process.env.VS_BROWSER_SLOTS_DIR, n: process.env.VS_BROWSER_SLOTS };
+  process.env.VS_BROWSER_SLOTS_DIR = dir; process.env.VS_BROWSER_SLOTS = "1";
+  try {
+    const fakeBrowser = { on() {}, close: async () => {}, process: () => null, contexts: () => [] };
+    const chromium = { name() { return "chromium"; }, launch: async () => fakeBrowser };
+    const base = { exe: "/bin/true", ensure: async () => {}, serve: null, stepTimeoutMs: 5_000, launchTimeoutMs: 5_000, closeTimeoutMs: 2_000 };
+
+    // Fake slot holder keeps the only slot busy for 1500ms (> workTimeoutMs of 1000ms), then releases it.
+    const holder = await acquireBrowserSlot({ env: { VS_BROWSER_SLOTS_DIR: dir, VS_BROWSER_SLOTS: "1" } });
+    assert.equal(holder.slot, 0);
+    setTimeout(() => holder.release(), 1500);
+
+    let ran = false;
+    await withBrowserSession({ ...base, chromium, workTimeoutMs: 1_000, slotWaitMs: 5_000 }, async () => {
+      await new Promise((r) => setTimeout(r, 50));
+      ran = true;
+    });
+    assert.equal(ran, true, "queued session completes when work fits workTimeoutMs even though slot wait exceeded it");
+
+    // Work that genuinely exceeds workTimeoutMs still times out after the slot is held.
+    await assert.rejects(
+      withBrowserSession({ ...base, chromium, workTimeoutMs: 100, slotWaitMs: 5_000 }, async () => {
+        await new Promise((r) => setTimeout(r, 400));
+      }),
+      /browser session timed out after 100ms/,
+    );
+
+    // A dead/stuck holder that outlasts slotWaitMs logs a warning and proceeds without a slot (soft fallback),
+    // while throwOnTimeout: true still throws when explicitly requested.
+    const stuck = await acquireBrowserSlot({ env: { VS_BROWSER_SLOTS_DIR: dir, VS_BROWSER_SLOTS: "1" } });
+    try {
+      const warns = [];
+      const origWarn = console.warn;
+      console.warn = (...a) => warns.push(a.join(" "));
+      let proceeded = false;
+      try {
+        await withBrowserSession({ ...base, chromium, workTimeoutMs: 5_000, slotWaitMs: 200 }, async () => {
+          proceeded = true;
+        });
+      } finally {
+        console.warn = origWarn;
+      }
+      assert.equal(proceeded, true, "withBrowserSession proceeds without a slot after slotWaitMs");
+      assert.equal(warns.length, 1, "logs one clear warning when proceeding without a slot");
+      assert.match(warns[0], /timed out waiting for a browser slot after \d+ms \(limit 200ms\); proceeding without a slot/);
+
+      await assert.rejects(
+        acquireBrowserSlot({ env: { VS_BROWSER_SLOTS_DIR: dir, VS_BROWSER_SLOTS: "1" }, waitMs: 200, pollMs: 20, throwOnTimeout: true }),
+        /Timed out waiting for a browser slot after \d+ms \(limit 200ms\)/,
+      );
+    } finally {
+      stuck.release();
+    }
+    assert.deepEqual(fs.readdirSync(dir), [], "all slots released");
+  } finally {
+    for (const [k, v] of [["VS_BROWSER_SLOTS_DIR", prev.d], ["VS_BROWSER_SLOTS", prev.n]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
+test("resolveWorkTimeoutMs: 120s only for real browser in test context; 0 for explicit 0, fake browser, or outside test context", async () => {
+  const { DEFAULT_WORK_TIMEOUT_MS, resolveWorkTimeoutMs } = await import("../scripts/ui-overlap/env.mjs");
+  const realChromium = { name() { return "chromium"; } };
+  const fakeChromium = { launch: async () => {} };
+
+  assert.equal(resolveWorkTimeoutMs({ chromium: realChromium }), DEFAULT_WORK_TIMEOUT_MS);
+  assert.equal(DEFAULT_WORK_TIMEOUT_MS, 120_000);
+  assert.equal(resolveWorkTimeoutMs({ workTimeoutMs: 0, chromium: realChromium }), 0);
+  assert.equal(resolveWorkTimeoutMs({ chromium: fakeChromium }), 0);
+
+  const { spawnSync } = await import("node:child_process");
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const mod = new URL("../scripts/ui-overlap/env.mjs", import.meta.url).href;
+  const code = `const m=await import(${JSON.stringify(mod)});console.log(m.resolveWorkTimeoutMs({chromium:{name:()=>"chromium"}}));`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { env, encoding: "utf8", timeout: 20_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), "0");
 });

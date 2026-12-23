@@ -8,8 +8,8 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
-test("rail folders move by drag and keyboard, persist, and respect read-only access", { timeout: 90_000, skip }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("rail folders move by drag and keyboard, persist, and respect read-only access", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let registry = {
       ...TEAMS_REGISTRY, revision: "1".repeat(40), folders: [{ name: "Games", asleep: false }, { name: "Spare", asleep: false }], // Spare sits below Games: with the Sleep tile gone, the short test rail's bottom "Top level" drop strip would otherwise cover Games
       teams: [...TEAMS_REGISTRY.teams, { id: "garden", name: "Garden", color: "#5eab87", lanes: [], paths: [] }],

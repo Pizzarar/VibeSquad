@@ -73,10 +73,11 @@ import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles, pr
 import { liveRoles, roleProfileLabel } from "../server/spawn-route.mjs";
 import { isHiddenRole } from "../server/role-route.mjs";
 import { isRegistryOrder, rankRoleWalk, roleRungs as rankedRungs } from "../server/headroom-spill.mjs";
-import { effectiveRoleScore, registryRow, modelRows, rungModels, modeRow, providerModeKey } from "../server/provider-registry.mjs";
+import { effectiveRoleScore, registryRow, modelRows, rungModels, modeRow, poolOfKey, providerModeKey } from "../server/provider-registry.mjs";
 import { loadTierLadder } from "../server/stakes-ladder.mjs";
 import { activeCoordinatorProviderIds, capKin, normalizeProviderFamily, quotaWindowCaps, readLiveCapDoc, setProviderCapped } from "../server/provider-failover.mjs";
 import { liveQuotaUsage } from "../server/limits-read.mjs";
+import { createAgyUsagePoller, LimitStore, usageTableProviders } from "../runner/limits.mjs";
 import { staleWarning } from "../server/stale-runtime.mjs";
 import { linkNodeModules } from "../server/runtime-dir.mjs";
 import { fetchWithLocalToken, localTokenPath, readLocalToken, requestLocalLoginUrl } from "../server/local-token.mjs";
@@ -792,7 +793,7 @@ Usage:
   vs provider reconcile <pool> <additional-usd>   record missing spend for this UTC month after all turns stop (owner only)
   vs provider budget set <pool> <usd>   monthly UTC spend limit (0 disables spending, owner or Overlord only)
   vs provider disable <id> | vs provider enable <id>   provider or pool mode aliases for off and active (writes require owner or Overlord)
-  vs cap [list | add <provider> | clear <provider>]
+  vs cap [list | add <provider> | clear <provider> | refresh [<pool>]]
   vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
@@ -4264,7 +4265,35 @@ export async function commandProvider(flags, ctx = createContext(), out = (s) =>
   return 0;
 }
 
-function commandCap(flags) {
+function formatPoolWindows(windows) {
+  if (!windows?.length) return "(none)";
+  return windows.map((w) => `${w.window} ${w.usedPct}%`).join(", ");
+}
+
+async function refreshPoolUsage({ pool, home = BASE_DIR, runAgy } = {}) {
+  if (!runAgy) {
+    try {
+      const { RunnerClient } = await import("../server/backend/runner-client.mjs");
+      const client = new RunnerClient({ home: path.join(home, "runner") });
+      await client.request("POST", "/usage/refresh", pool ? { pool } : {});
+      return;
+    } catch (err) {
+      if (err?.code !== "RUNNER_DOWN") throw err;
+    }
+  }
+  const store = new LimitStore(path.join(home, "runner", "limits.jsonl"));
+  const matching = usageTableProviders.filter(([provider, usageProvider]) => {
+    if (!pool) return true;
+    const pools = new Set([provider, ...Object.values(usageProvider?.usageTable?.pools ?? {}).map((k) => poolOfKey(String(k).toLowerCase()) || k)]);
+    return pools.has(pool);
+  });
+  for (const [, usageProvider] of matching) {
+    const poll = createAgyUsagePoller({ store, usageProvider, ...(runAgy ? { run: runAgy } : {}) });
+    await poll(null, { force: true });
+  }
+}
+
+export async function commandCap(flags, deps = {}) {
   const sub = String(flags._[0] ?? "list").toLowerCase();
 
   if (sub === "list" || sub === "ls") {
@@ -4322,7 +4351,53 @@ function commandCap(flags) {
     return 0;
   }
 
-  throw new Error(`unknown cap subcommand "${sub}". Use: vs cap list | add | clear (off)`);
+  if (sub === "refresh") {
+    const rawPool = flags._[1] ? String(flags._[1]).trim() : "";
+    const targetPool = rawPool ? (normalizeProviderFamily(rawPool) || rawPool.toLowerCase()) : "";
+    const supportedPools = [];
+    for (const [provider, usageProvider] of usageTableProviders) {
+      const pools = [provider, ...Object.values(usageProvider?.usageTable?.pools ?? {}).map((k) => poolOfKey(String(k).toLowerCase()) || k)];
+      for (const p of pools) if (!supportedPools.includes(p)) supportedPools.push(p);
+    }
+    if (targetPool && !supportedPools.includes(targetPool)) {
+      throw new Error(`no usage poller for pool "${rawPool}". Supported: ${supportedPools.join(", ")}`);
+    }
+    const home = deps.home ?? BASE_DIR;
+    const beforeUsage = liveQuotaUsage({ home });
+    const beforeCaps = new Set(quotaWindowCaps(beforeUsage).map((c) => c.family));
+    await (deps.refresh ?? refreshPoolUsage)({ pool: targetPool || undefined, home, runAgy: deps.runAgy });
+    const afterUsage = liveQuotaUsage({ home });
+    const afterCaps = new Set(quotaWindowCaps(afterUsage).map((c) => c.family));
+    const manual = readLiveCapDoc({ cappedProvidersPath: path.join(home, "capped-providers.json") }).capped ?? {};
+    const pools = targetPool ? [targetPool] : supportedPools;
+    const rows = pools.map((pool) => {
+      const before = beforeUsage.find((u) => u.id === pool)?.windows ?? [];
+      const after = afterUsage.find((u) => u.id === pool)?.windows ?? [];
+      return {
+        pool,
+        before,
+        after,
+        wasCapped: beforeCaps.has(pool),
+        isCapped: afterCaps.has(pool),
+        manualCap: !!manual[pool],
+      };
+    });
+    if (flags.json) {
+      process.stdout.write(JSON.stringify({ ok: true, pools: rows }, null, 2) + "\n");
+      return 0;
+    }
+    for (const r of rows) {
+      const tags = [];
+      if (r.wasCapped && !r.isCapped) tags.push("uncapped");
+      else if (r.isCapped) tags.push("capped");
+      if (r.manualCap) tags.push("manual cap still active");
+      const suffix = tags.length ? ` [${tags.join("; ")}]` : "";
+      process.stdout.write(`${r.pool}: ${formatPoolWindows(r.before)} -> ${formatPoolWindows(r.after)}${suffix}\n`);
+    }
+    return 0;
+  }
+
+  throw new Error(`unknown cap subcommand "${sub}". Use: vs cap list | add | clear (off) | refresh [<pool>]`);
 }
 
 export function defaultBaseRef(repoRoot, opts) {

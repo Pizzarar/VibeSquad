@@ -10,13 +10,13 @@ const original = "Dispatching Art Painter and Art Director.";
 const absent = "Which retention window should we use?";
 const versionId = "pv_9f2c4e1ab7d04c89a3259f2c4e1ab7d0";
 
-test("Answer in context jumps in demo and keeps Undo and delivers queued replies when leaving the chat", { skip, timeout: 120_000 }, async (t) => {
+test("Answer in context jumps in demo and keeps Undo and delivers queued replies when leaving the chat", { skip }, async (t) => {
   const answers = [];
   let failAnswer = false;
   const asker = { id: agentId, title: "UI Bois Lead", live: true };
   const question = (id, ask) => ({ id, ask, squad: "vibesquad", lane: "ui-bois", kind: "answer", ts: Date.now(), asker });
   let items = [question("ny-demo-original", original), question("ny-demo-missing", absent)];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { context, page } = await openPage({
       label: "context-answer-demo",
       url: baseUrl + "?demo",
@@ -107,7 +107,7 @@ test("Answer in context jumps in demo and keeps Undo and delivers queued replies
   });
 });
 
-test("a chat question has one action and its pin clears after a composer reply", { skip, timeout: 120_000 }, async (t) => {
+test("a chat question has one action and its pin clears after a composer reply", { skip }, async (t) => {
   const id = "rn-retention-lead";
   const timestamp = new Date().toISOString();
   const agent = {
@@ -122,7 +122,8 @@ test("a chat question has one action and its pin clears after a composer reply",
     seqStart: 1, timestamp,
     item: { type: "assistant_message", text: `\`\`\`vs:decision\nkind: answer\nsummary: ${absent}\n\`\`\`` },
   }];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+  let failInput = false;
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { context, page } = await openPage({
       label: "context-answer-chat",
       url: baseUrl + `?agent=${id}`,
@@ -138,6 +139,7 @@ test("a chat question has one action and its pin clears after a composer reply",
             body: `retry: 60000\ndata: ${JSON.stringify({ kind: "roster", agents: [agent] })}\n\n` });
           if (path.endsWith(`/${id}/timeline`)) return route.fulfill({ json: { entries, hasOlder: false } });
           if (path.endsWith(`/${id}/input`)) {
+            if (failInput) return route.fulfill({ status: 500, json: { error: "Send failed" } });
             entries.push({ seqStart: 2, timestamp, item: { type: "user_message", text: route.request().postDataJSON().text } });
             return route.fulfill({ json: { ok: true } });
           }
@@ -169,6 +171,13 @@ test("a chat question has one action and its pin clears after a composer reply",
       await page.getByRole("form", { name: "Answer in context" }).getByRole("button", { name: "Cancel" }).click();
       const composer = pane.locator(".composer textarea");
       await composer.fill("Keep 14 days.");
+      failInput = true;
+      await Promise.all([
+        page.waitForResponse(response => response.url().endsWith(`/${id}/input`) && response.status() === 500),
+        composer.press("Enter"),
+      ]);
+      assert.equal(await page.getByTestId("decision-card-pin").isVisible(), true);
+      failInput = false;
       await Promise.all([
         page.waitForResponse(response => response.url().endsWith(`/${id}/input`) && response.ok()),
         composer.press("Enter"),
@@ -188,6 +197,66 @@ test("a chat question has one action and its pin clears after a composer reply",
       assert.match(await splitChip.getAttribute("title"), new RegExp(versionId));
       assert.equal(await splitChip.evaluate(node => getComputedStyle(node).whiteSpace), "nowrap");
       assert.equal(await header.getByTestId("boring-agent-name").evaluate(node => node.scrollWidth > node.clientWidth), false);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+test("a queued reply while the agent is running keeps its pinned question open", { skip, timeout: 120_000 }, async (t) => {
+  const id = "rn-retention-lead-busy";
+  const timestamp = new Date().toISOString();
+  const agent = {
+    id, title: "Retention Lead", provider: "claude", status: "running", cwd: "/projects/studio",
+    labels: { team: "studio", lane: "retention", role: "lead" }, createdAt: timestamp, updatedAt: timestamp, pendingPermissions: [],
+  };
+  const team = {
+    id: "studio", name: "Studio", color: "#32667a", paths: ["/projects/studio"], lanes: [{ id: "retention", name: "Retention" }],
+    direction: { priority: "push", autonomy: "build" },
+  };
+  const entries = [{
+    seqStart: 1, timestamp,
+    item: { type: "assistant_message", text: `\`\`\`vs:decision\nkind: answer\nsummary: ${absent}\n\`\`\`` },
+  }];
+  let inputPosts = 0;
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const { context, page } = await openPage({
+      label: "context-answer-queued",
+      url: baseUrl + `?agent=${id}`,
+      defaultTimeout: 8_000,
+      contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "light" },
+      routes: async context => {
+        await context.route("**/api/teams", route => route.fulfill({ json: { teams: [team], revision: "test" } }));
+        await context.route("**/__vibesquad/**", route => {
+          const path = new URL(route.request().url()).pathname;
+          if (path.endsWith("/health")) return route.fulfill({ json: { ok: true, localAccess: "full" } });
+          if (path.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true, lanes: [] } });
+          if (path.endsWith("/runner/events")) return route.fulfill({ contentType: "text/event-stream",
+            body: `retry: 60000\ndata: ${JSON.stringify({ kind: "roster", agents: [agent] })}\n\n` });
+          if (path.endsWith(`/${id}/timeline`)) return route.fulfill({ json: { entries, hasOlder: false } });
+          if (path.endsWith(`/${id}/input`)) {
+            inputPosts += 1;
+            return route.fulfill({ json: { ok: true } });
+          }
+          if (path.endsWith("/versions")) return route.fulfill({ json: { versions: [{ versionId, label: "Nightly preview" }] } });
+          return route.fulfill({ status: 404, json: {} });
+        });
+      },
+    });
+    try {
+      const header = page.getByTestId("boring-agent-header");
+      const pin = page.getByTestId("decision-card-pin");
+      await pin.waitFor();
+      const composer = header.locator("..").locator(".composer textarea");
+      await composer.fill("Keep 14 days.");
+      await composer.press("Enter");
+      await page.getByTestId("composer-queued-banner").waitFor();
+      assert.equal(inputPosts, 0);
+      assert.equal(await pin.isVisible(), true);
+      await header.getByRole("button", { name: "More actions" }).click();
+      await page.getByTestId("drawer-reload-agent-btn").click();
+      await pin.waitFor({ state: "visible" });
+      assert.equal(await page.getByRole("button", { name: "Answer in context" }).count(), 1);
     } finally {
       await context.close();
     }

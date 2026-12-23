@@ -1,0 +1,243 @@
+// Shared answer state for owner decisions (R9, idea-3424). No UI imports: any surface that answers an ask
+// (the Needs-you column, the Decisions queue, the rail, a shared InlineAnswer) reads and writes the same store.
+//
+// - drafts: one per ask, whatever surface shows it, so a draft survives a row turning into a jump row or a surface
+//   unmounting. In memory only.
+// - locked: asks in a send or its undo window. No surface may stage or send them again until that ends.
+// - undoable: the locked asks still in a mounted Send bar's undo window (so other copies say where Undo is, or that it's gone).
+// - surfaces: which mounted surface owns the one answerable copy of an ask (column, then queue, then rail).
+// - notices: "Not sent, already answered: …" (and kept-draft failures) that must outlive the row that sent them.
+import { useEffect, useRef, useSyncExternalStore } from "react";
+
+export type StagedChoice =
+  | { choice: "lean"; text?: string }
+  | { choice: `alt:${number}`; text?: string }
+  | { choice: "not"; text?: string }
+  | { choice: "reply"; text: string }
+  | { choice: "dismiss" };
+
+// ---- Drafts and locks ------------------------------------------------------------------------------------------------
+export type DraftState = { drafts: Readonly<Record<string, StagedChoice>>; locked: ReadonlySet<string>; undoable: ReadonlySet<string> };
+let draftState: DraftState = { drafts: {}, locked: new Set(), undoable: new Set() };
+const draftSubs = new Set<() => void>();
+function setDraftState(next: Partial<DraftState>) {
+  draftState = { ...draftState, ...next };
+  for (const f of draftSubs) f();
+}
+const subscribeDrafts = (f: () => void) => { draftSubs.add(f); return () => void draftSubs.delete(f); };
+export const getDecisionDrafts = (): DraftState => draftState;
+export function useDecisionDrafts(): DraftState {
+  return useSyncExternalStore(subscribeDrafts, getDecisionDrafts, getDecisionDrafts);
+}
+/**
+ * Change drafts; asks in a send are left as they are (a safety net: every UI path disables an ask's inputs and refuses
+ * its edits while `locked` has it, so typed text is never taken and then dropped here).
+ */
+export function updateDecisionDrafts(
+  fn: (cur: Readonly<Record<string, StagedChoice>>) => Record<string, StagedChoice>,
+  opts: { auto?: boolean } = {},
+): void {
+  const prev = draftState.drafts;
+  const next = { ...fn(prev) };
+  for (const id of draftState.locked) {
+    if (prev[id]) next[id] = prev[id];
+    else delete next[id];
+  }
+  // Which drafts the app staged itself (auto leans) vs the owner: a changed value takes the origin of this update.
+  for (const id of new Set([...Object.keys(prev), ...Object.keys(next)])) {
+    if (next[id] === prev[id]) continue;
+    if (opts.auto && next[id]) autoDrafts.add(id);
+    else autoDrafts.delete(id);
+  }
+  setDraftState({ drafts: next });
+}
+/** Drafts the app staged by itself (the auto lean) and the owner has not touched since. */
+const autoDrafts = new Set<string>();
+export const isAutoDraft = (id: string) => autoDrafts.has(id);
+/** Drop drafts once their answers landed (or the ask closed). */
+export function clearDecisionDrafts(ids: Iterable<string>): void {
+  const next = { ...draftState.drafts };
+  let changed = false;
+  for (const id of ids) { orphaned.delete(id); autoDrafts.delete(id); if (id in next) { delete next[id]; changed = true; } }
+  if (changed) setDraftState({ drafts: next });
+}
+/** Who holds each lock (a token per Send bar, or per call): a bar can tell its own lock from one another surface took. */
+const lockHolders = new Map<string, object>();
+/**
+ * Claim asks for a send; false (nothing claimed) if any is already being sent elsewhere. `undo`: they start in an undo
+ * window. `owner`: the caller's token, so `isLockedBy` and an owner-scoped unlock only see that caller's locks.
+ */
+export function lockDecisionAsks(ids: readonly string[], opts: { undo?: boolean; owner?: object } = {}): boolean {
+  if (ids.some((id) => draftState.locked.has(id))) return false;
+  const owner = opts.owner ?? {};
+  for (const id of ids) lockHolders.set(id, owner);
+  setDraftState({ locked: new Set([...draftState.locked, ...ids]), ...(opts.undo ? { undoable: new Set([...draftState.undoable, ...ids]) } : {}) });
+  return true;
+}
+/** True when `owner` holds the lock on this ask (false if it is free or another surface took it). */
+export function isLockedBy(id: string, owner: object): boolean {
+  return draftState.locked.has(id) && lockHolders.get(id) === owner;
+}
+/** The undo window ended (the send started, or its bar unmounted): the asks stay locked until the send ends. */
+export function endUndoWindow(ids: Iterable<string>): void {
+  const next = new Set(draftState.undoable);
+  for (const id of ids) next.delete(id);
+  if (next.size !== draftState.undoable.size) setDraftState({ undoable: next });
+}
+/** Release locks; with `owner`, only the ones that caller holds (never a lock another surface took meanwhile). */
+export function unlockDecisionAsks(ids: Iterable<string>, owner?: object): void {
+  const next = new Set(draftState.locked);
+  const undo = new Set(draftState.undoable);
+  for (const id of ids) {
+    if (owner && lockHolders.get(id) !== owner) continue;
+    next.delete(id); undo.delete(id); lockHolders.delete(id);
+  }
+  setDraftState({ locked: next, undoable: undo });
+}
+/** Typed text a draft holds (a reply, or the note on a pick); "" for a plain pick or a dismiss. */
+export function draftTypedText(d: StagedChoice | undefined): string {
+  return d && "text" in d && typeof d.text === "string" ? d.text.trim() : "";
+}
+/** Asks whose typed draft outlived the ask (kept, with a notice). Cleared when the ask comes back. */
+const orphaned = new Set<string>();
+const goneNoticeId = (id: string) => `gone:${id}`;
+/** "No longer open" notice for a draft whose ask left the feed (the feed does not say it was answered, so this never does). */
+export function goneDraftText(ask: string, answer: string, typed: boolean): string {
+  return typed
+    ? `No longer open, your draft is saved and comes back if the ask reopens: ${ask} · ${answer}`
+    : `No longer open, your pick was dropped: ${ask} · ${answer}`;
+}
+/**
+ * After a good load: drafts for asks that left the feed. Never silent (H1): a draft holding typed text stays in the store
+ * (so it is back if the ask returns) and a notice shows the text with a Close; a pick with no text is dropped, and a
+ * notice says so. A lean the app staged by itself (never touched by the owner) is dropped without a notice. An ask in a send is left alone (its send clears it). `describe` gives the ask and the answer wording.
+ * An answer this app delivered clears its draft first (dispatchAnswerBatch), so it never reaches here.
+ */
+export function pruneDecisionDrafts(openIds: ReadonlySet<string>, describe?: (id: string, d: StagedChoice) => { ask: string; answer: string }): void {
+  for (const id of [...orphaned]) {
+    if (!openIds.has(id)) continue;
+    orphaned.delete(id);
+    const n = notices.find((x) => x.id === goneNoticeId(id));
+    if (n) dismissAnswerNotice(n.key);
+  }
+  const gone = Object.keys(draftState.drafts).filter((id) => !openIds.has(id) && !draftState.locked.has(id) && !orphaned.has(id));
+  const drop: string[] = [];
+  for (const id of gone) {
+    const d = draftState.drafts[id];
+    const typed = draftTypedText(d);
+    if (!typed && autoDrafts.has(id)) { drop.push(id); continue; }
+    const what = describe?.(id, d) ?? { ask: id, answer: typed || d.choice };
+    if (typed) orphaned.add(id);
+    else drop.push(id);
+    pushAnswerNotice(goneNoticeId(id), goneDraftText(what.ask, what.answer, Boolean(typed)));
+  }
+  if (drop.length) clearDecisionDrafts(drop);
+}
+
+// ---- One answerable copy per ask --------------------------------------------------------------------------------------
+// Each mounted surface publishes the ids it can render with controls and its rank: column 0, queue 1, rail 2. The
+// lowest rank (then the earliest mount) owns an ask; every other surface shows a jump to it. An ask no surface has
+// claimed yet is answerable wherever it shows, so no ask is ever left without a copy.
+export const ANSWER_RANK = { column: 0, queue: 1, rail: 2 } as const;
+export type AnswerSurfaceKind = keyof typeof ANSWER_RANK;
+type SurfaceEntry = { kind: AnswerSurfaceKind; ids: ReadonlySet<string> };
+export type AnswerOwners = ReadonlyMap<string, { token: symbol; kind: AnswerSurfaceKind }>;
+const surfaces = new Map<symbol, SurfaceEntry>();
+const ownerListeners = new Set<() => void>();
+let ownerSnapshot: AnswerOwners = new Map();
+function notifyOwners() {
+  const owners = new Map<string, { token: symbol; kind: AnswerSurfaceKind }>();
+  for (const [token, entry] of surfaces) {
+    for (const id of entry.ids) {
+      const cur = owners.get(id);
+      if (!cur || ANSWER_RANK[entry.kind] < ANSWER_RANK[cur.kind]) owners.set(id, { token, kind: entry.kind });
+    }
+  }
+  ownerSnapshot = owners;
+  let host: { token: symbol; rank: number } | null = null;
+  for (const [token, entry] of surfaces) if (!host || ANSWER_RANK[entry.kind] < host.rank) host = { token, rank: ANSWER_RANK[entry.kind] };
+  noticeHost = host?.token ?? null;
+  ownerListeners.forEach((l) => l());
+}
+/** The one mounted surface that lists the shared notices (the highest-ranked one), so each shows once. */
+let noticeHost: symbol | null = null;
+export function useIsNoticeHost(token: symbol): boolean {
+  return useSyncExternalStore(subscribeOwners, () => noticeHost === token, () => noticeHost === token);
+}
+/** Whether any mounted answer surface lists the shared notices (else the shell's fallback dock does). */
+export function useHasNoticeHost(): boolean {
+  return useSyncExternalStore(subscribeOwners, () => noticeHost !== null, () => noticeHost !== null);
+}
+const subscribeOwners = (l: () => void) => { ownerListeners.add(l); return () => void ownerListeners.delete(l); };
+export const getAnswerOwners = (): AnswerOwners => ownerSnapshot;
+export function useAnswerOwners(): AnswerOwners {
+  return useSyncExternalStore(subscribeOwners, getAnswerOwners, getAnswerOwners);
+}
+/** Where to answer an ask this surface shows: null = here (it owns it, or nobody has claimed it), else the owner's kind. */
+export function answerElsewhere(owners: AnswerOwners, token: symbol, id: string): AnswerSurfaceKind | null {
+  const o = owners.get(id);
+  return !o || o.token === token ? null : o.kind;
+}
+export const answerSurfaceLabel = (kind: AnswerSurfaceKind) => (kind === "column" ? "Needs you" : kind === "queue" ? "Decisions" : "the rail");
+/**
+ * Publishes the ask ids this surface can answer; returns its token for answerElsewhere. Registration happens only in a
+ * committed effect and its cleanup removes it, so a render React throws away, a StrictMode double render or an unmounted
+ * surface never holds an ask.
+ */
+export function useRegisterAnswerSurface(kind: AnswerSurfaceKind, active: boolean, ids: readonly string[]): symbol {
+  const token = useRef<symbol | null>(null);
+  if (token.current === null) token.current = Symbol(`answer-${kind}`);
+  const key = ids.join("\u0000");
+  useEffect(() => {
+    if (!active) return;
+    const t = token.current!;
+    surfaces.set(t, { kind, ids: new Set(key ? key.split("\u0000") : []) });
+    notifyOwners();
+    return () => { if (surfaces.delete(t)) notifyOwners(); };
+  }, [active, key, kind]);
+  return token.current;
+}
+
+// ---- Not-sent notices -------------------------------------------------------------------------------------------------
+/** "Not sent, already answered" with what the owner picked or typed (every surface words it the same way). */
+export function notSentText(ask: string, answer: string, reason?: string): string {
+  return `Not sent, ${reason && reason !== "already answered" ? `already answered (${reason})` : "already answered"}: ${ask} · ${answer}`;
+}
+/** `ok`: a confirmation ("Sent 1 answer: …"); `warn`: something the owner must see (not sent, no longer open). */
+export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" | "warn" };
+let notices: readonly AnswerNotice[] = [];
+let noticeSeq = 0;
+const noticeSubs = new Set<() => void>();
+const setNotices = (next: readonly AnswerNotice[]) => { notices = next; noticeSubs.forEach((f) => f()); };
+/** Keep a notice about an ask's answer on screen after its row is gone, until the owner closes it. One per id. */
+export function pushAnswerNotice(id: string, text: string, tone: "ok" | "warn" = "warn"): void {
+  setNotices([...notices.filter((n) => n.id !== id), { key: ++noticeSeq, id, text, tone }]);
+}
+export function dismissAnswerNotice(key: number): void {
+  shownNotices.delete(key);
+  setNotices(notices.filter((n) => n.key !== key));
+}
+/** Notices some list has already put on screen: a list mounting later (a dock taking over) does not treat them as new. */
+const shownNotices = new Set<number>();
+/** Marks these notices as shown and returns the ones no list had shown before (however long the first render took). */
+export function takeUnshownNotices(list: readonly AnswerNotice[]): AnswerNotice[] {
+  const fresh = list.filter((n) => !shownNotices.has(n.key));
+  for (const n of fresh) shownNotices.add(n.key);
+  return fresh;
+}
+export const getAnswerNotices = () => notices;
+export function useAnswerNotices(): readonly AnswerNotice[] {
+  return useSyncExternalStore((f) => { noticeSubs.add(f); return () => void noticeSubs.delete(f); }, getAnswerNotices, getAnswerNotices);
+}
+
+export function resetDecisionDraftsForTest(): void {
+  draftState = { drafts: {}, locked: new Set(), undoable: new Set() };
+  lockHolders.clear();
+  surfaces.clear();
+  ownerSnapshot = new Map();
+  noticeHost = null;
+  notices = [];
+  shownNotices.clear();
+  orphaned.clear();
+  autoDrafts.clear();
+}

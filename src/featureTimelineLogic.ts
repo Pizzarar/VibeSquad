@@ -1,0 +1,489 @@
+// Feature Timeline data (idea-3140, idea-3420): the owner sees features and their state, not lanes.
+// Pure. No UI, no fetch. Contract shared with Desk164 (UI). Do not change without telling it.
+//
+// One FeatureRow = one thing being built or waiting, grouped from the roster (agents) and the scheduler (work, promises, units):
+//   (1) the work item that names the agent (dispatch attempts); (2) labels.unit matching a recorded unit (laneNext/laneBlocked/work id);
+//   (3) agents sharing labels.feature (one project, any worktree); (4) agents sharing a managed worktree (cwd .../worktrees/<project>/<unit>), reviewers included; (5) otherwise the lane.
+// Name order: work title (only when short), promise, proposal, unit goal / unit id, labels.feature, worktree name (lane prefix and -rN dropped), writer's job, short head of a long work title, helper's job, lane.
+// A lead or Buddy never makes a row when its lane already has one.
+// done window: counts.done = work rows the scheduler still lists as landed for this project (doneWindow says so); it is not "today".
+import { openToolOf, kindOfAttention, errorRoutedToLead } from "./attentionItems.ts";
+import type { PaseoAgent } from "./agentTypes";
+import { foldQuiet, routesToOwner, type WorkState } from "./quietFold.ts";
+import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic.ts";
+import { cockpitTrack, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
+import type { WaitingRow } from "./proposalsWaiting.ts";
+import { countsAsNeedsYou, isHiddenLane, type Member, type TeamView } from "./teams.ts";
+import { legacyProfileRole } from "../server/legacy-profile-roles.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { ROLE_KEYS } from "../server/provider-registry.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { REVIEWABLE_ROLES } from "../server/review-rule.mjs";
+
+export type FeatureRow = {
+  key: string; name: string;
+  nameSource: "work" | "promise" | "proposal" | "unit" | "job" | "lane";
+  state: WorkState;
+  next: string | null;
+  reason: string | null; reasonCode: string | null;
+  ask: { id: string | null; text: string } | null;
+  tool: { name: string; since: number } | null;
+  agentIds: string[]; laneIds: string[];
+  dismissAgent: { id: string; reason: string } | null;
+  /** Every errored agent on this row the owner can dismiss, whatever the row's own state (a running row can carry one). Added round 2. */
+  errors: AgentError[];
+  /** True when the row holds nothing but those agent errors: once all are dismissed, nothing is left to show. */
+  onlyErrors: boolean;
+  /** The unit stopped or retired with outcome needs-owner but no open ask backs it (e.g. PROMISE_UNAUTHORIZED): state "errored", ask null, in `quiet`. */
+  stopped: boolean;
+};
+export type AgentError = { id: string; reason: string; name: string };
+export type ComingRow = { key: string; name: string; source: "promise" | "work" | "proposal" | "laneNext"; state: string; awaitingOwnerOk: boolean; laneId: string };
+/** Plain words for a Coming row's recorded state. Every Coming row is not started yet, so "todo", "queued" and the like add nothing and
+ *  show no word; a state not listed here shows nothing rather than a raw value. */
+const COMING_STATE_LABEL: Record<string, string> = {
+  blocked: "Blocked", held: "On hold", parked: "Parked", "evidence-ready": "Ready for review", review: "In review",
+  "in-review": "In review", "in-progress": "Started", started: "Started",
+};
+export function comingStateLabel(state: string | undefined): string {
+  return COMING_STATE_LABEL[(state ?? "").trim().toLowerCase()] ?? "";
+}
+export type FeatureTimeline = {
+  known: boolean;
+  shown: FeatureRow[]; quiet: FeatureRow[]; coming: ComingRow[];
+  /** Authorized promises (state "awaiting-start") that have not started. Not in `coming`; counts.coming excludes them. A "landed" promise is in neither. */
+  approved: ComingRow[];
+  counts: { now: number | null; needsYou: number | null; coming: number | null; done: number | null };
+  /** Added after the contract (additive): what counts.done covers. */
+  doneWindow: string;
+};
+export type FeatureTimelineInput = {
+  status: SchedulerStatus | null;
+  projectId: string;
+  pending: readonly WaitingRow[];
+  views: readonly TeamView[];
+  now: number;
+};
+
+export const DONE_WINDOW = "every landed work row the scheduler still lists for this project";
+const NAME_MAX = 80;
+export const NO_REASON = "No reason recorded";
+
+type NameSource = FeatureRow["nameSource"];
+/** Internal rank of a name candidate; feature, worktree and job all report nameSource "job". Lower wins. */
+type Rank = "work" | "promise" | "proposal" | "unit" | "feature" | "worktree" | "writer" | "head" | "helper";
+const RANKS: Rank[] = ["work", "promise", "proposal", "unit", "feature", "worktree", "writer", "head", "helper"];
+const SOURCE_OF: Record<Rank, NameSource> = { work: "work", promise: "promise", proposal: "proposal", unit: "unit", feature: "job", worktree: "job", writer: "job", head: "work", helper: "job" };
+const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+const low = (v: string) => v.toLowerCase();
+const sameStr = (a?: string | null, b?: string | null) => typeof a === "string" && typeof b === "string" && low(a) === low(b);
+
+/** A worker name ("Desk160"), a raw id (rn-…, work-…, uuid, long hex, proposal:…) or a path/branch: never shown as a feature name. */
+function unshowable(text: string): boolean {
+  return !text || /^[A-Za-z]+\d+$/.test(text) || /^(?:rn|work|wrk|wk|run|agent|promise|proposal|unit|idea)[-_:]/i.test(text)
+    || (!/\s/.test(text) && (/[0-9a-f]{8}-[0-9a-f]{4}-/i.test(text) || /\b[0-9a-f]{10,}\b/i.test(text))) || (!/\s/.test(text) && /[\\/]/.test(text));
+}
+/** "close-shared-draft" -> "Close shared draft"; free text passes through. Returns "" when the text is not fit to show. */
+export function featureName(raw: unknown): string {
+  let text = clean(raw);
+  if (text.includes("·")) text = text.slice(text.indexOf("·") + 1).trim();
+  if (unshowable(text)) return "";
+  if (/^[a-z0-9]+(?:[-_][a-z0-9]+)+$/.test(text)) text = text.replace(/[-_]+/g, " ");
+  text = text.replace(/\s+/g, " ");
+  if (text.length > NAME_MAX) text = `${text.slice(0, NAME_MAX - 1).trimEnd()}…`;
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+/** A work title is a name only when short and one sentence; otherwise it is the `next` line. */
+const NEXT_MAX = 110;
+function shortTitle(text: string): boolean {
+  const t = clean(text).replace(/[.!?]+$/, "");
+  return !!t && t.length <= NAME_MAX && !/[.!?]\s+\S/.test(t) && !/\n/.test(t);
+}
+/** First phrase of a long title ("Feature-based Timeline (features ...): src/x" -> "Feature-based Timeline"), when it is a usable name. */
+function headOf(text: string): string {
+  const t = clean(text).replace(/\s+/g, " ");
+  const cut = t.search(/\s*(?:\(|:|\.\s|\s[-–—]\s|\sper\s)/);
+  const head = cut > 0 ? t.slice(0, cut).trim() : "";
+  return head.length >= 4 && head.length <= NAME_MAX && head.length < t.length ? featureName(head) : "";
+}
+/** A unit id worth showing as a name: at least two words of real letters ("bug-3453-watch-stale-done"), not "w-1" or an opaque id. */
+const readableId = (id: string) => id.split(/[-_ ]+/).filter(w => /^[A-Za-z]{3,}$/.test(w)).length >= 2;
+/** Clip at a word boundary near NEXT_MAX; null when empty, a bare slug or id, or only the name again. */
+function nextLine(raw: string | null, name: string): string | null {
+  let t = clean(raw).replace(/\s+/g, " ");
+  if (!t) return null;
+  if (!/\s/.test(t) && (unshowable(t) || /^[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*$/.test(t))) return null;
+  const n = norm(t), nm = norm(name);
+  if (n === nm || (nm.startsWith(n) && n.length > 0)) return null;
+  if (t.length > NEXT_MAX) {
+    const cut = t.slice(0, NEXT_MAX - 1);
+    const sp = cut.lastIndexOf(" ");
+    t = `${(sp > NEXT_MAX * 0.5 ? cut.slice(0, sp) : cut).replace(/[\s,;:.\-–—]+$/, "")}…`;
+  }
+  return t;
+}
+/** Leading names a lane's worktrees use: its code, id, the id's first segment and its aliases, all from the lane's own data. */
+function lanePrefixes(def: { id?: string; code?: string; aliases?: string[] } | undefined, laneId: string): string[] {
+  const out = new Set<string>();
+  for (const v of [def?.code, def?.id, laneId, ...(def?.aliases ?? [])]) {
+    const t = low(clean(v)); if (!t) continue;
+    out.add(t.replace(/[^a-z0-9]+/g, "-"));
+    const first = t.split(/[^a-z0-9]+/)[0]; if (first && first !== t) out.add(first);
+  }
+  return [...out].sort((a, b) => b.length - a.length);
+}
+/** "desk-decide-inline-r2" -> "decide-inline" (lane prefix and round suffix dropped); the unit itself when nothing is left. */
+export function worktreeSlug(unit: string, prefixes: readonly string[]): string {
+  let t = low(unit).replace(/-r\d+$/, "");
+  for (const p of prefixes) if (p && t.startsWith(`${p}-`) && t.length > p.length + 1) { t = t.slice(p.length + 1); break; }
+  return t;
+}
+
+const live = (m: Member) => m.kind !== "old-lead" && !m.agent.archivedAt && !m.agent.archived && m.agent.status !== "closed";
+const labelsOf = (a: PaseoAgent) => (a.labels ?? {}) as Record<string, string>;
+/** .../.vibesquad/worktrees/<project>/<unit>[/...] -> "<project>/<unit>" (lowercase), else null. */
+export function managedWorktree(cwd: unknown): { project: string; unit: string } | null {
+  const m = /\/\.vibesquad\/worktrees\/([^/]+)\/([^/]+)/.exec(clean(cwd).replace(/\\/g, "/"));
+  return m ? { project: low(m[1]), unit: low(m[2]) } : null;
+}
+function jobOf(m: Member): string {
+  const l = labelsOf(m.agent);
+  const fromLabel = featureName(l.job);
+  if (fromLabel) return fromLabel;
+  const title = clean(m.agent.title);
+  return title.includes("·") ? featureName(title) : "";
+}
+
+type Cand = { rank: Rank; text: string };
+type Acc = {
+  key: string; cands: Cand[]; states: { state: WorkState; dismiss?: AgentError; stopped?: boolean }[];
+  next: string | null; reason: string | null; reasonCode: string | null; ask: FeatureRow["ask"]; tool: FeatureRow["tool"];
+  agentIds: string[]; laneIds: string[]; ids: Set<string>; rawNext: string | null;
+};
+const STATE_RANK: Record<WorkState, number> = { "needs-owner": 0, running: 1, errored: 2, unknown: 3, idle: 4, done: 5 };
+
+/**
+ * Role key of a spawn profile name, from the shipped tables only: a role key or name ("UX Review" -> ux-review, "Pre-check"), a
+ * role head ("Implement - Gemini"), or an old profile name or alias (server/legacy-profile-roles.mjs: "Check - Haiku" -> pre-check,
+ * "Reviewer" -> review). null when no shipped role claims it (a custom profile) or there is no profile.
+ */
+export function profileRoleKey(profile: string): string | null {
+  const raw = clean(profile);
+  if (!raw) return null;
+  const legacy = legacyProfileRole(raw)?.role;
+  if (legacy) return legacy;
+  const keys = ROLE_KEYS as readonly string[];
+  for (const cand of [raw, raw.split(/\s+-\s+/)[0]]) {
+    const k = cand.toLowerCase().replace(/[\s_]+/g, "-");
+    if (keys.includes(k)) return k;
+  }
+  return null;
+}
+
+/**
+ * Whether a worker writes the feature (its labels.feature may name the row; a reviewer joins its row). The recorded spawn profile decides
+ * through the shipped role table: Implement, Work Order, Art Painter and Planner write (server/review-rule.mjs REVIEWABLE_ROLES); Review,
+ * UX Review, Pre-check and Art Director do not. The title/job word guess (classifyAgent, which reads the profile name too) only decides
+ * for a custom profile or none, and a review or audit guess never writes. A job like "gate answer store" made the guess read "review",
+ * so an Implement writer's labels.feature lost to its worktree name (Desk189 item 6).
+ */
+export function workerWrites(profile: string, agentType: Member["agentType"]): boolean {
+  const role = profileRoleKey(profile);
+  if (role) return (REVIEWABLE_ROLES as Set<string>).has(role);
+  return agentType !== "review" && agentType !== "audit";
+}
+
+export function buildFeatureTimeline({ status, projectId, pending, views, now }: FeatureTimelineInput): FeatureTimeline {
+  const view = views.find(v => sameStr(v.team.id, projectId));
+  const known = status !== null && !!view;
+  const board = buildTimelineBoard({ status, projectId, pending, views });
+  const hiddenLanes = new Set(board.lanes.filter(l => l.hidden).map(l => low(l.laneId)));
+  const laneName = new Map<string, string>();
+  const laneDefs = new Map<string, { id: string; code?: string; aliases?: string[] }>();
+  const registry = new Map<string, boolean>();
+  for (const def of view?.team.lanes ?? []) {
+    laneName.set(low(def.id), def.name || def.id);
+    laneDefs.set(low(def.id), def);
+    registry.set(low(def.id), def.state === "removed" || isHiddenLane(view!.team, def));
+  }
+
+  // Roster: live members by lane. Members of a hidden or removed lane never appear.
+  const roster: (Member & { lane: string })[] = [];
+  for (const row of view?.lanes ?? []) {
+    const lane = row.lane.id === "_other" ? "" : row.lane.id;
+    if (lane) {
+      laneName.set(low(lane), row.lane.name || lane);
+      if (!laneDefs.has(low(lane))) laneDefs.set(low(lane), row.lane);
+      if (registry.get(low(lane)) ?? (row.lane.state === "removed" || isHiddenLane(view!.team, row.lane))) continue;
+    }
+    for (const m of row.members) if (live(m)) roster.push(Object.assign(m, { lane }));
+  }
+  const rosterById = new Map(roster.map(m => [m.agent.id, m]));
+
+  const work = (status?.work ?? []).filter(w => sameStr(w.project, projectId));
+  const workById = new Map(work.map(w => [w.workId, w]));
+  const promiseTitle = (w: SchedulerWork): string => {
+    const ref = clean(w.promiseRef).replace(/^proposal:/i, "");
+    const p = (status?.promises ?? []).find(e => sameStr(e.project, projectId) && ref && sameStr(e.proposalId, ref));
+    return featureName(p?.title);
+  };
+  const proposalTitle = (w: SchedulerWork): string => {
+    const ref = clean(w.promiseRef).replace(/^proposal:/i, "");
+    const row = pending.find(r => sameStr(r.teamId, projectId) && ref && sameStr(r.proposal.id, ref));
+    return featureName(row?.proposal.title);
+  };
+  // Recorded units: id -> goal, from laneNext / laneBlocked (this project's keys only).
+  const units = new Map<string, { lane: string; goal: string }>();
+  const prefix = `${low(projectId)}/`;
+  for (const src of [status?.laneBlocked, status?.laneNext]) {
+    for (const [k, list] of Object.entries(src ?? {})) {
+      if (!low(k).startsWith(prefix) || k.length === prefix.length) continue;
+      for (const u of list ?? []) if (u?.id && !units.has(low(u.id))) units.set(low(u.id), { lane: k.slice(prefix.length), goal: clean(u.goal) });
+    }
+  }
+
+  const accs = new Map<string, Acc>();
+  const acc = (key: string, lane: string): Acc => {
+    let a = accs.get(key);
+    if (!a) { a = { key, cands: [], states: [], next: null, reason: null, reasonCode: null, ask: null, tool: null, agentIds: [], laneIds: [], ids: new Set(), rawNext: null }; accs.set(key, a); }
+    if (lane && !a.laneIds.some(l => sameStr(l, lane))) a.laneIds.push(lane);
+    return a;
+  };
+  const addAgent = (a: Acc, id: string) => { if (!a.agentIds.includes(id)) a.agentIds.push(id); };
+
+  // 1. Scheduler work that is running or blocked (finished work is only counted).
+  const boardItems: BoardItem[] = board.lanes.filter(l => !l.hidden).flatMap(l => [...l.active, ...l.blocked]);
+  for (const item of boardItems) {
+    if (item.source === "agent") continue;
+    if (item.source === "work" && item.workId) {
+      const w = workById.get(item.workId);
+      if (!w) continue;
+      const a = acc(`work:${w.workId}`, item.lane === "_nolane" ? "" : item.lane);
+      a.ids.add(low(w.workId));
+      const own = shortTitle(w.nextAction ?? "") ? featureName(clean(w.nextAction).replace(/[.!?]+$/, "")) : "";
+      if (own) a.cands.push({ rank: "work", text: own });
+      const pt = promiseTitle(w); if (pt) a.cands.push({ rank: "promise", text: pt });
+      const pp = proposalTitle(w); if (pp) a.cands.push({ rank: "proposal", text: pp });
+      const u = units.get(low(w.workId));
+      const unitText = featureName(u?.goal) || (readableId(w.workId) ? featureName(w.workId) : "");
+      if (unitText) a.cands.push({ rank: "unit", text: unitText });
+      const head = own ? "" : headOf(w.nextAction ?? ""); if (head) a.cands.push({ rank: "head", text: head });
+      if (!own) a.rawNext = clean(w.nextAction) || null;
+      if (item.bucket === "active") {
+        a.states.push({ state: item.noConfirmedAgent ? "idle" : "running" });
+        if (item.noConfirmedAgent) { a.reason = "No running agent confirmed"; }
+      } else {
+        // Open ask the owner can answer = the scheduler row is "held" (the owner resumes it). A stopped or parked row whose retired /
+        // dispatch record only says needs-owner (e.g. PROMISE_UNAUTHORIZED) has no ask behind it: stopped, quiet, reason kept.
+        const realAsk = item.waitsOn === "owner" && w.state === "held";
+        a.states.push(realAsk ? { state: "needs-owner" } : { state: "errored", stopped: item.stopped === true });
+        a.reason = item.reason ?? NO_REASON; a.reasonCode = item.reasonCode ?? null;
+        if (realAsk) a.ask = { id: null, text: item.reason ?? NO_REASON };
+      }
+      // Agents the work names (any dispatch attempt) that are still in the roster.
+      for (const att of w.dispatch?.attempts ?? []) if (att?.agentId && rosterById.has(att.agentId)) addAgent(a, att.agentId);
+    } else if (item.source === "laneBlocked") {
+      const id = item.key.split(":").slice(2).join(":");
+      const a = acc(`unit:${low(id)}`, item.lane);
+      a.ids.add(low(id));
+      const goal = featureName(item.title); if (goal) a.cands.push({ rank: "unit", text: goal });
+      a.states.push({ state: item.waitsOn === "owner" ? "needs-owner" : "errored" });
+      a.reason = item.reason ?? NO_REASON; a.reasonCode = item.reasonCode ?? null;
+      if (item.waitsOn === "owner") a.ask = { id: null, text: item.reason ?? NO_REASON };
+    }
+  }
+  const workKeyOfAgent = new Map<string, string>();
+  for (const a of accs.values()) for (const id of a.agentIds) workKeyOfAgent.set(id, a.key);
+
+  // 2. Agents. Workers first; a lead or Buddy only joins an existing lane row, or makes one when it is itself live news.
+  const stateOf = (m: Member & { lane: string }): { state: WorkState; dismiss?: AgentError; ask?: string } => {
+    const kind = kindOfAttention(m);
+    const needs = countsAsNeedsYou(m, roster);
+    const erroredLead = m.kind === "lead" && m.agent.status === "error";
+    if (needs || erroredLead) {
+      const tone = m.attention?.tone;
+      if (tone === "error" || (!tone && erroredLead)) {
+        return { state: "errored", dismiss: { id: m.agent.id, reason: m.agent.lastError ?? "error", name: jobOf(m) } };
+      }
+      return { state: "needs-owner", ask: clean(m.attention?.reason) || "Needs you" };
+    }
+    // A worker error the live lead already has: errored, not the owner's, no dismiss.
+    if (kind === "error" && !routesToOwner({ hasLiveLead: errorRoutedToLead(m, roster), escalated: false })) return { state: "errored" };
+    return { state: m.agent.status === "running" ? "running" : "idle" };
+  };
+  const featureOf = (m: Member) => low(clean(labelsOf(m.agent).feature).replace(/\s+/g, " "));
+  const isWriter = (m: Member) => m.kind === "worker" && workerWrites(clean(labelsOf(m.agent).profile), m.agentType);
+  const wtOf = (m: Member) => { const wt = managedWorktree(m.agent.cwd); return wt && sameStr(wt.project, projectId) ? wt : null; };
+  /** The row an agent names by itself: a work item that lists it, a recorded unit (labels.unit or its worktree), or labels.feature. */
+  const ownTarget = (m: Member & { lane: string }): string | null => {
+    const named = workKeyOfAgent.get(m.agent.id);
+    if (named) return named;
+    const wt = wtOf(m);
+    for (const unit of [low(clean(labelsOf(m.agent).unit)), wt ? wt.unit : ""]) {
+      if (!unit) continue;
+      const workId = [...workById.keys()].find(id => low(id) === unit);
+      if (workId && accs.has(`work:${workId}`)) return `work:${workId}`;
+      if (units.has(unit) || [...accs.values()].some(a => a.ids.has(unit))) return [...accs.values()].find(a => a.ids.has(unit))?.key ?? `unit:${unit}`;
+    }
+    const feat = featureOf(m);
+    return feat ? `feat:${feat}` : null;
+  };
+  // A managed worktree's writers' rows. A reviewer or helper with no row of its own joins its writer's row when the worktree's writers
+  // all name one row; writers on different rows (two features in one worktree), or any writer there that names no row, leave it on its
+  // own worktree row rather than guess (Desk188 low: the unnamed writer may be the one it reviews).
+  const writerRowsOfWt = new Map<string, Set<string>>();
+  const unnamedWritersOfWt = new Map<string, number>();
+  for (const m of roster) {
+    const wt = wtOf(m);
+    if (!wt || !isWriter(m)) continue;
+    const key = ownTarget(m);
+    if (key) { const set = writerRowsOfWt.get(wt.unit) ?? new Set<string>(); set.add(key); writerRowsOfWt.set(wt.unit, set); }
+    else unnamedWritersOfWt.set(wt.unit, (unnamedWritersOfWt.get(wt.unit) ?? 0) + 1);
+  }
+  const targetOf = (m: Member & { lane: string }): string => {
+    const own = ownTarget(m);
+    if (own) return own;
+    const wt = wtOf(m);
+    if (wt) { const rows = writerRowsOfWt.get(wt.unit); return rows?.size === 1 && !unnamedWritersOfWt.get(wt.unit) ? [...rows][0] : `wt:${wt.project}/${wt.unit}`; }
+    const other = managedWorktree(m.agent.cwd);
+    if (other) return `wt:${other.project}/${other.unit}`;
+    return `lane:${low(m.lane)}`;
+  };
+  const absorb = (a: Acc, m: Member & { lane: string }, st: ReturnType<typeof stateOf>) => {
+    addAgent(a, m.agent.id);
+    if (m.lane) acc(a.key, m.lane);
+    a.states.push({ state: st.state, dismiss: st.dismiss });
+    if (st.ask) a.ask = a.ask ?? { id: m.agent.id, text: st.ask };
+    const unit = clean(labelsOf(m.agent).unit);
+    const u = unit ? units.get(low(unit)) : undefined;
+    if (u) { a.ids.add(low(unit)); if (featureName(u.goal)) a.cands.push({ rank: "unit", text: featureName(u.goal) }); }
+    // A reviewer or helper never names a row while the worktree or a writer can: its own feature/job ranks last.
+    const writer = isWriter(m);
+    const feat = featureName(labelsOf(m.agent).feature);
+    if (feat) a.cands.push({ rank: writer ? "feature" : "helper", text: feat });
+    const wt = managedWorktree(m.agent.cwd);
+    if (wt && sameStr(wt.project, projectId)) {
+      const wn = featureName(worktreeSlug(wt.unit, lanePrefixes(laneDefs.get(low(m.lane)), m.lane)));
+      if (wn) a.cands.push({ rank: "worktree", text: wn });
+    }
+    const job = jobOf(m);
+    if (job) a.cands.push({ rank: writer ? "writer" : "helper", text: job });
+    if (st.state === "running") {
+      const t = openToolOf(m.agent, now);
+      if (t && m.agent.openToolSince != null && (!a.tool || m.agent.openToolSince < a.tool.since)) a.tool = { name: t.name || "tool", since: m.agent.openToolSince };
+    }
+  };
+  const workers = roster.filter(m => m.kind === "worker");
+  const chat = roster.filter(m => m.kind !== "worker");
+  for (const m of workers) {
+    const st = stateOf(m);
+    if (st.state === "idle") continue; // an idle worker is not news; its feature, if any, comes from work
+    const key = targetOf(m);
+    const a = accs.get(key) ?? acc(key, m.lane);
+    // A freshly created unit/wt/lane row gets its lane; a joined row keeps the first lane plus this one.
+    if (m.lane) acc(a.key, m.lane);
+    absorb(a, m, st);
+  }
+  for (const m of chat) {
+    const st = stateOf(m);
+    if (st.state === "idle") continue;
+    const inLane = [...accs.values()].filter(a => a.laneIds.some(l => sameStr(l, m.lane)));
+    if (inLane.length) {
+      const best = [...inLane].sort((x, y) => Math.min(...x.states.map(s => STATE_RANK[s.state])) - Math.min(...y.states.map(s => STATE_RANK[s.state])))[0];
+      absorb(best, m, st);
+    } else {
+      absorb(acc(`lane:${low(m.lane)}`, m.lane), m, st);
+    }
+  }
+
+  // 3. Finish rows.
+  const rows: (FeatureRow & { _lane: string })[] = [];
+  for (const a of accs.values()) {
+    const best = [...a.states].sort((x, y) => STATE_RANK[x.state] - STATE_RANK[y.state])[0];
+    if (!best) continue;
+    const state = best.state;
+    const pick = RANKS.flatMap(r => a.cands.filter(c => c.rank === r))[0];
+    const lane = a.laneIds[0] ?? "";
+    const name = pick?.text ?? featureName(laneName.get(low(lane)) ?? lane);
+    // Only the owner-routed error is the owner's to dismiss; a mixed row dismisses only when it is itself errored.
+    // Every owner-dismissable agent error stays on the row, even when another agent keeps it running (Desk174 M1/M2).
+    const errors = a.states.flatMap(s => s.dismiss ? [s.dismiss] : []).filter((e, i, all) => all.findIndex(x => x.id === e.id) === i);
+    const onlyErrors = errors.length > 0 && a.states.every(s => !!s.dismiss);
+    const first = errors[0];
+    const dismiss = state === "errored" && first ? { id: first.id, reason: first.reason } : null;
+    const finalName = name || (laneName.get(low(lane)) ?? "Unnamed work");
+    rows.push({
+      key: a.key, name: finalName, nameSource: pick ? SOURCE_OF[pick.rank] : "lane", state,
+      next: nextLine(a.rawNext, finalName), reason: state === "needs-owner" || state === "errored" || state === "idle" ? a.reason : null,
+      reasonCode: state === "needs-owner" || state === "errored" ? a.reasonCode : null,
+      ask: state === "needs-owner" ? a.ask : null, tool: state === "running" ? a.tool : null,
+      agentIds: a.agentIds, laneIds: a.laneIds, dismissAgent: dismiss, errors, onlyErrors, stopped: state === "errored" && a.states.filter(x => x.state === "errored").every(x => x.stopped === true), _lane: lane,
+      hasOneTapAction: errors.length > 0, id: a.key,
+    } as FeatureRow & { _lane: string });
+  }
+  const folded = foldQuiet(rows as unknown as (FeatureRow & { id: string; state: WorkState; hasOneTapAction: boolean; _lane: string })[]);
+  const strip = ({ _lane, id: _id, hasOneTapAction: _h, ...row }: any): FeatureRow => row;
+  // Shown: needs-owner, running, errored with a dismiss. foldQuiet also shows "unknown"; this feed never produces it.
+  // foldQuiet ranks errored-with-action above running; the owner's order is needs-owner, running, errored (stable inside each).
+  const order3 = (r: { state: WorkState }) => (r.state === "needs-owner" ? 0 : r.state === "running" ? 1 : 2);
+  const shown = folded.shown.map((r, i) => ({ r, i })).sort((a, b) => order3(a.r) - order3(b.r) || a.i - b.i).map(x => strip(x.r));
+  const quiet = folded.quiet.map(strip);
+
+  // 4. Coming: promise, work, proposal, laneNext, recorded order inside each; duplicates of the same thing removed.
+  const track = cockpitTrack(status, projectId, pending);
+  const recorded = [...track.slots.map(s => s.key), ...Object.entries(status?.laneNext ?? {}).flatMap(([k, list]) => (list ?? []).map(u => `next:${low(k.slice(prefix.length))}:${u?.id}`))];
+  const order = new Map(recorded.map((k, i) => [k, i]));
+  const rank = { promise: 0, work: 1, proposal: 2, laneNext: 3 } as const;
+  const rowNames = new Set(rows.map(r => `${low(r._lane)}|${norm(r.name)}`));
+  const featureIds = new Set([...accs.values()].flatMap(a => [...a.ids]));
+  const comingItems = board.lanes.filter(l => !l.hidden).flatMap(l => l.coming)
+    .filter(i => i.source !== "work" || ["queued", "evidence-ready"].includes(workById.get(i.workId ?? "")?.state ?? ""))
+    .sort((a, b) => rank[a.source as keyof typeof rank] - rank[b.source as keyof typeof rank] || (order.get(a.key) ?? 1e9) - (order.get(b.key) ?? 1e9));
+  const comingOut: ComingRow[] = [];
+  const approvedOut: ComingRow[] = [];
+  const promiseOf = (workId: string | undefined) => {
+    const id = clean(workId).replace(/^promise:/, "");
+    return workId?.startsWith("promise:") ? (status?.promises ?? []).find(e => sameStr(e.project, projectId) && sameStr(e.proposalId, id)) : undefined;
+  };
+  const seen = new Map<string, Set<string>>();
+  for (const i of comingItems) {
+    // Work already under way is not coming: a laneNext unit with status "running" only names a running row (via labels.unit).
+    if (i.source === "laneNext" && low(clean(i.state)) === "running") continue;
+    const entry = i.source === "promise" ? promiseOf(i.workId) : undefined;
+    // Promise record state: "landed" is done; "awaiting-start" is approved. "in-progress" belongs with running work, so it is dropped
+    // only when a feature row already carries that promise (its promise:<id> work row or one of its workIds); otherwise it would vanish
+    // from the page, so it is listed with the approved group. Nothing else is inferred.
+    if (entry && entry.state === "landed") continue;
+    const inProgress = entry?.state === "in-progress";
+    if (inProgress && [`promise:${entry!.proposalId}`, ...(entry!.workIds ?? [])].some(id => featureIds.has(low(clean(id))))) continue;
+    const w = i.workId ? workById.get(i.workId) : undefined;
+    const laneId = i.lane === "_nolane" ? "" : i.lane;
+    let text = "";
+    if (i.source === "work" && w) text = featureName(w.nextAction) || promiseTitle(w) || proposalTitle(w) || featureName(units.get(low(w.workId))?.goal) || "";
+    else text = featureName(i.title);
+    if (!text) text = featureName(laneName.get(low(laneId))) ? `Queued work in ${laneName.get(low(laneId))}` : "Queued work";
+    const unitId = i.source === "laneNext" ? i.key.split(":").slice(2).join(":") : "";
+    if ((unitId && featureIds.has(low(unitId))) || (i.workId && featureIds.has(low(i.workId)))) continue;
+    // Same name in one lane is one thing, except two recorded units with their own ids (L1): those are two Coming rows.
+    const dupKey = `${low(laneId)}|${norm(text)}`;
+    const ids = seen.get(dupKey);
+    if (rowNames.has(dupKey) || (ids && (!unitId || ids.has("") || ids.has(low(unitId))))) continue;
+    seen.set(dupKey, (ids ?? new Set<string>()).add(low(unitId)));
+    (entry?.state === "awaiting-start" || inProgress ? approvedOut : comingOut)
+      .push({ key: i.key, name: text, source: i.source as ComingRow["source"], state: i.state ?? "", awaitingOwnerOk: i.awaitingOwnerOk === true, laneId });
+  }
+
+  // The scheduler has never recorded a row as done, and the client holds no other finished-work record (laneNext lists open units only,
+  // promises are awaiting-start or in-progress). Zero landed rows is therefore "unknown", not "nothing shipped".
+  const landed = board.lanes.filter(l => !l.hidden).reduce((n, l) => n + l.recentlyFinished.length, 0);
+  // A promise record the scheduler marks "landed" counts as done (unless one of its own work rows is already counted as landed).
+  const doneWork = new Set(work.filter(x => x.state === "done").map(x => x.workId));
+  const landedPromises = (status?.promises ?? []).filter(e => sameStr(e.project, projectId) && e.state === "landed"
+    && !(e.workIds ?? []).some(id => doneWork.has(id))).length;
+  const done = landed + landedPromises > 0 ? landed + landedPromises : null;
+  const counts = known
+    ? { now: shown.filter(r => r.state === "running").length, needsYou: shown.filter(r => r.state === "needs-owner").length, coming: comingOut.length, done }
+    : { now: null, needsYou: null, coming: null, done: null };
+  return { known, shown, quiet, coming: known ? comingOut : [], approved: known ? approvedOut : [], counts, doneWindow: DONE_WINDOW };
+}

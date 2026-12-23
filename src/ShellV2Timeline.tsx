@@ -7,6 +7,8 @@ import {
 } from "react";
 import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
+import { FeatureTimelineView } from "./FeatureTimelineView";
+import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
 import { dedupedLoader, listenTabReturn } from "./tabReturn";
 import { FIRST_LOAD_MS, asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
@@ -14,8 +16,10 @@ import { prefillOverlordChat } from "./prefillOverlordChat";
 import { openAgent } from "./panes";
 import { ApprovalDialog, usePendingPromises } from "./ShellV2PromiseTrack";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
+import { stampFor } from "./shellV2Stamp";
+import { StampRow } from "./ShellV2Weird";
 import {
-  cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, SCHEDULER_STATUS_PATH,
+  cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, publishShellCard, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH,
   type CockpitSlot, type ProposedSlot, type SchedulerStatus, type SchedulerWork,
 } from "./shellV2Logic";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -361,7 +365,10 @@ function useTimelineScheduler(projectId: string) {
     onReturn();
     const timer = window.setInterval(load, 30_000);
     const stopListening = listenTabReturn(onReturn);
-    return () => { current = false; window.clearInterval(timer); stopListening(); };
+    // A hold or lift from the shell settles: refetch now, not on the 30s poll (the removed track read the shell feed and showed it at once).
+    const onChanged = () => void load();
+    window.addEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
+    return () => { current = false; window.clearInterval(timer); stopListening(); window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged); };
   }, [projectId, attempt]);
   return { ...state, startedAt, refresh: () => setAttempt(value => value + 1) };
 }
@@ -589,6 +596,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const [boardFilter, setBoardFilter] = useState<BoardFilter>(null);
   // Only the selected card's key is kept; the board resolves it against what it shows now.
   const [boardPick, setBoardPick] = useState<string | null>(null);
+  const [featurePick, setFeaturePick] = useState<string | null>(null);
   const [quietOpen, setQuietOpen] = useState(() => readQuietOpen(localStorageOrNull()));
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -612,6 +620,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
   }), [scheduler.status, project, pending.rows, view, previewHits.hits, overrides]);
   const board = useMemo(() => buildTimelineBoard({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [] }),
     [scheduler.status, project, pending.rows, view]);
+  const features = useMemo(() => buildFeatureTimeline({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], now }),
+    [scheduler.status, project, pending.rows, view, now]);
   const overlord = skyZonesFor(view).overlord.member?.agent;
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
@@ -628,6 +638,11 @@ export function ShellV2Timeline({ project }: { project: string }) {
   }, [toast]);
 
   const selectedCard = selection.kind === "card" ? model.cards.find(card => card.id === selection.id) : undefined;
+  // The picked scheduled card becomes the shell's selected card (Hold card / Lift target), the route the removed track column was.
+  const featureWorkId = viewMode === "features" && featurePick?.startsWith("work:") ? featurePick.slice(5) : null;
+  const selectedWorkId = selectedCard && selectedCard.slot.state !== "proposed" ? selectedCard.slot.work.workId
+    : featureWorkId && scheduler.status?.work.some(w => w.workId === featureWorkId) ? featureWorkId : null;
+  useEffect(() => { if (selectedWorkId) publishShellCard(selectedWorkId); }, [selectedWorkId]);
   const selectedSpace = selection.kind === "space" ? model.spaces.find(space => same(space.id, selection.id))
     : selectedCard ? model.spaces.find(space => same(space.id, selectedCard.spaceId)) : undefined;
   const effectiveSelection: TimelineSelection = selection.kind === "card" && !selectedCard || selection.kind === "space" && !selectedSpace
@@ -637,6 +652,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const done = model.cards.filter(card => card.wave === "shipped").length;
   const runnerLink = useRunnerLink();
   const gate = liveness(runnerLink, !!scheduler.status && !scheduler.error);
+  const selectedStamp = gate.known && selectedCard && selectedCard.slot.state !== "proposed" ? stampFor(selectedCard.slot.work, scheduler.status?.promises) : null;
   const building = liveRunning(timelineLiveAgents(model), runnerLink);
   const working = liveRunning(model.pulse.working, runnerLink);
   const blocked = model.cards.filter(card => card.blocked).length;
@@ -668,6 +684,22 @@ export function ShellV2Timeline({ project }: { project: string }) {
     setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
   };
   const askAboutBoard = (pick: NonNullable<BoardSelection>) => askAbout(itemContext(pick.item, pick.laneName, view?.team.name ?? project, Date.now(), gate.known));
+  const laneName = (laneId: string) => view?.team.lanes?.find(lane => same(lane.id, laneId))?.name ?? laneId;
+  const askAboutFeature = (row: FeatureRow) => askAbout([
+    `Timeline feature: ${row.name} (${view?.team.name ?? project})`,
+    `State: ${gate.known && features.known ? row.state : `last known ${row.state}`}`,
+    row.next ? `Next: ${row.next}` : "", row.reasonCode ? `Reason code: ${row.reasonCode}` : row.reason ? `Reason: ${row.reason}` : "",
+    row.ask ? `Asks the owner: ${row.ask.text}` : "", row.laneIds.length ? `Lanes: ${row.laneIds.map(id => `@${id}`).join(", ")}` : "",
+  ].filter(Boolean).join("\n"));
+  // Coming rows carry what the removed Promise track column offered: Approve on a pending proposal (same dialog), Open on the lane.
+  const proposedByKey = useMemo(() => new Map(cockpitTrack(scheduler.status, project, pending.rows).slots
+    .filter((slot): slot is ProposedSlot => slot.state === "proposed").map(slot => [slot.key, slot])), [scheduler.status, project, pending.rows]);
+  const comingActions = (row: ComingRow) => {
+    const slot = canEdit && row.source === "proposal" ? proposedByKey.get(row.key) : undefined;
+    const lead = row.laneId ? view?.lanes.find(({ lane }) => same(lane.id, row.laneId))?.lead?.agent : undefined;
+    const leadId = lead && !lead.archived && !lead.archivedAt && lead.status !== "closed" ? lead.id : null;
+    return { approve: slot ? () => setApproval(slot) : undefined, open: leadId ? () => openAgent(leadId) : undefined };
+  };
   const askAboutSelection = () => askAbout(`${contextPrompt("")}\n`);
   const chooseView = (mode: TimelineViewMode) => { setViewMode(mode); writeViewMode(localStorageOrNull(), mode); };
   const boardFeed = {
@@ -676,6 +708,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   };
   const retryAll = () => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); };
   const viewToggle = <div className="tb-viewtoggle" role="group" aria-label="Timeline view">
+    <button type="button" aria-pressed={viewMode === "features"} onClick={() => chooseView("features")}>Features</button>
     <button type="button" aria-pressed={viewMode === "board"} onClick={() => chooseView("board")}>Board</button>
     <button type="button" aria-pressed={viewMode === "waves"} onClick={() => chooseView("waves")}>Waves</button>
   </div>;
@@ -755,6 +788,14 @@ export function ShellV2Timeline({ project }: { project: string }) {
   return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station"
     onDragEnd={() => setDragId(null)}
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
+    {viewMode === "features" && <>
+      <FeatureTimelineView timeline={features} projectId={project} live={gate.known} comingActions={comingActions} gateNote={gate.note} selectedKey={featurePick} onSelect={setFeaturePick}
+        onAsk={askAboutFeature} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} laneName={laneName}
+        asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} loading={scheduler.loading && !scheduler.status}
+        problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh."].filter((x): x is string => !!x)}
+        onRetry={retryAll} />
+      {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
+    </>}
     {viewMode === "board" && <>
       <TimelineBoardView board={board} projectName={view?.team.name ?? project} now={now} filter={boardFilter} onFilter={setBoardFilter}
         selectedKey={boardPick} onSelect={(item: BoardItem) => setBoardPick(current => current === item.key ? null : item.key)}
@@ -830,6 +871,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
             <strong>{projectPulse}</strong><span>{projectDetails}</span>
           </p>}
           {selectedCard ? <>
+            {/* The stamp the removed Promise track's open card carried (1c172cc86): only from a fresh, known feed. */}
+            {selectedStamp && <StampRow stamp={selectedStamp} />}
             <div className="tl-card-location"><button type="button" onClick={() => selectSpace(selectedCard.spaceId)}>{selectedCard.spaceName}</button><span>{selectedCard.wave}</span><AvatarStack agents={selectedCard.agents} /></div>
             <Segments segments={selectedCard.segments} large />
             <FactTiles facts={[["Wave", selectedCard.wave], ["Progress", selectedCard.progress === null ? "—" : `${selectedCard.progress}%`],

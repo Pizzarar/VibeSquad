@@ -24,7 +24,9 @@ import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
-import { customProviders, PROVIDERS, providerOfRouteName, providerUsesThinkingSuffixes, splitThinkingSuffix } from '../server/provider-registry.mjs';
+import { liveQuotaUsage } from '../server/limits-read.mjs';
+import { normalizeProviderFamily, quotaWindowCaps } from '../server/provider-failover.mjs';
+import { customProviders, poolOfKey, PROVIDERS, providerOfRouteName, providerUsesThinkingSuffixes, splitThinkingSuffix } from '../server/provider-registry.mjs';
 import '../server/provider-failover.mjs'; // installs the providers.custom reader customProviders() uses
 import { foldEvent, newFold, probe, probeWith, racy, RACY_MS, readFoldIndexInfo, saveFold, seedFromEntry, serializeFoldIndex, writeFoldIndex } from './fold-index.mjs';
 import { COLD_FOLD_MIN, coldFoldEntries, coldFoldWorkersFromEnv } from './fold-cold.mjs';
@@ -731,6 +733,19 @@ const ROSTER_WATCH_BACKOFF_MAX_MS = 60_000;
 // How often the roster-watch guard stats the agents dir (idea-594). One async stat per tick, unref'd; see _ensureRosterWatchGuard.
 const DEFAULT_ROSTER_WATCH_GUARD_MS = 5000;
 
+const DEFAULT_CAP_POLL_INTERVAL_MS = 10 * 60_000;
+function capPollIntervalFromEnv(env = process.env) {
+  const n = Number(String(env.VS_CAP_REFRESH_POLL_MS ?? '').trim());
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_CAP_POLL_INTERVAL_MS;
+}
+function usageTablePools(provider, usageProvider) {
+  const pools = new Set([provider]);
+  for (const key of Object.values(usageProvider?.usageTable?.pools ?? {})) {
+    pools.add(poolOfKey(String(key).toLowerCase()) || key);
+  }
+  return pools;
+}
+
 export class Runner {
   #inputReceipts = new Map();
 
@@ -741,7 +756,7 @@ export class Runner {
   // registry rule when no lane is flagged hub (server/lane-pure.mjs isHubLane); the real server reads teams.json.
   // drainFile: where the restart drain is mirrored for the claude PreToolUse hook (runner/drain-hook.mjs); the real server
   // passes <runner home>/drain.json. Null (tests): the drain lives in memory only and no hook is installed.
-  constructor({ dir, worktreeRunLockDir = dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, codexUsage = null, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, teamLog = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null, bgWakeRetryMs = 10_000 }) {
+  constructor({ dir, worktreeRunLockDir = dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, codexUsage = null, capPollIntervalMs = capPollIntervalFromEnv(), now = Date.now, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, teamLog = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null, bgWakeRetryMs = 10_000 }) {
     // The runner may be launched with --home independent of VIBESQUAD_HOME.
     this.budgetHome = path.basename(path.dirname(dir)) === 'runner' ? path.dirname(path.dirname(dir)) : undefined;
     this.store = new LogStore(dir);
@@ -781,6 +796,13 @@ export class Runner {
     this._foldClean = new Set();
     this.store.onWrite = (id) => this._foldClean.delete(id); // not onAppend: that set is the SSE subscribers
     this.limits = new LimitStore(limitsFile);
+    this._now = now;
+    this.capPollIntervalMs = capPollIntervalMs;
+    this._capPollTimers = new Map();
+    this._usagePollPools = new Map(pollAgy ? usageTableProviders.map(([provider, usageProvider]) => [
+      provider,
+      usageTablePools(provider, usageProvider),
+    ]) : []);
     // idea-701: the default poller runs `agy -p /usage` in an isolated HOME, so it needs no busy guard; an injected run (tests) keeps the idea-349 guard.
     this._usagePolls = new Map(pollAgy ? usageTableProviders.map(([provider, usageProvider]) => [
       provider,
@@ -788,6 +810,7 @@ export class Runner {
         store: this.limits,
         usageProvider,
         ...agyPollConfigFromEnv(),
+        now,
         ...(agyUsage ? { run: agyUsage, canRun: () => !this._agyBusy(provider) } : {}),
       }),
     ]) : []);
@@ -864,6 +887,80 @@ export class Runner {
     this.refoldSliceBytes = 1 << 20; // a settled racy log is refolded in slices of this size, yielding between them (_refoldSettled)
     this.resaveDelayMs = RACY_MS + 1500; // saveFoldIndex re-runs this long after a save that left racy entries (their logs may settle)
     this._resaveTimer = null;
+    this._syncCapRefreshTimers();
+  }
+
+  _limitsHome() {
+    const parent = path.dirname(this.limits.file);
+    return path.basename(parent) === 'runner' ? path.dirname(parent) : this.budgetHome;
+  }
+
+  _cappedUsagePollProviders() {
+    const home = this._limitsHome();
+    if (!home) return new Set();
+    const caps = quotaWindowCaps(liveQuotaUsage({ home, now: this._now() }));
+    const cappedFamilies = new Set(caps.map((c) => c.family));
+    const out = new Set();
+    for (const [provider, pools] of this._usagePollPools) {
+      for (const p of pools) {
+        if (cappedFamilies.has(p)) { out.add(provider); break; }
+      }
+    }
+    return out;
+  }
+
+  _syncCapRefreshTimers() {
+    if (!this._usagePolls.size || this._shutDown) return;
+    const capped = this._cappedUsagePollProviders();
+    for (const provider of this._usagePolls.keys()) {
+      const existing = this._capPollTimers.get(provider);
+      if (capped.has(provider)) {
+        if (!existing) {
+          const timer = setInterval(() => { this._runCapRefreshTick(provider); }, this.capPollIntervalMs);
+          timer.unref?.();
+          this._capPollTimers.set(provider, timer);
+        }
+      } else if (existing) {
+        clearInterval(existing);
+        this._capPollTimers.delete(provider);
+      }
+    }
+  }
+
+  async _runCapRefreshTick(provider) {
+    if (this._shutDown) return;
+    const poll = this._usagePolls.get(provider);
+    if (!poll) return;
+    if (!this._cappedUsagePollProviders().has(provider)) {
+      this._syncCapRefreshTimers();
+      return;
+    }
+    if (poll.busy?.()) return;
+    await this._triggerUsagePoll(provider, null, { force: true });
+  }
+
+  _triggerUsagePoll(provider, agentId, opts) {
+    const poll = this._usagePolls.get(provider);
+    if (!poll) return Promise.resolve([]);
+    return Promise.resolve(poll(agentId, opts)).finally(() => {
+      this._syncCapRefreshTimers();
+    });
+  }
+
+  /** Triggers an immediate usage poll for `pool` (or all polled providers when omitted). */
+  async refreshUsage({ pool } = {}) {
+    let providers = [...this._usagePolls.keys()];
+    if (pool) {
+      const norm = normalizeProviderFamily(pool) || String(pool).trim().toLowerCase();
+      providers = providers.filter((p) => this._usagePollPools.get(p)?.has(norm));
+      if (!providers.length) throw new Error(`no usage poller for pool "${pool}"`);
+    }
+    const records = [];
+    for (const provider of providers) {
+      const added = await this._triggerUsagePoll(provider, null, { force: true });
+      records.push(...added);
+    }
+    return { ok: true, providers, records };
   }
 
   // ---- Restart gate (idea-870) ----
@@ -1425,10 +1522,15 @@ export class Runner {
           return;
         }
       }
-      else if (type === 'limit') { try { this.limits.record({ ...data, agentId: id }); } catch { /* limits are best-effort */ } }
+      else if (type === 'limit') {
+        try {
+          this.limits.record({ ...data, agentId: id }, this._now());
+          this._syncCapRefreshTimers();
+        } catch { /* limits are best-effort */ }
+      }
       else if (type === 'turn_done') {
         const canonical = adapterProvider(provider);
-        this._usagePolls.get(canonical)?.(id);
+        this._triggerUsagePoll(canonical, id);
         if (canonical === CODEX_LIMITS_PROVIDER) this._pollCodex?.onTurnEnd();
       }
       if (CRITICAL_TOOL_CLEAR.has(type)) entry.criticalTools.clear();
@@ -1994,7 +2096,7 @@ export class Runner {
     this.live.delete(id);
     entry.handle.kill();
     this._reapAfterEnd(id, entry, 'park');
-    this._usagePolls.get(adapterProvider(entry.provider))?.(id); // idea-349: the retry a busy turn_done poll was refused for
+    this._triggerUsagePoll(adapterProvider(entry.provider), id); // idea-349: the retry a busy turn_done poll was refused for
   }
 
   // Drops a pending archive-stop (flag + kill timer): unarchive, park and exit all end that window.
@@ -3613,6 +3715,8 @@ export class Runner {
     this._resaveTimer = null;
     this._coldAbort?.abort(); // a boot's prefold still folding: its worker threads are terminated
     this._coldAbort = null;
+    for (const timer of this._capPollTimers.values()) clearInterval(timer);
+    this._capPollTimers.clear();
     for (const poll of this._usagePolls.values()) poll.shutdown();
     this._pollCodex?.shutdown();
     this.closeRosterWatch(); // closes the handle and stops the guard timer (idea-594)

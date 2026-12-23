@@ -39,7 +39,7 @@ const items = teams.map(team => ({
 }));
 
 for (const theme of ["dark", "light"]) {
-  test(`Normal Return view opens project-filtered decisions in ${theme}`, { timeout: 120_000 }, async t => {
+  test(`Normal Return view opens project-filtered decisions in ${theme}`, async t => {
     const { chromium } = resolvePlaywright({ npx: false });
     const screenshotDir = join(homedir(), ".cache", "vs-test-tmp", "desk-w2-return");
     mkdirSync(screenshotDir, { recursive: true });
@@ -60,7 +60,7 @@ for (const theme of ["dark", "light"]) {
       return route.fulfill({ status: 404, json: {} });
     };
 
-    await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       const { page } = await openPage({
         url: baseUrl + "/?view=return",
         routes: null,

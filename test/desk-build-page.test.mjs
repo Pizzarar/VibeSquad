@@ -60,8 +60,8 @@ async function textContrast(page, foreground, background) {
   }, { foreground, background });
 }
 
-test("Build page has a 140px flow, focused left rail and spacious chat in dark and light themes", { skip, timeout: 60_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Build page has a 140px flow, focused left rail and spacious chat in dark and light themes", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       defaultTimeout: 6000,
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
@@ -122,7 +122,8 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.ok(Math.abs(overviewBox.y - (timelineBox.y + timelineBox.height + 6)) <= 1);
     const chatShare = chatBox.width / (chatBox.width + centerBox.width + 6);
     t.diagnostic(`2560px: ${Math.round(overviewBox.width)}px overview / ${Math.round(centerBox.width)}px center / ${Math.round(chatBox.width)}px chat (${(chatShare * 100).toFixed(1)}%); ${await grid.evaluate(node => getComputedStyle(node).gridTemplateColumns)}`);
-    assert.ok(chatShare >= .20 && chatShare <= .24, `chat share ${chatShare}`);
+    // Chat default is 25% of the cockpit grid (owner 12-22: about 1/4 to 1/5 wide), so about 26% of chat + center here.
+    assert.ok(chatShare >= .20 && chatShare <= .27, `chat share ${chatShare}`);
     assert.ok(centerBox.width > chatBox.width * 2, "center is the widest column");
     assert.ok(chatBox.x > centerBox.x + centerBox.width);
 
@@ -167,7 +168,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
   });
 });
 
-test("Build keeps gates in view during flow overflow and caps the Needs you rail", { skip, timeout: 45_000 }, async t => {
+test("Build keeps gates in view during flow overflow and caps the Needs you rail", { skip }, async t => {
   const busyWork = [
     ...work,
     ...Array.from({ length: 12 }, (_, index) => ({
@@ -179,7 +180,7 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
       state: "blocked", nextAction: `Build gate ${index + 1}`,
     })),
   ];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 45_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const buildUrl = baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1";
     const { page } = await openPage({
       defaultTimeout: 6000,
@@ -242,8 +243,8 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
   });
 });
 
-test("Build quiet state is loud, needs-you auto-hides, and a failed status never claims idle", { skip, timeout: 45_000 }, async () => {
-  await withBrowserSession({ chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+test("Build quiet state is loud, needs-you auto-hides, and a failed status never claims idle", { skip }, async () => {
+  await withBrowserSession({ workTimeoutMs: 45_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     let failStatus = false;
     let decisions = [];
     const { page } = await openPage({

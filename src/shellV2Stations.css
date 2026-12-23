@@ -42,10 +42,11 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-scroll-button {
 html[data-vibe="boring"] .shell-v2-workspace > .shell-v2-station-panel {
   grid-area: 1 / 2 / 2 / -1;
 }
-html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :is(.shell-v2-center, [data-testid="shell-v2-selected-column"]),
-.boring-main:has(> .shell-v2-station-panel) > :not(.shell-v2-station-panel) {
+html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel:not([hidden])) > :is(.shell-v2-center, [data-testid="shell-v2-selected-column"]),
+.boring-main:has(> .shell-v2-station-panel:not([hidden])) > :not(.shell-v2-station-panel) {
   display: none;
 }
+.shell-v2-station-panel[hidden] { display: none; }
 .boring-main > .shell-v2-station-panel {
   flex: 1;
   margin-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right));
@@ -91,6 +92,8 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
 .shell-v2-station-badge,
 .shell-v2-station-agent,
 .shell-v2-station-for { color: var(--text-2); font-size: var(--t-small); }
+/* Where "Live" would sit when the scheduler or runner link is not up (idea-3140: the Promise track's marker went with it). Colour from .vs-unknown. */
+.shell-v2-station-unknown { font-size: var(--t-small); white-space: nowrap; }
 .shell-v2-station-badge {
   padding: 2px 5px;
   border: 1px solid var(--border);
@@ -111,10 +114,6 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
   border-radius: 6px;
   background: var(--surface-2);
   overflow-wrap: anywhere;
-}
-.shell-v2-track > .shell-v2-station-concept {
-  margin: 6px;
-  padding: 6px 8px;
 }
 .shell-v2-station-concept h2 {
   margin: 0;

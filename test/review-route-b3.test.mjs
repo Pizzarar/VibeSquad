@@ -719,7 +719,11 @@ test("idea-3401 hook: a Review pinned to an unresolved reviewer family waits, at
       } else {
         // The final invariant's unknown-family arm (finalFam "" and claude among its possible families).
         assert.match(out.refused.message, /pinned provider "mystery\/m-1"/, stakes);
-        assert.deepEqual(refusedLines, ["review-writer: refused Review writer=claude source=branch final=mystery/m-1 reviewer-family-unknown maybe=claude"], stakes);
+        assert.deepEqual(
+          refusedLines,
+          [`review-writer: refused Review writer=claude source=branch${stakes === "tierA-invariant" ? " scope=promise" : ""} final=mystery/m-1 reviewer-family-unknown maybe=claude`],
+          stakes,
+        );
       }
     }
   }, ["antigravity-cli", "agy-claude", "codex", GROK_SUB_POOL]);

@@ -11,7 +11,7 @@ const ask = id => ({ id, squad: "vibesquad", lane: "desk", ask: `Ask ${id}`, kin
 const COCKPIT = "/?demo=1&riff=1&calm=1&team=vibesquad";
 
 async function visit(t, { items = [], width = 1440, height = 900, registry = TEAMS_REGISTRY, path = COCKPIT, extra = [] }, body) {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],
@@ -29,7 +29,7 @@ async function visit(t, { items = [], width = 1440, height = 900, registry = TEA
 }
 
 for (const width of [1440, 1280]) for (const [label, items] of [["0 asks", []], ["2 asks", [ask("a1"), ask("a2")]]]) {
-  test(`cockpit ${width}, ${label}: exactly one Needs-you surface, no Decide/Direction/gate bar`, { skip, timeout: 90_000 }, async t => {
+  test(`cockpit ${width}, ${label}: exactly one Needs-you surface, no Decide/Direction/gate bar`, { skip }, async t => {
     await visit(t, { items, width, height: 800 }, async page => {
       assert.ok(await page.locator('[aria-label="Needs you"]').count() <= 1, "at most one Needs you section");
       assert.equal(await page.locator('[aria-label="Needs you"]').count(), items.length ? 1 : 0, "the rail section exists only with asks");
@@ -45,7 +45,7 @@ for (const width of [1440, 1280]) for (const [label, items] of [["0 asks", []], 
   });
 }
 
-test("gated flow cards are state only: no Decide/answer control on them", { skip, timeout: 90_000 }, async t => {
+test("gated flow cards are state only: no Decide/answer control on them", { skip }, async t => {
   await visit(t, { items: [ask("a1"), ask("a2")] }, async page => {
     const gated = page.getByTestId("shell-v2-build-timeline").getByTestId("shell-v2-build-node-gated");
     for (const node of await gated.all()) assert.equal(await node.getByRole("button", { name: /^Decide|Answer/ }).count(), 0);
@@ -53,7 +53,7 @@ test("gated flow cards are state only: no Decide/answer control on them", { skip
 });
 
 for (const width of [1091, 1100, 1280]) {
-  test(`the "more in other lanes/projects → Decision Desk" line has no overflow at ${width}`, { skip, timeout: 90_000 }, async t => {
+  test(`the "more in other lanes/projects → Decision Desk" line has no overflow at ${width}`, { skip }, async t => {
     await visit(t, { items: [ask("a1"), ask("a2"), { ...ask("o1"), squad: "studio" }], width, height: 800 }, async page => {
       const section = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" });
       const link = section.getByTestId("needs-you-elsewhere").getByRole("link");
@@ -65,7 +65,7 @@ for (const width of [1091, 1100, 1280]) {
   });
 }
 
-test("rail + menu stays inside the viewport with 17 projects at 1280x720", { skip, timeout: 90_000 }, async t => {
+test("rail + menu stays inside the viewport with 17 projects at 1280x720", { skip }, async t => {
   const registry = { ...TEAMS_REGISTRY, teams: [...TEAMS_REGISTRY.teams, ...Array.from({ length: 16 }, (_, n) => ({ id: `proj${n}`, name: `Project ${n}`, color: "#7be06a", lanes: [], paths: [] }))] };
   await visit(t, { registry, width: 1280, height: 720 }, async page => {
     const rail = page.getByRole("navigation", { name: "Projects", exact: true });
@@ -78,7 +78,7 @@ test("rail + menu stays inside the viewport with 17 projects at 1280x720", { ski
   });
 });
 
-test("status unavailable: warning-styled chip and no green Building card", { skip, timeout: 90_000 }, async t => {
+test("status unavailable: warning-styled chip and no green Building card", { skip }, async t => {
   await visit(t, { items: [] }, async page => {
     const chip = page.getByTestId("shell-v2-build-presence");
     await chip.getByText("Status unknown").waitFor();
@@ -91,7 +91,7 @@ test("status unavailable: warning-styled chip and no green Building card", { ski
   });
 });
 
-test("0 asks: the chip opens the column with More, so Done recently stays reachable", { skip, timeout: 90_000 }, async t => {
+test("0 asks: the chip opens the column with More, so Done recently stays reachable", { skip }, async t => {
   await visit(t, { items: [] }, async page => {
     const stack = page.getByTestId("shell-v2-right-stack");
     assert.equal(await stack.getByRole("region", { name: "Needs you" }).count(), 0, "collapsed at 0 asks");

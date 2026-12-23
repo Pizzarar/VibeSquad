@@ -32,6 +32,7 @@ const withCrunchSession = (t, fn) =>
   withBrowserSession(
     {
       signal: t.signal,
+      workTimeoutMs: TEST_MS,
       chromium: pw.chromium,
       exe,
       serve: serveStaticDist,
@@ -48,7 +49,7 @@ async function waitWrites(writes, count, timeoutMs = 5000) {
 }
 
 for (const how of ["click", "enter"]) {
-  test(`lane menu Crunch item opens the submenu on ${how} and a choice closes the menu`, { skip, timeout: TEST_MS }, async (t) => {
+  test(`lane menu Crunch item opens the submenu on ${how} and a choice closes the menu`, { skip }, async (t) => {
     await withCrunchSession(t, async ({ baseUrl, step, openPage }) => {
       const { context, page } = await openPage({
         label: `crunch-submenu-${how}`,
@@ -115,7 +116,7 @@ for (const how of ["click", "enter"]) {
   });
 }
 
-test("m9: mouse-opening the Crunch submenu keeps hover == focus (stationary and on pointer move) so Enter writes the highlighted choice", { skip, timeout: TEST_MS }, async (t) => {
+test("m9: mouse-opening the Crunch submenu keeps hover == focus (stationary and on pointer move) so Enter writes the highlighted choice", { skip }, async (t) => {
   await withCrunchSession(t, async ({ baseUrl, step, openPage }) => {
     const exampleReg = JSON.parse(readFileSync(path.join(REPO_ROOT, "teams.example.json"), "utf8"));
     // Set Squad on and Plugins lane explicitly Off so the submenu has two enabled rows ("Inherit (Squad on)" and "On").
@@ -249,7 +250,7 @@ test("m9: mouse-opening the Crunch submenu keeps hover == focus (stationary and 
   });
 });
 
-test("idea-1353: right-click menu leaves a focused textarea alone on hover, and Escape returns focus to it (not <body>)", { skip, timeout: TEST_MS }, async (t) => {
+test("idea-1353: right-click menu leaves a focused textarea alone on hover, and Escape returns focus to it (not <body>)", { skip }, async (t) => {
   await withCrunchSession(t, async ({ baseUrl, step, openPage }) => {
     const { context, page } = await openPage({
       label: "idea-1353",
@@ -307,7 +308,7 @@ test("idea-1353: right-click menu leaves a focused textarea alone on hover, and 
   });
 });
 
-test("m5/n4: marked lane row mark is a glyph-only 10px mark on a narrow project card and keeps aria-label", { skip, timeout: TEST_MS }, async (t) => {
+test("m5/n4: marked lane row mark is a glyph-only 10px mark on a narrow project card and keeps aria-label", { skip }, async (t) => {
   await withCrunchSession(t, async ({ baseUrl, step, openPage }) => {
     const exampleReg = JSON.parse(readFileSync(path.join(REPO_ROOT, "teams.example.json"), "utf8"));
     exampleReg.teams.find((tm) => tm.id === "vibesquad").vibeMode = true;
@@ -346,7 +347,7 @@ test("m5/n4: marked lane row mark is a glyph-only 10px mark on a narrow project 
   });
 });
 
-test("idea-1356 m10: composer typing -> right-click timeline message -> Escape keeps typing in composer, and message text selection still works", { skip, timeout: TEST_MS }, async (t) => {
+test("idea-1356 m10: composer typing -> right-click timeline message -> Escape keeps typing in composer, and message text selection still works", { skip }, async (t) => {
   await withCrunchSession(t, async ({ baseUrl, step, openPage }) => {
     const { context, page } = await openPage({
       label: "idea-1356-m10",
@@ -419,7 +420,7 @@ test("idea-1356 m10: composer typing -> right-click timeline message -> Escape k
   });
 });
 
-test("idea-1356 m11: picking a ctx-menu item by mouse or keyboard restores focus to anchor, without clobbering focus-moving actions", { skip, timeout: TEST_MS }, async (t) => {
+test("idea-1356 m11: picking a ctx-menu item by mouse or keyboard restores focus to anchor, without clobbering focus-moving actions", { skip }, async (t) => {
   await withCrunchSession(t, async ({ baseUrl, step, openPage }) => {
     const exampleReg = JSON.parse(readFileSync(path.join(REPO_ROOT, "teams.example.json"), "utf8"));
     const vs = exampleReg.teams.find((tm) => tm.id === "vibesquad");
@@ -518,7 +519,7 @@ test("idea-1356 m11: picking a ctx-menu item by mouse or keyboard restores focus
   });
 });
 
-test("idea-1359: stale right-click focus is not restored by a later keyboard-opened menu, and hidden prevFocus is skipped", { skip, timeout: TEST_MS }, async (t) => {
+test("idea-1359: stale right-click focus is not restored by a later keyboard-opened menu, and hidden prevFocus is skipped", { skip }, async (t) => {
   await withCrunchSession(t, async ({ baseUrl, step, openPage }) => {
     const { context, page } = await openPage({
       label: "idea-1359-stale",
@@ -602,7 +603,7 @@ test("idea-1359: stale right-click focus is not restored by a later keyboard-ope
   });
 });
 
-test("idea-1359: item action that moves focus asynchronously ends on the new target (not pulled back to anchor)", { skip, timeout: TEST_MS }, async (t) => {
+test("idea-1359: item action that moves focus asynchronously ends on the new target (not pulled back to anchor)", { skip }, async (t) => {
   await withCrunchSession(t, async ({ baseUrl, step, openPage }) => {
     const { context, page } = await openPage({
       label: "idea-1359-async",
@@ -701,7 +702,7 @@ test("idea-1359: item action that moves focus asynchronously ends on the new tar
   });
 });
 
-test("idea-1339 m7: Crunch pill shows '· <Squad>' on Desk and Usage only, omits on Squad pages, and truncates long names with full title", { skip, timeout: TEST_MS }, async (t) => {
+test("idea-1339 m7: Crunch pill shows '· <Squad>' on Desk and Usage only, omits on Squad pages, and truncates long names with full title", { skip }, async (t) => {
   await withCrunchSession(t, async ({ baseUrl, step, openPage }) => {
     const longName = "Super Long Squad Name That Would Blow Out The Topbar Layout";
     const exampleReg = JSON.parse(readFileSync(path.join(REPO_ROOT, "teams.example.json"), "utf8"));

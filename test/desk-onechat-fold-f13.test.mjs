@@ -75,10 +75,10 @@ async function open({ openPage, baseUrl }, { fold, shell = "v2", theme = "dark",
   return { page, context, palette, input, bind, box, drafted, sends, replies };
 }
 
-const run = (name, fn) => test(name, { timeout: 120_000 }, async (t) => {
+const run = (name, fn) => test(name, async (t) => {
   const unavailable = browserSkipReason({ pw, exe });
   assert.ok(!unavailable, unavailable);
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, fn);
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, fn);
 });
 
 run("fold ON (default): lane and card asks are drafted with unchanged text, nothing is sent", async (session) => {

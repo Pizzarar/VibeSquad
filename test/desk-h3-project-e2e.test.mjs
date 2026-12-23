@@ -7,7 +7,7 @@ import test from "node:test";
 import { findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 for (const theme of ["dark", "light"]) {
-  test(`H3 project stations, lane workers and Apply in ${theme}`, { timeout: 90_000 }, async t => {
+  test(`H3 project stations, lane workers and Apply in ${theme}`, async t => {
     const { chromium } = resolvePlaywright({ npx: false });
     const screenshots = process.env.VS_H3_SCREENSHOTS || join(homedir(), ".cache", "vs-test-tmp", "desk-h3-project");
     mkdirSync(screenshots, { recursive: true });
@@ -15,7 +15,7 @@ for (const theme of ["dark", "light"]) {
     const authorizationRequests = [];
     let sourceAgentId;
     const timestamp = "2026-12-15T18:00:00.000Z";
-    await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       const { page } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&crowd=1&team=vibesquad",
         routes: null,
