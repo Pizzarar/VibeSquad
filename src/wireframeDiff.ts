@@ -2,6 +2,7 @@
 // Lays the owner's grid boxes over a BuiltLayout (the same grid, boxes the real page produces) and says in plain words where they disagree.
 // The stations mock used canned strings (WFDIFF2); here every note is computed from the two layouts.
 import type { WireframeSpec, Block, Dim } from "./wireframeSpec";
+import type { UiPackRegion } from "./mockArtifactView";
 
 export type DiffBox = { id: string; title: string; kind: string; x: number; y: number; w: number; h: number };
 export type BuiltLayout = { cols: number; rows: number; boxes: readonly DiffBox[] };
@@ -97,8 +98,42 @@ const specs = new Map<string, WireframeSpec>();
 export const registerBuiltSpec = (screenId: string, spec: WireframeSpec) => { specs.set(screenId, spec); };
 export const clearBuiltSpecs = () => specs.clear();
 
-/** Built layout for a station screen: the registered spec for the screen id, else for the first box that carries a screenId. null = not known. */
-export function builtLayoutFor(screenId: string, boxes: readonly { screenId?: string }[], cols: number, rows: number): BuiltLayout | null {
+/** Built layout from captured screen regions (px in viewport -> grid cells). Returns null when regions are empty. */
+export function builtLayoutFromRegions(
+  regions: readonly UiPackRegion[] | undefined,
+  viewport: { width: number; height: number } | undefined,
+  cols: number,
+  rows: number,
+): BuiltLayout | null {
+  if (!regions?.length || !(cols > 0) || !(rows > 0)) return null;
+  const vw = viewport?.width && viewport.width > 0 ? viewport.width : 1440;
+  const vh = viewport?.height && viewport.height > 0 ? viewport.height : 900;
+  const cw = vw / cols;
+  const ch = vh / rows;
+  const boxes: DiffBox[] = [];
+  for (const r of regions) {
+    if (!Number.isFinite(r.x) || !Number.isFinite(r.y) || !Number.isFinite(r.w) || !Number.isFinite(r.h) || r.w <= 0 || r.h <= 0) continue;
+    const x0 = Math.min(cols - 1, Math.max(0, Math.round(r.x / cw)));
+    const y0 = Math.min(rows - 1, Math.max(0, Math.round(r.y / ch)));
+    const x1 = Math.min(cols, Math.max(x0 + 1, Math.round((r.x + r.w) / cw)));
+    const y1 = Math.min(rows, Math.max(y0 + 1, Math.round((r.y + r.h) / ch)));
+    boxes.push({ id: r.id, title: r.title, kind: r.kind, x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+  }
+  return boxes.length ? { cols, rows, boxes } : null;
+}
+
+/** Built layout for a station screen: the registered spec for the screen id, else for the first box that carries a screenId, else captured screen regions. null = not known. */
+export function builtLayoutFor(
+  screenId: string,
+  boxes: readonly { screenId?: string }[],
+  cols: number,
+  rows: number,
+  captureFallback?: { regions?: readonly UiPackRegion[]; viewport?: { width: number; height: number } },
+): BuiltLayout | null {
   const key = [screenId, ...boxes.map((b) => b.screenId ?? "")].find((k) => k && specs.has(k));
-  return key ? builtLayoutFromSpec(specs.get(key)!, cols, rows) : null;
+  if (key) return builtLayoutFromSpec(specs.get(key)!, cols, rows);
+  if (captureFallback?.regions?.length) {
+    return builtLayoutFromRegions(captureFallback.regions, captureFallback.viewport, cols, rows);
+  }
+  return null;
 }

@@ -65,6 +65,24 @@ export async function loadMockLatest(
   };
 }
 
+/** Load an artifact's version list and fetch html for `pick`, returning null if the caller became stale while waiting. */
+export async function loadMockVersion(
+  project: string,
+  artifactId: string,
+  pick: number,
+  reader: MockArtifactReader,
+  isCurrent: () => boolean,
+): Promise<LoadedMockArtifact | null> {
+  if (!isCurrent()) return null;
+  const [list, full] = await Promise.all([reader.list(project, artifactId), reader.get(project, artifactId, pick)]);
+  if (!isCurrent()) return null;
+  return {
+    artifactId,
+    versions: mergeLoadedVersion(list, pick, full.html),
+    selectedVersion: pick,
+  };
+}
+
 export type MockMountHandlers = {
   onStart: () => void;
   onLoaded: (res: LoadedMockArtifact) => void;
@@ -114,4 +132,10 @@ export function scriptsAllowed(
 /** A new set with this one version approved to run its scripts (per version: approving v3 never runs v4). */
 export function approveRun(approved: ReadonlySet<string>, artifactId: string, version: number): Set<string> {
   return new Set([...approved, versionKey(artifactId, version)]);
+}
+/** A new set with this one version's script approval revoked ("Pause scripts"). */
+export function revokeRun(approved: ReadonlySet<string>, artifactId: string, version: number): Set<string> {
+  const next = new Set(approved);
+  next.delete(versionKey(artifactId, version));
+  return next;
 }

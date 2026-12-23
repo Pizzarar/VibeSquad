@@ -4,6 +4,7 @@ import {
   ARTIFACT_ID_RE,
   latestVersionNumber,
   loadMockLatest,
+  loadMockVersion,
   looksLikeHtml,
   mergeLoadedVersion,
   mockArtifactFromSearch,
@@ -227,4 +228,40 @@ test("L1: startMockMountLoad suppresses stale resolve/reject after cancel", asyn
   // 5) Shared ARTIFACT_ID_RE exported for wireframeMockTab (L3).
   assert.equal(ARTIFACT_ID_RE.test("mock_abc123_0f1e2d"), true);
   assert.equal(ARTIFACT_ID_RE.test("../bad"), false);
+});
+
+test("M2: loadMockVersion ignores result when artifact changed before or during load", async () => {
+  let current = "mock_a";
+  const listA = deferred();
+  const getA = deferred();
+  const p = loadMockVersion("game", "mock_a", 2, {
+    list: () => listA.promise,
+    get: () => getA.promise,
+  }, () => current === "mock_a");
+
+  // User switches from A to B before A finishes loading.
+  current = "mock_b";
+  listA.resolve([{ version: 1, title: "v1" }, { version: 2, title: "v2" }]);
+  getA.resolve({ version: 2, html: "<p>A v2</p>" });
+  assert.equal(await p, null, "stale load must return null when artifact changed");
+
+  // Already stale before starting: reader is never called.
+  let called = false;
+  const skipped = await loadMockVersion("game", "mock_a", 2, {
+    list: async () => { called = true; return []; },
+    get: async () => { called = true; return { version: 2, html: "" }; },
+  }, () => current === "mock_a");
+  assert.equal(skipped, null);
+  assert.equal(called, false);
+
+  // Still current: returns merged version.
+  const fresh = await loadMockVersion("game", "mock_b", 1, {
+    list: async () => [{ version: 1, title: "B v1" }],
+    get: async (_p, _id, v) => ({ version: v, html: "<p>B v1</p>" }),
+  }, () => current === "mock_b");
+  assert.deepEqual(fresh, {
+    artifactId: "mock_b",
+    selectedVersion: 1,
+    versions: [{ version: 1, title: "B v1", html: "<p>B v1</p>" }],
+  });
 });
