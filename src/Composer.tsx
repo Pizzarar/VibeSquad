@@ -1,4 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, useContext } from "react";
+import { MockChatContext } from "./mockChat";
+import { appendSaid, useDictation } from "./useDictation";
 import type { PaseoAgent } from "./agentTypes";
 import { stopAgent, usePaseo } from "./paseo";
 import { vsListDirectory } from "./vsFiles";
@@ -266,6 +268,10 @@ export function Composer({
   const origDraft = useRef("");
   const { agents, workspaces } = usePaseo();
   useTeams();
+  const mock = useContext(MockChatContext);
+  const draftNow = useRef(draft);
+  draftNow.current = draft;
+  const dictation = useDictation(said => { setDraft(appendSaid(draftNow.current, said)); taRef.current?.focus(); }, atts.setNotice);
   const foldOn = compactOverlordChat && oneChatFoldOn("f0");
   const armedNow = useOneChatArmed();
   const armedTo = compactOverlordChat && armedNow.recipient && armedNow.recipient !== agent.id ? agents.get(armedNow.recipient) : undefined;
@@ -921,6 +927,10 @@ export function Composer({
               : []),
           ]}
         />}
+        {mock && dictation.supported && (
+          <button type="button" className="shell-v2-chat-dictate" data-testid="one-chat-dictate" aria-pressed={dictation.listening} disabled={busy || switching}
+            title={dictation.listening ? "Stop listening" : "Speak instead of typing. Nothing is sent until you press Send."} onClick={dictation.toggle}>{dictation.listening ? "Stop" : "Dictate"}</button>
+        )}
         <button className={compactOverlordChat ? "btn shell-v2-chat-send" : "btn"} disabled={busy || draftEmpty || sendOff} onClick={send} title={sendBlocked ? sendBlocked : running ? "Queue for after current turn (or click Send this now to steer)" : undefined}>
           {switching ? "Switching…" : running && !compactOverlordChat ? "Queue" : "Send"}
         </button>
