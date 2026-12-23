@@ -97,11 +97,17 @@ test("Build uses the new grid while station takeovers keep the chat splitter and
       assert.ok(send.y + send.height <= chatBounds.y + chatBounds.height);
       assert.ok(chatBounds.y + chatBounds.height <= bounds.y + bounds.height);
       assert.ok(await right.evaluate(node => node.scrollWidth <= node.clientWidth));
-      if (!build) assert.ok(await right.evaluate(node => {
-        const panels = Array.from(node.querySelectorAll(".shell-v2-right-panels > section"), panel => panel.getBoundingClientRect());
-        return panels.length === 3 && panels.every((panel, index) => !index || panel.top >= panels[index - 1].bottom)
-          && panels[2].height > Math.max(panels[0].height, panels[1].height);
-      }));
+      if (!build) {
+        // One Decide removes the "Needs you" section from the right stack (moved to the header Decide button);
+        // Bugs hits and Overlord chat remain stacked with chat taller than Bugs.
+        assert.equal(await right.locator('section[aria-label="Needs you"]').count(), 0);
+        assert.equal(await header.getByTestId("shell-v2-decide-open").isVisible(), true);
+        assert.ok(await right.evaluate(node => {
+          const panels = Array.from(node.querySelectorAll(".shell-v2-right-panels > section"), panel => panel.getBoundingClientRect());
+          return panels.length === 2 && panels[1].top >= panels[0].bottom
+            && panels[1].height > panels[0].height;
+        }));
+      }
       assert.equal(await toggle.isVisible(), false);
       t.diagnostic(`${viewportWidth}px viewport: ${Math.round(textarea.width)}px draft / ${Math.round(bounds.width)}px right column`);
     }
