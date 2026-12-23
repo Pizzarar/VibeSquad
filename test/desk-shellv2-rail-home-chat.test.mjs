@@ -128,7 +128,10 @@ test("rendered Decide surfaces agree: rail badge equals the Decide queue, Direct
       contextOptions: { viewport: { width: 1600, height: 900 } },
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routes: null,
-      routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
+      routeHandlers: [
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+      ],
     });
     const rail = page.getByRole("navigation", { name: "Projects", exact: true });
     await rail.waitFor();
