@@ -26,15 +26,15 @@ import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
-  answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, isLockedBy, lockDecisionAsks, markDraftGone, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, takeUnshownNotices,
-  unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
+  answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, getDecisionNote, isLockedBy, lockDecisionAsks, markDraftGone, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, setDecisionNote, takeUnshownNotices,
+  unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useDecisionDrafts, useDecisionNote, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerSurfaceKind, type StagedChoice,
 } from "./decisionDrafts";
 // Shared answer state lives in ./decisionDrafts (no UI imports); re-exported so existing importers and test stubs keep working.
 export {
-  ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getDecisionDrafts,
-  draftTypedText, endUndoWindow, goneDraftText, isAutoDraft, isLockedBy, lockDecisionAsks, markDraftGone, notSentText, pruneDecisionDrafts, pushAnswerNotice, takeUnshownNotices, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
-  useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
+  ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getDecisionDrafts, getDecisionNote,
+  draftTypedText, endUndoWindow, goneDraftText, isAutoDraft, isLockedBy, lockDecisionAsks, markDraftGone, notSentText, pruneDecisionDrafts, pushAnswerNotice, setDecisionNote, takeUnshownNotices, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
+  useDecisionDrafts, useDecisionNote, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerOwners, type AnswerSurfaceKind, type DraftState,
 } from "./decisionDrafts";
 import { isViewAsleep } from "./boringFolders";
@@ -2392,7 +2392,8 @@ export function BoringDecisionDesk({
   const { drafts: staged, locked, undoable } = useDecisionDrafts();
   const setStaged = updateDecisionDrafts;
   const owners = useAnswerOwners();
-  const [note, setNote] = useState("");
+  const note = useDecisionNote();
+  const setNote = setDecisionNote;
   const trimmedNote = note.trim();
   const [logsByTeam, setLogsByTeam] = useState<Record<string, FeedEntry[]>>({});
   const [logRev, setLogRev] = useState(0);
@@ -3102,7 +3103,7 @@ export function BoringDecisionDesk({
         setBanner({ tone: "err", text: partialFailureText(okCount, toSend.length, res.unsent.length, failCount, res.error) });
       } else if (failCount > 0) setBanner({ tone: "err", text: okCount > 0 ? `Sent ${okCount}; ${failCount} failed (kept open below).` : `Not sent: ${failCount} failed (kept open below).` });
       else {
-        if (deliveredCount > 0) setNote("");
+        if (deliveredCount > 0 && noteToSend && getDecisionNote().trim() === noteToSend) setNote("");
         setBanner({ tone: "ok", text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}${noteToSend && deliveredCount > 0 ? " + note" : ""}.` });
       }
       if (closedErrIds.size === 0) await refreshDecisions();

@@ -1592,6 +1592,64 @@ test("review item 3: delivering or dismissing an ask clears its Not sent / not c
   );
 });
 
+test("review item 4: Note to all persists in memory across Decide unmount/remount, kept on undo/failure, cleared on delivery (without clobbering a newer note)", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("nt1", "Note ask?")], fail: false };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, nt1: { choice: "reply", text: "yes" } }));
+  const views = [squad("alpha", "Alpha")];
+  const scope = M.useDecisionScope(views, [], null);
+
+  // Leave Decide and come back without sending.
+  const d1 = mount({ views, now: Date.now(), scope, undoMs: 10_000 });
+  byId(d1.render(), "boring-decision-note-input").props.onChange({ target: { value: "keep me" } });
+  d1.unmount();
+  const d2 = mount({ views, now: Date.now(), scope, undoMs: 10_000 });
+  t.after(() => d2.unmount());
+  assert.equal(byId(d2.render(), "boring-decision-note-input").props.value, "keep me", "note survives leave/return");
+
+  // Undo keeps the note.
+  byId(d2.render(), "boring-decision-send-btn").props.onClick();
+  byId(d2.render(), "boring-decision-undo-btn").props.onClick();
+  assert.equal(byId(d2.render(), "boring-decision-note-input").props.value, "keep me", "undo keeps note");
+
+  // Failed send keeps the note.
+  st.fail = true;
+  byId(d2.render(), "boring-decision-send-btn").props.onClick();
+  byId(d2.render(), "boring-decision-send-now-btn").props.onClick();
+  await settle(() => M.getDecisionDrafts().locked.size === 0 && st.posts.length === 1);
+  assert.equal(byId(d2.render(), "boring-decision-note-input").props.value, "keep me", "failed send keeps note");
+
+  // Delivered send clears the note (even when unmounted during undo window).
+  st.fail = false;
+  byId(d2.render(), "boring-decision-send-btn").props.onClick();
+  d2.unmount();
+  await settle(() => M.getDecisionDrafts().locked.size === 0 && st.posts.length === 2);
+  assert.equal(st.posts[1].note, "keep me");
+  const d3 = mount({ views, now: Date.now(), scope, undoMs: 10_000 });
+  t.after(() => d3.unmount());
+  assert.equal(byId(d3.render(), "boring-decision-note-input")?.props.value ?? "", "", "delivered send clears note");
+  assert.equal(M.getDecisionNote(), "");
+
+  // Typing a newer note while a send is in flight must not be wiped when the older send delivers.
+  st.open = [ask("nt2", "Second note ask?")];
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, nt2: { choice: "reply", text: "ok" } }));
+  const d4 = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 10_000 });
+  t.after(() => d4.unmount());
+  byId(d4.render(), "boring-decision-note-input").props.onChange({ target: { value: "first" } });
+  const release = holdPost(st);
+  byId(d4.render(), "boring-decision-send-btn").props.onClick();
+  byId(d4.render(), "boring-decision-send-now-btn").props.onClick();
+  await settle(() => st.posts.length === 3, 10);
+  M.setDecisionNote("second");
+  release();
+  await settle(() => M.getDecisionDrafts().locked.size === 0);
+  assert.equal(M.getDecisionNote(), "second", "older delivered send must not wipe a newer note");
+});
+
 test("L1: a throw after the locks are claimed still releases them and ends sending", async (t) => {
   M.resetDecisionStoreForTest();
   t.after(() => M.resetDecisionStoreForTest());

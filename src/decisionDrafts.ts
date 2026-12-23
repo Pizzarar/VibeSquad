@@ -275,6 +275,19 @@ export function useAnswerNotices(): readonly AnswerNotice[] {
   return useSyncExternalStore((f) => { noticeSubs.add(f); return () => void noticeSubs.delete(f); }, getAnswerNotices, getAnswerNotices);
 }
 
+// ---- Batch "Note to all" (in memory only, shared across Decide mounts) ------------------------------------------------
+let noteDraft = "";
+const noteSubs = new Set<() => void>();
+export const getDecisionNote = (): string => noteDraft;
+export function setDecisionNote(next: string): void {
+  if (next === noteDraft) return;
+  noteDraft = next;
+  for (const f of noteSubs) f();
+}
+export function useDecisionNote(): string {
+  return useSyncExternalStore((f) => { noteSubs.add(f); return () => void noteSubs.delete(f); }, getDecisionNote, getDecisionNote);
+}
+
 export function resetDecisionDraftsForTest(): void {
   draftState = { drafts: {}, locked: new Set(), undoable: new Set() };
   lockHolders.clear();
@@ -285,4 +298,5 @@ export function resetDecisionDraftsForTest(): void {
   shownNotices.clear();
   orphaned.clear();
   autoDrafts.clear();
+  noteDraft = "";
 }
