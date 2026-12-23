@@ -86,7 +86,24 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     const right = await stack.boundingBox();
     assert.ok(right.x >= main.x + main.width && right.x + right.width <= 1920);
 
+    // Narrow desktop keeps the right stack below main; phone width switches to PhoneCockpit.
+    await page.setViewportSize({ width: 700, height: 844 });
+    const toggle = stack.locator(".shell-v2-right-toggle");
+    await toggle.waitFor();
+    assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+    await toggle.click();
+    assert.equal(await stack.getByRole("region", { name: "Needs you" }).count(), 0);
+    const narrowMain = await page.getByTestId("boring-main").boundingBox();
+    const narrowStack = await stack.boundingBox();
+    assert.ok(narrowStack.y >= narrowMain.y + narrowMain.height && narrowStack.y + narrowStack.height <= 844, JSON.stringify({ narrowMain, narrowStack }));
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.getByTestId("phone-cockpit").waitFor();
+    assert.equal(await stack.count(), 0);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
     // Open Decide and verify failed send keeps the card and successful retry removes it.
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await decideBtn.waitFor();
     await decideBtn.click();
     const desk = page.getByTestId("boring-decision-desk");
     await desk.waitFor();
@@ -99,27 +116,14 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     await desk.getByTestId("boring-decision-send-now-btn").click();
     await desk.getByText(/Recipient offline/).waitFor();
     assert.equal(await card.count(), 1, "failed send keeps card on Decide");
-    // Retry the failed send.
-    await option.click();
+    // Retry the failed send: the failed send kept the owner's choice staged.
+    assert.equal(await option.getAttribute("aria-pressed"), "true", "failed send keeps the owner's choice staged");
     await desk.getByTestId("boring-decision-send-btn").click();
     await desk.getByTestId("boring-decision-send-now-btn").click();
     await card.waitFor({ state: "detached" });
     assert.deepEqual(answers, [[{ id: "d3", choice: "alt:1" }], [{ id: "d3", choice: "alt:1" }]]);
-
-    await page.setViewportSize({ width: 700, height: 844 });
-    await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=needs-you");
-    const toggle = stack.getByRole("button", { name: "Needs you, Bugs and Overlord" });
-    await toggle.waitFor();
-    assert.equal(await toggle.getAttribute("aria-expanded"), "false");
-    await toggle.click();
-    assert.equal(await stack.getByRole("region", { name: "Needs you" }).count(), 0);
-    const narrowMain = await page.getByTestId("boring-main").boundingBox();
-    const narrowStack = await stack.boundingBox();
-    assert.ok(narrowStack.y >= narrowMain.y + narrowMain.height && narrowStack.y + narrowStack.height <= 844);
-    await page.setViewportSize({ width: 320, height: 844 });
-    await page.getByTestId("phone-cockpit").waitFor();
-    assert.equal(await stack.count(), 0);
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-decide-open"]')?.textContent?.includes("3"));
+    assert.match(await page.getByTestId("one-decide-count").innerText(), /^3 asks need you$/);
 
     showQueue = true;
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -129,16 +133,20 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     await desk.waitFor();
     await desk.getByText(action.ask).waitFor();
     await desk.getByText(proposal.ask).waitFor();
+    assert.match(await page.getByTestId("one-decide-count").innerText(), /^14 asks need you$/);
+    assert.equal(await desk.locator("[data-ask-id]").count(), 14, "Decide card count matches Decide count");
     const choices = desk.locator('[data-ask-id="four-options"] .boring-decision-choices');
     const buttons = await choices.getByRole("button").evaluateAll(elements => elements.map(element => {
       const { width, height, top } = element.getBoundingClientRect();
       return { width, height, top };
     }));
-    assert.ok(buttons.length >= 3);
+    assert.equal(buttons.length, 4);
     for (const button of buttons) {
       assert.ok(button.width >= 60 && button.height >= 24, JSON.stringify(button));
     }
+    assert.ok(await choices.evaluate(element => element.scrollWidth <= element.clientWidth), "choices do not overflow horizontally");
     const single = desk.locator('[data-ask-id="same-lean"]');
+    assert.equal(await single.locator(".boring-decision-choices button").count(), 2);
     await single.getByRole("button", { name: "Not that" }).waitFor({ timeout: 3000 });
     assert.equal(await desk.locator('[data-ask-id="blank-lean"] .suggested').count(), 0);
   });

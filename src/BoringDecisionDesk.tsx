@@ -3016,7 +3016,7 @@ export function BoringDecisionDesk({
 
               {hasOptions && (
                 <div className="boring-decision-choices" role="group" aria-label={`Options for ${item.ask}`}>
-                  {item.lean && leanAlt < 0 && (
+                  {item.lean?.trim() && leanAlt < 0 && (
                     <button
                       type="button"
                       className={`boring-decision-choice is-lean${leanStaged ? " selected staged" : " suggested"}`}
