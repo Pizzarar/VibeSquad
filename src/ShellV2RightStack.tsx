@@ -1,4 +1,4 @@
-import { type MouseEvent, type ReactNode, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type MouseEvent, type ReactNode, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { needsYouReason, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
@@ -33,6 +33,7 @@ import { liveRunning } from "./workingSignalLogic";
 import { getOneChatArmed, oneChatFoldOn, setOneChatChip, useOneChatArmed, type OneChatChip } from "./oneChatPrefill";
 import { useOneChatReceipts } from "./oneChatReceipts";
 import { focusOneChat } from "./prefillOverlordChat";
+import { MockChatContext, readChatSpot, restoreChatSpot, type ChatScrollSpot } from "./mockChat";
 import "./shellV2RightStack.css";
 import "./shellV2Chat.css";
 
@@ -414,6 +415,24 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
   const link = useRunnerLink();
   const [chatFull, setChatFull] = useState(false);
+  const [trafficSlot, setTrafficSlot] = useState<HTMLElement | null>(null);
+  const mockChat = useMemo(() => skinOn ? { trafficSlot } : null, [skinOn, trafficSlot]);
+  // Full size / Back to side: the text wraps differently, so the reader's place is kept by message, not by pixels.
+  const chatSpot = useRef<ChatScrollSpot>(null);
+  const settledAt = useRef<number | null>(null);
+  const chatList = () => stack.current?.querySelector<HTMLElement>(".shell-v2-right-chat .timeline");
+  function toggleChatFull() {
+    const list = chatList();
+    // Not scrolled since the last switch: keep the place from before it (a full-size chat may be too short to scroll at all).
+    if (!list || settledAt.current !== list.scrollTop) chatSpot.current = readChatSpot(list);
+    if (!chatFull) setChatClosed(false);
+    setChatFull(!chatFull);
+  }
+  useLayoutEffect(() => {
+    const list = chatList();
+    restoreChatSpot(list, chatSpot.current);
+    settledAt.current = list?.scrollTop ?? null;
+  }, [chatFull]);
   const [ready, setReady] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
@@ -653,13 +672,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
                 className="mock-t shell-v2-chat-full-btn"
                 data-testid="shell-v2-chat-full-toggle"
                 aria-pressed={chatFull}
-                onClick={() => {
-                  setChatFull(value => {
-                    const next = !value;
-                    if (next) setChatClosed(false);
-                    return next;
-                  });
-                }}
+                onClick={toggleChatFull}
               >
                 {chatFull ? "Back to side" : "Full size"}
               </button>
@@ -685,8 +698,8 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               <p className="shell-v2-right-chat-to" data-testid="shell-v2-right-chat-to" data-target-id={overlord.id} data-explicit={noteFallback || undefined}>To: <strong>{target.label}</strong>{target.kind === "hub-overlord" ? (hubFallback ? " (this project has none)" : "") : target.note && ` — ${target.note}`}</p>
               {(compact || chatClosed) && <LatestReceipt chatId={overlord.id} />}
               <div className="shell-v2-right-chat" data-minimized={chatClosed || undefined}>
-                <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
-                  chatOnly pinDecisions compactOverlordChat decisionsInRail={!hubFallback} compactTarget={isOverlord ? undefined : target.label}
+                <MockChatContext.Provider value={mockChat}><AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
+                  chatOnly pinDecisions compactOverlordChat decisionsInRail={skinOn || !hubFallback} compactTarget={isOverlord ? undefined : target.label}
                   onSuccessor={onSuccessor ? (profileName, draft) => {
                     // A picked provider switches in place; without one, the Classic dialog asks which.
                     const lead = chatView?.members.find(m => m.agent.id === overlord.id);
@@ -694,13 +707,14 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
                     else onSuccessor(overlord.id, profileName, draft);
                   } : undefined}
                   onChatDecisions={noteChatDecisions}
-                  composerPrompts={canDecide && (
+                  composerPrompts={(canDecide || skinOn) && (
                     <div className="shell-v2-right-prompts" role="group" aria-label={isOverlord ? "Overlord prompts" : "Chat prompts"}>
-                      {overlordPrompts.map(([label, prompt]) => <button type="button" key={label} title={prompt}
+                      {canDecide && overlordPrompts.map(([label, prompt]) => <button type="button" key={label} title={prompt}
                         onClick={() => addOverlordPrompt(overlord.id, prompt)}>{label}</button>)}
+                      {skinOn && <span className="shell-v2-right-traffic-slot" ref={setTrafficSlot} />}
                     </div>
                   )}
-                />
+                /></MockChatContext.Provider>
               </div></>
             : <div role="status" className="shell-v2-right-chat-none" data-testid="shell-v2-right-chat-none">
               <p>To: <strong>nobody</strong> — hub Overlord isn't running and no lead is live, so there is no one to message.</p>

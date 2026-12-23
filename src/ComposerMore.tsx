@@ -1,7 +1,8 @@
 // Slim composer (docs/PLAN_CHAT_ROOM.md C4): the rarer controls live behind a semi-transparent ◂ tab on the composer edge.
 // Portaled to <body>, fixed + viewport-clamped (PLAN_RAIL_MENU_CLIP M1, same placement as the pin ⋯ menu).
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, useContext } from "react";
 import { createPortal } from "react-dom";
+import { MockChatContext, mockPickerLabel } from "./mockChat";
 import { placePinMenuZoomed, rootZoom } from "./pinMenuPlace";
 
 export type ComposerMoreItem = {
@@ -17,6 +18,7 @@ export type ComposerMoreItem = {
 type ComposerMoreConfig = { provider?: string; model: string; thinking?: string; fields: ReactNode; switchBtn?: ReactNode };
 
 export function ComposerMore({ items, compact, config }: { items: ComposerMoreItem[]; compact?: boolean; config?: ComposerMoreConfig }) {
+  const mock = useContext(MockChatContext);
   const hasConfig = !!config;
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
@@ -110,7 +112,7 @@ export function ComposerMore({ items, compact, config }: { items: ComposerMoreIt
         data-testid="composer-more-btn"
         onClick={() => (open ? close() : setOpen(true))}
       >
-        {config ? (
+        {config && mock ? <span>{mockPickerLabel(config)} <span aria-hidden="true">▾</span></span> : config ? (
           <>
             {config.provider && <span className="shell-v2-chat-config-provider">{config.provider}</span>}
             <span>{config.model}</span>

@@ -22,7 +22,9 @@ import { getAgentCwd, parseSentAttachments, repoPathFor } from "./attachments";
 import { openCommit } from "./changesNav";
 import { parseCommitToken } from "./commitLinks";
 import { parseContextRef } from "./contextRefs";
+import { createPortal } from "react-dom";
 import { RefLink } from "./RefPopover";
+import { MockChatContext, splitBareRefs, toolRunSummary } from "./mockChat";
 import { openRightDockTab } from "./RightDock";
 import { perfEndPainted, perfSendEvent } from "./perf";
 import { TIMELINE_FILTERS, adjacentPrompt, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, type SearchLocation, type TimelineFilter, type TimelinePrompt } from "./timelineFilter";
@@ -380,6 +382,15 @@ function openFileTarget(t: { path: string; line: number | null; isDir: boolean }
   openRightDockTab("Files", { filePath: t.isDir ? `${t.path}/` : t.path, line: t.line ?? undefined });
 }
 
+/** Prose between tokens. In the final-mock Overlord chat a bare `msg:-N` / `idea-N` mention is a link too; elsewhere it stays text. */
+function ProseText({ text, agentId, entries, citing, hasMore }: { text: string; agentId?: string; entries?: Entry[]; citing?: Entry; hasMore?: boolean }) {
+  const mock = useContext(MockChatContext);
+  if (!mock || !citing) return <span>{text}</span>;
+  return <>{splitBareRefs(text).map((part, i) => part.ref
+    ? <RefLink key={i} token={part.text} agentId={agentId} entries={entries} citing={citing} hasMore={hasMore} />
+    : <span key={i}>{part.text}</span>)}</>;
+}
+
 function renderInline(text: string, agentId?: string, entries?: Entry[], citing?: Entry, hasMore?: boolean): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   // Process: bold, inline code, links, file:line, images, plain text
@@ -413,7 +424,7 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
   let m: RegExpExecArray | null;
   while ((m = combined.exec(text)) !== null) {
     if (m.index > last) {
-      nodes.push(<span key={keyIdx++}>{text.slice(last, m.index)}</span>);
+      nodes.push(<ProseText key={keyIdx++} text={text.slice(last, m.index)} agentId={agentId} entries={entries} citing={citing} hasMore={hasMore} />);
     }
     // determine which group matched
     if (m[1] !== undefined) {
@@ -523,7 +534,7 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
     last = m.index + m[0].length;
   }
   if (last < text.length) {
-    nodes.push(<span key={keyIdx++}>{text.slice(last)}</span>);
+    nodes.push(<ProseText key={keyIdx++} text={text.slice(last)} agentId={agentId} entries={entries} citing={citing} hasMore={hasMore} />);
   }
   return nodes;
 }
@@ -1055,7 +1066,10 @@ function agentTrafficSender({ item }: Entry): string | undefined {
 }
 
 function ChatBubbleMeta({ speaker, timestamp }: { speaker: string; timestamp?: string }) {
+  const mock = useContext(MockChatContext);
   const clock = etClock(timestamp);
+  // The zone stays in the tooltip, as in the mock.
+  if (mock) return <div className="shell-v2-chat-meta">{speaker}{clock && <> <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock.replace(/ ET$/, "")}</time></>}</div>;
   return <div className="shell-v2-chat-meta">{speaker}{clock && <> · <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock}</time></>}</div>;
 }
 
@@ -1868,6 +1882,7 @@ function ToolRunRow({
   expanded,
   onToggle,
   onExpandForJump,
+  openTools,
 }: {
   run: Extract<ToolRunGroup<Entry>, { kind: "run" }>;
   agentId: string;
@@ -1884,7 +1899,9 @@ function ToolRunRow({
   expanded: boolean;
   onToggle: () => void;
   onExpandForJump: () => void;
+  openTools: ReadonlySet<Entry>;
 }) {
+  const mock = useContext(MockChatContext);
   useEffect(() => {
     if (
       pendingJumpSeq != null &&
@@ -1899,7 +1916,7 @@ function ToolRunRow({
   const thinking = tools.length < run.count;
   const toolCount = `${tools.length} ${tools.length === 1 ? "tool" : "tools"}`;
   const compactSummary = thinking ? (tools.length ? `Thinking & ${toolCount}` : "Thinking") : toolCount;
-  const toolSummary = compactOverlordChat ? compactSummary : boring ? summarizeTools(tools.map((x) => x.item)) : run.label;
+  const toolSummary = mock ? toolRunSummary(run.entries, (x) => openTools.has(x)) : compactOverlordChat ? compactSummary : boring ? summarizeTools(tools.map((x) => x.item)) : run.label;
   const Toggle = compactOverlordChat ? "button" : "div";
   return (
     <>
@@ -1921,9 +1938,12 @@ function ToolRunRow({
           }
         }}
       >
-        <span aria-hidden="true" className="tl-cursor">{expanded ? "▾" : "▸"}</span>{" "}
+        {!mock && <><span aria-hidden="true" className="tl-cursor">{expanded ? "▾" : "▸"}</span>{" "}</>}
         {compactOverlordChat ? (
-          <span className="boring-toolgroup-summary">{toolSummary}</span>
+          <>
+            <span className="boring-toolgroup-summary">{toolSummary}</span>
+            {mock && <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>}
+          </>
         ) : boring ? (
           <span className="boring-toolgroup-summary" data-testid="boring-toolgroup-summary">
             {run.entries.some((x) => isFailedTool(x.item, x.item?.detail ?? {})) ? null : <span className="bt-sum-ok" aria-label="all ok">✓ </span>}
@@ -1954,6 +1974,7 @@ function ToolRunRow({
                   onParkText={onParkText}
                   onRewound={onRewound}
                   latestReasoning={entry === latestReasoningEntry}
+                  toolOpen={openTools.has(entry)}
                   compactOverlordChat={compactOverlordChat}
                   blip={blips.get(entry) ?? null}
                   selected={selectedEntryKey === key}
@@ -2057,6 +2078,9 @@ export function Timeline({
   const [expandedBackstage, setExpandedBackstage] = useState<Set<string>>(() => new Set());
   useEffect(() => setExpandedBackstage(new Set()), [agentId]);
   const [agentTrafficOpen, setAgentTrafficOpen] = useState(false);
+  const mock = useContext(MockChatContext);
+  const mockOn = mock !== null;
+  const trafficList = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState<TimelineFilter>("all");
   const [barOpen, setBarOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -2086,7 +2110,8 @@ export function Timeline({
   const shown = useMemo(() => groupToolRuns(filtered, compactOverlordChat || collapseTools, undefined,
     backstage ? (a, b) => backstage.get(a) === backstage.get(b) : undefined,
     compactOverlordChat,
-  ), [filtered, collapseTools, backstage, compactOverlordChat]);
+    mockOn,
+  ), [filtered, collapseTools, backstage, compactOverlordChat, mockOn]);
   const agentTraffic = shown.flatMap((row, index) =>
     compactOverlordChat && row.kind === "entry" && agentTrafficSender(row.entry) ? [index] : [],
   );
@@ -2340,6 +2365,17 @@ export function Timeline({
   const applyTarget = pin && (pin.lead?.agent.id === agentId || (isHubPin(pin) && pin.brainstorm?.agent.id === agentId))
     ? { teamId: pin.squad.id, laneId: pin.lane.id } : undefined;
 
+  const trafficButton = (
+    <button type="button" aria-expanded={agentTrafficOpen} onClick={() => {
+      pinned.current = false;
+      setIsPinned(false);
+      setAgentTrafficOpen(open => !open);
+      // The button sits away from the rows it opens, so bring them into view.
+      if (mockOn && !agentTrafficOpen) requestAnimationFrame(() => trafficList.current?.scrollIntoView({ block: "start" }));
+    }}>
+      {mockOn ? `Agent traffic ${agentTraffic.length}` : `Agent traffic (${agentTraffic.length})`}
+    </button>
+  );
   const renderShownRow = (e: (typeof shown)[number], i: number) => {
     const run = backstage?.get(e.kind === "run" ? e.entries[0] : e.entry);
     const expanded = run ? expandedBackstage.has(run.key) : true;
@@ -2364,6 +2400,7 @@ export function Timeline({
           pinned.current = false;
           setExpandedRunKeys((prev) => toggleRunExpanded(e, prev));
         }}
+        openTools={openTools}
         onExpandForJump={() => setExpandedRunKeys((prev) => (isRunExpanded(e, prev) ? prev : toggleRunExpanded(e, prev, true)))}
       />
     ) : (
@@ -2530,18 +2567,13 @@ export function Timeline({
           ...(receiptSlots.before[i] ?? []).map((r) => <ReceiptLine key={r.id} receipt={r} />),
           ...(agentTrafficRows.has(i) ? [] : [renderShownRow(e, i)]),
         ])}
-        {agentTraffic.length > 0 && (
-          <div className="shell-v2-chat-traffic">
-            <button type="button" aria-expanded={agentTrafficOpen} onClick={() => {
-              pinned.current = false;
-              setIsPinned(false);
-              setAgentTrafficOpen(open => !open);
-            }}>
-              Agent traffic ({agentTraffic.length})
-            </button>
+        {agentTraffic.length > 0 && (!mock?.trafficSlot || agentTrafficOpen) && (
+          <div className="shell-v2-chat-traffic" ref={trafficList}>
+            {!mock?.trafficSlot && trafficButton}
             {agentTrafficOpen && agentTraffic.map(i => renderShownRow(shown[i], i))}
           </div>
         )}
+        {agentTraffic.length > 0 && mock?.trafficSlot && createPortal(trafficButton, mock.trafficSlot)}
       </ProposalTimelineContext.Provider>
       {guestSlots.tail.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
       {receiptSlots.tail.map((r) => <ReceiptLine key={r.id} receipt={r} />)}
