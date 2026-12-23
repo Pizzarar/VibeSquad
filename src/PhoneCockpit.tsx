@@ -1,6 +1,6 @@
 import { useCockpitAttention } from "./ShellV2DirectionQueue";
-import { useSchedulerStatus } from "./BoringShellV2";
-import { blockedWorkNeeds } from "./ShellV2BuildTimelineStrip";
+import { CardResumeControl, useSchedulerStatus } from "./BoringShellV2";
+import { blockedWorkNeeds, heldWorkNeeds } from "./ShellV2BuildTimelineStrip";
 import { needsYouRows } from "./BoringInbox";
 import { isCountedAttention } from "./attentionItems";
 import { OPEN_DECIDE_EVENT } from "./decideLink";
@@ -437,6 +437,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     : [];
   const phoneBlockedWork = phoneBlockedViews.flatMap(v => blockedWorkNeeds(v.team.id, schedulerFeed.status, v));
   const phoneBlockedUnknown = needsTabActive && phoneBlockedViews.length > 0 && (!schedulerFeed.status || schedulerFeed.error);
+  const phoneHeldWork = needsTabActive
+    ? views.flatMap(v => heldWorkNeeds(v.team.id, schedulerFeed.status, v))
+    : [];
+  const phoneHeldUnknown = needsTabActive && views.length > 0 && (!schedulerFeed.status || schedulerFeed.error);
   const allOpenDecisions = useOpenDecisions();
   const phoneAllAttentionRows = useMemo(
     () => (needsTabActive ? needsYouRows(views, attention.now) : []),
@@ -837,6 +841,19 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                   : <BoringDecisionDesk views={views} folders={folders} scope={decideScope} now={attention.now} slideConfirm={vibe === "boring"}
                       waitingInChat={phoneWaitingInChat}
                       stoppedAgents={phoneStoppedAgents}
+                      heldWork={phoneHeldWork}
+                      heldWorkUnknown={phoneHeldUnknown}
+                      renderHeldResume={attention.canDecide ? (need) => (
+                        <CardResumeControl
+                          status={schedulerFeed.status}
+                          projectId={need.projectId ?? ""}
+                          projectName={need.projectName}
+                          laneId={need.laneId}
+                          laneName={need.laneName}
+                          workId={need.workId ?? ""}
+                          onDone={schedulerFeed.refresh}
+                        />
+                      ) : undefined}
                       blockedWork={phoneBlockedWork}
                       blockedWorkUnknown={phoneBlockedUnknown}
                       onOpenLane={(_laneId, projectId) => { if (projectId) onSquad(projectId); pick("overlord"); }}

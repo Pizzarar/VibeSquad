@@ -14,7 +14,7 @@
 import { openToolOf, kindOfAttention, errorRoutedToLead } from "./attentionItems.ts";
 import type { PaseoAgent } from "./agentTypes";
 import { foldQuiet, routesToOwner, type WorkState } from "./quietFold.ts";
-import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic.ts";
+import { buildTimelineBoard, workWaitsOnOwner, type BoardItem } from "./timelineBoardLogic.ts";
 import { cockpitTrack, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
 import type { WaitingRow } from "./proposalsWaiting.ts";
 import { countsAsNeedsYou, isHiddenLane, type Member, type TeamView } from "./teams.ts";
@@ -420,7 +420,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       } else {
         // Open ask the owner can answer = the scheduler row is "held" (the owner resumes it). A stopped or parked row whose retired /
         // dispatch record only says needs-owner (e.g. PROMISE_UNAUTHORIZED) has no ask behind it: stopped, quiet, reason kept.
-        const realAsk = item.waitsOn === "owner" && w.state === "held";
+        const realAsk = item.waitsOn === "owner" && workWaitsOnOwner(w);
         a.states.push(realAsk ? { state: "needs-owner" } : { state: "errored", stopped: item.stopped === true });
         a.reason = a.reason ?? (item.reason ?? NO_REASON); a.reasonCode = a.reasonCode ?? (item.reasonCode ?? null);
         if (realAsk && !a.ask) a.ask = { id: null, text: item.reason ?? NO_REASON };

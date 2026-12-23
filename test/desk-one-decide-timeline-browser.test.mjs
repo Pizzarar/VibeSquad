@@ -284,8 +284,11 @@ test("Timeline Go to Decide: row whose ask is gone opens Decide cleanly with no 
     await goBtn.click();
     const desk = page.getByTestId("boring-decision-desk");
     await desk.waitFor({ timeout: 10_000 });
-    assert.equal(await page.locator('[data-targeted="true"]').count(), 0);
-    assert.ok((await desk.innerText()).trim().length > 0, "Decide page must not be blank");
+    await page.getByTestId("decide-held-work").waitFor({ timeout: 10_000 });
+    assert.equal(await page.getByTestId("decide-held-work-count").innerText(), "1");
+    await assertInViewAndTargeted(page, "held:w-held-no-ask");
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "1 ask needs you");
+    assert.equal(await page.locator('[data-ask-id="dec-beta-only"][data-targeted="true"]').count(), 0);
     await page.locator('[data-ask-id="dec-beta-only"]').waitFor({ timeout: 5_000 });
   });
 

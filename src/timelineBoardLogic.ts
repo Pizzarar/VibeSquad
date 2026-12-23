@@ -112,8 +112,13 @@ function agentReason(raw: unknown, lastMessage: unknown) {
   return reasonOf(raw);
 }
 
+/** The one rule for whether a scheduler work row is held and waiting on the owner to resume it. */
+export function workWaitsOnOwner(w: Pick<SchedulerWork, "state">): boolean {
+  return w.state === "held";
+}
+
 /** The reason a hold or park recorded: the summary of the scheduler checkpoint written at that moment, never another one. */
-function holdReason(w: SchedulerWork, state: "held" | "parked"): string {
+export function holdReason(w: SchedulerWork, state: "held" | "parked"): string {
   const at = clean(state === "held" ? w.heldAt : w.parkedAt);
   if (!at) return "";
   const cp = (w.checkpoints ?? []).filter(c => c && c.actor === "scheduler" && c.ts === at).at(-1);
@@ -274,7 +279,7 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
       const coded = parsed.reasonRecorded && !parsed.rawReason ? codeReason(text) : {};
       items.push({ ...base, key: slot.key, bucket: "blocked", source: "work", ...parsed, ...coded,
         // Only held work waits on the owner. A stopped row whose record says needs-owner (PROMISE_UNAUTHORIZED) has nothing to answer.
-        waitsOn: slotState === "held" ? "owner" : "other", ...(slotState !== "held" && rec?.waitsOwner ? { stopped: true } : {}) });
+        waitsOn: workWaitsOnOwner(w) ? "owner" : "other", ...(slotState !== "held" && rec?.waitsOwner ? { stopped: true } : {}) });
     } else if (w.workId.startsWith("promise:")) {
       coming.push({ ...base, key: slot.key, bucket: "coming", source: "promise", rank: comingRank.promise });
     } else {

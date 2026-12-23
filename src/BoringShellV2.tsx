@@ -140,12 +140,12 @@ async function readStatusNow(): Promise<SchedulerStatus> {
 type Lifting = { scope: HoldScope; label: string; requests: HoldRequest[]; sig: string };
 const liftSig = (t: HoldTarget) => JSON.stringify([t.held, t.label, t.lift]);
 
-function HoldControls({ targets, resolve, onDone, placement, request }: {
+export function HoldControls({ targets, resolve, onDone, placement, request }: {
   targets: Record<HoldScope, HoldTarget>;
   /** Recomputes the targets from a fresh scheduler read. */
   resolve: (status: SchedulerStatus) => Record<HoldScope, HoldTarget>;
   onDone: () => void;
-  placement?: "transport" | "menu";
+  placement?: "transport" | "menu" | "card";
   request: { busy: boolean; pending: RefObject<boolean>; setBusy: (busy: boolean) => void };
 }) {
   const { busy, pending, setBusy } = request;
@@ -197,12 +197,12 @@ function HoldControls({ targets, resolve, onDone, placement, request }: {
       onKeyDown={event => { if (event.key === "Escape" && lifting) { event.stopPropagation(); closeLift(); } }}>
       {placement !== "transport" && <span className="shell-v2-hold-title" aria-hidden="true">Hold</span>}
       {SCOPES.map(({ scope, noun }) => {
-        if ((placement === "transport" && scope !== "all") || (placement === "menu" && scope === "all")) return null;
+        if ((placement === "transport" && scope !== "all") || (placement === "card" && scope !== "card") || (placement === "menu" && scope === "all")) return null;
         const t = targets[scope];
         const lane = scope === "lane";
         const name = t.held ? `Lift hold: ${noun}` : lane ? "Hold lane cards now" : `Hold ${noun}`;
         return (
-          <button type="button" key={scope} ref={node => { buttons.current[scope] = node; }} className="shell-v2-hold-button"
+          <button type="button" key={scope} ref={node => { buttons.current[scope] = node; }} className={placement === "card" ? "boring-decision-choice shell-v2-hold-button" : "shell-v2-hold-button"}
             data-testid={`shell-v2-hold-${scope}`} data-held={t.held || undefined} aria-pressed={t.held}
             aria-label={`${name} (${t.label})`} aria-expanded={t.held ? lifting?.scope === scope : undefined}
             title={t.disabled ?? (t.held ? `${t.label} is held. Lifting asks first.`
@@ -212,7 +212,7 @@ function HoldControls({ targets, resolve, onDone, placement, request }: {
             onClick={() => (t.held
               ? setLifting(lifting?.scope === scope ? null : { scope, label: t.label, requests: t.lift, sig: liftSig(t) })
               : void run(scope, t.place, "Hold"))}>
-            {placement === "transport" ? <><span aria-hidden="true">{t.held ? "▶" : "❚❚"}</span> {t.held ? "Resume" : "Hold"}</>
+            {placement === "transport" || placement === "card" ? <><span aria-hidden="true">{t.held ? "▶" : "❚❚"}</span> {t.held ? "Resume" : "Hold"}</>
               : <>{t.held ? `${noun} held` : noun}{scope === "card" && !t.disabled && <span className="shell-v2-hold-name" data-testid="shell-v2-hold-card-name">: {t.label}</span>}</>}
           </button>
         );
@@ -226,6 +226,34 @@ function HoldControls({ targets, resolve, onDone, placement, request }: {
       )}
       {error && <span className="shell-v2-hold-error" role="alert">{error}</span>}
     </div>
+  );
+}
+
+/** Reuses HoldControls directly on a single held work row (same confirmation, error handling, and unhold route). */
+export function CardResumeControl({
+  status, projectId, projectName, laneId, laneName, workId, onDone,
+}: {
+  status: SchedulerStatus | null;
+  projectId: string;
+  projectName?: string;
+  laneId: string;
+  laneName?: string;
+  workId: string;
+  onDone: () => void;
+}) {
+  const pending = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const targetsFor = (s: SchedulerStatus | null) => holdTargets(s, {
+    projectId, projectName, laneId, laneName, workId,
+  });
+  return (
+    <HoldControls
+      targets={targetsFor(status)}
+      resolve={targetsFor}
+      onDone={onDone}
+      placement="card"
+      request={{ pending, busy, setBusy }}
+    />
   );
 }
 

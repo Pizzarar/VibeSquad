@@ -107,6 +107,14 @@ html[data-vibe="boring"] .shell-v2-hold-error {
 }
 html[data-vibe="boring"] .shell-v2-lift { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 html[data-vibe="boring"] .shell-v2-hold-error { color: var(--st-err); }
+html[data-vibe="boring"] .boring-decision-offscreen-actions .shell-v2-hold { flex-direction: column; align-items: flex-end; max-width: 100%; }
+html[data-vibe="boring"] .boring-decision-offscreen-actions .shell-v2-lift,
+html[data-vibe="boring"] .boring-decision-offscreen-actions .shell-v2-hold-error {
+  position: static;
+  width: auto;
+  max-width: 100%;
+  box-shadow: none;
+}
 
 /* Plain shell: the workspace takes the full width under the frame. The Promise track column was removed 12-22
    (ny-bc1d0fce477c16b12c24); its list is Timeline's Coming. */

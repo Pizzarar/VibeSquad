@@ -45,11 +45,11 @@ import { BoringReturnView } from "./BoringReturnView";
 import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
-import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
+import { BoringShellV2, CardResumeControl, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
 import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, spendSummary } from "./shellV2Logic";
 import { liveLaneState } from "./ShellV2PromiseTrack";
-import { blockedWorkNeeds } from "./ShellV2BuildTimelineStrip";
+import { blockedWorkNeeds, heldWorkNeeds } from "./ShellV2BuildTimelineStrip";
 import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
 import { ThinkingSpacePill } from "./ThinkingSpacePill";
@@ -1462,6 +1462,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     setDecisionProject(projectId);
     setProjectOverview(false);
     setMode("decisions");
+    if (shellV2 && owner) schedulerFeed.refresh();
     if (focusHeading) requestDecideHeadingFocus();
     window.dispatchEvent?.(new Event(SHOW_DECIDE_EVENT));
   };
@@ -1479,6 +1480,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     : [];
   const blockedWork = blockedViews.flatMap(v => blockedWorkNeeds(v.team.id, schedulerFeed.status, v));
   const blockedWorkUnknown = shellV2 && owner && blockedViews.length > 0 && (!schedulerFeed.status || schedulerFeed.error);
+  const heldWork = shellV2 && owner
+    ? allViews.flatMap(v => heldWorkNeeds(v.team.id, schedulerFeed.status, v))
+    : [];
+  const heldWorkUnknown = shellV2 && owner && allViews.length > 0 && (!schedulerFeed.status || schedulerFeed.error);
   const [doneLogRev, setDoneLogRev] = useState(0);
   const decisionDesk = (
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
@@ -1487,6 +1492,19 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         onLogChanged={() => setDoneLogRev((n) => n + 1)}
         waitingInChat={waitingInChat}
         stoppedAgents={stoppedAgents}
+        heldWork={heldWork}
+        heldWorkUnknown={heldWorkUnknown}
+        renderHeldResume={shellV2 && owner && ownerCanEdit ? (need) => (
+          <CardResumeControl
+            status={schedulerFeed.status}
+            projectId={need.projectId ?? ""}
+            projectName={need.projectName}
+            laneId={need.laneId}
+            laneName={need.laneName}
+            workId={need.workId ?? ""}
+            onDone={schedulerFeed.refresh}
+          />
+        ) : undefined}
         blockedWork={blockedWork}
         blockedWorkUnknown={blockedWorkUnknown}
         onOpenLane={(laneId, projectId) => {

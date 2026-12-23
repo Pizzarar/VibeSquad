@@ -10,6 +10,7 @@ import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
 import { FeatureTimelineView } from "./FeatureTimelineView";
 import { FeatureGantt, type TimelineDecideTarget } from "./FeatureGantt";
 import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
+import { workWaitsOnOwner } from "./timelineBoardLogic";
 import { buildFeatureTimelineTiming } from "./featureTimelineTiming";
 import { useInboxCards } from "./IdeaInbox";
 import { openDecideAt } from "./decideLink";
@@ -632,9 +633,9 @@ export function resolveTimelineDecideTarget(
   }
   if (key.startsWith("work:")) {
     const workId = key.slice(5);
-    if (ctx.work.some(w => w.workId === workId && same(w.project, ctx.project) && w.state === "blocked")) {
-      return `blocked:${workId}`;
-    }
+    const matchedWork = ctx.work.find(w => w.workId === workId && same(w.project, ctx.project));
+    if (matchedWork?.state === "blocked") return `blocked:${workId}`;
+    if (matchedWork && workWaitsOnOwner(matchedWork)) return `held:${workId}`;
   }
   return undefined;
 }

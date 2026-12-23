@@ -5,6 +5,7 @@ import { useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
 import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logic";
 import { RIGHT_STACK_DECISION_LIMIT, rightStackDecisions } from "./shellV2RightStackLogic";
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
+import { holdReason, workWaitsOnOwner } from "./timelineBoardLogic";
 import { derived, subscribeTree } from "./ui";
 import { openDecideAt } from "./decideLink";
 import { runningCopy, liveRunning, liveClaim, lastKnownCopy, type RunnerLink } from "./workingSignalLogic";
@@ -29,6 +30,9 @@ export type BuildNeed = {
   laneName: string;
   title: string;
   reason: string;
+  workId?: string;
+  since?: number;
+  agentIds?: string[];
 };
 export type BuildPageModel = {
   nodes: BuildFlowNode[];
@@ -143,6 +147,43 @@ export function blockedWorkNeeds(
       laneName: node.laneName,
       title: node.title,
       reason: text(item.promiseRef) || "Promise blocked — owner action required",
+    });
+  }
+  return out;
+}
+
+/** Held scheduler work waiting on the owner to resume it (same rule as the Timeline). */
+export function heldWorkNeeds(
+  projectId: string,
+  status: SchedulerStatus | null,
+  view: TeamView | undefined,
+  lanes: readonly Lane[] = [],
+): BuildNeed[] {
+  const project = projectId.toLowerCase();
+  const { names } = laneDefinitions(view, lanes);
+  const laneName = (id: string) => names.get(id.toLowerCase()) || id;
+  const out: BuildNeed[] = [];
+  for (const item of status?.work ?? []) {
+    if (item.project.toLowerCase() !== project || !workWaitsOnOwner(item)) continue;
+    const node = makeNode(item, laneName(item.lane));
+    const heldRaw = item.heldAt || item.updatedAt || item.createdAt || "";
+    const parsedTs = heldRaw ? Date.parse(heldRaw) : Number.NaN;
+    const agentIds = Array.from(new Set(
+      (item.dispatch?.attempts ?? [])
+        .map(att => att?.agentId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    ));
+    out.push({
+      id: `held:${item.workId}`,
+      workId: item.workId,
+      projectId: view?.team.id ?? projectId,
+      projectName: view?.team.name || view?.team.id || projectId,
+      laneId: item.lane,
+      laneName: node.laneName,
+      title: node.title,
+      reason: holdReason(item, "held") || text(item.blockReason) || "On hold — waiting for your resume",
+      ...(Number.isFinite(parsedTs) && parsedTs > 0 ? { since: parsedTs } : {}),
+      ...(agentIds.length > 0 ? { agentIds } : {}),
     });
   }
   return out;

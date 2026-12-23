@@ -2270,6 +2270,9 @@ export function BoringDecisionDesk({
   onLogChanged,
   waitingInChat = [],
   stoppedAgents = [],
+  heldWork = [],
+  heldWorkUnknown = false,
+  renderHeldResume,
   blockedWork = [],
   blockedWorkUnknown = false,
   hasQueueAttention = false,
@@ -2293,6 +2296,9 @@ export function BoringDecisionDesk({
   onLogChanged?: () => void;
   waitingInChat?: NeedsYouRow[];
   stoppedAgents?: NeedsYouRow[];
+  heldWork?: BuildNeed[];
+  heldWorkUnknown?: boolean;
+  renderHeldResume?: (need: BuildNeed) => React.ReactNode;
   blockedWork?: BuildNeed[];
   blockedWorkUnknown?: boolean;
   hasQueueAttention?: boolean;
@@ -2309,11 +2315,29 @@ export function BoringDecisionDesk({
   const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const isOneDecide = !cardsOnly && !moreOnly && !embedded;
   const { overrides, updateOverrides, pills: scopePills, visibleItems: scopeVisibleItems, waitingProposals, totalProposals, proposalCounts } = scope;
+  const dedupedHeldWork = useMemo(() => {
+    if (!isOneDecide || heldWork.length === 0) return heldWork;
+    const askersByProject = new Map<string, Set<string>>();
+    for (const d of store.items) {
+      const proj = d.squad.toLowerCase();
+      const set = askersByProject.get(proj) ?? new Set<string>();
+      if (d.asker?.id) set.add(d.asker.id);
+      if (d.askerId) set.add(d.askerId);
+      askersByProject.set(proj, set);
+    }
+    return heldWork.filter((h) => {
+      if (!h.agentIds?.length || !h.projectId) return true;
+      const askers = askersByProject.get(h.projectId.toLowerCase());
+      if (!askers) return true;
+      return !h.agentIds.some((id) => askers.has(id));
+    });
+  }, [isOneDecide, heldWork, store.items]);
   const pills = useMemo(() => {
-    if (!isOneDecide || (waitingInChat.length === 0 && stoppedAgents.length === 0)) return scopePills;
+    if (!isOneDecide || (waitingInChat.length === 0 && stoppedAgents.length === 0 && dedupedHeldWork.length === 0)) return scopePills;
     const attentionSquads = new Set<string>();
     for (const r of waitingInChat) attentionSquads.add(r.teamId.toLowerCase());
     for (const r of stoppedAgents) attentionSquads.add(r.teamId.toLowerCase());
+    for (const h of dedupedHeldWork) if (h.projectId) attentionSquads.add(h.projectId.toLowerCase());
     const seen = new Set(scopePills.all.map((p) => p.squadId.toLowerCase()));
     const extraOnHold: DecisionFilterPill[] = [];
     for (const v of views) {
@@ -2332,7 +2356,7 @@ export function BoringDecisionDesk({
     if (extraOnHold.length === 0) return scopePills;
     const onHold = [...scopePills.onHold, ...extraOnHold];
     return { awake: scopePills.awake, onHold, all: [...scopePills.awake, ...onHold] };
-  }, [isOneDecide, scopePills, waitingInChat, stoppedAgents, views, folders, overrides]);
+  }, [isOneDecide, scopePills, waitingInChat, stoppedAgents, dedupedHeldWork, views, folders, overrides]);
   const visibleIds = useMemo(() => visibleSquadIds(pills.all), [pills.all]);
   const [deferredOpen, setDeferredOpen] = useState(false);
   // Drafts are shared with every other surface showing the same ask (R9); `locked` = asks in a send anywhere.
@@ -2548,9 +2572,15 @@ export function BoringDecisionDesk({
   const flashSquadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [stoppedOpen, setStoppedOpen] = useState(false);
   const [waitingAllOpen, setWaitingAllOpen] = useState(false);
+  const [heldAllOpen, setHeldAllOpen] = useState(false);
   const [blockedAllOpen, setBlockedAllOpen] = useState(false);
   const WAITING_IN_CHAT_VISIBLE = 5;
+  const HELD_WORK_VISIBLE = 5;
   const BLOCKED_WORK_VISIBLE = 5;
+  const visibleHeldWork = useMemo(
+    () => dedupedHeldWork.filter((h) => !h.projectId || visibleIds.has(h.projectId.toLowerCase())),
+    [dedupedHeldWork, visibleIds],
+  );
   const visibleWaitingInChat = useMemo(
     () => waitingInChat.filter((r) => visibleIds.has(r.teamId.toLowerCase())),
     [waitingInChat, visibleIds],
@@ -2704,6 +2734,20 @@ export function BoringDecisionDesk({
       }
       if (proposalStatus === "loading") return;
     }
+    if (askId.startsWith("held:")) {
+      const matchedHeld = dedupedHeldWork.find((h) => h.id === askId);
+      if (matchedHeld) {
+        const proj = matchedHeld.projectId?.toLowerCase();
+        if (proj && !visibleIds.has(proj)) {
+          updateOverrides({ ...overrides, [proj]: true });
+        } else {
+          const idx = visibleHeldWork.findIndex((h) => h.id === askId);
+          if (idx >= HELD_WORK_VISIBLE && !heldAllOpen) setHeldAllOpen(true);
+        }
+        return;
+      }
+      if (heldWorkUnknown) return;
+    }
     const blockedIdx = blockedWork.findIndex((b) => b.id === askId);
     if (blockedIdx >= 0) {
       if (blockedIdx >= BLOCKED_WORK_VISIBLE && !blockedAllOpen) setBlockedAllOpen(true);
@@ -2713,7 +2757,7 @@ export function BoringDecisionDesk({
     if (!store.loaded || store.error || !allChatsLoaded || anyChatError) return;
     setTargetedAskId(null);
     setAskGoneNotice(true);
-  }, [isOneDecide, decideTarget.askId, decideTarget.seq, store.loaded, store.error, store.items, chatAsks, waitingInChat, visibleWaitingInChat, waitingAllOpen, stoppedAgents, stoppedOpen, proposalStatus, blockedWork, blockedAllOpen, blockedWorkUnknown, visibleIds, pills.all, overrides, updateOverrides, deferredOpen, allChatsLoaded, anyChatError]);
+  }, [isOneDecide, decideTarget.askId, decideTarget.seq, store.loaded, store.error, store.items, chatAsks, waitingInChat, visibleWaitingInChat, waitingAllOpen, stoppedAgents, stoppedOpen, proposalStatus, dedupedHeldWork, visibleHeldWork, heldAllOpen, heldWorkUnknown, blockedWork, blockedAllOpen, blockedWorkUnknown, visibleIds, pills.all, overrides, updateOverrides, deferredOpen, allChatsLoaded, anyChatError]);
 
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
@@ -2728,18 +2772,21 @@ export function BoringDecisionDesk({
     if (totalProposals === 0 && proposalStatus === "loading" && visibleItems.length === 0) return "Checking for proposals…";
     if (proposalStatus === "error" && visibleItems.length === 0 && !hasQueueAttention) return `No open decisions · Couldn't check proposals`;
     if (proposalStatus === "error" && totalProposals === 0) return `${base} · Couldn't check proposals`;
+    const heldTail = heldWorkUnknown
+      ? visibleHeldWork.length > 0 ? `On hold unknown · last known ${visibleHeldWork.length}` : "On hold unknown"
+      : visibleHeldWork.length > 0 ? `${visibleHeldWork.length} on hold` : "";
     const blockedTail = blockedWorkUnknown
       ? blockedWork.length > 0 ? `Blocked work unknown · last known ${blockedWork.length}` : "Blocked work unknown"
       : blockedWork.length > 0 ? `${blockedWork.length} blocked` : "";
     if (totalProposals === 0) {
-      if (!blockedTail) return base;  // all-clear only when no proposal or blocked work is pending anywhere
+      if (!blockedTail && !heldTail) return base;  // all-clear only when no proposal, held or blocked work is pending anywhere
       const lead = visibleItems.length > 0 ? base : hasQueueAttention ? "" : "No open decisions";
-      return [lead, blockedTail].filter(Boolean).join(" · ");
+      return [lead, heldTail, blockedTail].filter(Boolean).join(" · ");
     }
     const hiddenTail = hiddenProposals > 0 ? `${hiddenProposals} waiting in projects hidden by the filter` : "";
     const tail = waitingProposals > 0 ? `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting` : "";
     const lead = visibleItems.length > 0 ? base : hasQueueAttention ? "" : "No open decisions";
-    return [lead, tail, hiddenTail, blockedTail].filter(Boolean).join(" · ");
+    return [lead, tail, hiddenTail, heldTail, blockedTail].filter(Boolean).join(" · ");
   })();
   const visibleViews = useMemo(() => views.filter((v) => visibleIds.has(v.team.id.toLowerCase())), [views, visibleIds]);
 
@@ -3082,13 +3129,16 @@ export function BoringDecisionDesk({
   const hiddenAsleepCount = hiddenAsleepPills.reduce((sum, p) => sum + p.openCount, 0);
   const hiddenAsleepWaitingRows = waitingInChat.filter((r) => hiddenAsleepIds.has(r.teamId.toLowerCase()));
   const hiddenAsleepStoppedRows = stoppedAgents.filter((r) => hiddenAsleepIds.has(r.teamId.toLowerCase()));
+  const hiddenAsleepHeldRows = dedupedHeldWork.filter((h) => h.projectId && hiddenAsleepIds.has(h.projectId.toLowerCase()));
   const hiddenAsleepWaitingCount = hiddenAsleepWaitingRows.length;
   const hiddenAsleepStoppedCount = hiddenAsleepStoppedRows.length;
-  const hasHiddenAsleep = hiddenAsleepCount > 0 || hiddenAsleepWaitingCount > 0 || hiddenAsleepStoppedCount > 0;
+  const hiddenAsleepHeldCount = hiddenAsleepHeldRows.length;
+  const hasHiddenAsleep = hiddenAsleepCount > 0 || hiddenAsleepWaitingCount > 0 || hiddenAsleepStoppedCount > 0 || hiddenAsleepHeldCount > 0;
   const hiddenAsleepParts: string[] = [];
   if (hiddenAsleepCount > 0) hiddenAsleepParts.push(`${hiddenAsleepCount} ${hiddenAsleepCount === 1 ? "ask" : "asks"}`);
   if (hiddenAsleepWaitingCount > 0) hiddenAsleepParts.push(`${hiddenAsleepWaitingCount} ${hiddenAsleepWaitingCount === 1 ? "waiting worker" : "waiting workers"}`);
   if (hiddenAsleepStoppedCount > 0) hiddenAsleepParts.push(`${hiddenAsleepStoppedCount} ${hiddenAsleepStoppedCount === 1 ? "stopped worker" : "stopped workers"}`);
+  if (hiddenAsleepHeldCount > 0) hiddenAsleepParts.push(`${hiddenAsleepHeldCount} ${hiddenAsleepHeldCount === 1 ? "held item" : "held items"}`);
   const hiddenAsleepSummary = hiddenAsleepParts.length <= 1
     ? (hiddenAsleepParts[0] ?? "")
     : hiddenAsleepParts.length === 2
@@ -3098,6 +3148,7 @@ export function BoringDecisionDesk({
     decideCounts.asleepOldestTs,
     ...hiddenAsleepWaitingRows.map((r) => (Number.isFinite(r.since) && r.since > 0 ? r.since : null)),
     ...hiddenAsleepStoppedRows.map((r) => (Number.isFinite(r.since) && r.since > 0 ? r.since : null)),
+    ...hiddenAsleepHeldRows.map((r) => (r.since && Number.isFinite(r.since) && r.since > 0 ? r.since : null)),
   ].reduce<number | null>((min, ts) => (ts === null ? min : min === null ? ts : Math.min(min, ts)), null);
   const anyAsleepShown = shownAsleepPills.length > 0;
 
@@ -3106,6 +3157,7 @@ export function BoringDecisionDesk({
     const key = revealSquad;
     const keyLower = key.toLowerCase();
     const firstWaiting = waitingInChat.find((r) => r.teamId.toLowerCase() === keyLower);
+    const firstHeld = dedupedHeldWork.find((h) => h.projectId?.toLowerCase() === keyLower);
     const target =
       document.querySelector<HTMLElement>(`[data-testid="boring-decision-squad-${CSS.escape(key)}"]`)
       ?? document.querySelector<HTMLElement>(`[data-testid="boring-decision-deferred-squad-${CSS.escape(key)}"]`)
@@ -3113,6 +3165,8 @@ export function BoringDecisionDesk({
       ?? document.querySelector<HTMLElement>(`[data-squad="${CSS.escape(key)}"]`)
       ?? (firstWaiting ? document.querySelector<HTMLElement>(`[data-testid="decide-waiting-in-chat-${CSS.escape(firstWaiting.item.id)}"]`) : null)
       ?? (firstWaiting ? document.querySelector<HTMLElement>(`[data-testid="decide-waiting-in-chat"]`) : null)
+      ?? (firstHeld ? document.querySelector<HTMLElement>(`[data-testid="decide-held-${CSS.escape(firstHeld.id)}"]`) : null)
+      ?? (firstHeld ? document.querySelector<HTMLElement>(`[data-testid="decide-held-work"]`) : null)
       ?? (stoppedAgents.some((r) => r.teamId.toLowerCase() === keyLower) ? document.querySelector<HTMLElement>(`[data-testid="decide-stopped-agents"]`) : null);
     if (!target) return;
     target.scrollIntoView?.({ block: "center", behavior: "auto" });
@@ -3120,7 +3174,7 @@ export function BoringDecisionDesk({
     setRevealSquad(null);
     if (flashSquadTimerRef.current) clearTimeout(flashSquadTimerRef.current);
     flashSquadTimerRef.current = setTimeout(() => setFlashSquadId(null), 1500);
-  }, [revealSquad, visibleIds, store.items, waitingInChat, stoppedAgents]);
+  }, [revealSquad, visibleIds, store.items, waitingInChat, dedupedHeldWork, stoppedAgents]);
 
   const renderSquadFeed = (groups: ReturnType<typeof groupFeedBySquad>, testId = "boring-decision-squad") => groups.map((grp) => {
     const squadKey = grp.squad.toLowerCase();
@@ -3621,13 +3675,20 @@ export function BoringDecisionDesk({
                   ? `${waitingProposals} ${waitingProposals === 1 ? "proposal is" : "proposals are"} waiting below.`
                   : `${hiddenProposals} ${hiddenProposals === 1 ? "proposal is" : "proposals are"} waiting in projects hidden by the filter.`}
               </span>
-            ) : blockedWork.length > 0 || blockedWorkUnknown ? (
-              <span data-testid="boring-decision-empty-blocked">
-                {blockedWorkUnknown
-                  ? blockedWork.length > 0
-                    ? `No open decisions · Blocked work unknown (last known ${blockedWork.length}).`
-                    : "No open decisions · Blocked work status unknown."
-                  : `No open decisions${visibleWaitingInChat.length > 0 ? ` · ${visibleWaitingInChat.length} waiting in chat` : ""} · ${blockedWork.length} blocked ${blockedWork.length === 1 ? "item" : "items"} below.`}
+            ) : blockedWork.length > 0 || blockedWorkUnknown || visibleHeldWork.length > 0 || heldWorkUnknown ? (
+              <span data-testid={blockedWork.length > 0 || blockedWorkUnknown ? "boring-decision-empty-blocked" : "boring-decision-empty-held"}>
+                {blockedWorkUnknown && blockedWork.length === 0 && visibleHeldWork.length === 0 && !heldWorkUnknown
+                  ? "No open decisions · Blocked work status unknown."
+                  : [
+                    "No open decisions",
+                    visibleWaitingInChat.length > 0 ? `${visibleWaitingInChat.length} waiting in chat` : "",
+                    heldWorkUnknown
+                      ? visibleHeldWork.length > 0 ? `On hold unknown (last known ${visibleHeldWork.length})` : "On hold status unknown"
+                      : visibleHeldWork.length > 0 ? `${visibleHeldWork.length} on hold` : "",
+                    blockedWorkUnknown
+                      ? blockedWork.length > 0 ? `Blocked work unknown (last known ${blockedWork.length})` : "Blocked work status unknown"
+                      : blockedWork.length > 0 ? `${blockedWork.length} blocked ${blockedWork.length === 1 ? "item" : "items"}` : "",
+                  ].filter(Boolean).join(" · ") + " below."}
               </span>
             ) : visibleWaitingInChat.length > 0 ? (
               <span data-testid="boring-decision-empty-waiting">
@@ -3815,6 +3876,65 @@ export function BoringDecisionDesk({
             >
               {waitingAllOpen ? "Show fewer" : `Show ${visibleWaitingInChat.length - WAITING_IN_CHAT_VISIBLE} more`}
             </button>
+          )}
+        </section>
+      )}
+
+      {/* Held scheduler work waiting for the owner to resume; outside Decide total and project pills. */}
+      {!moreOnly && isOneDecide && (visibleHeldWork.length > 0 || heldWorkUnknown) && (
+        <section className="boring-decision-offscreen" data-testid="decide-held-work" aria-label="On hold">
+          <div className="boring-decision-section-head">
+            <h2 className="boring-decision-section-title">On hold</h2>
+            <span className="boring-decision-section-meta" data-testid="decide-held-work-count">
+              {heldWorkUnknown ? (visibleHeldWork.length ? `last known ${visibleHeldWork.length}` : "— unknown") : visibleHeldWork.length}
+            </span>
+          </div>
+          <p className="boring-decision-section-meta" data-testid="decide-held-work-note">
+            {renderHeldResume
+              ? "Not counted above · resume to let this work run again."
+              : "Not counted above · open the lane to resume this work."}
+          </p>
+          {visibleHeldWork.length > 0 ? (
+            <>
+              <div className="boring-decision-offscreen-list">
+                {(heldAllOpen ? visibleHeldWork : visibleHeldWork.slice(0, HELD_WORK_VISIBLE)).map((need) => (
+                  <div key={need.id} id={`${DECISION_CARD_ID_PREFIX}${need.id}`} tabIndex={-1}
+                    className={`boring-decision-offscreen-row is-neutral${targetedAskId === need.id ? " is-flash" : ""}`}
+                    data-ask-id={need.id} data-need-id={need.id} data-targeted={targetedAskId === need.id || undefined}
+                    data-testid={`decide-held-${need.id}`} data-row-type="held">
+                    <div className="boring-decision-offscreen-main">
+                      <div className="boring-decision-card-meta">
+                        <span className="boring-decision-offscreen-squad">{need.projectName || "On hold"}</span>
+                        <span className="boring-decision-lane-pill">{need.laneName}</span>
+                        {need.since && <span className="boring-decision-age">{formatAge(need.since, now)}</span>}
+                      </div>
+                      <div className="boring-decision-ask">{need.title}</div>
+                      {need.reason && <div className="boring-decision-decides">{need.reason}</div>}
+                    </div>
+                    <div className="boring-decision-offscreen-actions">
+                      {renderHeldResume && need.workId ? renderHeldResume(need) : (
+                        <button type="button" className="boring-decision-choice" onClick={() => onOpenLane?.(need.laneId, need.projectId)}>Open lane</button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {visibleHeldWork.length > HELD_WORK_VISIBLE && (
+                <button
+                  type="button"
+                  className="boring-idle-toggle"
+                  data-testid="decide-held-work-more"
+                  aria-expanded={heldAllOpen}
+                  onClick={() => setHeldAllOpen((v) => !v)}
+                >
+                  {heldAllOpen ? "Show fewer" : `Show ${visibleHeldWork.length - HELD_WORK_VISIBLE} more`}
+                </button>
+              )}
+            </>
+          ) : (
+            <div className="boring-decision-empty" data-testid="decide-held-work-unknown">
+              Status unknown: cannot tell what work is on hold.
+            </div>
           )}
         </section>
       )}
