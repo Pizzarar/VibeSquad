@@ -76,7 +76,7 @@ export function writePlain(on: boolean) {
 type Amounts = { units?: number; tokens?: number; usd?: number; minutes?: number };
 type Limit = { maxUsd?: number; maxTokens?: number } | null;
 /** `ts` is written by the server on each dispatch attempt (server/studio-scheduler.mjs): when it was dispatched, not when work began. */
-export type DispatchAttempt = { profile?: string; agentId?: string; outcome?: string; ts?: string };
+export type DispatchAttempt = { profile?: string; agentId?: string; outcome?: string; ts?: string; family?: string | null };
 type AgentSpend = { agent: string; usd: number };
 
 export type SchedulerWork = {
@@ -84,7 +84,7 @@ export type SchedulerWork = {
   waveNumber?: number; dispatch?: { attempts?: DispatchAttempt[]; status?: string; reason?: string | null };
   /** Written by retireWork (server/studio-scheduler.mjs): the wave loop's outcome and its reason code (idea-3420). */
   retired?: { outcome?: string; reason?: string | null; ts?: string } | null;
-  writerProvenance?: { sha?: string }[];
+  writerProvenance?: { sha?: string; family?: string | null }[];
   promiseRef?: string | null; nextAction?: string | null; spend?: Amounts; spendingLimit?: Limit;
   /** Free text, often empty. Set when work is blocked. */
   blockReason?: string | null; updatedAt?: string; publish?: { finishedAt?: string } | null;
@@ -101,6 +101,8 @@ export type SchedulerProject = {
 export type SchedulerPromise = {
   project: string; lane: string; proposalId: string; title?: string; revision?: number; authorizedAt?: string;
   kind?: string; spendingLimit?: Limit; deadlineAt?: string | null; state?: string; workIds?: string[];
+  /** idea-3479: a lead's landing stamp on this revision ("landed" | "part-landed"), with its merge commit. */
+  landing?: string; landedSha?: string; landedAt?: string;
 };
 /** Optional read model: next open units per lane, keyed "<project>/<lane>" (docs/lanes/<lane>/TASKS.json), capped server-side. */
 export type SchedulerLaneNextUnit = { id: string; goal: string; status: string };
@@ -138,6 +140,9 @@ function parsePromises(raw: unknown): SchedulerPromise[] | undefined {
       ...(p.deadlineAt === null || typeof p.deadlineAt === "string" ? { deadlineAt: p.deadlineAt as string | null } : {}),
       ...(str(p.state) ? { state: str(p.state) } : {}),
       ...(Array.isArray(p.workIds) ? { workIds: p.workIds.filter((id): id is string => typeof id === "string") } : {}),
+      ...(str(p.landing) ? { landing: str(p.landing) } : {}),
+      ...(str(p.landedSha) ? { landedSha: str(p.landedSha) } : {}),
+      ...(str(p.landedAt) ? { landedAt: str(p.landedAt) } : {}),
     });
   }
   return out;
@@ -436,6 +441,8 @@ export function cockpitTrack(status: SchedulerStatus | null, projectId: string |
   for (const entry of status?.promises ?? []) {
     if (projectId && !same(entry.project, projectId)) continue;
     const ref = `proposal:${entry.proposalId}`;
+    // idea-3479: a landed Promise is done, never next. A part-landed one stays, marked.
+    if (entry.state === "landed") continue;
     if (Array.isArray(entry.workIds)) {
       // The server scopes workIds to this revision: an empty list means no work started on it, whatever older rows say.
       if (entry.workIds.some(id => live.some(w => w.workId === id))) continue;
@@ -450,8 +457,9 @@ export function cockpitTrack(status: SchedulerStatus | null, projectId: string |
       kind: entry.kind, promiseRef: ref, nextAction: entry.title?.trim() || entry.proposalId,
       spendingLimit: entry.spendingLimit ?? null,
     };
-    slots.push({ key: `work:${work.workId}`, state: "queued", label: "Authorized", title: work.nextAction!, work,
-      segments: [{ label: "Authorized", tone: "wait" }], now: [], commits: null });
+    const label = entry.state === "part-landed" ? "Part landed" : "Authorized";
+    slots.push({ key: `work:${work.workId}`, state: "queued", label, title: work.nextAction!, work,
+      segments: [{ label, tone: "wait" }], now: [], commits: null });
   }
   for (const row of proposals) {
     if (projectId && !same(row.teamId, projectId)) continue;

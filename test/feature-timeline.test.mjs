@@ -1,7 +1,10 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildFeatureTimeline, comingStateLabel, featureName, managedWorktree, DONE_WINDOW, NO_REASON } from "../src/featureTimelineLogic.ts";
+import { buildFeatureTimeline, comingStateLabel, featureName, managedWorktree, profileRoleKey, workerWrites, DONE_WINDOW, NO_REASON } from "../src/featureTimelineLogic.ts";
+import { ROLE_TABLE } from "../server/role-route.mjs";
+import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "../server/profiles.mjs";
+import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
 
 const P = "site";
 const NOW = 2_000_000_000_000;
@@ -417,6 +420,83 @@ test("M3: a reviewer joins the work row of a writer in its worktree; writers on 
   ] }]);
   const wk3 = w("w1", "a", "active", { nextAction: "Build the foo thing", dispatch: { attempts: [{ agentId: "wr1" }, { agentId: "wr3" }] } });
   assert.deepEqual(run(status({ work: [wk3] }), [v3]).shown.map(r => [r.key, r.agentIds.sort()]), [["work:w1", ["rv1", "wr1", "wr3"]]]);
+});
+
+test("Desk188 low: a reviewer stays on the worktree row when another writer in that worktree names no row", () => {
+  const wk = w("w1", "a", "active", { nextAction: "Build the foo thing", dispatch: { attempts: [{ agentId: "wr1" }] } });
+  const v = view([{ lane: L("a"), members: [
+    member(agent("wr1", { cwd: WT("shared") })), member(agent("wr9", { cwd: WT("shared") })),
+    member(agent("rv1", { cwd: WT("shared") }), { agentType: "review" }),
+  ] }]);
+  const t = run(status({ work: [wk] }), [v]);
+  assert.deepEqual(t.shown.map(r => [r.key, r.agentIds.sort()]).sort(), [["work:w1", ["wr1"]], ["wt:site/shared", ["rv1", "wr9"]]]);
+});
+
+test("Desk189 item 6: an Implement writer whose job reads like a review ('gate ...') keeps its labels.feature over the worktree name", () => {
+  // Live rn-14469eaf913f: profile Implement, job "gate answer store", feature "Decide inline", cwd desk-answer-store; classifyAgent guessed "review".
+  const v = view([{ lane: L("desk-redesign"), members: [
+    member(agent("w1", { cwd: WT("desk-answer-store"), labels: { profile: "Implement", job: "gate answer store", feature: "Decide inline" } }), { agentType: "review" }),
+  ] }]);
+  const r = run(status(), [v]).shown[0];
+  assert.deepEqual([r.key, r.name], ["feat:decide inline", "Decide inline"]);
+  // A real Review profile still never names the row while a worktree can.
+  const v2 = view([{ lane: L("desk-redesign"), members: [
+    member(agent("r1", { cwd: WT("desk-answer-store"), labels: { profile: "Review", feature: "Decide inline" } }), { agentType: "implement" }),
+  ] }]);
+  assert.equal(run(status(), [v2]).shown[0].name, "Answer store");
+});
+
+// Desk196 H1: every shipped role, profile and alias name, with whether a worker under it writes the feature. A new shipped name that is
+// not listed here fails, so it gets a deliberate answer instead of slipping in as a writer.
+const WRITES_BY_ROLE = { lead: false, brainstorm: false, planner: true, implement: true, "work-order": true, review: false, "ux-review": false, "pre-check": false, "art-director": false, "art-painter": true };
+const SHIPPED_PROFILE_ROLE = {
+  lead: "lead", brainstorm: "brainstorm", planner: "planner", implement: "implement", "work-order": "work-order", review: "review",
+  "ux-review": "ux-review", "pre-check": "pre-check", "art-director": "art-director", "art-painter": "art-painter",
+  Lead: "lead", Brainstorm: "brainstorm", Planner: "planner", Implement: "implement", "Work Order": "work-order", Review: "review",
+  "UX Review": "ux-review", "Pre-check": "pre-check", "Art Director": "art-director", "Art Painter": "art-painter",
+  "Lead - Claude": "lead", "Lead - Sonnet": "lead", "Lead - Gemini": "lead", "Lead - Opus": "lead", "Lead - Codex": "lead", "Lead - OpenCode": "lead", "Builder - Gemini": "lead",
+  "Brainstorm - Claude": "brainstorm", "Brainstorm - Sonnet": "brainstorm", "Brainstorm - Gemini": "brainstorm", "Brainstorm - Opus": "brainstorm",
+  "Brainstorm - Codex": "brainstorm", "Brainstorm - OpenCode": "brainstorm", Buddy: "brainstorm", RiffBot: "brainstorm",
+  "Implement - Sonnet": "implement", "Implement - Opus": "implement", "Implement - Gemini": "implement", "Implement - Gemini (trial)": "implement",
+  "Senior Reasoning - DSP": "implement", Worker: "implement",
+  "Spec - Opus": "planner", "Planner - Sonnet": "planner",
+  "Work Order - DSP": "work-order", "Mechanical - DSF": "work-order", Coder: "work-order",
+  "Review - Gemini": "review", "Review - Sonnet": "review", "Reviewer - Gemini": "review", Reviewer: "review",
+  "UX Reviewer - Opus": "ux-review",
+  "Pre-check - Flash": "pre-check", "Check - Haiku": "pre-check", "Audit - DSF": "pre-check", "Scout - Flash": "pre-check", Fast: "pre-check",
+  "Art Director - Gemini": "art-director", "Art - Gemini": "art-director", "Art Painter - Opus": "art-painter", "Art - Opus": "art-painter",
+};
+
+test("Desk196 H1: every shipped profile name resolves to its role; only Implement, Work Order, Art Painter and Planner write", () => {
+  const shipped = new Set([
+    ...Object.keys(ROLE_TABLE), ...Object.values(ROLE_TABLE).map(r => r.name), ...Object.keys(LEGACY_PROFILE_ROLES),
+    ...Object.keys(LEGACY_PROFILE_ALIASES), ...DEFAULT_PACK_PROFILES.map(p => p.name), ...COORDINATOR_PROFILES.map(p => p.name),
+  ]);
+  assert.deepEqual(Object.keys(WRITES_BY_ROLE).sort(), Object.keys(ROLE_TABLE).sort(), "a new shipped role needs a writes answer");
+  for (const name of shipped) {
+    assert.ok(Object.hasOwn(SHIPPED_PROFILE_ROLE, name), `new shipped profile name ${JSON.stringify(name)}: add it to SHIPPED_PROFILE_ROLE`);
+    assert.equal(profileRoleKey(name), SHIPPED_PROFILE_ROLE[name], name);
+    // The profile decides over any word guess.
+    for (const guess of ["implement", "review", "unknown"]) assert.equal(workerWrites(name, guess), WRITES_BY_ROLE[SHIPPED_PROFILE_ROLE[name]], `${name} / ${guess}`);
+  }
+  // A custom profile no role claims, or none: the word guess decides; review and audit never write.
+  for (const name of ["Security Review", "My Helper", ""]) assert.equal(profileRoleKey(name), null, name);
+  assert.deepEqual(["implement", "mechanical", "spec", "art", "unknown", "review", "audit"].map(g => workerWrites("Security Review", g)), [true, true, true, true, true, false, false]);
+});
+
+test("Desk196 H1: a UX Review never names the row; a Pre-check with no feature never splits a Review off its writer's row", () => {
+  const v = view([{ lane: L("desk-redesign"), members: [
+    member(agent("ux1", { cwd: WT("desk-answer-store"), labels: { profile: "UX Review", feature: "Review findings" } }), { agentType: "implement" }),
+  ] }]);
+  assert.equal(run(status(), [v]).shown[0].name, "Answer store");
+  const wk = w("w1", "a", "active", { nextAction: "Do it", dispatch: { attempts: [{ agentId: "wr1", outcome: "written" }] } });
+  const v2 = view([{ lane: L("a"), members: [
+    member(agent("wr1", { cwd: WT("shared") })),
+    member(agent("pc1", { cwd: WT("shared"), labels: { profile: "Pre-check" } }), { agentType: "implement" }),
+    member(agent("rv1", { cwd: WT("shared"), labels: { profile: "Review" } }), { agentType: "review" }),
+  ] }]);
+  const t = run(status({ work: [wk] }), [v2]);
+  assert.deepEqual(t.shown.map(r => [r.key, r.agentIds.sort()]), [["work:w1", ["pc1", "rv1", "wr1"]]]);
 });
 
 test("M4: stopped work with nothing to answer never needs you (features)", () => {

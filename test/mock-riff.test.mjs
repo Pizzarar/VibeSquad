@@ -235,3 +235,14 @@ test("HTTP: owner request closed mid-riff answers 499, saves nothing, cancels + 
   // lock released: the next riff on the same artifact runs
   assert.equal((await post(owner, `/${id}/riff`, { project: "game", instruction: "again" })).status, 201);
 });
+
+test("L2: riff built on an import version stores createdBy seat (never owner) and never becomes trusted silently", async () => {
+  const v1 = await createMockHandler("demo", { html: doc("from-claude"), createdBy: "owner" }, opts);
+  assert.equal(v1.status, 201);
+  assert.equal(v1.body.createdBy, "import");
+  const v2 = await riffHandler("demo", v1.body.artifactId, { instruction: "make header larger" }, { ...opts, dispatch: async () => fence("riffed") });
+  assert.equal(v2.status, 201);
+  assert.equal(v2.body.version, 2);
+  assert.equal(v2.body.createdBy, "seat");
+  assert.deepEqual(listMockVersions("demo", v1.body.artifactId, opts).map(v => v.createdBy), ["import", "seat"]);
+});

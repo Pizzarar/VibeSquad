@@ -1,0 +1,187 @@
+{
+  "version": 1,
+  "native": 20,
+  "scales": [
+    1,
+    2
+  ],
+  "palettes": {
+    "dark": "art/palette/pc98-dark.gpl",
+    "light": "art/palette/pc98-light.gpl"
+  },
+  "build": "art/ui/shell-v2/mascots/render.py export (or build.lua in Aseprite), then node art/ui/shell-v2/mascots/manifest.mjs",
+  "placement": "Layer overlays over the role in the same 20x20 box. anchor \"box\": no shift. anchor \"forehead\": shift by the role's forehead [dx, dy] in native px (x2 at @2x).",
+  "roles": [
+    {
+      "id": "coordinator",
+      "label": "Coordinator",
+      "bust": "riffbot",
+      "forehead": [
+        0,
+        1
+      ],
+      "dark": {
+        "file": "mascot-coordinator-dark.png",
+        "file2x": "mascot-coordinator-dark@2x.png"
+      },
+      "light": {
+        "file": "mascot-coordinator-light.png",
+        "file2x": "mascot-coordinator-light@2x.png"
+      }
+    },
+    {
+      "id": "implementer",
+      "label": "Implementer",
+      "bust": "worker",
+      "forehead": [
+        -3,
+        0
+      ],
+      "dark": {
+        "file": "mascot-implementer-dark.png",
+        "file2x": "mascot-implementer-dark@2x.png"
+      },
+      "light": {
+        "file": "mascot-implementer-light.png",
+        "file2x": "mascot-implementer-light@2x.png"
+      }
+    },
+    {
+      "id": "ui-designer",
+      "label": "UI Designer",
+      "bust": "buddy",
+      "forehead": [
+        -1,
+        2
+      ],
+      "dark": {
+        "file": "mascot-ui-designer-dark.png",
+        "file2x": "mascot-ui-designer-dark@2x.png"
+      },
+      "light": {
+        "file": "mascot-ui-designer-light.png",
+        "file2x": "mascot-ui-designer-light@2x.png"
+      }
+    },
+    {
+      "id": "art-spatial",
+      "label": "Art/Spatial",
+      "bust": "lead",
+      "forehead": [
+        -2,
+        0
+      ],
+      "dark": {
+        "file": "mascot-art-spatial-dark.png",
+        "file2x": "mascot-art-spatial-dark@2x.png"
+      },
+      "light": {
+        "file": "mascot-art-spatial-light.png",
+        "file2x": "mascot-art-spatial-light@2x.png"
+      }
+    },
+    {
+      "id": "reviewer",
+      "label": "Reviewer",
+      "bust": "bugs",
+      "forehead": [
+        0,
+        2
+      ],
+      "dark": {
+        "file": "mascot-reviewer-dark.png",
+        "file2x": "mascot-reviewer-dark@2x.png"
+      },
+      "light": {
+        "file": "mascot-reviewer-light.png",
+        "file2x": "mascot-reviewer-light@2x.png"
+      }
+    },
+    {
+      "id": "side-chores",
+      "label": "Side Chores",
+      "bust": "mech",
+      "forehead": [
+        2,
+        0
+      ],
+      "dark": {
+        "file": "mascot-side-chores-dark.png",
+        "file2x": "mascot-side-chores-dark@2x.png"
+      },
+      "light": {
+        "file": "mascot-side-chores-light.png",
+        "file2x": "mascot-side-chores-light@2x.png"
+      }
+    }
+  ],
+  "overlays": [
+    {
+      "id": "blocked",
+      "motif": "hourglass-melt",
+      "anchor": "box",
+      "frames": 1,
+      "dark": {
+        "file": "mascot-overlay-blocked-dark.png",
+        "file2x": "mascot-overlay-blocked-dark@2x.png"
+      },
+      "light": {
+        "file": "mascot-overlay-blocked-light.png",
+        "file2x": "mascot-overlay-blocked-light@2x.png"
+      }
+    },
+    {
+      "id": "stuck",
+      "motif": "crt-static",
+      "anchor": "box",
+      "frames": 2,
+      "fps": 1,
+      "dark": {
+        "file": "mascot-overlay-stuck-dark.png",
+        "file2x": "mascot-overlay-stuck-dark@2x.png"
+      },
+      "light": {
+        "file": "mascot-overlay-stuck-light.png",
+        "file2x": "mascot-overlay-stuck-light@2x.png"
+      },
+      "anim": {
+        "dark": {
+          "file": "mascot-overlay-stuck-anim-dark.png",
+          "file2x": "mascot-overlay-stuck-anim-dark@2x.png"
+        },
+        "light": {
+          "file": "mascot-overlay-stuck-anim-light.png",
+          "file2x": "mascot-overlay-stuck-anim-light@2x.png"
+        }
+      }
+    },
+    {
+      "id": "reviewing",
+      "motif": "third-eye",
+      "anchor": "forehead",
+      "frames": 1,
+      "dark": {
+        "file": "mascot-overlay-reviewing-dark.png",
+        "file2x": "mascot-overlay-reviewing-dark@2x.png"
+      },
+      "light": {
+        "file": "mascot-overlay-reviewing-light.png",
+        "file2x": "mascot-overlay-reviewing-light@2x.png"
+      }
+    },
+    {
+      "id": "idle",
+      "motif": "zzz",
+      "anchor": "box",
+      "frames": 1,
+      "dark": {
+        "file": "mascot-overlay-idle-dark.png",
+        "file2x": "mascot-overlay-idle-dark@2x.png"
+      },
+      "light": {
+        "file": "mascot-overlay-idle-light.png",
+        "file2x": "mascot-overlay-idle-light@2x.png"
+      }
+    }
+  ]
+}

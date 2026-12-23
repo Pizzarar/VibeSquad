@@ -26,19 +26,19 @@ const WORK = [
 const LANE_NEXT = { "vibesquad/desk": [{ id: "unit-a", goal: "Coming tile list", status: "todo" }, { id: "unit-b", goal: "Ideas footer polish", state: "ready" }] };
 const PROPOSALS = [{ id: "prop-1", teamId: "vibesquad", title: "Lane-free detail pane", status: "pending", createdAt: new Date(NOW - 3600_000).toISOString() }];
 
-async function visit(t, { link = "connected", sched = "up", width = 1440, height = 900, theme = "light", init = "", shot = "", coming = true, promises = [], work = [], find = [], agents = [] }, body) {
+async function visit(t, { link = "connected", sched = "up", width = 1440, height = 900, theme = "light", init = "", shot = "", coming = true, promises = [], work = [], find = [], agents = [], extraTeams = [] }, body) {
   const events = link === "none" ? [] : [{ kind: link }];
-  const status = { projects: { vibesquad: { waveNumber: 1 } }, work: [...WORK, ...work], laneNext: coming ? LANE_NEXT : {}, promises };
+  const status = { projects: { vibesquad: { waveNumber: 1 }, ...Object.fromEntries(extraTeams.map(x => [x.id, { waveNumber: 1 }])) }, work: [...WORK, ...work], laneNext: coming ? LANE_NEXT : {}, promises };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: theme },
       initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");${init}
-        window.EventSource = class { constructor(){ window.__fxEs = this; setTimeout(()=>{this.onopen&&this.onopen(); ${JSON.stringify(events)}.forEach(e => this.onmessage({data:JSON.stringify(e)})); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify([...AGENTS, ...agents])}})});},0);} close(){} };`,
+        window.EventSource = class { constructor(){ window.__fxEs = this; setTimeout(()=>{this.onopen&&this.onopen(); ${JSON.stringify(events)}.forEach(e => this.onmessage({data:JSON.stringify(e)})); this.onmessage({data:JSON.stringify({kind:"roster",agents:JSON.parse(sessionStorage.getItem("__fxRoster") || "null") || ${JSON.stringify([...AGENTS, ...agents])}})});},0);} close(){} };`,
       routeHandlers: [
-        ["**/api/teams", r => r.fulfill({ json: { teams, folders: [] } })],
+        ["**/api/teams", r => r.fulfill({ json: { teams: [...teams, ...extraTeams], folders: [] } })],
         [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
         ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
-        ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+        ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad", ...extraTeams.map(x => x.id)] } })],
         ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
         ["**/__vibesquad/scheduler/status", r => sched === "down" ? r.fulfill({ status: 500, json: { error: "x" } }) : r.fulfill({ json: status })],
         [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
@@ -55,7 +55,7 @@ async function visit(t, { link = "connected", sched = "up", width = 1440, height
     });
     await page.getByTestId("feature-timeline").waitFor();
     await page.waitForTimeout(2000);
-    await body(page);
+    await body(page, baseUrl);
     if (shot) await page.screenshot({ path: shot });
   });
 }
@@ -403,5 +403,111 @@ test("Major 2: errored rows with the same reason fold into one row with a count;
     for (let i = 0; i < 2; i++) { await group.locator(".fx-row").first().getByTestId("fx-dismiss").click(); await page.waitForTimeout(300); }
     assert.equal(await fx.getByTestId("fx-error-group").count(), 0);
     assert.equal(await fx.locator(".fx-list > .fx-row", { hasText: "Silent" }).count(), 1);
+  });
+});
+
+test("Desk189 minor 3: with no stored baseline the first render seeds it, so a later arrival reads as new and the first ones do not", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { agents: SILENT }, async page => {
+    const group = page.getByTestId("fx-error-group");
+    assert.equal(await group.count(), 1);
+    assert.equal(await group.getByTestId("fx-error-group-new").count(), 0, "the errors already there are not new");
+    await page.evaluate(agents => window.__fxEs.onmessage({ data: JSON.stringify({ kind: "roster", agents }) }), [...AGENTS, ...SILENT, silentErr("rn-s4", "Silent four")]);
+    await page.waitForTimeout(500);
+    assert.equal((await group.getByTestId("fx-error-group-new").innerText()).trim(), "1 new", "never opened, still counted");
+  });
+});
+
+test("Desk189 major: the Now view names what is coming above the fold and opens the Coming list", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { agents: SILENT }, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    const line = fx.getByTestId("fx-coming-line");
+    assert.match(await line.innerText(), /^Coming: Coming tile list · Ideas footer polish/);
+    assert.doesNotMatch(await line.innerText(), /next|\+0 more/i);
+    const box = await line.boundingBox();
+    assert.ok(box && box.y + box.height <= 900, `visible without scrolling: ${JSON.stringify(box)}`);
+    assert.match(await fx.getByTestId("fx-shown-head").innerText(), /running/i);
+    await line.click();
+    assert.equal(await fx.getByTestId("fx-tile-coming").getAttribute("aria-pressed"), "true");
+  });
+});
+
+// Desk196 M2: the "N new" baseline is per project, and an error that arrives while the page is live is new, even the one that forms the group.
+const OTHER = [{ id: "other", name: "Other Project", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "fix", name: "Fixes" }] }];
+const otherErr = (id, feature) => ({ ...base, id, title: `Fix · ${feature}`, status: "error", labels: { team: "other", lane: "fix", role: "worker", feature } });
+const newBadge = async page => { const g = page.getByTestId("fx-error-group"); return await g.count() ? (await g.getByTestId("fx-error-group-new").count() ? (await g.getByTestId("fx-error-group-new").innerText()).trim() : "none") : "no group"; };
+const pushRoster = (page, agents) => page.evaluate(agents => { sessionStorage.setItem("__fxRoster", JSON.stringify(agents)); window.__fxEs.onmessage({ data: JSON.stringify({ kind: "roster", agents }) }); }, agents);
+
+test("Desk196 M2: a second same-reason error arriving live forms the group as '1 new'; a reload keeps it new until opened", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { agents: [SILENT[0]] }, async page => {
+    assert.equal(await newBadge(page), "no group", "one errored row is a plain row");
+    await pushRoster(page, [...AGENTS, SILENT[0], SILENT[1]]);
+    await page.waitForTimeout(500);
+    assert.equal(await newBadge(page), "1 new", "the arrival that formed the group is new; the one already there is not");
+    await page.reload();
+    await page.getByTestId("feature-timeline").waitFor();
+    await page.waitForTimeout(2000);
+    assert.equal(await newBadge(page), "1 new", "after a reload: still new, the owner never opened it");
+    await page.getByTestId("fx-error-group").locator(".fx-eg-head").click();
+    await page.getByTestId("fx-error-group").locator(".fx-eg-head").click();
+    assert.equal(await newBadge(page), "none", "looked at");
+  });
+});
+
+test("Desk196 M2: another project's group with the same reason never reads as new from this one's baseline, and leaves it alone", { skip, timeout: 90_000 }, async t => {
+  const roster = [...AGENTS, ...SILENT, otherErr("rn-o1", "Other one"), otherErr("rn-o2", "Other two")];
+  await visit(t, { agents: SILENT, extraTeams: OTHER }, async page => {
+    assert.equal(await newBadge(page), "none", "project A: the errors already there are not new");
+    // The live roster carries both projects' agents (one stream for the window).
+    await pushRoster(page, roster);
+    await page.waitForTimeout(500);
+    // In-app switch on the project rail: the Timeline station stays mounted, only its project changes.
+    await page.getByRole("button", { name: /^Other Project,/ }).click();
+    await page.waitForTimeout(1500);
+    assert.match(page.url(), /team=other/);
+    assert.match(await page.getByTestId("fx-error-group").innerText(), /2 stopped with an error/);
+    assert.equal(await newBadge(page), "none", "project B: its own errors, there at its first live render, are not new");
+    await page.getByRole("button", { name: /^Project,/ }).click();
+    await page.waitForTimeout(1500);
+    assert.match(page.url(), /team=vibesquad/);
+    assert.equal(await newBadge(page), "none", "back on A: its baseline was not overwritten by B");
+    await pushRoster(page, [...roster, silentErr("rn-s4", "Silent four")]);
+    await page.waitForTimeout(500);
+    assert.equal(await newBadge(page), "1 new");
+  });
+});
+
+test("Desk197 major 2: Enter on the Coming line opens the Coming list and moves focus to it, never <body>", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { agents: SILENT }, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    await fx.getByTestId("fx-coming-line").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(200);
+    assert.equal(await fx.getByTestId("fx-tile-coming").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "fx-list", "focus is on the opened list");
+    await page.keyboard.press("Tab");
+    assert.ok(await page.evaluate(() => document.activeElement !== document.body), "the next Tab continues from the list, not the top of the window");
+  });
+});
+
+// Desk197 minor 1: a tile's label is never sliced by the tile: not "Done / not tracked" in a narrow panel, not "Features need you" at 1440 unknown.
+const clippedTiles = page => page.locator(".fx-tile").evaluateAll(tiles => tiles.flatMap(tile => {
+  const t = tile.getBoundingClientRect();
+  return [...tile.querySelectorAll("span, b")].filter(el => {
+    const r = el.getBoundingClientRect();
+    return r.top < t.top - 0.5 || r.bottom > t.bottom + 0.5 || r.left < t.left - 0.5 || r.right > t.right + 0.5 || el.scrollWidth > el.clientWidth + 1;
+  }).map(el => `${tile.dataset.list}: ${el.textContent}`);
+}));
+test("Desk197 minor 1: tile labels fit their tiles at 390 and 320 px panels and at 1440 with status unknown", { skip, timeout: 120_000 }, async t => {
+  for (const width of [390, 320]) {
+    await visit(t, { width: 800, height: 844, agents: SILENT }, async page => {
+      await page.addStyleTag({ content: `.shell-v2-station-panel { width: ${width}px !important; max-width: ${width}px !important; min-width: ${width}px !important; }` });
+      await page.waitForTimeout(300);
+      assert.match(await page.getByTestId("fx-tile-done").innerText(), /not tracked/);
+      assert.deepEqual(await clippedTiles(page), [], `${width}px panel`);
+    });
+  }
+  await visit(t, { link: "none", sched: "down", coming: false }, async page => {
+    assert.equal(await page.getByTestId("fx-needs-caption").count(), 0, "unknown: no caption beside the tiles");
+    assert.deepEqual(await clippedTiles(page), [], "1440 unknown");
   });
 });

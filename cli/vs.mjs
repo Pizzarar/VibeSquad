@@ -73,10 +73,11 @@ import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles, pr
 import { liveRoles, roleProfileLabel } from "../server/spawn-route.mjs";
 import { isHiddenRole } from "../server/role-route.mjs";
 import { isRegistryOrder, rankRoleWalk, roleRungs as rankedRungs } from "../server/headroom-spill.mjs";
-import { effectiveRoleScore, registryRow, modelRows, rungModels, modeRow, providerModeKey } from "../server/provider-registry.mjs";
+import { effectiveRoleScore, registryRow, modelRows, rungModels, modeRow, poolOfKey, providerModeKey } from "../server/provider-registry.mjs";
 import { loadTierLadder } from "../server/stakes-ladder.mjs";
 import { activeCoordinatorProviderIds, capKin, normalizeProviderFamily, quotaWindowCaps, readLiveCapDoc, setProviderCapped } from "../server/provider-failover.mjs";
 import { liveQuotaUsage } from "../server/limits-read.mjs";
+import { createAgyUsagePoller, LimitStore, usageTableProviders } from "../runner/limits.mjs";
 import { staleWarning } from "../server/stale-runtime.mjs";
 import { linkNodeModules } from "../server/runtime-dir.mjs";
 import { fetchWithLocalToken, localTokenPath, readLocalToken, requestLocalLoginUrl } from "../server/local-token.mjs";
@@ -94,8 +95,13 @@ import {
   resolveWorktreeBase,
   sweepAllRepos,
   throttledLiveCwds,
+  throttledSweepLiveCwds,
+  landOrDropReport,
+  formatLandOrDrop,
   throttledHoldCwds,
+  worktreeInUse,
   liveAgentCwds,
+  sweepLiveAgentCwds,
   holdAgentCwds,
   cleanupProjectsFolder,
   resolveManagedWorktreeRoot,
@@ -400,6 +406,7 @@ export function parseArgs(argv) {
     "limit", "nextAction",
   ]);
   const booleans = new Set([
+    "part",
     "protected", "allowDomainMismatch", "dualExperiential", "dualHighReversal",
     "sinceMe",
     "quiet",
@@ -436,6 +443,7 @@ export function parseArgs(argv) {
     "restart",
     "keepDevices",
     "sizes",
+    "keeps",
     "here",
     "summary",
     "catchUp",
@@ -464,7 +472,7 @@ export function parseArgs(argv) {
     const pref = flags._[0] === "pref";
     const review = ["evidence", "version", "judgment", "review-waiver"].includes(flags._[0]);
     if (pref && key === "force" && inline !== undefined) throw new Error("--force takes no value");
-    const commandValue = (proposal && PROPOSAL_FIELDS.has(key))
+    const commandValue = (proposal && (PROPOSAL_FIELDS.has(key) || key === "sha"))
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
       || (flags._[0] === "commitment" && commitmentFields.has(key))
       || (flags._[0] === "evidence" && key === "summary")
@@ -778,12 +786,14 @@ Usage:
   vs proposal choice <proposalId> --summary <text> --rationale <text> [--category <text>] --reversible <true|false> --within-budget <true|false> [--lane <lane>] [--team <team>] [--json]
   vs proposal compare <proposalId> [--id <cmpId>] [--label <label>] [--today <text>] [--proposed <text>] [--impact <text>] [--lane <lane>] [--team <team>] [--json]
   vs proposal assume <proposalId> [--id <asmId>] [--text <text>] [--status <unverified|verified|invalidated>] [--evidence <text>] [--lane <lane>] [--team <team>] [--json]
+  vs proposal landed <proposalId> --sha <merge-sha> [--part] [--lane <lane>] [--team <team>] [--json]   lead/Overlord/owner: stamp an authorized Promise landed (or part-landed); the merge must be on origin/master
+  vs proposal unland <proposalId> [--lane <lane>] [--team <team>] [--json]   clear the landing stamp (kept in the proposal's landingLog)
   vs proposal dissent <proposalId> [--id <disId>] [--position <text>] [--rationale <text>] [--status <open|addressed|overruled>] [--resolution <text>] [--lane <lane>] [--team <team>] [--json]
   vs provider list [<id>] | vs provider mode <id> <active|manual-only|off>   show or set routing modes for providers, pools and models
   vs provider reconcile <pool> <additional-usd>   record missing spend for this UTC month after all turns stop (owner only)
   vs provider budget set <pool> <usd>   monthly UTC spend limit (0 disables spending, owner or Overlord only)
   vs provider disable <id> | vs provider enable <id>   provider or pool mode aliases for off and active (writes require owner or Overlord)
-  vs cap [list | add <provider> | clear <provider>]
+  vs cap [list | add <provider> | clear <provider> | refresh [<pool>]]
   vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
@@ -828,7 +838,7 @@ Usage:
     Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
     Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
   vs archive <agent>   archive a single agent
-  vs worktree create <unit> [<base-ref> | --base <ref>] [--json] | sweep [--apply] [--here] | retention [--apply] [--days N] [--summary] [--here] | restore <unit> [--repo <path>] | cleanup-projects [--apply] | root   managed git worktrees in the sanctuary (default base: origin/<default> after a bounded fetch; pass <base-ref> or --base <ref> to branch from a specific commit, tag, or branch)
+  vs worktree create <unit> [<base-ref> | --base <ref>] [--json] | sweep [--apply] [--here] [--keeps [--json]] | retention [--apply] [--days N] [--summary] [--here] | restore <unit> [--repo <path>] | cleanup-projects [--apply] | root   managed git worktrees in the sanctuary (default base: origin/<default> after a bounded fetch; pass <base-ref> or --base <ref> to branch from a specific commit, tag, or branch)
   vs scratch create [<unit>] [--host <h>] [--branch <b>] [--project <p>] [--json] | list [--host <h>] [--json] | root   managed scratch keyed by unit (idea-2040): <scratch root>/<project>/<unit> on forge or %USERPROFILE%\\vs-scratch\\<project>\\<unit> on a remote host; the unit defaults to the managed worktree the cwd is in; swept by vs worktree sweep (and the auto-sweep) once the unit's branch merges and its worktree is gone; place .vs-keep at the unit directory root to pin it; each lane owns cleanup when its units close, merge, or are abandoned
   vs temp-ttl --catch-up [--apply] [--days N] [--sample N | --checkpoint <file> [--timeout <sec>]] [--limit N] [--json]   one-time sweep of expired VS scratch dirs (vs-<name>-XXXXXX) in the temp dir: dry run by default (count + bytes by prefix and age); --sample N estimates bytes cheaply, --checkpoint resumes a long exact scan; --apply deletes (owner shell only)
   vs archive --sweep [--apply]   long-done worker sweep across all Squads (same predicate as the 5-min sweep): dry run by default, --apply archives; needs the running server
@@ -3427,11 +3437,33 @@ function proposalAuthStatus(result) {
   return lines.join("\n");
 }
 
+// idea-3479: the landing lead stamps an authorized Promise landed (or part-landed) with its merge commit on origin/master.
+async function commandProposalLanding(sub, id, extra, flags) {
+  if (extra.length) throw new Error(`vs proposal ${sub} got unexpected arguments`);
+  if (!id?.trim()) throw new Error(`vs proposal ${sub} needs a proposal id`);
+  const allowed = new Set(["_", "lane", "team", "teamList", "json", ...(sub === "landed" ? ["sha", "part"] : [])]);
+  for (const [key, value] of Object.entries(flags)) {
+    if (!allowed.has(key) && !(Array.isArray(value) && value.length === 0)) throw new Error(`--${key} is not supported by vs proposal ${sub}`);
+  }
+  if (sub === "landed" && !flags.sha?.trim()) throw new Error("usage: vs proposal landed <proposalId> --sha <merge-sha> [--part]");
+  const body = { action: sub === "landed" ? "land-promise" : "unland-promise", proposalId: id };
+  if (flags.lane !== undefined) body.lane = flags.lane;
+  if (flags.team !== undefined) body.team = flags.team;
+  if (sub === "landed") Object.assign(body, { sha: flags.sha.trim(), ...(flags.part && { part: true }) });
+  const result = await postToVsServer(createContext(), "/__vibesquad/proposals", body);
+  const l = result.landing;
+  process.stdout.write((flags.json ? JSON.stringify(result, null, 2)
+    : l ? `Stamped ${result.proposal.id} ${l.kind} at ${l.sha.slice(0, 12)} (revision ${l.revision})`
+      : `Cleared the landing stamp on ${result.proposal.id}`) + "\n");
+  return 0;
+}
+
 async function commandProposal(flags) {
   const [sub, id, ...extra] = flags._;
+  if (sub === "landed" || sub === "unland") return commandProposalLanding(sub, id, extra, flags);
   const write = Object.hasOwn(PROPOSAL_WRITES, sub) ? PROPOSAL_WRITES[sub] : null;
   if (!write && !["list", "show", "auth-status"].includes(sub)) {
-    throw new Error("usage: vs proposal list | show | auth-status | set | promise | choice | compare | assume | dissent (see vs --help)");
+    throw new Error("usage: vs proposal list | show | auth-status | set | promise | choice | compare | assume | dissent | landed | unland (see vs --help)");
   }
   if (extra.length || (sub === "list" && id !== undefined)) throw new Error(`vs proposal ${sub} got unexpected arguments`);
   if (!["list", "set", "auth-status"].includes(sub) && !id?.trim()) throw new Error(`vs proposal ${sub} needs a proposal id`);
@@ -4233,7 +4265,35 @@ export async function commandProvider(flags, ctx = createContext(), out = (s) =>
   return 0;
 }
 
-function commandCap(flags) {
+function formatPoolWindows(windows) {
+  if (!windows?.length) return "(none)";
+  return windows.map((w) => `${w.window} ${w.usedPct}%`).join(", ");
+}
+
+async function refreshPoolUsage({ pool, home = BASE_DIR, runAgy } = {}) {
+  if (!runAgy) {
+    try {
+      const { RunnerClient } = await import("../server/backend/runner-client.mjs");
+      const client = new RunnerClient({ home: path.join(home, "runner") });
+      await client.request("POST", "/usage/refresh", pool ? { pool } : {});
+      return;
+    } catch (err) {
+      if (err?.code !== "RUNNER_DOWN") throw err;
+    }
+  }
+  const store = new LimitStore(path.join(home, "runner", "limits.jsonl"));
+  const matching = usageTableProviders.filter(([provider, usageProvider]) => {
+    if (!pool) return true;
+    const pools = new Set([provider, ...Object.values(usageProvider?.usageTable?.pools ?? {}).map((k) => poolOfKey(String(k).toLowerCase()) || k)]);
+    return pools.has(pool);
+  });
+  for (const [, usageProvider] of matching) {
+    const poll = createAgyUsagePoller({ store, usageProvider, ...(runAgy ? { run: runAgy } : {}) });
+    await poll(null, { force: true });
+  }
+}
+
+export async function commandCap(flags, deps = {}) {
   const sub = String(flags._[0] ?? "list").toLowerCase();
 
   if (sub === "list" || sub === "ls") {
@@ -4291,7 +4351,53 @@ function commandCap(flags) {
     return 0;
   }
 
-  throw new Error(`unknown cap subcommand "${sub}". Use: vs cap list | add | clear (off)`);
+  if (sub === "refresh") {
+    const rawPool = flags._[1] ? String(flags._[1]).trim() : "";
+    const targetPool = rawPool ? (normalizeProviderFamily(rawPool) || rawPool.toLowerCase()) : "";
+    const supportedPools = [];
+    for (const [provider, usageProvider] of usageTableProviders) {
+      const pools = [provider, ...Object.values(usageProvider?.usageTable?.pools ?? {}).map((k) => poolOfKey(String(k).toLowerCase()) || k)];
+      for (const p of pools) if (!supportedPools.includes(p)) supportedPools.push(p);
+    }
+    if (targetPool && !supportedPools.includes(targetPool)) {
+      throw new Error(`no usage poller for pool "${rawPool}". Supported: ${supportedPools.join(", ")}`);
+    }
+    const home = deps.home ?? BASE_DIR;
+    const beforeUsage = liveQuotaUsage({ home });
+    const beforeCaps = new Set(quotaWindowCaps(beforeUsage).map((c) => c.family));
+    await (deps.refresh ?? refreshPoolUsage)({ pool: targetPool || undefined, home, runAgy: deps.runAgy });
+    const afterUsage = liveQuotaUsage({ home });
+    const afterCaps = new Set(quotaWindowCaps(afterUsage).map((c) => c.family));
+    const manual = readLiveCapDoc({ cappedProvidersPath: path.join(home, "capped-providers.json") }).capped ?? {};
+    const pools = targetPool ? [targetPool] : supportedPools;
+    const rows = pools.map((pool) => {
+      const before = beforeUsage.find((u) => u.id === pool)?.windows ?? [];
+      const after = afterUsage.find((u) => u.id === pool)?.windows ?? [];
+      return {
+        pool,
+        before,
+        after,
+        wasCapped: beforeCaps.has(pool),
+        isCapped: afterCaps.has(pool),
+        manualCap: !!manual[pool],
+      };
+    });
+    if (flags.json) {
+      process.stdout.write(JSON.stringify({ ok: true, pools: rows }, null, 2) + "\n");
+      return 0;
+    }
+    for (const r of rows) {
+      const tags = [];
+      if (r.wasCapped && !r.isCapped) tags.push("uncapped");
+      else if (r.isCapped) tags.push("capped");
+      if (r.manualCap) tags.push("manual cap still active");
+      const suffix = tags.length ? ` [${tags.join("; ")}]` : "";
+      process.stdout.write(`${r.pool}: ${formatPoolWindows(r.before)} -> ${formatPoolWindows(r.after)}${suffix}\n`);
+    }
+    return 0;
+  }
+
+  throw new Error(`unknown cap subcommand "${sub}". Use: vs cap list | add | clear (off) | refresh [<pool>]`);
 }
 
 export function defaultBaseRef(repoRoot, opts) {
@@ -4316,7 +4422,7 @@ function commandWorktree(flags) {
     process.stdout.write(
       "Usage:\n" +
       "  vs worktree create <unit> [<base-ref> | --base <ref>] [--json]\n" +
-      "  vs worktree sweep [--apply] [--here]\n" +
+      "  vs worktree sweep [--apply] [--here] [--keeps [--json]]\n" +
       "  vs worktree retention [--apply] [--days N] [--summary] [--here]\n" +
       "  vs worktree restore <unit> [--repo <path>]\n" +
       "  vs worktree cleanup-projects [--apply]\n" +
@@ -4385,17 +4491,23 @@ function commandWorktree(flags) {
 
   if (sub === "sweep") {
     if (apply) assertOwnerShell("vs worktree sweep --apply");
+    if (apply && flags.keeps) throw new Error("worktree sweep: --keeps is a read-only report; drop --apply");
     // W1 (PLAN_DISK_LIFECYCLE_1121): every repo with worktrees in the sanctuary, each against its own default branch
     // (--here: only the cwd's repo). Merged = ancestor | git cherry | tree match; untracked build output is not dirt.
     // Branch refs are never deleted. --apply needs the agent roster for the live-cwd guard: unreadable roster, nothing removed.
     let liveCwds = null;
+    let wtLiveCwds = null;
     let holdCwds = null;
     let creatorCwds = null;
+    let roster = [];
     try {
       const agents = listRunnerAgentsSync();
+      roster = agents;
       // [] also means "runner logs unreadable" (the fold returns [] then): treat it as unknown, so --apply removes nothing.
       if (agents.length) {
         liveCwds = liveAgentCwds(agents);
+        // idea-3484: worktrees honour the sweep rule (a worker idle past VS_SWEEP_IDLE_WORKER_HOURS does not hold); scratch keeps liveCwds.
+        wtLiveCwds = sweepLiveAgentCwds(agents);
         creatorCwds = scratchCreatorCwds(agents);
         holdCwds = holdAgentCwds(agents); // idea-1043: + agents archived < 24h, for worktrees with no commit of their own
       }
@@ -4420,9 +4532,9 @@ function commandWorktree(flags) {
     const refreshScratchCwds = apply ? throttledLiveCwds(() => listRunnerAgentsSync()) : null;
     const res = sweepAllRepos({
       apply,
-      liveCwds,
+      liveCwds: wtLiveCwds,
       holdCwds,
-      scratchSweep: flags.here
+      scratchSweep: flags.here || flags.keeps
         ? null
         : ({ heartbeat, report }) =>
             sweepScratch({
@@ -4437,14 +4549,23 @@ function commandWorktree(flags) {
       onProgress: progress,
       ...(stepTimeoutMs ? { stepTimeoutMs } : {}),
       // A full sweep runs for minutes: re-read the roster (at most every 30s) right before each removal.
-      refreshLiveCwds: apply ? throttledLiveCwds(() => listRunnerAgentsSync()) : null,
+      refreshLiveCwds: apply ? throttledSweepLiveCwds(() => listRunnerAgentsSync()) : null,
       // idea-1043: and the hold set (live + archived < 24h) before removing a tree with no commit of its own.
       refreshHoldCwds: apply ? throttledHoldCwds(() => listRunnerAgentsSync()) : null,
+      // idea-2253: on apply, the same in-use probe as the server auto-sweep (live process cwd, git op in progress, recent
+      // git activity) right before each removal. The dry-run report stays the plain merged/clean/live-cwd verdict.
+      inUseProbe: apply ? (p) => worktreeInUse(p) : null,
       sizes: Boolean(flags.sizes),
       repoFilter: flags.here ? (r) => path.resolve(r.repoRoot).toLowerCase() === here : null,
     });
     if (apply && !liveCwds) process.stderr.write("Warning: agent roster unreadable; nothing removed (live-cwd guard fails closed).\n");
     if (res.busy) process.stderr.write("Warning: another worktree sweep holds the sanctuary lock; nothing removed.\n");
+    if (flags.keeps) {
+      // idea-3484: the land-or-drop list (kept unmerged / dirty trees by lane). Read-only; removes nothing.
+      const rep = landOrDropReport(res, roster);
+      process.stdout.write(flags.json ? JSON.stringify(rep, null, 2) + "\n" : formatLandOrDrop(rep) + "\n");
+      return 0;
+    }
     return (async () => {
       if (res.scratch?.remote?.length && !res.busy) {
         if (!flags.quiet) process.stderr.write(`scratch: ${res.scratch.remote.length} remote unit dir(s) to check on host\n`);

@@ -687,7 +687,7 @@ export function leadFallbackPack(thresholds?: LeadThresholds): string {
     "- " + SPIN_UP_BUDDY_RULE,
     "- " + JSON_WRITE_RULE,
     "- Plans carry a parallel table (block | touches | clashes with); run non-clashing blocks in parallel by default, or note why in one line.",
-    "- Full-suite slot: run `npm test -- --queue` in FOREGROUND (FIFO slot; no Overlord ask). Workers run only their own test files, never the full suite.",
+    "- Full-suite slot: run `npm test -- --queue` in FOREGROUND (FIFO slot; no Overlord ask); if you background it, set `timeout: 7200000` (the 30-min default kills the queued run and loses the slot; a hook refuses it otherwise). Workers run only their own test files, never the full suite.",
     "- Multi-item waits (workers, reviewers, suite, restart): `vs watch add` + end turn (R6; no `vs wait` loops or heartbeats). Single short wait: `vs wait <id> --timeout <s>`.",
     "- Hand server restarts, post-merge runtime syncs and cross-lane tree blockers (e.g. untracked files like public-release.test.mjs, node_modules junction gaps, flaky shared tests) to the Overlord (`vs who lead --lane vibesquad`, then `vs send`) or @bug (`vs inbox add --lane bug-chaser \"<item>\"`), never only in Gotchas or owner replies.",
     "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",

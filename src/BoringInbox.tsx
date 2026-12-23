@@ -271,7 +271,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
       </div>}
       {err && <div className="boring-needs-err" role="alert">{err}</div>}
       {doneOnly ? null : count === 0 ? (hideEmpty ? null :
-        <>{showVignette && <span className="shell-v2-slot-vignette" data-weird-slot="vignette" aria-hidden="true" />}<p className="boring-muted" data-testid="boring-needs-you-empty">All clear. Nobody needs you.</p></>
+        <>{showVignette && <span className="shell-v2-slot-vignette" data-weird-slot="vignette" data-vignette="mall" aria-hidden="true" />}<p className="boring-muted" data-testid="boring-needs-you-empty">All clear. Nobody needs you.</p></>
       ) : rows.length > 0 && (
         <ul className="boring-needs-rows">
           {shown.map((r) => {

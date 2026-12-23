@@ -86,16 +86,21 @@ export const isAutoArchivedWorker = (agent) =>
   Boolean(agent?.archivedAt && agent.labels?.role === "worker" && agent.labels?.["vs.auto-archived"] === "1");
 
 // The runner returns this specific 409 before mutating the agent log. Retrying other failures could duplicate a spawn.
-async function retryWorktreeCleanup(request) {
-  const deadline = performance.now() + 10_000;
+// idea-3525 (Bug176 M1): a busy 409 still standing when the budget runs out is tagged code WORKTREE_CLEANUP_BUSY, so no
+// caller reads it as the runner's other 409s ("agent cannot be resumed": replace it).
+export const isWorktreeCleanupBusy = (err) => err?.code === "WORKTREE_CLEANUP_BUSY" || (err?.status === 409 && err?.message === WORKTREE_CLEANUP_BUSY);
+async function retryWorktreeCleanup(request, budgetMs = 10_000) {
+  const deadline = performance.now() + budgetMs;
+  const exhausted = (err) => { try { err.code ??= "WORKTREE_CLEANUP_BUSY"; } catch { /* frozen */ } return err; };
   for (;;) {
     try {
       return await request();
     } catch (err) {
+      if (err?.status !== 409 || err.message !== WORKTREE_CLEANUP_BUSY) throw err;
       const remaining = deadline - performance.now();
-      if (err?.status !== 409 || err.message !== WORKTREE_CLEANUP_BUSY || remaining <= 0) throw err;
+      if (remaining <= 0) throw exhausted(err);
       await delay(Math.min(250, remaining));
-      if (performance.now() >= deadline) throw err;
+      if (performance.now() >= deadline) throw exhausted(err);
     }
   }
 }
@@ -1668,7 +1673,8 @@ export class RunnerBackend {
       // No revive (an archived worker is not in a turn) and no retry: a steer-only input never brings an agent back.
       return await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, body, as);
     }
-    const post = () => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, body, as);
+    // idea-3484b: a wake while the worktree sweep holds the run lock gets 409 WORKTREE_CLEANUP_BUSY before any write: retried.
+    const post = () => retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, body, as));
     // A worker closed by the done-report path (role=worker + vs.auto-archived) is archived but resumable: a follow-up brings it back
     // first, because the runner refuses to resume an archived agent. Retired leads / Buddies and manually archived agents are never revived.
     // The unarchive is the gated step (an agent caller needs unarchive rights on the worker: its lead, its parent, the Overlord);
@@ -1867,8 +1873,11 @@ export class RunnerBackend {
     const agent = (await this.fetchAgent(id)).agent;
     if (agent.status !== "closed" || agent.archivedAt) return agent;
     try {
-      await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/resume`, {}, asCaller(opts));
+      await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/resume`, {}, asCaller(opts)), this.busyRetryMs); // idea-3484b
     } catch (err) {
+      // idea-3525 (Bug176 M1): the worktree sweep still holding the lock after the retry budget is retryable (503), never
+      // "not resumable": the agent may well be resumable, and a caller reading 409 would replace a resumable Buddy.
+      if (isWorktreeCleanupBusy(err)) throw Object.assign(new RunnerHttpError(503, WORKTREE_CLEANUP_BUSY), { code: "WORKTREE_CLEANUP_BUSY" });
       if (err?.status === 409) return agent; // not resumable (exited, no session): the caller replaces it
       throw err; // runner down / agent cap / IPC failure: surface it, don't replace a resumable Buddy
     }
@@ -1948,7 +1957,7 @@ export class RunnerBackend {
   emitTimeline({ id, event: e }) {
     if (!id || !e || this.live.emitted.has(e)) return;
     this.live.emitted.add(e);
-    this.emitEvent({ kind: "timeline", agentId: id, seq: e.seq, type: e.type });
+    this.emitEvent({ kind: "timeline", agentId: id, seq: e.seq, type: e.type, ...(Number.isFinite(e.ts) ? { ts: e.ts } : {}) });
   }
 
   emitEvent(ev) {
@@ -2247,6 +2256,18 @@ export class RunnerBackend {
     if (e.type === "compacted") logRunnerMetric(`compacted agent=${id} before=${e.before ?? "?"} after=${e.after ?? "?"}${e.trigger ? ` trigger=${e.trigger}` : ""}`); // once per event: the hwm gate above drops replays
     const t0 = this.live.turn.get(id);
     const from = t0 && viewStatus(t0);
+    // idea-3453: an unarchive (a follow-up reviving an auto-archived worker, sendInput's revive) re-opens the agent's stream.
+    // It must run before the archived gate below, or the revived worker's events (status running, turn edges) stay swallowed
+    // and subscribers (the watch engine, push) keep reading it as archived with its previous turn's final message.
+    if (e.type === "unarchive") {
+      this.live.archived.delete(id);
+      const agent = (await bounded(this.fetchAgent(id)).catch(() => null))?.agent;
+      if (agent) {
+        this.live.known.set(id, agent);
+        this.emitEvent({ kind: "agent", agent: this.overlay(agent) });
+      }
+      return;
+    }
     // Archive is terminal. The killed child's exit / error / idle land AFTER the archive event: they must not resurrect the roster
     // row, but they may still close a turn that was open when the agent was archived (once).
     if (this.live.archived.has(id) && e.type !== "archive") {
@@ -2266,15 +2287,6 @@ export class RunnerBackend {
       if (fault?.kind === "quota" || fault?.kind === "balance") await this.noteQuotaNotice(id, t0, e, fault); // idea-1077 + idea-1101: quota/credit walls across all providers
       else if (fault?.kind === "transient-rate-limit" && t0?.errSinceInput) t0.rateLimited = true;
       else if (fault?.kind === "binary-missing") await this.capOnProviderError(id, e); // idea-826: binary-missing on error
-      return;
-    }
-    if (e.type === "unarchive") {
-      this.live.archived.delete(id);
-      const agent = (await bounded(this.fetchAgent(id)).catch(() => null))?.agent;
-      if (agent) {
-        this.live.known.set(id, agent);
-        this.emitEvent({ kind: "agent", agent: this.overlay(agent) });
-      }
       return;
     }
     if (e.type === "archive") {

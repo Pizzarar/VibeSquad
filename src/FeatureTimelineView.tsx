@@ -151,14 +151,50 @@ function FeatureRowView({ row, live, clockNow, selected, onSelect, canJump, onJu
   </div>;
 }
 
+/** The Now list header names what it counts, by state ("4 running · 11 errored"), so it matches the Now tile (Desk189 minor 2). */
+const HEAD_WORD: Record<WorkState, string> = { running: "running", "needs-owner": "need you", errored: "errored", idle: "idle", done: "done", unknown: "status unknown" };
+export function shownHead(rows: readonly FeatureRow[], known: boolean): string {
+  // Unknown never reads as 0 (Desk196 M1): an empty last-known list is a dash, like the tiles.
+  if (!rows.length) return known ? "Shown · 0" : "Shown · —";
+  const n = new Map<string, number>();
+  for (const row of rows) { const w = row.stopped ? "stopped" : HEAD_WORD[row.state]; n.set(w, (n.get(w) ?? 0) + 1); }
+  const order = ["running", "need you", "errored", "stopped", "idle", "done", "status unknown"];
+  const text = order.filter(w => n.has(w)).map(w => `${n.get(w)} ${w}`).join(" · ");
+  return known ? text : `last known: ${text}`;
+}
+/** One line on the Now view naming what is lined up, in the Coming list's order (Desk189 major). "Coming", never "next": nothing here
+ *  is started or promised an order. null = unknown (load failed or not live): says so, never 0. */
+const COMING_NAMES = 3;
+export function comingLineParts(coming: readonly ComingRow[] | null): { names: string; more: string } {
+  if (coming === null) return { names: "Coming: status unknown", more: "" };
+  if (!coming.length) return { names: "Coming: nothing is lined up", more: "" };
+  const more = coming.length - COMING_NAMES;
+  return { names: `Coming: ${coming.slice(0, COMING_NAMES).map(c => c.name).join(" · ")}`, more: more > 0 ? `· +${more} more` : "" };
+}
+export function comingLineText(coming: readonly ComingRow[] | null): string {
+  const { names, more } = comingLineParts(coming);
+  return more ? `${names} ${more}` : names;
+}
+/** Only the names truncate: "+N more" and the ▸ cue (it is a button, like Quiet's "▸ Show") stay on screen (Desk197 minor 2). */
+function ComingLine({ coming, onOpen }: { coming: readonly ComingRow[] | null; onOpen: () => void }) {
+  const { names, more } = comingLineParts(coming);
+  return <button type="button" className="fx-coming-line" data-testid="fx-coming-line" data-unknown={coming === null || undefined} onClick={onOpen}
+    title={coming?.length ? `${coming.map(c => c.name).join(" · ")}. Show the Coming list` : "Show the Coming list"}>
+    <span className="fx-cl-names">{names}</span>
+    <span className="fx-cl-tail">{more && <span data-testid="fx-coming-more">{more}</span>}<span className="chev" aria-hidden="true">▸ Show</span></span>
+  </button>;
+}
+
 const QUIET_GLYPH: Record<WorkState, string> = { idle: "·", done: "✓", errored: "⚠", running: "•", "needs-owner": "!", unknown: "?" };
 
 /** One-tap actions on a Coming (or approved) row. approve: a pending proposal, opens the Approve Promise dialog (the action the removed
  *  Promise track column offered). open: the row's lane conversation. Either is absent when it has no target. */
 export type ComingActions = { approve?: () => void; open?: () => void };
 
-export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onSelect, onAsk, onOpenAgent, onOpenTry, laneName, asOf, viewToggle, problems, onRetry, loading = false, comingActions }: {
+export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onSelect, onAsk, onOpenAgent, onOpenTry, laneName, asOf, viewToggle, problems, onRetry, loading = false, projectId = "", comingActions }: {
   timeline: FeatureTimeline;
+  /** The project shown. Keys the error-group "new" baselines, so one project's never reads as another's. */
+  projectId?: string;
   /** Scheduler snapshot fresh and runner link up. False: every count is a dash and every state is last known. */
   live: boolean;
   gateNote: string;
@@ -200,6 +236,12 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   const targets = useAnswerTargets(askIds, rootRef);
   const selected = selectedKey ? all.find(row => row.key === selectedKey) ?? null : null;
   useEffect(() => { if (selectedKey && !selected) onSelect(null); }, [selectedKey, selected, onSelect]);
+
+  // Errored rows on screen at this project's first live render in this page: the baseline a group with no stored one starts from, so an
+  // error that arrives later while live (even the one that forms a group) reads as new and the ones already there do not (Desk196 M2).
+  const errBaselines = useRef(new Map<string, ReadonlySet<string>>());
+  if (known && !errBaselines.current.has(projectId)) errBaselines.current.set(projectId, new Set(shown.filter(r => errorGroupText(r) !== null).map(r => r.key)));
+  const errBaseline = errBaselines.current.get(projectId);
 
   const counts = timeline.counts;
   // Coming: the tile counts the rows the list shows. Every count is a dash when unknown; never 0 from unknown data.
@@ -305,11 +347,16 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     // Now: the shown rows, then one Quiet row that folds everything else.
     if (!timeline.known && !shown.length) return <p className="fx-empty"><UnknownNote text="Status unknown: cannot tell what is running, waiting on you or coming." testId="fx-unknown" /></p>;
     return <>
-      <div className="fx-sec">Shown · {shown.length}</div>
+      <div className="fx-sec" data-testid="fx-shown-head">{shownHead(shown, known)}</div>
       {!shown.length && <p className="fx-empty" role="status">{known ? "Nothing is running and nothing needs you right now." : <UnknownNote text="Status unknown: nothing confirmed running." />}</p>}
       {groupErrors(shown).map(part => "rows" in part
-        ? <ErrorGroup key={part.key} group={part} render={row => <FeatureRowView key={row.key} {...rowProps(row)} />} />
+        ? <ErrorGroup key={`${projectId}\u0000${part.key}`} projectId={projectId} baseline={errBaseline} group={part} live={known} render={row => <FeatureRowView key={row.key} {...rowProps(row)} />} />
         : <FeatureRowView key={part.key} {...rowProps(part)} />)}
+      <ComingLine coming={known && counts.coming !== null ? timeline.coming : null} onOpen={() => {
+        choose("coming");
+        // The button unmounts with the Now view: focus the opened list, never <body> (Desk197 major 2), as Dismiss and the detail close do.
+        window.requestAnimationFrame(() => rootRef.current?.querySelector<HTMLElement>("#fx-list")?.focus());
+      }} />
       {quiet.length > 0 && <>
         <div className="fx-quiet" data-testid="fx-quiet" data-open={quietOpen || undefined} ref={quietRef}>
           <button type="button" aria-expanded={quietOpen} aria-controls="fx-quiet-list" onClick={() => setQuietOpen(v => !v)}>
@@ -400,21 +447,27 @@ export function groupErrors(rows: readonly FeatureRow[]): (FeatureRow | ErrorGro
   }
   return out;
 }
-const SEEN_KEY = "vs.timeline.errgroup.seen.v1";
+// v2: keyed by project and reason. v1 was keyed by reason only, so two projects' groups with the same reason shared one baseline (Desk196 M2).
+export const SEEN_KEY = "vs.timeline.errgroup.seen.v2";
+export const seenKeyOf = (projectId: string, text: string) => `${projectId}\u0000${text}`;
 function readSeen(): Record<string, string[]> {
   try { return JSON.parse(sessionStorage.getItem(SEEN_KEY) ?? "{}") ?? {}; } catch { return {}; }
 }
-function ErrorGroup({ group, render }: { group: ErrorGroupPart; render: (row: FeatureRow) => ReactNode }) {
+function ErrorGroup({ group, live, render, projectId, baseline }: { group: ErrorGroupPart; live: boolean; render: (row: FeatureRow) => ReactNode; projectId: string; baseline?: ReadonlySet<string> }) {
   const [open, setOpen] = useState(false);
+  const storeKey = seenKeyOf(projectId, group.text);
   // Rows the owner saw the last time they opened this group. A row not in that list is new: the closed header says so.
-  const [seen, setSeen] = useState<string[] | undefined>(() => readSeen()[group.text]);
+  const [seen, setSeen] = useState<string[] | undefined>(() => readSeen()[storeKey]);
   const keys = group.rows.map(r => r.key);
   const fresh = seen ? keys.filter(k => !seen.includes(k)).length : 0;
-  const markSeen = () => {
-    try { sessionStorage.setItem(SEEN_KEY, JSON.stringify({ ...readSeen(), [group.text]: keys })); } catch { /* storage may be unavailable */ }
-    setSeen(keys);
+  const markSeen = (rows: string[] = keys) => {
+    try { sessionStorage.setItem(SEEN_KEY, JSON.stringify({ ...readSeen(), [storeKey]: rows })); } catch { /* storage may be unavailable */ }
+    setSeen(rows);
   };
   const toggle = () => { if (!open) markSeen(); setOpen(v => !v); };
+  // No stored baseline: the rows that were already errored at this project's first live render are the baseline (Desk189 minor 3), so an
+  // error that arrived later while live counts as new, also the one whose arrival formed this group (Desk196 M2).
+  useEffect(() => { if (!seen && live) markSeen(baseline ? keys.filter(k => baseline.has(k)) : keys); }, [seen, live]); // eslint-disable-line react-hooks/exhaustive-deps
   // While open, a row that joins the group is on screen, so it counts as seen.
   useEffect(() => { if (open && fresh > 0) markSeen(); }, [open, fresh]); // eslint-disable-line react-hooks/exhaustive-deps
   const n = group.rows.length;
@@ -422,7 +475,7 @@ function ErrorGroup({ group, render }: { group: ErrorGroupPart; render: (row: Fe
   const id = `fx-eg-${group.text.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 40)}`;
   return <div className="fx-errgroup" data-testid="fx-error-group" data-open={open || undefined} data-new={fresh > 0 || undefined}>
     <button type="button" className="fx-eg-head" aria-expanded={open} aria-controls={id} onClick={toggle}>
-      <span className="fx-state"><i aria-hidden="true" />Errored</span>
+      <span className="fx-state"><i aria-hidden="true" />{live ? "Errored" : "last known: errored"}</span>
       <span className="fx-eg-title"><b data-testid="fx-error-group-count">{n}</b> stopped with an error{why}</span>
       {fresh > 0 && <span className="fx-eg-new" data-testid="fx-error-group-new">{fresh} new</span>}
       <span className="chev" aria-hidden="true">{open ? "▾ Hide" : "▸ Show"}</span>
@@ -437,7 +490,7 @@ export function NeedsCaption({ features, openAsks }: { features: number | null; 
   const open = () => window.dispatchEvent(new CustomEvent(NEEDS_CHIP_OPEN_EVENT));
   const text = openAsks === null ? "Features only. Other open asks are in Needs you."
     : openAsks === 0 ? "Features only. No other ask is open."
-    : `Features only. ${openAsks.toLocaleString("en-US")} open ${openAsks === 1 ? "ask" : "asks"} in all ${openAsks === 1 ? "waits" : "wait"} in Needs you${features === 0 ? ", none tied to a feature" : ""}.`;
+    : `Features only. ${openAsks.toLocaleString("en-US")} open ${openAsks === 1 ? "ask waits" : "asks wait"} in Needs you${features === 0 ? ", none tied to a feature" : ""}.`;
   return <small className="fx-needs-cap" data-testid="fx-needs-caption">{text}
     {openAsks !== 0 && <button type="button" className="fx-linkbtn" onClick={open} title="Open the Needs you list">Open Needs you</button>}</small>;
 }

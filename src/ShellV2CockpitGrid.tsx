@@ -101,7 +101,7 @@ export function ShellV2CockpitGrid({ rail, right, station, more, ...center }: Co
   <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined}>
     <div className="shell-v2-rail-slot">{rail}</div>
     {station ? null : <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
-      onOpenLane={laneId => center.onOpenLane(center.projectId, laneId)} onOpenDecide={onOpenDecide} />}
+      onOpenLane={laneId => center.onOpenLane(center.projectId, laneId)} />}
     <div className="shell-v2-cockpit-center">
       {station || <BuildOverview key={center.projectId} model={model} projectId={center.projectId}
         onOpenLane={center.onOpenLane} />}

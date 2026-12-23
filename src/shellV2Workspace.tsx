@@ -14,7 +14,7 @@ export function useShellV2Workspace() {
 }
 
 export function WorkspaceVignette() {
-  return <span className="shell-v2-slot-vignette" data-weird-slot="vignette" aria-hidden="true" />;
+  return <span className="shell-v2-slot-vignette" data-weird-slot="vignette" data-vignette="door" aria-hidden="true" />;
 }
 
 export function WorkspaceEmpty({ children }: { children: ReactNode }) {

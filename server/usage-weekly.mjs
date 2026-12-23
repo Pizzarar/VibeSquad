@@ -9,7 +9,7 @@ import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 import { isoWeek } from "./quota-alert.mjs";
 import { readLimits as readLimitsDefault } from "./limits-read.mjs";
-import { readUsageLedger } from "./providers-catalog.mjs";
+import { assessLedgerCoverage, readUsageLedger } from "./providers-catalog.mjs";
 import { readInboxCards } from "./inbox.mjs";
 import { modelRows } from "./provider-registry.mjs";
 
@@ -92,6 +92,9 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
       const u = Number(r.usedPct);
       if (Number.isFinite(u) && u > (peakPool[r.provider] ?? -1)) peakPool[r.provider] = u;
     }
+    const sinceDay = new Date(from).toISOString().slice(0, 10);
+    const untilDay = new Date(to - DAY).toISOString().slice(0, 10);
+    const cov = assessLedgerCoverage(ledger, { since: sinceDay, until: untilDay });
     weeks.push({
       week: isoWeek(from), units: n, tokens, costUsd: r2(cost), runs,
       tokensPerUnit: n ? r2(tokens / n) : null,
@@ -99,10 +102,13 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
       costPerUnit: n ? r2(cost / n) : null,
       opusShare, implOpusShare,
       peakPool,
+      ...(cov.hasGap ? { coverage: { status: cov.status, hasUnitGap: cov.hasUnitGap, hasLocGap: cov.hasLocGap, gapDays: cov.gapDays.map((g) => ({ day: g.day, reasons: g.reasons })) } } : {}),
     });
   }
   const [prev, last] = [weeks[2], weeks[3]];
-  const delta = (f) => (prev[f] && last[f] !== null ? r2((last[f] - prev[f]) / prev[f]) : null);
+  const heldWeeks = [prev, last].filter((w) => w.coverage?.hasUnitGap).map((w) => w.week);
+  const comparisonHeld = heldWeeks.length > 0;
+  const delta = (f) => (!comparisonHeld && prev[f] && last[f] !== null ? r2((last[f] - prev[f]) / prev[f]) : null);
   const deltas = { tokensPerUnit: delta("tokensPerUnit"), runsPerUnit: delta("runsPerUnit"), costPerUnit: delta("costPerUnit") };
   const days0 = ledger.filter((r) => r?.kind === "day");
   const watch = rows().filter((r) => r.status === "watch");
@@ -121,6 +127,8 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
     const { spend } = readSchedulerState({ homeDir: dir });
     if (spend) studio.push(`Studio total to date — ${spend.units} units, ${spend.tokens} tokens, $${r2(spend.usd)}, ${spend.minutes} minutes`, "");
   } catch { /* A damaged scheduler snapshot must not prevent weekly reporting. */ }
+  const weekTag = (w) => (w.coverage?.hasUnitGap ? " (incomplete)" : w.coverage?.hasLocGap ? " (LOC incomplete)" : "");
+  const gapSummary = weeks.flatMap((w) => (w.coverage?.gapDays ?? []).map((g) => `${g.day} (${g.reasons.join(", ")})`));
   const md = [
     `# Usage 4-week trend (${label}, generated ${new Date(now).toISOString()})`,
     ...studio,
@@ -131,9 +139,12 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
     "",
     "| week | units | tokens/unit | runs/unit | $/unit | Opus share of $ (all roles) | Opus share of unit $ (implementer-only) | peak pool %/wk |",
     "|---|---|---|---|---|---|---|---|",
-    ...weeks.map((w) => `| ${w.week} | ${w.units} | ${f(w.tokensPerUnit)} | ${f(w.runsPerUnit)} | ${f(w.costPerUnit)} | ${w.opusShare === null ? `n/a (all-role split starts ${firstFam ?? "n/a"})` : `${Math.round(w.opusShare * 100)}%`} | ${f(w.implOpusShare === null ? null : Math.round(w.implOpusShare * 100), "%")} (implementer-only) | ${Object.entries(w.peakPool).map(([p, v]) => `${p} ${Math.round(v)}%`).join(", ") || "n/a"} |`),
+    ...weeks.map((w) => `| ${w.week}${weekTag(w)} | ${w.units} | ${f(w.tokensPerUnit)} | ${f(w.runsPerUnit)} | ${f(w.costPerUnit)} | ${w.opusShare === null ? `n/a (all-role split starts ${firstFam ?? "n/a"})` : `${Math.round(w.opusShare * 100)}%`} | ${f(w.implOpusShare === null ? null : Math.round(w.implOpusShare * 100), "%")} (implementer-only) | ${Object.entries(w.peakPool).map(([p, v]) => `${p} ${Math.round(v)}%`).join(", ") || "n/a"} |`),
     "",
-    `Last week vs prior: tokens/unit ${pct(deltas.tokensPerUnit)}, runs/unit ${pct(deltas.runsPerUnit)}, $/unit ${pct(deltas.costPerUnit)}.`,
+    comparisonHeld
+      ? `Last week vs prior: held (incomplete unit coverage in ${heldWeeks.join(", ")}).`
+      : `Last week vs prior: tokens/unit ${pct(deltas.tokensPerUnit)}, runs/unit ${pct(deltas.runsPerUnit)}, $/unit ${pct(deltas.costPerUnit)}.`,
+    ...(gapSummary.length ? ["", `Coverage gaps: ${gapSummary.join(", ")}.`] : []),
     ...(limitsNow.length ? ["", `Pools now: ${limitsNow.filter((l) => /^weekly/.test(l.window)).map((l) => `${l.provider} ${Math.round(l.usedPct)}%`).join(", ") || "n/a"}.`] : []),
     "",
     `## Registry: ${watch.length} open watch rows, ${unknown.length} unknown-family ids`,
@@ -144,7 +155,7 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
     ...(overdue.length ? overdue.map((o) => (o.unparsed ? `- overdue: ${o.id} (unparsed) "${o.text}"` : `- overdue: ${o.modelId} (card ${o.id}, drift ${o.driftAt})`)) : ["- none"]),
     "",
   ].join("\n");
-  return { label, weeks, deltas, overdue, watchCount: watch.length, unknownCount: unknown.length, md };
+  return { label, weeks, deltas, ...(comparisonHeld ? { comparisonHeld: true } : {}), overdue, watchCount: watch.length, unknownCount: unknown.length, md };
 }
 
 /** Append one kind:"week" row per ISO week not already in the ledger (first write wins). Returns rows appended. */

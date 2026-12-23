@@ -13,6 +13,9 @@ import { GROK_SUB_POOL, poolOfKey } from "./provider-registry.mjs";
 
 const BURN_LOOKBACK_MS = 2 * 3600_000;
 export const RECENT_BURN_MINUTES = 90;
+// A few seconds of provider jitter must not become a %/hr projection. Flat/read-down samples
+// still confirm cooling immediately; only positive extrapolation needs a measured 10-minute span.
+export const MIN_BURN_SPAN_MS = 10 * 60_000;
 
 const toMs = (v) => {
   if (v === null || v === undefined || v === "") return null;
@@ -30,6 +33,69 @@ const resetToMs = (v) => {
   return n !== null && n > 0 ? n : null;
 };
 const getOrSet = (m, k, mk) => m.get(k) ?? m.set(k, mk()).get(k);
+// Use the decimal spelling that survives the provider Number -> JSONL round trip.
+const decimal = (value) => {
+  const [mantissa, exponent = "0"] = String(value).split("e");
+  const [whole, fraction = ""] = mantissa.split(".");
+  return [BigInt(whole + fraction), Number(exponent) - fraction.length];
+};
+const powerOfTen = (exponent) => 10n ** BigInt(exponent);
+const decimalRatio = (coefficient, exponent, denominator = 1n) => exponent >= 0
+  ? [coefficient * powerOfTen(exponent), denominator]
+  : [coefficient, denominator * powerOfTen(-exponent)];
+
+function decimalDifference(end, start) {
+  const [last, lastExponent] = decimal(end);
+  const [first, firstExponent] = decimal(start);
+  const exponent = Math.min(lastExponent, firstExponent);
+  return decimalRatio(
+    last * powerOfTen(lastExponent - exponent) - first * powerOfTen(firstExponent - exponent),
+    exponent,
+  );
+}
+
+const HOUR_MS = 3_600_000n;
+const ZERO_RATE = [0n, 1n];
+const limitBurnRates = new WeakMap();
+
+export function providerBurnRate(end, start, spanMs) {
+  const [delta, scale] = decimalDifference(end, start);
+  const [ms, msExponent] = decimal(spanMs);
+  return decimalRatio(delta * HOUR_MS, -msExponent, scale * ms);
+}
+
+// Convert only at the Number boundary. Round the exact quotient to the nearest
+// representable binary value, including subnormal rates, without overflowing either operand.
+export function ratioToNumber([numerator, denominator]) {
+  if (numerator === 0n) return 0;
+  const magnitude = numerator < 0n ? -numerator : numerator;
+  let exponent = magnitude.toString(2).length - denominator.toString(2).length;
+  const belowPowerOfTwo = exponent >= 0
+    ? magnitude < (denominator << BigInt(exponent))
+    : (magnitude << BigInt(-exponent)) < denominator;
+  if (belowPowerOfTwo) exponent--;
+  const shift = Math.max(-1074, exponent - 52);
+  const dividend = magnitude << BigInt(Math.max(0, -shift));
+  const divisor = denominator << BigInt(Math.max(0, shift));
+  const quotient = dividend / divisor;
+  const twiceRemainder = 2n * (dividend % divisor);
+  const roundUp = twiceRemainder > divisor || (twiceRemainder === divisor && quotient % 2n !== 0n);
+  return (numerator < 0n ? -1 : 1) * Number(quotient + (roundUp ? 1n : 0n)) * 2 ** shift;
+}
+
+// Keep the exact ratios available to local alert checks while preserving the public row shape.
+export const limitBurnRate = (row, kind) => limitBurnRates.get(row)?.[kind];
+export function burnRateExceeds(rate, numericRate, threshold) {
+  const bound = Number(threshold);
+  if (!rate || !Number.isFinite(bound)) return numericRate > bound;
+  const [limit, scale] = decimalRatio(...decimal(bound));
+  return rate[0] * scale > limit * rate[1];
+}
+
+const burnForSpan = (end, start, spanMs) => {
+  if (end <= start) return ZERO_RATE;
+  return spanMs >= MIN_BURN_SPAN_MS ? providerBurnRate(end, start, spanMs) : null;
+};
 
 /** Latest sample per provider/window + burn rate (%/h over the last 2h of the current window) + ETA-to-cap. Missing file -> []. */
 export function readLimits(home, { now = Date.now(), includeExpired = false } = {}) {
@@ -56,19 +122,40 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
     pts.sort((x, y) => x.atMs - y.atMs);
     const last = pts[pts.length - 1];
     if (!includeExpired && last.resetMs !== null && last.resetMs <= now) continue;
-    // Current window starts after the last usedPct drop or the last change of a known resetsAt (both mean the window rolled over).
+    // Current window starts after the last usedPct drop or the last change of a known resetsAt.
+    // A one-point dip with the same known reset is sampling jitter, not a rollover.
     let start = 0;
     for (let i = 1; i < pts.length; i++) {
-      const rolled = pts[i].used < pts[i - 1].used || (pts[i].resetMs !== null && pts[i - 1].resetMs !== null && pts[i].resetMs !== pts[i - 1].resetMs);
+      const sameKnownReset = pts[i].resetMs !== null && pts[i].resetMs === pts[i - 1].resetMs;
+      const resetChanged = pts[i].resetMs !== null && pts[i - 1].resetMs !== null && pts[i].resetMs !== pts[i - 1].resetMs;
+      const usedDrop = pts[i - 1].used - pts[i].used;
+      const onePointJitter = sameKnownReset && Math.abs(usedDrop - 1) < 1e-9;
+      const rolled = resetChanged || (usedDrop > 0 && !onePointJitter);
       if (rolled) start = i;
     }
-    const cur = pts.slice(start).filter((p) => p.atMs >= last.atMs - BURN_LOOKBACK_MS);
-    const hours = (last.atMs - cur[0].atMs) / 3600_000;
-    const burn = Math.max(0, hours > 0 ? (last.used - cur[0].used) / hours : 0);
+    // Normalize a confirmed one-point dip run (x -> x-1... -> x) inside one known reset for rate
+    // baselines. Keep raw samples/times and reported usage untouched; a recovery above x is a real rise.
+    const ratePts = pts.map((p) => ({ ...p, rateUsed: p.used }));
+    for (let i = 1; i < pts.length - 1;) {
+      const prev = pts[i - 1], first = pts[i];
+      let end = i + 1;
+      while (end < pts.length - 1 && pts[end].resetMs === first.resetMs && Math.abs(pts[end].used - first.used) < 1e-9) end++;
+      const next = pts[end];
+      const sameKnownReset = first.resetMs !== null && first.resetMs === prev.resetMs && first.resetMs === next.resetMs;
+      const confirmedDip = sameKnownReset && Math.abs(prev.used - first.used - 1) < 1e-9 && Math.abs(next.used - prev.used) < 1e-9;
+      if (confirmedDip) for (let j = i; j < end; j++) ratePts[j].rateUsed = prev.used;
+      i = end;
+    }
+    const cur = ratePts.slice(start).filter((p) => p.atMs >= last.atMs - BURN_LOOKBACK_MS);
+    const overall = burnForSpan(last.used, cur[0].rateUsed, last.atMs - cur[0].atMs) ?? ZERO_RATE;
+    const burn = ratioToNumber(overall);
     let etaToCap = null;
-    if (burn > 0) {
-      const eta = last.used >= 100 ? last.atMs : last.atMs + ((100 - last.used) / burn) * 3600_000;
-      if (last.resetMs === null || eta < last.resetMs) etaToCap = new Date(eta).toISOString();
+    if (overall[0] > 0n) {
+      const [left, scale] = decimalDifference(100, last.used);
+      const eta = last.used >= 100 ? last.atMs : last.atMs + ratioToNumber([
+        left * HOUR_MS * overall[1], scale * overall[0],
+      ]);
+      if (tsMs(eta) !== null && (last.resetMs === null || eta < last.resetMs)) etaToCap = new Date(eta).toISOString();
     }
     const sidecarMs = tsMs(checked[`${last.provider}|${last.window}`]);
     const checkedMs = sidecarMs === null ? last.atMs : Math.max(sidecarMs, last.atMs);
@@ -80,24 +167,29 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
           tsMs(state.checkedAt) !== checkedMs || resetToMs(state.resetsAt) !== last.resetMs) continue;
     }
     const cutoff = now - RECENT_BURN_MINUTES * 60_000;
-    const firstRecent = pts.find((p, i) => i >= start && p.atMs >= cutoff);
+    const firstRecent = ratePts.find((p, i) => i >= start && p.atMs >= cutoff);
     // The sidecar confirms unchanged usage on polls deduped out of limits.jsonl.
-    let recentBurnPctPerHour = null;
+    let recent = null;
+    let recentBurnSpanMinutes = null;
     if (checkedMs >= cutoff && checkedMs <= now) {
       if (firstRecent && checkedMs > firstRecent.atMs) {
-        const recentHours = (checkedMs - firstRecent.atMs) / 3600_000;
-        recentBurnPctPerHour = (last.used - firstRecent.used) / recentHours;
+        const spanMs = checkedMs - firstRecent.atMs;
+        recent = burnForSpan(last.used, firstRecent.rateUsed, spanMs);
+        if (recent !== null) recentBurnSpanMinutes = Math.round(spanMs / 60_000);
       } else if (!firstRecent && checkedMs > last.atMs) {
-        recentBurnPctPerHour = 0;
+        recent = ZERO_RATE;
       }
     }
-    out.push({
+    const row = {
       provider: last.provider, window: last.window, usedPct: last.used,
       resetsAt: last.resetMs === null ? null : new Date(last.resetMs).toISOString(),
       source: last.source ?? "provider", agentId: last.agentId ?? null, at: new Date(last.atMs).toISOString(),
       checkedAt: new Date(checkedMs).toISOString(),
-      burnPctPerHour: Math.round(burn * 100) / 100, recentBurnPctPerHour, etaToCap,
-    });
+      burnPctPerHour: Math.round(burn * 100) / 100,
+      recentBurnPctPerHour: recent === null ? null : ratioToNumber(recent), recentBurnSpanMinutes, etaToCap,
+    };
+    limitBurnRates.set(row, { overall, recent });
+    out.push(row);
   }
   return out.sort((x, y) => x.provider.localeCompare(y.provider) || x.window.localeCompare(y.window));
 }

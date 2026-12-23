@@ -1,20 +1,43 @@
 // Silent node --test reporter that scripts/run-tests.mjs adds next to the normal one. It prints nothing; its destination
-// file gets {tests, pass, fail, failingFiles} from the run's summary lines ("tests N" / "pass N" / "fail N") and test:fail.
+// file gets {tests, pass, fail, failingFiles, droppedFiles, lateErrorFiles} from the run's summary lines ("tests N" / "pass N" /
+// "fail N"), test:fail, and the drop guard below.
+//
+// idea-3462 drop guard: a test file can stop partway (process.exit(0) mid-file, an import that dies after tests were queued, an
+// error after the test ended) and the run still reads nearly green with a smaller count (boring-mode: 48 of 145). node:test emits
+// test:enqueue for every test as the file registers it, then exactly one test:pass or test:fail when it ends. A test that was
+// enqueued but never ended means the file did not run to completion. That is read from node's own event stream, so no static
+// counting of test() calls. Two signals per file:
+//   droppedFiles    {file, enqueued, ended}: more enqueues than pass/fail events (nested tests and suites count too).
+//   lateErrorFiles  the "asynchronous activity after the test ended" diagnostic node attaches to a file.
+const lateRe = /asynchronous activity after the test ended|Promise resolution is still pending but the event loop has already resolved/;
+
 export default async function* summaryReporter(source) {
-  const out = { tests: null, pass: null, fail: null, failingFiles: [] };
+  const out = { tests: null, pass: null, fail: null, failingFiles: [], droppedFiles: [], lateErrorFiles: [] };
   const failing = new Set();
+  const late = new Set();
+  const perFile = new Map(); // file -> { enq, end }
+  const slot = (f) => { let s = perFile.get(f); if (!s) perFile.set(f, (s = { enq: 0, end: 0 })); return s; };
+  // The file-level pseudo test (name == file basename, nesting 0) gets no pass event when it passes on some node versions; skip it.
+  const isFileLevel = (d) => d.nesting === 0 && typeof d.file === "string" && (d.file.endsWith(`/${d.name}`) || d.file.endsWith(`\\${d.name}`) || d.file === d.name);
   for await (const { type, data } of source) {
     if (type === "test:diagnostic" && !data.file) {
       const m = /^(tests|pass|fail) (\d+)$/.exec(String(data.message));
       if (m) out[m[1]] = Number(m[2]);
+    } else if (type === "test:diagnostic" && data.file && lateRe.test(String(data.message))) {
+      late.add(data.file);
     } else if (type === "test:summary" && !data.file && out.tests === null) {
       out.tests = data.counts?.tests ?? null;
       out.pass = data.counts?.passed ?? null;
       out.fail = data.counts?.failed ?? null;
-    } else if (type === "test:fail" && data.file) {
-      failing.add(data.file);
+    } else if (type === "test:enqueue" && data.file && !isFileLevel(data)) {
+      slot(data.file).enq++;
+    } else if ((type === "test:pass" || type === "test:fail") && data.file && !isFileLevel(data)) {
+      slot(data.file).end++;
     }
+    if (type === "test:fail" && data.file) failing.add(data.file);
   }
   out.failingFiles = [...failing];
+  out.lateErrorFiles = [...late];
+  out.droppedFiles = [...perFile].filter(([, s]) => s.enq > s.end).map(([file, s]) => ({ file, enqueued: s.enq, ended: s.end }));
   yield JSON.stringify(out);
 }

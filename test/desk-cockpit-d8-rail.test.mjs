@@ -277,8 +277,16 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     assert.equal(await page.locator(".shell-v2-project-rail").count(), 0);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
-    items.length = 0;
     await page.setViewportSize({ width: 1920, height: 1080 });
+    const jump = rail.getByRole("button", { name: "Open in Decide (SlimeDrift (Godot))" });
+    await jump.waitFor();
+    await jump.click();
+    await page.getByTestId("boring-decisions-view").waitFor();
+    await page.waitForFunction(() => document.activeElement?.id === "boring-decision-card-ny-rail-0");
+    await page.goBack();
+    await rail.locator('[data-rail-project="slimedrift"]').waitFor();
+
+    items.length = 0;
     await page.reload();
     await rail.locator('[data-rail-project="slimedrift"]').waitFor();
     assert.equal(await rail.locator('[data-rail-project="slimedrift"] .shell-v2-rail-badge').count(), 0, "decisions cleared: project badge gone");

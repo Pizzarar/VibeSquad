@@ -96,23 +96,24 @@ test("L1 rework: Needs you list size, open rows, reply, links, Direction", { ski
       await page.waitForFunction(() => document.activeElement?.matches(".composer-row textarea"));
     });
 
-    await t.test("item 4: each strip tile opens its own decision, also two in one lane; blocked promises match", async () => {
+    await t.test("item 4: each strip tile opens Decide at its own ask; blocked promises open Decide", async () => {
       const page = await open(openPage, baseUrl, { items: mk(2), work: [blocked], viewport: { width: 1440, height: 900 } });
       const tiles = page.getByTestId("shell-v2-build-timeline").getByTestId("shell-v2-build-node-gated").getByRole("button");
       await tiles.first().waitFor();
       const labels = await tiles.evaluateAll(els => els.map(e => e.getAttribute("aria-label")));
-      const target = id => page.locator(`[data-need-id="${id}"] .shell-v2-right-fold, [data-need-id="${id}"] .shell-v2-right-need-open`).first();
       for (const id of ["ny-fix-1", "ny-fix-0"]) {
         const idx = labels.findIndex(l => l.includes(`Decision number ${id.slice(-1)}`));
         assert.ok(idx >= 0, `a tile names ${id}: ${labels}`);
         await tiles.nth(idx).click();
-        await page.waitForFunction(i => document.querySelector(`[data-need-id="${i}"] .shell-v2-right-fold`)?.getAttribute("aria-expanded") === "true", id);
-        assert.ok(await inside(page, target(id)), `${id} scrolled into view`);
+        await page.getByTestId("boring-decisions-view").waitFor();
+        await page.waitForFunction(i => document.activeElement?.id === `boring-decision-card-${i}`, id);
+        await page.goBack();
+        await tiles.first().waitFor();
       }
       const gate = labels.findIndex(l => l.includes("Approve the release gate"));
       assert.ok(gate >= 0, "blocked promise tile is named by its title in the label");
       await tiles.nth(gate).click();
-      await page.waitForFunction(() => document.activeElement?.closest('[data-need-id="blocked:gate-1"]'));
+      await page.getByTestId("boring-decisions-view").waitFor();
     });
 
     await t.test("item 6 (B6): no Direction tab; the rail card answers in place and All projects stays in the cockpit", async () => {

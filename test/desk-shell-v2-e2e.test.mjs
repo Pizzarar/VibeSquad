@@ -125,7 +125,12 @@ for (const theme of ["dark", "light"]) {
           .filter(node => { const r = node.getBoundingClientRect(); return r.width > 0 && (r.left < 0 || r.right > innerWidth + 0.5); }).length);
         assert.equal(fits, 0);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-        assert.equal(await page.locator(".shell-v2-slot-mascot, .shell-v2-slot-mascot-more, .shell-v2-slot-stamp, .shell-v2-slot-chrome").count(), 0);
+        // Weird-layer slots: one chrome strip on the frame, one mascot in the station header, and no stamp for a card without a stamp fact.
+        const slot = name => page.locator(`[data-weird-slot="${name}"]`);
+        assert.deepEqual(await box(slot("chrome")), [viewport.width, 6]);
+        assert.deepEqual(await box(slot("mascot")), [40, 40]);
+        assert.equal(await slot("mascot").getAttribute("data-role"), "implementer");
+        assert.equal(await slot("stamp").count(), 0);
         await shot("v2-usage");
 
         // The cockpit auto-selects an active card; a Board pick moves the Hold card target (the removed track column used to).
@@ -148,6 +153,10 @@ for (const theme of ["dark", "light"]) {
         assert.match(await id("shell-v2-selection").innerText(), /^Card: Shell v2 frame · .* · active$/);
         await id("shell-v2-hold-card").click();
         await page.getByRole("button", { name: "Lift hold: Card (Shell v2 frame)" }).waitFor();
+        // The held card gets its stamp, in flow beside the same words.
+        assert.equal(await slot("stamp").getAttribute("data-stamp"), "HELD");
+        assert.deepEqual(await box(slot("stamp")), [72, 20]);
+        assert.equal(await id("shell-v2-stamp-row").innerText(), "On hold.");
         if (viewport.width === 1920) {
           const holdCard = id("shell-v2-hold-card");
           await page.mouse.move(0, 0);

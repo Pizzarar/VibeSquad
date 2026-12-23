@@ -158,3 +158,25 @@ test("L3: a symlinked pin is refused and the pin write never follows a symlink",
   assert.deepEqual(readdirSync(dir).filter(f => f.endsWith(".tmp")), []);
   assert.equal(readFileSync(target, "utf8"), "ORIGINAL");
 });
+
+test("L2: createMock and addMockVersion default to createdBy import and never mint owner", async () => {
+  const { project, opts } = setup();
+  const v1 = await createMock(project, "<!doctype html><html><body>pasted</body></html>", {}, opts);
+  assert.equal(v1.createdBy, "import");
+  const v2 = await addMockVersion(project, v1.artifactId, "<p>v2</p>", { createdBy: "owner" }, opts);
+  assert.equal(v2.createdBy, "import");
+  const v3 = await addMockVersion(project, v1.artifactId, "<p>v3</p>", { createdBy: "seat" }, opts);
+  assert.equal(v3.createdBy, "seat");
+  const v4 = await createMock(project, "<p>claimed</p>", { createdBy: "owner" }, opts);
+  assert.equal(v4.createdBy, "import");
+  assert.deepEqual(listMockVersions(project, v1.artifactId, opts).map(v => v.createdBy), ["import", "import", "seat"]);
+  // Legacy "owner" records already in evidence are still readable as-is (and fail closed in scriptsAllowed).
+  const legacyFile = path.join(opts.homeDir, "scratch", project, "mock-artifacts", v1.artifactId, "v4.html");
+  writeFileSync(legacyFile, "<p>legacy</p>");
+  await registerEvidence({
+    project, kind: "playable", domain: "interaction", objectRef: `mock:${v1.artifactId}`, uri: legacyFile,
+    summary: `Mock ${v1.artifactId} v4`, createdBy: "owner",
+    meta: { mockArtifact: true, artifactId: v1.artifactId, version: 4, bytes: 13, sha256: "x", title: null },
+  }, opts);
+  assert.equal(getMock(project, v1.artifactId, 4, opts).createdBy, "owner");
+});

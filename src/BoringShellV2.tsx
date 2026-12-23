@@ -1,4 +1,5 @@
-import { WorkingSignal, LiveProjectState, StatusUnknownState, useLiveness } from "./WorkingSignal";
+import { WorkingSignal, LiveProjectState, StatusUnknownState, useLiveness, useRunnerLink } from "./WorkingSignal";
+import { liveRunning } from "./workingSignalLogic";
 import { ShellV2NeedsMore, useCockpitAttention, useDirectionQueue } from "./ShellV2DirectionQueue";
 import { ShellV2NeedsChip } from "./shellV2NeedsChip";
 import type { NeedsYouRow } from "./BoringInbox";
@@ -14,12 +15,15 @@ import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
 import { ShellV2TransportBar } from "./ShellV2TransportBar";
 import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
+import { AnswerNoticeDock } from "./BoringDecisionDesk";
 import {
   applyPlain, cockpitTrack, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
   revertProjectToClassic, revertState, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams, type FolderDef, type TeamView } from "./teams";
 import "./boringShellV2.css";
+import "./shellV2Weird.css";
+import { ChromeStrip, PlainToggle } from "./ShellV2Weird";
 import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
 import { projectRailItems } from "./shellV2ProjectRailLogic";
@@ -357,6 +361,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   // No scheduler snapshot, or the last read failed: the header makes no live "Building" claim (the strip uses the same rule).
   const liveGate = useLiveness(!!feed.status && !feed.error);
   const statusUnknown = owner && !liveGate.known;
+  const link = useRunnerLink();
+  const agentsRunning = projectViews.some(view => (!project || view.team.id === project.id) && liveRunning(view.running, link) > 0);
   const wave = project ? feed.status?.projects[project.id.toLowerCase()]?.waveNumber : undefined;
   const waveNumber = typeof wave === "number" && Number.isSafeInteger(wave) && wave > 0 ? wave : undefined;
   const classic = <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>;
@@ -408,6 +414,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
     {onCockpit && <button type="button" onClick={onCockpit}>Back to Cockpit</button>}
     {!(cockpit && project) && <button type="button" className="shell-v2-link" onClick={onSettings}>Settings</button>}
     {!cockpit && classic}
+    {!cockpit && <PlainToggle />}
   </header>;
   const navigate = cockpit && <details className="shell-v2-cockpit-menu" onKeyDown={event => {
     if (event.key !== "Escape" || event.defaultPrevented || !event.currentTarget.open) return;
@@ -422,11 +429,13 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
       {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="menu" />}
       {revert}
       {classic}
+      <PlainToggle />
     </div>
   </details>;
 
   const frame = (stations: ReactNode) => (
     <section className="shell-v2-frame" data-testid="shell-v2-frame" aria-label="Shell v2">
+      <ChromeStrip active={liveGate.known && agentsRunning} needsYou={decideCount > 0} />
       {header}
       {stations}
     </section>
@@ -443,6 +452,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
         status={feed.status} error={feed.error} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
         onRefresh={() => { pending.refresh(); feed.refresh(); }}
         more={<ShellV2NeedsMore queue={direction} onOpen={openAttention} />} />
+      {/* idea-3424: answer notices with no answer surface mounted; in flow under the grid, so they cover nothing */}
+      <AnswerNoticeDock />
     </main>
   </>} />;
 

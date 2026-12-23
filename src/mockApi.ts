@@ -1,5 +1,5 @@
 // @Dra M3b1: thin client for /__vibesquad/mock-artifacts (owner-only, same-origin).
-import type { MockVersion } from "./mockArtifactView";
+import type { MockVersion, UiPackScreen } from "./mockArtifactView";
 import type { WireframeSpec } from "./wireframeSpec";
 
 const BASE = "/__vibesquad/mock-artifacts";
@@ -26,3 +26,9 @@ export const createMockFromSpec = (project: string, spec: string, title?: string
   call<{ artifactId: string; version: number }>(`${BASE}/from-spec`, { project, spec, title }, f);
 export const riffMock = (project: string, id: string, instruction: string, spec?: string, version?: number, f?: typeof fetch) =>
   call<{ artifactId: string; version: number }>(`${BASE}/${encodeURIComponent(id)}/riff`, { project, instruction, spec, version }, f);
+
+// L1: list captured screens and start a mock from one.
+export const listUiPackScreens = async (project: string, f?: typeof fetch) =>
+  (await call<{ screens: UiPackScreen[] }>(`${BASE}/screens?project=${encodeURIComponent(project)}`, undefined, f)).screens;
+export const createMockFromScreen = (project: string, screenId: string, f?: typeof fetch) =>
+  call<{ artifactId: string; version: number; screenId?: string }>(`${BASE}/from-screen`, { project, screenId }, f);

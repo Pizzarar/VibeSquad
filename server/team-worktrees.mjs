@@ -1170,7 +1170,11 @@ function squashPatchMatch(repoRoot, head, ref, git, cache) {
   return false;
 }
 
-/** How long a recently archived run can hold its checkout. */
+/**
+ * How long a recently archived run can hold its checkout (idea-2682 follow-up window). For merged, clean worktrees the
+ * sweep deliberately overrides this with the shorter idea-3484 idle rule (SWEEP_IDLE_WORKER_MS, sweepLiveAgentCwds): a
+ * worker resumed after its tree was swept gets the graceful `worktree removed` refusal (410), not a broken run.
+ */
 export const ZERO_COMMIT_HOLD_MS = 24 * 60 * 60_000;
 
 function withinArchiveHold(agent, now, holdMs) {
@@ -1181,6 +1185,8 @@ function withinArchiveHold(agent, now, holdMs) {
 /**
  * CWDs held by live or resumable agents, including auto-archived workers during their follow-up window (idea-2682).
  * Lost agents still hold their CWD: the roster represents them as closed with `lost: true`.
+ * The worktree sweep uses sweepLiveAgentCwds instead: past SWEEP_IDLE_WORKER_MS an idle finished worker no longer holds a
+ * merged clean tree, even inside this follow-up window (idea-3484 overrides idea-2682 there on purpose; see ZERO_COMMIT_HOLD_MS).
  */
 export function liveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
   const out = [];
@@ -1193,6 +1199,51 @@ export function liveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_H
     if (cwd) out.push(cwd);
   }
   return out;
+}
+
+/**
+ * idea-3484: a worker idle (or auto-archived in its follow-up window) for this long no longer holds its worktree for the
+ * sweep. Config: VS_SWEEP_IDLE_WORKER_HOURS (hours; 0/off disables the rule; anything unparseable disables it too).
+ */
+export const SWEEP_IDLE_WORKER_MS = 6 * 60 * 60_000;
+
+export function sweepIdleWorkerMs(env = process.env) {
+  const raw = String(env?.VS_SWEEP_IDLE_WORKER_HOURS ?? "").trim();
+  if (!raw) return SWEEP_IDLE_WORKER_MS;
+  const h = Number(raw);
+  return Number.isFinite(h) && h > 0 ? h * 60 * 60_000 : null;
+}
+
+const NON_WORKER_PROFILE = /^\s*(lead|brainstorm|buddy|overlord)\b/i;
+const stamp = (v) => (typeof v === "number" ? v : Date.parse(String(v ?? "")));
+
+/**
+ * idea-3484: is this roster record a worker that finished long ago (idle, or auto-archived), so its cwd should not keep its
+ * worktree for the sweep? Fail closed (false = still live): any non-worker role or Lead/Buddy/Overlord profile, any status
+ * but idle, an open tool or pending permission, no readable activity time, or activity newer than `idleMs`. Merged + clean
+ * is the sweep's own verdict afterwards (unmerged / dirty trees are kept whatever this says), and the worktreeInUse probe
+ * still keeps a tree a process sits in.
+ */
+export function idleFinishedWorker(agent, { now = Date.now(), idleMs = sweepIdleWorkerMs() } = {}) {
+  if (!agent || !(Number.isFinite(idleMs) && idleMs > 0) || !Number.isFinite(now)) return false;
+  if (agent.labels?.role !== "worker" || NON_WORKER_PROFILE.test(String(agent.labels?.profile ?? ""))) return false;
+  if (agent.archivedAt || agent.archived) {
+    if (!isAutoArchivedWorker(agent)) return false;
+  } else if (agent.status !== "idle") return false;
+  if (agent.bgHeld) return false; // idea-631: a background shell still runs in the park (review M2)
+  if (agent.openToolSince || !Array.isArray(agent.pendingPermissions) || agent.pendingPermissions.length) return false;
+  const times = [agent.lastActivityAt, agent.lastProgressAt, agent.lastPromptAt, agent.updatedAt, agent.archivedAt].map(stamp).filter(Number.isFinite);
+  if (!times.length) return false;
+  return now - Math.max(...times) >= idleMs;
+}
+
+/**
+ * idea-3484: the live cwds the worktree sweep honours (CLI, server auto-sweep, owner sweep card): liveAgentCwds minus
+ * idleFinishedWorker records. Holds (holdAgentCwds) and the scratch sweep keep the full live set.
+ */
+export function sweepLiveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
+  const list = Array.isArray(agents) ? agents : [];
+  return liveAgentCwds(list.filter((a) => !idleFinishedWorker(a, { now, idleMs })), { now, holdMs });
 }
 
 /** idea-1043: For worktrees with no own commit, hold CWDs for other kinds of recent archives as well. */
@@ -1247,8 +1298,100 @@ export function branchHasOwnCommit(repoRoot, branch, { git = defaultGit } = {}) 
  *  (realpath fails) but is lexically inside still holds the tree, so a live agent's worktree is never removed. */
 export const cwdHoldsWorktree = (wtPath, cwds) => (cwds ?? []).some((c) => c && (isInside(c, wtPath) || lexInside(c, wtPath)));
 
-/** Call before the first destructive step and hold through removal. Runner create/unarchive take the same lock. */
-export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [] } = {}) {
+/**
+ * idea-2253: how long a worktree's own git activity (HEAD / index / reflog / merge state mtimes) holds it. A lead whose roster
+ * cwd is the main checkout but who merges in a merge worktree leaves no roster trace there; its git writes do.
+ */
+export const GIT_ACTIVITY_HOLD_MS = 6 * 60 * 60_000;
+// An operation in progress (merge, cherry-pick, revert, rebase, bisect, a held index/HEAD lock) holds the tree at any age.
+const GIT_OP_MARKERS = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "index.lock", "HEAD.lock"];
+const GIT_ACTIVITY_FILES = ["HEAD", "index", join("logs", "HEAD"), "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "AUTO_MERGE"];
+
+/**
+ * idea-2253: cwds of every process this user can inspect (Linux /proc/<pid>/cwd). null = unknown (callers keep): /proc
+ * unreadable, or a cwd read failing with anything but "gone" / "not allowed". A process that exits mid-scan is skipped, and
+ * so is one we may not inspect (EACCES/EPERM): another user's process, or a non-dumpable one of ours (ssh-agent, systemd
+ * --user). Agents and their shells are ordinary dumpable processes of this user, so they are always readable.
+ * Other platforms: [] (no cheap process-cwd table; the git-op and git-activity signals still hold trees there).
+ */
+export function readProcessCwds({ procRoot = "/proc", platform = process.platform } = {}) {
+  if (platform !== "linux") return [];
+  let names;
+  try {
+    names = readdirSync(procRoot);
+  } catch {
+    return null;
+  }
+  const out = [];
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      out.push(readlinkSync(join(procRoot, name, "cwd")));
+    } catch (e) {
+      if (e?.code === "ENOENT" || e?.code === "ESRCH" || e?.code === "EACCES" || e?.code === "EPERM") continue;
+      return null;
+    }
+  }
+  return out;
+}
+
+/**
+ * idea-2253: is a live agent using `wtPath` even though no roster cwd points at it? Signals, cheapest first:
+ *   git-op-in-progress   a merge / cherry-pick / revert / rebase / bisect is under way, or index.lock / HEAD.lock is held;
+ *   recent-git-activity  the worktree's HEAD, index, reflog or merge files changed within `activityMs`;
+ *   live-process         some process's cwd is the worktree or inside it (Linux /proc; `procCwds` seam).
+ * Returns the keep reason or null. Anything unreadable returns "in-use-unknown" (fail closed: keep).
+ */
+export function worktreeInUse(wtPath, { now = Date.now(), activityMs = GIT_ACTIVITY_HOLD_MS, procCwds = readProcessCwds } = {}) {
+  const gd = worktreeGitDir(wtPath);
+  if (!gd) return "in-use-unknown";
+  try {
+    if (!statSync(gd).isDirectory()) return "in-use-unknown";
+  } catch {
+    return "in-use-unknown";
+  }
+  for (const m of GIT_OP_MARKERS) {
+    try {
+      if (lstatSync(join(gd, m), { throwIfNoEntry: false })) return "git-op-in-progress";
+    } catch {
+      return "in-use-unknown";
+    }
+  }
+  if (activityMs > 0) {
+    for (const f of GIT_ACTIVITY_FILES) {
+      let st;
+      try {
+        st = statSync(join(gd, f), { throwIfNoEntry: false });
+      } catch {
+        return "in-use-unknown";
+      }
+      if (st && now - st.mtimeMs < activityMs) return "recent-git-activity";
+    }
+  }
+  let cwds;
+  try {
+    cwds = procCwds();
+  } catch {
+    cwds = null;
+  }
+  if (!Array.isArray(cwds)) return "in-use-unknown";
+  const real = normPath(wtPath);
+  const lex = lexKey(wtPath);
+  const under = (c, p) => p && (c === p || c.startsWith(p + "/"));
+  for (const raw of cwds) {
+    const c = String(raw ?? "").replace(/ \(deleted\)$/, "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const k = process.platform === "win32" ? c.toLowerCase() : c;
+    if (under(k, real) || under(k, lex)) return "live-process";
+  }
+  return null;
+}
+
+/**
+ * Call before the first destructive step and hold through removal. Runner create/unarchive take the same lock.
+ * `pick(agents, { now })` chooses the cwds that hold (default liveAgentCwds: the full live set, for scratch and R1
+ * retention); the merged-worktree sweep passes sweepLiveAgentCwds so idle finished workers do not hold (idea-3484 H1).
+ */
+export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], pick = liveAgentCwds } = {}) {
   const home = runnerHome(env);
   let release;
   let reason;
@@ -1258,10 +1401,11 @@ export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [] } 
     if (!release) return { reason: "live-cwd-busy" };
     const agents = listRunnerAgentsSync({ env, requireComplete: true });
     const now = Date.now();
-    const cwds = liveAgentCwds(agents, { now });
+    const cwds = pick(agents, { now });
+    if (!Array.isArray(cwds)) throw new Error("live cwd picker returned no list");
     const invalidCwd = cwds.find((cwd) => !isAbsolute(cwd));
     if (invalidCwd) {
-      const agent = agents.find((a) => a.cwd?.trim() === invalidCwd && liveAgentCwds([a], { now }).length);
+      const agent = agents.find((a) => a.cwd?.trim() === invalidCwd && pick([a], { now }).length);
       throw new Error(`relative cwd in ${agent.id}.jsonl`);
     }
     if (![wtPath, ...alsoHold].some((path) => cwdHoldsWorktree(path, cwds))) return { release };
@@ -1490,9 +1634,9 @@ function buildOutputTarget(wtPath, rel) {
 export function removeSweptWorktree(
   repoRoot,
   wtPath,
-  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity, env = process.env, approveRemoval = null } = {},
+  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity, env = process.env, approveRemoval = null, livePick } = {},
 ) {
-  const guard = lockUnusedWorktree(wtPath, { env });
+  const guard = lockUnusedWorktree(wtPath, { env, ...(livePick ? { pick: livePick } : {}) });
   if (guard.reason) return { removed: false, reason: guard.reason };
   try {
     try {
@@ -1693,6 +1837,11 @@ export function throttledLiveCwds(readAgents, { intervalMs = 30_000, clock = Dat
   };
 }
 
+/** idea-3484: throttledLiveCwds with the sweep's rule (sweepLiveAgentCwds: idle finished workers do not hold). */
+export function throttledSweepLiveCwds(readAgents, { intervalMs = 30_000, clock = Date.now, idleMs = sweepIdleWorkerMs() } = {}) {
+  return throttledLiveCwds(readAgents, { intervalMs, clock, pick: (agents) => sweepLiveAgentCwds(agents, { now: clock(), idleMs }) });
+}
+
 /**
  * A `refreshHoldCwds` for sweepMergedWorktrees: like throttledLiveCwds but returns holdAgentCwds (live + archived < 24h) of
  * the roster, so a worker spawned and auto-archived during a long sweep still holds its zero-commit tree. `readAgents` must
@@ -1751,6 +1900,10 @@ function stepGit(git, step, clock = Date.now) {
  *   onProgress     optional (event) => void: { type: "repo" | "worktree" | "result", ... } as the sweep goes (CLI progress).
  *   approveRemoval optional predicate inside the runner lock, for revalidating a scoped approval.
  *   prune          false skips repo-wide worktree metadata pruning after a scoped apply.
+ *   inUseProbe     optional (wtPath) => reason | null (worktreeInUse): checked last before a removal (and before a would-remove);
+ *                  a reason keeps the tree, a throw keeps it ("in-use-unknown").
+ *   removalLivePick (agents, { now }) => cwds: the roster rule lockUnusedWorktree applies under the runner lock at removal
+ *                  (default sweepLiveAgentCwds, idea-3484: idle finished workers do not hold). Pass one with the caller's idleMs.
  * Returns { repoRoot, apply, defaultBranch, refs, results }. Branch refs are never deleted.
  */
 export function sweepMergedWorktrees(
@@ -1775,6 +1928,8 @@ export function sweepMergedWorktrees(
     onProgress = null,
     approveRemoval = null,
     prune = true,
+    inUseProbe = null,
+    removalLivePick = (agents, { now: t }) => sweepLiveAgentCwds(agents, { now: t }),
   } = {},
 ) {
   const repoRootAbs = resolve(repoRoot);
@@ -1847,7 +2002,18 @@ export function sweepMergedWorktrees(
         return keep(dirt.error ? "unreadable" : "dirty");
       }
       if (sizes) r.bytes = dirBytesNoFollow(wt.path);
+      // idea-2253: a live agent using the tree without a roster cwd there (worktreeInUse). A throw keeps it.
+      const inUse = () => {
+        if (typeof inUseProbe !== "function") return null;
+        try {
+          return inUseProbe(wt.path) || null;
+        } catch {
+          return "in-use-unknown";
+        }
+      };
       if (!apply) {
+        const u = inUse();
+        if (u) return keep(u);
         r.action = "would-remove";
         if (!liveKnown) r.liveCheck = "unknown";
         return;
@@ -1877,11 +2043,16 @@ export function sweepMergedWorktrees(
         if (!Array.isArray(fresh)) return keep("hold-cwd-unknown");
         if (cwdHoldsWorktree(wt.path, fresh)) return keep("in-use-no-commits");
       }
+      {
+        // idea-2253: probed last, right before removal, so a process that cd'd in during the sweep is seen.
+        const u = inUse();
+        if (u) return keep(u);
+      }
       if (pinned()) return keep("pinned");
       // The removal itself uses plain git (its own timeout): a `git worktree remove` killed half way would leave a half-deleted
       // tree that reads dirty forever. The build-output delete and link walk stop at the step deadline (nothing removed then).
       const res = removeSweptWorktree(repoRoot, wt.path, {
-        git, buildOutput: dirt.buildOutput, deadline: step.deadline,
+        git, buildOutput: dirt.buildOutput, deadline: step.deadline, livePick: removalLivePick,
         approveRemoval: approveRemoval && (() => approveRemoval(wt)),
       });
       if (res.removed) {
@@ -2968,4 +3139,59 @@ function applyWip(dest, head, commit, git) {
       if (w.mode === "100755" && process.platform !== "win32") chmodSync(abs, 0o755);
     }
   }
+}
+
+/**
+ * idea-3484: the land-or-drop list. From a sweep report (sweepAllRepos / sweepMergedWorktrees results) and the full roster
+ * (archived rows too), the kept unmerged and dirty worktrees grouped by lane: branch, commits ahead of the default branch,
+ * last commit age, owner agent (the newest roster agent whose cwd is in the tree). Read-only: runs `git rev-list --count`
+ * and `git log -1` only. Lane comes from the owner's labels ("?" when no roster agent points at the tree).
+ * Returns { total, lanes: [{ lane, items: [...] }] }, lanes by item count, items by last commit age (oldest first).
+ */
+export function landOrDropReport(report, agents, { git = defaultGit, now = Date.now(), reasons = ["unmerged", "dirty"] } = {}) {
+  const want = new Set(reasons);
+  const index = indexAgentCwds(agents) ?? [];
+  const recent = (a) => Math.max(...[a.lastActivityAt, a.updatedAt, a.archivedAt, a.createdAt].map(stamp).filter(Number.isFinite), -Infinity);
+  const byLane = new Map();
+  let total = 0;
+  for (const repo of report?.repos ?? (report?.results ? [report] : [])) {
+    const base = (repo.refs ?? [])[0] ?? null;
+    for (const r of repo.results ?? []) {
+      if (r.action !== "kept" || !want.has(r.reason)) continue;
+      const p = normPath(r.path) ?? lexKey(r.path);
+      const holders = index.filter((x) => x.cwd === p || x.cwd.startsWith(p + "/")).map((x) => x.agent).sort((a, b) => recent(b) - recent(a));
+      const owner = holders[0] ?? null;
+      const ahead = base && r.head ? Number(tryGit(git, ["rev-list", "--count", `${base}..${r.head}`], repo.repoRoot)?.trim()) : NaN;
+      const ct = r.head ? Number(tryGit(git, ["log", "-1", "--format=%ct", r.head], repo.repoRoot)?.trim()) : NaN;
+      const lane = String(owner?.labels?.lane ?? "").trim() || "?";
+      const item = {
+        repo: repo.name ?? basename(repo.repoRoot ?? ""), path: r.path, branch: r.branch ?? null, reason: r.reason,
+        ahead: Number.isFinite(ahead) ? ahead : null,
+        lastCommitAgeH: Number.isFinite(ct) && ct > 0 ? Math.max(0, Math.round((now - ct * 1000) / 3_600_000)) : null,
+        owner: owner ? { id: owner.id ?? null, title: owner.title ?? null, role: owner.labels?.role ?? null, status: owner.archivedAt ? "archived" : owner.status ?? null } : null,
+      };
+      if (!byLane.has(lane)) byLane.set(lane, []);
+      byLane.get(lane).push(item);
+      total++;
+    }
+  }
+  const lanes = [...byLane].map(([lane, items]) => ({ lane, items: items.sort((a, b) => (b.lastCommitAgeH ?? -1) - (a.lastCommitAgeH ?? -1)) }));
+  lanes.sort((a, b) => b.items.length - a.items.length || a.lane.localeCompare(b.lane));
+  return { total, lanes };
+}
+
+/** idea-3484: landOrDropReport as short markdown (one table per lane). */
+export function formatLandOrDrop(rep) {
+  const cell = (v) => String(v ?? "?").replace(/\|/g, "/").replace(/[\r\n]+/g, " ");
+  const out = [`# Land or drop: ${rep.total} kept worktree(s) (unmerged / dirty)`, ""];
+  for (const { lane, items } of rep.lanes) {
+    out.push(`## @${lane} (${items.length})`, "", "| branch | why | ahead | last commit | owner |", "|---|---|---|---|---|");
+    for (const it of items) {
+      const age = it.lastCommitAgeH == null ? "?" : it.lastCommitAgeH < 48 ? `${it.lastCommitAgeH}h` : `${Math.round(it.lastCommitAgeH / 24)}d`;
+      const owner = it.owner ? `${it.owner.id} ${it.owner.title ?? ""} (${it.owner.status ?? "?"})`.trim() : "none";
+      out.push(`| ${cell(it.branch ?? basename(it.path))} | ${cell(it.reason)} | ${cell(it.ahead)} | ${age} | ${cell(owner)} |`);
+    }
+    out.push("");
+  }
+  return out.join("\n");
 }

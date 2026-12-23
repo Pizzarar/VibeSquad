@@ -13,7 +13,7 @@ export type MockFrameProps = {
   scripts?: boolean;
 };
 
-export default function MockFrame({ html, title = "Mock", className, scripts = true }: MockFrameProps) {
+export default function MockFrame({ html, title = "Mock", className, scripts = false }: MockFrameProps) {
   const built = useMemo(() => getMockFrameProps(html, title, { scripts }), [html, title, scripts]);
   if (!built.ok) {
     return (

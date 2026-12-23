@@ -6373,6 +6373,7 @@ body, :root[data-theme="light"] body { background-color: var(--bg); background-i
 .usage-export { color: var(--cyan-t); text-decoration: none; border: 1px solid var(--line); border-radius: 6px; padding: var(--sp-1, 4px) var(--sp-3, 12px); font-size: 12px; }
 .usage-export:hover, .usage-export:focus-visible { border-color: var(--cyan-t); }
 .usage-low-coverage { margin-left: var(--sp-2, 8px); }
+.usage-coverage-gap { padding: var(--sp-2, 8px) var(--sp-3, 12px); background: color-mix(in srgb, var(--amber) 10%, var(--panel-alt)); border: 1px dashed var(--amber-t); border-radius: 8px; font-size: 12px; color: var(--text); }
 .usage-cohort-prior { font-variant-numeric: tabular-nums; }
 .usage-floor-callout { color: var(--text); }
 

@@ -30,7 +30,6 @@ import {
 import { readableLeadTitle } from "./BoringAgentHeader";
 import { composerSendTitle, describeQueueWait } from "./oneChatQueueReason";
 import { oneChatFoldOn, setOneChatChip, setOneChatRecipient, useOneChatArmed } from "./oneChatPrefill";
-import { useFoldReady } from "./oneChatFoldReady";
 import { draftIdeaInOneChat, focusAtEnd, IDEA_STUB } from "./prefillOverlordChat";
 import { ONE_CHAT_VERB_COMMANDS, verbInfo } from "./oneChatVerbs";
 import "./oneChat.css";
@@ -230,7 +229,6 @@ export function Composer({
   onAskSecondModel,
 }: ComposerProps) {
   // Classic is the default shell (readShell) and has no docked One Chat, so an empty Park drafts `/idea ` in this composer; shell v2 drafts it in One Chat.
-  const oneChatReady = useFoldReady("f11", isBs);
   const parkEmpty = !draft.trim();
   const parkBusy = inboxParking;
   const parkTitle = parkBusy ? "Parking\u2026" : parkEmpty ? "Draft an idea (starts /idea)" : "Park composer draft (1 or multiple newline-separated ideas) straight into Idea Inbox (0 tokens)";
@@ -238,10 +236,21 @@ export function Composer({
   const parkDraft = () => {
     if (parkBusy) return;
     if (!parkEmpty) { onParkToInbox(draft, true); return; }
-    if (oneChatReady && draftIdeaInOneChat()) return;
+    // Look live (the 400ms poll can lag a click); the hook only keeps the button state fresh.
+    if (isBs && draftIdeaInOneChat(true)) return;
     setDraft(IDEA_STUB);
     setCaret(IDEA_STUB.length);
-    requestAnimationFrame(() => { if (taRef.current) focusAtEnd(taRef.current, IDEA_STUB.length); });
+    // Wait for React to commit the draft into the box, else the caret lands on the stale empty value.
+    const t0 = Date.now();
+    const startActive = document.activeElement; // the Park button itself; focus moved elsewhere since = not ours
+    const place = () => {
+      const ta = taRef.current; // re-read: the box can remount
+      if (!ta) return;
+      if (ta.value.length < IDEA_STUB.length) { if (Date.now() - t0 < 500) requestAnimationFrame(place); return; }
+      if (document.activeElement && document.activeElement !== document.body && document.activeElement !== ta && document.activeElement !== startActive) return;
+      focusAtEnd(ta, IDEA_STUB.length);
+    };
+    requestAnimationFrame(place);
   };
   const [dragOver, setDragOver] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);

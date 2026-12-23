@@ -378,3 +378,23 @@ test("A4 R4 M1: failed proposals check shows Couldn't check with Retry, never al
     } finally { await context.close(); }
   }
 });
+
+test("BoringProposalsWaiting aborts in-flight proposals/find on unmount", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  reset(); state.delayMs = 2000;
+  const { context, page } = await open({ width: 1440, height: 900 }, "", { waitProposals: false });
+  const aborted = [];
+  const pageErrors = [];
+  page.on("requestfailed", (req) => {
+    if (req.url().includes("/__vibesquad/proposals/find") && req.failure()?.errorText === "net::ERR_ABORTED") aborted.push(req.url());
+  });
+  page.on("pageerror", (e) => pageErrors.push(e));
+  try {
+    await page.waitForFunction(() => /Checking for proposals/.test(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""), null, { timeout: 5_000 });
+    await page.getByRole("button", { name: "Go to Home" }).click();
+    await page.getByTestId("boring-home-view").waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(2200);
+    assert.ok(aborted.length > 0, "in-flight proposals/find requests were aborted on unmount");
+    assert.deepEqual(pageErrors, []);
+  } finally { await context.close(); }
+});

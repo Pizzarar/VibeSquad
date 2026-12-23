@@ -20,13 +20,17 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   const touched = useRef(new Set<string>());
   const key = teamIds.join("|");
   const resolved = useRef(new Set<string>());  // Squads whose pending check has answered ok at least once
+  const abortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async (manual: boolean) => {
     if (typeof fetch !== "function" || teamIds.length === 0) return;
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
     if (manual) touched.current.clear();
     const settled = await Promise.all(teamIds.map(async (teamId) => {
       try {
-        const res = await fetch(`/__vibesquad/proposals/find?${new URLSearchParams({ teamId, pending: "1" })}`);
+        const res = await fetch(`/__vibesquad/proposals/find?${new URLSearchParams({ teamId, pending: "1" })}`, { signal: ac.signal });
         let body: { ok?: boolean; error?: string; items?: unknown } | null = null;
         try { body = await res.json(); } catch { /* not JSON: reported below with the status */ }
         // "HTTP 200" is never a failure: a success status with the wrong body says what was wrong with the body.
@@ -37,6 +41,7 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
         return { teamId, items: (body.items as ApplyItem[]).filter(isWaiting) };
       } catch (e) { return { teamId, error: (e as Error).message }; }
     }));
+    if (ac.signal.aborted) return;
     const fresh = settled.flatMap((s) => s.items?.map((i) => ({ ...i, teamId: s.teamId })) ?? []);
     const failed = new Set(settled.filter((s) => s.error).map((s) => s.teamId));
     for (const t of settled) if (!t.error) resolved.current.add(t.teamId);
@@ -51,7 +56,7 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
     if (teamIds.some((t) => !resolved.current.has(t))) setProposalStatus("loading");
     void load(false);
     const h = window.setInterval(() => void load(false), POLL_MS);
-    return () => window.clearInterval(h);
+    return () => { window.clearInterval(h); abortRef.current?.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 

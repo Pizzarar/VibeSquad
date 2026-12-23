@@ -326,13 +326,13 @@ test('adapter: with a drain path the hook is ALWAYS installed (even with no drai
   const [entry] = s.hooks.PreToolUse;
   assert.equal(entry.matcher, 'Bash|PowerShell');
   assert.equal(entry.hooks[0].type, 'command');
-  assert.match(entry.hooks[0].command, /^node .*drain-hook\.mjs .*drain\.json"?$/);
+  assert.match(entry.hooks[0].command, /^node .*drain-hook\.mjs --suite-guard .*drain\.json"?$/);
   assert.ok(!/\\/.test(entry.hooks[0].command), 'forward slashes only (bash and cmd)');
 
   const plain = fakeSpawn();
   createClaudeAdapter({ spawnImpl: plain, command: process.execPath, mcp: false, promptsDir: path.join(root, 'p2') })
     .start({ id: 'rn-n', cwd: os.tmpdir(), env: {}, emit() {}, onExit() {} });
-  assert.equal(settingsOf(plain.calls[0].args).hooks, undefined);
+  assert.match(settingsOf(plain.calls[0].args).hooks.PreToolUse[0].hooks[0].command, /drain-hook\.mjs --suite-guard -$/, "no drain path: only the suite guard (idea-3396)");
 });
 
 test('adapter: the installed hook command runs through a shell (paths with spaces) and blocks only while draining', () => {

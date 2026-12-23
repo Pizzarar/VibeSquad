@@ -14,6 +14,11 @@ import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic.ts";
 import { cockpitTrack, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
 import type { WaitingRow } from "./proposalsWaiting.ts";
 import { countsAsNeedsYou, isHiddenLane, type Member, type TeamView } from "./teams.ts";
+import { legacyProfileRole } from "../server/legacy-profile-roles.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { ROLE_KEYS } from "../server/provider-registry.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { REVIEWABLE_ROLES } from "../server/review-rule.mjs";
 
 export type FeatureRow = {
   key: string; name: string;
@@ -158,6 +163,37 @@ type Acc = {
 };
 const STATE_RANK: Record<WorkState, number> = { "needs-owner": 0, running: 1, errored: 2, unknown: 3, idle: 4, done: 5 };
 
+/**
+ * Role key of a spawn profile name, from the shipped tables only: a role key or name ("UX Review" -> ux-review, "Pre-check"), a
+ * role head ("Implement - Gemini"), or an old profile name or alias (server/legacy-profile-roles.mjs: "Check - Haiku" -> pre-check,
+ * "Reviewer" -> review). null when no shipped role claims it (a custom profile) or there is no profile.
+ */
+export function profileRoleKey(profile: string): string | null {
+  const raw = clean(profile);
+  if (!raw) return null;
+  const legacy = legacyProfileRole(raw)?.role;
+  if (legacy) return legacy;
+  const keys = ROLE_KEYS as readonly string[];
+  for (const cand of [raw, raw.split(/\s+-\s+/)[0]]) {
+    const k = cand.toLowerCase().replace(/[\s_]+/g, "-");
+    if (keys.includes(k)) return k;
+  }
+  return null;
+}
+
+/**
+ * Whether a worker writes the feature (its labels.feature may name the row; a reviewer joins its row). The recorded spawn profile decides
+ * through the shipped role table: Implement, Work Order, Art Painter and Planner write (server/review-rule.mjs REVIEWABLE_ROLES); Review,
+ * UX Review, Pre-check and Art Director do not. The title/job word guess (classifyAgent, which reads the profile name too) only decides
+ * for a custom profile or none, and a review or audit guess never writes. A job like "gate answer store" made the guess read "review",
+ * so an Implement writer's labels.feature lost to its worktree name (Desk189 item 6).
+ */
+export function workerWrites(profile: string, agentType: Member["agentType"]): boolean {
+  const role = profileRoleKey(profile);
+  if (role) return (REVIEWABLE_ROLES as Set<string>).has(role);
+  return agentType !== "review" && agentType !== "audit";
+}
+
 export function buildFeatureTimeline({ status, projectId, pending, views, now }: FeatureTimelineInput): FeatureTimeline {
   const view = views.find(v => sameStr(v.team.id, projectId));
   const known = status !== null && !!view;
@@ -277,7 +313,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     return { state: m.agent.status === "running" ? "running" : "idle" };
   };
   const featureOf = (m: Member) => low(clean(labelsOf(m.agent).feature).replace(/\s+/g, " "));
-  const isWriter = (m: Member) => m.kind === "worker" && m.agentType !== "review";
+  const isWriter = (m: Member) => m.kind === "worker" && workerWrites(clean(labelsOf(m.agent).profile), m.agentType);
   const wtOf = (m: Member) => { const wt = managedWorktree(m.agent.cwd); return wt && sameStr(wt.project, projectId) ? wt : null; };
   /** The row an agent names by itself: a work item that lists it, a recorded unit (labels.unit or its worktree), or labels.feature. */
   const ownTarget = (m: Member & { lane: string }): string | null => {
@@ -294,17 +330,22 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     return feat ? `feat:${feat}` : null;
   };
   // A managed worktree's writers' rows. A reviewer or helper with no row of its own joins its writer's row when the worktree's writers
-  // all name one row; writers on different rows (two features in one worktree) leave it on its own worktree row rather than guess.
+  // all name one row; writers on different rows (two features in one worktree), or any writer there that names no row, leave it on its
+  // own worktree row rather than guess (Desk188 low: the unnamed writer may be the one it reviews).
   const writerRowsOfWt = new Map<string, Set<string>>();
+  const unnamedWritersOfWt = new Map<string, number>();
   for (const m of roster) {
-    const wt = wtOf(m), key = isWriter(m) ? ownTarget(m) : null;
-    if (wt && key) { const set = writerRowsOfWt.get(wt.unit) ?? new Set<string>(); set.add(key); writerRowsOfWt.set(wt.unit, set); }
+    const wt = wtOf(m);
+    if (!wt || !isWriter(m)) continue;
+    const key = ownTarget(m);
+    if (key) { const set = writerRowsOfWt.get(wt.unit) ?? new Set<string>(); set.add(key); writerRowsOfWt.set(wt.unit, set); }
+    else unnamedWritersOfWt.set(wt.unit, (unnamedWritersOfWt.get(wt.unit) ?? 0) + 1);
   }
   const targetOf = (m: Member & { lane: string }): string => {
     const own = ownTarget(m);
     if (own) return own;
     const wt = wtOf(m);
-    if (wt) { const rows = writerRowsOfWt.get(wt.unit); return rows?.size === 1 ? [...rows][0] : `wt:${wt.project}/${wt.unit}`; }
+    if (wt) { const rows = writerRowsOfWt.get(wt.unit); return rows?.size === 1 && !unnamedWritersOfWt.get(wt.unit) ? [...rows][0] : `wt:${wt.project}/${wt.unit}`; }
     const other = managedWorktree(m.agent.cwd);
     if (other) return `wt:${other.project}/${other.unit}`;
     return `lane:${low(m.lane)}`;

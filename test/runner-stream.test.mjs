@@ -458,3 +458,30 @@ test('every log event emits a timeline event, including post-thought text that t
   assert.deepEqual(evs.filter((e) => e.kind === 'timeline').map((e) => e.seq), [1, 2, 3, 4, 5]);
   off();
 });
+
+test('idea-3453: an unarchive (follow-up revives an auto-archived worker) re-opens the stream: later roster events reach subscribers again', async () => {
+  const backend = new RunnerBackend({ client: { stream: (h) => { queueMicrotask(() => h.onOpen()); return { close() {} }; } } });
+  backend.listAgents = async () => [{ id: 'rn-1', status: 'idle' }];
+  let snap = { id: 'rn-1', status: 'idle', archivedAt: null };
+  backend.fetchAgent = async () => ({ agent: { ...snap } });
+  const evs = [];
+  const off = backend.subscribeEvents((e) => evs.push(e));
+  await until(() => evs.some((e) => e.kind === 'connected'));
+  const feed = (event) => backend.enqueue((gen) => backend.handleLogEvent({ id: 'rn-1', event }, gen));
+  snap = { ...snap, archivedAt: '2026-12-22T21:37:47.623Z' };
+  feed({ type: 'archive', seq: 1, ts: 1000 });
+  await until(() => evs.some((e) => e.kind === 'remove'));
+  snap = { ...snap, archivedAt: null };
+  feed({ type: 'unarchive', seq: 2, ts: 2000 });
+  feed({ type: 'input', seq: 3, ts: 2100, text: 'follow-up' });
+  snap = { ...snap, status: 'running' };
+  feed({ type: 'status', seq: 4, ts: 2200, status: 'running' });
+  await until(() => evs.filter((e) => e.kind === 'timeline').length === 4);
+  await new Promise((r) => setTimeout(r, 30));
+  const agents = evs.filter((e) => e.kind === 'agent');
+  assert.ok(agents.some((e) => e.agent.archivedAt === null), JSON.stringify(evs));
+  assert.equal(agents.at(-1)?.agent.status, 'running', JSON.stringify(evs));
+  const input = evs.find((e) => e.kind === 'timeline' && e.type === 'input');
+  assert.equal(input?.ts, 2100, 'timeline events carry the log timestamp');
+  off();
+});
