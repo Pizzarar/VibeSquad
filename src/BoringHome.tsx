@@ -992,7 +992,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
             {showAllProjects ? "▾ Show fewer" : `▸ +${hiddenProjects} more projects`}
           </button>
         )}
-        {folderGroups.map(({ folder, views: projects, needsYou, err }) => (
+        {folderGroups.filter(({ folder, views: projects }) => !(folder.name === SLEEP_FOLDER_NAME && folder.asleep && projects.length === 0)).map(({ folder, views: projects, needsYou, err }) => (
           <section key={folder.name} aria-label={folder.name} className="home-mock-folder">
             {folder.name !== SLEEP_FOLDER_NAME && (
               <div className="home-mock-folder-controls">
