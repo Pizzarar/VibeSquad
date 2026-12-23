@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { publishAttention } from "./shellV2AttentionCounts";
 import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems";
 import { cockpitNeeds, cockpitNeedKinds, usePublishedExtras } from "./shellV2CockpitNeeds";
+import { isClosedMirrorRef, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
 import { computeDecideCounts } from "./decideCounts";
+import { DEMO } from "./demoFlag";
+import { demoLog } from "./demo";
 import { forgetRememberedChatAsk, useRememberedChatAsks } from "./decideLink";
 import { ambiguousChatAskBases, chatAskDismissKey, parseScopedChatAskId, scopedChatAskId } from "./decisionLogic";
 import { dismissedVersion, isDecisionDismissed, setAmbiguousChatAskBases, subscribeDismissed } from "./pinActions";
@@ -31,6 +34,9 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
   const proposalsRef = useRef(proposals);
   proposalsRef.current = proposals;
   const teamIdsKey = views.map(view => view.team.id).join("|");
+  const teamIds = useMemo(() => (teamIdsKey ? teamIdsKey.split("|") : []), [teamIdsKey]);
+  const logsByTeam = useTeamLogs(teamIds, { enabled: canDecide, demoFallback: DEMO ? demoLog : undefined });
+  const closedMirrorRefsByProject = useClosedMirrorRefs(decisionsKnown, open, logsByTeam);
   useEffect(() => {
     if (!canDecide || !teamIdsKey || typeof fetch !== "function") return;
     let alive = true;
@@ -123,7 +129,8 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
       for (const raw of snapshots[m.agent.id] ?? []) {
         const canonicalId = scopedChatAskId(raw.id, project);
         const baseId = parseScopedChatAskId(canonicalId).baseId;
-        const answered = raw.answered || isDecisionDismissed(canonicalId, [], {
+        const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, raw.sourceRef);
+        const answered = raw.answered || closedMirror || isDecisionDismissed(canonicalId, [], {
           allowLegacyBase: !ambiguousBaseIds.has(baseId),
           sourceRef: raw.sourceRef,
         });
@@ -144,15 +151,22 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
       const existingIdx = offerIndex.get(canonicalId);
       const existing = existingIdx != null ? offers[existingIdx] : undefined;
       const matchingAnswered = existing?.answered && (!saved.offer.sourceRef || !existing.sourceRef || existing.sourceRef === saved.offer.sourceRef);
+      const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, saved.offer.sourceRef);
       const dismissed = isDecisionDismissed(canonicalId, [], {
         allowLegacyBase: !ambiguousBaseIds.has(baseId),
         sourceRef: saved.offer.sourceRef,
       });
-      if (matchingAnswered || dismissed) {
+      if (matchingAnswered || closedMirror || dismissed) {
         forgettableRemembered.push({ canonicalId, sourceRef: saved.offer.sourceRef });
         continue;
       }
-      if (existingIdx != null) continue;
+      if (existingIdx != null) {
+        // An unanswered newer remembered ask with the same wording must win over an older answered/closed occurrence.
+        if (existing?.answered) {
+          offers[existingIdx] = { ...saved.offer, id: canonicalId, answered: false };
+        }
+        continue;
+      }
       offerIndex.set(canonicalId, offers.length);
       offers.push({ ...saved.offer, id: canonicalId, answered: false });
     }
@@ -177,7 +191,8 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
     if (!project || views.some(v => v.team.id.toLowerCase() === project)) continue;
     const canonicalId = scopedChatAskId(saved.offer.id, project);
     const baseId = parseScopedChatAskId(canonicalId).baseId;
-    if (isDecisionDismissed(canonicalId, [], {
+    const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, saved.offer.sourceRef);
+    if (closedMirror || isDecisionDismissed(canonicalId, [], {
       allowLegacyBase: !ambiguousBaseIds.has(baseId),
       sourceRef: saved.offer.sourceRef,
     })) {

@@ -3,6 +3,7 @@ import { encodeChatTransfer, messageSource } from "./contextChipLogic";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
+import { isClosedMirrorRef, resetClosedMirrorsForTest, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
 import { cardTypeLabel } from "./inboxCardType";
 import { CardPayloadLine } from "./CardPayloadLine";
 import { formatAge, matchesChatDecision } from "./attentionItems";
@@ -812,6 +813,7 @@ export function resetDecisionStoreForTest() {
   filterOverrides = null;
   decisionsTimeoutMs = DECISIONS_TIMEOUT_MS;
   resetDecisionDraftsForTest();
+  resetClosedMirrorsForTest();
 }
 
 /** The decisions feed answers in milliseconds; past this it counts as down. */
@@ -2445,7 +2447,6 @@ export function BoringDecisionDesk({
   const note = useDecisionNote();
   const setNote = setDecisionNote;
   const trimmedNote = note.trim();
-  const [logsByTeam, setLogsByTeam] = useState<Record<string, FeedEntry[]>>({});
   const [logRev, setLogRev] = useState(0);
   const onLogChangedRef = useRef(onLogChanged);
   onLogChangedRef.current = onLogChanged;
@@ -2509,29 +2510,14 @@ export function BoringDecisionDesk({
     return () => setBoringDecisionView(false);
   }, [embedded]);
 
-  // Load per-Squad logs for the live status strip (refetches when logRev bumps after sending).
-  useEffect(() => {
-    if (typeof fetch !== "function" || views.length === 0) return;
-    let live = true;
-    void Promise.all(
-      views.map(async (v) => {
-        try {
-          const res = await fetch(`/__vibesquad/log?team=${encodeURIComponent(v.team.id)}`);
-          if (res.ok) {
-            const rows = await res.json();
-            if (Array.isArray(rows)) return [v.team.id, rows as FeedEntry[]] as const;
-          }
-        } catch {}
-        return [v.team.id, DEMO ? demoLog() : []] as const;
-      }),
-    ).then((pairs) => {
-      if (!live) return;
-      const next: Record<string, FeedEntry[]> = {};
-      for (const [id, rows] of pairs) next[id] = rows;
-      setLogsByTeam(next);
-    });
-    return () => { live = false; };
-  }, [teamKey, logRev]);
+  // Load per-Squad logs into the shared store for the live status strip and closed-mirror checks
+  // (deduped with useCockpitAttention; refetches when logRev bumps after sending or changing waivers).
+  const teamIds = useMemo(() => (teamKey ? teamKey.split("|") : []), [teamKey]);
+  const logsByTeam = useTeamLogs(teamIds, {
+    enabled: teamIds.length > 0,
+    refreshKey: logRev,
+    demoFallback: DEMO ? demoLog : undefined,
+  });
 
   // Clean up timers on unmount. A send still in its undo window goes out now, once: the owner pressed Send, and the Undo
   // bar that could stop it is gone. It keeps this surface's lock, so no other surface can send it again; anything it
@@ -2576,7 +2562,6 @@ export function BoringDecisionDesk({
   }, []);
   const decideTarget = useDecideTarget();
   const rememberedChatAsks = useRememberedChatAsks();
-  const seenLoggedMirrorsRef = useRef<Map<string, Set<string>>>(new Map());
   const decideHeadingRef = useRef<HTMLHeadingElement>(null);
   const heldSectionRef = useRef<HTMLElement>(null);
   const heldHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -2598,42 +2583,7 @@ export function BoringDecisionDesk({
   }, [isOneDecide]);
   // Track message sourceRefs belonging to logged needs-you entries so a closed logged mirror never reappears as a
   // second answerable chat card when the chat transcript still contains the original fence.
-  const closedMirrorRefsByProject = useMemo(() => {
-    if (!store.loaded || store.error) return new Map<string, Set<string>>();
-    const openByProject = new Map<string, Set<string>>();
-    for (const item of store.items) {
-      if (!item.sourceRef) continue;
-      const proj = item.squad.toLowerCase();
-      const set = openByProject.get(proj) ?? new Set<string>();
-      set.add(item.sourceRef);
-      openByProject.set(proj, set);
-      const seen = seenLoggedMirrorsRef.current.get(proj) ?? new Set<string>();
-      seen.add(item.sourceRef);
-      seenLoggedMirrorsRef.current.set(proj, seen);
-    }
-    const closed = new Map<string, Set<string>>();
-    const markClosed = (proj: string, ref: string) => {
-      if (openByProject.get(proj)?.has(ref)) return;
-      const set = closed.get(proj) ?? new Set<string>();
-      set.add(ref);
-      closed.set(proj, set);
-    };
-    for (const [proj, refs] of seenLoggedMirrorsRef.current) {
-      for (const ref of refs) markClosed(proj, ref);
-    }
-    for (const [teamId, entries] of Object.entries(logsByTeam)) {
-      const proj = teamId.toLowerCase();
-      for (const e of entries) {
-        if ((e as { type?: string })?.type !== "needs-you") continue;
-        const refs = (e as { refs?: unknown }).refs;
-        if (!Array.isArray(refs)) continue;
-        for (const r of refs) {
-          if (typeof r === "string" && r.startsWith("message:")) markClosed(proj, r);
-        }
-      }
-    }
-    return closed;
-  }, [store.loaded, store.error, store.items, logsByTeam]);
+  const closedMirrorRefsByProject = useClosedMirrorRefs(store.loaded && !store.error, store.items, logsByTeam);
   const chatCollection = useMemo(() => {
     // First collect every (scope, baseId) across live and remembered asks so legacy unscoped dismissals never hide
     // two projects' asks when the saved id cannot tell them apart.
@@ -2667,7 +2617,7 @@ export function BoringDecisionDesk({
       const proj = projectId.toLowerCase();
       const canonicalId = scopedChatAskId(rawOffer.id, proj);
       const baseId = parseScopedChatAskId(canonicalId).baseId;
-      const closedMirror = Boolean(rawOffer.sourceRef && closedMirrorRefsByProject.get(proj)?.has(rawOffer.sourceRef));
+      const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, proj, rawOffer.sourceRef);
       const answered = rawOffer.answered || closedMirror || isDecisionDismissed(canonicalId, [], {
         allowLegacyBase: !ambiguousBaseIds.has(baseId),
         sourceRef: rawOffer.sourceRef,
@@ -2841,7 +2791,7 @@ export function BoringDecisionDesk({
         const observed = chatOffersByProject.get(proj)?.find((o) =>
           o.id === canonicalId && (!saved.offer.sourceRef || !o.sourceRef || o.sourceRef === saved.offer.sourceRef),
         );
-        const closedMirror = Boolean(saved.offer.sourceRef && closedMirrorRefsByProject.get(proj)?.has(saved.offer.sourceRef));
+        const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, proj, saved.offer.sourceRef);
         const dismissed = isDecisionDismissed(canonicalId, [], {
           allowLegacyBase: !chatCollection.ambiguousBaseIds.has(baseId),
           sourceRef: saved.offer.sourceRef,
@@ -2883,7 +2833,7 @@ export function BoringDecisionDesk({
           forgetAskSend(key);
           continue;
         }
-        if (parsed.scope && sourceRef && closedMirrorRefsByProject.get(parsed.scope)?.has(sourceRef)) {
+        if (parsed.scope && isClosedMirrorRef(closedMirrorRefsByProject, parsed.scope, sourceRef)) {
           forgetAskSend(key);
           continue;
         }
