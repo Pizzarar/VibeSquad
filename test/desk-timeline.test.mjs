@@ -197,7 +197,7 @@ test("Timeline derives waves, dependencies, lenses and empty/error-safe storage 
 });
 
 test("Timeline registration is a scoped station with no shell/track/rail overlap", () => {
-  assert.deepEqual(stationTabs.slice(0, 4).map(tab => tab.id), ["try", "direction", "timeline", "storybook"]);
+  assert.deepEqual(stationTabs.slice(0, 4).map(tab => tab.id), ["try", "timeline", "storybook", "blueprint"]);
   assert.equal(stationTabs.find(tab => tab.id === "timeline").n, 16);
   const descriptor = readFileSync(new URL("../src/stations/timeline.ts", import.meta.url), "utf8");
   const builtins = readFileSync(new URL("../src/stations/builtins.ts", import.meta.url), "utf8");
