@@ -170,3 +170,10 @@ test("vs profiles cites the Neon web evidence for top Implement", t => {
   assert.equal(top.tier, "top");
   assert.deepEqual(top.capabilities["antigravity-cli"], { rank: 1, scoreSource: modelRowOf("gemini-4-neon").webScoreSource });
 });
+
+test("vs profiles shows claude-opus-5-6 first on the Lead line", (t) => {
+  const { run } = setup(t);
+  const r = run([]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^Lead · label=lead · tier=top · claude=claude-opus-5-6\/high >/m);
+});
