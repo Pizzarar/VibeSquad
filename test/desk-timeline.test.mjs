@@ -33,6 +33,8 @@ async function loadTimelineModule() {
     "./paseo": moduleUrl("export const sendMessage = async () => {};"),
     "./ShellV2PromiseTrack": moduleUrl("export const ApprovalDialog = () => null, usePendingPromises = () => ({ rows: [] });"),
     "./shellV2BugsHits": moduleUrl("export const fetchBugsHits = async () => ({ hits: [], more: 0 }), subscribeBugsHits = () => () => {};"),
+    "./shellV2Stamp": moduleUrl("export const stampFor = () => null;"),
+    "./ShellV2Weird": moduleUrl("export const StampRow = () => null;"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
     "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
     "./FeatureTimelineView": moduleUrl("export const FeatureTimelineView = () => null;"),
