@@ -260,12 +260,16 @@ export function managedWorktree(cwd: unknown): { project: string; unit: string }
   const m = /\/\.vibesquad\/worktrees\/([^/]+)\/([^/]+)/.exec(clean(cwd).replace(/\\/g, "/"));
   return m ? { project: low(m[1]), unit: low(m[2]) } : null;
 }
-function jobOf(m: Member): string {
-  const l = labelsOf(m.agent);
-  const fromLabel = featureName(l.job);
-  if (fromLabel) return fromLabel;
+/** Recorded job title: labels.job, else the agent's own title ("Desk160 · Fix login" -> "Fix login"). `banned` texts are never a title. */
+function jobOf(m: Member, banned: (text: string) => boolean): string {
   const title = clean(m.agent.title);
-  return title.includes("·") ? featureName(title) : "";
+  const dot = title.indexOf("·");
+  const parts = dot < 0 ? [title] : [title.slice(dot + 1), title.slice(0, dot)];
+  for (const raw of [labelsOf(m.agent).job, ...parts.filter(shortTitle)]) {
+    const text = featureName(raw);
+    if (text && !banned(text)) return text;
+  }
+  return "";
 }
 
 type Cand = { rank: Rank; text: string };
@@ -322,6 +326,16 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     laneDefs.set(low(def.id), def);
     registry.set(low(def.id), def.state === "removed" || isHiddenLane(view!.team, def));
   }
+
+  // The project's name, a lane's code or an agent id says nothing about the work: never a row title.
+  const notTitles = new Set<string>([projectId, view?.team.name, ...[...laneDefs.values()].map(d => d.code)].map(v => norm(clean(v))).filter(Boolean));
+  const agentIds = new Set((view?.lanes ?? []).flatMap(l => l.members.map(m => norm(m.agent.id))));
+  const banned = (text: string) => { const n = norm(text); return !n || notTitles.has(n) || agentIds.has(n); };
+  /** The name someone gave the lane, or "" when it only repeats its id, its code or the project. */
+  const laneTitle = (lane: string): string => {
+    const name = clean(laneName.get(low(lane)));
+    return !name || sameStr(name, lane) || banned(name) ? "" : featureName(name);
+  };
 
   // Roster: live members by lane. Members of a hidden or removed lane never appear.
   // Closed/archived workers in visible lanes are kept aside only to keep a non-landed promise row idle/quiet (never running/done/"not started").
@@ -588,7 +602,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     if (needs || erroredLead) {
       const tone = m.attention?.tone;
       if (tone === "error" || (!tone && erroredLead)) {
-        return { state: "errored", dismiss: { id: m.agent.id, reason: m.agent.lastError ?? "error", name: jobOf(m) } };
+        return { state: "errored", dismiss: { id: m.agent.id, reason: m.agent.lastError ?? "error", name: jobOf(m, banned) } };
       }
       return { state: "needs-owner", ask: clean(m.attention?.reason) || "Needs you" };
     }
@@ -761,7 +775,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
       const wn = featureName(worktreeSlug(wt.unit, lanePrefixes(laneDefs.get(low(m.lane)), m.lane)));
       if (wn) a.cands.push({ rank: "worktree", text: wn });
     }
-    const job = jobOf(m);
+    const job = jobOf(m, banned);
     if (job) a.cands.push({ rank: writer ? "writer" : "helper", text: job });
     if (st.state === "running") {
       const t = openToolOf(m.agent, now);
@@ -806,7 +820,8 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     if (inLane.length) {
       const best = [...inLane].sort((x, y) => Math.min(...x.states.map(s => STATE_RANK[s.state])) - Math.min(...y.states.map(s => STATE_RANK[s.state])))[0];
       absorb(best, m, st);
-    } else {
+    } else if (st.state !== "running") {
+      // A lead or Buddy alone is not a feature; only its question or its error is news.
       absorb(acc(`lane:${low(m.lane)}`, m.lane), m, st);
     }
   }
@@ -843,16 +858,17 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     const best = [...a.states].sort((x, y) => STATE_RANK[x.state] - STATE_RANK[y.state])[0];
     if (!best) continue;
     const state = best.state;
-    const pick = RANKS.flatMap(r => a.cands.filter(c => c.rank === r))[0];
+    const pick = RANKS.flatMap(r => a.cands.filter(c => c.rank === r && !banned(c.text)))[0];
     const lane = a.laneIds[0] ?? "";
-    const name = pick?.text ?? featureName(laneName.get(low(lane)) ?? lane);
     // Only the owner-routed error is the owner's to dismiss; a mixed row dismisses only when it is itself errored.
     // Every owner-dismissable agent error stays on the row, even when another agent keeps it running (Desk174 M1/M2).
     const errors = a.states.flatMap(s => s.dismiss ? [s.dismiss] : []).filter((e, i, all) => all.findIndex(x => x.id === e.id) === i);
     const onlyErrors = errors.length > 0 && a.states.every(s => !!s.dismiss);
     const first = errors[0];
     const dismiss = state === "errored" && first ? { id: first.id, reason: first.reason } : null;
-    const finalName = name || (laneName.get(low(lane)) ?? "Unnamed work");
+    const chatOnly = a.agentIds.length > 0 && a.agentIds.every(id => { const m = rosterById.get(id); return !!m && m.kind !== "worker"; });
+    const finalName = pick?.text || laneTitle(lane)
+      || (chatOnly && state === "needs-owner" ? "Question for you" : chatOnly && state === "errored" ? "Coordinator stopped on an error" : "Unnamed work");
     const actionableItems = state === "needs-owner" ? [...a.actionableItems] : [];
     const actionableWorkId = state === "needs-owner" && actionableItems.length === 1 && actionableItems[0].kind === "held-work"
       ? actionableItems[0].id
@@ -989,7 +1005,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     let text = "";
     if (i.source === "work" && w) text = featureName(w.nextAction) || promiseTitle(w) || proposalTitle(w) || featureName(units.get(low(w.workId))?.goal) || "";
     else text = featureName(i.title);
-    if (!text) text = featureName(laneName.get(low(laneId))) ? `Queued work in ${laneName.get(low(laneId))}` : "Queued work";
+    if (!text) text = laneTitle(laneId) ? `Queued work in ${laneName.get(low(laneId))}` : "Queued work";
     const unitId = i.source === "laneNext" ? i.key.split(":").slice(2).join(":") : "";
     if ((unitId && featureIds.has(low(unitId))) || (i.workId && featureIds.has(low(i.workId)))) continue;
     // Deduplicate strictly by recorded identity so distinct promises/work/proposals/units sharing a title never vanish.

@@ -92,10 +92,9 @@ test("grouping 4 + lead rule: lane row only for plain workers; a lead joins an e
   assert.equal(t.shown.length, 1);
   assert.equal(t.shown[0].key, "lane:a");
   assert.deepEqual(t.shown[0].agentIds.sort(), ["b1", "l1", "w1", "w2"]);
-  // a lead alone with nothing else in its lane is its own lane row
-  const only = run(status(), [view([{ lane: L("a"), members: [member(agent("l1"), { kind: "lead", agentType: "lead" })] }])]);
-  assert.equal(only.shown.length, 1);
-  assert.equal(only.shown[0].nameSource, "lane");
+  // a running lead or Buddy alone with nothing else in its lane is not a feature: no row
+  const only = run(status(), [view([{ lane: L("a"), members: [member(agent("l1"), { kind: "lead", agentType: "lead" }), member(agent("b1"), { kind: "brainstorm", agentType: "brainstorm" })] }])]);
+  assert.equal(only.shown.length + only.quiet.length, 0);
 });
 
 test("lead needs-you escalates the lane's feature to needs-owner with the ask", () => {
@@ -315,9 +314,28 @@ test("rule 5: next clips on a word boundary near 110, null when empty, a bare sl
   assert.equal(mk("rn-051b6ec79eca").next, null);
 });
 
-test("rule 6: a lead alone in a lane with nothing recorded shows the lane name", () => {
-  const t = run(status(), [view([{ lane: L("a", { name: "Alpha" }), members: [member(agent("l1"), { kind: "lead", agentType: "lead" })] }])]);
-  assert.deepEqual([t.shown[0].name, t.shown[0].nameSource], ["Alpha", "lane"]);
+test("rule 6: a lead alone makes a row only when it asks or errored, named by the lane's own name", () => {
+  const lead = (over, m = {}) => run(status(), [view([{ lane: L("a", { name: "Alpha" }), members: [member(agent("l1", over), { kind: "lead", agentType: "lead", ...m })] }])]);
+  assert.equal(lead({}).shown.length, 0);
+  const ask = lead({ status: "idle" }, { attention: attn("needs-you", "Pick a colour?") });
+  assert.deepEqual([ask.shown[0].name, ask.shown[0].nameSource, ask.shown[0].state], ["Alpha", "lane", "needs-owner"]);
+  const err = lead({ status: "error", lastError: "boom" }, { attention: attn("error", "boom") });
+  assert.deepEqual([err.shown[0].name, err.shown[0].state], ["Alpha", "errored"]);
+});
+
+test("a title is never the project name, a lane code or an agent id", () => {
+  const hub = L("site-hub", { name: "Site", code: "sit" });
+  const lead = (over = {}, m = {}) => member(agent("l1", { title: "Hub12 · Site", ...over }), { kind: "lead", agentType: "lead", ...m });
+  const go = (...members) => run(status(), [{ team: { id: P, name: "Site", lanes: [hub] }, lanes: [{ lane: hub, members }] }]);
+  assert.equal(go(lead()).shown.length, 0, "a running hub lead is not a feature");
+  const names = t => [...t.shown, ...t.quiet].map(r => r.name);
+  assert.deepEqual(names(go(lead(), member(agent("w1", { title: "Hub13 · Fix the login page" })))), ["Fix the login page"]);
+  assert.deepEqual(names(go(member(agent("w1", { title: "Fix the login page" })))), ["Fix the login page"], "a recorded title without a worker name counts");
+  assert.deepEqual(names(go(member(agent("w1", { title: "Header polish · Site" })))), ["Header polish"], "the project after the dot is not the name");
+  assert.deepEqual(names(go(member(agent("w1", { title: "Hub14 · Site" })))), ["Unnamed work"]);
+  assert.deepEqual(names(go(member(agent("w1", { labels: { feature: "Site", job: "sit" }, title: "Hub15" })))), ["Unnamed work"]);
+  assert.deepEqual(names(go(lead({ status: "idle" }, { attention: attn("needs-you", "Pick a colour?") }))), ["Question for you"]);
+  assert.deepEqual(names(go(lead({ status: "error", lastError: "boom" }, { attention: attn("error", "boom") }))), ["Coordinator stopped on an error"]);
 });
 
 test("approved: awaiting-start promises leave coming, keep order; landed is done; in-progress and others per rule", () => {
