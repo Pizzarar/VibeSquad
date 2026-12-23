@@ -160,3 +160,14 @@
 .wf-insb .wf-in { flex: none; }
 .wf-insb .wf-sel { height: 28px; }
 .wf-brief .wf-rw { flex-wrap: wrap; }
+
+/* Unified one-tab shell (L4): Mock / Boxes / Diff switch */
+.wf-unified { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; background: var(--bg); color: var(--text); }
+.wf-viewbar { display: flex; align-items: center; gap: 10px; flex: none; padding: 6px 10px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.wf-viewtitle { font-size: 13px; font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wf-viewtabs { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 6px; background: var(--well); border: 1px solid var(--line); }
+.wf-viewtab { height: 26px; padding: 0 12px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.wf-viewtab:hover { color: var(--text); }
+.wf-viewtab.on { background: var(--panel-hi); color: var(--text); box-shadow: var(--bevel); }
+.wf-viewtab:focus-visible { outline: 2px solid var(--mint-t); outline-offset: 1px; }
+.wf-viewpanel { flex: 1 1 0; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: auto; }

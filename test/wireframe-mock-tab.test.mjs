@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   WIREFRAME_MOCK_TAB_PREFIX,
+  migrateWireframeTabId,
   parseWireframeMockTabId,
   wireframeMockTabId,
 } from "../src/stations/wireframeMockTab.ts";
@@ -27,4 +28,23 @@ test("parseWireframeMockTabId round-trips valid ids and rejects invalid ones", (
   assert.equal(parseWireframeMockTabId("wireframe:mock:a:b"), null);
   assert.equal(parseWireframeMockTabId("mock_x"), null);
   assert.equal(parseWireframeMockTabId(/** @type {any} */ (null)), null);
+});
+
+test("migrateWireframeTabId migrates wireframe:mock:<id> to wireframe:<screenId> and preserves screen tabs", () => {
+  assert.deepEqual(migrateWireframeTabId("wireframe:mock:mock_x"), {
+    tabId: "wireframe:settings",
+    screenId: "settings",
+    artifactId: "mock_x",
+  });
+  assert.deepEqual(
+    migrateWireframeTabId("wireframe:mock:mock_x", (id) => (id === "mock_x" ? "decide" : undefined)),
+    { tabId: "wireframe:decide", screenId: "decide", artifactId: "mock_x" },
+  );
+  assert.deepEqual(migrateWireframeTabId("wireframe:cockpit"), {
+    tabId: "wireframe:cockpit",
+    screenId: "cockpit",
+  });
+  assert.equal(migrateWireframeTabId("wireframe:mock:../x"), null);
+  assert.equal(migrateWireframeTabId("wireframe:"), null);
+  assert.equal(migrateWireframeTabId("station:blueprint"), null);
 });

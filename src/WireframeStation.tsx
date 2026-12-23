@@ -10,7 +10,15 @@ import { getWireframe, putWireframe } from "./wireframeApi";
 import type { GridKind } from "./wireframeGrid";
 import { builtLayoutFor, builtOnlyNotes, diffLayouts, diffToast, type Mismatch } from "./wireframeDiff";
 
-export type WireframeBodyProps = { project: string; screenId?: string; artifactId?: string };
+export type WireframeBodyProps = {
+  project: string;
+  screenId?: string;
+  artifactId?: string;
+  diffMode?: boolean;
+  onDiffModeChange?: (on: boolean) => void;
+  onScreenChange?: (screenId: string) => void;
+  onPin?: (pinned: boolean) => void;
+};
 export const DEFAULT_SCREEN = "settings";
 const SCREEN_NAMES = new Map([
   ["settings", "Settings"],
@@ -48,7 +56,15 @@ function loadDraft(project: string, screenId: string) {
   };
 }
 
-function Editor({ project, screenId, artifactId, onScreen }: { project: string; screenId: string; artifactId?: string; onScreen: (id: string) => void }) {
+function Editor({ project, screenId, artifactId, diffMode, onDiffModeChange, onPin, onScreen }: {
+  project: string;
+  screenId: string;
+  artifactId?: string;
+  diffMode?: boolean;
+  onDiffModeChange?: (on: boolean) => void;
+  onPin?: (pinned: boolean) => void;
+  onScreen: (id: string) => void;
+}) {
   const [st, dispatch] = useReducer(reduce, undefined, () => initState(loadDraft(project, screenId)));
   const first = useRef(st.data);
   const [syncState, setSyncState] = useState<SyncState>("syncing");
@@ -105,9 +121,22 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
   };
   // The box carrying the screenId can be deleted while diff is on: built goes null, so drop the diff state rather than leave the button pressed.
   useEffect(() => { if (diff.on && !built) setDiff({ on: false, nobuilt: false, dismissed: false }); }, [diff.on, built]);
+  useEffect(() => {
+    if (diffMode === undefined) return;
+    if (diffMode) {
+      setDiff((cur) => (cur.on || cur.nobuilt) ? cur : (builtLayoutFor(screenId, d.boxes, d.cols, d.rows) ? { on: true, nobuilt: false, dismissed: false } : { on: false, nobuilt: true, dismissed: false }));
+    } else {
+      setDiff((cur) => (!cur.on && !cur.nobuilt) ? cur : { on: false, nobuilt: false, dismissed: false });
+    }
+  }, [diffMode, screenId, d.boxes, d.cols, d.rows]);
   const toggleDiff = () => {
-    if (diff.on) { setDiff({ on: false, nobuilt: false, dismissed: false }); return; }
+    if (diff.on || diff.nobuilt) {
+      setDiff({ on: false, nobuilt: false, dismissed: false });
+      onDiffModeChange?.(false);
+      return;
+    }
     setDiff(builtLayoutFor(screenId, d.boxes, d.cols, d.rows) ? { on: true, nobuilt: false, dismissed: false } : { on: false, nobuilt: true, dismissed: false });
+    onDiffModeChange?.(true);
   };
   const add = useCallback((kind: GridKind, at?: [number, number]) => { if (yours) dispatch({ type: "add", kind, id: freshId(d.boxes), at }); }, [yours, d.boxes]);
   const rect = useCallback((id: string, r: Rect, verb: "Moved" | "Resized") => dispatch({ type: "setRect", id, rect: r, verb }), []);
@@ -158,7 +187,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
         <button type="button" className={`wf-btn sm${diff.on ? " danger" : ""}`} aria-pressed={diff.on} onClick={toggleDiff} data-testid="wf-diff">Diff vs built</button>
         <button type="button" className="wf-btn sm" onClick={openBlueprint} title="Open the Blueprint station: the live map of screens" data-testid="wf-blueprint">Open in Blueprint</button>
         <button type="button" className={`wf-btn sm${showBrief ? " go" : ""}`} aria-pressed={showBrief} onClick={() => setShowBrief(!showBrief)}>Agent brief</button>
-        <button type="button" className="wf-btn sm primary" onClick={() => dispatch({ type: "pin" })}>{d.pinned ? "Unpin" : "Pin as layout"}</button>
+        <button type="button" className="wf-btn sm primary" onClick={() => { dispatch({ type: "pin" }); onPin?.(!d.pinned); }}>{d.pinned ? "Unpin" : "Pin as layout"}</button>
       </div>
 
       {bpMsg ? <div className="wf-toast top" role="status" data-testid="wf-bp-toast"><span>{bpMsg}</span><button type="button" className="wf-lnk" onClick={() => setBpMsg(null)}>Dismiss</button></div> : null}
@@ -274,9 +303,13 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
   );
 }
 
-/** Station body. `screenId` is the open screen (tab kind `wireframe:<screenId>`); `artifactId` rides along for the `wireframe:mock:<id>` diff tab (U3). */
-export default function WireframeStation({ project, screenId, artifactId }: WireframeBodyProps) {
+/** Station body. `screenId` is the open screen (tab kind `wireframe:<screenId>`); `artifactId` rides along for the linked mock. */
+export default function WireframeStation({ project, screenId, artifactId, diffMode, onDiffModeChange, onScreenChange, onPin }: WireframeBodyProps) {
   const [scr, setScr] = useState(screenId || DEFAULT_SCREEN);
   useEffect(() => { if (screenId) setScr(screenId); }, [screenId]);
-  return <Editor key={`${project}\u0000${scr}`} project={project} screenId={scr} artifactId={artifactId} onScreen={setScr} />;
+  const handleScreen = (next: string) => {
+    setScr(next);
+    onScreenChange?.(next);
+  };
+  return <Editor key={`${project}\u0000${scr}`} project={project} screenId={scr} artifactId={artifactId} diffMode={diffMode} onDiffModeChange={onDiffModeChange} onPin={onPin} onScreen={handleScreen} />;
 }
