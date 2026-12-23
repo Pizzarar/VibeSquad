@@ -188,7 +188,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
   }) : [];
   for (const saved of rememberedChatAsks.values()) {
     const project = saved.projectId.toLowerCase();
-    if (!project || views.some(v => v.team.id.toLowerCase() === project)) continue;
+    if (project && views.some(v => v.team.id.toLowerCase() === project)) continue;
     const canonicalId = scopedChatAskId(saved.offer.id, project);
     const baseId = parseScopedChatAskId(canonicalId).baseId;
     const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, saved.offer.sourceRef);
