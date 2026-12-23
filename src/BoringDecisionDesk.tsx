@@ -1,14 +1,22 @@
 import { ContextChip } from "./ContextChip";
 import { openContextAnswer } from "./chatContext";
 import { messageSource } from "./contextChipLogic";
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
 import { cardTypeLabel } from "./inboxCardType";
 import { CardPayloadLine } from "./CardPayloadLine";
 import { formatAge } from "./attentionItems";
-import { etDateTime } from "./etTime";
-import { splitCreativeQuestions } from "./decisionLogic";
+import { etClock, etDateTime } from "./etTime";
+import { clearDecideTarget, useDecideTarget } from "./decideLink";
+import { computeDecideCounts } from "./decideCounts";
+import { InboxChatDecisions, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
+import type { ChatDecisionState } from "./DecisionCard";
+import { dismissDecision } from "./pinActions";
+import { clearNeedsYou, getPaseoState, sendMessage } from "./paseo";
+import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
+import { getDeviceRole, getLocalReadOnly } from "./userName";
+import { alternativeText, approvalText, splitCreativeQuestions } from "./decisionLogic";
 import { laneCode, laneDisplayName } from "./boringLocation";
 import { isHubPin, isLive, liveBuddyId, pinsForSquad, quickBugsChipState } from "./pins";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -2072,41 +2080,185 @@ export function DecisionDeskWorkspace({ active, attention, centerTitle, children
   return (
     // Keep the workspace subtree mounted as the frame adds or removes its columns.
     <div className={active ? "boring-decision-desk shell-v2-workspace" : "boring-frame-content"}
-      data-testid={active ? "shell-v2-workspace" : undefined} data-no-needs={(active && !desk) || undefined}>
-      {desk ? <section className="shell-v2-column" aria-labelledby="shell-v2-attention-title">
-        <WorkspaceTitle id="shell-v2-attention-title">Needs you</WorkspaceTitle>
-        <div className="shell-v2-attention-body">{attention}</div>
-      </section> : !active && <section className="boring-frame-content"><div className="boring-frame-content">{attention}</div></section>}
+      data-testid={active ? "shell-v2-workspace" : undefined} data-no-needs={active || undefined}>
+      {!active && <section className="boring-frame-content"><div className="boring-frame-content">{attention}</div></section>}
       <section className={active ? "shell-v2-column shell-v2-center" : "boring-frame-content"}
         aria-labelledby={active ? "shell-v2-center-title" : undefined}>
-        {active && <WorkspaceTitle id="shell-v2-center-title">{centerTitle}</WorkspaceTitle>}
-        {children}
+        {active && <WorkspaceTitle id="shell-v2-center-title">{desk ? "Decide" : centerTitle}</WorkspaceTitle>}
+        {desk ? attention : children}
       </section>
     </div>
   );
 }
 
+const pendingOneDecideChatAsks = new Set<string>();
+
+function OneDecideChatAskCard({
+  projectId,
+  projectName,
+  agentId,
+  agentTitle,
+  offer,
+  targeted,
+}: {
+  projectId: string;
+  projectName: string;
+  agentId: string;
+  agentTitle: string;
+  offer: ChatDecisionState;
+  targeted: boolean;
+}) {
+  const [reply, setReply] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const canAnswer = getDeviceRole() === "owner" && !getLocalReadOnly();
+
+  const send = async (text: string) => {
+    if (!canAnswer || pendingOneDecideChatAsks.has(offer.id)) return;
+    pendingOneDecideChatAsks.add(offer.id);
+    setBusy(true);
+    setErr("");
+    try {
+      await sendMessage(agentId, text);
+      const agent = getPaseoState().agents.get(agentId);
+      if (agent && ownerNeedsYouOf(agent)) await clearNeedsYou(agent, { optimistic: true }).catch(() => undefined);
+      dismissDecision(offer.id);
+    } catch (e) {
+      setErr(`Could not send: ${(e as Error)?.message ?? e}`);
+    } finally {
+      pendingOneDecideChatAsks.delete(offer.id);
+      setBusy(false);
+    }
+  };
+
+  const dismiss = () => {
+    if (!canAnswer || pendingOneDecideChatAsks.has(offer.id)) return;
+    dismissDecision(offer.id);
+  };
+
+  return (
+    <article
+      tabIndex={-1}
+      className={`boring-decision-card boring-chat-ask-card${targeted ? " is-flash" : ""}`}
+      data-ask-id={offer.id}
+      data-targeted={targeted || undefined}
+      data-testid={`decide-chat-ask-${offer.id}`}
+      data-project-id={projectId}
+    >
+      <div className="boring-decision-card-meta">
+        <span className="boring-decision-tag is-chat">chat</span>
+        <span>{projectName} › Desk · {agentTitle}</span>
+      </div>
+      <div className="boring-decision-ask">{offer.summary}</div>
+      {offer.decides && (
+        <div className="boring-decision-decides">
+          <span className="boring-decision-decides-label">Decides:</span> {offer.decides}
+        </div>
+      )}
+      {canAnswer && (
+        <>
+          <div className="boring-decision-choices" role="group" aria-label={`Options for ${offer.summary}`}>
+            {offer.action && (
+              <button
+                type="button"
+                className="boring-decision-choice is-lean suggested"
+                data-testid={`decide-chat-lean-${offer.id}`}
+                disabled={busy}
+                onClick={() => void send(approvalText(offer))}
+              >
+                <span className="boring-decision-choice-tag">Lean</span>
+                <span>{offer.action}</span>
+              </button>
+            )}
+            {offer.alternatives.map((alt, idx) => (
+              <button
+                key={`${offer.id}-alt-${idx}`}
+                type="button"
+                className="boring-decision-choice"
+                data-testid={`decide-chat-alt-${offer.id}-${idx}`}
+                disabled={busy}
+                onClick={() => void send(alternativeText(alt))}
+              >
+                <span className="boring-decision-choice-tag is-alt">Or</span>
+                <span>{alt}</span>
+              </button>
+            ))}
+          </div>
+          <div className="boring-decision-answer-row">
+            <input
+              type="text"
+              className="boring-decision-input"
+              data-testid={`decide-chat-input-${offer.id}`}
+              aria-label={`Reply to ${offer.summary}`}
+              placeholder="Type a reply…"
+              disabled={busy}
+              value={reply}
+              onChange={(e) => setReply(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && reply.trim()) {
+                  e.preventDefault();
+                  void send(reply.trim());
+                }
+              }}
+            />
+            {reply.trim() && (
+              <button
+                type="button"
+                className="boring-decision-send-btn"
+                data-testid={`decide-chat-send-${offer.id}`}
+                disabled={busy}
+                onClick={() => void send(reply.trim())}
+              >
+                Send
+              </button>
+            )}
+            <button
+              type="button"
+              className="boring-decision-dismiss"
+              data-testid={`decide-chat-dismiss-${offer.id}`}
+              disabled={busy}
+              onClick={dismiss}
+            >
+              Not now
+            </button>
+          </div>
+        </>
+      )}
+      {err && <div className="boring-decision-row-err" role="alert">{err}</div>}
+    </article>
+  );
+}
+
 export function BoringDecisionDesk({
   views,
+  folders = [],
   now,
   onOpenAgent,
   onOpenProject,
+  onOpenNeedsRow,
   undoMs = DECISION_UNDO_MS,
   scope,
   attention,
+  doneSlot,
+  stoppedAgents = [],
   hasQueueAttention = false,
   inWorkspace = false,
   embedded = false,
   moreOnly = false,
   cardsOnly = false,
+  slideConfirm = false,
 }: {
   views: TeamView[];
+  folders?: FolderDef[];
   now: number;
   onOpenAgent?: (view: TeamView, agentId: string) => void;
   onOpenProject?: (teamId: string) => void;
+  onOpenNeedsRow?: (row: NeedsYouRow) => void;
   undoMs?: number;
   scope: ReturnType<typeof useDecisionScope>;
   attention?: React.ReactNode;
+  doneSlot?: React.ReactNode;
+  stoppedAgents?: NeedsYouRow[];
   hasQueueAttention?: boolean;
   inWorkspace?: boolean;
   embedded?: boolean;
@@ -2114,6 +2266,8 @@ export function BoringDecisionDesk({
   moreOnly?: boolean;
   /** Workspace Needs-you column with asks: just the cards (and the batch bar once an answer is queued). Filters, waivers and Live status sit behind More. */
   cardsOnly?: boolean;
+  /** Confirm destructive owner actions with a slide control (phone). */
+  slideConfirm?: boolean;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const { overrides, updateOverrides, pills, visibleIds, visibleItems, waitingProposals, totalProposals } = scope;
@@ -2229,11 +2383,101 @@ export function BoringDecisionDesk({
     };
   }, []);
 
+  const isOneDecide = !cardsOnly && !moreOnly && !embedded;
+  const [chatSnapshots, setChatSnapshots] = useState<Record<string, ChatDecisionState[]>>({});
+  const noteChatOffers = useCallback((id: string, offers: ChatDecisionState[]) => {
+    setChatSnapshots((prev) => {
+      if (offers.length) return { ...prev, [id]: offers };
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+  const chatAsks = useMemo(() => {
+    if (!isOneDecide) return [];
+    const seen = new Set<string>();
+    const out: { projectId: string; projectName: string; agentId: string; agentTitle: string; offer: ChatDecisionState }[] = [];
+    for (const v of views) {
+      const member = skyZonesFor(v).overlord.member;
+      if (!member) continue;
+      const offers = chatSnapshots[member.agent.id] ?? [];
+      for (const offer of offers) {
+        if (offer.answered || seen.has(offer.id)) continue;
+        seen.add(offer.id);
+        out.push({
+          projectId: v.team.id,
+          projectName: v.team.name || v.team.id,
+          agentId: member.agent.id,
+          agentTitle: cleanTitle(member.agent.title) || "Overlord",
+          offer,
+        });
+      }
+    }
+    return out;
+  }, [isOneDecide, views, chatSnapshots]);
+  const chatOffersByProject = useMemo(() => {
+    const map = new Map<string, ChatDecisionState[]>();
+    for (const v of views) {
+      const member = skyZonesFor(v).overlord.member;
+      const offers = (member && chatSnapshots[member.agent.id]) || [];
+      if (offers.length) map.set(v.team.id.toLowerCase(), offers);
+    }
+    return map;
+  }, [views, chatSnapshots]);
+  const decideCounts = useMemo(
+    () => computeDecideCounts({
+      decisions: store.items,
+      views,
+      folders,
+      chatOffersByProject,
+      decisionsKnown: store.loaded && !store.error,
+    }),
+    [store.items, store.loaded, store.error, views, folders, chatOffersByProject],
+  );
+  const [showAsleep, setShowAsleep] = useState(false);
+  const visibleChatAsks = useMemo(
+    () => chatAsks.filter((c) => visibleIds.has(c.projectId.toLowerCase())),
+    [chatAsks, visibleIds],
+  );
+  const decideTarget = useDecideTarget();
+  const [targetedAskId, setTargetedAskId] = useState<string | null>(null);
+  const [askGoneNotice, setAskGoneNotice] = useState(false);
+  const handledTargetSeq = useRef(0);
+  useEffect(() => {
+    if (!isOneDecide) return;
+    if (!decideTarget.askId) {
+      setTargetedAskId(null);
+      setAskGoneNotice(false);
+      return;
+    }
+    if (!store.loaded || store.error) return;
+    const askId = decideTarget.askId;
+    const selector = `[data-ask-id="${CSS.escape(askId)}"]`;
+    const el = typeof document !== "undefined" ? document.querySelector<HTMLElement>(selector) : null;
+    if (el) {
+      if (handledTargetSeq.current !== decideTarget.seq) {
+        handledTargetSeq.current = decideTarget.seq;
+        el.scrollIntoView?.({ block: "center", behavior: "smooth" });
+        el.focus?.({ preventScroll: true });
+      }
+      setTargetedAskId(askId);
+      setAskGoneNotice(false);
+    } else {
+      const inItems = store.items.some((i) => i.id === askId);
+      const inChats = chatAsks.some((c) => c.offer.id === askId);
+      if (!inItems && !inChats) {
+        setTargetedAskId(null);
+        setAskGoneNotice(true);
+      }
+    }
+  }, [isOneDecide, decideTarget.askId, decideTarget.seq, store.loaded, store.error, store.items, chatAsks]);
+
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
   const proposalStatus = useProposalStatus();
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
   // The one empty-state rule (decisionEmptyState); the queue summary and the empty block below both read it.
-  const emptyState = decisionEmptyState({ loaded: store.loaded, error: Boolean(store.error), visible: visibleItems.length + (hasQueueAttention ? 1 : 0),
+  const emptyState = decisionEmptyState({ loaded: store.loaded, error: Boolean(store.error), visible: visibleItems.length + visibleChatAsks.length + (hasQueueAttention ? 1 : 0),
     hidden: Math.max(0, store.items.length - visibleItems.length), lastKnown: store.everOk ? store.items.length : null });
   const summaryText = (() => {
     if (emptyState.kind === "unknown") return `Status unknown${emptyState.lastKnown === null ? "" : ` · last known: ${emptyState.lastKnown}`}`;
@@ -2623,8 +2867,10 @@ export function BoringDecisionDesk({
             <article
               key={item.id}
               tabIndex={-1}
-              className={`boring-decision-card${isStaged ? " staged" : ""}${flashCardId === item.id ? " is-flash" : ""}`}
+              className={`boring-decision-card${isStaged ? " staged" : ""}${flashCardId === item.id || targetedAskId === item.id ? " is-flash" : ""}`}
               id={`${DECISION_CARD_ID_PREFIX}${item.id}`}
+              data-ask-id={item.id}
+              data-targeted={targetedAskId === item.id || undefined}
               data-testid={`${DECISION_CARD_ID_PREFIX}${item.id}`}
               data-row-type={rowType}
             >
@@ -2661,7 +2907,7 @@ export function BoringDecisionDesk({
               </div>
               <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
               {rowType === "action" ? (
-                <OwnerActionCard views={views} item={item} onSweep={(result) => {
+                <OwnerActionCard views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
                   setSweepResult(result);
                   setCatchUpResult(null);
                   setLogRev((n) => n + 1);
@@ -2785,29 +3031,134 @@ export function BoringDecisionDesk({
     </div>
   ));
 
+  const totalStatusLanes = statusGroups.reduce((n, g) => n + g.lanes.length, 0);
+  const liveStatusSection = (
+    <section
+      ref={stripRef}
+      className={`boring-decision-strip${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
+      data-testid="boring-decision-strip"
+      data-scroll-more={!wide && stripScrollMore ? "true" : undefined}
+      onScroll={updateStripScroll}
+      aria-label="Squad status"
+    >
+      <div className="boring-decision-section-head">
+        <h2 className="boring-decision-section-title">Live Status</h2>
+        <span className="boring-decision-section-meta">{totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</span>
+      </div>
+      <div className="boring-decision-strip-groups">
+        {stripGroups.map((g) => (
+          <div key={g.squadId} className="boring-decision-strip-squad" data-testid={`boring-decision-strip-squad-${g.squadId}`}>
+            <button type="button" className="boring-decision-strip-squad-btn" onClick={() => onOpenProject?.(g.squadId)}>
+              {g.squadName}
+            </button>
+            <div className="boring-decision-strip-lanes">
+              {(() => {
+                const { shown, quiet } = splitQuietLanes(g.lanes, now);
+                const open = Boolean(quietOpen[g.squadId]);
+                const lines = open ? [...shown, ...quiet] : shown;
+                return (
+                  <>
+                    {lines.map((lane) => {
+                      const waiting = lane.openDecisions > 0 && (lane.leadState === "idle" || lane.leadState === "none" || lane.leadState === "running");
+                      const stClass = waiting ? "needs-you" : lane.leadState;
+                      return (
+                        <button
+                          key={lane.key}
+                          type="button"
+                          className="boring-decision-strip-line"
+                          data-testid={`boring-decision-strip-lane-${g.squadId}-${lane.laneId}`}
+                          onClick={() => (lane.openAgentId && onOpenAgent ? onOpenAgent(g.view, lane.openAgentId) : onOpenProject?.(g.squadId))}
+                        >
+                          <span className={`boring-decision-dot st-${stClass}`} aria-hidden="true" />
+                          <span className="boring-decision-strip-lane-name">{lane.label}</span>
+                          <span className="boring-decision-code-slot">{lane.code ? <code className="boring-decision-code" title={lane.code}>{lane.code}</code> : null}</span>
+                          <span className={`boring-decision-strip-state st-${stClass}`}>{leadStateLabel(lane)}</span>
+                          <span className="boring-decision-strip-event" title={lane.lastEvent || undefined}>
+                            {lane.lastEvent ? (
+                              <>
+                                {lane.lastEventType && <span className="boring-decision-ev-tag">{lane.lastEventType}</span>}
+                                <span>{lane.lastEvent}</span>
+                              </>
+                            ) : (
+                              <span className="boring-decision-muted">No recent done/decision</span>
+                            )}
+                          </span>
+                          {lane.age && <span className="boring-decision-age">{lane.age}</span>}
+                        </button>
+                      );
+                    })}
+                    {quiet.length > 0 && (
+                      <button
+                        type="button"
+                        className="boring-decision-quiet-btn"
+                        data-testid={`boring-decision-strip-quiet-${g.squadId}`}
+                        aria-expanded={open}
+                        title={open ? "Fold quiet lanes" : `${quiet.map((q) => q.label).join(", ")}: idle, no event in the last 2h`}
+                        onClick={() => setQuietOpen((cur) => ({ ...cur, [g.squadId]: !cur[g.squadId] }))}
+                      >
+                        {open ? `− hide ${quiet.length} quiet` : `+${quiet.length} quiet`}
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+          </div>
+        ))}
+      </div>
+      {!wide && <div className="boring-decision-strip-fade" data-testid="boring-decision-strip-fade" aria-hidden="true" />}
+    </section>
+  );
+
+  const stoppedOldestSince = stoppedAgents.reduce<number | null>((min, row) => {
+    if (!Number.isFinite(row.since) || row.since <= 0) return min;
+    return min === null ? row.since : Math.min(min, row.since);
+  }, null);
+
   return (
-    <div className={`boring-decision-desk${wide ? " is-wide" : ""}`} data-testid="boring-decision-desk" data-answer-surface={moreOnly ? undefined : cardsOnly ? "column" : "queue"}>
-      {attention}
+    <div className={`boring-decision-desk${wide && !isOneDecide ? " is-wide" : ""}`} data-testid="boring-decision-desk" data-answer-surface={moreOnly ? undefined : cardsOnly ? "column" : "queue"}>
+      {isOneDecide && views.map((v) => {
+        const member = skyZonesFor(v).overlord.member;
+        return member ? <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatOffers} /> : null;
+      })}
+      {!isOneDecide && attention}
       {!cardsOnly && <header className="boring-decision-head">
-        <span className="boring-decision-sub" title="Open decisions = shown in the feed here + off-screen items below">
-          <span className="boring-decision-sub-label">Decisions · </span>
-          <span data-testid="boring-decision-summary">
-            {summaryText}
-          </span>
-          {hiddenProposals > 0 && (
-            <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-summary-show-hidden" onClick={() => updateOverrides(applyAllPreset(pills.all))}>
-              show
+        {isOneDecide ? (
+          <div className="boring-one-decide-title-row">
+            <h1 className="boring-one-decide-title">Decide</h1>
+            <span className="boring-one-decide-count" data-testid="one-decide-count">
+              {decideCounts.total === null ? "Status unknown" : `${decideCounts.total} ${decideCounts.total === 1 ? "ask needs" : "asks need"} you`}
+            </span>
+            <div className="boring-one-decide-actions">
+              {store.updatedAt && <span className="boring-one-decide-updated" data-testid="one-decide-updated">Updated {etClock(store.updatedAt)}</span>}
+              <button type="button" className="boring-decision-refresh" data-testid="boring-decision-refresh" disabled={store.loading} onClick={() => { void refreshDecisions(); setLogRev((n) => n + 1); }}>
+                {store.loading ? "Refreshing…" : "Refresh"}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <span className="boring-decision-sub" title="Open decisions = shown in the feed here + off-screen items below">
+              <span className="boring-decision-sub-label">Decisions · </span>
+              <span data-testid="boring-decision-summary">
+                {summaryText}
+              </span>
+              {hiddenProposals > 0 && (
+                <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-summary-show-hidden" onClick={() => updateOverrides(applyAllPreset(pills.all))}>
+                  show
+                </button>
+              )}
+              {offscreenCount > 0 && (
+                <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-offscreen-link" onClick={jumpToOffscreen}>
+                  jump to off-screen
+                </button>
+              )}
+            </span>
+            <button type="button" className="boring-decision-refresh" data-testid="boring-decision-refresh" disabled={store.loading} onClick={() => { void refreshDecisions(); setLogRev((n) => n + 1); }}>
+              {store.loading ? "Refreshing…" : "Refresh"}
             </button>
-          )}
-          {offscreenCount > 0 && (
-            <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-offscreen-link" onClick={jumpToOffscreen}>
-              jump to off-screen
-            </button>
-          )}
-        </span>
-        <button type="button" className="boring-decision-refresh" data-testid="boring-decision-refresh" disabled={store.loading} onClick={() => { void refreshDecisions(); setLogRev((n) => n + 1); }}>
-          {store.loading ? "Refreshing…" : "Refresh"}
-        </button>
+          </>
+        )}
         {(!embedded || moreOnly) && pills.all.length > 0 && (
           <div className="boring-decision-pills" data-testid="boring-decision-pills" role="region" aria-label="Filter by project">
             <div className="boring-decision-pill-presets">
@@ -2890,6 +3241,27 @@ export function BoringDecisionDesk({
         )}
       </header>}
 
+      {isOneDecide && decideCounts.asleepCount > 0 && !showAsleep && (
+        <div className="boring-one-decide-scope" data-testid="decide-asleep-scope">
+          Awake projects only · {decideCounts.asleepCount} {decideCounts.asleepCount === 1 ? "ask" : "asks"} in asleep projects not shown
+          {decideCounts.asleepOldestTs ? ` (oldest ${formatAge(decideCounts.asleepOldestTs, now)})` : ""} ·{" "}
+          <button type="button" className="boring-decision-offscreen-link" data-testid="decide-show-asleep" onClick={() => {
+            setShowAsleep(true);
+            updateOverrides(applyAllPreset(pills.all));
+          }}>Show them</button>
+        </div>
+      )}
+
+      {isOneDecide && askGoneNotice && (
+        <div className="boring-decision-alert" role="status" data-testid="decide-ask-gone-notice">
+          <span>That ask was already answered or closed.</span>
+          <button type="button" className="boring-decision-pill-preset" data-testid="decide-ask-gone-close" onClick={() => {
+            setAskGoneNotice(false);
+            clearDecideTarget();
+          }}>Close</button>
+        </div>
+      )}
+
       {store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && (
         <div className="boring-decision-alert err" role="alert" data-testid="boring-decision-error" title={store.error}>
           <span data-testid="boring-decision-unknown">{unknownCopy(store.everOk ? store.items.length : null)}</span>
@@ -2904,15 +3276,15 @@ export function BoringDecisionDesk({
 
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
       {moreOnly ? (!DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />) : <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
-        <div className="boring-decision-section-head">
+        {!isOneDecide && <div className="boring-decision-section-head">
           <h2 className="boring-decision-section-title">Decisions</h2>
           <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
-        </div>
-        {!DEMO && !cardsOnly && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+        </div>}
+        {!DEMO && !cardsOnly && !isOneDecide && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
         {sweepResult && <SweepResultCard result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
         {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}
 
-        {feedItems.length === 0 && offscreenItems.length === 0 && !hasQueueAttention && emptyState.kind !== "items" && (
+        {feedItems.length === 0 && offscreenItems.length === 0 && visibleChatAsks.length === 0 && !hasQueueAttention && emptyState.kind !== "items" && (
           <div className="boring-decision-empty" data-testid="boring-decision-empty">
             {emptyState.kind === "unknown" ? (
               <>
@@ -2942,6 +3314,21 @@ export function BoringDecisionDesk({
             ) : (
               "No open decisions right now. Lanes are running on their own."
             )}
+          </div>
+        )}
+        {visibleChatAsks.length > 0 && (
+          <div className="boring-decision-cards" data-testid="decide-chat-asks">
+            {visibleChatAsks.map((c) => (
+              <OneDecideChatAskCard
+                key={c.offer.id}
+                projectId={c.projectId}
+                projectName={c.projectName}
+                agentId={c.agentId}
+                agentTitle={c.agentTitle}
+                offer={c.offer}
+                targeted={targetedAskId === c.offer.id}
+              />
+            ))}
           </div>
         )}
         {renderSquadFeed(squadFeed)}
@@ -2987,7 +3374,9 @@ export function BoringDecisionDesk({
                   key={item.id}
                   id={`${DECISION_CARD_ID_PREFIX}${item.id}`}
                   tabIndex={-1}
-                  className={`boring-decision-offscreen-row${sel ? " staged" : ""}`}
+                  className={`boring-decision-offscreen-row${sel ? " staged" : ""}${targetedAskId === item.id ? " is-flash" : ""}`}
+                  data-ask-id={item.id}
+                  data-targeted={targetedAskId === item.id || undefined}
                   data-testid={`boring-decision-offscreen-${item.id}`}
                   data-row-type="offscreen"
                 >
@@ -3049,82 +3438,48 @@ export function BoringDecisionDesk({
         </section>
       )}
 
-      {/* 3. Live Status Strip: one line per lane, grouped by Squad (after off-screen & scroll-capped < 1900px; right rail in .is-wide) */}
-      {(!embedded || moreOnly) && !cardsOnly && <section
-        ref={stripRef}
-        className={`boring-decision-strip${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
-        data-testid="boring-decision-strip"
-        data-scroll-more={!wide && stripScrollMore ? "true" : undefined}
-        onScroll={updateStripScroll}
-        aria-label="Squad status"
-      >
-        <div className="boring-decision-section-head">
-          <h2 className="boring-decision-section-title">Live Status</h2>
-          {(() => { const total = statusGroups.reduce((n, g) => n + g.lanes.length, 0); return <span className="boring-decision-section-meta">{total} {total === 1 ? "lane" : "lanes"}</span>; })()}
-        </div>
-        <div className="boring-decision-strip-groups">
-          {stripGroups.map((g) => (
-            <div key={g.squadId} className="boring-decision-strip-squad" data-testid={`boring-decision-strip-squad-${g.squadId}`}>
-              <button type="button" className="boring-decision-strip-squad-btn" onClick={() => onOpenProject?.(g.squadId)}>
-                {g.squadName}
-              </button>
-              <div className="boring-decision-strip-lanes">
-                {(() => {
-                  const { shown, quiet } = splitQuietLanes(g.lanes, now);
-                  const open = Boolean(quietOpen[g.squadId]);
-                  const lines = open ? [...shown, ...quiet] : shown;
-                  return (
-                    <>
-                      {lines.map((lane) => {
-                        const waiting = lane.openDecisions > 0 && (lane.leadState === "idle" || lane.leadState === "none" || lane.leadState === "running");
-                        const stClass = waiting ? "needs-you" : lane.leadState;
-                        return (
-                          <button
-                            key={lane.key}
-                            type="button"
-                            className="boring-decision-strip-line"
-                            data-testid={`boring-decision-strip-lane-${g.squadId}-${lane.laneId}`}
-                            onClick={() => (lane.openAgentId && onOpenAgent ? onOpenAgent(g.view, lane.openAgentId) : onOpenProject?.(g.squadId))}
-                          >
-                            <span className={`boring-decision-dot st-${stClass}`} aria-hidden="true" />
-                            <span className="boring-decision-strip-lane-name">{lane.label}</span>
-                            <span className="boring-decision-code-slot">{lane.code ? <code className="boring-decision-code" title={lane.code}>{lane.code}</code> : null}</span>
-                            <span className={`boring-decision-strip-state st-${stClass}`}>{leadStateLabel(lane)}</span>
-                            <span className="boring-decision-strip-event" title={lane.lastEvent || undefined}>
-                              {lane.lastEvent ? (
-                                <>
-                                  {lane.lastEventType && <span className="boring-decision-ev-tag">{lane.lastEventType}</span>}
-                                  <span>{lane.lastEvent}</span>
-                                </>
-                              ) : (
-                                <span className="boring-decision-muted">No recent done/decision</span>
-                              )}
-                            </span>
-                            {lane.age && <span className="boring-decision-age">{lane.age}</span>}
-                          </button>
-                        );
-                      })}
-                      {quiet.length > 0 && (
-                        <button
-                          type="button"
-                          className="boring-decision-quiet-btn"
-                          data-testid={`boring-decision-strip-quiet-${g.squadId}`}
-                          aria-expanded={open}
-                          title={open ? "Fold quiet lanes" : `${quiet.map((q) => q.label).join(", ")}: idle, no event in the last 2h`}
-                          onClick={() => setQuietOpen((cur) => ({ ...cur, [g.squadId]: !cur[g.squadId] }))}
-                        >
-                          {open ? `− hide ${quiet.length} quiet` : `+${quiet.length} quiet`}
-                        </button>
-                      )}
-                    </>
-                  );
-                })()}
-              </div>
-            </div>
-          ))}
-        </div>
-        {!wide && <div className="boring-decision-strip-fade" data-testid="boring-decision-strip-fade" aria-hidden="true" />}
-      </section>}
+      {/* 3. Live Status Strip: folded under More on One Decide; inline for moreOnly/embedded */}
+      {!isOneDecide && (!embedded || moreOnly) && !cardsOnly && liveStatusSection}
+
+      {isOneDecide && (
+        <details className="boring-decision-more-fold" data-testid="decide-more-fold">
+          <summary className="boring-decision-more-summary">
+            <span>More: Done recently · Standing waivers · Live status · {totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</span>
+          </summary>
+          <div className="boring-decision-more-content">
+            {doneSlot}
+            {!DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+            {liveStatusSection}
+          </div>
+        </details>
+      )}
+
+      {isOneDecide && stoppedAgents.length > 0 && (
+        <details className="boring-decision-stopped-fold" data-testid="decide-stopped-agents">
+          <summary className="boring-decision-stopped-summary">
+            <span className="boring-decision-dot st-error" aria-hidden="true" />
+            <span>{stoppedAgents.length} {stoppedAgents.length === 1 ? "agent" : "agents"} stopped with an error</span>
+            <span className="boring-decision-stopped-meta">
+              not counted{stoppedOldestSince ? ` · oldest ${formatAge(stoppedOldestSince, now)}` : ""} · Open
+            </span>
+          </summary>
+          <ul className="boring-decision-stopped-list">
+            {stoppedAgents.map((row) => (
+              <li key={row.item.id} className="boring-decision-stopped-item">
+                <button
+                  type="button"
+                  className="boring-decision-stopped-link"
+                  onClick={() => (onOpenNeedsRow ? openNeedsYouRow(row, onOpenNeedsRow) : onOpenAgent?.(row.view, row.item.agent.id))}
+                >
+                  <span className="boring-decision-stopped-who">{row.project} › {row.lane} · {row.who}</span>
+                  <span className="boring-decision-stopped-reason">{row.item.reason}</span>
+                  {row.age && <span className="boring-decision-age">{row.age}</span>}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
 
       {!moreOnly && <AnswerNoticeList token={surfaceToken} />}
       {/* 4. Sticky batch Send bar with 5s Undo */}

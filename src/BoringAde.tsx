@@ -57,6 +57,7 @@ import { BoringHome } from "./BoringHome";
 import * as DecisionDesk from "./BoringDecisionDesk";
 import { applyAllPreset } from "./decisionFilter";
 import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionKnown, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, type DecisionItem } from "./BoringDecisionDesk";
+import { OPEN_DECIDE_EVENT } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
 
 export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirstLaunchVibePicker } from "./FirstRunModal";
@@ -1419,22 +1420,28 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   };
   const workspace = shellV2 && workspaceFits && !opening && mode !== "usage" && !returnView;
   const inboxRows = shownDecisionProject ? withoutDecisionAskers(decisionScope.visibleItems) : portfolioAttention;
+  const stoppedAgents = attentionRows.filter(({ item }) => item.kind === "error");
+  useEffect(() => {
+    const onOpenDecide = () => {
+      setDecisionProject(null);
+      setProjectOverview(false);
+      setMode("decisions");
+    };
+    window.addEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
+    return () => window.removeEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
+  }, []);
   const decisionDesk = (
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
-      <BoringDecisionDesk views={allViews} scope={decisionScope} key={decisionProject ?? ""} cardsOnly={workspace}
-        attention={<BoringInbox views={awakeViews} rows={inboxRows} noDone={workspace}
-          onOpen={openNeedsYou} now={now} showEveryRow showVignette={workspace} logDecisions={decisionScope.visibleItems}
-          decisionCount={workspace ? decisionScope.visibleItems.length + decisionScope.waitingProposals : undefined} />}
+      <BoringDecisionDesk views={allViews} folders={folders} scope={decisionScope} key={decisionProject ?? ""}
+        doneSlot={<BoringInbox views={awakeViews} rows={inboxRows} now={now} onOpen={openNeedsYou} showEveryRow doneOnly />}
+        stoppedAgents={stoppedAgents}
+        onOpenNeedsRow={openNeedsYou}
         inWorkspace={workspace} now={now} onOpenAgent={openAgentIn} onOpenProject={id => { onSelectSquad(id); setMode("project"); }} />
-      {workspace && <DecisionDesk.WorkspaceNeedsMore>
-        <BoringDecisionDesk views={allViews} scope={decisionScope} now={now} inWorkspace embedded moreOnly onOpenAgent={openAgentIn} />
-        <BoringInbox views={awakeViews} rows={inboxRows} now={now} onOpen={openNeedsYou} showEveryRow doneOnly />
-      </DecisionDesk.WorkspaceNeedsMore>}
     </div>
   );
   const wrapWorkspace = (content: ReactNode) => (
     <DecisionDesk.DecisionDeskWorkspace active={workspace} deskPage={mode === "decisions"}
-      attention={!opening && (mode === "decisions" || (workspace && mode === "chat")) && (mode === "decisions" || !workspace) ? decisionDesk : null}
+      attention={!opening && mode === "decisions" ? decisionDesk : null}
       centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}>
       {content}
     </DecisionDesk.DecisionDeskWorkspace>
@@ -1611,7 +1618,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
               onOpenDecide={(id) => { setDecisionProject(id); setMode("decisions"); }} onOpenProject={openProject} />
           </div>
         )}
-        {workspace && mode === "decisions" && <ContextPanels.WorkspaceEmpty>Open a lane to chat.</ContextPanels.WorkspaceEmpty>}
         {!opening && mode === "usage" && (
           <div className="boring-dashboard-wrap boring-usage-wrap" data-testid="boring-usage-view">
             <UsageDashboard perfection={{ pin: perfectionPin(views), onOpen: (p) => { setMode("chat"); setSelectedLaneId(p.lane.id); return onOpenPin(p); } }} />
