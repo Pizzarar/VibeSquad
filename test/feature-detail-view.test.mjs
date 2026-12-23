@@ -844,3 +844,74 @@ test("B3 Feature page browser: recorded plan and Done when show; Park asks, repo
     assert.deepEqual(errors, []);
   });
 });
+
+/** Opens the fixture project in the new look. `scheduler` and `health` answer their routes; `hits` collects this project's scheduler reads. */
+async function openFixture({ openPage, baseUrl }, { search, scheduler, health }) {
+  const fixture = makeFixture();
+  const hits = { scheduler: 0, pending: 0 };
+  const status = { ok: true, projects: { vibesquad: { waveNumber: 4 } }, work: fixture.work, laneNext: fixture.laneNext, promises: fixture.promises, history: fixture.history };
+  const { page } = await openPage({
+    contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
+    initScript: `
+      localStorage.setItem("vs.vibePicked","1");
+      localStorage.setItem("vs.shell","v2");
+      localStorage.setItem("vs.firstRunDone","1");
+      localStorage.setItem("vs.theme","dark");
+      localStorage.setItem("vs.skin","final-mock");
+      const __OrigDate = Date; const __fixed = ${DEMO_NOW};
+      class FixedDate extends __OrigDate { constructor(...a) { if (a.length === 0) super(__fixed); else super(...a); } static now() { return __fixed; } }
+      window.Date = FixedDate;
+      window.EventSource = class {
+        constructor() {
+          setTimeout(() => {
+            this.onopen && this.onopen();
+            this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+            this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(fixture.agents)} }) });
+          }, 0);
+        }
+        close() {}
+      };
+    `,
+    routeHandlers: [
+      ["**/api/teams", r => r.fulfill({ json: { teams: fixture.teams, folders: [] } })],
+      [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
+      ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+      ["**/__vibesquad/health", async r => r.fulfill({ json: { ok: true, lanEnabled: false, allowedTeams: ["vibesquad"], localAccess: health ? await health() : "owner" } })],
+      ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
+      [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => {
+        if (r.request().url().includes("project=")) hits.scheduler += 1;
+        return scheduler ? scheduler(r, status) : r.fulfill({ json: status });
+      }],
+      [/\/__vibesquad\/bugs\/hits(?:\?|$)/, r => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+      [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
+      [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
+      ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
+      [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, r => r.fulfill({ json: { ok: true, items: [], proposals: [] } })],
+      ["**/__vibesquad/proposals/find?*", r => { hits.pending += 1; return r.fulfill({ json: { ok: true, items: [] } }); }],
+      [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
+    ],
+    url: baseUrl + search,
+  });
+  return { page, hits };
+}
+const FEATURE_SEARCH = "/?team=vibesquad&focus=1&agent=" + encodeURIComponent("feature:work:w-layout");
+
+test("Feature page: a failed load says so and Retry loads it at once", { skip, timeout: 60_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+    let down = true;
+    const { page } = await openFixture(session, {
+      search: FEATURE_SEARCH,
+      scheduler: (r, status) => (down ? r.fulfill({ status: 500, json: { ok: false } }) : r.fulfill({ json: status })),
+    });
+    await page.getByTestId("fd-load-error").waitFor();
+    assert.match(await page.getByTestId("fd-load-error").innerText(), /Couldn't load this feature/);
+    assert.equal(await page.getByTestId("fd-not-found").count(), 0);
+    // Still failing: the message stays, and the next press is not dropped even though it follows within a second.
+    await page.getByTestId("fd-retry").click();
+    await page.getByTestId("fd-retry").getByText("Retry").waitFor();
+    down = false;
+    await page.getByTestId("fd-retry").click();
+    await page.getByTestId("fd-title").waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByTestId("fd-load-error").count(), 0);
+  });
+});
