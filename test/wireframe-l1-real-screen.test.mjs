@@ -222,7 +222,9 @@ test("UI: MockArtifactPane renders empty state, picker cards, snapshot inert ban
     for (const [dep] of MODS) {
       code = code.replace(new RegExp(`from "(?:\\.\\.?/)+(?:stations/)?${dep}(?:\\.ts)?"`, "g"), `from "./${dep}.mjs"`);
     }
-    code = code.replace(/from "\.\/prefillOverlordChat"/g, 'from "data:text/javascript,export const focusOneChat=()=>{}"');
+    code = code
+      .replace(/from "\.\/prefillOverlordChat"/g, 'from "data:text/javascript,export const focusOneChat=()=>{}"')
+      .replace(/from "\.\/openOneChat"/g, 'from "data:text/javascript,export const openOneChat=async()=>null"');
     writeFileSync(join(compileDir, `${name}.mjs`), code);
   }
 
@@ -250,13 +252,13 @@ test("UI: MockArtifactPane renders empty state, picker cards, snapshot inert ban
   assert.match(pickerHtml, /Home/);
   assert.match(pickerHtml, /Dark/);
 
-  // Snapshot version keeps scripts off until Run it
+  // Snapshot version keeps scripts off until Run scripts
   const snapHtml = renderToStaticMarkup(React.createElement(Pane, {
     versions: [{ version: 1, createdBy: "snapshot", html: "<p>snap</p><script>x()</script>" }],
     selectedVersion: 1, scriptsAllowed: false, onRunScripts: noop,
     onCreate: noop, onRiff: noop, onPin: noop, onSelect: noop,
   }));
-  assert.match(snapHtml, /Snapshot v1: preview without scripts\./);
+  assert.match(snapHtml, /Screen capture \(v1\) — scripts paused\./);
   assert.match(snapHtml, /data-scripts="off"/);
   assert.match(snapHtml, /data-testid="mock-run-scripts"/);
 

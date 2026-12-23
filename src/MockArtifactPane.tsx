@@ -1,18 +1,31 @@
 // @Dra M3a: props-driven pane for a mock artifact. No server calls here; the host wires the callbacks (M3b).
 import { useEffect, useRef, useState } from "react";
 import { focusOneChat } from "./prefillOverlordChat";
+import { openOneChat } from "./openOneChat";
 import { armRiffChip, clearRiffChip, makeRiffChip, oneChatOnScreen, riffChipLabel } from "./mockRiffChip";
 import { oneChatFoldOn, type OneChatChip } from "./oneChatPrefill";
 import MockFrame from "./MockFrame";
-import { formatCapturedAt, isOutsideVersion, previousVersion, resolveSelected, type MockVersion, type UiPackScreen } from "./mockArtifactView";
+import {
+  formatCapturedAt,
+  isOutsideVersion,
+  looksLikeFullPage,
+  previousVersion,
+  resolveSelected,
+  type MockVersion,
+  type UiPackScreen,
+} from "./mockArtifactView";
+
+const CAPTURED_WIDTH = 1440;
+const CAPTURED_HEIGHT = 900;
 
 export type MockArtifactPaneProps = {
   versions: MockVersion[];
   selectedVersion: number | null;
   busy?: boolean;
   error?: string | null;
-  /** Seed the riff box (tests / restored drafts). */
-  initialRiff?: string;
+  missingLink?: boolean;
+  onClearMissingLink?: () => void;
+  active?: boolean;
   screens?: readonly UiPackScreen[];
   screensLoading?: boolean;
   screensError?: string | null;
@@ -21,16 +34,37 @@ export type MockArtifactPaneProps = {
   onRiff: (instruction: string) => void;
   onPin: (version: number) => void;
   onSelect: (version: number) => void;
-  /** @Dra seat fix H2: may the selected version's scripts run? (default false: fail closed) false shows a script-less preview and a "Run it" button. */
+  /** @Dra seat fix H2: may the selected version's scripts run? (default false: fail closed) false shows a script-less preview and a "Run scripts" button. */
   scriptsAllowed?: boolean;
   onRunScripts?: (version: number) => void;
 };
 
-export default function MockArtifactPane({ versions, selectedVersion, busy = false, error, initialRiff = "", screens = [], screensLoading = false, screensError = null, onPickScreen, onCreate, onRiff, onPin, onSelect, scriptsAllowed = false, onRunScripts }: MockArtifactPaneProps) {
+export default function MockArtifactPane({
+  versions,
+  selectedVersion,
+  busy = false,
+  error,
+  missingLink = false,
+  onClearMissingLink,
+  active = true,
+  screens = [],
+  screensLoading = false,
+  screensError = null,
+  onPickScreen,
+  onCreate,
+  onRiff,
+  onPin,
+  onSelect,
+  scriptsAllowed = false,
+  onRunScripts,
+}: MockArtifactPaneProps) {
   const [spec, setSpec] = useState("");
-  const [riff, setRiff] = useState(initialRiff);
-  const current = resolveSelected(versions, selectedVersion);
   const [chatOn, setChatOn] = useState(oneChatOnScreen);
+  const [chatHint, setChatHint] = useState<string | null>(null);
+  const [scaleMode, setScaleMode] = useState<"fit" | "actual">("fit");
+  const [stageSize, setStageSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  const stageRef = useRef<HTMLDivElement>(null);
+  const current = resolveSelected(versions, selectedVersion);
   const riffRef = useRef(onRiff);
   riffRef.current = onRiff;
   const busyRef = useRef(busy);
@@ -38,31 +72,89 @@ export default function MockArtifactPane({ versions, selectedVersion, busy = fal
   const chipRef = useRef<OneChatChip | null>(null);
   const folded = chatOn && oneChatFoldOn("f7");
   const chipLabel = current ? riffChipLabel(current.title, current.version) : "";
+
   // Live: a One Chat that mounts, unmounts or is minimized later flips the fold; losing the composer un-arms our chip.
   useEffect(() => {
-    const check = () => { const on = oneChatOnScreen(); setChatOn(on); if (!on) { clearRiffChip(chipRef.current); chipRef.current = null; } };
+    if (!active) return;
+    const check = () => {
+      const on = oneChatOnScreen();
+      setChatOn(on);
+      if (on) setChatHint(null);
+      if (!on) { clearRiffChip(chipRef.current); chipRef.current = null; }
+    };
     check();
     if (typeof MutationObserver === "undefined" || typeof document === "undefined") return;
     let raf = 0;
     const mo = new MutationObserver(() => { if (raf) return; raf = requestAnimationFrame(() => { raf = 0; check(); }); });
     mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-minimized"] });
     return () => { mo.disconnect(); if (raf) cancelAnimationFrame(raf); };
-  }, []);
+  }, [active]);
+
+  // Measure the preview stage so 1440px full pages scale smoothly to fit the available width.
+  useEffect(() => {
+    if (!active || !current) return;
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        setStageSize((prev) =>
+          Math.abs(prev.width - rect.width) < 1 && Math.abs(prev.height - rect.height) < 1
+            ? prev
+            : { width: rect.width, height: rect.height },
+        );
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [active, current?.version]);
+
   // Only this pane's own chip (by identity) is cleared on the way out.
   useEffect(() => () => { clearRiffChip(chipRef.current); chipRef.current = null; }, []);
+
   const armRiff = () => {
-    // The chip owns the route: the typed text goes to the same onRiff the old box used.
     const chip = armRiffChip(makeRiffChip(chipLabel, () => busyRef.current, t => riffRef.current(t)));
-    if (!chip) { setChatOn(false); return; }
+    if (!chip) { setChatOn(false); return false; }
     chipRef.current = chip;
+    setChatHint(null);
     focusOneChat();
+    return true;
   };
+
+  const handleOpenChat = async () => {
+    setChatHint(null);
+    await openOneChat();
+    if (oneChatOnScreen()) {
+      setChatOn(true);
+      armRiff();
+      return;
+    }
+    setChatHint("Open the right-side chat panel to riff on this mock.");
+  };
+
   const prev = current ? previousVersion(versions, current.version) : null;
   const outside = isOutsideVersion(current);
 
   if (!current) {
     return (
       <div className="mock-artifact-pane" data-testid="mock-pane-empty">
+        {missingLink ? (
+          <div className="mock-missing-banner" role="status" data-testid="mock-missing-link">
+            <span>The mock linked to this screen is missing or was removed. Pick a screen or paste HTML below to start a new one.</span>
+            {onClearMissingLink ? (
+              <button type="button" className="mock-btn" data-testid="mock-clear-missing" onClick={onClearMissingLink}>
+                Start fresh
+              </button>
+            ) : null}
+          </div>
+        ) : (
+          <p className="mock-empty-intro" data-testid="mock-empty-intro">
+            Pick a captured screen or paste HTML to start a mock, then riff on it in chat.
+          </p>
+        )}
         <div className="mock-start-split">
           <section className="mock-start-screens" data-testid="mock-screen-picker" aria-label="Start from a real screen">
             <h3 className="mock-start-heading">Start from a real screen</h3>
@@ -99,51 +191,143 @@ export default function MockArtifactPane({ versions, selectedVersion, busy = fal
               </div>
             )}
           </section>
-          <section className="mock-start-paste" data-testid="mock-paste-section" aria-label="Paste a design">
+          <section className="mock-start-paste" data-testid="mock-paste-section" aria-label="Paste HTML or describe a screen">
             <h3 className="mock-start-heading">Paste a design</h3>
-            <textarea data-testid="mock-spec-input" aria-label="Paste a spec" placeholder="Paste HTML or describe what to build" value={spec} onChange={e => setSpec(e.target.value)} />
-            <button type="button" data-testid="mock-create" disabled={busy || !spec.trim()} onClick={() => onCreate(spec)}>Start</button>
+            <textarea
+              className="mock-textarea"
+              data-testid="mock-spec-input"
+              aria-label="Paste HTML or describe what to build"
+              placeholder="Paste HTML or describe what to build"
+              value={spec}
+              onChange={e => setSpec(e.target.value)}
+            />
+            <div className="mock-start-actions">
+              <button
+                type="button"
+                className="mock-btn primary"
+                data-testid="mock-create"
+                disabled={busy || !spec.trim()}
+                onClick={() => onCreate(spec)}
+              >
+                Start
+              </button>
+            </div>
           </section>
         </div>
-        {error ? <div role="alert" data-testid="mock-error">{error}</div> : null}
+        {error ? <div className="mock-error" role="alert" data-testid="mock-error">{error}</div> : null}
       </div>
     );
   }
-  const send = () => { const t = riff.trim(); if (!t || busy) return; onRiff(t); setRiff(""); };
+
+  const fullPage = looksLikeFullPage(current.html, current.createdBy);
+  const availW = stageSize.width > 0 ? stageSize.width : 0;
+  const fitScale = fullPage && availW > 0 ? Math.min(1, availW / CAPTURED_WIDTH) : 1;
+  const scaled = fullPage && scaleMode === "fit";
+  const frameHeight = scaled && fitScale > 0
+    ? Math.max(CAPTURED_HEIGHT, Math.round((stageSize.height || CAPTURED_HEIGHT) / fitScale))
+    : CAPTURED_HEIGHT;
+
+  const statusText = outside
+    ? `Imported page (v${current.version}) — scripts paused.`
+    : current.createdBy === "snapshot"
+      ? `Screen capture (v${current.version}) — scripts paused.`
+      : `Generated mock (v${current.version}) — scripts paused.`;
+
   return (
     <div className="mock-artifact-pane" data-testid="mock-pane">
-      <div className="mock-artifact-bar">
-        <select data-testid="mock-version-picker" aria-label="Version" value={current.version} onChange={e => onSelect(Number(e.target.value))}>
+      <div className="mock-artifact-bar" role="toolbar" aria-label="Mock controls">
+        <select
+          className="mock-select"
+          data-testid="mock-version-picker"
+          aria-label="Version"
+          value={current.version}
+          onChange={e => onSelect(Number(e.target.value))}
+        >
           {versions.map(v => <option key={v.version} value={v.version}>{`v${v.version}`}</option>)}
         </select>
         {outside ? <span className="mock-artifact-origin" data-testid="mock-origin-label">From outside</span> : null}
-        <button type="button" data-testid="mock-undo" disabled={prev === null} onClick={() => prev !== null && onSelect(prev)}>Undo</button>
-        <button type="button" data-testid="mock-pin" disabled={busy} onClick={() => onPin(current.version)}>Pin as layout spec</button>
+        <button type="button" className="mock-btn" data-testid="mock-undo" disabled={prev === null} onClick={() => prev !== null && onSelect(prev)}>Undo</button>
+        <button type="button" className="mock-btn" data-testid="mock-pin" disabled={busy} onClick={() => onPin(current.version)}>Save as layout</button>
+        {fullPage ? (
+          <button
+            type="button"
+            className="mock-btn"
+            data-testid="mock-scale-toggle"
+            aria-pressed={scaleMode === "actual"}
+            onClick={() => setScaleMode(m => (m === "fit" ? "actual" : "fit"))}
+          >
+            {scaleMode === "fit" ? "Actual size (1440px)" : "Fit to window"}
+          </button>
+        ) : null}
+        <span className="mock-bar-grow" />
+        {folded ? (
+          <button type="button" className="mock-btn primary" data-testid="mock-riff-arm" disabled={busy} onClick={armRiff}>
+            Riff in chat
+          </button>
+        ) : (
+          <button type="button" className="mock-btn primary" data-testid="mock-open-chat" disabled={busy} onClick={() => void handleOpenChat()}>
+            Open chat to riff
+          </button>
+        )}
       </div>
+
       {!scriptsAllowed ? (
         <div className="mock-artifact-inert" role="status" data-testid="mock-scripts-off">
-          <span>
-            {outside
-              ? `From outside v${current.version}: preview without scripts.`
-              : current.createdBy === "snapshot"
-                ? `Snapshot v${current.version}: preview without scripts.`
-                : `Model-written v${current.version}: preview without scripts.`}
-          </span>
-          {onRunScripts ? <button type="button" data-testid="mock-run-scripts" onClick={() => onRunScripts(current.version)}>Run it</button> : null}
+          <span>{statusText}</span>
+          {onRunScripts ? (
+            <button type="button" className="mock-btn" data-testid="mock-run-scripts" onClick={() => onRunScripts(current.version)}>
+              Run scripts
+            </button>
+          ) : null}
         </div>
       ) : null}
-      <MockFrame html={current.html ?? ""} title={current.title ?? `Mock v${current.version}`} className="mock-artifact-frame" scripts={scriptsAllowed} />
-      {error ? <div role="alert" data-testid="mock-error">{error}</div> : null}
-      {folded ? (
-        <div className="mock-artifact-riff" data-testid="mock-riff-folded">
-          <button type="button" data-testid="mock-riff-arm" disabled={busy} onClick={armRiff}>Riff in One Chat</button>
-        </div>
-      ) : (
-      <div className="mock-artifact-riff">
-        <textarea data-testid="mock-riff-input" aria-label="Riff" placeholder="Riff: what should change?" value={riff} onChange={e => setRiff(e.target.value)} />
-        <button type="button" data-testid="mock-riff-send" disabled={busy || !riff.trim()} onClick={send}>Send</button>
+
+      {chatHint ? <div className="mock-chat-hint" role="status" data-testid="mock-chat-hint">{chatHint}</div> : null}
+
+      <div
+        ref={stageRef}
+        className={`mock-frame-stage${fullPage ? (scaled ? " fit" : " actual") : ""}`}
+        data-testid="mock-frame-stage"
+        data-scale-mode={fullPage ? scaleMode : "fluid"}
+      >
+        {fullPage ? (
+          <div
+            className="mock-frame-sizer"
+            style={scaled ? {
+              width: Math.round(CAPTURED_WIDTH * fitScale),
+              height: Math.round(frameHeight * fitScale),
+            } : {
+              width: CAPTURED_WIDTH,
+              height: CAPTURED_HEIGHT,
+            }}
+          >
+            <div
+              className="mock-frame-viewport"
+              style={{
+                width: CAPTURED_WIDTH,
+                height: scaled ? frameHeight : CAPTURED_HEIGHT,
+                transform: scaled ? `scale(${fitScale})` : undefined,
+              }}
+            >
+              <MockFrame
+                html={current.html ?? ""}
+                title={current.title ?? `Mock v${current.version}`}
+                className="mock-artifact-frame mock-artifact-frame-fixed"
+                scripts={scriptsAllowed}
+              />
+            </div>
+          </div>
+        ) : (
+          <MockFrame
+            html={current.html ?? ""}
+            title={current.title ?? `Mock v${current.version}`}
+            className="mock-artifact-frame"
+            scripts={scriptsAllowed}
+          />
+        )}
       </div>
-      )}
+
+      {error ? <div className="mock-error" role="alert" data-testid="mock-error">{error}</div> : null}
     </div>
   );
 }

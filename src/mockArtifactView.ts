@@ -11,20 +11,36 @@ export type UiPackScreen = {
   pngUrl: string;
 };
 
-/** Format a captured ISO timestamp into a short readable label. */
+/** Format a captured ISO timestamp into a short readable label in US Eastern time (R15). */
 export function formatCapturedAt(iso: string): string {
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) return iso;
   try {
-    return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(ms));
+    const formatted = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(new Date(ms));
+    return `${formatted} ET`;
   } catch {
     return iso;
   }
 }
 
-/** True for HTML brought in from outside ("import") or legacy "owner" records (indistinguishable from pasted outside HTML). */
+/** True for HTML brought in from outside ("import"), legacy "owner", or older records with no createdBy. */
 export function isOutsideVersion(v: Pick<MockVersion, "createdBy"> | null | undefined): boolean {
-  return v?.createdBy === "import" || v?.createdBy === "owner";
+  if (!v) return false;
+  return v.createdBy === "import" || v.createdBy === "owner" || v.createdBy == null;
+}
+
+/** True when HTML is a full page (captured screen or pasted document) that should render at 1440px viewport width scaled to fit. */
+export function looksLikeFullPage(html: string | undefined, createdBy?: string | null): boolean {
+  if (createdBy === "snapshot") return true;
+  if (typeof html !== "string") return false;
+  const head = html.slice(0, 512).toLowerCase();
+  return head.includes("<!doctype") || head.includes("<html");
 }
 
 export function previousVersion(versions: MockVersion[], selected: number | null): number | null {

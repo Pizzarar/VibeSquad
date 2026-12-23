@@ -11,7 +11,7 @@ export function wireframeBodyRoute(artifactId?: unknown): WireframeBodyRoute {
 export type WireframeView = "mock" | "boxes" | "diff";
 
 export type UnifiedWireframeRoute = {
-  screenId: string;
+  screenId?: string;
   artifactId?: string;
   defaultView: WireframeView;
 };
@@ -31,12 +31,33 @@ export function resolveWireframeRoute(opts: {
       : undefined;
   const rawScreen = typeof opts.screenId === "string" ? opts.screenId.trim() : "";
   const validScreen = SCREEN_ID_RE.test(rawScreen) ? rawScreen : undefined;
-  const linkedScreen = !validScreen && validArtifact ? opts.linkedScreenForArtifact?.(validArtifact) : undefined;
-  const screenId = validScreen ?? (linkedScreen && SCREEN_ID_RE.test(linkedScreen) ? linkedScreen : undefined) ?? opts.defaultScreen ?? "settings";
-  const artifactId = validArtifact ?? opts.linkedArtifactForScreen?.(screenId);
+
+  if (validScreen) {
+    const artifactId = validArtifact ?? opts.linkedArtifactForScreen?.(validScreen);
+    const validLinked = artifactId && ARTIFACT_ID_RE.test(artifactId) ? artifactId : undefined;
+    return {
+      screenId: validScreen,
+      ...(validLinked ? { artifactId: validLinked } : null),
+      defaultView: validLinked ? "mock" : "boxes",
+    };
+  }
+
+  if (validArtifact) {
+    const linkedScreen = opts.linkedScreenForArtifact?.(validArtifact);
+    const screenId = linkedScreen && SCREEN_ID_RE.test(linkedScreen) ? linkedScreen : undefined;
+    return {
+      ...(screenId ? { screenId } : null),
+      artifactId: validArtifact,
+      defaultView: "mock",
+    };
+  }
+
+  const screenId = opts.defaultScreen ?? "settings";
+  const artifactId = opts.linkedArtifactForScreen?.(screenId);
+  const validLinked = artifactId && ARTIFACT_ID_RE.test(artifactId) ? artifactId : undefined;
   return {
     screenId,
-    ...(artifactId && ARTIFACT_ID_RE.test(artifactId) ? { artifactId } : null),
-    defaultView: artifactId && ARTIFACT_ID_RE.test(artifactId) ? "mock" : "boxes",
+    ...(validLinked ? { artifactId: validLinked } : null),
+    defaultView: validLinked ? "mock" : "boxes",
   };
 }

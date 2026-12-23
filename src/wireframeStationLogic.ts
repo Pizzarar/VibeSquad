@@ -803,3 +803,16 @@ export function linkScreenMock(project: string, screenId: string, artifactId: st
     return false;
   }
 }
+
+export function unlinkScreenMock(project: string, screenId: string, store: Store | null = defaultStore()): boolean {
+  if (!store || !project || !SCREEN_ID_RE.test(screenId)) return false;
+  try {
+    const links = loadMockLinks(project, store);
+    if (!(screenId in links)) return true;
+    delete links[screenId];
+    store.setItem(mockLinkStorageKey(project), JSON.stringify({ v: MOCK_LINK_STORAGE_VERSION, links }));
+    return true;
+  } catch {
+    return false;
+  }
+}

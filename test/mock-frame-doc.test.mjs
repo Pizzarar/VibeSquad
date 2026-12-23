@@ -22,7 +22,12 @@ test("sandbox is exactly allow-scripts: no allow-same-origin or any other privil
   const tokens = MOCK_SANDBOX.split(/\s+/);
   for (const bad of FORBIDDEN_SANDBOX_TOKENS) assert.ok(!tokens.includes(bad), `sandbox must not carry ${bad}`);
   assert.ok(!/same-origin|top-navigation|popups|forms|modals|downloads/.test(MOCK_SANDBOX));
-  const r = getMockFrameProps("<p>x</p>");
+  const def = getMockFrameProps("<p>x</p>");
+  assert.ok(def.ok);
+  assert.equal(def.props.sandbox, "", "scripts default to off when caller omits scripts");
+  assert.equal(def.props.referrerPolicy, "no-referrer");
+  assert.equal(def.props.csp, MOCK_CSP);
+  const r = getMockFrameProps("<p>x</p>", "Mock", { scripts: true });
   assert.ok(r.ok);
   assert.equal(r.props.sandbox, "allow-scripts");
   assert.equal(r.props.referrerPolicy, "no-referrer");
@@ -93,7 +98,7 @@ test("shell: fixed CSP shell, mock only inside one escaped srcdoc attribute, inn
   assert.ok(SHELL_PROLOGUE.startsWith(`<!DOCTYPE html><html><head>${CSP_META}`), "shell CSP first in its head too");
   assert.ok(!/<script/i.test(SHELL_PROLOGUE), "shell runs no script");
   for (const [name, html] of Object.entries(HOSTILE_SHAPES)) {
-    const r = getMockFrameProps(html);
+    const r = getMockFrameProps(html, "Mock", { scripts: true });
     assert.ok(r.ok, name);
     const shell = r.props.srcDoc;
     assert.ok(shell.startsWith(SHELL_PROLOGUE), name);
@@ -106,9 +111,10 @@ test("shell: fixed CSP shell, mock only inside one escaped srcdoc attribute, inn
     assert.equal(value, escapeAttr(r.props.mockDoc), name);
     assert.ok(r.props.mockDoc.startsWith(MOCK_PROLOGUE), name);
   }
-  // Hostile title cannot break out either.
+  // Hostile title cannot break out either, and buildMockShell defaults to inert sandbox "".
   const t = buildMockShell("<p>x</p>", `"><script>alert(1)</script>`);
   assert.ok(!t.includes("<script>"), "title escaped");
+  assert.match(t, /<iframe sandbox="" csp=/, "buildMockShell defaults to inert sandbox");
   assert.equal(escapeAttr(`a&"<>'`), "a&amp;&quot;&lt;&gt;'");
 });
 
@@ -122,16 +128,16 @@ test("MockFrame.tsx spreads the module props and adds no sandbox/sanitizer of it
   assert.ok(!/\bsrc\s*=/.test(src), "srcdoc only, never src");
 });
 
-// @Dra seat fix H2: the script-less preview for a model-written version: no allow-scripts on either frame, same CSP.
-test("H2: scripts:false gives an empty sandbox on the outer and inner frame, same CSP; default keeps allow-scripts", async () => {
+// @Dra seat fix H2 + L2: scripts default to off (empty sandbox on outer and inner frame); explicit scripts:true enables allow-scripts.
+test("H2: scripts default to off (empty sandbox on outer and inner frame); explicit scripts:true enables allow-scripts", async () => {
   const { MOCK_SANDBOX_INERT } = await import("../src/mockFrameDoc.ts");
-  const off = getMockFrameProps("<p>x</p><script>fetch('//e')</script>", "T", { scripts: false });
+  const off = getMockFrameProps("<p>x</p><script>fetch('//e')</script>", "T");
   assert.equal(off.ok, true);
   assert.equal(off.props.sandbox, MOCK_SANDBOX_INERT); assert.equal(off.props.sandbox, "");
   assert.equal(off.props.csp, MOCK_CSP);
   assert.doesNotMatch(off.props.srcDoc, /allow-scripts/);
   assert.match(off.props.srcDoc, /<iframe sandbox="" csp=/);
-  const on = getMockFrameProps("<p>x</p>", "T");
+  const on = getMockFrameProps("<p>x</p>", "T", { scripts: true });
   assert.equal(on.props.sandbox, MOCK_SANDBOX);
   assert.match(on.props.srcDoc, /<iframe sandbox="allow-scripts" csp=/);
   assert.throws(() => buildMockShell("<p></p>", "T", "allow-scripts allow-same-origin"));

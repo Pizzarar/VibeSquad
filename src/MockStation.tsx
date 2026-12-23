@@ -1,6 +1,6 @@
 // @Dra M3b1: container for MockArtifactPane. Holds artifact state and wires the pane to /__vibesquad/mock-artifacts.
 // @Dra M3b2: pasted HTML is stored as-is (fallback); any other text goes to a seat (spec -> v1, instruction -> next version).
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import MockArtifactPane from "./MockArtifactPane";
 import { resolveSelected, type MockVersion, type UiPackScreen } from "./mockArtifactView";
 import { addMockVersion, createMock, createMockFromScreen, createMockFromSpec, getMock, listMockVersions, listUiPackScreens, pinMock, riffMock } from "./mockApi";
@@ -9,22 +9,38 @@ import { pinMockAsSpec } from "./mockPin";
 
 export type MockStationProps = {
   project: string;
+  screenId?: string;
   artifactId?: string;
-  onArtifactId?: (artifactId: string) => void;
+  active?: boolean;
+  embedded?: boolean;
+  onArtifactId?: (artifactId: string, meta?: { screenId?: string; screenName?: string }) => void;
+  onClearLink?: () => void;
 };
 
-export default function MockStation({ project, artifactId: initialArtifactId, onArtifactId }: MockStationProps) {
+const isMissingMockError = (msg: string) =>
+  /unknown mock artifact|not found|404/i.test(msg);
+
+export default function MockStation({
+  project,
+  screenId,
+  artifactId: initialArtifactId,
+  active = true,
+  embedded = false,
+  onArtifactId,
+  onClearLink,
+}: MockStationProps) {
   const [artifactId, setArtifactId] = useState<string | null>(initialArtifactId ?? null);
   const [versions, setVersions] = useState<MockVersion[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [missingLink, setMissingLink] = useState(false);
   const [spec, setSpec] = useState<string>("");
   const [note, setNote] = useState<string | null>(null);
   const [screens, setScreens] = useState<UiPackScreen[]>([]);
   const [screensLoading, setScreensLoading] = useState(false);
   const [screensError, setScreensError] = useState<string | null>(null);
-  // @Dra seat fix H2: versions the owner chose to run ("Run it"). Seat versions render script-less until approved here.
+  // @Dra seat fix H2 + L2: versions the owner chose to run ("Run scripts"). Every version renders script-less until approved here.
   const [approved, setApproved] = useState<ReadonlySet<string>>(() => new Set());
 
   const run = useCallback(async (fn: () => Promise<void>) => {
@@ -36,30 +52,51 @@ export default function MockStation({ project, artifactId: initialArtifactId, on
   const load = useCallback(async (id: string, pick: number) => {
     const [list, full] = await Promise.all([listMockVersions(project, id), getMock(project, id, pick)]);
     setVersions(mergeLoadedVersion(list, pick, full.html));
-    setArtifactId(id); setSelected(pick);
+    setArtifactId(id); setSelected(pick); setMissingLink(false);
   }, [project]);
 
+  const prevInitialArtifact = useRef<string | undefined>(initialArtifactId);
   useEffect(() => {
-    if (!initialArtifactId) return;
+    const hadArtifact = prevInitialArtifact.current;
+    prevInitialArtifact.current = initialArtifactId;
+    if (!initialArtifactId) {
+      if (missingLink || hadArtifact) {
+        setArtifactId(null);
+        setVersions([]);
+        setSelected(null);
+        setMissingLink(false);
+        setError(null);
+      }
+      return;
+    }
+    if (initialArtifactId === artifactId && versions.length > 0 && !missingLink) return;
     return startMockMountLoad(project, initialArtifactId, { list: listMockVersions, get: getMock }, {
-      onStart: () => { setBusy(true); setError(null); setNote(null); },
+      onStart: () => { setBusy(true); setError(null); setNote(null); setMissingLink(false); },
       onLoaded: (res) => {
         setArtifactId(res.artifactId);
         setVersions(res.versions);
         setSelected(res.selectedVersion);
+        setMissingLink(false);
       },
       onError: (id, message) => {
         setArtifactId(id);
         setVersions([]);
         setSelected(null);
-        setError(message);
+        if (isMissingMockError(message)) {
+          setMissingLink(true);
+          setError(null);
+        } else {
+          setMissingLink(false);
+          setError(message);
+        }
       },
       onDone: () => setBusy(false),
     });
   }, [project, initialArtifactId]);
 
+  const needScreens = active && (!initialArtifactId || missingLink) && versions.length === 0;
   useEffect(() => {
-    if (initialArtifactId) return;
+    if (!needScreens) return;
     let cancelled = false;
     setScreensLoading(true);
     setScreensError(null);
@@ -68,7 +105,7 @@ export default function MockStation({ project, artifactId: initialArtifactId, on
       .catch((e) => { if (!cancelled) setScreensError(e instanceof Error ? e.message : String(e)); })
       .finally(() => { if (!cancelled) setScreensLoading(false); });
     return () => { cancelled = true; };
-  }, [project, initialArtifactId]);
+  }, [project, needScreens]);
 
   const onCreate = (text: string) => run(async () => {
     const pasted = looksLikeHtml(text);
@@ -77,12 +114,22 @@ export default function MockStation({ project, artifactId: initialArtifactId, on
     await load(made.artifactId, made.version);
     onArtifactId?.(made.artifactId);
   });
+
   const onPickScreen = (screenEntryId: string) => run(async () => {
+    const matched = screens.find(s => s.id === screenEntryId);
     const made = await createMockFromScreen(project, screenEntryId);
+    const pickedScreenId = made.screenId ?? matched?.screenId;
+    const pickedScreenName = matched?.name;
     setSpec("");
+    if (pickedScreenId && screenId && pickedScreenId !== screenId && onArtifactId) {
+      // Switching to another screen's tab: let WireframeBody link & open that screen without attaching it to this screen.
+      onArtifactId(made.artifactId, { screenId: pickedScreenId, screenName: pickedScreenName });
+      return;
+    }
     await load(made.artifactId, made.version);
-    onArtifactId?.(made.artifactId);
+    onArtifactId?.(made.artifactId, pickedScreenId ? { screenId: pickedScreenId, screenName: pickedScreenName } : undefined);
   });
+
   const onRiff = (text: string) => run(async () => {
     if (!artifactId) return;
     const added = looksLikeHtml(text)
@@ -90,6 +137,7 @@ export default function MockStation({ project, artifactId: initialArtifactId, on
       : await riffMock(project, artifactId, text, spec || undefined, selected ?? undefined);
     await load(artifactId, added.version);
   });
+
   const onSelect = (version: number) => run(async () => {
     if (!artifactId) return;
     const have = versions.find(v => v.version === version);
@@ -99,25 +147,48 @@ export default function MockStation({ project, artifactId: initialArtifactId, on
     }
     setSelected(version);
   });
+
   const onPin = (version: number) => run(async () => {
     if (!artifactId) return;
     const v = versions.find(x => x.version === version);
     const r = await pinMock(project, artifactId, version, pinMockAsSpec({ artifactId, version, title: v?.title }));
-    setNote(`Pinned v${version} as layout spec: ${r.file}`);
+    setNote(`Saved v${version} as layout: ${r.file}`);
   });
+
+  const handleClearMissingLink = () => {
+    setMissingLink(false);
+    setArtifactId(null);
+    setError(null);
+    onClearLink?.();
+  };
 
   const current = resolveSelected(versions, selected); // the version the pane shows
   const allowed = scriptsAllowed(current, artifactId, approved);
   const onRunScripts = (version: number) => { if (artifactId) setApproved(a => approveRun(a, artifactId, version)); };
 
   return (
-    <div className="mock-station" data-testid="mock-station" style={{ padding: 12 }}>
-      <h2>Mock station <small>({project})</small></h2>
-      <MockArtifactPane versions={versions} selectedVersion={selected} busy={busy} error={error}
-        screens={screens} screensLoading={screensLoading} screensError={screensError} onPickScreen={onPickScreen}
-        onCreate={onCreate} onRiff={onRiff} onPin={onPin} onSelect={onSelect}
-        scriptsAllowed={allowed} onRunScripts={onRunScripts} />
-      {note ? <div role="status" data-testid="mock-note">{note}</div> : null}
+    <div className="mock-station" data-testid="mock-station">
+      {!embedded ? <h2 className="mock-station-title">Mock</h2> : null}
+      <MockArtifactPane
+        versions={versions}
+        selectedVersion={selected}
+        busy={busy}
+        error={error}
+        missingLink={missingLink}
+        onClearMissingLink={missingLink ? handleClearMissingLink : undefined}
+        active={active}
+        screens={screens}
+        screensLoading={screensLoading}
+        screensError={screensError}
+        onPickScreen={onPickScreen}
+        onCreate={onCreate}
+        onRiff={onRiff}
+        onPin={onPin}
+        onSelect={onSelect}
+        scriptsAllowed={allowed}
+        onRunScripts={onRunScripts}
+      />
+      {note ? <div className="mock-note" role="status" data-testid="mock-note">{note}</div> : null}
     </div>
   );
 }

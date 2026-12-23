@@ -24,9 +24,8 @@ test("resolveWireframeRoute: mock-only, boxes-only, and both", () => {
     screenId: "cockpit",
     defaultView: "boxes",
   });
-  // Only mock (legacy wireframe:mock:<id> tab) -> mock default
+  // Only mock (legacy wireframe:mock:<id> tab with no known screen) -> mock default, NO screen attached
   assert.deepEqual(resolveWireframeRoute({ artifactId: "mock_abc" }), {
-    screenId: "settings",
     artifactId: "mock_abc",
     defaultView: "mock",
   });

@@ -14,7 +14,10 @@ export type WireframeBodyProps = {
   project: string;
   screenId?: string;
   artifactId?: string;
+  active?: boolean;
   diffMode?: boolean;
+  hideScreenPicker?: boolean;
+  hideDiffToggle?: boolean;
   onDiffModeChange?: (on: boolean) => void;
   onScreenChange?: (screenId: string) => void;
   onPin?: (pinned: boolean) => void;
@@ -56,11 +59,14 @@ function loadDraft(project: string, screenId: string) {
   };
 }
 
-function Editor({ project, screenId, artifactId, diffMode, onDiffModeChange, onPin, onScreen }: {
+function Editor({ project, screenId, artifactId, active = true, diffMode, hideScreenPicker = false, hideDiffToggle = false, onDiffModeChange, onPin, onScreen }: {
   project: string;
   screenId: string;
   artifactId?: string;
+  active?: boolean;
   diffMode?: boolean;
+  hideScreenPicker?: boolean;
+  hideDiffToggle?: boolean;
   onDiffModeChange?: (on: boolean) => void;
   onPin?: (pinned: boolean) => void;
   onScreen: (id: string) => void;
@@ -69,6 +75,8 @@ function Editor({ project, screenId, artifactId, diffMode, onDiffModeChange, onP
   const first = useRef(st.data);
   const [syncState, setSyncState] = useState<SyncState>("syncing");
   const syncRef = useRef<ReturnType<typeof createScreenSync> | null>(null), skipSave = useRef(false);
+  const [syncActivated, setSyncActivated] = useState(active);
+  useEffect(() => { if (active) setSyncActivated(true); }, [active]);
   const [view, setView] = useState<string>("yours"); // "yours" or a riff id
   const [showPk, setShowPk] = useState(false);
   const [showBrief, setShowBrief] = useState(false);
@@ -82,6 +90,7 @@ function Editor({ project, screenId, artifactId, diffMode, onDiffModeChange, onP
   const rootRef = useRef<HTMLDivElement>(null), titleFocus = useRef(false);
 
   useEffect(() => {
+    if (!syncActivated) return;
     const sync = createScreenSync({
       project, screenId, initialData: first.current, api: { getWireframe, putWireframe },
       onData: (data, toast) => { skipSave.current = true; dispatch({ type: "hydrate", data, toast }); },
@@ -90,7 +99,7 @@ function Editor({ project, screenId, artifactId, diffMode, onDiffModeChange, onP
     syncRef.current = sync;
     void sync.start();
     return () => { sync.dispose(); syncRef.current = null; };
-  }, [project, screenId]);
+  }, [project, screenId, syncActivated]);
   useEffect(() => { if (skipSave.current) { skipSave.current = false; return; } if (d !== first.current) syncRef.current?.save(d); }, [d]);
   useEffect(() => { if (!st.toast) return; const t = setTimeout(() => dispatch({ type: "dismissToast" }), 8000); return () => clearTimeout(t); }, [st.toast]);
 
@@ -154,7 +163,9 @@ function Editor({ project, screenId, artifactId, diffMode, onDiffModeChange, onP
     setView("yours"); setImporting(false); setImportText(""); setImportErr([]);
   };
   // Undo is a document-level key so it still works when focus fell to the body after a mouse gesture.
+  // Gated on `active` so a hidden Boxes panel never intercepts Ctrl+Z while the user is in Mock view.
   useEffect(() => {
+    if (!active) return;
     const h = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== "z" || e.defaultPrevented) return;
       const t = e.target as HTMLElement | null;
@@ -163,12 +174,12 @@ function Editor({ project, screenId, artifactId, diffMode, onDiffModeChange, onP
       e.preventDefault(); dispatch({ type: "undo" });
     };
     document.addEventListener("keydown", h); return () => document.removeEventListener("keydown", h);
-  }, []);
+  }, [active]);
   // A freshly drawn box lands with its Title field focused and selected, ready to name.
   useEffect(() => {
-    if (!titleFocus.current || !st.sel) return; titleFocus.current = false;
+    if (!active || !titleFocus.current || !st.sel) return; titleFocus.current = false;
     const el = rootRef.current?.querySelector<HTMLInputElement>("input.wf-title"); el?.focus(); el?.select();
-  }, [st.sel, d.boxes]);
+  }, [active, st.sel, d.boxes]);
 
   const screens = [...SCREEN_NAMES.keys()];
   if (!SCREEN_NAMES.has(screenId)) screens.push(screenId);
@@ -176,24 +187,26 @@ function Editor({ project, screenId, artifactId, diffMode, onDiffModeChange, onP
   return (
     <div className="wf-station" data-testid="wireframe-station" data-project={project} data-screen={screenId} data-artifact={artifactId || undefined} ref={rootRef}>
       <div className="wf-bar">
-        <select className="wf-in wf-sel" aria-label="Screen" value={screenId} onChange={(e) => onScreen(e.target.value)}>
-          {screens.map((s) => <option key={s} value={s}>{screenName(s)}</option>)}
-        </select>
+        {!hideScreenPicker ? (
+          <select className="wf-in wf-sel" aria-label="Screen" value={screenId} onChange={(e) => onScreen(e.target.value)}>
+            {screens.map((s) => <option key={s} value={s}>{screenName(s)}</option>)}
+          </select>
+        ) : null}
         <span className="wf-kind">{d.cols === 12 ? "Phone frame" : "Desktop frame"} · {d.cols} × {d.rows}</span>
         {d.pinned ? <span className="wf-chip landed">Pinned · agents build to it</span> : null}
         <span className={`wf-chip wf-sync ${syncState === "synced" ? "landed" : syncState === "unsaved" ? "err" : "local"}`} data-testid="wf-sync">{syncChipText(syncState)}</span>
         <span className="wf-grow" />
         <button type="button" className={`wf-btn sm${showPk ? " warn" : ""}`} aria-pressed={showPk} onClick={() => setShowPk(!showPk)}>Empty space {100 - pct}%</button>
-        <button type="button" className={`wf-btn sm${diff.on ? " danger" : ""}`} aria-pressed={diff.on} onClick={toggleDiff} data-testid="wf-diff">Diff vs built</button>
-        <button type="button" className="wf-btn sm" onClick={openBlueprint} title="Open the Blueprint station: the live map of screens" data-testid="wf-blueprint">Open in Blueprint</button>
+        {!hideDiffToggle ? <button type="button" className={`wf-btn sm${diff.on ? " danger" : ""}`} aria-pressed={diff.on} onClick={toggleDiff} data-testid="wf-diff">Diff vs built</button> : null}
+        <button type="button" className="wf-btn sm" onClick={openBlueprint} title="Open the Blueprint station: the live map of screens" data-testid="wf-blueprint">Blueprint</button>
         <button type="button" className={`wf-btn sm${showBrief ? " go" : ""}`} aria-pressed={showBrief} onClick={() => setShowBrief(!showBrief)}>Agent brief</button>
-        <button type="button" className="wf-btn sm primary" onClick={() => { dispatch({ type: "pin" }); onPin?.(!d.pinned); }}>{d.pinned ? "Unpin" : "Pin as layout"}</button>
+        <button type="button" className="wf-btn sm primary" onClick={() => { dispatch({ type: "pin" }); onPin?.(!d.pinned); }}>{d.pinned ? "Unpin" : "Pin layout"}</button>
       </div>
 
       {bpMsg ? <div className="wf-toast top" role="status" data-testid="wf-bp-toast"><span>{bpMsg}</span><button type="button" className="wf-lnk" onClick={() => setBpMsg(null)}>Dismiss</button></div> : null}
       <div className="wf-main">
         <section className="wf-panel wf-stamps">
-          <div className="wf-ph">Boxes<span className="wf-grow" /><span className="wf-xs dim">click or drag in</span></div>
+          <div className="wf-ph">Parts<span className="wf-grow" /><span className="wf-xs dim">click or drag in</span></div>
           <div className="wf-pb wf-stl">
             {ARCH.map((a) => (
               <button key={a[0]} type="button" className="wf-stamp" draggable disabled={!yours} style={{ ["--kc" as string]: `var(--wf-${a[4]})` }} title={`${a[1]}: ${a[2]} × ${a[3]}`}
@@ -304,12 +317,12 @@ function Editor({ project, screenId, artifactId, diffMode, onDiffModeChange, onP
 }
 
 /** Station body. `screenId` is the open screen (tab kind `wireframe:<screenId>`); `artifactId` rides along for the linked mock. */
-export default function WireframeStation({ project, screenId, artifactId, diffMode, onDiffModeChange, onScreenChange, onPin }: WireframeBodyProps) {
+export default function WireframeStation({ project, screenId, artifactId, active = true, diffMode, hideScreenPicker = false, hideDiffToggle = false, onDiffModeChange, onScreenChange, onPin }: WireframeBodyProps) {
   const [scr, setScr] = useState(screenId || DEFAULT_SCREEN);
   useEffect(() => { if (screenId) setScr(screenId); }, [screenId]);
   const handleScreen = (next: string) => {
     setScr(next);
     onScreenChange?.(next);
   };
-  return <Editor key={`${project}\u0000${scr}`} project={project} screenId={scr} artifactId={artifactId} diffMode={diffMode} onDiffModeChange={onDiffModeChange} onPin={onPin} onScreen={handleScreen} />;
+  return <Editor key={`${project}\u0000${scr}`} project={project} screenId={scr} artifactId={artifactId} active={active} diffMode={diffMode} hideScreenPicker={hideScreenPicker} hideDiffToggle={hideDiffToggle} onDiffModeChange={onDiffModeChange} onPin={onPin} onScreen={handleScreen} />;
 }

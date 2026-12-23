@@ -132,12 +132,13 @@ test("L2: Undo from approved riff back to unapproved import/owner keeps scripts 
   assert.equal(undoTarget, 1);
   assert.equal(scriptsAllowed(versions[0], "mock_a", approvedV2), false, "Undo to v1 does not inherit v2 approval");
 });
-test("L2: isOutsideVersion flags import and legacy owner, not seat or unknown", () => {
+test("L2: isOutsideVersion flags import, legacy owner, and missing createdBy, not seat or snapshot", () => {
   assert.equal(isOutsideVersion({ createdBy: "import" }), true);
   assert.equal(isOutsideVersion({ createdBy: "owner" }), true);
+  assert.equal(isOutsideVersion({ createdBy: null }), true);
+  assert.equal(isOutsideVersion({}), true);
   assert.equal(isOutsideVersion({ createdBy: "seat" }), false);
-  assert.equal(isOutsideVersion({ createdBy: null }), false);
-  assert.equal(isOutsideVersion({}), false);
+  assert.equal(isOutsideVersion({ createdBy: "snapshot" }), false);
   assert.equal(isOutsideVersion(null), false);
 });
 test("H2: MockStation wires the gate into the pane", async () => {

@@ -34,7 +34,7 @@ export const MOCK_CSP =
 
 /** Sandbox tokens. Only allow-scripts: adding allow-same-origin here would let the mock reach the parent. */
 export const MOCK_SANDBOX = "allow-scripts" as const;
-/** @Dra seat fix H2: script-less preview (every sandbox restriction, no scripts) for a model-written version not yet run. */
+/** @Dra seat fix H2: script-less preview (every sandbox restriction, no scripts) for any version not yet approved to run. */
 export const MOCK_SANDBOX_INERT = "" as const;
 export type MockSandbox = typeof MOCK_SANDBOX | typeof MOCK_SANDBOX_INERT;
 
@@ -128,7 +128,7 @@ export type MockFrameProps = {
 };
 
 /** Props spread onto the <iframe>. Returns null with a reason when the mock is refused (too large, empty, not text). */
-export function getMockFrameProps(html: unknown, title = "Mock", { scripts = true }: { scripts?: boolean } = {}):
+export function getMockFrameProps(html: unknown, title = "Mock", { scripts = false }: { scripts?: boolean } = {}):
   | { ok: true; props: MockFrameProps }
   | { ok: false; reason: string; message: string } {
   const doc = buildMockSrcdoc(html);
@@ -167,7 +167,7 @@ export const SHELL_PROLOGUE =
   `<!DOCTYPE html><html><head>${CSP_META}<meta charset="utf-8"><meta name="referrer" content="no-referrer">` +
   `<style>html,body{margin:0;height:100%;overflow:hidden}iframe{display:block;border:0;width:100%;height:100%}</style></head><body>`;
 
-export function buildMockShell(innerSrcdoc: string, title = "Mock", sandbox: MockSandbox = MOCK_SANDBOX): string {
+export function buildMockShell(innerSrcdoc: string, title = "Mock", sandbox: MockSandbox = MOCK_SANDBOX_INERT): string {
   assertSafeSandbox(sandbox);
   return (
     SHELL_PROLOGUE +
