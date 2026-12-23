@@ -225,9 +225,13 @@ for (const theme of ["dark", "light"]) {
           assert.equal(await returnOverlay.getAttribute("data-testid"), "boring-return-overlay");
           assert.equal(await returnOverlay.getAttribute("aria-modal"), "true");
           await returnOverlay.getByRole("button", { name: "Decide · 1" }).click();
-          await assertClosed(returnOverlay, returnFocus);
+          // One Decide intentionally moves focus to the Decide heading on navigation instead of back to the trigger.
+          await returnOverlay.waitFor({ state: "hidden" });
           const desk = page.getByTestId("boring-decisions-view");
           await desk.waitFor();
+          const decideHeading = desk.getByRole("heading", { name: "Decide", exact: true });
+          await decideHeading.waitFor();
+          await page.waitForFunction(() => document.activeElement?.matches("h1.boring-one-decide-title"));
           returnFocus = await openDialog(away);
           await returnOverlay.getByRole("button", { name: "Garden", exact: true }).click();
           await assertClosed(returnOverlay, returnFocus);

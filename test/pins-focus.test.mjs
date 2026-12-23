@@ -237,12 +237,14 @@ test("Desk Psycho U2: the cross-squad Needs-you spine mounts above SQUADS with P
   assert.match(inbox, /sidebarMenu = false/);
   assert.ok(inbox.includes(`role={sidebarMenu ? "group" : "menu"}`));
   assert.ok(inbox.includes(`role={sidebarMenu ? undefined : "menuitem"}`));
-  // Psycho routing: openPinMember through the lane pin, else onAgent; Ctrl+J reads row 0 of the same list
+  // Psycho routing: openPinMember through the lane pin, else onAgent; Ctrl+J opens One Decide (cd0d8d5cc)
   const route = app.slice(app.indexOf("const routeNeedsYou"), app.indexOf("const leftPinLayout"));
   assert.match(route, /openPinMember\(pin, agentId\)/);
   assert.match(route, /return onAgent\(v\.team\.id, agentId\)/);
   assert.match(route, /vibe === "boring"\) return/); // Normal keeps BoringApp's own routing
-  assert.match(app, /topNeedsYouId\((?:derived\(\)\.views|filterAwakeViews\(derived\(\)\.views, getFolders\(\)\)), nowTickValue\(\)\)/);
+  const topNeeds = app.slice(app.indexOf("function openTopNeedsYou()"), app.indexOf("const LICENSES_FALLBACK"));
+  assert.match(app, /import \{ openDecideAt \} from "\.\/decideLink"/);
+  assert.match(topNeeds, /openDecideAt\(\)/);
   // collapsed Squad badge: needsYouCount, worst state colour, hidden when expanded
   assert.match(app, /const needs = needsYouCount\(v\.members, now\)/);
   assert.match(app, /some\(\(i\) => i\.kind === "error"\) \? "err" : "attn"/);
@@ -272,6 +274,9 @@ test("Desk Psycho U2: the sidebar where-label drops the 'Desk · ' prefix and ca
 
 test("Normal opens Decide attention through the shared split-aware agent opener", () => {
   const source = srcOf("BoringAde.tsx");
-  assert.match(source, /attention=\{<BoringInbox[^>]*onOpen=\{openNeedsYou\}[^>]*showEveryRow/);
+  // One Decide replaces the inline BoringInbox attention prop with BoringDecisionDesk's onOpenNeedsRow + doneSlot wiring.
+  assert.match(source, /<BoringDecisionDesk[\s\S]*?doneSlot=\{<BoringInbox[^>]*onOpen=\{openNeedsYou\}[^>]*showEveryRow doneOnly \/>\}/);
+  assert.match(source, /<BoringDecisionDesk[\s\S]*?onOpenNeedsRow=\{openNeedsYou\}[\s\S]*?onOpenAgent=\{openAgentIn\}/);
   assert.match(source, /const openNeedsYou = \(row: NeedsYouRow\) => openAgentIn\(row.view, row.item.id\)/);
+  assert.match(srcOf("BoringDecisionDesk.tsx"), /onOpenNeedsRow \? openNeedsYouRow\(row, onOpenNeedsRow\) : onOpenAgent\?\.\(row\.view, row\.item\.agent\.id\)/);
 });
