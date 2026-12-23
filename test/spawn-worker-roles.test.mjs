@@ -49,8 +49,8 @@ const spawn = (ctx, args) => callTool(ctx, "spawn_worker", { title: "t", prompt:
 
 test("role names spawn as the role: labels.profile = role, config pre-filled from the role route", async () => {
   const rows = [
-    ["Implement", "Implement", "antigravity-cli", "gemini-4-hydrogen-medium", "medium"],
-    ["implement", "Implement", "antigravity-cli", "gemini-4-hydrogen-medium", "medium"],
+    ["Implement", "Implement", "antigravity-cli", "gemini-helium-high", "high"],
+    ["implement", "Implement", "antigravity-cli", "gemini-helium-high", "high"],
     ["Review", "Review", "antigravity-cli", "gemini-4-neon", undefined],
     ["Work Order", "Work Order", "antigravity-cli", "gemini-4-neon", "medium"],
     ["Pre-check", "Pre-check", "antigravity-cli", "gemini-4-hydrogen-low", "low"],
@@ -199,5 +199,5 @@ test("Gemini L2: Implement + explicit provider keeps role: true on result.ab, so
   assert.equal(res.ab?.provider, "antigravity-cli");
   assert.equal(creates[0].labels.profile, "Implement");
   assert.equal(creates[0].labels["vs.route-override"], "provider=antigravity-cli");
-  assert.equal(creates[0].config.model, "gemini-4-hydrogen-medium");
+  assert.equal(creates[0].config.model, "gemini-helium-high");
 });

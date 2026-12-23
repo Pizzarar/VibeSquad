@@ -16,6 +16,8 @@ import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { DEFAULT_PACK_PROFILES, TIER_A_PRECHECK_RULE, loadProfiles } from "../server/profiles.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
+import { catalogFallbacks, familyOfProviderModel, routingMode } from "../server/provider-registry.mjs";
+import { roleSpawnConfig } from "../server/spawn-route.mjs";
 import { routingFixture } from "./fixtures/inspect-spawn.mjs";
 import { verifiedIdentity } from "./helpers/agent-token.mjs";
 import { USER_PROFILES } from "./helpers/route-golden.mjs";
@@ -74,15 +76,197 @@ test("Lever 1 (updated idea-3109): Lead chain is Opus -> Sol -> Neon, keeping ex
   assert.deepEqual([legPin.provider, legPin.model], ["antigravity-cli", "gemini-4-hydrogen-medium"], "legacy Lead explicit model pin preserved");
 });
 
-test("Gemini Implement uses Hydrogen at normal stakes and Neon at Tier A", () => {
-  for (const [stakes, model, tier] of [
-    ["normal", "gemini-4-hydrogen-medium", "mid"],
-    ["tierA-invariant", "gemini-4-neon", "top"],
-    ["tierA-security", "gemini-4-neon", "top"],
+test("Gemini Implement uses Helium High at normal stakes and Neon at Tier A", () => {
+  for (const [stakes, model, effort, tier] of [
+    ["normal", "gemini-helium-high", "high", "mid"],
+    ["tierA-invariant", "gemini-4-neon", "medium", "top"],
+    ["tierA-security", "gemini-4-neon", "medium", "top"],
   ]) {
     const route = resolveRoute({ role: "implement", stakes, explicit: { provider: "antigravity-cli" }, ...HERMETIC });
-    assert.deepEqual([route.provider, route.model, route.effort, route.tier], ["antigravity-cli", model, "medium", tier], stakes);
+    assert.deepEqual([route.provider, route.model, route.effort, route.tier], ["antigravity-cli", model, effort, tier], stakes);
   }
+  assert.deepEqual(catalogFallbacks("antigravity-cli", "gemini-helium-high"), ["gemini-4-hydrogen-medium"]);
+  assert.equal(familyOfProviderModel("antigravity-cli", "gemini-helium-high"), "gemini");
+  const fb = resolveRoute({
+    role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli" },
+    ...HERMETIC, routingModes: { modelModes: { "gemini-helium-high": "off" } },
+  });
+  assert.deepEqual([fb.provider, fb.model, fb.effort, fb.tier], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium", "mid"]);
+
+  const noSilentCheap = resolveRoute({
+    role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli" },
+    routingModes: {}, caps: [],
+    advertisedModels: { "antigravity-cli": { models: [{ id: "gemini-helium-medium" }, { id: "gemini-4-neon-medium" }] } },
+  });
+  assert.deepEqual([noSilentCheap.provider, noSilentCheap.model, noSilentCheap.effort, noSilentCheap.tier], ["antigravity-cli", "gemini-4-neon", "medium", "mid"]);
+});
+
+test("H2 regression: base gemini-helium off/manual-only and exact gemini-helium-high switches govern Helium High", () => {
+  for (const mode of ["off", "manual-only"]) {
+    const modes = { modelModes: { "gemini-helium": mode } };
+    assert.equal(routingMode("antigravity-cli", "gemini-helium-high", modes), mode, `base switch ${mode}`);
+    const auto = resolveRoute({ role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli" }, ...HERMETIC, routingModes: modes });
+    assert.deepEqual([auto.provider, auto.model, auto.effort, auto.tier], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium", "mid"], `auto fallback ${mode}`);
+    const manual = resolveRoute({ role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli", model: "gemini-helium-high" }, ...HERMETIC, routingModes: modes });
+    if (mode === "off") assert.equal(manual.reason, "model-disabled", "base off blocks manual pick");
+    else assert.deepEqual([manual.provider, manual.model, manual.effort], ["antigravity-cli", "gemini-helium-high", "high"], "base manual-only allows manual pick");
+  }
+  const exactOffManual = resolveRoute({
+    role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli", model: "gemini-helium-high" },
+    ...HERMETIC, routingModes: { modelModes: { "gemini-helium-high": "off" } },
+  });
+  assert.equal(exactOffManual.reason, "model-disabled", "exact off blocks manual pick");
+});
+
+test("r2 H1 regression (Lead/claude manual-only -> claude-opus-5-6)", () => {
+  const route = resolveRoute({
+    role: "lead", stakes: "normal", explicit: { provider: "claude" }, ...HERMETIC,
+    routingModes: { modes: { claude: "manual-only" } },
+  });
+  assert.deepEqual([route.provider, route.model], ["claude", "claude-opus-5-6"]);
+  const offRoute = resolveRoute({
+    role: "lead", stakes: "normal", explicit: { provider: "claude" }, ...HERMETIC,
+    routingModes: { modes: { claude: "off" } },
+  });
+  assert.deepEqual([offRoute.reason, offRoute.model], ["provider-disabled", undefined]);
+});
+
+test("r2 H1 regression (Tier A Implement/codex manual-only -> gpt-6.3-astra)", () => {
+  const route = resolveRoute({
+    role: "implement", stakes: "tierA-invariant", explicit: { provider: "codex" }, ...HERMETIC,
+    routingModes: { modes: { codex: "manual-only" } },
+  });
+  assert.deepEqual([route.provider, route.model], ["codex", "gpt-6.3-astra"]);
+  const offRoute = resolveRoute({
+    role: "implement", stakes: "tierA-invariant", explicit: { provider: "codex" }, ...HERMETIC,
+    routingModes: { modes: { codex: "off" } },
+  });
+  assert.deepEqual([offRoute.reason, offRoute.model], ["provider-disabled", undefined]);
+});
+
+test("r2 H1 regression (Implement/antigravity-cli manual-only -> gemini-helium-high)", () => {
+  const route = resolveRoute({
+    role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli" }, ...HERMETIC,
+    routingModes: { modes: { "antigravity-cli": "manual-only" } },
+  });
+  assert.deepEqual([route.provider, route.model], ["antigravity-cli", "gemini-helium-high"]);
+  const offRoute = resolveRoute({
+    role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli" }, ...HERMETIC,
+    routingModes: { modes: { "antigravity-cli": "off" } },
+  });
+  assert.deepEqual([offRoute.reason, offRoute.model], ["provider-disabled", undefined]);
+});
+
+test("r2 L1 regression: exact gemini-helium-high pin keeps suffix effort on top/cheap tiers; explicit effort still wins", () => {
+  for (const [role, stakes] of [
+    ["lead", "normal"],
+    ["implement", "tierA-invariant"],
+    ["implement", "mechanical"],
+  ]) {
+    const r = resolveRoute({
+      role, stakes, explicit: { provider: "antigravity-cli", model: "gemini-helium-high" }, ...HERMETIC,
+    });
+    assert.deepEqual([r.provider, r.model, r.effort], ["antigravity-cli", "gemini-helium-high", "high"], `${role}/${stakes} keeps -high suffix effort`);
+
+    const explicitMed = resolveRoute({
+      role, stakes, explicit: { provider: "antigravity-cli", model: "gemini-helium-high", effort: "medium" }, ...HERMETIC,
+    });
+    assert.deepEqual([explicitMed.provider, explicitMed.model, explicitMed.effort], ["antigravity-cli", "gemini-helium-medium", "medium"], `${role}/${stakes} explicit effort wins`);
+  }
+});
+
+test("r2 L2 regression: gemini-4-hydrogen-medium inherits base gemini-4-hydrogen mode switch", () => {
+  for (const mode of ["off", "manual-only"]) {
+    const modes = { modelModes: { "gemini-4-hydrogen": mode } };
+    assert.equal(routingMode("antigravity-cli", "gemini-4-hydrogen-medium", modes), mode, `hydrogen-medium inherits ${mode}`);
+  }
+  assert.equal(routingMode("antigravity-cli", "gemini-4-hydrogen-medium", { modelModes: { "gemini-4-hydrogen-medium": "manual-only" } }), "manual-only");
+});
+
+test("r2 L3 regression: Helium cap seen at launch swaps in gemini-4-hydrogen-medium and resets effort to medium", async (t) => {
+  const dir = mkdtempSync(join(TMP, "helium-launch-cap-"));
+  const ENV_KEYS = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH"];
+  const prev = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const teams = join(dir, "teams.json");
+  const profilesFile = join(dir, "profiles.json");
+  writeFileSync(teams, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
+  writeFileSync(profilesFile, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }), "utf8");
+  Object.assign(process.env, {
+    VIBESQUAD_HOME: dir,
+    VIBESQUAD_TEAMS_FILE: teams,
+    VIBESQUAD_PROFILES_PATH: profilesFile,
+    VIBESQUAD_CAPPED_PROVIDERS_PATH: join(dir, "capped.json"),
+  });
+
+  const before = new Map();
+  const server = { before: (n, fn) => (before.set(n, fn), () => before.delete(n)), on: () => () => {} };
+  let tNow = 0;
+  const stop = createPlugin({
+    dispatchSlots: createDispatchSlots({ clock: () => (tNow += 10), ttlMs: 1 }),
+    startWatcher: false,
+    cappedProviders: { "gemini-helium": { until: "2999-01-01T00:00:00Z", reason: "capped" } },
+    setLabels: async () => {},
+    archiveAgent: async () => {},
+    applyAgentSettings: async () => {},
+    refuseAgent: async () => {},
+  })(server);
+  t.after(() => stop?.());
+
+  const runHook = routingFixture(before.get("agent.create"));
+  const out = await runHook({
+    request: {
+      config: { cwd: "/projects/VibeSquad/.worktrees/helium-l3", provider: "antigravity-cli", model: "gemini-helium-high", thinkingOptionId: "high" },
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "normal" },
+    },
+  });
+  assert.equal(out.config.provider, "antigravity-cli");
+  assert.equal(out.config.model, "gemini-4-hydrogen-medium");
+  assert.equal(out.config.thinkingOptionId, "medium", "effort resets to match fallback id");
+});
+
+test("M1 regression: any Helium cap falls back Implement to gemini-4-hydrogen-medium without capping antigravity-cli", () => {
+  const adv = { "antigravity-cli": { models: [{ id: "gemini-helium-high" }, { id: "gemini-helium-medium" }, { id: "gemini-4-hydrogen-medium" }, { id: "gemini-4-hydrogen-low" }, { id: "gemini-4-neon-medium" }] } };
+  for (const cap of ["gemini-helium", "gemini-helium-medium", "gemini-helium-high"]) {
+    const defCap = resolveRoute({ role: "implement", stakes: "normal", routingModes: {}, caps: [cap], advertisedModels: adv });
+    assert.deepEqual([defCap.provider, defCap.model, defCap.effort, defCap.tier], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium", "mid"], `default cap=${cap}`);
+    const provCap = resolveRoute({ role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli" }, routingModes: {}, caps: [cap], advertisedModels: adv });
+    assert.deepEqual([provCap.provider, provCap.model, provCap.effort, provCap.tier], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium", "mid"], `provider pin cap=${cap}`);
+    const pinCap = resolveRoute({ role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli", model: "gemini-helium-high" }, routingModes: {}, caps: [cap], advertisedModels: adv });
+    assert.equal(pinCap.capped, true, `manual pin capped cap=${cap}`);
+    assert.ok(pinCap.reasons.includes("explicit-capped"), `manual pin explicit-capped reason cap=${cap}`);
+  }
+  const mechCapHigh = resolveRoute({ role: "implement", stakes: "mechanical", routingModes: {}, caps: ["gemini-helium-high"], advertisedModels: adv });
+  assert.deepEqual([mechCapHigh.provider, mechCapHigh.model, mechCapHigh.tier], ["antigravity-cli", "gemini-4-hydrogen-low", "cheap"], "helium-high cap also blocks cheap helium-medium");
+});
+
+test("H1/L2 regression: explicit model pins and callerModel fallback keep the launched model's effort on normal Implement", () => {
+  for (const [model, wantEffort] of [
+    ["gemini-4-hydrogen-medium", "medium"],
+    ["gemini-4-neon", "medium"],
+    ["gemini-4-carbon", "medium"],
+    ["gemini-helium-high", "high"],
+  ]) {
+    const r = resolveRoute({ role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli", model }, ...HERMETIC });
+    assert.deepEqual([r.provider, r.model, r.effort], ["antigravity-cli", model, wantEffort], `explicit pin ${model}`);
+    const cfg = roleSpawnConfig("Implement", { stakes: "normal", override: { provider: "antigravity-cli", model }, ...HERMETIC });
+    assert.deepEqual([cfg.spawnCfg.provider, cfg.spawnCfg.model, cfg.spawnCfg.thinkingOptionId], ["antigravity-cli", model, wantEffort], `roleSpawnConfig ${model}`);
+  }
+  // Availability check matches launched effort (no -high variant advertised for Hydrogen).
+  const advNoHigh = { "antigravity-cli": { models: [{ id: "gemini-4-hydrogen-medium" }, { id: "gemini-4-neon-medium" }] } };
+  const pinAdv = resolveRoute({ role: "implement", stakes: "normal", explicit: { provider: "antigravity-cli", model: "gemini-4-hydrogen-medium" }, routingModes: {}, caps: [], advertisedModels: advNoHigh });
+  assert.deepEqual([pinAdv.provider, pinAdv.model, pinAdv.effort], ["antigravity-cli", "gemini-4-hydrogen-medium", "medium"], "pin checked at medium, not high");
+  // L2: callerModel fallback checks the launched effort (medium) for non-high caller models when all default rungs are absent.
+  const callerFb = resolveRoute({
+    role: "implement", stakes: "normal",
+    callerModel: { provider: "antigravity-cli", model: "gemini-4-carbon" },
+    routingModes: {}, caps: ["opencode-go", "claude", "codex"],
+    advertisedModels: { "antigravity-cli": { models: [{ id: "gemini-4-carbon-medium" }] } },
+  });
+  assert.deepEqual([callerFb.provider, callerFb.model, callerFb.effort], ["antigravity-cli", "gemini-4-carbon", "medium"], "callerModel fallback checks medium");
 });
 
 test("M1 regression (idea-3109): loadProfiles migrates unmodified Lead - Gemini (gemini-4-hydrogen-medium -> gemini-4-neon) and preserves deliberate pins", (t) => {
@@ -259,11 +443,12 @@ test("M3 regression: Implement/Planner/Spec/Work Order/Senior Reasoning failover
   }
 });
 
-test("Lever 2: Implement defaults to medium at normal, rework, and tierA-* across providers; explicit high escalates; Tier A Review keeps high", async () => {
+test("Lever 2: Implement defaults to medium on Claude/Codex and Tier A (Helium high builder at normal on antigravity-cli); explicit high escalates; Tier A Review keeps high", async () => {
   for (const pool of ["claude", "antigravity-cli", "codex"]) {
     for (const stakes of ["normal", "tierA-invariant", "tierA-security"]) {
       const r = resolveRoute({ role: "implement", stakes, explicit: { provider: pool }, ...HERMETIC });
-      assert.equal(r.effort, "medium", `implement/${stakes}/${pool}`);
+      const want = stakes === "normal" && pool === "antigravity-cli" ? "high" : "medium";
+      assert.equal(r.effort, want, `implement/${stakes}/${pool}`);
     }
     const esc = resolveRoute({ role: "implement", stakes: "tierA-security", explicit: { provider: pool, effort: "high" }, ...HERMETIC });
     assert.equal(esc.effort, "high", `explicit high implement/${pool}`);

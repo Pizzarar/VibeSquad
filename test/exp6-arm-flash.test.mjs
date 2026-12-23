@@ -79,7 +79,9 @@ test("R8 flash arm config: opt-in only, provider antigravity-cli + tier cheap, n
   assert.equal(armCapped("flash", { "antigravity-cli": {} }), true);
   assert.equal(armCapped("flash", { gemini: {} }), true);
   assert.equal(armCapped("flash", { "gemini-helium-medium": {} }), false);
+  assert.equal(armCapped("flash", { "gemini-helium-high": {} }), false);
   assert.equal(armCapped("flash", { "gemini-helium-medium": {}, "gemini-4-hydrogen-low": {}, "gemini-4-neon-low": {} }), true);
+  assert.equal(armCapped("flash", { "gemini-helium-high": {}, "gemini-4-hydrogen-low": {}, "gemini-4-neon-low": {} }), true);
   assert.equal(armCapped("flash", { claude: {} }), false);
 });
 
@@ -144,7 +146,7 @@ test("R8 spawn_worker: opt-in flash stamps vs.arm=flash and routes to gemini-hel
 
   const plain = await go(ctx, { profile: "Implement", stakes: "normal" });
   assert.ok(!plain.ab);
-  assert.equal(creates[1].config.model, "gemini-4-hydrogen-medium");
+  assert.equal(creates[1].config.model, "gemini-helium-high");
 
   // Capped antigravity falls back to direct Claude Sonnet with reason capped:antigravity-cli (idea-3039: Implement never uses agy-claude).
   const { ctx: c2, creates: cr2 } = ctxWith([], [], { env: { VIBESQUAD_HOME: home({ "antigravity-cli": {} }) } });

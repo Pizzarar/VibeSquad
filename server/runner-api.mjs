@@ -13,6 +13,7 @@ import { ownerReviewWaiver } from "./review-waiver.mjs";
 import { SEAT_OWNER_READ, isSeatTranscript, redactSeatStreamEvent, redactSeatTimeline, seatOfStreamEvent } from "../runner/seat-transcript.mjs";
 import { onCommitmentChange } from "./commitments.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
+import { chatGrantPostSink, handleChatGrantOwnerInput, hasPendingChatGrantFor } from "./chat-grant.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
@@ -64,7 +65,7 @@ export async function runnerStatus() {
  * An agent caller is forwarded to the runner as that agent ({ id, token }), so the runner's scope rules decide (team, parent,
  * role, protected meta); `owner: true` on input is only ever set for the owner. The body can never name the caller.
  */
-export async function handleRunnerApi(req, res, { readBody, sendJson, backend = sharedRunnerBackend(), status = runnerStatus, caller = callerOf(req), testerTeams = null, rootDir }) {
+export async function handleRunnerApi(req, res, { readBody, sendJson, backend = sharedRunnerBackend(), status = runnerStatus, caller = callerOf(req), testerTeams = null, rootDir, appendLog, homeDir }) {
   // E6a: a bug-tester device never reaches the owner/agent code below (deny-by-default, its own scoped handler).
   if (caller?.kind === "tester") return handleTesterRunnerApi(req, res, { readBody, sendJson, backend, caller, testerTeams });
   const agent = caller?.kind === "agent" ? { id: caller.id, token: caller.token } : null;
@@ -174,8 +175,16 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             });
             return sendResult;
           };
+          const serverMsgAt = caller?.kind === "owner" && !steerOnly ? Date.now() : undefined;
           const r = pilot ? await sendPilotChat(pilot, () => backend.listAgents(), inputText, send) : await send(inputText);
           if (pilot && !r.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
+          if (caller?.kind === "owner" && !steerOnly && hasPendingChatGrantFor(id)) {
+            try {
+              await handleChatGrantOwnerInput({ actor: caller, targetAgentId: id, text: inputText, msgId: body?.clientMsgId, msgAt: serverMsgAt, postChat: chatGrantPostSink(backend, appendLog), homeDir });
+            } catch (err) {
+              console.warn(`[vibesquad] chat-grant hook failed for ${id}: ${err?.message ?? err}`);
+            }
+          }
           if (steerOnly) return sendJson(res, 200, { ok: true, delivered: r?.delivered === true, ...(r?.reason ? { reason: r.reason } : {}) });
           const ack = pilot ? sendResult : r;
           const hasWaitMeta = ack && typeof ack === "object" && (ack.queued === true || ack.deliveryBlocked === true || ack.waitReason != null);

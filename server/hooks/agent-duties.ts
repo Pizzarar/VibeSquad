@@ -4471,12 +4471,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-3109 r14 H1: last word on the Lead model (run again after the stakes block for routes that skip it).
         applyLeadGuard();
         const launch = splitProviderModel(next.provider ?? provider, next.model);
-        const launchModel = isCheapModelCap(launch.model) && !keepCaller && !routeOverride?.model
+        const cheapLaunch = isCheapModelCap(launch.model) && !keepCaller && !routeOverride?.model;
+        const launchModel = cheapLaunch
           ? availableCheapModel(launch.provider, launch.model, next.thinkingOptionId, { caps: Object.keys(readCappedProviderMap()), routingModes: readRoutingModes() })
           : availableSpawnModel(launch.provider, launch.model, next.thinkingOptionId);
         if (launchModel !== null && launchModel !== launch.model) {
           next.provider = launch.provider;
           next.model = launchModel;
+          const swappedEffort = cheapLaunch && providerUsesThinkingSuffixes(launch.provider)
+            ? splitThinkingSuffix(launchModel).effort
+            : null;
+          if (swappedEffort && next.thinkingOptionId !== swappedEffort) next.thinkingOptionId = swappedEffort;
           changed = true;
         }
         const admission = resolveAdmission({

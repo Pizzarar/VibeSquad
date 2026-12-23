@@ -365,7 +365,7 @@ test("seedAuditSchedules: one daily new-agent entry in the audit lane, resolved 
   assert.equal(s.prompt, "Read docs/lanes/perfection/AUDIT_BRIEF.md and follow it.");
   assert.equal(s.target.type, "new-agent");
   assert.equal(path.resolve(s.target.config.cwd), path.resolve(repoDir));
-  assert.equal(s.target.config.model, "gemini-4-hydrogen-medium");
+  assert.equal(s.target.config.model, "gemini-helium-high");
   assert.equal(s.cadence.type, "cron");
   assert.equal(s.lane, "perfection");
   assert.equal(s.team, "vs");
@@ -378,7 +378,7 @@ test("audits seed with Claude disabled and re-resolve the mid-tier route on each
   const [id] = store.seedAuditSchedules(auditTeams, rootDir);
   const seeded = store.get(id).target.config;
   assert.equal(seeded.provider, "antigravity-cli");
-  assert.equal(seeded.model, "gemini-4-hydrogen-medium");
+  assert.equal(seeded.model, "gemini-helium-high");
 
   await store.runOnce(id);
   assert.equal(backend.calls[0][1].config.provider, "antigravity-cli");

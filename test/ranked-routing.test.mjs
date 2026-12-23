@@ -53,7 +53,7 @@ test("score edits promote GPT through ranked roles and Pre-check spill, includin
     }
     assert.equal(ROLE_PROVIDER_CHAINS[role][0], "codex", role);
     const label = roleProfileLabel(role);
-    const preferred = { "pre-check": hydrogenLow, implement: "gemini-4-hydrogen-medium" };
+    const preferred = { "pre-check": hydrogenLow, implement: "gemini-helium-high" };
     const expected = preferred[role] ?? sol;
     assert.equal(resolveRoute({ role, now }).model, expected, role);
     assert.equal(roleSpawnProfile(label, { now }).profile.model, expected, label);
