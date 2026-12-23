@@ -31,6 +31,7 @@ for (const theme of ["dark", "light"]) {
     const screenshotDir = join(homedir(), ".cache", "vs-test-tmp", "desk-w4-home");
     mkdirSync(screenshotDir, { recursive: true });
     let registry = structuredClone(teams);
+    let activeDecisions = decisions;
     const folders = [{ name: "Backlog", asleep: true }];
     let digestError = true;
     const api = async route => {
@@ -48,7 +49,7 @@ for (const theme of ["dark", "light"]) {
         }
         case "/__vibesquad/health": return route.fulfill({ json: { localAccess: "owner" } });
         case "/__vibesquad/log": return route.fulfill({ json: [] });
-        case "/__vibesquad/decisions": return route.fulfill({ json: { ok: true, items: decisions, agentsOk: true } });
+        case "/__vibesquad/decisions": return route.fulfill({ json: { ok: true, items: activeDecisions, agentsOk: true } });
         case "/__vibesquad/return":
           if (url.searchParams.get("portfolio") !== "1") return route.fulfill({ json: { projects: [] } });
           if (digestError) return route.fulfill({ status: 503, json: {} });
@@ -170,6 +171,8 @@ for (const theme of ["dark", "light"]) {
         { id: "vibesquad", name: "VibeSquad", color: "#58a6ff", paths: [], lanes: [{ id: "riffbot", name: "RiffBot", hub: true }, { id: "vibesquad", name: "VibeSquad" }] },
         { id: "efi", name: "EFI", color: "#3fb950", paths: [], lanes: [{ id: "main-game", name: "Main Game" }] },
       ];
+      activeDecisions = [{ id: "ask-vibesquad", squad: "vibesquad", squadName: "VibeSquad", lane: "vibesquad",
+        ask: "Approve the VibeSquad handoff?", structured: true, kind: "answer", ts: now, source: "log" }];
       await page.goto(baseUrl + "/?demo=1");
       const vibe = home.getByTestId("home-project-vibesquad");
       const deskLane = vibe.getByRole("button", { name: /^Desk (Error|Needs you)$/ });
