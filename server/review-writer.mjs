@@ -1754,8 +1754,9 @@ export function formatPromiseScopeNote(promiseContext, writer) {
   }
   const writersLine = famParts.length ? `Writers: ${famParts.join("; ")}` : "";
 
-  const target = promiseContext.unpushedBaseBranch || "the unpushed base branch";
-  const actionLine = `Action: land ${target} on master first, or use review override auth.`;
+  const actionLine = unpushed.length
+    ? `Action: land ${promiseContext.unpushedBaseBranch || unpushed[0]} on master first, or use review override auth.`
+    : "Action: real mixed writers: use a review family that wrote no commit, or review override auth.";
   return [elevatedLine, baseLine, writersLine, actionLine].filter(Boolean).join("\n");
 }
 

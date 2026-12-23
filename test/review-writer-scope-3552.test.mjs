@@ -576,3 +576,22 @@ test("promise scope formatter caps elevating paths and unpushed branches at 5 + 
   assert.equal(metrics[1].refs.length, 7);
   for (const m of metrics) assert.ok(m.text.length <= 240, `metric exceeds 240: ${m.text}`);
 });
+
+test("L1: promise scope note with empty unpushedBranches gives real mixed-writers action", () => {
+  const ctx = {
+    scanBaseRef: "origin/master",
+    scanBaseSha: "87e763029",
+    requestedRange: "",
+    riskClasses: ["persistence"],
+    elevatingPaths: [{ path: "server/store.mjs", capabilities: ["persistence"] }],
+    unpushedBranches: [],
+    unpushedBaseBranch: "",
+    contributors: [
+      { id: "rn-c1", branch: UNIT, families: ["claude"] },
+      { id: "rn-g1", branch: UNIT, families: ["gemini"] },
+    ],
+  };
+  const note = formatPromiseScopeNote(ctx, ["claude", "gemini"]);
+  assert.doesNotMatch(note, /land .* on master first/);
+  assert.match(note, /Action: real mixed writers: use a review family that wrote no commit, or review override auth\./);
+});
