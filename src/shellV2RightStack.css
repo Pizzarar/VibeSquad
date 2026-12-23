@@ -331,8 +331,10 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
   :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision:not([data-folded]) > .shell-v2-right-reason { font-size: 0.85em; line-height: 1.3; margin-top: 2px; }
   :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice { min-height: 24px; padding-block: 2px; }
   /* A long answer takes at most three lines (its full text stays in the tooltip), so on a narrow rail the last answer and None of these stay in reach. */
+  /* One answer per row: at a wider rail (25% from 1360px up) two 12em answers would share a row, and the clamp would cut long ones (idea-3140). */
   :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice {
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden;
+    flex-basis: 100%;
   }
   /* Keyboard focus (or hover) shows the whole option, so its full text is readable before it is submitted. */
   :is(.shell-v2-cockpit-grid, .boring-app) .shell-v2-right-decision:not([data-folded]) .shell-v2-right-actions .boring-decision-choice:is(:focus, :focus-visible, :hover) {
