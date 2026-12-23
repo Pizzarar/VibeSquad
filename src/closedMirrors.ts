@@ -73,6 +73,7 @@ const seenLoggedMirrors = new Map<string, Set<string>>();
 let teamLogsState: Record<string, FeedEntry[]> = {};
 const fetchedTeams = new Set<string>();
 const inFlightTeams = new Map<string, Promise<void>>();
+const pendingForceTeams = new Set<string>();
 const teamLogsSubs = new Set<() => void>();
 let cacheEpoch = 0;
 
@@ -105,14 +106,14 @@ export function loadTeamLogs(
   const { force = false, demoFallback } = options;
   if (teamIds.length === 0) return;
   const uniqueIds = [...new Set(teamIds.filter(Boolean))];
-  if (demoFallback) {
+  if (typeof fetch !== "function") {
+    if (!demoFallback) return;
     let next: Record<string, FeedEntry[]> | null = null;
     for (const id of uniqueIds) {
       if (!force && fetchedTeams.has(id)) continue;
       fetchedTeams.add(id);
-      const rows = demoFallback();
       if (!next) next = { ...teamLogsState };
-      next[id] = rows;
+      next[id] = demoFallback();
     }
     if (next) {
       teamLogsState = next;
@@ -120,24 +121,42 @@ export function loadTeamLogs(
     }
     return;
   }
-  if (typeof fetch !== "function") return;
   const myEpoch = cacheEpoch;
   for (const id of uniqueIds) {
     if (!force && (fetchedTeams.has(id) || inFlightTeams.has(id))) continue;
-    if (force && inFlightTeams.has(id)) continue;
+    if (force && inFlightTeams.has(id)) {
+      pendingForceTeams.add(id);
+      continue;
+    }
     const req = (async () => {
       try {
         const res = await fetch(`/__vibesquad/log?team=${encodeURIComponent(id)}`);
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (demoFallback && myEpoch === cacheEpoch && !fetchedTeams.has(id)) {
+            setTeamLogEntries(id, demoFallback());
+          }
+          return;
+        }
         const rows = await res.json();
-        if (myEpoch !== cacheEpoch || !Array.isArray(rows)) return;
+        if (myEpoch !== cacheEpoch || !Array.isArray(rows)) {
+          if (demoFallback && myEpoch === cacheEpoch && !fetchedTeams.has(id)) {
+            setTeamLogEntries(id, demoFallback());
+          }
+          return;
+        }
         fetchedTeams.add(id);
         setTeamLogEntries(id, rows as FeedEntry[]);
       } catch {
-        // Leave existing entries intact; a later explicit refresh can retry.
+        // Leave existing entries intact; fall back to demo rows only when nothing real has loaded yet.
+        if (demoFallback && myEpoch === cacheEpoch && !fetchedTeams.has(id)) {
+          setTeamLogEntries(id, demoFallback());
+        }
       } finally {
         if (myEpoch === cacheEpoch) {
           inFlightTeams.delete(id);
+          if (pendingForceTeams.delete(id)) {
+            loadTeamLogs([id], { force: true, demoFallback });
+          }
         }
       }
     })();
@@ -189,5 +208,6 @@ export function resetClosedMirrorsForTest(): void {
   teamLogsState = {};
   fetchedTeams.clear();
   inFlightTeams.clear();
+  pendingForceTeams.clear();
   notifyTeamLogs();
 }

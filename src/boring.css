@@ -2623,23 +2623,6 @@ html[data-vibe="boring"] .boring-decision-notice-dock { flex: none; position: re
 html[data-vibe="boring"] .boring-decision-notice-dock .boring-decision-notices { margin: 0; }
 html[data-vibe="boring"] .boring-main > .boring-decision-notice-dock { padding-block-end: max(6px, env(safe-area-inset-bottom)); }
 html[data-vibe="boring"] .boring-decision-notice-head { display: none; }
-/* idea-3541 (3): phone-width notices keep >=44px Close targets, give text full width above the button,
-   and cap stacked docks with a sticky count/scroll cue. Desktop layout stays unchanged. */
-@media (max-width: 600px) {
-  html[data-vibe="boring"] .boring-decision-notices > li { flex-wrap: wrap; align-items: center; }
-  html[data-vibe="boring"] .boring-decision-notices > li > .boring-decision-notice-text { flex: 1 1 calc(100% - 24px); }
-  html[data-vibe="boring"] .boring-decision-notices > li > button { min-height: 44px; min-width: 44px; margin-inline-start: auto; padding: 8px 14px; }
-  html[data-vibe="boring"] .boring-decision-notice-dock { max-height: max(30vh, 10rem); }
-  html[data-vibe="boring"] .boring-decision-notice-dock.is-scrollable { box-shadow: inset 0 -10px 10px -10px var(--text-3); }
-  html[data-vibe="boring"] .boring-decision-notice-head {
-    display: flex; align-items: center; justify-content: space-between;
-    position: sticky; top: -6px; z-index: 1;
-    margin: -6px 0 4px; padding: 4px 0;
-    border-block-end: 1px solid var(--border);
-    background: var(--surface-1); color: var(--text-2);
-    font: 600 11px/16px var(--sans);
-  }
-}
 
 /* Off-screen strip */
 html[data-vibe="boring"] .boring-decision-offscreen {

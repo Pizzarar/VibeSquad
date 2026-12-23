@@ -125,3 +125,43 @@ test("loadTeamLogs: deduplicates repeated and concurrent fetches per team; force
     cleanup();
   }
 });
+
+test("loadTeamLogs: fetches first even with demoFallback, falls back on initial failure, and queues in-flight force refresh", async () => {
+  const { mod, cleanup } = await loadClosedMirrors();
+  const prevFetch = globalThis.fetch;
+  const calls = [];
+  let resolveFirst;
+  try {
+    mod.resetClosedMirrorsForTest();
+    const demoRows = () => [{ type: "done", text: "demo row" }];
+    // 1. Initial fetch fails with demoFallback -> falls back to demo rows without blocking future real fetch.
+    globalThis.fetch = async (url) => {
+      calls.push(["fail", String(url)]);
+      return { ok: false, json: async () => [] };
+    };
+    mod.loadTeamLogs(["beta"], { demoFallback: demoRows });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(calls.length, 1, "fetch ran before demoFallback");
+
+    // 2. Real fetch succeeds with demoFallback -> server data wins, and force during in-flight queues one more fetch.
+    globalThis.fetch = (url) => {
+      const n = calls.length;
+      calls.push(["ok", String(url)]);
+      if (n === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = () => resolve({ ok: true, json: async () => [{ type: "done", text: "first" }] });
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => [{ type: "done", text: "refreshed" }] });
+    };
+    mod.loadTeamLogs(["beta"], { demoFallback: demoRows });
+    mod.loadTeamLogs(["beta"], { force: true, demoFallback: demoRows });
+    resolveFirst();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(calls.length, 3, "in-flight force refresh triggered follow-up fetch");
+  } finally {
+    mod.resetClosedMirrorsForTest();
+    globalThis.fetch = prevFetch;
+    cleanup();
+  }
+});
