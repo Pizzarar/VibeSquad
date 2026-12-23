@@ -10,7 +10,7 @@ import { formatAge, matchesChatDecision } from "./attentionItems";
 import { etClock, etDateTime } from "./etTime";
 import { clearDecideTarget, consumeDecideHeadingFocus, forgetRememberedChatAsk, useDecideTarget, useRememberedChatAsks } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
-import { chatAskMembersForView, InboxChatDecisions, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
+import { chatAskMembersForView, formatDecisionAnswerText, InboxChatDecisions, isDecisionAnswerLog, needsYouReason, openNeedsYouRow, recentDone, RECENT_DONE_VISIBLE, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
 import { dismissDecision, dismissedVersion, isDecisionDismissed, setAmbiguousChatAskBases, subscribeDismissed } from "./pinActions";
 import { clearNeedsYou, forgetAskSend, getAskSendIds, getAskSendState, getPaseoState, retryAskSend, sendAskMessage, useAskSendState } from "./paseo";
@@ -24,6 +24,8 @@ import type { FolderDef, TeamView } from "./teams";
 import { cleanTitle } from "./ui";
 import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
+import { capsText, clip } from "./proposalApplyLogic";
+import { waitingKey, type WaitingRow } from "./proposalsWaiting";
 import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
@@ -2693,6 +2695,15 @@ function formatMockProjectLabel(views: TeamView[], squadId: string, fallback?: s
   return views.find((v) => v.team.id.toLowerCase() === squadId.toLowerCase())?.team.name?.trim() || fallback || squadId;
 }
 
+function parseMockAnsweredDecision(entry: FeedEntry): { question: string; answer: string } {
+  const formatted = formatDecisionAnswerText(entry.text).replace(/^You answered:\s*/, "");
+  const arrowIdx = formatted.lastIndexOf(" → ");
+  if (arrowIdx !== -1) {
+    return { question: formatted.slice(0, arrowIdx).trim(), answer: formatted.slice(arrowIdx + 3).trim() };
+  }
+  return { question: formatted.trim(), answer: "" };
+}
+
 export function BoringDecisionDesk({
   views,
   folders = [],
@@ -2760,6 +2771,11 @@ export function BoringDecisionDesk({
   const mockTheme = useMockTheme();
   const [mockSort, setMockSort] = useState<"oldest" | "newest">("oldest");
   const [mockFocusKey, setMockFocusKey] = useState<string | null>(null);
+  const [mockStoppedOpen, setMockStoppedOpen] = useState(true);
+  const [mockProposalInfo, setMockProposalInfo] = useState<{ rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }>({ rows: [], hiddenByTeam: {}, hidden: 0 });
+  const handleMockProposalsChange = useCallback((info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }) => {
+    setMockProposalInfo(info);
+  }, []);
   const [permBusyId, setPermBusyId] = useState<string | null>(null);
   const [permErr, setPermErr] = useState<string | null>(null);
   const proposalsPaneRef = useRef<HTMLDivElement | null>(null);
@@ -4463,7 +4479,7 @@ export function BoringDecisionDesk({
                   <div className={`bdd-mock-lean-box${leanStaged ? " is-staged" : ""}`} data-testid={`decide-mock-lean-box-${item.id}`}>
                     <img className="bdd-mock-mascot" src={mascotSrc} alt="" width={48} height={48} />
                     <div className="bdd-mock-lean-content">
-                      <span className="bdd-mock-lean-kicker">I&apos;d pick this</span>
+                      <span className="bdd-mock-lean-kicker mock-px">I&apos;d pick this</span>
                       <span className="bdd-mock-lean-title">{leanTitle}</span>
                       {rationale && <p className="bdd-mock-lean-rationale">{rationale}</p>}
                       <div className="bdd-mock-lean-actions">
@@ -4649,6 +4665,441 @@ export function BoringDecisionDesk({
     );
   };
 
+  const handleMoreFoldToggle = (e: React.SyntheticEvent<HTMLDetailsElement>) => {
+    const isOpen = e.currentTarget.open;
+    const wasOpen = moreOpenRef.current;
+    moreOpenRef.current = isOpen;
+    if (!wasOpen && isOpen) {
+      e.currentTarget.querySelector<HTMLElement>(".boring-decision-more-content > *")?.scrollIntoView?.({ block: "nearest" });
+    }
+  };
+
+  const mockAnsweredRows = useMemo(() => {
+    if (!useMockLayout || !doneSlot) return [];
+    const doneLogs = views
+      .filter((v) => visibleIds.has(v.team.id.toLowerCase()))
+      .map((v) => ({ teamId: v.team.id, project: v.team.name, entries: logsByTeam[v.team.id] ?? [] }));
+    return recentDone(doneLogs, RECENT_DONE_VISIBLE).map((d) => {
+      const ts = Date.parse(d.entry.ts);
+      const time = Number.isFinite(ts) ? etClock(ts) : "";
+      if (isDecisionAnswerLog(d.entry)) {
+        const { question, answer } = parseMockAnsweredDecision(d.entry);
+        return {
+          key: `${d.teamId}|${d.entry.ts}|${d.entry.agent}`,
+          isDecision: true,
+          question,
+          answer,
+          time,
+          title: formatDecisionAnswerText(d.entry.text),
+        };
+      }
+      return {
+        key: `${d.teamId}|${d.entry.ts}|${d.entry.agent}`,
+        isDecision: false,
+        question: d.entry.text,
+        answer: d.project,
+        time,
+        title: d.entry.text,
+      };
+    });
+  }, [useMockLayout, doneSlot, views, visibleIds, logsByTeam]);
+
+  const asleepHiddenScope = (
+    <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-one-decide-scope"} data-testid="decide-asleep-scope">
+      <span>
+        {anyAsleepShown ? "Heading counts awake projects only" : "Awake projects only"} · {hiddenAsleepSummary} in {anyAsleepShown ? "other " : ""}asleep projects not shown
+        {hiddenAsleepOldest ? ` (oldest ${hiddenAsleepOldest.label} ${formatAge(hiddenAsleepOldest.ts, now)})` : ""}
+        {!useMockLayout && " · "}
+      </span>
+      <button type="button" className={useMockLayout ? "mock-t" : "boring-decision-offscreen-link"} data-testid="decide-show-asleep" onClick={() => {
+        const firstHidden = hiddenAsleepPills.find((p) => asleepAskCount(p.squadId) > 0) ?? hiddenAsleepPills[0];
+        if (firstHidden) setRevealSquad(firstHidden.squadId);
+        updateOverrides(applyAllPreset(pills.all));
+      }}>Show them</button>
+    </div>
+  );
+
+  const asleepShownNote = (
+    <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-one-decide-scope"} data-testid="decide-asleep-shown-note">
+      <span>
+        Showing asleep projects too · heading counts awake projects only
+        {!useMockLayout && " · "}
+      </span>
+      <button type="button" className={useMockLayout ? "mock-t" : "boring-decision-offscreen-link"} data-testid="decide-hide-asleep" onClick={() => {
+        const next = { ...overrides };
+        for (const p of pills.onHold) delete next[p.squadId.toLowerCase()];
+        updateOverrides(next);
+      }}>Hide asleep</button>
+    </div>
+  );
+
+  const askGoneAlert = (
+    <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-decision-alert"} role="status" data-testid="decide-ask-gone-notice">
+      <span>That ask was already answered or closed.</span>
+      <button type="button" className={useMockLayout ? "mock-t" : "boring-decision-pill-preset"} data-testid="decide-ask-gone-close" onClick={() => {
+        setAskGoneNotice(false);
+        clearDecideTarget();
+      }}>Close</button>
+    </div>
+  );
+
+  const loadErrorAlert = (
+    <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-decision-alert err"} role="alert" data-testid="boring-decision-error" title={store.error ?? undefined}>
+      <span data-testid="boring-decision-unknown">{unknownCopy(store.everOk ? store.items.length : null)}</span>
+      <button type="button" className={useMockLayout ? "mock-t" : "boring-decision-pill-preset"} data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
+    </div>
+  );
+
+  const emptyStateContent = (
+    <div className="boring-decision-empty" data-testid="boring-decision-empty">
+      {emptyState.kind === "unknown" ? (
+        <>
+          <span data-testid="boring-decision-unknown" title={store.error ?? undefined}>{unknownCopy(emptyState.lastKnown)}</span>
+          <button type="button" className={useMockLayout ? "mock-b2" : "boring-decision-pill-preset"} data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
+        </>
+      ) : emptyState.kind === "checking" ? (
+        <span data-testid="boring-decision-empty-loading">{CHECKING_COPY}</span>
+      ) : emptyState.kind === "hidden" ? (
+        <>
+          <span>
+            {`No open decisions in the selected projects (${emptyState.hidden} ${emptyState.hidden === 1 ? "item" : "items"} hidden by the filter).`}
+          </span>
+          <button
+            type="button"
+            className={useMockLayout ? "mock-b2" : "boring-decision-pill-preset"}
+            data-testid="boring-decision-empty-show-all"
+            onClick={() => updateOverrides(applyAllPreset(pills.all))}
+          >
+            Show all
+          </button>
+        </>
+      ) : proposalStatus === "loading" ? (
+        <span data-testid="boring-decision-empty-checking">Checking for proposals…</span>
+      ) : proposalStatus === "error" ? (
+        <span data-testid="boring-decision-empty-unchecked">{"No open decisions, but we couldn't check proposals."}</span>
+      ) : waitingProposals > 0 || hiddenProposals > 0 ? (
+        <span data-testid="boring-decision-empty-proposals">
+          {waitingProposals > 0
+            ? `${waitingProposals} ${waitingProposals === 1 ? "proposal is" : "proposals are"} waiting ${useMockLayout ? "in the list" : "below"}.`
+            : `${hiddenProposals} ${hiddenProposals === 1 ? "proposal is" : "proposals are"} waiting in projects hidden by the filter.`}
+        </span>
+      ) : blockedWork.length > 0 || blockedWorkUnknown || visibleHeldWork.length > 0 || heldWorkUnknown ? (
+        <span data-testid={blockedWork.length > 0 || blockedWorkUnknown ? "boring-decision-empty-blocked" : "boring-decision-empty-held"}>
+          {blockedWorkUnknown && blockedWork.length === 0 && visibleHeldWork.length === 0 && !heldWorkUnknown
+            ? "No open decisions · Blocked work status unknown."
+            : [
+              "No open decisions",
+              visibleWaitingInChat.length > 0 ? `${visibleWaitingInChat.length} waiting in chat` : "",
+              heldWorkUnknown
+                ? visibleHeldWork.length > 0 ? `On hold unknown (last known ${visibleHeldWork.length})` : "On hold status unknown"
+                : visibleHeldWork.length > 0 ? `${visibleHeldWork.length} on hold` : "",
+              blockedWorkUnknown
+                ? blockedWork.length > 0 ? `Blocked work unknown (last known ${blockedWork.length})` : "Blocked work status unknown"
+                : blockedWork.length > 0 ? `${blockedWork.length} blocked ${blockedWork.length === 1 ? "item" : "items"}` : "",
+            ].filter(Boolean).join(" · ") + (useMockLayout ? " in the list." : " below.")}
+        </span>
+      ) : visibleWaitingInChat.length > 0 ? (
+        <span data-testid="boring-decision-empty-waiting">
+          {`No open decisions · ${visibleWaitingInChat.length} waiting in chat ${useMockLayout ? "in the list" : "below"}.`}
+        </span>
+      ) : (
+        "No open decisions right now. Lanes are running on their own."
+      )}
+    </div>
+  );
+
+  const proposalsWaitingNode = (
+    <BoringProposalsWaiting teamIds={views.map((v) => v.team.id)} visibleIds={visibleIds}
+      targetedAskId={targetedAskId}
+      onShowHidden={() => updateOverrides(applyAllPreset(pills.all))}
+      onWaitingChange={useMockLayout ? handleMockProposalsChange : undefined}
+      nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />
+  );
+
+  const waitingInChatSection = (
+    <section className={useMockLayout ? "bdd-mock-subgroup" : "boring-decision-offscreen"} data-testid="decide-waiting-in-chat" aria-label="Waiting in chat">
+      <div className={useMockLayout ? "bdd-mock-subhead" : "boring-decision-section-head"}>
+        <h2 className={useMockLayout ? "bdd-mock-subhead-title" : "boring-decision-section-title"}>Waiting in chat</h2>
+        <span className={useMockLayout ? "bdd-mock-q-count" : "boring-decision-section-meta"} data-testid="decide-waiting-in-chat-count">{visibleWaitingInChat.length}</span>
+      </div>
+      <p className={useMockLayout ? "bdd-mock-q-note" : "boring-decision-section-meta"} data-testid="decide-waiting-in-chat-note">
+        Not counted above · answer in that worker&apos;s chat.
+      </p>
+      <div className={useMockLayout ? "bdd-mock-sublist" : "boring-decision-offscreen-list"}>
+        {(waitingAllOpen ? visibleWaitingInChat : visibleWaitingInChat.slice(0, WAITING_IN_CHAT_VISIBLE)).map((row) => {
+          const askId = `attention:${row.item.id}`;
+          const mockKey = `agent:${row.item.id}`;
+          const mockSelected = useMockLayout && resolvedMockKey === mockKey;
+          const quick = row.item.kind === "permission" && Boolean(row.item.quickPermission);
+          const busyPerm = permBusyId === row.item.id;
+          return (
+            <div key={askId} id={`${DECISION_CARD_ID_PREFIX}${askId}`} tabIndex={-1}
+              className={useMockLayout
+                ? `mock-row bdd-mock-q-row is-agent bdd-mock-list-row${mockSelected ? " is-selected" : ""}${targetedAskId === askId ? " is-flash" : ""}`
+                : `boring-decision-offscreen-row is-neutral${targetedAskId === askId ? " is-flash" : ""}`}
+              data-ask-id={askId} data-lane-id={row.member.laneId ?? undefined}
+              data-targeted={targetedAskId === askId || undefined}
+              data-testid={`decide-waiting-in-chat-${row.item.id}`} data-row-type="waiting-in-chat">
+              <div
+                className={useMockLayout ? "boring-decision-offscreen-main bdd-mock-row-main" : "boring-decision-offscreen-main"}
+                onClick={useMockLayout ? () => setMockFocusKey(mockKey) : undefined}
+              >
+                {useMockLayout ? (
+                  <div className="bdd-mock-row-head">
+                    <span className="bdd-mock-dot" aria-hidden="true" />
+                    <span className="bdd-mock-q-body">
+                      <span className="bdd-mock-q-title">{row.who}</span>
+                      <span className="bdd-mock-q-sub">{needsYouReason(row.item)}</span>
+                      <span className="bdd-mock-q-sub bdd-mock-row-meta">{[row.project, row.lane].filter(Boolean).join(", ")}</span>
+                    </span>
+                    {row.age && <span className="bdd-mock-q-age boring-decision-age">{row.age.replace(/\s+ago$/i, "")}</span>}
+                  </div>
+                ) : (
+                  <>
+                    <div className="boring-decision-card-meta">
+                      <span className="boring-decision-offscreen-squad">{row.project}</span>
+                      <span className="boring-decision-lane-pill">{row.lane}</span>
+                      {row.age && <span className="boring-decision-age">{row.age}</span>}
+                    </div>
+                    <div className="boring-decision-ask">{row.who}</div>
+                    <div className="boring-decision-decides">{needsYouReason(row.item)}</div>
+                  </>
+                )}
+              </div>
+              <div className={useMockLayout ? "boring-decision-offscreen-actions bdd-mock-row-actions" : "boring-decision-offscreen-actions"}>
+                {useMockLayout && canAnswer && quick && (
+                  <>
+                    <button
+                      type="button"
+                      className="bdd-mock-q-perm-btn"
+                      data-testid={`decide-mock-allow-${row.item.id}`}
+                      disabled={busyPerm}
+                      onClick={() => answerPermissionRow(row, "allow")}
+                    >
+                      Allow
+                    </button>
+                    <button
+                      type="button"
+                      className="bdd-mock-q-perm-btn"
+                      data-testid={`decide-mock-deny-${row.item.id}`}
+                      disabled={busyPerm}
+                      onClick={() => answerPermissionRow(row, "deny")}
+                    >
+                      Deny
+                    </button>
+                  </>
+                )}
+                <button type="button" className={useMockLayout ? "bdd-mock-q-perm-btn" : "boring-decision-choice"}
+                  onClick={() => (onOpenNeedsRow ? openNeedsYouRow(row, onOpenNeedsRow) : onOpenAgent?.(row.view, row.item.agent.id))}>
+                  Open chat
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      {visibleWaitingInChat.length > WAITING_IN_CHAT_VISIBLE && (
+        <button
+          type="button"
+          className={useMockLayout ? "mock-t bdd-mock-more-btn" : "boring-idle-toggle"}
+          data-testid="decide-waiting-in-chat-more"
+          aria-expanded={waitingAllOpen}
+          onClick={() => setWaitingAllOpen((v) => !v)}
+        >
+          {waitingAllOpen ? "Show fewer" : `Show ${visibleWaitingInChat.length - WAITING_IN_CHAT_VISIBLE} more`}
+        </button>
+      )}
+    </section>
+  );
+
+  const heldWorkSection = (
+    <section ref={heldSectionRef} className={useMockLayout ? "bdd-mock-q-group bdd-mock-work-group" : "boring-decision-offscreen"} data-testid="decide-held-work" aria-label="On hold">
+      <div className={useMockLayout ? "bdd-mock-q-heading-row" : "boring-decision-section-head"}>
+        <h2 ref={heldHeadingRef} tabIndex={-1} className={useMockLayout ? "bdd-mock-q-heading mock-px" : "boring-decision-section-title"}>On hold</h2>
+        <span className={useMockLayout ? "bdd-mock-q-count" : "boring-decision-section-meta"} data-testid="decide-held-work-count">
+          {heldWorkUnknown ? (visibleHeldWork.length ? `last known ${visibleHeldWork.length}` : "— unknown") : visibleHeldWork.length}
+        </span>
+      </div>
+      <p className={useMockLayout ? "bdd-mock-q-note" : "boring-decision-section-meta"} data-testid="decide-held-work-note">
+        {renderHeldResume
+          ? "Not counted above · resume to let this work run again."
+          : "Not counted above · open the lane to resume this work."}
+      </p>
+      {visibleHeldWork.length > 0 ? (
+        <>
+          <div className={useMockLayout ? "bdd-mock-sublist" : "boring-decision-offscreen-list"}>
+            {(heldAllOpen ? visibleHeldWork : visibleHeldWork.slice(0, HELD_WORK_VISIBLE)).map((need) => (
+              <div key={need.id} id={`${DECISION_CARD_ID_PREFIX}${need.id}`} tabIndex={-1}
+                className={useMockLayout
+                  ? `mock-row bdd-mock-q-row bdd-mock-work-row${targetedAskId === need.id ? " is-flash" : ""}`
+                  : `boring-decision-offscreen-row is-neutral${targetedAskId === need.id ? " is-flash" : ""}`}
+                data-ask-id={need.id} data-need-id={need.id} data-targeted={targetedAskId === need.id || undefined}
+                data-testid={`decide-held-${need.id}`} data-row-type="held">
+                <div className="boring-decision-offscreen-main">
+                  <div className={useMockLayout ? "bdd-mock-work-meta" : "boring-decision-card-meta"}>
+                    <span className={useMockLayout ? "bdd-mock-q-sub" : "boring-decision-offscreen-squad"}>{need.projectName || "On hold"}</span>
+                    <span className={useMockLayout ? "bdd-mock-q-sub" : "boring-decision-lane-pill"}>{need.laneName}</span>
+                    {need.since && <span className={useMockLayout ? "bdd-mock-q-age boring-decision-age" : "boring-decision-age"}>{formatAge(need.since, now)}</span>}
+                  </div>
+                  <div className={useMockLayout ? "boring-decision-ask bdd-mock-q-title" : "boring-decision-ask"}>{need.title}</div>
+                  {need.reason && <div className={useMockLayout ? "boring-decision-decides bdd-mock-q-sub" : "boring-decision-decides"}>{need.reason}</div>}
+                </div>
+                <div className={useMockLayout ? "boring-decision-offscreen-actions bdd-mock-work-actions" : "boring-decision-offscreen-actions"} onClickCapture={(e) => {
+                  if (!(e.target instanceof Element) || !e.target.closest('[data-testid="shell-v2-lift-yes"]')) return;
+                  const idx = visibleHeldWork.findIndex((h) => h.id === need.id);
+                  if (idx < 0) return;
+                  pendingResumeRef.current = {
+                    id: need.id,
+                    nextIds: visibleHeldWork.slice(idx + 1).map((h) => h.id),
+                    prevIds: visibleHeldWork.slice(0, idx).reverse().map((h) => h.id),
+                  };
+                }}>
+                  {renderHeldResume && need.workId ? renderHeldResume(need) : (
+                    <button type="button" className={useMockLayout ? "bdd-mock-q-perm-btn" : "boring-decision-choice"} onClick={() => onOpenLane?.(need.laneId, need.projectId)}>Open lane</button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+          {visibleHeldWork.length > HELD_WORK_VISIBLE && (
+            <button
+              type="button"
+              className={useMockLayout ? "mock-t bdd-mock-more-btn" : "boring-idle-toggle"}
+              data-testid="decide-held-work-more"
+              aria-expanded={heldAllOpen}
+              onClick={() => setHeldAllOpen((v) => !v)}
+            >
+              {heldAllOpen ? "Show fewer" : `Show ${visibleHeldWork.length - HELD_WORK_VISIBLE} more`}
+            </button>
+          )}
+        </>
+      ) : (
+        <div className={useMockLayout ? "bdd-mock-q-empty" : "boring-decision-empty"} data-testid="decide-held-work-unknown">
+          Status unknown: cannot tell what work is on hold.
+        </div>
+      )}
+    </section>
+  );
+
+  const blockedWorkSection = (
+    <section className={useMockLayout ? "bdd-mock-q-group bdd-mock-work-group" : "boring-decision-offscreen"} data-testid="decide-blocked-work" aria-label="Blocked work">
+      <div className={useMockLayout ? "bdd-mock-q-heading-row" : "boring-decision-section-head"}>
+        <h2 className={useMockLayout ? "bdd-mock-q-heading mock-px" : "boring-decision-section-title"}>Blocked work</h2>
+        <span className={useMockLayout ? "bdd-mock-q-count" : "boring-decision-section-meta"} data-testid="decide-blocked-work-count">
+          {blockedWorkUnknown ? (blockedWork.length ? `last known ${blockedWork.length}` : "— unknown") : blockedWork.length}
+        </span>
+      </div>
+      <p className={useMockLayout ? "bdd-mock-q-note" : "boring-decision-section-meta"} data-testid="decide-blocked-work-note">
+        Nothing to answer here — waiting on work or a lane to unblock.
+      </p>
+      {blockedWork.length > 0 ? (
+        <>
+          <div className={useMockLayout ? "bdd-mock-sublist" : "boring-decision-offscreen-list"}>
+            {(blockedAllOpen ? blockedWork : blockedWork.slice(0, BLOCKED_WORK_VISIBLE)).map((need) => (
+              <div key={need.id} id={`${DECISION_CARD_ID_PREFIX}${need.id}`} tabIndex={-1}
+                className={useMockLayout
+                  ? `mock-row bdd-mock-q-row bdd-mock-work-row${targetedAskId === need.id ? " is-flash" : ""}`
+                  : `boring-decision-offscreen-row is-neutral${targetedAskId === need.id ? " is-flash" : ""}`}
+                data-ask-id={need.id} data-need-id={need.id} data-targeted={targetedAskId === need.id || undefined}
+                data-testid={`decide-blocked-${need.id}`} data-row-type="blocked">
+                <div className="boring-decision-offscreen-main">
+                  <div className={useMockLayout ? "bdd-mock-work-meta" : "boring-decision-card-meta"}>
+                    <span className={useMockLayout ? "bdd-mock-q-sub" : "boring-decision-offscreen-squad"}>{need.projectName || "Blocked"}</span>
+                    <span className={useMockLayout ? "bdd-mock-q-sub" : "boring-decision-lane-pill"}>{need.laneName}</span>
+                  </div>
+                  <div className={useMockLayout ? "boring-decision-ask bdd-mock-q-title" : "boring-decision-ask"}>{need.title}</div>
+                  {need.reason && <div className={useMockLayout ? "boring-decision-decides bdd-mock-q-sub" : "boring-decision-decides"}>{need.reason}</div>}
+                </div>
+                <div className={useMockLayout ? "boring-decision-offscreen-actions bdd-mock-work-actions" : "boring-decision-offscreen-actions"}>
+                  <button type="button" className={useMockLayout ? "bdd-mock-q-perm-btn" : "boring-decision-choice"} onClick={() => onOpenLane?.(need.laneId, need.projectId)}>Open lane</button>
+                </div>
+              </div>
+            ))}
+          </div>
+          {blockedWork.length > BLOCKED_WORK_VISIBLE && (
+            <button
+              type="button"
+              className={useMockLayout ? "mock-t bdd-mock-more-btn" : "boring-idle-toggle"}
+              data-testid="decide-blocked-work-more"
+              aria-expanded={blockedAllOpen}
+              onClick={() => setBlockedAllOpen((v) => !v)}
+            >
+              {blockedAllOpen ? "Show fewer" : `Show ${blockedWork.length - BLOCKED_WORK_VISIBLE} more`}
+            </button>
+          )}
+        </>
+      ) : (
+        <div className={useMockLayout ? "bdd-mock-q-empty" : "boring-decision-empty"} data-testid="decide-blocked-work-unknown">
+          Status unknown: cannot tell what work is blocked.
+        </div>
+      )}
+    </section>
+  );
+
+  const stoppedAgentsSection = (
+    <details
+      className={useMockLayout ? "bdd-mock-stopped-fold" : "boring-decision-stopped-fold"}
+      data-testid="decide-stopped-agents"
+      open={useMockLayout ? mockStoppedOpen : stoppedOpen}
+      onToggle={(e) => (useMockLayout ? setMockStoppedOpen(e.currentTarget.open) : setStoppedOpen(e.currentTarget.open))}
+    >
+      <summary className={useMockLayout ? "bdd-mock-stopped-summary" : "boring-decision-stopped-summary"}>
+        <span className={useMockLayout ? "bdd-mock-dot is-err" : "boring-decision-dot st-error"} aria-hidden="true" />
+        <span>{visibleStoppedAgents.length} {visibleStoppedAgents.length === 1 ? "agent" : "agents"} stopped with an error</span>
+        <span className={useMockLayout ? "bdd-mock-stopped-meta" : "boring-decision-stopped-meta"}>
+          {useMockLayout
+            ? `not counted${stoppedOldestSince ? ` · oldest ${formatAge(stoppedOldestSince, now)}` : ""}`
+            : `not counted${stoppedOldestSince ? ` · oldest ${formatAge(stoppedOldestSince, now)}` : ""} · Open`}
+        </span>
+      </summary>
+      <ul className={useMockLayout ? "bdd-mock-sublist bdd-mock-stopped-list" : "boring-decision-stopped-list"}>
+        {visibleStoppedAgents.map((row) => {
+          const askId = `attention:${row.item.id}`;
+          const mockKey = `stopped:${row.item.id}`;
+          const mockSelected = useMockLayout && resolvedMockKey === mockKey;
+          return (
+            <li key={row.item.id} className={useMockLayout ? "bdd-mock-stopped-item" : "boring-decision-stopped-item"}>
+              <button
+                type="button"
+                className={useMockLayout ? `mock-row bdd-mock-q-row is-agent${mockSelected ? " is-selected" : ""}` : "boring-decision-stopped-link"}
+                data-ask-id={askId}
+                data-targeted={targetedAskId === askId || undefined}
+                data-testid={useMockLayout ? `decide-mock-stopped-${row.item.id}` : undefined}
+                aria-current={mockSelected ? "true" : undefined}
+                onClick={() => {
+                  if (useMockLayout) {
+                    setMockFocusKey(mockKey);
+                  } else if (onOpenNeedsRow) {
+                    openNeedsYouRow(row, onOpenNeedsRow);
+                  } else {
+                    onOpenAgent?.(row.view, row.item.agent.id);
+                  }
+                }}
+              >
+                {useMockLayout ? (
+                  <>
+                    <span className="bdd-mock-dot is-err" aria-hidden="true" />
+                    <span className="bdd-mock-q-body">
+                      <span className="bdd-mock-q-title">{row.who}</span>
+                      <span className="bdd-mock-q-sub">{row.item.reason}</span>
+                    </span>
+                    {row.age && <span className="bdd-mock-q-age">{row.age.replace(/\s+ago$/i, "")}</span>}
+                  </>
+                ) : (
+                  <>
+                    <span className="boring-decision-stopped-who">{row.project} › {row.lane} · {row.who}</span>
+                    <span className="boring-decision-stopped-reason">{row.item.reason}</span>
+                    {row.age && <span className="boring-decision-age">{row.age}</span>}
+                  </>
+                )}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </details>
+  );
+
   return (
     <div className={`boring-decision-desk${wide && !isOneDecide ? " is-wide" : ""}${useMockLayout ? " is-mock-decide" : ""}`} data-testid="boring-decision-desk" data-answer-surface={moreOnly ? undefined : cardsOnly ? "column" : "queue"}>
       {isOneDecide && views.flatMap((v) =>
@@ -4720,43 +5171,23 @@ export function BoringDecisionDesk({
               <button
                 type="button"
                 className="mock-t"
-                data-testid="decide-mock-refresh-proposals"
+                data-testid="boring-decision-refresh"
                 disabled={store.loading}
                 onClick={refreshMockProposals}
               >
                 {store.loading ? "Refreshing…" : "Refresh proposals"}
               </button>
             </div>
-            <span className="bdd-mock-toolbar-note">Questions are only answered here</span>
+            <div className="bdd-mock-toolbar-right">
+              {store.updatedAt && <span className="bdd-mock-toolbar-note" data-testid="one-decide-updated">Updated {etClock(store.updatedAt)}</span>}
+              <span className="bdd-mock-toolbar-note">Questions are only answered here</span>
+            </div>
           </div>
 
-          {hasHiddenAsleep && (
-            <div className="bdd-mock-scope-bar" data-testid="decide-asleep-scope">
-              <span>
-                {anyAsleepShown ? "Heading counts awake projects only" : "Awake projects only"} · {hiddenAsleepSummary} in {anyAsleepShown ? "other " : ""}asleep projects not shown
-                {hiddenAsleepOldest ? ` (oldest ${hiddenAsleepOldest.label} ${formatAge(hiddenAsleepOldest.ts, now)})` : ""}
-              </span>
-              <button type="button" className="mock-t" data-testid="decide-show-asleep" onClick={() => {
-                const firstHidden = hiddenAsleepPills.find((p) => asleepAskCount(p.squadId) > 0) ?? hiddenAsleepPills[0];
-                if (firstHidden) setRevealSquad(firstHidden.squadId);
-                updateOverrides(applyAllPreset(pills.all));
-              }}>Show them</button>
-            </div>
-          )}
-
-          {askGoneNotice && (
-            <div className="bdd-mock-scope-bar" role="status" data-testid="decide-ask-gone-notice">
-              <span>That ask was already answered or closed.</span>
-              <button type="button" className="mock-t" data-testid="decide-ask-gone-close" onClick={() => { setAskGoneNotice(false); clearDecideTarget(); }}>Close</button>
-            </div>
-          )}
-
-          {store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && (
-            <div className="bdd-mock-scope-bar" role="alert" data-testid="boring-decision-error" title={store.error}>
-              <span data-testid="boring-decision-unknown">{unknownCopy(store.everOk ? store.items.length : null)}</span>
-              <button type="button" className="mock-t" data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
-            </div>
-          )}
+          {hasHiddenAsleep && asleepHiddenScope}
+          {!hasHiddenAsleep && anyAsleepShown && asleepShownNote}
+          {askGoneNotice && askGoneAlert}
+          {store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && loadErrorAlert}
 
           {permErr && (
             <div className="bdd-mock-scope-bar" role="alert" data-testid="decide-mock-perm-error">
@@ -4768,7 +5199,7 @@ export function BoringDecisionDesk({
           <div className="bdd-mock-split">
             <aside className="bdd-mock-queue" aria-label="Decision queue" data-testid="decide-mock-queue">
               <div className="bdd-mock-q-group" data-testid="decide-mock-questions">
-                <h2 className="bdd-mock-q-heading">
+                <h2 className="bdd-mock-q-heading mock-px">
                   Questions <span className="bdd-mock-q-count">{mockSortedQuestions.length + mockSortedOffscreen.length}</span>
                 </h2>
                 {mockSortedQuestions.length === 0 && mockSortedOffscreen.length === 0 && (
@@ -4849,101 +5280,87 @@ export function BoringDecisionDesk({
 
               {(visibleWaitingInChat.length > 0 || visibleStoppedAgents.length > 0) && (
                 <div className="bdd-mock-q-group" data-testid="decide-mock-agents-waiting">
-                  <h2 className="bdd-mock-q-heading">
+                  <h2 className="bdd-mock-q-heading mock-px">
                     Agents waiting <span className="bdd-mock-q-count">{visibleWaitingInChat.length + visibleStoppedAgents.length}</span>
                   </h2>
-                  {visibleWaitingInChat.map((row) => {
-                    const key = `agent:${row.item.id}`;
-                    const selected = resolvedMockKey === key;
-                    const quick = row.item.kind === "permission" && Boolean(row.item.quickPermission);
-                    const busyPerm = permBusyId === row.item.id;
-                    return (
-                      <div key={key} className={`mock-row bdd-mock-q-row is-agent${selected ? " is-selected" : ""}`} data-testid={`decide-mock-agent-${row.item.id}`}>
-                        <button
-                          type="button"
-                          className="bdd-mock-q-row-btn"
-                          aria-current={selected ? "true" : undefined}
-                          onClick={() => setMockFocusKey(key)}
-                        >
-                          <span className="bdd-mock-dot" aria-hidden="true" />
-                          <span className="bdd-mock-q-body">
-                            <span className="bdd-mock-q-title">{row.who}</span>
-                            <span className="bdd-mock-q-sub">{needsYouReason(row.item)}</span>
-                          </span>
-                        </button>
-                        <span className="bdd-mock-q-right">
-                          {canAnswer && quick && (
-                            <>
-                              <button
-                                type="button"
-                                className="bdd-mock-q-perm-btn"
-                                data-testid={`decide-mock-allow-${row.item.id}`}
-                                disabled={busyPerm}
-                                onClick={() => answerPermissionRow(row, "allow")}
-                              >
-                                Allow
-                              </button>
-                              <button
-                                type="button"
-                                className="bdd-mock-q-perm-btn"
-                                data-testid={`decide-mock-deny-${row.item.id}`}
-                                disabled={busyPerm}
-                                onClick={() => answerPermissionRow(row, "deny")}
-                              >
-                                Deny
-                              </button>
-                            </>
-                          )}
-                          {row.age && <span className="bdd-mock-q-age">{row.age.replace(/\s+ago$/i, "")}</span>}
-                        </span>
-                      </div>
-                    );
-                  })}
-                  {visibleStoppedAgents.map((row) => {
-                    const key = `stopped:${row.item.id}`;
-                    const selected = resolvedMockKey === key;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        className={`mock-row bdd-mock-q-row is-agent${selected ? " is-selected" : ""}`}
-                        data-testid={`decide-mock-stopped-${row.item.id}`}
-                        aria-current={selected ? "true" : undefined}
-                        onClick={() => setMockFocusKey(key)}
-                      >
-                        <span className="bdd-mock-dot is-err" aria-hidden="true" />
-                        <span className="bdd-mock-q-body">
-                          <span className="bdd-mock-q-title">{row.who}</span>
-                          <span className="bdd-mock-q-sub">{row.item.reason}</span>
-                        </span>
-                        {row.age && <span className="bdd-mock-q-age">{row.age.replace(/\s+ago$/i, "")}</span>}
-                      </button>
-                    );
-                  })}
+                  {visibleWaitingInChat.length > 0 && waitingInChatSection}
+                  {visibleStoppedAgents.length > 0 && stoppedAgentsSection}
                 </div>
               )}
 
+              {(visibleHeldWork.length > 0 || heldWorkUnknown) && heldWorkSection}
+              {(blockedWork.length > 0 || blockedWorkUnknown) && blockedWorkSection}
+
               {(waitingProposals > 0 || hiddenProposals > 0 || proposalStatus === "error") && (
                 <div className="bdd-mock-q-group" data-testid="decide-mock-proposals-group">
-                  <h2 className="bdd-mock-q-heading">
+                  <h2 className="bdd-mock-q-heading mock-px">
                     Proposals <span className="bdd-mock-q-count">{proposalStatus === "error" ? "—" : waitingProposals}</span>
                   </h2>
-                  <button
-                    type="button"
-                    className={`mock-row bdd-mock-q-row${resolvedMockKey === "proposals" ? " is-selected" : ""}`}
-                    data-testid="decide-mock-proposals-btn"
-                    aria-current={resolvedMockKey === "proposals" ? "true" : undefined}
-                    onClick={() => setMockFocusKey("proposals")}
-                  >
-                    <span className="bdd-mock-q-body">
-                      <span className="bdd-mock-q-title">
-                        {proposalStatus === "error" ? "Couldn't check proposals" : `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting`}
+                  {proposalStatus === "error" || mockProposalInfo.rows.length === 0 ? (
+                    <button
+                      type="button"
+                      className={`mock-row bdd-mock-q-row${resolvedMockKey === "proposals" ? " is-selected" : ""}`}
+                      data-testid="decide-mock-proposals-btn"
+                      aria-current={resolvedMockKey === "proposals" ? "true" : undefined}
+                      onClick={() => setMockFocusKey("proposals")}
+                    >
+                      <span className="bdd-mock-q-body">
+                        <span className="bdd-mock-q-title">
+                          {proposalStatus === "error" ? "Couldn't check proposals" : `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting`}
+                        </span>
+                        <span className="bdd-mock-q-sub">
+                          {hiddenProposals > 0 ? `${hiddenProposals} more in hidden projects` : "Open to review or authorize"}
+                        </span>
                       </span>
-                      <span className="bdd-mock-q-sub">
-                        {hiddenProposals > 0 ? `${hiddenProposals} more in hidden projects` : "Open to review or authorize"}
-                      </span>
-                    </span>
-                  </button>
+                    </button>
+                  ) : (
+                    <>
+                      {mockProposalInfo.rows.map((r, idx) => {
+                        const projName = formatMockProjectLabel(views, r.teamId);
+                        const caps = capsText(r.proposal.promise);
+                        const rawShort = typeof r.proposal.summary === "string" && r.proposal.summary.trim()
+                          ? r.proposal.summary.trim()
+                          : r.proposal.promise?.kind === "explore" && typeof r.proposal.promise.curiosity === "string"
+                            ? r.proposal.promise.curiosity.trim()
+                            : typeof r.proposal.promise?.direction === "string"
+                              ? r.proposal.promise.direction.trim()
+                              : "";
+                        const shortLine = rawShort ? clip(rawShort, 96) : "";
+                        const metaParts = [projName, ...caps].join(", ");
+                        const subLine = shortLine ? `${metaParts}. ${shortLine}` : metaParts;
+                        const rowAskId = `proposal:${r.teamId.toLowerCase()}:${r.laneId}:${r.proposal.id}`;
+                        return (
+                          <button
+                            key={waitingKey(r)}
+                            type="button"
+                            className={`mock-row bdd-mock-q-row${resolvedMockKey === "proposals" ? " is-selected" : ""}`}
+                            data-testid={idx === 0 ? "decide-mock-proposals-btn" : `decide-mock-proposal-${r.proposal.id}`}
+                            aria-current={resolvedMockKey === "proposals" ? "true" : undefined}
+                            onClick={() => {
+                              setMockFocusKey("proposals");
+                              window.setTimeout(() => {
+                                document.getElementById(`${DECISION_CARD_ID_PREFIX}${rowAskId}`)?.scrollIntoView?.({ block: "nearest" });
+                              }, 0);
+                            }}
+                          >
+                            <span className="bdd-mock-q-body">
+                              <span className="bdd-mock-q-title">{r.proposal.title}</span>
+                              <span className="bdd-mock-q-sub">{subLine}</span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                      {mockProposalInfo.hidden > 0 && (
+                        <p className="bdd-mock-q-note" data-testid="decide-mock-proposals-hidden">
+                          {Object.entries(mockProposalInfo.hiddenByTeam).length > 0
+                            ? Object.entries(mockProposalInfo.hiddenByTeam)
+                              .map(([tid, count], i) => `${i === 0 ? `${count} more` : count} in ${formatMockProjectLabel(views, tid)}`)
+                              .join(", ")
+                            : `${mockProposalInfo.hidden} more in hidden projects`}
+                        </p>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
             </aside>
@@ -5006,31 +5423,10 @@ export function BoringDecisionDesk({
 
               {/* Always mounted so proposal polling & waitingProposals count stay live without losing Undo state. */}
               <div ref={proposalsPaneRef} hidden={resolvedMockKey !== "proposals"}>
-                <BoringProposalsWaiting teamIds={views.map((v) => v.team.id)} visibleIds={visibleIds}
-                  targetedAskId={targetedAskId}
-                  onShowHidden={() => updateOverrides(applyAllPreset(pills.all))}
-                  nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />
+                {proposalsWaitingNode}
               </div>
 
-              {!resolvedMockKey && (
-                <div className="boring-decision-empty" data-testid="boring-decision-empty">
-                  {emptyState.kind === "unknown" ? (
-                    <>
-                      <span data-testid="boring-decision-unknown" title={store.error ?? undefined}>{unknownCopy(emptyState.lastKnown)}</span>
-                      <button type="button" className="mock-b2" data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
-                    </>
-                  ) : emptyState.kind === "checking" ? (
-                    <span data-testid="boring-decision-empty-loading">{CHECKING_COPY}</span>
-                  ) : emptyState.kind === "hidden" ? (
-                    <>
-                      <span>{`No open decisions in the selected projects (${emptyState.hidden} hidden by the filter).`}</span>
-                      <button type="button" className="mock-b2" data-testid="boring-decision-empty-show-all" onClick={() => updateOverrides(applyAllPreset(pills.all))}>Show all</button>
-                    </>
-                  ) : (
-                    "No open decisions right now. Lanes are running on their own."
-                  )}
-                </div>
-              )}
+              {!resolvedMockKey && emptyStateContent}
 
               {doneSlot && (
                 <section className="bdd-mock-answered" data-testid="decide-mock-answered">
@@ -5038,11 +5434,27 @@ export function BoringDecisionDesk({
                     <h3 className="bdd-mock-section-title">Already answered</h3>
                     <div className="mock-rule" aria-hidden="true" />
                   </div>
-                  {doneSlot}
+                  {mockAnsweredRows.length > 0 ? (
+                    <div className="boring-recent-done" data-testid="boring-recent-done">
+                      <ul className="boring-done-rows bdd-mock-answered-list">
+                        {mockAnsweredRows.map((row) => (
+                          <li key={row.key} className="boring-done-row bdd-mock-answered-row" data-testid="boring-recent-done-item" title={row.title}>
+                            <span className="bdd-mock-answered-q">{row.question}</span>
+                            {row.answer && (
+                              row.isDecision
+                                ? <strong className="bdd-mock-answered-a">{row.answer}</strong>
+                                : <span className="bdd-mock-answered-meta">{row.answer}</span>
+                            )}
+                            {row.time && <span className="bdd-mock-answered-t">{row.time}</span>}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : doneSlot}
                 </section>
               )}
 
-              <details className="bdd-mock-more-fold" data-testid="decide-more-fold">
+              <details className="bdd-mock-more-fold" data-testid="decide-more-fold" onToggle={handleMoreFoldToggle}>
                 <summary>More: Standing waivers · Live status · {totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</summary>
                 <div className="boring-decision-more-content">
                   {canAnswer && !DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
@@ -5182,44 +5594,10 @@ export function BoringDecisionDesk({
         )}
       </header>}
 
-      {!useMockLayout && isOneDecide && hasHiddenAsleep && (
-        <div className="boring-one-decide-scope" data-testid="decide-asleep-scope">
-          {anyAsleepShown ? "Heading counts awake projects only" : "Awake projects only"} · {hiddenAsleepSummary} in {anyAsleepShown ? "other " : ""}asleep projects not shown
-          {hiddenAsleepOldest ? ` (oldest ${hiddenAsleepOldest.label} ${formatAge(hiddenAsleepOldest.ts, now)})` : ""} ·{" "}
-          <button type="button" className="boring-decision-offscreen-link" data-testid="decide-show-asleep" onClick={() => {
-            const firstHidden = hiddenAsleepPills.find((p) => asleepAskCount(p.squadId) > 0) ?? hiddenAsleepPills[0];
-            if (firstHidden) setRevealSquad(firstHidden.squadId);
-            updateOverrides(applyAllPreset(pills.all));
-          }}>Show them</button>
-        </div>
-      )}
-      {!useMockLayout && isOneDecide && !hasHiddenAsleep && anyAsleepShown && (
-        <div className="boring-one-decide-scope" data-testid="decide-asleep-shown-note">
-          Showing asleep projects too · heading counts awake projects only ·{" "}
-          <button type="button" className="boring-decision-offscreen-link" data-testid="decide-hide-asleep" onClick={() => {
-            const next = { ...overrides };
-            for (const p of pills.onHold) delete next[p.squadId.toLowerCase()];
-            updateOverrides(next);
-          }}>Hide asleep</button>
-        </div>
-      )}
-
-      {!useMockLayout && isOneDecide && askGoneNotice && (
-        <div className="boring-decision-alert" role="status" data-testid="decide-ask-gone-notice">
-          <span>That ask was already answered or closed.</span>
-          <button type="button" className="boring-decision-pill-preset" data-testid="decide-ask-gone-close" onClick={() => {
-            setAskGoneNotice(false);
-            clearDecideTarget();
-          }}>Close</button>
-        </div>
-      )}
-
-      {!useMockLayout && store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && (
-        <div className="boring-decision-alert err" role="alert" data-testid="boring-decision-error" title={store.error}>
-          <span data-testid="boring-decision-unknown">{unknownCopy(store.everOk ? store.items.length : null)}</span>
-          <button type="button" className="boring-decision-pill-preset" data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
-        </div>
-      )}
+      {!useMockLayout && isOneDecide && hasHiddenAsleep && asleepHiddenScope}
+      {!useMockLayout && isOneDecide && !hasHiddenAsleep && anyAsleepShown && asleepShownNote}
+      {!useMockLayout && isOneDecide && askGoneNotice && askGoneAlert}
+      {!useMockLayout && store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && loadErrorAlert}
 
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
       {!useMockLayout && (moreOnly ? (canAnswer && !DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />) : <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
@@ -5231,63 +5609,7 @@ export function BoringDecisionDesk({
         {sweepResult && <SweepResultCard result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
         {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}
 
-        {feedItems.length === 0 && offscreenItems.length === 0 && visibleChatAsks.length === 0 && !hasQueueAttention && emptyState.kind !== "items" && (
-          <div className="boring-decision-empty" data-testid="boring-decision-empty">
-            {emptyState.kind === "unknown" ? (
-              <>
-                <span data-testid="boring-decision-unknown" title={store.error ?? undefined}>{unknownCopy(emptyState.lastKnown)}</span>
-                <button type="button" className="boring-decision-pill-preset" data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
-              </>
-            ) : emptyState.kind === "checking" ? (
-              <span data-testid="boring-decision-empty-loading">{CHECKING_COPY}</span>
-            ) : emptyState.kind === "hidden" ? (
-              <>
-                <span>
-                  {`No open decisions in the selected projects (${emptyState.hidden} ${emptyState.hidden === 1 ? "item" : "items"} hidden by the filter).`}
-                </span>
-                <button
-                  type="button"
-                  className="boring-decision-pill-preset"
-                  data-testid="boring-decision-empty-show-all"
-                  onClick={() => updateOverrides(applyAllPreset(pills.all))}
-                >
-                  Show all
-                </button>
-              </>
-            ) : proposalStatus === "loading" ? (
-              <span data-testid="boring-decision-empty-checking">Checking for proposals…</span>
-            ) : proposalStatus === "error" ? (
-              <span data-testid="boring-decision-empty-unchecked">{"No open decisions, but we couldn't check proposals."}</span>
-            ) : waitingProposals > 0 || hiddenProposals > 0 ? (
-              <span data-testid="boring-decision-empty-proposals">
-                {waitingProposals > 0
-                  ? `${waitingProposals} ${waitingProposals === 1 ? "proposal is" : "proposals are"} waiting below.`
-                  : `${hiddenProposals} ${hiddenProposals === 1 ? "proposal is" : "proposals are"} waiting in projects hidden by the filter.`}
-              </span>
-            ) : blockedWork.length > 0 || blockedWorkUnknown || visibleHeldWork.length > 0 || heldWorkUnknown ? (
-              <span data-testid={blockedWork.length > 0 || blockedWorkUnknown ? "boring-decision-empty-blocked" : "boring-decision-empty-held"}>
-                {blockedWorkUnknown && blockedWork.length === 0 && visibleHeldWork.length === 0 && !heldWorkUnknown
-                  ? "No open decisions · Blocked work status unknown."
-                  : [
-                    "No open decisions",
-                    visibleWaitingInChat.length > 0 ? `${visibleWaitingInChat.length} waiting in chat` : "",
-                    heldWorkUnknown
-                      ? visibleHeldWork.length > 0 ? `On hold unknown (last known ${visibleHeldWork.length})` : "On hold status unknown"
-                      : visibleHeldWork.length > 0 ? `${visibleHeldWork.length} on hold` : "",
-                    blockedWorkUnknown
-                      ? blockedWork.length > 0 ? `Blocked work unknown (last known ${blockedWork.length})` : "Blocked work status unknown"
-                      : blockedWork.length > 0 ? `${blockedWork.length} blocked ${blockedWork.length === 1 ? "item" : "items"}` : "",
-                  ].filter(Boolean).join(" · ") + " below."}
-              </span>
-            ) : visibleWaitingInChat.length > 0 ? (
-              <span data-testid="boring-decision-empty-waiting">
-                {`No open decisions · ${visibleWaitingInChat.length} waiting in chat below.`}
-              </span>
-            ) : (
-              "No open decisions right now. Lanes are running on their own."
-            )}
-          </div>
-        )}
+        {feedItems.length === 0 && offscreenItems.length === 0 && visibleChatAsks.length === 0 && !hasQueueAttention && emptyState.kind !== "items" && emptyStateContent}
         {visibleChatAsks.length > 0 && (
           <div className="boring-decision-cards" data-testid="decide-chat-asks">
             {visibleChatAsks.map((c) => (
@@ -5418,197 +5740,22 @@ export function BoringDecisionDesk({
       )}
 
       {/* @desk A4: open, promised, unauthorized proposals across every lane; follows real asks. */}
-      {!useMockLayout && !moreOnly && <BoringProposalsWaiting teamIds={views.map((v) => v.team.id)} visibleIds={visibleIds}
-        targetedAskId={targetedAskId}
-        onShowHidden={() => updateOverrides(applyAllPreset(pills.all))}
-        nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />}
+      {!useMockLayout && !moreOnly && proposalsWaitingNode}
 
       {/* Attention rows with no Decide card (pick/permission/label/stalled); outside Decide total, opens worker's chat. */}
-      {!useMockLayout && !moreOnly && isOneDecide && visibleWaitingInChat.length > 0 && (
-        <section className="boring-decision-offscreen" data-testid="decide-waiting-in-chat" aria-label="Waiting in chat">
-          <div className="boring-decision-section-head">
-            <h2 className="boring-decision-section-title">Waiting in chat</h2>
-            <span className="boring-decision-section-meta" data-testid="decide-waiting-in-chat-count">{visibleWaitingInChat.length}</span>
-          </div>
-          <p className="boring-decision-section-meta" data-testid="decide-waiting-in-chat-note">
-            Not counted above · answer in that worker&apos;s chat.
-          </p>
-          <div className="boring-decision-offscreen-list">
-            {(waitingAllOpen ? visibleWaitingInChat : visibleWaitingInChat.slice(0, WAITING_IN_CHAT_VISIBLE)).map((row) => {
-              const askId = `attention:${row.item.id}`;
-              return (
-                <div key={askId} id={`${DECISION_CARD_ID_PREFIX}${askId}`} tabIndex={-1}
-                  className={`boring-decision-offscreen-row is-neutral${targetedAskId === askId ? " is-flash" : ""}`}
-                  data-ask-id={askId} data-lane-id={row.member.laneId ?? undefined}
-                  data-targeted={targetedAskId === askId || undefined}
-                  data-testid={`decide-waiting-in-chat-${row.item.id}`} data-row-type="waiting-in-chat">
-                  <div className="boring-decision-offscreen-main">
-                    <div className="boring-decision-card-meta">
-                      <span className="boring-decision-offscreen-squad">{row.project}</span>
-                      <span className="boring-decision-lane-pill">{row.lane}</span>
-                      {row.age && <span className="boring-decision-age">{row.age}</span>}
-                    </div>
-                    <div className="boring-decision-ask">{row.who}</div>
-                    <div className="boring-decision-decides">{needsYouReason(row.item)}</div>
-                  </div>
-                  <div className="boring-decision-offscreen-actions">
-                    <button type="button" className="boring-decision-choice"
-                      onClick={() => (onOpenNeedsRow ? openNeedsYouRow(row, onOpenNeedsRow) : onOpenAgent?.(row.view, row.item.agent.id))}>
-                      Open chat
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-          {visibleWaitingInChat.length > WAITING_IN_CHAT_VISIBLE && (
-            <button
-              type="button"
-              className="boring-idle-toggle"
-              data-testid="decide-waiting-in-chat-more"
-              aria-expanded={waitingAllOpen}
-              onClick={() => setWaitingAllOpen((v) => !v)}
-            >
-              {waitingAllOpen ? "Show fewer" : `Show ${visibleWaitingInChat.length - WAITING_IN_CHAT_VISIBLE} more`}
-            </button>
-          )}
-        </section>
-      )}
+      {!useMockLayout && !moreOnly && isOneDecide && visibleWaitingInChat.length > 0 && waitingInChatSection}
 
       {/* Held scheduler work waiting for the owner to resume; outside Decide total and project pills. */}
-      {!useMockLayout && !moreOnly && isOneDecide && (visibleHeldWork.length > 0 || heldWorkUnknown) && (
-        <section ref={heldSectionRef} className="boring-decision-offscreen" data-testid="decide-held-work" aria-label="On hold">
-          <div className="boring-decision-section-head">
-            <h2 ref={heldHeadingRef} tabIndex={-1} className="boring-decision-section-title">On hold</h2>
-            <span className="boring-decision-section-meta" data-testid="decide-held-work-count">
-              {heldWorkUnknown ? (visibleHeldWork.length ? `last known ${visibleHeldWork.length}` : "— unknown") : visibleHeldWork.length}
-            </span>
-          </div>
-          <p className="boring-decision-section-meta" data-testid="decide-held-work-note">
-            {renderHeldResume
-              ? "Not counted above · resume to let this work run again."
-              : "Not counted above · open the lane to resume this work."}
-          </p>
-          {visibleHeldWork.length > 0 ? (
-            <>
-              <div className="boring-decision-offscreen-list">
-                {(heldAllOpen ? visibleHeldWork : visibleHeldWork.slice(0, HELD_WORK_VISIBLE)).map((need) => (
-                  <div key={need.id} id={`${DECISION_CARD_ID_PREFIX}${need.id}`} tabIndex={-1}
-                    className={`boring-decision-offscreen-row is-neutral${targetedAskId === need.id ? " is-flash" : ""}`}
-                    data-ask-id={need.id} data-need-id={need.id} data-targeted={targetedAskId === need.id || undefined}
-                    data-testid={`decide-held-${need.id}`} data-row-type="held">
-                    <div className="boring-decision-offscreen-main">
-                      <div className="boring-decision-card-meta">
-                        <span className="boring-decision-offscreen-squad">{need.projectName || "On hold"}</span>
-                        <span className="boring-decision-lane-pill">{need.laneName}</span>
-                        {need.since && <span className="boring-decision-age">{formatAge(need.since, now)}</span>}
-                      </div>
-                      <div className="boring-decision-ask">{need.title}</div>
-                      {need.reason && <div className="boring-decision-decides">{need.reason}</div>}
-                    </div>
-                    <div className="boring-decision-offscreen-actions" onClickCapture={(e) => {
-                      if (!(e.target instanceof Element) || !e.target.closest('[data-testid="shell-v2-lift-yes"]')) return;
-                      const idx = visibleHeldWork.findIndex((h) => h.id === need.id);
-                      if (idx < 0) return;
-                      pendingResumeRef.current = {
-                        id: need.id,
-                        nextIds: visibleHeldWork.slice(idx + 1).map((h) => h.id),
-                        prevIds: visibleHeldWork.slice(0, idx).reverse().map((h) => h.id),
-                      };
-                    }}>
-                      {renderHeldResume && need.workId ? renderHeldResume(need) : (
-                        <button type="button" className="boring-decision-choice" onClick={() => onOpenLane?.(need.laneId, need.projectId)}>Open lane</button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-              {visibleHeldWork.length > HELD_WORK_VISIBLE && (
-                <button
-                  type="button"
-                  className="boring-idle-toggle"
-                  data-testid="decide-held-work-more"
-                  aria-expanded={heldAllOpen}
-                  onClick={() => setHeldAllOpen((v) => !v)}
-                >
-                  {heldAllOpen ? "Show fewer" : `Show ${visibleHeldWork.length - HELD_WORK_VISIBLE} more`}
-                </button>
-              )}
-            </>
-          ) : (
-            <div className="boring-decision-empty" data-testid="decide-held-work-unknown">
-              Status unknown: cannot tell what work is on hold.
-            </div>
-          )}
-        </section>
-      )}
+      {!useMockLayout && !moreOnly && isOneDecide && (visibleHeldWork.length > 0 || heldWorkUnknown) && heldWorkSection}
 
       {/* Blocked scheduler work for visible projects; outside Decide total and project pills. */}
-      {!useMockLayout && !moreOnly && isOneDecide && (blockedWork.length > 0 || blockedWorkUnknown) && (
-        <section className="boring-decision-offscreen" data-testid="decide-blocked-work" aria-label="Blocked work">
-          <div className="boring-decision-section-head">
-            <h2 className="boring-decision-section-title">Blocked work</h2>
-            <span className="boring-decision-section-meta" data-testid="decide-blocked-work-count">
-              {blockedWorkUnknown ? (blockedWork.length ? `last known ${blockedWork.length}` : "— unknown") : blockedWork.length}
-            </span>
-          </div>
-          <p className="boring-decision-section-meta" data-testid="decide-blocked-work-note">
-            Nothing to answer here — waiting on work or a lane to unblock.
-          </p>
-          {blockedWork.length > 0 ? (
-            <>
-              <div className="boring-decision-offscreen-list">
-                {(blockedAllOpen ? blockedWork : blockedWork.slice(0, BLOCKED_WORK_VISIBLE)).map((need) => (
-                  <div key={need.id} id={`${DECISION_CARD_ID_PREFIX}${need.id}`} tabIndex={-1}
-                    className={`boring-decision-offscreen-row is-neutral${targetedAskId === need.id ? " is-flash" : ""}`}
-                    data-ask-id={need.id} data-need-id={need.id} data-targeted={targetedAskId === need.id || undefined}
-                    data-testid={`decide-blocked-${need.id}`} data-row-type="blocked">
-                    <div className="boring-decision-offscreen-main">
-                      <div className="boring-decision-card-meta">
-                        <span className="boring-decision-offscreen-squad">{need.projectName || "Blocked"}</span>
-                        <span className="boring-decision-lane-pill">{need.laneName}</span>
-                      </div>
-                      <div className="boring-decision-ask">{need.title}</div>
-                      {need.reason && <div className="boring-decision-decides">{need.reason}</div>}
-                    </div>
-                    <div className="boring-decision-offscreen-actions">
-                      <button type="button" className="boring-decision-choice" onClick={() => onOpenLane?.(need.laneId, need.projectId)}>Open lane</button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-              {blockedWork.length > BLOCKED_WORK_VISIBLE && (
-                <button
-                  type="button"
-                  className="boring-idle-toggle"
-                  data-testid="decide-blocked-work-more"
-                  aria-expanded={blockedAllOpen}
-                  onClick={() => setBlockedAllOpen((v) => !v)}
-                >
-                  {blockedAllOpen ? "Show fewer" : `Show ${blockedWork.length - BLOCKED_WORK_VISIBLE} more`}
-                </button>
-              )}
-            </>
-          ) : (
-            <div className="boring-decision-empty" data-testid="decide-blocked-work-unknown">
-              Status unknown: cannot tell what work is blocked.
-            </div>
-          )}
-        </section>
-      )}
+      {!useMockLayout && !moreOnly && isOneDecide && (blockedWork.length > 0 || blockedWorkUnknown) && blockedWorkSection}
 
       {/* 3. Live Status Strip: folded under More on One Decide; inline for moreOnly/embedded */}
       {!useMockLayout && !isOneDecide && (!embedded || moreOnly) && !cardsOnly && liveStatusSection}
 
       {!useMockLayout && isOneDecide && (
-        <details className="boring-decision-more-fold" data-testid="decide-more-fold" onToggle={(e) => {
-          const isOpen = e.currentTarget.open;
-          const wasOpen = moreOpenRef.current;
-          moreOpenRef.current = isOpen;
-          if (!wasOpen && isOpen) {
-            e.currentTarget.querySelector<HTMLElement>(".boring-decision-more-content > *")?.scrollIntoView?.({ block: "nearest" });
-          }
-        }}>
+        <details className="boring-decision-more-fold" data-testid="decide-more-fold" onToggle={handleMoreFoldToggle}>
           <summary className="boring-decision-more-summary">
             <span>More: Done recently · Standing waivers · Live status · {totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</span>
           </summary>
@@ -5620,37 +5767,7 @@ export function BoringDecisionDesk({
         </details>
       )}
 
-      {!useMockLayout && isOneDecide && visibleStoppedAgents.length > 0 && (
-        <details className="boring-decision-stopped-fold" data-testid="decide-stopped-agents" open={stoppedOpen} onToggle={(e) => setStoppedOpen(e.currentTarget.open)}>
-          <summary className="boring-decision-stopped-summary">
-            <span className="boring-decision-dot st-error" aria-hidden="true" />
-            <span>{visibleStoppedAgents.length} {visibleStoppedAgents.length === 1 ? "agent" : "agents"} stopped with an error</span>
-            <span className="boring-decision-stopped-meta">
-              not counted{stoppedOldestSince ? ` · oldest ${formatAge(stoppedOldestSince, now)}` : ""} · Open
-            </span>
-          </summary>
-          <ul className="boring-decision-stopped-list">
-            {visibleStoppedAgents.map((row) => {
-              const askId = `attention:${row.item.id}`;
-              return (
-                <li key={row.item.id} className="boring-decision-stopped-item">
-                  <button
-                    type="button"
-                    className="boring-decision-stopped-link"
-                    data-ask-id={askId}
-                    data-targeted={targetedAskId === askId || undefined}
-                    onClick={() => (onOpenNeedsRow ? openNeedsYouRow(row, onOpenNeedsRow) : onOpenAgent?.(row.view, row.item.agent.id))}
-                  >
-                    <span className="boring-decision-stopped-who">{row.project} › {row.lane} · {row.who}</span>
-                    <span className="boring-decision-stopped-reason">{row.item.reason}</span>
-                    {row.age && <span className="boring-decision-age">{row.age}</span>}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        </details>
-      )}
+      {!useMockLayout && isOneDecide && visibleStoppedAgents.length > 0 && stoppedAgentsSection}
 
       {!moreOnly && <AnswerNoticeList token={surfaceToken} />}
       {/* 4. Sticky batch Send bar with 5s Undo */}

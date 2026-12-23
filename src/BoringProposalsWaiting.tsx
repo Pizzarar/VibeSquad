@@ -11,7 +11,7 @@ let waitingOwnerMounts = 0;
 export const hasWaitingProposalsOwner = () => waitingOwnerMounts > 0;
 
 /** Every open, promised, not-yet-authorized proposal across the Squad's lanes (A1 pending list). Each row is an A2 card. */
-export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidden, targetedAskId }: {
+export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidden, targetedAskId, onWaitingChange }: {
   teamIds: readonly string[];
   visibleIds: ReadonlySet<string>;
   nameOf?: (teamId: string) => string;
@@ -19,6 +19,8 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   onShowHidden?: () => void;
   /** Targeted proposal askId (`proposal:<teamId>:<laneId>:<proposalId>`) from Build jump. */
   targetedAskId?: string | null;
+  /** Optional listener for already-loaded pending rows (e.g. Decide mock queue summary; zero extra fetches). */
+  onWaitingChange?: (info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }) => void;
 }) {
   const [rows, setRows] = useState<WaitingRow[]>([]);
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -67,10 +69,21 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   }, [key]);
 
   const [done, setDone] = useState<ReadonlySet<string>>(new Set());  // cards that no longer need action (authorized)
-  const needs = (r: WaitingRow) => !done.has(waitingKey(r));
+  const needs = useCallback((r: WaitingRow) => !done.has(waitingKey(r)), [done]);
   const shown = useMemo(() => visibleWaiting(rows, visibleIds, dismissed), [rows, visibleIds, dismissed]);
-  const shownNeeding = shown.filter(needs);
-  const hidden = rows.filter((r) => !dismissed.has(waitingKey(r)) && needs(r)).length - shownNeeding.length;
+  const shownNeeding = useMemo(() => shown.filter(needs), [shown, needs]);
+  const hiddenInfo = useMemo(() => {
+    const byTeam: Record<string, number> = {};
+    let total = 0;
+    for (const r of rows) {
+      if (dismissed.has(waitingKey(r)) || !needs(r)) continue;
+      if (visibleIds.has(r.teamId.toLowerCase())) continue;
+      byTeam[r.teamId] = (byTeam[r.teamId] ?? 0) + 1;
+      total += 1;
+    }
+    return { byTeam, total };
+  }, [rows, visibleIds, dismissed, needs]);
+  const hidden = hiddenInfo.total;
   const groups = useMemo(() => groupWaiting(shown), [shown]);
   const doneRows = shown.filter((r) => !needs(r));
   // Counts per Squad for the project pills and the Decide summary: every row that still needs action, filter-independent.
@@ -80,6 +93,9 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
     return out;
   }, [rows, dismissed, done]);
   useEffect(() => { setProposalCounts(byTeam); }, [byTeam]);
+  useEffect(() => {
+    onWaitingChange?.({ rows: shownNeeding, hiddenByTeam: hiddenInfo.byTeam, hidden: hiddenInfo.total });
+  }, [shownNeeding, hiddenInfo, onWaitingChange]);
   useEffect(() => {
     waitingOwnerMounts += 1;
     return () => { waitingOwnerMounts = Math.max(0, waitingOwnerMounts - 1); };
