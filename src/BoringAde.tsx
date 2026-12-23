@@ -1645,6 +1645,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           mainRef, banners: <>{bannerItems.filter(banner => banner !== exposure)}{asleepBar}</>,
           exposure,
           lanes: selView?.team.lanes?.map(lane => ({ id: lane.id, name: lane.name || lane.id })) ?? [],
+          onOverview: () => setProjectOverview(true),
           navigation: <div onClick={event => {
               if ((event.target as HTMLElement).closest("button") && !event.defaultPrevented) {
                 const details = event.currentTarget.closest("details");

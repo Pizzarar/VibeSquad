@@ -33,7 +33,8 @@ async function waitForHold(holds, count, timeoutMs = 5000) {
 
 async function visit(t, { init = "", work = WORK, promises = [], laneNext = {}, agents = AGENTS }, body) {
   const holds = [];
-  const state = { status: { projects: { vibesquad: { waveNumber: 1 } }, work, laneNext, promises } };
+  const unholds = [];
+  const state = { status: { projects: { vibesquad: { waveNumber: 1, held: false } }, work: structuredClone(work), laneNext, promises } };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       defaultTimeout: 8000,
@@ -44,7 +45,25 @@ async function visit(t, { init = "", work = WORK, promises = [], laneNext = {}, 
         [url => new URL(url).pathname.startsWith("/api/") || new URL(url).pathname.startsWith("/__vibesquad/"), r => {
           const u = new URL(r.request().url());
           if (u.pathname.endsWith("/scheduler/hold") && r.request().method() === "POST") {
-            holds.push(r.request().postDataJSON?.() ?? JSON.parse(r.request().postData() || "{}"));
+            const payload = r.request().postDataJSON?.() ?? JSON.parse(r.request().postData() || "{}");
+            holds.push(payload);
+            if (payload.workId) {
+              const item = state.status.work.find(w => w.workId === payload.workId);
+              if (item) item.state = "held";
+            } else if (payload.project && state.status.projects[payload.project]) {
+              state.status.projects[payload.project].held = true;
+            }
+            return r.fulfill({ json: { ok: true } });
+          }
+          if (u.pathname.endsWith("/scheduler/unhold") && r.request().method() === "POST") {
+            const payload = r.request().postDataJSON?.() ?? JSON.parse(r.request().postData() || "{}");
+            unholds.push(payload);
+            if (payload.workId) {
+              const item = state.status.work.find(w => w.workId === payload.workId);
+              if (item) item.state = "active";
+            } else if (payload.project && state.status.projects[payload.project]) {
+              state.status.projects[payload.project].held = false;
+            }
             return r.fulfill({ json: { ok: true } });
           }
           if (r.request().method() !== "GET" && r.request().method() !== "HEAD") return r.fulfill({ status: 405, json: { error: "unexpected write" } });
@@ -67,7 +86,7 @@ async function visit(t, { init = "", work = WORK, promises = [], laneNext = {}, 
       ],
       url: `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`,
     });
-    await body(page, holds, state);
+    await body(page, holds, state, unholds);
   });
 }
 
@@ -78,21 +97,26 @@ test("H1: with Waves saved and final-mock skin on, selecting tile-sizing in Gant
     const tileRow = gantt.locator('.fg-row[data-feature="work:w-tile"]');
     await tileRow.waitFor();
 
-    const menu = page.locator(".shell-v2-cockpit-menu > summary");
+    const holdTrigger = page.getByTestId("shell-v2-hold-all");
     const name = page.getByTestId("shell-v2-hold-card-name");
-    await menu.click();
+    await holdTrigger.click();
     await name.waitFor();
     const before = await name.innerText();
     assert.match(before, /quiet-fold-rule/, `initial auto-selected card should be quiet-fold-rule, got: ${before}`);
-    await menu.click();
+    await holdTrigger.click();
 
     await tileRow.click();
-    await menu.click();
+    await holdTrigger.click();
     await page.waitForFunction(() => /tile-sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
     const holdCard = page.getByTestId("shell-v2-hold-card");
     assert.equal(await holdCard.isDisabled(), false);
     assert.match(await holdCard.getAttribute("aria-label"), /tile-sizing/);
     await holdCard.click();
+    assert.equal(holds.length, 0, "single click must open confirmation, not hold immediately");
+    const confirm = page.getByTestId("shell-v2-hold-confirm");
+    await confirm.waitFor();
+    assert.match(await confirm.innerText(), /tile-sizing/);
+    await page.getByTestId("shell-v2-hold-yes").click();
 
     await waitForHold(holds, 1);
     assert.equal(holds.length, 1, "expected exactly one /scheduler/hold request");
@@ -160,16 +184,16 @@ test("hub114 (final-mock): picking a row with no scheduled card clears Hold targ
 
     // Pick a scheduled card first.
     await tileRow.click();
-    const menu = page.locator(".shell-v2-cockpit-menu > summary");
+    const holdTrigger = page.getByTestId("shell-v2-hold-all");
     const holdCard = page.getByTestId("shell-v2-hold-card");
-    await menu.click();
+    await holdTrigger.click();
     await page.waitForFunction(() => /tile-sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
     assert.equal(await holdCard.isDisabled(), false);
-    await menu.click();
+    await holdTrigger.click();
 
     // Now pick a row with NO scheduled card: Hold card must clear and disable (not target w-tile).
     await idleRow.click();
-    await menu.click();
+    await holdTrigger.click();
     await page.waitForFunction(() => {
       const btn = document.querySelector('[data-testid="shell-v2-hold-card"]');
       return btn instanceof HTMLButtonElement && btn.disabled;
@@ -177,6 +201,7 @@ test("hub114 (final-mock): picking a row with no scheduled card clears Hold targ
     assert.equal(await holdCard.isDisabled(), true, "Hold card must be disabled after picking a row with no scheduled card");
     const hint = (await holdCard.getAttribute("title")) ?? "";
     assert.match(hint, /Timeline chart/, `expected disabled Hold hint to name Timeline chart, got: ${hint}`);
+    assert.match(await page.getByTestId("shell-v2-hold-card-hint").innerText(), /Timeline chart/, "visible hint must name Timeline chart");
     assert.doesNotMatch((await holdCard.getAttribute("aria-label")) ?? "", /tile-sizing/);
     assert.equal(holds.length, 0, "must not POST w-tile or any other card");
   });
@@ -190,16 +215,16 @@ test("hub114 (final-mock): deselecting a picked card clears Hold target", { skip
     await tileRow.waitFor();
 
     await tileRow.click();
-    const menu = page.locator(".shell-v2-cockpit-menu > summary");
+    const holdTrigger = page.getByTestId("shell-v2-hold-all");
     const holdCard = page.getByTestId("shell-v2-hold-card");
-    await menu.click();
+    await holdTrigger.click();
     await page.waitForFunction(() => /tile-sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
     assert.equal(await holdCard.isDisabled(), false);
-    await menu.click();
+    await holdTrigger.click();
 
     // Click the same row again to deselect.
     await tileRow.click();
-    await menu.click();
+    await holdTrigger.click();
     await page.waitForFunction(() => {
       const btn = document.querySelector('[data-testid="shell-v2-hold-card"]');
       return btn instanceof HTMLButtonElement && btn.disabled;
@@ -215,23 +240,88 @@ test("hub114 (final-mock): background refresh keeps selected card target when st
     await gantt.waitFor();
     await gantt.locator('.fg-row[data-feature="work:w-tile"]').click();
 
-    const menu = page.locator(".shell-v2-cockpit-menu > summary");
-    await menu.click();
+    const holdTrigger = page.getByTestId("shell-v2-hold-all");
+    await holdTrigger.click();
     await page.waitForFunction(() => /tile-sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
-    await menu.click();
+    await holdTrigger.click();
 
     // Trigger a scheduler refresh where w-tile is still present.
     await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
     await new Promise(r => setTimeout(r, 200));
 
-    await menu.click();
+    await holdTrigger.click();
     const holdCard = page.getByTestId("shell-v2-hold-card");
     assert.equal(await holdCard.isDisabled(), false, "background refresh must not clear a valid selected card");
     assert.match((await holdCard.getAttribute("aria-label")) ?? "", /tile-sizing/);
     await holdCard.click();
+    assert.equal(holds.length, 0, "single click must ask first");
+    await page.getByTestId("shell-v2-hold-confirm").waitFor();
+    await page.getByTestId("shell-v2-hold-yes").click();
     await waitForHold(holds, 1);
     assert.equal(holds.length, 1);
     assert.equal(holds[0].workId, "w-tile");
+  });
+});
+
+test("hub132 (final-mock): lift single held feature, hold & lift lane, Escape returns focus to Hold", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");' }, async (page, holds, _state, unholds) => {
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor();
+    const tileRow = gantt.locator('.fg-row[data-feature="work:w-tile"]');
+    await tileRow.waitFor();
+    await tileRow.click();
+
+    const holdTrigger = page.getByTestId("shell-v2-hold-all");
+    // Open popover, confirm Escape returns focus to Hold trigger.
+    await holdTrigger.click();
+    await page.getByTestId("shell-v2-hold-menu").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("shell-v2-hold-menu").waitFor({ state: "detached" });
+    assert.equal(await holdTrigger.evaluate(el => el === document.activeElement), true, "Escape on Hold popover must focus Hold trigger");
+
+    // Hold single feature via confirm step, then lift it while project is NOT held.
+    await holdTrigger.click();
+    await page.getByTestId("shell-v2-hold-card").click();
+    await page.getByTestId("shell-v2-hold-confirm").waitFor();
+    // Escape on confirm returns to menu and focuses choice button; second Escape returns focus to Hold trigger.
+    await page.keyboard.press("Escape");
+    await page.getByTestId("shell-v2-hold-confirm").waitFor({ state: "detached" });
+    assert.equal(await page.getByTestId("shell-v2-hold-card").evaluate(el => el === document.activeElement), true, "Escape on confirm returns focus to choice");
+    await page.keyboard.press("Escape");
+    await page.getByTestId("shell-v2-hold-menu").waitFor({ state: "detached" });
+    assert.equal(await holdTrigger.evaluate(el => el === document.activeElement), true);
+
+    await holdTrigger.click();
+    await page.getByTestId("shell-v2-hold-card").click();
+    await page.getByTestId("shell-v2-hold-yes").click();
+    await waitForHold(holds, 1);
+    assert.equal(holds[0].workId, "w-tile");
+
+    await holdTrigger.click();
+    await page.locator('[data-testid="shell-v2-hold-card"][data-held="true"]').waitFor();
+    await page.getByTestId("shell-v2-hold-card").click();
+    assert.match(await page.getByTestId("shell-v2-lift-confirm").innerText(), /tile-sizing/);
+    await page.getByTestId("shell-v2-lift-yes").click();
+    await waitForHold(unholds, 1);
+    assert.equal(unholds[0].workId, "w-tile");
+
+    // Hold lane (desk: w-quiet + w-tile), then lift lane.
+    await holdTrigger.click();
+    const holdLane = page.getByTestId("shell-v2-hold-lane");
+    assert.match(await holdLane.innerText(), /desk/);
+    await holdLane.click();
+    assert.match(await page.getByTestId("shell-v2-hold-confirm").innerText(), /desk/);
+    await page.getByTestId("shell-v2-hold-yes").click();
+    await waitForHold(holds, 3);
+    assert.deepEqual(holds.slice(1).map(h => h.workId).sort(), ["w-quiet", "w-tile"]);
+
+    await holdTrigger.click();
+    await page.locator('[data-testid="shell-v2-hold-lane"][data-held="true"]').waitFor();
+    await page.getByTestId("shell-v2-hold-lane").click();
+    assert.match(await page.getByTestId("shell-v2-lift-confirm").innerText(), /desk/);
+    await page.getByTestId("shell-v2-lift-yes").click();
+    await waitForHold(unholds, 3);
+    assert.deepEqual(unholds.slice(1).map(h => h.workId).sort(), ["w-quiet", "w-tile"]);
   });
 });
 

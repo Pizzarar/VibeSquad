@@ -84,7 +84,7 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
         ["**/__vibesquad/runner/agents/rn-overlord/input", route => {
           const { text } = route.request().postDataJSON();
           sends.push(text);
-          if (sends.length === 1) return route.fulfill({ status: 409, json: { error: "Recipient offline" } });
+          if (sends.length === 1 || sends.length === 3) return route.fulfill({ status: 409, json: { error: "Recipient offline" } });
           entries.push(row(text, entries.length, "user_message"));
           return route.fulfill({ json: { ok: true } });
         }],
@@ -249,6 +249,30 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     // Returning to the cockpit shows the answered chat ask in history.
     await page.goto(cockpitUrl);
     await timeline.getByTestId("decision-card-history").getByText("Newer choice").waitFor();
+
+    // Picking an alternative on a chat ask with no logged mirror sends the alternative prompt and retries once after failure.
+    entries.push(row(decision("Alt-only choice", "Take the alt path", "Hold the alt path"), entries.length));
+    await page.goto(new URL("?view=decisions", cockpitUrl).href);
+    await panel.waitFor();
+    const altAsk = panel.locator('[data-testid^="decide-chat-ask-"]').filter({ hasText: "Alt-only choice" });
+    await altAsk.waitFor();
+    const altBtn = altAsk.getByRole("button", { name: /Hold the alt path/ });
+    await altBtn.click();
+    await altAsk.getByRole("alert").getByText(/Recipient offline/).waitFor();
+    const altRetryBtn = altAsk.locator('[data-testid^="decide-chat-retry-"]');
+    await altRetryBtn.waitFor();
+    await altRetryBtn.evaluate(button => { button.click(); button.click(); });
+    await altAsk.waitFor({ state: "detached" });
+
+    assert.deepEqual(sends, [
+      "Approved: Take the second path. Go ahead.",
+      "Approved: Take the second path. Go ahead.",
+      "Not the recommended fix. Do this instead: Hold the alt path",
+      "Not the recommended fix. Do this instead: Hold the alt path",
+    ]);
+
+    await page.goto(cockpitUrl);
+    await timeline.getByTestId("decision-card-history").getByText("Alt-only choice").waitFor();
 
     const otherProject = { ...independent, id: "ny-other", squad: "other", ask: "Other project choice" };
     openLogs.push({ ...independent, id: "ny-vs-open", ask: "Open project choice" }, otherProject);

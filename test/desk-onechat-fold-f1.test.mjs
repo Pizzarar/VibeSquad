@@ -84,7 +84,19 @@ test("One Decide chat ask reply: failed send keeps typed text; double Enter send
     await card.getByText("What should the release be called?").waitFor();
     const input = card.locator('[data-testid^="decide-chat-input-"]');
     await input.fill("Aurora");
-    await input.press("Enter");
+    // Double Enter on a fresh (not failed) ask while the first send is in flight must send only once.
+    const firstGate = Promise.withResolvers();
+    holdGate = firstGate.promise;
+    await input.evaluate(el => {
+      el.focus();
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await page.waitForTimeout(200);
+    assert.equal(posts.length, 1, "double Enter on a fresh ask sent only once");
+    assert.equal(await input.isDisabled(), true, "input is disabled while fresh send is in flight");
+    firstGate.resolve();
+    holdGate = null;
     await card.getByRole("alert").waitFor();
     assert.match(await card.getByRole("alert").innerText(), /Recipient offline/);
     assert.equal(await input.inputValue(), "Aurora", "failed send keeps typed text");

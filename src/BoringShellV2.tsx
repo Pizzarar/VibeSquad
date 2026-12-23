@@ -166,27 +166,50 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
   /** Recomputes the targets from a fresh scheduler read. */
   resolve: (status: SchedulerStatus) => Record<HoldScope, HoldTarget>;
   onDone: () => void;
-  placement?: "transport" | "menu" | "card";
+  placement?: "transport" | "menu" | "card" | "mock";
   request: { busy: boolean; pending: RefObject<boolean>; setBusy: (busy: boolean) => void };
   closeConfirmRef?: RefObject<(() => void) | null>;
   onConfirmOpen?: () => void;
 }) {
+  const isMock = placement === "mock";
   const { busy, pending, setBusy } = request;
+  const [menuOpen, setMenuOpen] = useState(false);
   const [confirm, setConfirm] = useState<HoldConfirm | null>(null);
   const [error, setError] = useState<string | null>(null);
   const buttons = useRef<Partial<Record<HoldScope, HTMLButtonElement | null>>>({});
+  const triggerBtn = useRef<HTMLButtonElement | null>(null);
   const cancelBtn = useRef<HTMLButtonElement | null>(null);
   const holdRef = useRef<HTMLDivElement | null>(null);
 
-  const refocus = useRef<HoldScope | null>(null);
+  const refocus = useRef<HoldScope | "trigger" | null>(null);
+  const focusChoice = useRef<HoldScope | null>(null);
   useEffect(() => { if (confirm) cancelBtn.current?.focus(); }, [confirm]);
+  useEffect(() => {
+    if (confirm || !focusChoice.current) return;
+    const scope = focusChoice.current;
+    focusChoice.current = null;
+    if (isMock && !menuOpen) triggerBtn.current?.focus();
+    else buttons.current[scope]?.focus();
+  }, [confirm, isMock, menuOpen]);
   // The busy state disables the focused button, which drops focus to BODY: once it is enabled again, put focus back on it.
   useEffect(() => {
     if (busy || !refocus.current) return;
-    const button = buttons.current[refocus.current];
+    const key = refocus.current;
+    const button = key === "trigger" ? triggerBtn.current : buttons.current[key];
     refocus.current = null;
     if (button && (!document.activeElement || document.activeElement === document.body)) button.focus();
   }, [busy]);
+  useEffect(() => {
+    if (!isMock || (!menuOpen && !confirm)) return;
+    const onPointerDown = (event: Event) => {
+      if (!holdRef.current?.contains(event.target as Node)) {
+        setConfirm(null);
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [isMock, menuOpen, confirm]);
   // The confirmation is about the target and hold it opened on. If the selection, project or held state moves, it closes.
   useEffect(() => {
     if (!confirm) return;
@@ -201,19 +224,29 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
           : "The hold changed before you confirmed. Review the new hold before resuming.");
       }
     }
+    const focusBack = !!(document.activeElement && cancelBtn.current?.parentElement?.contains(document.activeElement));
     setConfirm(null);
-    if (document.activeElement && cancelBtn.current?.parentElement?.contains(document.activeElement)) {
-      buttons.current[confirm.scope]?.focus();
+    if (focusBack) {
+      if (isMock) focusChoice.current = confirm.scope;
+      else buttons.current[confirm.scope]?.focus();
     }
-  }, [confirm, targets]);
+  }, [confirm, targets, isMock]);
   const closeConfirm = () => {
     const scope = confirm?.scope;
     setConfirm(null);
-    if (scope) buttons.current[scope]?.focus();
+    if (!scope) return;
+    if (isMock) focusChoice.current = scope;
+    else buttons.current[scope]?.focus();
+  };
+  const closeMenu = () => {
+    setConfirm(null);
+    setMenuOpen(false);
+    triggerBtn.current?.focus();
   };
   if (closeConfirmRef) {
     closeConfirmRef.current = () => {
       setConfirm(null);
+      setMenuOpen(false);
     };
   }
   const run = async (scope: HoldScope, requests: HoldRequest[], verb: string) => {
@@ -231,12 +264,160 @@ export function HoldControls({ targets, resolve, onDone, placement, request, clo
       if (verb === "Lift") holdRef.current?.dispatchEvent(new CustomEvent("vs:hold-lift-error", { bubbles: true }));
     } finally {
       pending.current = false;
-      refocus.current = scope;
+      refocus.current = isMock ? "trigger" : scope;
       setBusy(false);
       onDone();
       window.dispatchEvent(new Event(SCHEDULER_CHANGED_EVENT));
     }
   };
+  const confirmBody = (c: HoldConfirm) => {
+    if (c.kind === "lift") {
+      return {
+        label: `Lift hold on ${c.label}`,
+        testId: "shell-v2-lift-confirm",
+        text: `Lift the hold on ${c.label}? Work can start again.`,
+        yesTestId: "shell-v2-lift-yes",
+        yesLabel: "Lift hold",
+        noTestId: "shell-v2-lift-no",
+        noLabel: "Keep held",
+        verb: "Lift",
+      };
+    }
+    if (c.scope === "card") {
+      return {
+        label: `Hold ${c.label}`,
+        testId: "shell-v2-hold-confirm",
+        text: `Hold ${c.label}? It will pause until you resume it.`,
+        yesTestId: "shell-v2-hold-yes",
+        yesLabel: "Hold feature",
+        noTestId: "shell-v2-hold-no",
+        noLabel: "Cancel",
+        verb: "Hold",
+      };
+    }
+    if (c.scope === "lane") {
+      return {
+        label: `Hold lane ${c.label}`,
+        testId: "shell-v2-hold-confirm",
+        text: `Hold the cards currently in ${c.label}? Work queued later is not held.`,
+        yesTestId: "shell-v2-hold-yes",
+        yesLabel: "Hold lane",
+        noTestId: "shell-v2-hold-no",
+        noLabel: "Cancel",
+        verb: "Hold",
+      };
+    }
+    return {
+      label: `Hold all work on ${c.label}`,
+      testId: "shell-v2-hold-confirm",
+      text: `Hold all work on ${c.label}? Active work will pause until you resume.`,
+      yesTestId: "shell-v2-hold-yes",
+      yesLabel: "Hold all",
+      noTestId: "shell-v2-hold-no",
+      noLabel: "Cancel",
+      verb: "Hold",
+    };
+  };
+  if (isMock) {
+    const allTarget = targets.all;
+    const anyEnabled = !targets.card.disabled || !targets.lane.disabled || !allTarget.disabled;
+    const mockChoices: { scope: HoldScope; label: string; heldLabel: string; testId: string }[] = [
+      { scope: "card", label: "Hold feature", heldLabel: "Resume feature", testId: "shell-v2-hold-card" },
+      { scope: "lane", label: "Hold lane", heldLabel: "Resume lane", testId: "shell-v2-hold-lane" },
+      { scope: "all", label: "Hold project", heldLabel: "Resume project", testId: "shell-v2-hold-all-choice" },
+    ];
+    const activeConfirm = confirm ? confirmBody(confirm) : null;
+    return (
+      <div ref={holdRef} className="shell-v2-hold shell-v2-mock-hold" role="group" aria-label="Hold" data-testid="shell-v2-hold"
+        data-project-held={allTarget.held || undefined}
+        data-owns-escape={(menuOpen || !!confirm) || undefined}
+        onKeyDown={event => {
+          if (event.key !== "Escape") return;
+          if (confirm) { event.stopPropagation(); closeConfirm(); }
+          else if (menuOpen) { event.stopPropagation(); closeMenu(); }
+        }}>
+        {allTarget.held && <span className="shell-v2-held-badge" data-testid="shell-v2-held-badge" role="status">Held</span>}
+        <button type="button" ref={triggerBtn} className="shell-v2-hold-button"
+          data-testid="shell-v2-hold-all" data-held={allTarget.held || undefined} aria-pressed={allTarget.held}
+          aria-expanded={menuOpen || !!confirm} aria-controls={menuOpen || confirm ? "shell-v2-hold-popover" : undefined}
+          aria-label={allTarget.held ? `Resume or hold (${allTarget.label} held)` : `Hold or resume (${allTarget.label})`}
+          title={!anyEnabled ? (allTarget.disabled ?? targets.card.disabled ?? targets.lane.disabled ?? undefined)
+            : allTarget.held ? `${allTarget.label} is held. Choose what to resume or hold.`
+              : `Hold or resume a feature, its lane, or ${allTarget.label}`}
+          disabled={!anyEnabled || busy}
+          onClick={() => {
+            if (menuOpen || confirm) {
+              setConfirm(null);
+              setMenuOpen(false);
+            } else {
+              onConfirmOpen?.();
+              setError(null);
+              setMenuOpen(true);
+            }
+          }}>
+          <span aria-hidden="true">{allTarget.held ? "▶" : "❚❚"}</span> {allTarget.held ? "Resume" : "Hold"}
+        </button>
+        {(menuOpen || confirm) && (
+          <div id="shell-v2-hold-popover" className="shell-v2-hold-popover" data-testid="shell-v2-hold-menu"
+            role={activeConfirm ? undefined : "group"} aria-label={activeConfirm ? undefined : "Hold choices"}>
+            {activeConfirm && confirm ? (
+              <div className="shell-v2-hold-popover-confirm" role="alertdialog" aria-label={activeConfirm.label} data-testid={activeConfirm.testId}>
+                <span>{activeConfirm.text}</span>
+                <div className="shell-v2-hold-popover-actions">
+                  <button type="button" data-testid={activeConfirm.yesTestId} onClick={() => {
+                    const c = confirm;
+                    setConfirm(null);
+                    setMenuOpen(false);
+                    void run(c.scope, c.requests, activeConfirm.verb);
+                  }}>{activeConfirm.yesLabel}</button>
+                  <button type="button" ref={cancelBtn} data-testid={activeConfirm.noTestId} onClick={closeConfirm}>{activeConfirm.noLabel}</button>
+                </div>
+              </div>
+            ) : (
+              <div className="shell-v2-hold-popover-list">
+                {mockChoices.map(({ scope, label, heldLabel, testId }) => {
+                  const t = targets[scope];
+                  const isDisabled = !!t.disabled || busy;
+                  const actionText = t.held ? heldLabel : label;
+                  const lane = scope === "lane";
+                  return (
+                    <div key={scope} className="shell-v2-hold-option-row">
+                      <button type="button" ref={node => { buttons.current[scope] = node; }}
+                        className="shell-v2-hold-option"
+                        data-testid={testId}
+                        data-held={t.held || undefined}
+                        aria-pressed={t.held}
+                        aria-label={t.disabled ? actionText : `${actionText} (${t.label})`}
+                        title={t.disabled ?? (t.held ? `${t.label} is held. Lifting asks first.`
+                          : lane ? `Holds the cards in ${t.label} that exist right now. Work queued later is not held. Asks first.`
+                            : `Hold ${t.label} (asks first)`)}
+                        disabled={isDisabled}
+                        onClick={() => {
+                          onConfirmOpen?.();
+                          setError(null);
+                          setConfirm({ kind: t.held ? "lift" : "place", scope, label: t.label, requests: t.held ? t.lift : t.place, sig: holdSig(t) });
+                        }}>
+                        <span className="shell-v2-hold-option-main">
+                          <span>{t.held ? heldLabel : label}</span>
+                          {!t.disabled && (
+                            <span className="shell-v2-hold-name" data-testid={scope === "card" ? "shell-v2-hold-card-name" : undefined}>: {t.label}</span>
+                          )}
+                        </span>
+                        {t.held && !t.disabled && <span className="shell-v2-hold-option-badge">Held</span>}
+                      </button>
+                      {t.disabled && <span className="shell-v2-hold-hint" data-testid={`shell-v2-hold-${scope}-hint`}>{t.disabled}</span>}
+                    </div>
+                  );
+                })}
+                {error && <span className="shell-v2-hold-error shell-v2-hold-menu-error" role="alert">{error}</span>}
+              </div>
+            )}
+          </div>
+        )}
+        {!menuOpen && !confirm && error && <span className="shell-v2-hold-error" role="alert">{error}</span>}
+      </div>
+    );
+  }
   return (
     <div ref={holdRef} className="shell-v2-hold" role="group" aria-label="Hold" data-testid="shell-v2-hold"
       data-project-held={targets.all.held || undefined}
@@ -457,6 +638,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
     lanes: readonly { id: string; name: string }[];
     navigation: ReactNode;
     exposure: ReactNode;
+    onOverview?: () => void;
   };
 }) {
   useSkinAttribute();
@@ -621,6 +803,11 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
           <kbd className="boring-kbd" aria-hidden="true">?</kbd>
         </button>}
         {crunchTeamId && <CrunchToggle key={crunchTeamId} teamId={crunchTeamId} variant="boring" showSquad />}
+        {cockpit?.onOverview && <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-overview"
+          onClick={() => { closeMoreRef.current?.(); cockpit.onOverview?.(); }}>
+          <span>Project overview</span>
+        </button>}
+        {cockpit && controllerFlip && <div className="shell-v2-mock-more-flip">{controllerFlip}</div>}
       </>
     ),
     rightCluster: (
@@ -632,7 +819,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
           </div>
         )}
         {mockSpend && <span className="shell-v2-mock-spend" data-testid="shell-v2-mock-spend" title={`Spend: ${formatUsd(mockSpend.usd)}`}>{formatUsd(mockSpend.usd)}</span>}
-        {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="transport"
+        {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="mock"
           closeConfirmRef={closeHoldConfirmRef} onConfirmOpen={() => closeMoreRef.current?.({ restoreFocus: false })} />}
         {owner && (project
           ? <KeepBuilding key={project.id} projectId={project.id} />

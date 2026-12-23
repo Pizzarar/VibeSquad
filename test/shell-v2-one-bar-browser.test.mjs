@@ -17,14 +17,25 @@ const SCHEDULER_FIXTURE = () => ({
     vibesquad: { project: "vibesquad", held: false, waveNumber: 4, spendingLimit: { maxUsd: 600, maxTokens: 2_000_000 } },
   },
   work: [
-    { workId: "w-done-1", project: "vibesquad", lane: "vibesquad", state: "done", nextAction: "Project rail folder grouping", spend: { usd: 1.25, tokens: 12000 } },
+    ...Array.from({ length: 5 }, (_, i) => ({
+      workId: `w-done-${i + 1}`,
+      project: "vibesquad",
+      lane: "vibesquad",
+      state: "done",
+      kind: "feature",
+      nextAction: i === 0 ? "Project rail folder grouping" : `Finished feature ${i + 1}`,
+      dispatch: { attempts: [{ ts: new Date(NOW - (140 + i * 30) * 60_000).toISOString() }] },
+      retired: { outcome: "merged", ts: new Date(NOW - (120 + i * 30) * 60_000).toISOString() },
+      ...(i === 0 ? { spend: { usd: 1.25, tokens: 12000 } } : {}),
+    })),
     {
       workId: "w-active",
       project: "vibesquad",
       lane: "vibesquad",
       state: "active",
+      kind: "feature",
       nextAction: "Neon-noir sprites",
-      startedAt: new Date(NOW - 94 * 60_000).toISOString(),
+      dispatch: { attempts: [{ agentId: "demo-art-o", ts: new Date(NOW - 94 * 60_000).toISOString() }] },
       spend: { usd: 4.16, tokens: 45000 },
     },
   ],
@@ -70,7 +81,7 @@ function makeRoutes(state, writes) {
       }
       return route.fulfill({ json: { ok: true, revision: state.revision } });
     }],
-    ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, role: "owner", lanEnabled: false, exposedIps: [] } })],
+    ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, role: "owner", localAccess: "owner", lanEnabled: false, exposedIps: [] } })],
     ["**/__vibesquad/scheduler/**", async route => {
       const req = route.request();
       const path = new URL(req.url()).pathname.replace("/__vibesquad/scheduler", "");
@@ -144,14 +155,23 @@ test("Skin ON: one top bar across Timeline -> Decide -> Timeline, More actions &
     await assertOneBar("Timeline initial");
 
     // Dark theme pill check (keep dark pixels unchanged)
-    const darkPill = await page.locator(".fg-pill:not([data-tone='frozen'])").first().evaluate(el => {
+    const darkPillEl = page.locator(".fg-pill:not([data-tone='frozen'])").first();
+    await darkPillEl.waitFor({ timeout: 5000 });
+    const darkPill = await darkPillEl.evaluate(el => {
       const cs = getComputedStyle(el);
       return { fg: cs.color, bg: cs.backgroundColor };
-    }).catch(() => null);
-    if (darkPill) {
-      assert.equal(darkPill.fg, "rgb(7, 4, 15)", "dark theme .fg-pill text must remain --mock-ink");
-      assert.equal(darkPill.bg, "rgb(247, 240, 255)", "dark theme .fg-pill background must remain --text");
-    }
+    });
+    assert.equal(darkPill.fg, "rgb(7, 4, 15)", "dark theme .fg-pill text must remain --mock-ink");
+    assert.equal(darkPill.bg, "rgb(247, 240, 255)", "dark theme .fg-pill background must remain --text");
+
+    // Cockpit More menu exposes Project overview and project controller flip (restored from navigate menu)
+    await page.getByTestId("shell-v2-mock-more-trigger").click();
+    const cockpitMore = page.getByTestId("shell-v2-mock-more-menu");
+    await cockpitMore.waitFor();
+    assert.equal(await cockpitMore.getByTestId("shell-v2-mock-overview").isVisible(), true);
+    assert.equal(await cockpitMore.getByTestId("project-controller-flip-btn").isVisible(), true);
+    await page.keyboard.press("Escape");
+    await cockpitMore.waitFor({ state: "hidden" });
 
     // 2. Timeline -> Decide
     await page.getByTestId("shell-v2-decide-open").click();
@@ -230,28 +250,34 @@ test("Skin ON: one top bar across Timeline -> Decide -> Timeline, More actions &
     await page.locator('[data-testid="crunch-toggle"][aria-pressed="true"]').waitFor({ timeout: 5000 });
     assert.match(await crunchBtn.innerText(), /Crunch all lanes on/);
 
-    // 5. Mutual exclusion: More <-> Hold / Lift hold popover
+    // 5. Mutual exclusion: More <-> Hold popover & confirm dialogs
     // Open Hold popover while More is open -> More closes
     await page.getByTestId("shell-v2-hold-all").click();
-    await page.getByTestId("shell-v2-hold-confirm").waitFor();
+    await page.getByTestId("shell-v2-hold-menu").waitFor();
     assert.equal(await moreMenu.isVisible(), false, "Opening Hold popover must close More");
 
-    // Open More while Hold popover is open -> Hold popover closes
+    // Choose whole project -> Hold confirm opens; open More -> Hold confirm & menu close
+    await page.getByTestId("shell-v2-hold-all-choice").click();
+    await page.getByTestId("shell-v2-hold-confirm").waitFor();
     await page.getByTestId("shell-v2-mock-more-trigger").click();
     await moreMenu.waitFor();
     await page.getByTestId("shell-v2-hold-confirm").waitFor({ state: "detached", timeout: 2000 });
     assert.equal(await page.getByTestId("shell-v2-hold-confirm").count(), 0, "Opening More must close Hold popover");
+    assert.equal(await page.getByTestId("shell-v2-hold-menu").count(), 0, "Opening More must close Hold menu");
 
     // Keyboard open Hold while More is open -> More closes
     await page.getByTestId("shell-v2-hold-all").focus();
     await page.keyboard.press("Enter");
-    await page.getByTestId("shell-v2-hold-confirm").waitFor();
+    await page.getByTestId("shell-v2-hold-menu").waitFor();
     assert.equal(await moreMenu.isVisible(), false, "Keyboard-opening Hold must close More");
 
     // Confirm Hold, then test Lift hold mutual exclusion
+    await page.getByTestId("shell-v2-hold-all-choice").click();
+    await page.getByTestId("shell-v2-hold-confirm").waitFor();
     await page.getByTestId("shell-v2-hold-yes").click();
     await page.locator('[data-testid="shell-v2-hold-all"][aria-pressed="true"]').waitFor();
     await page.getByTestId("shell-v2-hold-all").click();
+    await page.getByTestId("shell-v2-hold-all-choice").click();
     await page.getByTestId("shell-v2-lift-confirm").waitFor();
     await page.getByTestId("shell-v2-mock-more-trigger").click();
     await moreMenu.waitFor();
@@ -259,6 +285,7 @@ test("Skin ON: one top bar across Timeline -> Decide -> Timeline, More actions &
     assert.equal(await page.getByTestId("shell-v2-lift-confirm").count(), 0, "Opening More must close Lift hold popover");
     // Lift hold so screenshots are unheld
     await page.getByTestId("shell-v2-hold-all").click();
+    await page.getByTestId("shell-v2-hold-all-choice").click();
     await page.getByTestId("shell-v2-lift-yes").click();
     await page.locator('[data-testid="shell-v2-hold-all"][aria-pressed="false"]').waitFor();
 
@@ -268,17 +295,18 @@ test("Skin ON: one top bar across Timeline -> Decide -> Timeline, More actions &
       document.documentElement.setAttribute("data-theme", "light");
     });
     await page.waitForTimeout(250);
-    const lightPill = await page.locator(".fg-pill:not([data-tone='frozen'])").first().evaluate(el => {
+    const lightPillEl = page.locator(".fg-pill:not([data-tone='frozen'])").first();
+    await lightPillEl.waitFor({ timeout: 5000 });
+    const lightPill = await lightPillEl.evaluate(el => {
       const cs = getComputedStyle(el);
       return { fg: cs.color, bg: cs.backgroundColor, text: el.textContent?.trim() };
-    }).catch(() => null);
-    if (lightPill) {
-      const fgRgb = parseRgb(lightPill.fg);
-      const bgRgb = parseRgb(lightPill.bg);
-      assert.ok(fgRgb && bgRgb, `could not parse pill colors: ${JSON.stringify(lightPill)}`);
-      const ratio = contrastRatio(fgRgb, bgRgb);
-      assert.ok(ratio >= 4.5, `light theme .fg-pill (${lightPill.text}) contrast must be >= 4.5:1, got ${ratio.toFixed(2)} (${lightPill.fg} on ${lightPill.bg})`);
-    }
+    });
+    assert.ok(lightPill.text, "light theme working pill must render non-empty text");
+    const fgRgb = parseRgb(lightPill.fg);
+    const bgRgb = parseRgb(lightPill.bg);
+    assert.ok(fgRgb && bgRgb, `could not parse pill colors: ${JSON.stringify(lightPill)}`);
+    const ratio = contrastRatio(fgRgb, bgRgb);
+    assert.ok(ratio >= 4.5, `light theme .fg-pill (${lightPill.text}) contrast must be >= 4.5:1, got ${ratio.toFixed(2)} (${lightPill.fg} on ${lightPill.bg})`);
     await page.screenshot({ path: join(shotsDir, "timeline-light-1920x1040.png"), animations: "disabled" });
 
     // 7. 1280x720 screenshots (Timeline light, Timeline dark after Decide, Decide, More)
