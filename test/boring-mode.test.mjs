@@ -180,8 +180,11 @@ writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.strin
     .code.replace(/from "react"/, 'from "./react-hooks.mjs"').replace('from "./shellV2Logic"', 'from "./shellV2Logic.mjs"').replace('from "./utilityIcons"', 'from "./utilityIcons.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
 stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export function CardResumeControl() { return null; } export const useShellMode = () => [globalThis.__shellMode, mode => { globalThis.__shellMode = mode; }]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`);
+stub("ShellV2StationStrip.mjs", `export const openShellStation = () => {};`);
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 stub("shellV2Logic.mjs", `
+export const SKIN_EVENT = "vs:skin-changed";
+export const readSkin = () => false;
 export const cockpitTrack = () => ({ slots: [] });
 export const SHELL_SELECT_CARD_EVENT = "vs:shell-select-card";
 export const slotStateLabel = () => undefined;
@@ -816,7 +819,7 @@ test("B6: dock parity, project stations, and removed Cards and Map modes", () =>
   assert.match(ade, /boring-global-search-btn[\s\S]*openOverlay\("search"\)/);
   assert.match(ade, /boring-shortcuts-btn[\s\S]*openOverlay\("shortcuts"\)/);
   assert.match(ade, /active pinDecisions \/>/);
-  assert.match(ade, /\{banners\}/);
+  assert.match(ade, /\{mockSingleBar \? bannerItems\.filter\(banner => banner !== exposure\) : banners\}/);
   assert.match(app, /banners=\{topBanners\}/);
   assert.match(app, /\{topBanners\}/);
   // B6b

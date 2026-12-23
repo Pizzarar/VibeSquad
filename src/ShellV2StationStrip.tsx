@@ -173,7 +173,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       setHiddenByDecide(true);
     } else if (!decisionView && prev) {
       setHiddenByDecide(false);
-      if (!cockpit && hiddenByDecide && (resolveTabKind(routeId) || selection)) setSelection(undefined);
+      if (!cockpit && hiddenByDecide && (resolveTabKind(routeId) || selection)) setSelection({ id: "__closed__", routeId });
     }
   }, [decisionView, routeId, selection, hiddenByDecide, cockpit, setHiddenByDecide, setSelection]);
   useLayoutEffect(() => {
@@ -438,8 +438,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
 
   const renderTab = (item: StationTab, index: number, group: StationTab[], ids: string[], inMore = false) => {
     const descriptor = item.id === "try" && tryOpensPanel ? tryStationDescriptor : stations.find(entry => entry.id === item.id);
-    const next = item.id !== "try" && item.id !== "direction" && !descriptor?.Body;
-    const mockNotReadyInMore = isMock && inMore && next;
+    const notReady = item.id !== "try" && item.id !== "direction" && !descriptor?.Body;
+    const next = isMock ? notReady : item.id !== "try" && item.id !== "direction" && !descriptor;
+    const mockNotReadyInMore = isMock && inMore && notReady;
     return <div key={item.id} className="shell-v2-station-tab" style={stationAccent(item.id)} data-station-id={item.id}
       data-not-ready={mockNotReadyInMore ? "true" : undefined}
       data-drop-target={dropTarget === item.id ? "true" : undefined}

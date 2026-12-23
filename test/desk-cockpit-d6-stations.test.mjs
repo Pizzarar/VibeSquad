@@ -88,10 +88,14 @@ test("station takeover keeps attention (no Promise track column), labels concept
     assert.match(text, /Looking at: Concept: coming later/);
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "detached" });
+    // df03b2ba3 made Try a panel-opening tab off-cockpit (tryOpensPanel = !cockpit || skinOn): Escape leaves no tab pressed
+    // and returns focus to the station tab that was open (Soundboard).
     const tryTab = strip.getByRole("button", { name: "Try", exact: true });
-    assert.equal(await tryTab.getAttribute("aria-pressed"), "true");
-    // Try must get focus and then HOLD it past focusOneChat's 1.5s window, so a late tick that steals it back is caught.
-    await tryTab.evaluate(node => new Promise(resolve => {
+    const soundTab = strip.getByRole("button", { name: "Soundboard", exact: true });
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "false");
+    assert.equal(await soundTab.getAttribute("aria-pressed"), "false");
+    // The restored tab must get focus and then HOLD it past focusOneChat's 1.5s window, so a late tick that steals it back is caught.
+    await soundTab.evaluate(node => new Promise(resolve => {
       const start = Date.now();
       let since = 0;
       const check = () => {
@@ -102,7 +106,7 @@ test("station takeover keeps attention (no Promise track column), labels concept
       };
       check();
     }));
-    assert.equal(await tryTab.evaluate(node => document.activeElement === node), true);
+    assert.equal(await soundTab.evaluate(node => document.activeElement === node), true);
 
     // Resize the strip itself to the narrowest desktop fallback. A real phone uses PhoneCockpit.
     await strip.evaluate(node => { node.style.width = "320px"; node.style.boxSizing = "border-box"; });

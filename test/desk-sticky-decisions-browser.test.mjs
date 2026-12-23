@@ -32,6 +32,7 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
   const independent = { ...log, id: "ny-independent", ask: "Independent log choice", sourceRef: undefined, askerId: undefined,
     lean: "Approve independent change", ts: Date.parse(timestamp(2)) };
   const openLogs = [log, independent];
+  const closedLogs = [];
   let localAccess = "owner";
   const sends = [];
   const deskAnswers = [];
@@ -55,13 +56,29 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
       `,
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: { teams, folders: [] } })],
-        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: closedLogs })],
         ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
         ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, lanEnabled: false, localAccess, allowedTeams: ["vibesquad", "other"] } })],
         ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
         [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
         ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: openLogs } })],
-        ["**/__vibesquad/decisions/answer", route => { deskAnswers.push(route.request().postDataJSON()); return route.fulfill({ json: { ok: true, results: [{ id: "ny-independent", choice: "lean", status: "delivered" }] } }); }],
+        ["**/__vibesquad/decisions/answer", route => {
+          const body = route.request().postDataJSON();
+          deskAnswers.push(body);
+          const results = (body.answers ?? []).map(a => {
+            const idx = openLogs.findIndex(item => item.id === a.id);
+            if (idx >= 0) {
+              const [removed] = openLogs.splice(idx, 1);
+              if (removed.id === "ny-duplicate") {
+                const entryIdx = entries.findIndex(e => e.item?.text?.includes("Older choice"));
+                if (entryIdx >= 0) entries.splice(entryIdx + 1, 0, row("Approved: Take the first path. Go ahead.", 0.5, "user_message"));
+              }
+              if (removed.sourceRef) closedLogs.push({ type: "needs-you", refs: [removed.sourceRef], ts: removed.ts });
+            }
+            return { id: a.id, choice: a.choice, status: "delivered" };
+          });
+          return route.fulfill({ json: { ok: true, results } });
+        }],
         ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
         [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({ json: { entries, hasOlder: false } })],
         ["**/__vibesquad/runner/agents/rn-overlord/input", route => {
@@ -149,8 +166,9 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     await panel.waitFor();
     await panel.getByText(independent.ask, { exact: true }).waitFor();
     assert.equal(await panel.locator(".boring-decision-squad-label > span").first().innerText(), "Project");
-    // The logged mirror of the chat decision is deduped on One Decide.
-    assert.equal(await panel.getByText(log.ask).count(), 0);
+    // H6 (fbc9b22a5): open logged decisions win over unanswered chat mirrors on One Decide.
+    assert.equal(await panel.getByText("Older choice").count(), 0);
+    assert.equal(await panel.getByText(log.ask).count(), 1);
     assert.deepEqual({
       tile: Number(await page.getByRole("button", { name: /^Project, 3 need you/ }).locator(".shell-v2-rail-badge").innerText()),
       badgeLayout,
@@ -205,40 +223,37 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     // Answering logged and chat asks happens on Decide (with retry, send-lock, and history in chat).
     await page.setViewportSize({ width: 1920, height: 1080 });
     await panel.getByTestId("boring-decision-lean-ny-independent").click();
+    await panel.getByTestId("boring-decision-lean-ny-duplicate").click();
     await panel.getByTestId("boring-decision-send-btn").click();
     await panel.getByTestId("boring-decision-send-now-btn").click();
     for (let i = 0; i < 100 && !deskAnswers.length; i++) await page.waitForTimeout(100);
-    assert.equal(deskAnswers.length, 1, "Decide sent the logged answer itself");
+    assert.equal(deskAnswers.length, 1, "Decide sent the logged answers itself");
+    assert.deepEqual(deskAnswers[0].answers.map(a => a.id).sort(), ["ny-duplicate", "ny-independent"]);
     assert.equal(await page.getByText("Answer in the right rail").count(), 0);
-
-    const older = panel.locator('[data-testid^="decide-chat-ask-"]').filter({ hasText: "Older choice" });
-    await older.waitFor();
-    const alt = older.getByRole("button", { name: /Hold the first path/ });
-    await alt.click();
-    await older.getByRole("alert").getByText(/Recipient offline/).waitFor();
-    await alt.evaluate(button => { button.click(); button.click(); });
-    await older.waitFor({ state: "detached" });
 
     const newer = panel.locator('[data-testid^="decide-chat-ask-"]').filter({ hasText: "Newer choice" });
     await newer.waitFor();
-    await newer.locator('[data-testid^="decide-chat-lean-"]').click();
+    const lean = newer.locator('[data-testid^="decide-chat-lean-"]');
+    await lean.click();
+    await newer.getByRole("alert").getByText(/Recipient offline/).waitFor();
+    const retryBtn = newer.locator('[data-testid^="decide-chat-retry-"]');
+    await retryBtn.waitFor();
+    await retryBtn.evaluate(button => { button.click(); button.click(); });
     await newer.waitFor({ state: "detached" });
 
     assert.deepEqual(sends, [
-      "Not the recommended fix. Do this instead: Hold the first path",
-      "Not the recommended fix. Do this instead: Hold the first path",
+      "Approved: Take the second path. Go ahead.",
       "Approved: Take the second path. Go ahead.",
     ]);
 
-    // Returning to the cockpit shows the answered chat asks in history.
+    // Returning to the cockpit shows the answered chat ask in history.
     await page.goto(cockpitUrl);
-    await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
     await timeline.getByTestId("decision-card-history").getByText("Newer choice").waitFor();
 
     const otherProject = { ...independent, id: "ny-other", squad: "other", ask: "Other project choice" };
-    openLogs.push(otherProject);
+    openLogs.push({ ...independent, id: "ny-vs-open", ask: "Open project choice" }, otherProject);
     await page.reload();
-    await timeline.getByTestId("decision-card-history").getByText("Older choice").waitFor();
+    await timeline.getByTestId("decision-card-history").getByText("Newer choice").waitFor();
     assert.equal(await stack.count(), 0);
     // Portfolio Decide count includes both projects' asks.
     await page.getByTestId("shell-v2-decide-open").waitFor();
