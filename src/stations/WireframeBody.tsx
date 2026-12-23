@@ -22,6 +22,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   const [activeScreenId, setActiveScreenId] = useState<string>(route.screenId);
   const [view, setView] = useState<WireframeView>(route.defaultView);
+  const [linkedOverrides, setLinkedOverrides] = useState<Record<string, string>>({});
   const tabRefs = useRef<Record<WireframeView, HTMLButtonElement | null>>({ mock: null, boxes: null, diff: null });
   const baseId = useId();
 
@@ -31,9 +32,15 @@ export default function WireframeBody(props: { project: string; screenId?: strin
   }, [props.project, route.screenId, route.artifactId, route.defaultView]);
 
   const activeArtifactId =
-    activeScreenId === route.screenId
+    linkedOverrides[activeScreenId] ??
+    (activeScreenId === route.screenId
       ? route.artifactId
-      : linkedArtifactForScreen(props.project, activeScreenId);
+      : linkedArtifactForScreen(props.project, activeScreenId));
+
+  const handleArtifactId = (id: string) => {
+    linkScreenMock(props.project, activeScreenId, id);
+    setLinkedOverrides((prev) => ({ ...prev, [activeScreenId]: id }));
+  };
 
   useEffect(() => {
     if (activeArtifactId) {
@@ -122,6 +129,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
           key={`${props.project}\u0000${activeScreenId}\u0000${activeArtifactId ?? ""}`}
           project={props.project}
           artifactId={activeArtifactId}
+          onArtifactId={handleArtifactId}
         />
       </div>
 

@@ -7,3 +7,21 @@
 .mock-artifact-riff { display: flex; flex-direction: row; gap: 8px; align-items: stretch; }
 .mock-artifact-riff textarea, .mock-artifact-riff input { flex: 1 1 auto; min-width: 0; }
 .mock-station { display: flex; flex-direction: column; height: 100%; min-height: 0; gap: 8px; }
+.mock-start-split { display: grid; grid-template-columns: minmax(0, 2fr) minmax(240px, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 820px) { .mock-start-split { grid-template-columns: 1fr; } }
+.mock-start-heading { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
+.mock-start-screens, .mock-start-paste { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.mock-start-paste textarea { min-height: 160px; width: 100%; box-sizing: border-box; }
+.mock-screen-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
+.mock-screen-card { display: flex; flex-direction: column; gap: 6px; padding: 8px; text-align: left; border: 1px solid var(--line); border-radius: 6px; background: var(--well); color: inherit; cursor: pointer; }
+.mock-screen-card:hover:not(:disabled) { border-color: var(--accent, #b07cf5); }
+.mock-screen-card:disabled { opacity: 0.6; cursor: default; }
+.mock-screen-thumb { width: 100%; aspect-ratio: 16 / 10; object-fit: cover; object-position: top left; border-radius: 4px; border: 1px solid var(--line); background: var(--bg); }
+.mock-screen-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mock-screen-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mock-screen-sub { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+.mock-screen-theme { padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line); }
+.mock-screens-empty { padding: 16px; border: 1px dashed var(--line); border-radius: 6px; color: var(--muted); font-size: 13px; }
+.mock-screens-empty p { margin: 0 0 6px; }
+.mock-screens-empty p:last-child { margin-bottom: 0; }
+.mock-screens-hint { font-size: 12px; }

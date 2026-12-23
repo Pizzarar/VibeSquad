@@ -4,7 +4,7 @@ import { focusOneChat } from "./prefillOverlordChat";
 import { armRiffChip, clearRiffChip, makeRiffChip, oneChatOnScreen, riffChipLabel } from "./mockRiffChip";
 import { oneChatFoldOn, type OneChatChip } from "./oneChatPrefill";
 import MockFrame from "./MockFrame";
-import { isOutsideVersion, previousVersion, resolveSelected, type MockVersion } from "./mockArtifactView";
+import { formatCapturedAt, isOutsideVersion, previousVersion, resolveSelected, type MockVersion, type UiPackScreen } from "./mockArtifactView";
 
 export type MockArtifactPaneProps = {
   versions: MockVersion[];
@@ -13,6 +13,10 @@ export type MockArtifactPaneProps = {
   error?: string | null;
   /** Seed the riff box (tests / restored drafts). */
   initialRiff?: string;
+  screens?: readonly UiPackScreen[];
+  screensLoading?: boolean;
+  screensError?: string | null;
+  onPickScreen?: (screenEntryId: string) => void;
   onCreate: (spec: string) => void;
   onRiff: (instruction: string) => void;
   onPin: (version: number) => void;
@@ -22,7 +26,7 @@ export type MockArtifactPaneProps = {
   onRunScripts?: (version: number) => void;
 };
 
-export default function MockArtifactPane({ versions, selectedVersion, busy = false, error, initialRiff = "", onCreate, onRiff, onPin, onSelect, scriptsAllowed = false, onRunScripts }: MockArtifactPaneProps) {
+export default function MockArtifactPane({ versions, selectedVersion, busy = false, error, initialRiff = "", screens = [], screensLoading = false, screensError = null, onPickScreen, onCreate, onRiff, onPin, onSelect, scriptsAllowed = false, onRunScripts }: MockArtifactPaneProps) {
   const [spec, setSpec] = useState("");
   const [riff, setRiff] = useState(initialRiff);
   const current = resolveSelected(versions, selectedVersion);
@@ -59,8 +63,48 @@ export default function MockArtifactPane({ versions, selectedVersion, busy = fal
   if (!current) {
     return (
       <div className="mock-artifact-pane" data-testid="mock-pane-empty">
-        <textarea data-testid="mock-spec-input" aria-label="Paste a spec" placeholder="Paste a spec to start" value={spec} onChange={e => setSpec(e.target.value)} />
-        <button type="button" data-testid="mock-create" disabled={busy || !spec.trim()} onClick={() => onCreate(spec)}>Start</button>
+        <div className="mock-start-split">
+          <section className="mock-start-screens" data-testid="mock-screen-picker" aria-label="Start from a real screen">
+            <h3 className="mock-start-heading">Start from a real screen</h3>
+            {screensLoading ? (
+              <div className="mock-screens-empty" data-testid="mock-screens-loading">Loading captured screens...</div>
+            ) : screensError ? (
+              <div className="mock-screens-empty" role="alert" data-testid="mock-screens-error">{screensError}</div>
+            ) : screens.length === 0 ? (
+              <div className="mock-screens-empty" data-testid="mock-screens-empty">
+                <p>No screens are captured yet.</p>
+                <p className="mock-screens-hint">Run <code>node scripts/capture-ui-pack.mjs</code> to capture the app&apos;s screens.</p>
+              </div>
+            ) : (
+              <div className="mock-screen-grid" data-testid="mock-screen-grid">
+                {screens.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className="mock-screen-card"
+                    data-testid={`mock-screen-${s.id}`}
+                    disabled={busy}
+                    onClick={() => onPickScreen?.(s.id)}
+                  >
+                    <img className="mock-screen-thumb" src={s.pngUrl} alt={`${s.name} (${s.theme})`} loading="lazy" />
+                    <div className="mock-screen-meta">
+                      <span className="mock-screen-name">{s.name}</span>
+                      <span className="mock-screen-sub">
+                        <span className="mock-screen-theme" data-theme-kind={s.theme}>{s.theme === "dark" ? "Dark" : "Light"}</span>
+                        <span className="mock-screen-time">{formatCapturedAt(s.capturedAt)}</span>
+                      </span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+          <section className="mock-start-paste" data-testid="mock-paste-section" aria-label="Paste a design">
+            <h3 className="mock-start-heading">Paste a design</h3>
+            <textarea data-testid="mock-spec-input" aria-label="Paste a spec" placeholder="Paste HTML or describe what to build" value={spec} onChange={e => setSpec(e.target.value)} />
+            <button type="button" data-testid="mock-create" disabled={busy || !spec.trim()} onClick={() => onCreate(spec)}>Start</button>
+          </section>
+        </div>
         {error ? <div role="alert" data-testid="mock-error">{error}</div> : null}
       </div>
     );
@@ -78,7 +122,13 @@ export default function MockArtifactPane({ versions, selectedVersion, busy = fal
       </div>
       {!scriptsAllowed ? (
         <div className="mock-artifact-inert" role="status" data-testid="mock-scripts-off">
-          <span>{outside ? `From outside v${current.version}: preview without scripts.` : `Model-written v${current.version}: preview without scripts.`}</span>
+          <span>
+            {outside
+              ? `From outside v${current.version}: preview without scripts.`
+              : current.createdBy === "snapshot"
+                ? `Snapshot v${current.version}: preview without scripts.`
+                : `Model-written v${current.version}: preview without scripts.`}
+          </span>
           {onRunScripts ? <button type="button" data-testid="mock-run-scripts" onClick={() => onRunScripts(current.version)}>Run it</button> : null}
         </div>
       ) : null}

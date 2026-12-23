@@ -2,17 +2,18 @@
 // @Dra M3b2: pasted HTML is stored as-is (fallback); any other text goes to a seat (spec -> v1, instruction -> next version).
 import { useCallback, useEffect, useState } from "react";
 import MockArtifactPane from "./MockArtifactPane";
-import { resolveSelected, type MockVersion } from "./mockArtifactView";
-import { addMockVersion, createMock, createMockFromSpec, getMock, listMockVersions, pinMock, riffMock } from "./mockApi";
+import { resolveSelected, type MockVersion, type UiPackScreen } from "./mockArtifactView";
+import { addMockVersion, createMock, createMockFromScreen, createMockFromSpec, getMock, listMockVersions, listUiPackScreens, pinMock, riffMock } from "./mockApi";
 import { approveRun, looksLikeHtml, mergeLoadedVersion, scriptsAllowed, startMockMountLoad } from "./mockStationLogic";
 import { pinMockAsSpec } from "./mockPin";
 
 export type MockStationProps = {
   project: string;
   artifactId?: string;
+  onArtifactId?: (artifactId: string) => void;
 };
 
-export default function MockStation({ project, artifactId: initialArtifactId }: MockStationProps) {
+export default function MockStation({ project, artifactId: initialArtifactId, onArtifactId }: MockStationProps) {
   const [artifactId, setArtifactId] = useState<string | null>(initialArtifactId ?? null);
   const [versions, setVersions] = useState<MockVersion[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
@@ -20,6 +21,9 @@ export default function MockStation({ project, artifactId: initialArtifactId }: 
   const [error, setError] = useState<string | null>(null);
   const [spec, setSpec] = useState<string>("");
   const [note, setNote] = useState<string | null>(null);
+  const [screens, setScreens] = useState<UiPackScreen[]>([]);
+  const [screensLoading, setScreensLoading] = useState(false);
+  const [screensError, setScreensError] = useState<string | null>(null);
   // @Dra seat fix H2: versions the owner chose to run ("Run it"). Seat versions render script-less until approved here.
   const [approved, setApproved] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -54,11 +58,30 @@ export default function MockStation({ project, artifactId: initialArtifactId }: 
     });
   }, [project, initialArtifactId]);
 
+  useEffect(() => {
+    if (initialArtifactId) return;
+    let cancelled = false;
+    setScreensLoading(true);
+    setScreensError(null);
+    listUiPackScreens(project)
+      .then((list) => { if (!cancelled) setScreens(list); })
+      .catch((e) => { if (!cancelled) setScreensError(e instanceof Error ? e.message : String(e)); })
+      .finally(() => { if (!cancelled) setScreensLoading(false); });
+    return () => { cancelled = true; };
+  }, [project, initialArtifactId]);
+
   const onCreate = (text: string) => run(async () => {
     const pasted = looksLikeHtml(text);
     const made = pasted ? await createMock(project, text) : await createMockFromSpec(project, text);
     setSpec(pasted ? "" : text);
     await load(made.artifactId, made.version);
+    onArtifactId?.(made.artifactId);
+  });
+  const onPickScreen = (screenEntryId: string) => run(async () => {
+    const made = await createMockFromScreen(project, screenEntryId);
+    setSpec("");
+    await load(made.artifactId, made.version);
+    onArtifactId?.(made.artifactId);
   });
   const onRiff = (text: string) => run(async () => {
     if (!artifactId) return;
@@ -91,6 +114,7 @@ export default function MockStation({ project, artifactId: initialArtifactId }: 
     <div className="mock-station" data-testid="mock-station" style={{ padding: 12 }}>
       <h2>Mock station <small>({project})</small></h2>
       <MockArtifactPane versions={versions} selectedVersion={selected} busy={busy} error={error}
+        screens={screens} screensLoading={screensLoading} screensError={screensError} onPickScreen={onPickScreen}
         onCreate={onCreate} onRiff={onRiff} onPin={onPin} onSelect={onSelect}
         scriptsAllowed={allowed} onRunScripts={onRunScripts} />
       {note ? <div role="status" data-testid="mock-note">{note}</div> : null}

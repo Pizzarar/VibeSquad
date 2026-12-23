@@ -3,10 +3,12 @@
 import {
   MAX_MOCK_BYTES, MockArtifactError, addMockVersion, createMock, getMock, listMockVersions, writeMockPin,
 } from "./mock-artifacts.mjs";
+import { listUiPackScreens, readUiPackScreenHtml, readUiPackScreenPng } from "./ui-pack.mjs";
 
 const STATUS = {
   MOCK_NOT_FOUND: 404, MOCK_TOO_LARGE: 413, INVALID_CONTENT: 400, BINARY_CONTENT: 400, INVALID_TITLE: 400,
   INVALID_PROJECT: 400, INVALID_MOCK_ID: 400, INVALID_VERSION: 400, NOT_HTML: 422, INVALID_SPEC: 422, SEAT_CANCELLED: 499,
+  SCREEN_NOT_FOUND: 404, INVALID_SCREEN_ID: 400, INVALID_MANIFEST: 422, INVALID_STORE_PATH: 400,
 };
 const ok = (body, status = 200) => ({ status, body });
 const err = (e) => {
@@ -292,4 +294,29 @@ export const riffHandler = (project, id, { instruction, spec, version } = {}, { 
     const cur = getMock(project, id, version ?? undefined, options);
     if (!cur) return err(new MockArtifactError("MOCK_NOT_FOUND", "Unknown mock artifact or version"));
     return runSeat(`${project}/${id}`, dispatch, project, id, { spec, currentHtml: cur.html, instruction }, options, timeoutMs);
+  });
+
+/** L1: list captured screens from the project's ui-pack manifest. */
+export const listScreensHandler = (project, options) =>
+  guard(async () => {
+    const screens = listUiPackScreens(project, options).map(s => ({
+      ...s,
+      pngUrl: `/__vibesquad/mock-artifacts/screens/${encodeURIComponent(s.id)}/png?project=${encodeURIComponent(project)}`,
+    }));
+    return ok({ screens });
+  });
+
+/** L1: serve a captured screen's PNG thumbnail from the project's ui-pack. */
+export const getScreenPngHandler = (project, id, options) =>
+  guard(async () => {
+    const { buffer } = readUiPackScreenPng(project, id, options);
+    return { status: 200, body: buffer, contentType: "image/png" };
+  });
+
+/** L1: create v1 of a mock from a captured screen's HTML. Server always sets createdBy "snapshot". */
+export const createFromScreenHandler = (project, { screenId } = {}, options) =>
+  guard(async () => {
+    const { entry, html } = readUiPackScreenHtml(project, screenId, options);
+    const created = await createMock(project, html, { title: entry.name, createdBy: "snapshot" }, options);
+    return ok({ ...created, screenId: entry.screenId }, 201);
   });
