@@ -21,6 +21,13 @@ export function openShellStation(stationId: string) {
   window.dispatchEvent(new CustomEvent(SHELL_OPEN_STATION_EVENT, { detail: { stationId } }));
 }
 
+export function initialStationSelection(): { id: string; routeId: string | null } | undefined {
+  if (typeof location === "undefined") return undefined;
+  if (new URLSearchParams(location.search).get("view") !== "home") return undefined;
+  const active = readActiveTab();
+  return active && resolveTabKind(active) ? { id: "__closed__", routeId: active } : undefined;
+}
+
 const subscribeSkin = (notify: () => void) => {
   window.addEventListener(SKIN_EVENT, notify);
   window.addEventListener("storage", notify);
@@ -159,7 +166,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const route = resolveTabKind(routeId);
   const decisionView = useBoringDecisionView();
   const internalHidden = useState(decisionView);
-  const internalSelection = useState<{ id: string; routeId: string | null } | undefined>();
+  const internalSelection = useState<{ id: string; routeId: string | null } | undefined>(initialStationSelection);
   const selection = selectionState ? selectionState[0] : internalSelection[0];
   const setSelection = selectionState ? selectionState[1] : internalSelection[1];
   const hiddenByDecide = hiddenByDecideState ? (hiddenByDecideState[0] ?? decisionView) : internalHidden[0];

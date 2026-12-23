@@ -148,3 +148,38 @@ test("final-mock browser Back after going Home from Timeline returns to Timeline
     assert.equal(await page.getByTestId("boring-home-view").first().isVisible().catch(() => false), false, "Home hidden after Back to Timeline");
   });
 });
+
+test("fresh load of ?view=home ignores saved station:timeline in vs.panes.v1 while non-home load restores it", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const savedPanes = JSON.stringify({
+      leftTabs: ["station:timeline"],
+      rightTabs: [],
+      leftActiveId: "station:timeline",
+      rightActiveId: null,
+      split: false,
+      activePane: "left",
+    });
+    const { page } = await openPage({
+      routeHandlers: makeRoutes(),
+      url: baseUrl + "/?demo=1&riff=1&view=home",
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: `${SKIN_INIT} localStorage.setItem("vs.panes.v1", ${JSON.stringify(savedPanes)});`,
+      defaultTimeout: 10_000,
+    });
+
+    await assertHomeVisibleNoStation(page, "fresh load ?view=home with saved station:timeline");
+
+    // Reloading on ?view=home after using Timeline keeps Home visible.
+    await page.locator("#station-tab-timeline").click();
+    await page.getByTestId("shell-v2-station-panel").waitFor({ state: "visible" });
+    await page.getByTestId("shell-v2-wordmark").click();
+    await assertHomeVisibleNoStation(page, "after returning Home from Timeline before reload");
+    await page.reload();
+    await assertHomeVisibleNoStation(page, "reload on ?view=home after using Timeline");
+
+    // Fresh load without view=home still restores saved station:timeline.
+    await page.goto(baseUrl + "/?demo=1&riff=1");
+    await page.getByTestId("shell-v2-station-panel").waitFor({ state: "visible", timeout: 5_000 });
+    assert.equal(await page.getByTestId("boring-home-view").first().isVisible().catch(() => false), false, "non-home fresh load restores saved station:timeline");
+  });
+});

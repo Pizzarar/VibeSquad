@@ -7,7 +7,7 @@ import type { NeedsYouRow } from "./BoringInbox";
 // transport header beside the workspace (the Promise track column was removed 12-22; its list is Timeline's Coming).
 // Flipping it reads and writes one localStorage key.
 import { Children, cloneElement, isValidElement, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
-import { openShellStation, ShellV2StationStrip, type MockBarChrome } from "./ShellV2StationStrip";
+import { initialStationSelection, openShellStation, ShellV2StationStrip, type MockBarChrome } from "./ShellV2StationStrip";
 import { MockWindowFrame } from "./ShellV2StationFrame";
 import { activeTabId, getPanes, openAgent, resolveTabKind, subscribePanes } from "./panes";
 import { FeatureDetailView } from "./FeatureDetailView";
@@ -771,7 +771,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [projOpen]);
-  const stationSelectionState = useState<{ id: string; routeId: string | null } | undefined>();
+  const stationSelectionState = useState<{ id: string; routeId: string | null } | undefined>(initialStationSelection);
   const stationHiddenState = useState<boolean | undefined>(undefined);
   const activeRouteId = useSyncExternalStore(subscribePanes, readActivePaneTab, () => null);
   const activeRoute = resolveTabKind(activeRouteId);
