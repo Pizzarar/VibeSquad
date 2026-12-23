@@ -356,6 +356,12 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       const lightFails = await checkTextContrast(page, '.usage-mock-toolbar *, .usage-mock-banner *, .usage-mock-grid h2, .usage-mock-limit-head *, .usage-mock-limit-sub, .usage-mock-cost-label, .usage-mock-cost-value, .usage-mock-sec-total');
       assert.deepEqual(lightFails, [], `Light contrast failures: ${JSON.stringify(lightFails)}`);
       await page.screenshot({ path: join(shotsDir, "usage-light-1920x1040.png"), animations: "disabled" });
+      await page.getByTestId("usage-mock-set-cap").click();
+      await page.getByTestId("usage-mock-cap-input").fill("1");
+      await page.getByTestId("usage-mock-cap-review-btn").click();
+      await page.getByTestId("usage-mock-cap-confirm").waitFor();
+      const lightCapFails = await checkTextContrast(page, ".usage-mock-cap *");
+      assert.deepEqual(lightCapFails, [], `Light cap contrast failures: ${JSON.stringify(lightCapFails)}`);
     }
 
     // --- 3. Skin OFF regression ---
@@ -538,9 +544,11 @@ test("Set a cap: explicit confirm, other limits kept, failures shown, removal; T
     assert.equal(await text("feature-costs-total"), "$4.85");
     await page.screenshot({ path: join(shotsDir, "usage-week-1920x1040.png"), animations: "disabled" });
 
-    // 320px: nothing on the page is wider than its window
+    // 320px: the phone shell's Usage view, cap panel open; nothing is wider than its window
     await page.setViewportSize({ width: 320, height: 800 });
-    await page.waitForTimeout(200);
+    await page.goto(`${baseUrl}/?demo=1&riff=1&team=vibesquad&usage=1`, { waitUntil: "domcontentloaded" });
+    await id("set-cap").click();
+    await id("cap-input").waitFor();
     await page.screenshot({ path: join(shotsDir, "usage-320.png"), animations: "disabled" });
     const wide = await page.locator('[data-view="usage-mock"]').evaluate(el => {
       const right = el.getBoundingClientRect().right + 1;

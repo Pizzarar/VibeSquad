@@ -532,7 +532,8 @@ function CapPanel({ projectId, projectName, onClose }: { projectId: string; proj
       aria-labelledby={titleId}
       aria-busy={busy || (!reading && !error)}
       data-testid="usage-mock-cap"
-      onKeyDown={(e) => { if (e.key === "Escape" && !busy) { e.stopPropagation(); onClose(); } }}
+      data-owns-escape=""
+      onKeyDown={(e) => { if (e.key === "Escape" && !busy) { e.preventDefault(); e.stopPropagation(); onClose(); } }}
     >
       <div className="usage-mock-cap-head">
         <h2 id={titleId} className="mock-px usage-mock-sec-title">Spending cap for {projectName}</h2>
