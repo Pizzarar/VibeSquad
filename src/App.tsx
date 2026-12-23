@@ -2275,6 +2275,7 @@ export function App() {
         views={sidebarViews}
         folders={getFolders()}
         teamsLoaded={teamsSettledNow()}
+        rosterLoaded={rosterLoaded}
         view={view}
         onSquad={onTeam}
         ownerCanFlip={ownerConfirmed && deviceRole === "owner" && !localReadOnly}

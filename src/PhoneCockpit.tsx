@@ -63,6 +63,8 @@ type Props = {
   folders?: FolderDef[];
   /** False while the initial /api/teams registry load has not settled yet. */
   teamsLoaded?: boolean;
+  /** False while the initial runner roster snapshot has not arrived yet. */
+  rosterLoaded?: boolean;
   view: TeamView | undefined;
   onSquad: (id: string) => void;
   ownerCanFlip?: boolean;
@@ -222,7 +224,7 @@ function useHostStatus(open: boolean): HostStatus | null {
 
 const NO_FOLDERS: FolderDef[] = [];
 
-export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, view, onSquad, ownerCanFlip, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
+export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, rosterLoaded = true, view, onSquad, ownerCanFlip, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   useDecisionRefresh();
   const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
@@ -335,6 +337,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
 
   const requestedTeamKnown = !workerTeamParam || views.some((v) => v.team.id.toLowerCase() === workerTeamParam.toLowerCase());
   const waitingForTeams = Boolean(shellV2 && workerAgentId && workerTeamParam && !requestedTeamKnown && !teamsLoaded);
+  const waitingForRoster = Boolean(shellV2 && workerAgentId && requestedTeamKnown && !rosterLoaded && runnerConn !== "down");
 
   // Resolve the opened worker (from Waiting in chat or ?agent= deep link) across all loaded squads.
   const workerMatch = useMemo(() => {
@@ -546,7 +549,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     const m = workerMatch?.member;
     body = m ? (
       <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={closeWorker} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
-    ) : waitingForTeams ? (
+    ) : waitingForTeams || waitingForRoster ? (
       <Empty what="Loading…" action="" />
     ) : (
       <Empty what="That worker isn't running anymore." action="" />
