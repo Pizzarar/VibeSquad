@@ -24,15 +24,13 @@ const UPSTREAM_MAINLINES = ["refs/remotes/origin/HEAD", "refs/remotes/origin/mas
 const MAINLINES = [...UPSTREAM_MAINLINES, "refs/heads/master", "refs/heads/main"];
 
 const GIT_TIMEOUT_MS = 5000;
-const GIT_RETRY_TIMEOUT_MS = 15_000;
 
 /**
- * Run git off-loop, retrying once with a longer budget on timeout / worker failure (code === null).
+ * Run git off-loop with a single 5s budget (no module-wide retry).
  * Returns { ok, out, code } (`code` is null on timeout / spawn error / wedged worker, numeric on normal git exit).
  */
 export async function defaultGitResult(cwd, args) {
-  let r = await gitExecOffLoop(cwd, args, GIT_TIMEOUT_MS).catch(() => null);
-  if (r?.code === null) r = await gitExecOffLoop(cwd, args, GIT_RETRY_TIMEOUT_MS).catch(() => null);
+  const r = await gitExecOffLoop(cwd, args, GIT_TIMEOUT_MS).catch(() => null);
   return { ok: Boolean(r?.ok), out: r?.ok ? String(r.out ?? "") : null, code: r ? r.code : null };
 }
 

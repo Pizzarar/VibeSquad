@@ -216,7 +216,7 @@ test("Tier A promise scope reports scope='promise' instead of 'branch'", async (
   assert.equal(got.source, "branch");
 });
 
-test("defaultGitResult distinguishes exit code 0 from non-zero exit", withTempRepo(async ({ repo }) => {
+test("defaultGitResult distinguishes exit code 0 from non-zero exit and uses a single 5s call (no module-wide retry)", withTempRepo(async ({ repo }) => {
   const ok = await defaultGitResult(repo, ["rev-parse", "--verify", "HEAD"]);
   assert.equal(ok.ok, true);
   assert.equal(ok.code, 0);
@@ -226,6 +226,13 @@ test("defaultGitResult distinguishes exit code 0 from non-zero exit", withTempRe
   assert.equal(miss.ok, false);
   assert.equal(miss.out, null);
   assert.equal(typeof miss.code, "number");
+
+  // Confirm no 15s retry remains in defaultGitResult.
+  const src = readFileSync(new URL("../server/review-writer-evidence.mjs", import.meta.url), "utf8");
+  const fnMatch = src.match(/export async function defaultGitResult\([\s\S]*?\n\}/);
+  assert.ok(fnMatch, "defaultGitResult function not found");
+  assert.equal((fnMatch[0].match(/gitExecOffLoop\(/g) ?? []).length, 1, "defaultGitResult must call gitExecOffLoop exactly once");
+  assert.doesNotMatch(src, /GIT_RETRY_TIMEOUT_MS/);
 }));
 
 test("agent-duties hook logs review-writer-scope: range-failed instead of silently logging branch", withTempRepo(async ({ vsHome, runnerHome, repo }) => {
