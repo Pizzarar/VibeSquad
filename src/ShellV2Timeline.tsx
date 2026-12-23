@@ -11,7 +11,7 @@ import { FeatureTimelineView } from "./FeatureTimelineView";
 import { FeatureGantt, type TimelineDecideTarget } from "./FeatureGantt";
 import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
 import { workWaitsOnOwner } from "./timelineBoardLogic";
-import { buildFeatureTimelineTiming } from "./featureTimelineTiming";
+import { buildFeatureTimelineTiming, ideaInProject } from "./featureTimelineTiming";
 import { useInboxCards } from "./IdeaInbox";
 import { openDecideAt } from "./decideLink";
 import { useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
@@ -737,7 +737,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
     [scheduler.status, project, pending.rows, view]);
   const features = useMemo(() => buildFeatureTimeline({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], now }),
     [scheduler.status, project, pending.rows, view, now]);
-  const unplacedIdeas = useMemo(() => inboxCards.filter(c => c.status === "parked" && !c.parkedAt).length, [inboxCards]);
+  const unplacedIdeas = useMemo(() => inboxCards.filter(c => c.status === "parked" && !c.parkedAt && ideaInProject(c, project)).length, [inboxCards, project]);
   const timing = useMemo(() => finalMock ? buildFeatureTimelineTiming({
     status: scheduler.status,
     projectId: project,
@@ -985,6 +985,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
       <FeatureGantt
         timing={timing}
         projectName={view?.team.name ?? ""}
+        projectId={project}
         live={gate.known}
         loading={scheduler.loading && !scheduler.status}
         now={now}

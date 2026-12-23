@@ -173,6 +173,16 @@ export type TimelineGap = {
   refId?: string;
 };
 
+/** Whether an inbox idea belongs to this project; an idea with no project recorded counts. */
+export const ideaInProject = (card: { teamId?: string | null }, projectId?: string): boolean =>
+  !projectId || !card.teamId || sameStr(card.teamId, projectId);
+
+/** The gaps the page has room for: stopped features first, so unlinked preview reports never push them out. */
+export function gapsToShow(gaps: readonly TimelineGap[], max = 3): TimelineGap[] {
+  const stopped = (g: TimelineGap) => g.kind === "errored-no-retry";
+  return [...gaps.filter(stopped), ...gaps.filter(g => !stopped(g))].slice(0, max);
+}
+
 export type TimelineHitLike = {
   id: string;
   title: string;
@@ -204,6 +214,8 @@ export type FeatureTimelineTiming = {
   gaps: TimelineGap[];
   /** Owner-readable finished rows for timeline display (never raw ids or lane names). */
   finishedRows: FeatureFinishedRow[];
+  /** Features landed today that only the history feed knows, one row per feature (never one already in finishedRows or still on the page). */
+  landedTodayRows: FeatureFinishedRow[];
   /** Midnight ET boundary (epoch ms) used for finishedToday. */
   todayStartEtMs: number;
 };
@@ -1183,6 +1195,46 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     });
   }
 
+  // Today's landings known only from history: one row per feature, so the features behind "finished today" can be seen.
+  // Landings of the same unit or the same feature name join (the newest name wins). A feature still on the page, or already in the
+  // finished list, does not get a second row.
+  const titleKey = (name: string) => low(name).replace(/\b(?:the|an?)\b/g, " ").replace(/[^a-z0-9]+/g, " ").trim();
+  const team = input.views.find(v => sameStr(v.team.id, input.projectId))?.team;
+  const taken = new Set([input.projectId, clean(team?.name), ...[...timeline.shown, ...timeline.quiet, ...finishedRows].map(x => x.name)].map(titleKey));
+  const landedToday = completions.filter(c => c.source === "history" && c.name && c.endedAt !== null && c.endedAt >= todayStartEtMs && c.endedAt <= now)
+    .sort((a, b) => b.endedAt! - a.endedAt!);
+  const landedTodayRows: FeatureFinishedRow[] = [];
+  const landedFeatures: { names: Set<string>; units: Set<string>; recs: CompletionRec[] }[] = [];
+  for (const c of landedToday) {
+    const hits = landedFeatures.filter(g => g.names.has(titleKey(c.name)) || [...c.rawUnitIds, ...c.workIds].some(id => g.units.has(id)));
+    const group = hits[0] ?? { names: new Set<string>(), units: new Set<string>(), recs: [] };
+    if (!hits.length) landedFeatures.push(group);
+    for (const other of hits.slice(1)) {
+      other.names.forEach(n => group.names.add(n)); other.units.forEach(u => group.units.add(u)); group.recs.push(...other.recs);
+      landedFeatures.splice(landedFeatures.indexOf(other), 1);
+    }
+    group.names.add(titleKey(c.name));
+    for (const id of [...c.rawUnitIds, ...c.workIds]) group.units.add(id);
+    group.recs.push(c);
+  }
+  for (const g of landedFeatures) {
+    if ([...g.names].some(n => taken.has(n))) continue;
+    const newest = g.recs.reduce((a, b) => (b.endedAt! > a.endedAt! ? b : a));
+    const starts = g.recs.map(c => c.startedAt).filter((v): v is number => v !== null);
+    const signs = g.recs.map(c => c.lastSignAt).filter((v): v is number => v !== null);
+    const promiseRevs = new Map<string, Set<number | null>>();
+    for (const c of g.recs) mergePromiseRevs(promiseRevs, c.promiseRevs);
+    landedTodayRows.push({ key: newest.key, name: newest.name, endedAt: newest.endedAt, liveWord: newest.liveWord });
+    rawRows.push({
+      key: newest.key, name: newest.name, state: "done", stopped: false, kind: newest.kind,
+      startedAt: starts.length ? Math.min(...starts) : null,
+      endedAt: newest.endedAt,
+      lastSignAt: signs.length ? Math.max(...signs) : null,
+      allCurrentWorkersStalled: false, rawDeps: [], work: undefined, works: [], promises: [],
+      shas: new Set(g.recs.flatMap(c => [...c.shas])), promiseRevs,
+    });
+  }
+
   // Register aliases in priority order: live non-stopped -> planned -> done -> stopped last.
   const aliasOrder = (r: RawRow) => {
     if (r.stopped) return 3;
@@ -1699,6 +1751,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     samplesByKind,
     gaps,
     finishedRows: syncedFinishedRows,
+    landedTodayRows,
     todayStartEtMs,
   };
 }
