@@ -38,12 +38,13 @@ function repoWithWorktree(branch) {
 
 let seq = 0;
 /** A parked worker whose last activity was 10h ago (idleFinishedWorker: its tree no longer holds the sweep). */
-function parkedWorker(t, cwd) {
+function parkedWorker(t, cwd, { session = false } = {}) {
   const id = `rn-3484b${String(++seq).padStart(7, "0")}`;
   const ts = Date.now() - 10 * H;
   const events = [
     { type: "created", provider: "claude", model: null, cwd, meta: { labels: { role: "worker", team: "vibesquad", lane: "bug-chaser" } } },
     { type: "status", status: "running" },
+    ...(session ? [{ type: "session", sessionId: "sess-1" }] : []), // a session event: lost after a stuck resume, still resumable
     { type: "status", status: "idle" },
     { type: "parked", sessionId: "sess-1", systemPrompt: null },
     { type: "status", status: "parked" },
@@ -54,13 +55,13 @@ function parkedWorker(t, cwd) {
   return id;
 }
 
-function mkRunner(t) {
+function mkRunner(t, { hang = false } = {}) {
   const starts = [];
   const adapter = {
     canPark: true,
     start(o) {
       starts.push({ cwd: o.cwd, existed: existsSync(o.cwd) });
-      return { send() {}, cancel() {}, kill() {} };
+      return { send() {}, cancel() {}, kill() {}, ...(hang ? { ready: new Promise(() => {}) } : {}) }; // hang: the resume handshake never ends
     },
   };
   const runner = new Runner({ dir: agentsDir, worktreeRunLockDir: agentsDir, adapters: { claude: adapter }, parkGraceMs: 60_000 });
@@ -170,4 +171,53 @@ test("backend: a wake refused 409 WORKTREE_CLEANUP_BUSY is retried (input and re
   answers = [Object.assign(new Error("agent cannot be resumed"), { status: 409 })];
   assert.equal(await backend.refreshAgent("rn-aaaaaaaaaaaa"), closed.agent, "a not-resumable 409 is not retried");
   assert.equal(calls.length, 1);
+});
+
+// idea-3525 (Bug176 L1): unwedge's retry resumes through the same lock: a sweep mid-removal (409) or a swept tree (410)
+// closes the stuck resume as lost with the reason, nothing spawned, never a throw out of unwedge.
+async function wedged(t, branch) {
+  const { repo, wt } = repoWithWorktree(branch);
+  const { runner, starts } = mkRunner(t, { hang: true });
+  const id = parkedWorker(t, wt, { session: true });
+  assert.equal(await runner.resume(id), true);
+  await new Promise((r) => setImmediate(r));
+  const e = runner.live.get(id);
+  assert.equal(e?.status, "starting", "fixture: the resume is stuck starting");
+  return { repo, wt, runner, starts, id };
+}
+
+test("unwedge retry mid-removal: refused 409 busy, closed lost with the reason, nothing respawned", async (t) => {
+  const { repo, wt, runner, starts, id } = await wedged(t, "u-race-unwedge409");
+  let res = null;
+  const git = (args, cwd) => {
+    if (args.includes("worktree") && args.includes("remove")) res = runner._unwedge(id, true, "stuck"); // unwedge() = budget check + this
+    return realGit(args, cwd);
+  };
+  assert.deepEqual(removeSweptWorktree(repo, wt, { git, livePick: () => [] }), { removed: true });
+  assert.equal(res?.action, "failed");
+  assert.equal(starts.length, 1, "only the original stuck resume started");
+  assert.equal(runner.status(id).status, "lost");
+  const err = runner.timeline(id).filter((e) => e.type === "error").at(-1);
+  assert.equal(err.message, `resume did not finish starting: stuck; ${WORKTREE_CLEANUP_BUSY}`);
+});
+
+test("unwedge retry on a swept tree: 410, closed lost with the reason, nothing respawned", async (t) => {
+  const { repo, wt, runner, starts, id } = await wedged(t, "u-race-unwedge410");
+  assert.deepEqual(removeSweptWorktree(repo, wt, { git: realGit, livePick: () => [] }), { removed: true });
+  const res = await runner.unwedge(id, { retry: true, reason: "stuck" });
+  assert.equal(res.action, "failed");
+  assert.equal(starts.length, 1);
+  assert.equal(runner.status(id).status, "lost");
+  assert.ok(runner.timeline(id).some((e) => e.type === "error" && e.message === `resume did not finish starting: stuck; worktree removed: ${wt}`));
+});
+
+test("backend: refreshAgent whose busy retry runs out throws 503 WORKTREE_CLEANUP_BUSY, never the closed agent", async () => {
+  const { RunnerBackend } = await import("../server/backend/runner-backend.mjs");
+  let resumes = 0;
+  const client = { async request(method, p) { if (p.endsWith("/resume")) { resumes++; throw Object.assign(new Error(WORKTREE_CLEANUP_BUSY), { status: 409 }); } return {}; } };
+  const backend = new RunnerBackend({ client, buildPrefix: async () => "" });
+  backend.busyRetryMs = 300;
+  backend.fetchAgent = async () => ({ agent: { id: "rn-aaaaaaaaaaaa", status: "closed", archivedAt: null } });
+  await assert.rejects(() => backend.refreshAgent("rn-aaaaaaaaaaaa"), (err) => err.status === 503 && err.code === "WORKTREE_CLEANUP_BUSY" && err.message === WORKTREE_CLEANUP_BUSY);
+  assert.ok(resumes >= 2, `retried before giving up (${resumes})`);
 });

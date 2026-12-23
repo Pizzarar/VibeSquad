@@ -254,3 +254,29 @@ test('Spin Up on a closed Buddy whose reopen answers 409 (not resumable) replace
   assert.equal(d.created, 1);
   assert.notEqual(r.newAgentId, 'rn-1');
 }));
+
+// idea-3525 (Bug176 M1): the worktree sweep still holding the run lock after the backend's retry is retryable, never
+// "not resumable": the Buddy is not replaced, either as the 503 refreshAgent throws or as a 409 busy passed through.
+for (const [label, mkErr] of [
+  ['the backend\'s exhausted retry (503 WORKTREE_CLEANUP_BUSY)', async () => {
+    const client = { async request(method, p) { if (p.endsWith('/resume')) throw new RunnerHttpError(409, 'worktree cleanup is in progress; retry shortly'); return {}; } };
+    const b = new RunnerBackend({ client, buildPrefix: async () => '' });
+    b.busyRetryMs = 50;
+    b.fetchAgent = async () => ({ agent: { ...bs('closed'), archivedAt: null } });
+    return b.refreshAgent('rn-1').then(() => null, (e) => e);
+  }],
+  ['a 409 WORKTREE_CLEANUP_BUSY passed through', async () => new RunnerHttpError(409, 'worktree cleanup is in progress; retry shortly')],
+]) {
+  test(`Spin Up on a closed Buddy whose reopen meets the worktree sweep (${label}) errors and does NOT replace it`, () => withHome(async (dir) => {
+    resetBrainstormRestartState();
+    const refreshError = await mkErr();
+    assert.ok(refreshError, 'fixture: refreshAgent threw');
+    const d = daemon({ refreshError });
+    const r = await performBrainstormRestart({ reason: 'start-brainstorm', teamId: 'sq', laneId: 'ade', agentClient: d }, dir);
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, 'reopen-failed');
+    assert.match(r.error, /worktree cleanup is in progress/);
+    assert.equal(d.created, 0, 'no replacement spawned');
+    assert.equal(d.agents.get('rn-1').archivedAt, undefined, 'old Buddy not retired');
+  }));
+}

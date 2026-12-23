@@ -16,6 +16,7 @@ import { Runner, bgWakeText, bgForcedText } from '../runner/runner.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { createAcpAdapter } from '../runner/adapters/acp.mjs';
 import { reduceTurn } from '../server/backend/runner-backend.mjs';
+import { acquireWorktreeRunLock } from '../runner/lock.mjs';
 
 const dirs = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -160,7 +161,7 @@ function fakeHarness(opts) {
     start({ id, emit }) { const pid = nextPid++; ems.set(id, emit); return { pid, send(text) { sends.push({ id, text }); emit('status', { status: 'running' }); }, cancel() {}, kill() { kills.push(id); } }; },
   };
   const runner = runnerWith({ fake: adapter }, async (pid) => work.get(pid) ?? [], opts);
-  const create = () => { const id = runner.create({ provider: 'fake', cwd: os.tmpdir(), prompt: 'go' }); ems.get(id)('session', { sessionId: `s-${id}` }); return id; };
+  const create = (cwd = os.tmpdir()) => { const id = runner.create({ provider: 'fake', cwd, prompt: 'go' }); ems.get(id)('session', { sessionId: `s-${id}` }); return id; };
   const endTurn = (id) => { const em = ems.get(id); em('turn_done', {}); em('status', { status: 'idle' }); };
   const pidOf = (id) => runner.live.get(id)?.handle.pid;
   return { runner, ems, sends, kills, work, create, endTurn, pidOf };
@@ -221,4 +222,65 @@ test('drain: a pre-drain hold still wakes when its work exits, and the woken tur
     assert.equal(types(h.runner, id).filter((t) => t === 'park-held').length, 1);
     assert.equal(h.runner.status(id).status, 'parked');
   } finally { h.runner.shutdown(); }
+});
+
+// idea-3525 (Bug176 M2): the forced park's stopped-work notice is a wake; the worktree sweep may hold the run lock right then.
+// Grab the lock (or remove the tree) the moment the park is logged, i.e. before the setImmediate wake runs.
+function onParkForced(runner, fn) {
+  const append = runner.store.append.bind(runner.store);
+  runner.store.append = (id, type, data) => { const r = append(id, type, data); if (type === 'park-forced') fn(id); return r; };
+}
+const errors = (runner, id) => runner.timeline(id).filter((e) => e.type === 'error');
+
+test('forced park wake refused 409 WORKTREE_CLEANUP_BUSY is retried until the sweep lets go; the notice is delivered once', async () => {
+  const h = fakeHarness({ parkHoldMaxMs: 60 });
+  try {
+    let release = null;
+    onParkForced(h.runner, () => { release = acquireWorktreeRunLock(h.runner.worktreeRunLockDir); assert.ok(release, 'test took the lock'); setTimeout(() => release(), 120); });
+    const id = h.create();
+    h.work.set(h.pidOf(id), SHELL);
+    h.endTurn(id);
+    await until(() => release !== null);
+    await tick(60);
+    assert.equal(h.sends.length, 1, 'no wake while the sweep holds the lock');
+    await until(() => h.sends.length === 2);
+    const forced = h.runner.timeline(id).find((e) => e.type === 'park-forced');
+    assert.equal(h.sends[1].text, bgForcedText(SHELL, forced.heldMs, 'max'));
+    assert.deepEqual(errors(h.runner, id), [], 'a busy lock that clears logs no error');
+    assert.equal(types(h.runner, id).filter((t) => t === 'bg-wake').length, 1, 'bg-wake logged once across retries');
+    await tick(300);
+    assert.equal(h.sends.length, 2, 'told once');
+  } finally { h.runner.shutdown(); }
+});
+
+test('forced park wake: a lock still busy past bgWakeRetryMs logs a dropped 409; a swept tree logs a dropped 410', async () => {
+  const h = fakeHarness({ parkHoldMaxMs: 60, bgWakeRetryMs: 120 });
+  let release = null;
+  try {
+    onParkForced(h.runner, () => { release ??= acquireWorktreeRunLock(h.runner.worktreeRunLockDir); });
+    const id = h.create();
+    h.work.set(h.pidOf(id), SHELL);
+    h.endTurn(id);
+    await until(() => errors(h.runner, id).length > 0);
+    const [err] = errors(h.runner, id);
+    assert.equal(err.status, 409);
+    assert.equal(err.dropped, true);
+    assert.match(err.message, /^bg-wake: not delivered: worktree cleanup is in progress/);
+    assert.equal(h.sends.length, 1, 'nothing delivered');
+  } finally { release?.(); h.runner.shutdown(); }
+
+  const h2 = fakeHarness({ parkHoldMaxMs: 60 });
+  try {
+    const cwd = tmp();
+    onParkForced(h2.runner, () => rmSync(cwd, { recursive: true, force: true }));
+    const id = h2.create(cwd);
+    h2.work.set(h2.pidOf(id), SHELL);
+    h2.endTurn(id);
+    await until(() => errors(h2.runner, id).some((e) => e.message.startsWith('bg-wake:')));
+    const err = errors(h2.runner, id).find((e) => e.message.startsWith('bg-wake:'));
+    assert.equal(err.status, 410);
+    assert.equal(err.dropped, true);
+    assert.equal(err.message, `bg-wake: not delivered: worktree removed: ${cwd}`);
+    assert.equal(h2.sends.length, 1);
+  } finally { h2.runner.shutdown(); }
 });
