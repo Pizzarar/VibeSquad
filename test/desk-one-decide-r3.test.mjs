@@ -218,6 +218,20 @@ test("F2: answered ask appears under Done recently as ask → choice, plain owne
   });
 });
 
+test("idea-3575 m2: phone More fold includes Done recently list", { skip, timeout: 120_000 }, async (t) => {
+  const initialLog = [
+    { _team: "alpha", ts: new Date(Date.now() - 60_000).toISOString(), agent: "lead", lane: "main", type: "done", text: "Shipped phone Done recently check" },
+  ];
+  await openMockPage(t, { items: [], agents: [lead("alpha")], log: initialLog, width: 390, height: 844, path: "/?riff=1&calm=1&team=alpha" }, async (page) => {
+    await page.locator("#shell-v2-phone-tab-needs").click();
+    await page.locator('[data-testid="decide-more-fold"] > summary').click();
+    const done = page.getByTestId("boring-recent-done");
+    await done.waitFor({ timeout: 5_000 });
+    assert.match(await page.getByTestId("boring-recent-done-head").innerText(), /Done recently · 1/);
+    await done.getByText("Shipped phone Done recently check").waitFor({ timeout: 5_000 });
+  });
+});
+
 test("F3: clicking asleep pill removes not-shown banner, explains awake heading count, and scrolls revealed group into view", { skip, timeout: 120_000 }, async (t) => {
   const items = [
     ...Array.from({ length: 6 }, (_, i) => ask(`a${i}`, "alpha", { ask: `Alpha ask ${i}?` })),

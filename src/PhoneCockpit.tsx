@@ -1,7 +1,8 @@
 import { useCockpitAttention } from "./ShellV2DirectionQueue";
 import { CardResumeControl, useSchedulerStatus } from "./BoringShellV2";
 import { blockedWorkNeeds, heldWorkNeeds } from "./ShellV2BuildTimelineStrip";
-import { needsYouRows } from "./BoringInbox";
+import { filterAwakeViews } from "./boringFolders";
+import { BoringInbox, needsYouRows } from "./BoringInbox";
 import { isCountedAttention } from "./attentionItems";
 import { OPEN_DECIDE_EVENT } from "./decideLink";
 import { type OpenSuccessor } from "./handoffDraft";
@@ -464,6 +465,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     ? views.flatMap(v => heldWorkNeeds(v.team.id, schedulerFeed.status, v))
     : [];
   const phoneHeldUnknown = needsTabActive && views.length > 0 && (!schedulerFeed.status || schedulerFeed.error);
+  const [doneLogRev, setDoneLogRev] = useState(0);
+  const awakeViews = useMemo(() => filterAwakeViews(views, folders), [views, folders]);
   const allOpenDecisions = useOpenDecisions();
   const phoneAllAttentionRows = useMemo(
     () => (needsTabActive ? needsYouRows(views, attention.now) : []),
@@ -852,6 +855,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 {!attention.canDecide
                   ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
                   : <BoringDecisionDesk views={views} folders={folders} scope={decideScope} now={attention.now} slideConfirm={vibe === "boring"}
+                      doneSlot={<BoringInbox views={awakeViews} rows={phoneAllAttentionRows} now={attention.now} onOpen={(row) => openWorker(row.item.id, row.teamId, true)} refreshKey={doneLogRev} showEveryRow doneOnly />}
+                      onLogChanged={() => setDoneLogRev((n) => n + 1)}
                       waitingInChat={phoneWaitingInChat}
                       stoppedAgents={phoneStoppedAgents}
                       heldWork={phoneHeldWork}
