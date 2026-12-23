@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
-const shotsDir = process.env.VS_TEST_HUB124_SHOTS || join(homedir(), ".cache", "vs-test-tmp", "hub124");
+const shotsDir = process.env.VS_TEST_HUB126_SHOTS || join(homedir(), ".cache", "vs-test-tmp", "hub126");
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
@@ -183,12 +183,48 @@ test("Single 50px mock top bar across every Shell v2 page, More menu, Settings m
     await page.locator("#station-tab-timeline").click();
     await page.getByTestId("shell-v2-station-panel").waitFor();
     await page.waitForTimeout(300);
+
+    // At 1920px on Timeline: all 9 primary tabs (including Usage) fit alongside LAN exposed pill, spend, and wave text
+    const timelineTabs = await page.getByTestId("shell-v2-station-strip").locator(":scope > .shell-v2-station-tab").evaluateAll(nodes => nodes.map(n => n.dataset.stationId));
+    assert.deepEqual(timelineTabs, ["timeline", "try", "storybook", "blueprint", "darkroom", "gallery", "wireframe", "conference", "usage"], "Usage must fit at 1920px on Timeline");
+    assert.equal(await page.getByTestId("shell-v2-mock-overflow-tabs").count(), 0, "no primary tabs may overflow at 1920px");
+    assert.equal(await page.getByTestId("exposed-network-banner").isVisible(), true, "LAN exposed pill must be visible at 1920px");
+    assert.equal(await page.getByTestId("shell-v2-mock-spend").isVisible(), true, "spend must be visible at 1920px");
+    assert.equal((await page.getByTestId("shell-v2-mock-spend").innerText()).trim(), "$5.41");
+    assert.equal(await page.getByTestId("shell-v2-mock-wave").isVisible(), true, "wave text must be visible at 1920px");
+
+    // Only the active tab shows an icon; inactive tabs are text only
+    const activeIconState = await page.getByTestId("shell-v2-station-strip").evaluate(strip =>
+      [...strip.querySelectorAll(".shell-v2-station-tab > button[id^='station-tab-']")].map(btn => ({
+        id: btn.id.replace("station-tab-", ""),
+        pressed: btn.getAttribute("aria-pressed"),
+        hasVisibleIcon: [...btn.querySelectorAll(".shell-v2-station-art, .shell-v2-station-fallback")].some(el => el.getClientRects().length > 0),
+      }))
+    );
+    assert.deepEqual(activeIconState.filter(t => t.hasVisibleIcon).map(t => t.id), ["timeline"], "only active Timeline tab may show an icon");
+
+    // Wordmark uses existing pixel brand-vibesquad-dark.png at 160x32
+    const wordmarkDark = await page.getByTestId("shell-v2-wordmark").evaluate(el => {
+      const cs = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return { bg: cs.backgroundImage, width: Math.round(rect.width), height: Math.round(rect.height) };
+    });
+    assert.match(wordmarkDark.bg, /brand-vibesquad-dark\.png/);
+    assert.equal(wordmarkDark.width, 160);
+    assert.equal(wordmarkDark.height, 32);
+
     await page.screenshot({ path: join(shotsDir, "timeline-1920x1040.png"), animations: "disabled" });
 
-    // Verify Try opens inside the shell on Cockpit too (under final-mock skin)
+    // Verify Try opens inside the shell on Cockpit too (under final-mock skin) and icon follows active tab
     await page.locator("#station-tab-try").click();
     await page.getByTestId("shell-v2-try-monitor").waitFor();
     assert.equal(await page.getByTestId("shell-v2-frame").isVisible(), true);
+    const tryIconIds = await page.getByTestId("shell-v2-station-strip").evaluate(strip =>
+      [...strip.querySelectorAll(".shell-v2-station-tab > button[id^='station-tab-']")]
+        .filter(btn => [...btn.querySelectorAll(".shell-v2-station-art, .shell-v2-station-fallback")].some(el => el.getClientRects().length > 0))
+        .map(btn => btn.id.replace("station-tab-", ""))
+    );
+    assert.deepEqual(tryIconIds, ["try"], "icon must move to active Try tab");
 
     // Verify Conference stays inside shell
     await page.locator("#station-tab-conference").click();
@@ -227,12 +263,14 @@ test("Single 50px mock top bar across every Shell v2 page, More menu, Settings m
     await page.locator("#station-tab-timeline").click();
     await page.getByTestId("shell-v2-station-panel").waitFor();
 
-    // Light theme screenshot
+    // Light theme screenshot + light wordmark asset check
     await page.evaluate(() => {
       localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "light" }));
       document.documentElement.setAttribute("data-theme", "light");
     });
     await page.waitForTimeout(200);
+    const wordmarkLightBg = await page.getByTestId("shell-v2-wordmark").evaluate(el => getComputedStyle(el).backgroundImage);
+    assert.match(wordmarkLightBg, /brand-vibesquad-light\.png/);
     await page.screenshot({ path: join(shotsDir, "timeline-light-1920x1040.png"), animations: "disabled" });
 
     // Back to dark + data-plain="1" screenshot

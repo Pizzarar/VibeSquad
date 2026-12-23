@@ -39,6 +39,7 @@ const tryStationDescriptor: StationDescriptor = {
 };
 
 const readActiveTab = () => activeTabId(getPanes());
+const isLostFocus = (el: Element | null) => !el || el === document.body || el === document.documentElement || !el.isConnected;
 const compactQuery = "(max-width: 1399px)";
 const readCompact = () => window.matchMedia(compactQuery).matches;
 const subscribeCompact = (onChange: () => void) => {
@@ -107,6 +108,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const mockHeaderRef = useRef<HTMLElement>(null);
   const mockSlotRef = useRef<HTMLDivElement>(null);
   const mockMeasureRef = useRef<HTMLDivElement>(null);
+  const pendingFocusTabRef = useRef<string | null>(null);
+  const focusedDisclosureTargetRef = useRef<{ kind: "summary" | "more" } | { kind: "tab"; id: string } | null>(null);
+  const focusedStripTabRef = useRef<string | null>(null);
   const narrow = useSyncExternalStore(subscribeCompact, readCompact, readCompactOnServer);
   const skinOn = useSyncExternalStore(subscribeSkin, readSkin, () => false);
   const isMock = !!mockBar;
@@ -149,70 +153,6 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [isMock]);
-
-  // Measure how many primary tabs fit in the single 50px bar without clipping; the rest move into More.
-  useLayoutEffect(() => {
-    if (!isMock) return;
-    const calc = () => {
-      const slot = mockSlotRef.current;
-      const measure = mockMeasureRef.current;
-      const moreEl = moreRef.current;
-      if (!slot || !measure) return;
-      const slotWidth = slot.getBoundingClientRect().width;
-      const moreWidth = (moreEl?.getBoundingClientRect().width ?? 0) || 68;
-      const available = Math.max(0, slotWidth - moreWidth - 4);
-      const widths = [...measure.children].map(el => el.getBoundingClientRect().width);
-      let used = 0;
-      let count = 0;
-      for (let i = 0; i < widths.length; i += 1) {
-        const next = used + widths[i] + (i > 0 ? 2 : 0);
-        if (next > available) break;
-        used = next;
-        count += 1;
-      }
-      setFitCount(prev => (prev === count ? prev : count));
-    };
-    calc();
-    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(calc) : null;
-    if (ro) {
-      if (mockHeaderRef.current) ro.observe(mockHeaderRef.current);
-      if (mockSlotRef.current) ro.observe(mockSlotRef.current);
-    }
-    window.addEventListener("resize", calc);
-    void document.fonts?.ready?.then(calc);
-    return () => {
-      ro?.disconnect();
-      window.removeEventListener("resize", calc);
-    };
-  }, [isMock, primaryTabs.length, groups.primary.join(","), reordering]);
-
-  const [edges, setEdges] = useState({ left: false, right: false });
-  const updateEdges = useCallback(() => {
-    const node = strip.current;
-    if (!node) return;
-    const left = node.scrollLeft > 1;
-    const right = node.scrollWidth - node.clientWidth - node.scrollLeft > 1;
-    setEdges(current => current.left === left && current.right === right ? current : { left, right });
-  }, []);
-
-  useLayoutEffect(() => {
-    const node = strip.current;
-    if (!node) return;
-    updateEdges();
-    if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", updateEdges);
-      return () => window.removeEventListener("resize", updateEdges);
-    }
-    const observer = new ResizeObserver(updateEdges);
-    observer.observe(node);
-    for (const station of node.children) observer.observe(station);
-    return () => observer.disconnect();
-  }, [updateEdges, collapsed]);
-
-  const scrollStations = (direction: number) => {
-    const node = strip.current;
-    if (node) node.scrollBy({ left: direction * node.clientWidth });
-  };
 
   const routeId = useSyncExternalStore(subscribePanes, readActiveTab, () => null);
   const route = resolveTabKind(routeId);
@@ -274,9 +214,150 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const hiddenByOverview = !!overview && !overviewStation;
   const panelHidden = open && (hiddenByDecide || hiddenByOverview) && !cockpit;
 
-  const focusTab = useCallback((id: string) => {
-    strip.current?.querySelector<HTMLButtonElement>(`#station-tab-${id}`)?.focus();
+  // Measure how many primary tabs fit in the single 50px bar without clipping; the rest move into More.
+  useLayoutEffect(() => {
+    if (!isMock) return;
+    const calc = () => {
+      const slot = mockSlotRef.current;
+      const measure = mockMeasureRef.current;
+      const moreEl = moreRef.current;
+      if (!slot || !measure) return;
+      const slotWidth = slot.getBoundingClientRect().width;
+      const moreWidth = (moreEl?.getBoundingClientRect().width ?? 0) || 68;
+      const available = Math.max(0, slotWidth - moreWidth - 4);
+      const widths = [...measure.children].map(el => el.getBoundingClientRect().width);
+      let used = 0;
+      let count = 0;
+      for (let i = 0; i < widths.length; i += 1) {
+        const next = used + widths[i] + (i > 0 ? 2 : 0);
+        if (next > available) break;
+        used = next;
+        count += 1;
+      }
+      setFitCount(prev => (prev === count ? prev : count));
+    };
+    calc();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(calc) : null;
+    if (ro) {
+      if (mockHeaderRef.current) ro.observe(mockHeaderRef.current);
+      if (mockSlotRef.current) ro.observe(mockSlotRef.current);
+    }
+    window.addEventListener("resize", calc);
+    void document.fonts?.ready?.then(calc);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", calc);
+    };
+  }, [isMock, primaryTabs.length, groups.primary.join(","), reordering, activeTabIdForUi, panelHidden]);
+
+  const [edges, setEdges] = useState({ left: false, right: false });
+  const updateEdges = useCallback(() => {
+    const node = strip.current;
+    if (!node) return;
+    const left = node.scrollLeft > 1;
+    const right = node.scrollWidth - node.clientWidth - node.scrollLeft > 1;
+    setEdges(current => current.left === left && current.right === right ? current : { left, right });
   }, []);
+
+  useLayoutEffect(() => {
+    const node = strip.current;
+    if (!node) return;
+    updateEdges();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", updateEdges);
+      return () => window.removeEventListener("resize", updateEdges);
+    }
+    const observer = new ResizeObserver(updateEdges);
+    observer.observe(node);
+    for (const station of node.children) observer.observe(station);
+    return () => observer.disconnect();
+  }, [updateEdges, collapsed]);
+
+  const scrollStations = (direction: number) => {
+    const node = strip.current;
+    if (node) node.scrollBy({ left: direction * node.clientWidth });
+  };
+
+  const focusTab = useCallback((id: string) => {
+    const tabBtn = strip.current?.querySelector<HTMLButtonElement>(`#station-tab-${id}`);
+    if (tabBtn && tabBtn.getClientRects().length > 0) {
+      tabBtn.focus();
+      return true;
+    }
+    const moreSummary = moreRef.current?.querySelector<HTMLElement>("summary");
+    if (moreSummary && moreSummary.getClientRects().length > 0) {
+      moreSummary.focus();
+      return true;
+    }
+    const firstVisibleTab = [...(strip.current?.querySelectorAll<HTMLButtonElement>("button[id^='station-tab-']") ?? [])]
+      .find(node => node.getClientRects().length > 0);
+    if (firstVisibleTab) {
+      firstVisibleTab.focus();
+      return true;
+    }
+    return false;
+  }, []);
+
+  // Track focus on the narrow Stations disclosure or strip tabs so layout switches never drop focus to body
+  // while never stealing focus the user put somewhere else.
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const details = disclosure.current;
+      const directSummary = details?.querySelector(":scope > summary") ?? null;
+      if (details?.contains(target)) {
+        if (target === directSummary) focusedDisclosureTargetRef.current = { kind: "summary" };
+        else if (target.matches("button[id^='station-tab-']")) focusedDisclosureTargetRef.current = { kind: "tab", id: target.id.slice("station-tab-".length) };
+        else if (target.matches("summary.shell-v2-station-more-summary")) focusedDisclosureTargetRef.current = { kind: "more" };
+        else focusedDisclosureTargetRef.current = null;
+      } else {
+        focusedDisclosureTargetRef.current = null;
+      }
+      if (pendingFocusTabRef.current && target !== directSummary) {
+        pendingFocusTabRef.current = null;
+      }
+      if (strip.current?.contains(target) && target.matches("button[id^='station-tab-']")) {
+        focusedStripTabRef.current = target.id.slice("station-tab-".length);
+      } else {
+        focusedStripTabRef.current = null;
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      const details = disclosure.current;
+      if (target instanceof Element && details?.contains(target)) return;
+      focusedDisclosureTargetRef.current = null;
+      pendingFocusTabRef.current = null;
+      if (!(target instanceof Element && strip.current?.contains(target))) {
+        focusedStripTabRef.current = null;
+      }
+    };
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, []);
+
+  const wasCollapsedRef = useRef(collapsed);
+  useLayoutEffect(() => {
+    const wasCollapsed = wasCollapsedRef.current;
+    wasCollapsedRef.current = collapsed;
+    if (wasCollapsed && !collapsed) {
+      const pending = pendingFocusTabRef.current;
+      const prevTarget = focusedDisclosureTargetRef.current;
+      pendingFocusTabRef.current = null;
+      focusedDisclosureTargetRef.current = null;
+      if (isLostFocus(document.activeElement)) {
+        if (pending) focusTab(pending);
+        else if (prevTarget?.kind === "summary") focusTab(activeTabIdForUi ?? tab.id);
+        else if (prevTarget?.kind === "tab") focusTab(prevTarget.id);
+        else if (prevTarget?.kind === "more") moreRef.current?.querySelector<HTMLElement>("summary")?.focus();
+      }
+    }
+  }, [collapsed, activeTabIdForUi, tab.id, focusTab]);
 
   useLayoutEffect(() => {
     if (!open || cockpit) return;
@@ -315,16 +396,35 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       event.stopImmediatePropagation();
       if (details?.open) {
         details.open = false;
-        details.querySelector("summary")?.focus();
+        const targetId = activeTabIdForUi ?? tab.id;
+        if (readCompact()) {
+          details.querySelector("summary")?.focus();
+          focusedDisclosureTargetRef.current = { kind: "summary" };
+          pendingFocusTabRef.current = targetId;
+        } else {
+          pendingFocusTabRef.current = targetId;
+        }
       } else {
+        const targetId = tryOpensPanel ? tab.id : "try";
         setSelection(tryOpensPanel ? undefined : { id: "try", routeId });
-        if (details) details.querySelector("summary")?.focus();
-        else focusTab(tryOpensPanel ? tab.id : "try");
+        if (details) {
+          if (readCompact()) {
+            details.querySelector("summary")?.focus();
+            focusedDisclosureTargetRef.current = { kind: "summary" };
+            pendingFocusTabRef.current = targetId;
+          } else {
+            pendingFocusTabRef.current = targetId;
+          }
+        } else {
+          pendingFocusTabRef.current = null;
+          focusedDisclosureTargetRef.current = null;
+          focusTab(targetId);
+        }
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit, tryOpensPanel, tab.id]);
+  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit, tryOpensPanel, activeTabIdForUi, tab.id]);
 
   const commitOrder = (next: string[]) => {
     setOrder(next);
@@ -387,6 +487,24 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   };
   const visiblePrimary = isMock ? primaryTabs.slice(0, fitCount) : primaryTabs;
   const overflowPrimary = isMock ? primaryTabs.slice(fitCount) : [];
+  const visiblePrimaryKey = visiblePrimary.map(item => item.id).join(",");
+  const prevVisiblePrimaryIdsRef = useRef<string[]>([]);
+  useLayoutEffect(() => {
+    if (!isMock) {
+      prevVisiblePrimaryIdsRef.current = [];
+      return;
+    }
+    const prevIds = prevVisiblePrimaryIdsRef.current;
+    const nextIds = visiblePrimaryKey ? visiblePrimaryKey.split(",") : [];
+    prevVisiblePrimaryIdsRef.current = nextIds;
+    const focusedId = focusedStripTabRef.current;
+    if (focusedId && prevIds.includes(focusedId) && !nextIds.includes(focusedId)) {
+      focusedStripTabRef.current = null;
+      if (isLostFocus(document.activeElement)) {
+        focusTab(focusedId);
+      }
+    }
+  }, [isMock, visiblePrimaryKey, focusTab]);
   const moreActive = !panelHidden && !!activeTabIdForUi && (moreTabs.some(item => item.id === activeTabIdForUi) || overflowPrimary.some(item => item.id === activeTabIdForUi));
   // Arrow keys walk every visible station button plus the More summary, in DOM order.
   const walkStrip = (event: ReactKeyboardEvent<HTMLElement>) => {
@@ -446,7 +564,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         </details>
         <div ref={mockMeasureRef} className="shell-v2-mock-measure" aria-hidden="true">
           {primaryTabs.map(item => (
-            <span key={item.id} className="shell-v2-mock-measure-tab">
+            <span key={item.id} className="shell-v2-mock-measure-tab" data-active={(!panelHidden && activeTabIdForUi === item.id) || undefined}>
               <StationArt item={item} size={16} />
               <span>{item.label}</span>
               {reordering && <span className="shell-v2-mock-measure-move" />}

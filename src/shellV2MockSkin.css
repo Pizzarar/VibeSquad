@@ -461,32 +461,38 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-left {
 }
 
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar button.shell-v2-mock-wordmark {
+  flex: none;
+  width: 160px;
+  min-width: 160px;
   height: 32px;
   min-height: 32px;
-  padding: 0 4px;
+  padding: 0;
   border: 0;
   border-radius: 0;
-  background: transparent;
+  background: url("/ui/u3/brand-vibesquad-dark.png") 0 0 / 160px 32px no-repeat;
+  image-rendering: pixelated;
+  font-size: 0;
+  color: transparent;
+  cursor: pointer;
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-theme="light"] .shell-v2-mock-topbar button.shell-v2-mock-wordmark {
+  background-image: url("/ui/u3/brand-vibesquad-light.png");
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar button.shell-v2-mock-wordmark:hover {
+  background-color: transparent;
+  opacity: 0.9;
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-mock-topbar button.shell-v2-mock-wordmark {
+  width: auto;
+  min-width: 0;
+  padding: 0 4px;
+  background-image: none;
   font-family: "DotGothic16", monospace;
   font-size: 20px;
   font-weight: 400;
   letter-spacing: 0.05em;
   line-height: 32px;
-  color: #ffc46c;
-  background-image: linear-gradient(180deg, #ffd87a 0%, #ff68a8 60%, #9b72e8 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-  filter: drop-shadow(1px 1px 0 var(--mock-ink));
-  cursor: pointer;
-}
-html[data-vibe="boring"][data-skin="final-mock"][data-theme="light"] .shell-v2-mock-topbar button.shell-v2-mock-wordmark {
-  background-image: linear-gradient(180deg, #d63f88 0%, #7d4bc4 100%);
-  filter: none;
-}
-html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar button.shell-v2-mock-wordmark:hover {
-  background-color: transparent;
-  opacity: 0.9;
+  color: var(--text);
 }
 
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-project-wrap {
@@ -623,6 +629,12 @@ html[data-vibe="boring"][data-skin="final-mock"] :is(.shell-v2-mock-strip, .shel
   width: 16px;
   height: 16px;
   image-rendering: pixelated;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-strip .shell-v2-station-tab > button[aria-pressed="false"] .shell-v2-station-art,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-strip .shell-v2-station-tab > button[aria-pressed="false"] .shell-v2-station-fallback,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-measure-tab:not([data-active="true"]) .shell-v2-station-art,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-measure-tab:not([data-active="true"]) .shell-v2-station-fallback {
+  display: none;
 }
 
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more {
