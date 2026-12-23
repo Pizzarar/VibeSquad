@@ -945,7 +945,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
     {viewMode === "features" && <>
       <FeatureTimelineView timeline={features} projectId={project} live={gate.known} comingActions={comingActions} gateNote={gate.note} selectedKey={featurePick} onSelect={setFeaturePick}
-        onAsk={askAboutFeature} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} laneName={laneName}
+        onAsk={askAboutFeature} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} onOpenDecide={() => openDecide()} laneName={laneName}
         asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} loading={scheduler.loading && !scheduler.status}
         problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh."].filter((x): x is string => !!x)}
         onRetry={retryAll} />

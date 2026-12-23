@@ -346,7 +346,7 @@ test("Major 1: Esc with a row detail open closes the detail and refocuses its ro
 test("minors: Needs-you caption visible, Done reads 'not tracked' (not a dash), no 'Next up' on Coming rows, Quiet header only", { skip, timeout: 90_000 }, async t => {
   await visit(t, {}, async page => {
     const fx = page.getByTestId("feature-timeline");
-    assert.match(await fx.getByTestId("fx-needs-caption").innerText(), /^Features only\. .*Needs you/);
+    assert.match(await fx.getByTestId("fx-needs-caption").innerText(), /^Features only\. .*Decide/);
     assert.equal((await fx.getByTestId("fx-tile-done").locator("b").innerText()).trim(), "not tracked");
     const text = await fx.getByTestId("fx-list").innerText();
     assert.doesNotMatch(text, /Everything else/i);

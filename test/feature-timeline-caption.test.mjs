@@ -23,19 +23,19 @@ const { NeedsCaption, FeatureTimelineView, comingLineText, shownHead } = await i
 const caption = (features, openAsks) => renderToStaticMarkup(React.createElement(NeedsCaption, { features, openAsks })).replace(/<button[\s\S]*$/, "").replace(/<[^>]+>/g, "");
 
 test("caption: with no feature waiting, the other open asks read 'none tied to a feature' (not 'a running feature')", () => {
-  assert.equal(caption(0, 3), "Features only. 3 open asks wait in Needs you, none tied to a feature.");
-  assert.equal(caption(0, 1), "Features only. 1 open ask waits in Needs you, none tied to a feature.");
+  assert.equal(caption(0, 3), "Features only. 3 open asks wait in Decide, none tied to a feature.");
+  assert.equal(caption(0, 1), "Features only. 1 open ask waits in Decide, none tied to a feature.");
   assert.doesNotMatch(caption(0, 3), /running/);
 });
 
 test("caption: a feature waiting drops the clause; zero and unknown asks keep their own words", () => {
-  assert.equal(caption(2, 5), "Features only. 5 open asks wait in Needs you.");
-  assert.equal(caption(2, 73), "Features only. 73 open asks wait in Needs you.");
-  assert.equal(caption(2, 1), "Features only. 1 open ask waits in Needs you.");
+  assert.equal(caption(2, 5), "Features only. 5 open asks wait in Decide.");
+  assert.equal(caption(2, 73), "Features only. 73 open asks wait in Decide.");
+  assert.equal(caption(2, 1), "Features only. 1 open ask waits in Decide.");
   assert.doesNotMatch(caption(2, 73), /in all/);
   assert.equal(caption(0, 0), "Features only. No other ask is open.");
-  assert.equal(caption(null, null), "Features only. Other open asks are in Needs you.");
-  assert.equal(caption(0, 1234), "Features only. 1,234 open asks wait in Needs you, none tied to a feature.");
+  assert.equal(caption(null, null), "Features only. Other open asks are in Decide.");
+  assert.equal(caption(0, 1234), "Features only. 1,234 open asks wait in Decide, none tied to a feature.");
 });
 
 // Desk189: the Now view of the real component, rendered to markup.
