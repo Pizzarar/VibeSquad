@@ -215,6 +215,7 @@ test("menus and scrolling still work inside the new page windows", { skip }, asy
     const menu = await page.evaluate(() => {
       const items = [...document.querySelectorAll(".project-mock-frame .shell-v2-station-subbar :is([role='menu'], [role='dialog'], [popover], details[open] > :not(summary), .boring-direction-menu, .boring-direction-popover) :is(button, textarea, input)")].filter(el => el.checkVisibility());
       return { count: items.length, cut: items.filter(el => {
+        el.scrollIntoView({ block: "nearest" }); // the menu scrolls by itself when it is long
         const box = el.getBoundingClientRect();
         const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
         return !hit || !(el === hit || el.contains(hit));
