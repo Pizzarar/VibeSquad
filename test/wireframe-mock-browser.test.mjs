@@ -176,6 +176,16 @@ test("Wireframe final-mock: Mock, Riff, Make and Implement run end to end withou
     assert.deepEqual(await lowContrast(page), []);
     await page.getByTestId("mock-riff-arm").click();
     await page.getByText("Riffing on Decide, version 3").first().waitFor();
+    const chip = await page.getByTestId("one-chat-armed").evaluate(el => {
+      const box = el.getBoundingClientRect(), css = getComputedStyle(el), composer = el.closest(".composer");
+      const probe = composer.appendChild(document.createElement("i"));
+      probe.style.color = "var(--violet)";
+      const violet = getComputedStyle(probe).color;
+      probe.remove();
+      return { bottom: box.bottom, prompts: composer.querySelector(".shell-v2-right-prompts").getBoundingClientRect().top, row: composer.querySelector(".composer-row").getBoundingClientRect().top, fill: css.backgroundColor, violet };
+    });
+    assert.ok(chip.bottom <= chip.prompts && chip.prompts < chip.row, `the riff chip sits above the Status row: ${JSON.stringify(chip)}`);
+    assert.equal(chip.fill, chip.violet, "the riff chip is solid purple");
     await shot(page, "wireframe-riff-dark");
     await page.evaluate(() => { document.documentElement.dataset.plain = "1"; });
     await shot(page, "wireframe-riff-plain");

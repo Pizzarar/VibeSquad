@@ -955,3 +955,22 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack[data-chat
     padding-inline: 4px;
   }
 }
+
+/* The armed chip sits above the Status row, as wide as its words. Waiting (amber) and broken (red) chips keep their warning outline. */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer:has(> .one-chat-armed) > :is(.shell-v2-right-prompts, .shell-v2-right-prompts ~ :not(.one-chat-armed)) {
+  order: 1;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer > .one-chat-armed {
+  align-self: flex-start;
+  max-width: 100%;
+  margin: 2px 0 6px max(0px, calc((100% - var(--measure-col)) / 2));
+  border-radius: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer > .one-chat-armed:not([data-tone="blocking"], [data-tone="err"]) {
+  border-color: var(--violet);
+  background: var(--violet);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer > .one-chat-armed:not([data-tone="blocking"], [data-tone="err"]) > :is(span, button, button:hover) {
+  background: none;
+  color: var(--mock-ink);
+}
