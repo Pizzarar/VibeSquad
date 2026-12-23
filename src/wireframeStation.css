@@ -175,3 +175,120 @@
 .wf-viewpanel { flex: 1 1 0; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: auto; }
 .wf-viewpanel:focus-visible { outline: 2px solid var(--mint-t); outline-offset: -2px; }
 .wf-slot { flex: 1 1 0; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+
+/* ===== Final-mock look: Mock -> Riff -> Make -> Implement ===== */
+html[data-skin="final-mock"] .wf-unified[data-mock-look] { background: var(--panel); container: wfl / inline-size; }
+html[data-skin="final-mock"] .wf-mockbar { display: flex; align-items: center; gap: 12px; flex: 1 1 auto; min-width: 0; height: 100%; padding-right: 6px; }
+html[data-skin="final-mock"] .wf-mockbar .wf-viewtabs { flex: none; gap: 0; padding: 0; border: 0; border-radius: 0; background: none; }
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar-slot .wf-mockbar button.mock-t[aria-selected="true"] { background: var(--bg); color: var(--text); }
+html[data-skin="final-mock"] .wf-mockbar-note { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--mock-body); }
+html[data-skin="final-mock"] :is(.wf-mockbar .wf-viewscreen, .wfl-select) { flex: 0 1 150px; min-width: 0; height: 26px; padding: 0 6px; border: 1px solid var(--line); border-radius: 0; background: var(--bg); color: var(--text); font: inherit; font-size: 13px; font-weight: 600; }
+
+html[data-skin="final-mock"] .wf-steps { flex: none; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; padding: 12px 16px; background: var(--bg-future); }
+html[data-skin="final-mock"] .wf-step { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; padding: 0; border: 0; border-radius: 0; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+html[data-skin="final-mock"] .wf-step::before { content: ""; width: 100%; height: 8px; margin-bottom: 8px; background: var(--panel-hi); }
+html[data-skin="final-mock"][data-theme="light"] .wf-step::before { background: var(--line); } /* panel-hi is nearly the page colour in light */
+html[data-skin="final-mock"] .wf-steps .wf-step[data-done]::before { background: var(--emerald); }
+html[data-skin="final-mock"] .wf-step b { font-size: 15px; font-weight: 700; line-height: 20px; }
+html[data-skin="final-mock"] .wf-step span { max-width: 100%; font-size: 13px; line-height: 18px; color: var(--muted); }
+html[data-skin="final-mock"] .wf-step[aria-current] b { color: var(--mint-t); }
+html[data-skin="final-mock"] .wf-step:disabled { cursor: default; }
+html[data-skin="final-mock"] .wf-step:disabled b { color: var(--muted); }
+html[data-skin="final-mock"] .wf-step:hover:not(:disabled) b { text-decoration: underline; }
+html[data-skin="final-mock"] :is(.wf-step, .wfl button, .wfl select, .wfl-text, .wfl .mock-screen-card, .wf-mockbar select):focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+
+html[data-skin="final-mock"] .mock-station:has(> .wfl) { padding: 0; gap: 0; }
+html[data-skin="final-mock"] .wfl { flex: 1 1 auto; min-height: 0; min-width: 0; color: var(--text); font-size: 14px; }
+html[data-skin="final-mock"] .wfl :is(h3, p, ul) { margin: 0; padding: 0; list-style: none; }
+html[data-skin="final-mock"] .wfl-head { display: flex; align-items: center; gap: 16px; font-size: 16px; font-weight: 400; line-height: 22px; }
+html[data-skin="final-mock"] .wfl-quiet { font-size: 13px; line-height: 19px; color: var(--muted); }
+html[data-skin="final-mock"] .wfl-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px 14px; min-width: 0; }
+html[data-skin="final-mock"] .wfl-row > :is(.wfl-line, .wfl-quiet, .wfl-cap) { flex: 1 1 200px; min-width: 0; }
+html[data-skin="final-mock"] .wfl-line { font-size: 14px; color: var(--mock-body); }
+html[data-skin="final-mock"] .wfl-link { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
+html[data-skin="final-mock"] .wfl-link:hover:not(:disabled) { color: var(--text); text-decoration-color: currentColor; }
+html[data-skin="final-mock"] .wfl :is(.mock-b1, .mock-b2):disabled { color: var(--muted); border-image-source: var(--mock-b2-img); cursor: default; }
+html[data-skin="final-mock"][data-plain="1"] .wfl :is(.mock-b1, .mock-b2):disabled { border-image-source: none; border-color: var(--line); background: var(--panel); }
+html[data-skin="final-mock"] .wfl .mock-t:disabled { color: var(--muted); cursor: default; }
+html[data-skin="final-mock"] .wfl .mock-t[aria-pressed="true"] { background: var(--bg); color: var(--text); }
+html[data-skin="final-mock"] .wfl .mock-t[aria-pressed="true"]:hover { background: var(--violet); color: var(--mock-ink); }
+html[data-skin="final-mock"] .wfl-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 14px; background: var(--panel-hi); color: var(--text); font-size: 13px; }
+html[data-skin="final-mock"] .wfl-banner > span { flex: 1 1 200px; }
+html[data-skin="final-mock"] .wfl-error { padding: 8px 12px; border-left: 4px solid var(--coral-t); background: var(--bg-future); color: var(--text); font-size: 13px; }
+
+/* Riff: a 1440x900 page at exactly 60%, and the versions rail. */
+html[data-skin="final-mock"] .wfl-riff { display: grid; grid-template-columns: minmax(0, 74fr) minmax(0, 26fr); }
+html[data-skin="final-mock"] .wfl-main { display: flex; flex-direction: column; gap: 16px; width: min(864px, 100% - 32px); min-width: 0; margin: 0 auto; padding: 20px 0; }
+html[data-skin="final-mock"] .wfl-main .mock-frame-stage { flex: none; min-height: 0; aspect-ratio: 16 / 10; border: 0; border-radius: 0; box-shadow: 0 0 0 2px var(--line); }
+html[data-skin="final-mock"] .wfl-main .mock-frame-stage.fit { overflow: hidden; }
+html[data-skin="final-mock"] .wfl-main .mock-artifact-frame { min-height: 0; }
+html[data-skin="final-mock"] .wfl-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+html[data-skin="final-mock"] .wfl-rail { min-width: 0; padding: 18px; background: var(--bg-future); }
+html[data-skin="final-mock"] .wfl-versions { display: flex; flex-direction: column; gap: 14px; margin-top: 10px !important; }
+html[data-skin="final-mock"] .wfl-version { position: relative; width: min(234px, 100%); }
+html[data-skin="final-mock"] .wfl-pic { position: relative; display: block; width: 100%; aspect-ratio: 16 / 10; overflow: hidden; background: var(--bg); box-shadow: 0 0 0 2px var(--line); }
+html[data-skin="final-mock"] .wfl-pic-page { position: absolute; top: 0; left: 0; transform-origin: top left; pointer-events: none; }
+html[data-skin="final-mock"] .wfl-pic-note { position: absolute; inset: 0; display: grid; place-items: center; padding: 8px; text-align: center; font-size: 13px; color: var(--muted); }
+html[data-skin="final-mock"] .wfl-version:not([data-on]) .wfl-pic::after { content: ""; position: absolute; inset: 0; background: color-mix(in srgb, var(--bg-future) 45%, transparent); }
+html[data-skin="final-mock"] .wfl-version:not([data-on]):hover .wfl-pic::after { background: transparent; }
+html[data-skin="final-mock"] .wfl-cap { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; font-size: 13px; line-height: 19px; color: var(--mock-body); overflow-wrap: anywhere; }
+html[data-skin="final-mock"] .wfl-cap b { font-size: 14px; color: var(--text); }
+html[data-skin="final-mock"] button.wfl-cap { width: 100%; padding: 6px 2px 0; border: 0; background: none; font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+html[data-skin="final-mock"] button.wfl-cap::before { content: ""; position: absolute; inset: 0; z-index: 1; }
+html[data-skin="final-mock"] .wfl-version:not([data-on]) .wfl-cap, html[data-skin="final-mock"] .wfl-version:not([data-on]) .wfl-cap b { color: var(--muted); }
+
+/* Mock: where to start from. */
+html[data-skin="final-mock"] .wfl-start { display: grid; grid-template-columns: minmax(0, 30fr) minmax(0, 70fr); }
+html[data-skin="final-mock"] .wfl-from { display: flex; flex-direction: column; gap: 12px; padding: 18px; background: var(--bg-future); }
+html[data-skin="final-mock"] .wfl-from-list { display: flex; flex-direction: column; gap: 4px; }
+html[data-skin="final-mock"] .wfl-from-row { display: flex; flex-direction: column; gap: 2px; padding: 10px 14px; border: 0; border-radius: 0; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+html[data-skin="final-mock"] .wfl-from-row b { font-size: 15px; }
+html[data-skin="final-mock"] .wfl-from-row span { font-size: 13px; color: var(--mock-body); }
+html[data-skin="final-mock"] .wfl-from-row:is(:hover, [aria-pressed="true"]) { background: var(--panel-hi); }
+html[data-skin="final-mock"] .wfl-start-panel { display: flex; flex-direction: column; gap: 14px; min-width: 0; padding: 20px; }
+html[data-skin="final-mock"] .wfl-text { box-sizing: border-box; width: 100%; min-height: 320px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 0; background: var(--bg); color: var(--text); font: inherit; font-size: 14px; line-height: 21px; resize: vertical; }
+html[data-skin="final-mock"] .wfl-text::placeholder { color: var(--muted); }
+html[data-skin="final-mock"] .wfl .mock-screen-grid { grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr)); gap: 18px 16px; }
+html[data-skin="final-mock"] .wfl .mock-screen-card { padding: 0; border: 0; border-radius: 0; background: none; }
+html[data-skin="final-mock"] .wfl .mock-screen-card:disabled { opacity: 1; }
+html[data-skin="final-mock"] .wfl .mock-screen-thumb { border: 0; border-radius: 0; box-shadow: 0 0 0 2px var(--line); }
+html[data-skin="final-mock"] .wfl .mock-screen-card:hover:not(:disabled) .mock-screen-thumb { box-shadow: 0 0 0 2px var(--cyan); }
+html[data-skin="final-mock"] .wfl .mock-screen-sub { font-size: 13px; }
+html[data-skin="final-mock"] .wfl .mock-screen-name { font-size: 14px; }
+html[data-skin="final-mock"] .wfl .mock-screen-theme { padding: 0; border: 0; }
+html[data-skin="final-mock"] .wfl .mock-screens-empty { border-radius: 0; border-color: var(--line); }
+
+/* Make and Implement: two at a time. */
+html[data-skin="final-mock"] .wfl-make { display: flex; flex-direction: column; gap: 18px; padding: 20px; }
+html[data-skin="final-mock"] .wfl-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px 20px; }
+html[data-skin="final-mock"] .wfl-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+html[data-skin="final-mock"] .wfl-card[data-picked] .wfl-pic { box-shadow: 0 0 0 3px var(--emerald); }
+html[data-skin="final-mock"] .wfl-shot { object-fit: cover; object-position: top left; }
+
+@container wfl (max-width: 860px) {
+  html[data-skin="final-mock"] :is(.wfl-riff, .wfl-start) { display: flex; flex-direction: column; }
+  html[data-skin="final-mock"] .wfl-versions { flex-direction: row; flex-wrap: wrap; }
+}
+@container wfl (max-width: 560px) {
+  html[data-skin="final-mock"] .wfl-pair { grid-template-columns: minmax(0, 1fr); }
+  html[data-skin="final-mock"] .wf-step span { display: none; }
+  html[data-skin="final-mock"] .wf-steps { padding: 10px; }
+  html[data-skin="final-mock"] .wf-step { min-height: 48px; }
+  html[data-skin="final-mock"] .wf-step b { font-size: 13px; }
+}
+@media (max-width: 700px) { html[data-skin="final-mock"] .wf-mockbar-note { display: none; } html[data-skin="final-mock"] .wf-mockbar .wf-viewscreen { margin-left: auto; } }
+
+/* Boxes and Diff under the same look: square, plum, dimmed by colour. */
+html[data-skin="final-mock"] .wf-station { padding: 12px 16px; }
+html[data-skin="final-mock"] .wf-station :is(.wf-panel, .wf-btn, .wf-in, .wf-chip, .wf-kind, .wf-stamp, .wf-view, .wf-ver, .wf-pre, .wf-grid:not(.phone), .wf-box, .wf-mini, .wf-toast, .wf-segc, .wf-segc button, .wf-log, .wf-ghost, .wf-pkt, .wf-tags em, .wf-diff) { border-radius: 0; box-shadow: none; }
+html[data-skin="final-mock"] .wf-station .wf-box.on { box-shadow: 0 0 0 1px var(--wf-mint); }
+html[data-skin="final-mock"] .wf-station { --wf-tx3: var(--muted); }
+html[data-skin="final-mock"] .wf-station .wf-panel { background: var(--bg-future); }
+html[data-skin="final-mock"] .wf-station :is(.wf-btn, .wf-stamp):disabled { opacity: 1; color: var(--muted); background: var(--bg-future); }
+html[data-skin="final-mock"] .wf-station .wf-btn.primary:not(:disabled) { background: var(--cyan-fill); border-color: var(--cyan-fill); color: var(--on-cyan-fill); }
+/* Whole-canvas stripes: one pixel per line at any size (repeated half-pixel tiles dropped some of them). */
+html[data-skin="final-mock"] .wf-station .wf-grid { isolation: isolate; --wf-lines: repeating-linear-gradient(var(--wf-line) 0 .98px, transparent .98px calc(100% / var(--rows))), repeating-linear-gradient(90deg, var(--wf-line) 0 .98px, transparent .98px calc(100% / var(--cols))); background-image: var(--wf-lines); background-size: auto; }
+/* Picture at the bottom, then the dimming layer with the grid lines on it, then the boxes. */
+html[data-skin="final-mock"] .wf-station .wf-capture-bg { z-index: -1; opacity: 1; border-radius: 0; }
+html[data-skin="final-mock"] .wf-station .wf-grid:has(> .wf-capture-bg)::before { content: ""; position: absolute; inset: 0; z-index: 0; background: var(--wf-lines), color-mix(in srgb, var(--bg) 78%, transparent); pointer-events: none; }
+html[data-skin="final-mock"] .wf-station .wf-box.live { opacity: 1; }

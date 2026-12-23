@@ -290,6 +290,7 @@ test("UI: MockArtifactPane renders empty state, picker cards, snapshot inert ban
     ["oneChatPrefill", "oneChatPrefill.ts", "ts"],
     ["mockRiffChip", "mockRiffChip.ts", "ts"],
     ["MockArtifactPane", "MockArtifactPane.tsx", "tsx"],
+    ["WireframeLoopPane", "WireframeLoopPane.tsx", "tsx"],
     ["MockStation", "MockStation.tsx", "tsx"],
     ["wireframeRoute", "stations/wireframeRoute.ts", "ts"],
     ["wireframeMockTab", "stations/wireframeMockTab.ts", "ts"],
@@ -305,7 +306,9 @@ test("UI: MockArtifactPane renders empty state, picker cards, snapshot inert ban
       code = code.replace(new RegExp(`from "(?:\\.\\.?/)+(?:stations/)?${dep}(?:\\.ts)?"`, "g"), `from "./${dep}.mjs"`);
     }
     code = code
-      .replace(/from "\.\/prefillOverlordChat"/g, 'from "data:text/javascript,export const focusOneChat=()=>{}"')
+      .replace(/from "\.\.\/ShellV2StationFrame"/g, 'from "data:text/javascript,export const useStationMockFrame=()=>false;export const useStationFrameTitle=()=>{};export const StationSubbar=()=>null"')
+      .replace(/from "\.\/drafts"/g, 'from "data:text/javascript,export const getDraft=()=>String()"')
+      .replace(/from "\.\/prefillOverlordChat"/g, 'from "data:text/javascript,export const focusOneChat=()=>{};export const prefillOverlordChat=()=>{}"')
       .replace(/from "\.\/openOneChat"/g, 'from "data:text/javascript,export const openOneChat=async()=>null"');
     writeFileSync(join(compileDir, `${name}.mjs`), code);
   }

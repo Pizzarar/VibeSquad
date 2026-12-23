@@ -46,46 +46,25 @@ export type MockArtifactPaneProps = {
   onPauseScripts?: (version: number) => void;
 };
 
-export default function MockArtifactPane({
-  versions,
-  selectedVersion,
-  busy = false,
-  error,
-  missingLink = false,
-  onClearMissingLink,
-  active = true,
-  screens = [],
-  screensLoading = false,
-  screensError = null,
-  currentArtifactId = null,
-  mockHistory = [],
-  onSelectHistoryMock,
-  pendingCapture = null,
-  onStartFreshCapture,
-  onDismissPendingCapture,
-  onPickScreen,
-  onCreate,
-  onRiff,
-  onPin,
-  onSelect,
-  scriptsAllowed = false,
-  onRunScripts,
-  onPauseScripts,
-}: MockArtifactPaneProps) {
-  const [spec, setSpec] = useState("");
+type RiffChipOptions = {
+  active: boolean;
+  current: MockVersion | null;
+  currentArtifactId: string | null;
+  busy: boolean;
+  chipLabel: string;
+  onRiff: (instruction: string) => void;
+};
+
+/** Arms this pane's riff chip in the One Chat and drops it when the pane, version or composer goes away. */
+export function useRiffChip({ active, current, currentArtifactId, busy, chipLabel, onRiff }: RiffChipOptions) {
   const [chatOn, setChatOn] = useState(oneChatOnScreen);
   const [chatHint, setChatHint] = useState<string | null>(null);
-  const [scaleMode, setScaleMode] = useState<"fit" | "actual">("fit");
-  const [stageSize, setStageSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
-  const stageRef = useRef<HTMLDivElement>(null);
-  const current = resolveSelected(versions, selectedVersion);
   const riffRef = useRef(onRiff);
   riffRef.current = onRiff;
   const busyRef = useRef(busy);
   busyRef.current = busy;
   const chipRef = useRef<OneChatChip | null>(null);
   const folded = chatOn && oneChatFoldOn("f7");
-  const chipLabel = current ? riffChipLabel(current.title, current.version) : "";
 
   // Live: a One Chat that mounts, unmounts or is minimized later flips the fold; losing the composer or leaving this screen un-arms our chip.
   useEffect(() => {
@@ -113,28 +92,6 @@ export default function MockArtifactPane({
     };
   }, [active, currentArtifactId, current?.version]);
 
-  // Measure the preview stage so 1440px full pages scale smoothly to fit the available width.
-  useEffect(() => {
-    if (!active || !current) return;
-    const el = stageRef.current;
-    if (!el) return;
-    const measure = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 || rect.height > 0) {
-        setStageSize((prev) =>
-          Math.abs(prev.width - rect.width) < 1 && Math.abs(prev.height - rect.height) < 1
-            ? prev
-            : { width: rect.width, height: rect.height },
-        );
-      }
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [active, current?.version]);
-
   // Only this pane's own chip (by identity) is cleared on the way out.
   useEffect(() => () => { clearRiffChip(chipRef.current); chipRef.current = null; }, []);
 
@@ -157,6 +114,174 @@ export default function MockArtifactPane({
     }
     setChatHint("Open the right-side chat panel to riff on this mock.");
   };
+
+  return { folded, chatHint, armRiff, handleOpenChat };
+}
+
+/** The mock preview: 1440px full pages scale to the stage width ("fit") or scroll at full size ("actual"); other HTML is fluid. */
+export function MockStage({ current, active, scaleMode, scriptsAllowed }: {
+  current: MockVersion;
+  active: boolean;
+  scaleMode: "fit" | "actual";
+  scriptsAllowed: boolean;
+}) {
+  const [stageSize, setStageSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  const stageRef = useRef<HTMLDivElement>(null);
+
+  // Measure the preview stage so 1440px full pages scale smoothly to fit the available width.
+  useEffect(() => {
+    if (!active) return;
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        setStageSize((prev) =>
+          Math.abs(prev.width - rect.width) < 1 && Math.abs(prev.height - rect.height) < 1
+            ? prev
+            : { width: rect.width, height: rect.height },
+        );
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [active, current.version]);
+
+  const fullPage = looksLikeFullPage(current.html, current.createdBy);
+  const availW = stageSize.width > 0 ? stageSize.width : 0;
+  const fitScale = fullPage && availW > 0 ? Math.min(1, availW / CAPTURED_WIDTH) : 1;
+  const scaled = fullPage && scaleMode === "fit";
+  const frameHeight = scaled && fitScale > 0
+    ? Math.max(CAPTURED_HEIGHT, Math.round((stageSize.height || CAPTURED_HEIGHT) / fitScale))
+    : CAPTURED_HEIGHT;
+
+  return (
+    <div
+      ref={stageRef}
+      className={`mock-frame-stage${fullPage ? (scaled ? " fit" : " actual") : ""}`}
+      data-testid="mock-frame-stage"
+      data-scale-mode={fullPage ? scaleMode : "fluid"}
+      tabIndex={fullPage && scaleMode === "actual" ? 0 : undefined}
+      role={fullPage && scaleMode === "actual" ? "region" : undefined}
+      aria-label={fullPage && scaleMode === "actual" ? "Actual size mock preview" : undefined}
+    >
+      {fullPage ? (
+        <div
+          className="mock-frame-sizer"
+          style={scaled ? {
+            width: Math.round(CAPTURED_WIDTH * fitScale),
+            height: Math.round(frameHeight * fitScale),
+          } : {
+            width: CAPTURED_WIDTH,
+            height: CAPTURED_HEIGHT,
+          }}
+        >
+          <div
+            className="mock-frame-viewport"
+            style={{
+              width: CAPTURED_WIDTH,
+              height: scaled ? frameHeight : CAPTURED_HEIGHT,
+              transform: scaled ? `scale(${fitScale})` : undefined,
+            }}
+          >
+            <MockFrame
+              html={current.html ?? ""}
+              title={current.title ?? `Mock v${current.version}`}
+              className="mock-artifact-frame mock-artifact-frame-fixed"
+              scripts={scriptsAllowed}
+            />
+          </div>
+        </div>
+      ) : (
+        <MockFrame
+          html={current.html ?? ""}
+          title={current.title ?? `Mock v${current.version}`}
+          className="mock-artifact-frame"
+          scripts={scriptsAllowed}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Captured screens to start from, with honest loading, error and empty states. */
+export function CapturedScreenGrid({ screens, screensLoading, screensError, busy, onPickScreen }: {
+  screens: readonly UiPackScreen[];
+  screensLoading: boolean;
+  screensError: string | null;
+  busy: boolean;
+  onPickScreen?: (screenEntryId: string) => void;
+}) {
+  return (
+    screensLoading ? (
+      <div className="mock-screens-empty" data-testid="mock-screens-loading">Loading captured screens...</div>
+    ) : screensError ? (
+      <div className="mock-screens-empty" role="alert" data-testid="mock-screens-error">{screensError}</div>
+    ) : screens.length === 0 ? (
+      <div className="mock-screens-empty" data-testid="mock-screens-empty">
+        <p>No screens are captured yet.</p>
+        <p className="mock-screens-hint">Run <code>node scripts/capture-ui-pack.mjs</code> to capture the app&apos;s screens.</p>
+      </div>
+    ) : (
+      <div className="mock-screen-grid" data-testid="mock-screen-grid">
+        {screens.map((s) => (
+          <button
+            key={s.id}
+            type="button"
+            className="mock-screen-card"
+            data-testid={`mock-screen-${s.id}`}
+            disabled={busy}
+            onClick={() => onPickScreen?.(s.id)}
+          >
+            <img className="mock-screen-thumb" src={s.pngUrl} alt={`${s.name} (${s.theme})`} loading="lazy" />
+            <div className="mock-screen-meta">
+              <span className="mock-screen-name">{s.name}</span>
+              <span className="mock-screen-sub">
+                <span className="mock-screen-theme" data-theme-kind={s.theme}>{s.theme === "dark" ? "Dark" : "Light"}</span>
+                <span className="mock-screen-time">{formatCapturedAt(s.capturedAt)}</span>
+              </span>
+            </div>
+          </button>
+        ))}
+      </div>
+    )
+  );
+}
+
+export default function MockArtifactPane({
+  versions,
+  selectedVersion,
+  busy = false,
+  error,
+  missingLink = false,
+  onClearMissingLink,
+  active = true,
+  screens = [],
+  screensLoading = false,
+  screensError = null,
+  currentArtifactId = null,
+  mockHistory = [],
+  onSelectHistoryMock,
+  pendingCapture = null,
+  onStartFreshCapture,
+  onDismissPendingCapture,
+  onPickScreen,
+  onCreate,
+  onRiff,
+  onPin,
+  onSelect,
+  scriptsAllowed = false,
+  onRunScripts,
+  onPauseScripts,
+}: MockArtifactPaneProps) {
+  const [spec, setSpec] = useState("");
+  const [scaleMode, setScaleMode] = useState<"fit" | "actual">("fit");
+  const current = resolveSelected(versions, selectedVersion);
+  const chipLabel = current ? riffChipLabel(current.title, current.version) : "";
+  const { folded, chatHint, armRiff, handleOpenChat } = useRiffChip({ active, current, currentArtifactId, busy, chipLabel, onRiff });
 
   const prev = current ? previousVersion(versions, current.version) : null;
   const outside = isOutsideVersion(current);
@@ -181,38 +306,7 @@ export default function MockArtifactPane({
         <div className="mock-start-split">
           <section className="mock-start-screens" data-testid="mock-screen-picker" aria-label="Start from a real screen">
             <h3 className="mock-start-heading">Start from a real screen</h3>
-            {screensLoading ? (
-              <div className="mock-screens-empty" data-testid="mock-screens-loading">Loading captured screens...</div>
-            ) : screensError ? (
-              <div className="mock-screens-empty" role="alert" data-testid="mock-screens-error">{screensError}</div>
-            ) : screens.length === 0 ? (
-              <div className="mock-screens-empty" data-testid="mock-screens-empty">
-                <p>No screens are captured yet.</p>
-                <p className="mock-screens-hint">Run <code>node scripts/capture-ui-pack.mjs</code> to capture the app&apos;s screens.</p>
-              </div>
-            ) : (
-              <div className="mock-screen-grid" data-testid="mock-screen-grid">
-                {screens.map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    className="mock-screen-card"
-                    data-testid={`mock-screen-${s.id}`}
-                    disabled={busy}
-                    onClick={() => onPickScreen?.(s.id)}
-                  >
-                    <img className="mock-screen-thumb" src={s.pngUrl} alt={`${s.name} (${s.theme})`} loading="lazy" />
-                    <div className="mock-screen-meta">
-                      <span className="mock-screen-name">{s.name}</span>
-                      <span className="mock-screen-sub">
-                        <span className="mock-screen-theme" data-theme-kind={s.theme}>{s.theme === "dark" ? "Dark" : "Light"}</span>
-                        <span className="mock-screen-time">{formatCapturedAt(s.capturedAt)}</span>
-                      </span>
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
+            <CapturedScreenGrid screens={screens} screensLoading={screensLoading} screensError={screensError} busy={busy} onPickScreen={onPickScreen} />
           </section>
           <section className="mock-start-paste" data-testid="mock-paste-section" aria-label="Paste HTML or describe a screen">
             <h3 className="mock-start-heading">Paste a design</h3>
@@ -243,12 +337,6 @@ export default function MockArtifactPane({
   }
 
   const fullPage = looksLikeFullPage(current.html, current.createdBy);
-  const availW = stageSize.width > 0 ? stageSize.width : 0;
-  const fitScale = fullPage && availW > 0 ? Math.min(1, availW / CAPTURED_WIDTH) : 1;
-  const scaled = fullPage && scaleMode === "fit";
-  const frameHeight = scaled && fitScale > 0
-    ? Math.max(CAPTURED_HEIGHT, Math.round((stageSize.height || CAPTURED_HEIGHT) / fitScale))
-    : CAPTURED_HEIGHT;
 
   const statusText = outside
     ? `Imported page (v${current.version}) — scripts paused.`
@@ -354,51 +442,7 @@ export default function MockArtifactPane({
 
       {chatHint ? <div className="mock-chat-hint" role="status" data-testid="mock-chat-hint">{chatHint}</div> : null}
 
-      <div
-        ref={stageRef}
-        className={`mock-frame-stage${fullPage ? (scaled ? " fit" : " actual") : ""}`}
-        data-testid="mock-frame-stage"
-        data-scale-mode={fullPage ? scaleMode : "fluid"}
-        tabIndex={fullPage && scaleMode === "actual" ? 0 : undefined}
-        role={fullPage && scaleMode === "actual" ? "region" : undefined}
-        aria-label={fullPage && scaleMode === "actual" ? "Actual size mock preview" : undefined}
-      >
-        {fullPage ? (
-          <div
-            className="mock-frame-sizer"
-            style={scaled ? {
-              width: Math.round(CAPTURED_WIDTH * fitScale),
-              height: Math.round(frameHeight * fitScale),
-            } : {
-              width: CAPTURED_WIDTH,
-              height: CAPTURED_HEIGHT,
-            }}
-          >
-            <div
-              className="mock-frame-viewport"
-              style={{
-                width: CAPTURED_WIDTH,
-                height: scaled ? frameHeight : CAPTURED_HEIGHT,
-                transform: scaled ? `scale(${fitScale})` : undefined,
-              }}
-            >
-              <MockFrame
-                html={current.html ?? ""}
-                title={current.title ?? `Mock v${current.version}`}
-                className="mock-artifact-frame mock-artifact-frame-fixed"
-                scripts={scriptsAllowed}
-              />
-            </div>
-          </div>
-        ) : (
-          <MockFrame
-            html={current.html ?? ""}
-            title={current.title ?? `Mock v${current.version}`}
-            className="mock-artifact-frame"
-            scripts={scriptsAllowed}
-          />
-        )}
-      </div>
+      <MockStage current={current} active={active} scaleMode={scaleMode} scriptsAllowed={scriptsAllowed} />
 
       {error ? <div className="mock-error" role="alert" data-testid="mock-error">{error}</div> : null}
     </div>

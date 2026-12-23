@@ -227,7 +227,7 @@ const text = v => (typeof v === "string" ? v : "");
 
 // `signal` (@Dra M3b fix2 L1): the caller's abort (the API aborts it when the HTTP request closes before the answer). It
 // aborts the dispatch exactly like the outer timeout (the seat dispatcher cancels + archives its agent) and nothing is saved.
-async function runSeat(key, dispatch, project, id, { spec, currentHtml, instruction, title }, { signal, ...options } = {}, timeoutMs = 5 * 60 * 1000 + 15000) {
+async function runSeat(key, dispatch, project, id, { spec, currentHtml, instruction, title, note }, { signal, ...options } = {}, timeoutMs = 5 * 60 * 1000 + 15000) {
   if (typeof dispatch !== "function") return { status: 503, body: { error: "SEAT_UNAVAILABLE", message: "No seat dispatcher configured" } };
   if (text(spec).length > MAX_TEXT || text(instruction).length > MAX_TEXT) return err(new MockArtifactError("INVALID_CONTENT", "Spec or instruction too long"));
   if (signal?.aborted) return { status: 499, body: { error: "SEAT_CANCELLED", message: "Request closed before the seat started" } };
@@ -270,7 +270,7 @@ async function runSeat(key, dispatch, project, id, { spec, currentHtml, instruct
     if (!x.ok) return { status: x.error === "MOCK_TOO_LARGE" ? 413 : 422, body: { error: x.error, message: x.message } };
     // @Dra seat fix M3: the save can wait on the artifact chain and the evidence lock; `cancelled` is re-checked at the commit
     // boundary there (mock-artifacts.mjs addVersion), so a close during that wait still saves nothing.
-    const meta = { title: title ?? null, createdBy: "seat", cancelled: closed };
+    const meta = { title: title ?? null, createdBy: "seat", cancelled: closed, note: note ?? null };
     return id === null
       ? ok(await createMock(project, x.html, meta, options), 201)
       : ok(await addMockVersion(project, id, x.html, meta, options), 201);
@@ -293,7 +293,7 @@ export const riffHandler = (project, id, { instruction, spec, version } = {}, { 
     if (!text(instruction).trim()) return err(new MockArtifactError("INVALID_CONTENT", "Instruction is empty"));
     const cur = getMock(project, id, version ?? undefined, options);
     if (!cur) return err(new MockArtifactError("MOCK_NOT_FOUND", "Unknown mock artifact or version"));
-    return runSeat(`${project}/${id}`, dispatch, project, id, { spec, currentHtml: cur.html, instruction }, options, timeoutMs);
+    return runSeat(`${project}/${id}`, dispatch, project, id, { spec, currentHtml: cur.html, instruction, note: instruction }, options, timeoutMs);
   });
 
 /** L1: list captured screens from the project's ui-pack manifest. */

@@ -67,3 +67,12 @@ export function resolveWireframeRoute(opts: {
     defaultView: validLinked ? "mock" : "boxes",
   };
 }
+
+/** The Wireframe loop (final-mock look): Mock -> Riff -> Make -> Implement. */
+export type LoopStep = "mock" | "riff" | "make" | "implement";
+export const LOOP_STEPS: readonly { id: LoopStep; label: string; hint: string }[] = [
+  { id: "mock", label: "Mock", hint: "Start from something real" },
+  { id: "riff", label: "Riff", hint: "Change it by talking" },
+  { id: "make", label: "Make", hint: "Pick one" },
+  { id: "implement", label: "Implement", hint: "Build it, then compare" },
+];

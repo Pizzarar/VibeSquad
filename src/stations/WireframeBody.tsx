@@ -13,7 +13,8 @@ import {
   screenLabel,
   unlinkScreenMock,
 } from "../wireframeStationLogic";
-import { resolveWireframeRoute, type WireframeView } from "./wireframeRoute";
+import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../ShellV2StationFrame";
+import { LOOP_STEPS, resolveWireframeRoute, type LoopStep, type WireframeView } from "./wireframeRoute";
 
 const VIEWS: readonly { id: WireframeView; label: string }[] = [
   { id: "mock", label: "Mock" },
@@ -52,6 +53,7 @@ type RemountState = {
   unlinkedArtifactId?: string;
   view: WireframeView;
   visitedSlots: Slot[];
+  steps: Record<string, LoopStep>;
 };
 
 // Preserve the active screen and view across shell remounts (e.g. BoringShellV2 switching between cockpit and portal on Project overview).
@@ -92,6 +94,16 @@ export default function WireframeBody(props: { project: string; screenId?: strin
   const [uiPackError, setUiPackError] = useState<string | null>(null);
   const [pendingCaptures, setPendingCaptures] = useState<Record<string, PendingCapture | null>>({});
   const [snapshotScreens, setSnapshotScreens] = useState<Record<string, boolean>>({});
+  const inMockFrame = useStationMockFrame();
+  // Final-mock loop, per project and slot: the step the owner is on, and whether that slot really has a mock on screen (a linked one can be missing).
+  const [steps, setSteps] = useState<Record<string, LoopStep>>(() => restored.current?.steps ?? {});
+  const [loadedSlots, setLoadedSlots] = useState<Record<string, boolean>>({});
+  const loopKey = (slotKey: string) => `${props.project}\0${slotKey}`;
+  const setStep = (slotKey: string, step: LoopStep) =>
+    setSteps((prev) => (prev[loopKey(slotKey)] === step ? prev : { ...prev, [loopKey(slotKey)]: step }));
+  const setSlotLoaded = (slotKey: string, on: boolean) =>
+    setLoadedSlots((prev) => (Boolean(prev[loopKey(slotKey)]) === on ? prev : { ...prev, [loopKey(slotKey)]: on }));
+  const stepOf = (slotKey: string): LoopStep => (loadedSlots[loopKey(slotKey)] ? steps[loopKey(slotKey)] ?? "riff" : "mock");
   const [historyVersion, setHistoryVersion] = useState(0);
   const tabRefs = useRef<Record<WireframeView, HTMLButtonElement | null>>({ mock: null, boxes: null, diff: null });
   const baseId = useId();
@@ -114,8 +126,8 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     prevProps.current.artifactId === props.artifactId;
   useEffect(() => {
     if (!isRouteSynced) return;
-    remountCache.set(routeKey, { activeScreenId, unlinkedArtifactId, view, visitedSlots });
-  }, [isRouteSynced, routeKey, activeScreenId, unlinkedArtifactId, view, visitedSlots]);
+    remountCache.set(routeKey, { activeScreenId, unlinkedArtifactId, view, visitedSlots, steps });
+  }, [isRouteSynced, routeKey, activeScreenId, unlinkedArtifactId, view, visitedSlots, steps]);
 
   useEffect(() => {
     const prev = prevProps.current;
@@ -162,6 +174,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   const handleArtifactId = (id: string, meta?: { screenId?: string; screenName?: string; createdBy?: string | null }) => {
     const pickedScreen = meta?.screenId && /^[a-z][a-z0-9-]{0,63}$/.test(meta.screenId) ? meta.screenId : undefined;
+    setStep(pickedScreen ? `screen:${pickedScreen}` : activeScreenId ? `screen:${activeScreenId}` : `unlinked:${id}`, "riff");
     if (pickedScreen) {
       linkScreenMock(props.project, pickedScreen, id);
       if (meta?.screenName) {
@@ -196,6 +209,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     setUnlinkedArtifactId(undefined);
     setActiveScreenId(pickedScreenId);
     ensureSlot(screenSlot(pickedScreenId));
+    setStep(`screen:${pickedScreenId}`, "riff");
     setView("mock");
   };
 
@@ -305,6 +319,53 @@ export default function WireframeBody(props: { project: string; screenId?: strin
   const activeGridScreenId = activeScreenId ?? DEFAULT_SCREEN;
   const selectValue = activeScreenId ?? (unlinkedArtifactId ? UNLINKED_OPTION : "");
 
+  const screenPicker = (
+    <select
+      className="wf-in wf-sel wf-viewscreen"
+      aria-label="Screen"
+      data-testid="wf-screen-picker"
+      value={selectValue}
+      onChange={(e) => handleScreenChange(e.target.value)}
+    >
+      {!activeScreenId && !unlinkedArtifactId ? <option value="">Pick a screen</option> : null}
+      {!activeScreenId && unlinkedArtifactId ? <option value={UNLINKED_OPTION}>Unlinked mock</option> : null}
+      {screenOptions.map((s) => (
+        <option key={s.id} value={s.id}>{s.label}</option>
+      ))}
+    </select>
+  );
+  const viewTabs = (
+    <div className="wf-viewtabs" role="tablist" aria-label="Screen view">
+      {VIEWS.map((item, idx) => {
+        const active = view === item.id;
+        return (
+          <button
+            key={item.id}
+            ref={(el) => { tabRefs.current[item.id] = el; }}
+            id={tabIdOf(item.id)}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            aria-controls={panelIdOf(item.id)}
+            tabIndex={active ? 0 : -1}
+            className={inMockFrame ? "mock-t" : `wf-viewtab${active ? " on" : ""}`}
+            data-testid={`wf-view-${item.id}`}
+            onClick={() => setView(item.id)}
+            onKeyDown={(e) => onTabKeyDown(e, idx)}
+          >
+            {item.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  const activeStep = stepOf(activeSlotKey);
+  const activeLoaded = Boolean(loadedSlots[loopKey(activeSlotKey)]);
+  const activeStepIdx = LOOP_STEPS.findIndex((s) => s.id === activeStep);
+  const activeName = activeScreenId ? displayLabel(activeScreenId) : undefined;
+  useStationFrameTitle(inMockFrame ? (activeName ? `Wireframe: ${activeName}` : "Wireframe") : null);
+
   return (
     <div
       className="wf-unified"
@@ -313,45 +374,41 @@ export default function WireframeBody(props: { project: string; screenId?: strin
       data-screen={activeScreenId || undefined}
       data-artifact={activeArtifactId || undefined}
       data-view={view}
+      data-mock-look={inMockFrame || undefined}
     >
-      <div className="wf-viewbar">
-        <select
-          className="wf-in wf-sel wf-viewscreen"
-          aria-label="Screen"
-          data-testid="wf-screen-picker"
-          value={selectValue}
-          onChange={(e) => handleScreenChange(e.target.value)}
-        >
-          {!activeScreenId && !unlinkedArtifactId ? <option value="">Pick a screen</option> : null}
-          {!activeScreenId && unlinkedArtifactId ? <option value={UNLINKED_OPTION}>Unlinked mock</option> : null}
-          {screenOptions.map((s) => (
-            <option key={s.id} value={s.id}>{s.label}</option>
-          ))}
-        </select>
-        <div className="wf-viewtabs" role="tablist" aria-label="Screen view">
-          {VIEWS.map((item, idx) => {
-            const active = view === item.id;
-            return (
+      {inMockFrame ? (
+        <>
+          <StationSubbar>
+            <div className="wf-mockbar">
+              {viewTabs}
+              <span className="wf-mockbar-note">Three views of the same screen</span>
+              {screenPicker}
+            </div>
+          </StationSubbar>
+          <nav className="wf-steps" aria-label="Wireframe steps">
+            {LOOP_STEPS.map((s, idx) => (
               <button
-                key={item.id}
-                ref={(el) => { tabRefs.current[item.id] = el; }}
-                id={tabIdOf(item.id)}
+                key={s.id}
                 type="button"
-                role="tab"
-                aria-selected={active}
-                aria-controls={panelIdOf(item.id)}
-                tabIndex={active ? 0 : -1}
-                className={`wf-viewtab${active ? " on" : ""}`}
-                data-testid={`wf-view-${item.id}`}
-                onClick={() => setView(item.id)}
-                onKeyDown={(e) => onTabKeyDown(e, idx)}
+                className="wf-step"
+                data-testid={`wf-step-${s.id}`}
+                data-done={idx <= activeStepIdx || undefined}
+                aria-current={idx === activeStepIdx ? "step" : undefined}
+                disabled={idx > 0 && !activeLoaded}
+                onClick={() => { setStep(activeSlotKey, s.id); setView("mock"); }}
               >
-                {item.label}
+                <b>{s.label}</b>
+                <span>{s.hint}</span>
               </button>
-            );
-          })}
+            ))}
+          </nav>
+        </>
+      ) : (
+        <div className="wf-viewbar">
+          {screenPicker}
+          {viewTabs}
         </div>
-      </div>
+      )}
 
       <div
         id={mockPanelId}
@@ -397,6 +454,14 @@ export default function WireframeBody(props: { project: string; screenId?: strin
                 } : undefined}
                 onArtifactId={handleArtifactId}
                 onClearLink={() => handleClearLink(slotScreen)}
+                finalMock={inMockFrame ? {
+                  step: stepOf(slot.key),
+                  screenName: slotScreen ? displayLabel(slotScreen) : undefined,
+                  onStep: (step) => setStep(slot.key, step),
+                  onLoaded: (on) => setSlotLoaded(slot.key, on),
+                  onOpenBoxes: () => setView("boxes"),
+                  onCompare: () => setView("diff"),
+                } : undefined}
               />
             </div>
           );
