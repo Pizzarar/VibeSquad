@@ -162,6 +162,7 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     assert.match(await page.getByTestId("one-decide-count").innerText(), /^1 ask needs you$/);
     const chatAskCard = desk.locator("[data-ask-id]").filter({ hasText: "Review these changes?" });
     await chatAskCard.waitFor();
+    assert.equal(await desk.locator("[data-ask-id]").count(), 1, "Decide card count matches Decide count");
     assert.ok(await chatAskCard.getByRole("button", { name: /Approve/ }).isVisible(), "chat ask is answerable on Decide");
     await page.setViewportSize({ width: 320, height: 844 });
     await page.reload();
