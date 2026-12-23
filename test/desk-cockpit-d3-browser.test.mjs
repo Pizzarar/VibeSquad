@@ -134,7 +134,9 @@ test("right stack shares Decision Desk state after a failed send and a successfu
     await desk.getByText(action.ask).waitFor();
     await desk.getByText(proposal.ask).waitFor();
     assert.match(await page.getByTestId("one-decide-count").innerText(), /^14 asks need you$/);
-    assert.equal(await desk.locator("[data-ask-id]").count(), 14, "Decide card count matches Decide count");
+    // Non-counted sections (Waiting in chat, Blocked work, Stopped agents) also carry data-ask-id for Build tile jumps.
+    const askCards = desk.locator('[data-ask-id]:not([data-row-type="waiting-in-chat"]):not([data-row-type="blocked"]):not(.boring-decision-stopped-link)');
+    assert.equal(await askCards.count(), 14, "Decide card count matches Decide count");
     const choices = desk.locator('[data-ask-id="four-options"] .boring-decision-choices');
     const buttons = await choices.getByRole("button").evaluateAll(elements => elements.map(element => {
       const { width, height, top } = element.getBoundingClientRect();
