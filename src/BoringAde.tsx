@@ -405,31 +405,34 @@ export function boringSidebarModel(view: TeamView | undefined, now = Date.now(),
   };
   // 2.1: the hub lane (RiffBot/Overlord plus anything else parked in it) and every lane worker count, so these totals match the project badge.
   const hubNeedsYou = pinNeeds(zones.hub) + deskPins.reduce((n, p) => n + pinNeeds(p), 0);
-  const conversations = (view ? pinsForSquad(view).pinned : [])
-    .filter((p) => !isHubPin(p) && p.lane.id !== view?.team.id && p.lane.id !== bugs.pin?.lane.id) // the Bugs lane has its own desk row: never count it twice
-    .map((pin) => ({
-      laneId: pin.lane.id,
-      name: laneDisplayName(view!.team, pin.lane.id, [pin.lane]),
-      code: laneCode({ lanes: [...(view!.team.lanes ?? []), ...(pin.lane.dynamic ? [] : [pin.lane])] }, pin.lane.id),
-      topicLabel: laneTopicLabel(laneDisplayName(view!.team, pin.lane.id, [pin.lane]), pin.lane.topic),
-      pin,
-      brainstormId: pin.brainstorm?.agent.id ?? null,
-      brainstormStatus: pin.brainstorm?.agent.status ?? "none",
-      leadId: pin.lead?.agent.id ?? null,
-      leadStatus: pin.lead?.agent.status ?? "none",
-      needsYou: pinNeeds(pin),
-      err: pinErr(pin),
-      workerNeedsYou: countedItems(attentionItems(pin.workers ?? [], undefined, view?.members ?? [])).length,
-      running: pin.running,
-      age: boringConversationAge(pin, now),
-    }));
+  const lanePins = view ? pinsForSquad(view) : null;
+  const notDeskRow = (p: Pin) => !isHubPin(p) && p.lane.id !== view?.team.id && p.lane.id !== bugs.pin?.lane.id; // the Bugs lane has its own desk row: never count it twice
+  const toConversation = (pin: Pin) => ({
+    laneId: pin.lane.id,
+    name: laneDisplayName(view!.team, pin.lane.id, [pin.lane]),
+    code: laneCode({ lanes: [...(view!.team.lanes ?? []), ...(pin.lane.dynamic ? [] : [pin.lane])] }, pin.lane.id),
+    topicLabel: laneTopicLabel(laneDisplayName(view!.team, pin.lane.id, [pin.lane]), pin.lane.topic),
+    pin,
+    brainstormId: pin.brainstorm?.agent.id ?? null,
+    brainstormStatus: pin.brainstorm?.agent.status ?? "none",
+    leadId: pin.lead?.agent.id ?? null,
+    leadStatus: pin.lead?.agent.status ?? "none",
+    needsYou: pinNeeds(pin),
+    err: pinErr(pin),
+    workerNeedsYou: countedItems(attentionItems(pin.workers ?? [], undefined, view?.members ?? [])).length,
+    running: pin.running,
+    age: boringConversationAge(pin, now),
+  });
+  const conversations = (lanePins?.pinned ?? []).filter(notDeskRow).map(toConversation);
+  // idea-3140: completed lanes (state "done") for the overview's closed Done fold. null = no project data yet (never read as 0).
+  const doneConversations = lanePins ? lanePins.done.filter(notDeskRow).map(toConversation) : null;
   const totalNeedsYou = pending.length;
   const deskErr = pinErr(zones.hub) || deskPins.some(pinErr) || core.overlord.err || core.riffbot.err;
   const projectErr = errorAgents.size > 0;
   // R8-6: Overlord and RiffBot render their own badges on always-visible rows, so the Desk header counts only the remaining Desk workers (header + rows == hubNeedsYou).
   const deskWorkersNeedsYou = deskWorkers.filter(worker => isInNeedsYou(worker, now, view?.members ?? [])).length;
   const deskWorkersErr = deskWorkers.some(worker => errorAgents.has(worker.agent.id));
-  return { core, conversations, hubNeedsYou, totalNeedsYou, deskErr, projectErr, deskWorkersNeedsYou, deskWorkersErr };
+  return { core, conversations, doneConversations, hubNeedsYou, totalNeedsYou, deskErr, projectErr, deskWorkersNeedsYou, deskWorkersErr };
 }
 
 /**
@@ -490,21 +493,22 @@ export type LaneTableRow = {
 const zones0 = (model: ReturnType<typeof boringSidebarModel>, k: "overlord" | "riffbot") => (model.core[k].updatedAt ? ({ agent: { updatedAt: model.core[k].updatedAt } } as unknown as Pin["lead"]) : null);
 const timeOf = (iso?: string | null) => { const t = Date.parse(iso ?? ""); return Number.isNaN(t) ? 0 : t; };
 /** S9: one dense row per lane, urgency-sorted (needs you › running › most recent). The Project desk rows follow the lanes. */
-export function boringLaneTableRows(
-  model: ReturnType<typeof boringSidebarModel>,
-  feed: { lane: string; text: string; ts: string; type?: string }[] = [],
-): LaneTableRow[] {
+function workerSummary(ws: { agent: { status?: string }; attention?: { tone?: string } | null }[]) {
+  const live = ws.filter(boringWorkerIsLive).length;
+  return ws.length === 0 ? "—" : `${live} live${ws.length > live ? ` · ${ws.length - live} idle` : ""}`;
+}
+
+type BoringConversation = ReturnType<typeof boringSidebarModel>["conversations"][number];
+
+/** One Lanes-strip row per conversation (live lanes, and the overview's Done fold). */
+function boringConversationRows(convs: BoringConversation[], feed: { lane: string; text: string; ts: string; type?: string }[]): LaneTableRow[] {
   const lastFor = (c: { laneId: string; code: string }) => {
     const ids = new Set([c.laneId.toLowerCase(), c.code.replace(/^@/, "").toLowerCase()]);
     // R4: internal telemetry (log type "metric": hook-timing, mcp-alias, brief-orphan-conflict) is not what the lane did.
     const hit = feed.filter((e) => e.type !== "metric" && ids.has(String(e.lane ?? "").replace(/^@/, "").toLowerCase())).sort((a, b) => b.ts.localeCompare(a.ts))[0];
     return hit ? hit.text : "";
   };
-  const workerSummary = (ws: { agent: { status?: string }; attention?: { tone?: string } | null }[]) => {
-    const live = ws.filter(boringWorkerIsLive).length;
-    return ws.length === 0 ? "—" : `${live} live${ws.length > live ? ` · ${ws.length - live} idle` : ""}`;
-  };
-  const lanes: LaneTableRow[] = model.conversations.map((c) => {
+  return convs.map((c): LaneTableRow => {
     return {
       key: c.laneId, kind: "lane", laneId: c.laneId, label: c.name, topicLabel: c.topicLabel, code: c.code,
       brainstorm: c.brainstormStatus, lead: c.leadStatus,
@@ -513,6 +517,21 @@ export function boringLaneTableRows(
       sortAge: Math.max(timeOf(c.pin.brainstorm?.agent.updatedAt), timeOf(c.pin.lead?.agent.updatedAt), ...(c.pin.workers ?? []).map((w) => timeOf(w.agent.updatedAt))),
     };
   });
+}
+
+/** idea-3140: the overview's Done fold rows (completed lanes), newest first; null while the project's lane data is unknown. */
+export function boringDoneLaneRows(
+  model: ReturnType<typeof boringSidebarModel>,
+  feed: { lane: string; text: string; ts: string; type?: string }[] = [],
+): LaneTableRow[] | null {
+  return model.doneConversations ? boringConversationRows(model.doneConversations, feed).sort((a, b) => b.sortAge - a.sortAge) : null;
+}
+
+export function boringLaneTableRows(
+  model: ReturnType<typeof boringSidebarModel>,
+  feed: { lane: string; text: string; ts: string; type?: string }[] = [],
+): LaneTableRow[] {
+  const lanes = boringConversationRows(model.conversations, feed);
   lanes.sort((a, b) => b.needsYou - a.needsYou || b.running - a.running || b.sortAge - a.sortAge);
   const { overlord, riffbot, bugs } = model.core;
   // R2.6: the hub is ONE Desk row (Lead = Overlord, Brainstorm = RiffBot), then Bugs.
@@ -714,10 +733,14 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const activeAsleep = view ? isViewAsleep(view, folders) : false;
   const model = boringSidebarModel(view, now, activeAsleep);
   const laneRows = boringLaneTableRows(model, feedRows);
+  const doneLaneRows = boringDoneLaneRows(model, feedRows);
+  // idea-3140: the overview's Done fold (completed lanes) starts closed on every project.
+  const [doneFoldOpen, setDoneFoldOpen] = useState(false);
+  useEffect(() => setDoneFoldOpen(false), [view?.team.id]);
   const { core, conversations } = model;
   const zones = skyZonesFor(view);
   const hubPin = zones.hub;
-  const rightCardName = (t: CardTarget) => (t.key === "_bugs" ? "Bugs" : t.key === "_overlord" ? "Overlord" : t.key === "_riffbot" ? "RiffBot" : conversations.find((x) => x.laneId === t.key)?.name ?? "Lane");
+  const rightCardName = (t: CardTarget) => (t.key === "_bugs" ? "Bugs" : t.key === "_overlord" ? "Overlord" : t.key === "_riffbot" ? "RiffBot" : (conversations.find((x) => x.laneId === t.key) ?? model.doneConversations?.find((x) => x.laneId === t.key))?.name ?? "Lane");
 
   const currentConv = conversations.find((c) => c.laneId === selectedLaneId) ?? null;
   const currentPin: Pin | null = selectedLaneId === "_bugs" ? core.bugs.pin : currentConv?.pin ?? boringPinForLane(view, selectedLaneId);
@@ -1418,6 +1441,61 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     && banner.props.className === "exposed-network-banner");
   const squadState: "idle" | "busy" = view && !activeAsleep && (view.running ?? 0) > 0 ? "busy" : "idle";
   // data-rail-wide: Shell v2 lane/worker pages put the rail beside the page from 1091px (22% wide); Classic and phone keep the stacked rail.
+  const laneRowView = (view: TeamView, lane: BoringConversation, row: LaneTableRow) => {
+    const { laneId, pin } = lane;
+    const open = () => openLane(view, lane);
+    const apply = () => applyFromConversation(view.team.id, laneId, lane.name, liveBuddyId(pin) ?? pin.lead?.agent.id);
+    const canApply = ownerCanEdit && view.team.id !== UNASSIGNED.id;
+    const openLaneMenu = (event: MouseEvent<HTMLElement>) => {
+      openContextMenu(event, [
+        ...laneCtxItems(view, pin, {
+          displayName: lane.name,
+          onRemove: () => setRemovingPin({
+            pin,
+            name: lane.name,
+            returnTo: captureFocusReturn(typeof document === "undefined" ? null : document.activeElement),
+          }),
+        }),
+        ...(canApply ? [{ label: "Apply to Promise", run: apply }] : []),
+      ]);
+    };
+    return (
+      <article key={laneId} className={`boring-project-lane${lane.needsYou ? " attn" : ""}`} data-testid={`boring-lane-row-${laneId}`}>
+        <div className="boring-project-lane-head" onContextMenu={openLaneMenu}>
+          <button type="button" className="boring-lane-cell" onClick={open}>
+            <span className={`boring-dot ${glyphCls(lane.running ? "running" : "idle", lane.err ? "error" : lane.needsYou ? "needs-you" : null)}`} />
+            <span className="boring-lane-name" title={lane.topicLabel}>{lane.name}</span>
+            {lane.code && <code className="boring-lane-code">{lane.code}</code>}
+            {crunchMark(view, laneId, `ov-${laneId}`, pin.lane, true)}
+            {lane.needsYou > 0 && <span className="badge boring-badge">Needs you · {lane.needsYou}</span>}
+          </button>
+          <button type="button" className="boring-row-menu-btn" aria-haspopup="menu"
+            aria-label={`${lane.name} project lane actions`}
+            data-testid={`boring-lane-menu-${laneId}`} onClick={openLaneMenu}>
+            ⋯
+          </button>
+        </div>
+        <div className="boring-project-lane-roles">
+          {(["lead", "brainstorm"] as const).map(role => {
+            const member = pin[role];
+            const status = isLive(member) ? member.agent.status : "none";
+            const tone = member?.attention?.tone;
+            return (
+              <button key={role} type="button" className="boring-lane-cell" data-testid={`boring-project-${role}-${laneId}`}
+                onClick={() => pickRoleIn(view, pin, laneId, role)}>
+                <span className={`boring-dot ${glyphCls(status, tone)}`} />
+                <span>{role === "lead" ? "Lead" : "Brainstorm"}</span>
+                <span className="boring-lane-stat">{status === "none" ? "No agent" : status}</span>
+              </button>
+            );
+          })}
+        </div>
+        {pin.workers.length > 0 && workerList(view, pin, laneId, pin.workers,
+          `boring-project-workers-${laneId}`, `boring-project-workers-fold-${laneId}`, false, open, "boring-project-worker")}
+        {row.lastEvent && <p className="boring-lane-event">{row.lastEvent}</p>}
+      </article>
+    );
+  };
   return (
     <div className="boring-app" data-testid="boring-app" data-squad-state={squadState} data-shell={shellV2 ? "v2" : undefined} data-rail-wide={shellV2 ? "1091" : undefined} data-cockpit={cockpit || undefined}>
       {removingPin && <RemoveTeamDialog pin={removingPin.pin} displayName={removingPin.name} noun="lane" returnTo={removingPin.returnTo} onClose={() => setRemovingPin(null)} />}
@@ -1664,61 +1742,24 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
                   {conversations.length === 0 && <p>No lanes yet</p>}
                   {laneRows.flatMap(row => {
                     const lane = conversations.find(item => item.laneId === row.laneId);
-                    if (!lane) return [];
-                    const { laneId, pin } = lane;
-                    const open = () => openLane(view, lane);
-                    const apply = () => applyFromConversation(view.team.id, laneId, lane.name, liveBuddyId(pin) ?? pin.lead?.agent.id);
-                    const canApply = ownerCanEdit && view.team.id !== UNASSIGNED.id;
-                    const openLaneMenu = (event: MouseEvent<HTMLElement>) => {
-                      openContextMenu(event, [
-                        ...laneCtxItems(view, pin, {
-                          displayName: lane.name,
-                          onRemove: () => setRemovingPin({
-                            pin,
-                            name: lane.name,
-                            returnTo: captureFocusReturn(typeof document === "undefined" ? null : document.activeElement),
-                          }),
-                        }),
-                        ...(canApply ? [{ label: "Apply to Promise", run: apply }] : []),
-                      ]);
-                    };
-                    return (
-                      <article key={laneId} className={`boring-project-lane${lane.needsYou ? " attn" : ""}`} data-testid={`boring-lane-row-${laneId}`}>
-                        <div className="boring-project-lane-head" onContextMenu={openLaneMenu}>
-                          <button type="button" className="boring-lane-cell" onClick={open}>
-                            <span className={`boring-dot ${glyphCls(lane.running ? "running" : "idle", lane.err ? "error" : lane.needsYou ? "needs-you" : null)}`} />
-                            <span className="boring-lane-name" title={lane.topicLabel}>{lane.name}</span>
-                            {lane.code && <code className="boring-lane-code">{lane.code}</code>}
-                            {crunchMark(view, laneId, `ov-${laneId}`, pin.lane, true)}
-                            {lane.needsYou > 0 && <span className="badge boring-badge">Needs you · {lane.needsYou}</span>}
-                          </button>
-                          <button type="button" className="boring-row-menu-btn" aria-haspopup="menu"
-                            aria-label={`${lane.name} project lane actions`}
-                            data-testid={`boring-lane-menu-${laneId}`} onClick={openLaneMenu}>
-                            ⋯
-                          </button>
-                        </div>
-                        <div className="boring-project-lane-roles">
-                          {(["lead", "brainstorm"] as const).map(role => {
-                            const member = pin[role];
-                            const status = isLive(member) ? member.agent.status : "none";
-                            const tone = member?.attention?.tone;
-                            return (
-                              <button key={role} type="button" className="boring-lane-cell" data-testid={`boring-project-${role}-${laneId}`}
-                                onClick={() => pickRoleIn(view, pin, laneId, role)}>
-                                <span className={`boring-dot ${glyphCls(status, tone)}`} />
-                                <span>{role === "lead" ? "Lead" : "Brainstorm"}</span>
-                                <span className="boring-lane-stat">{status === "none" ? "No agent" : status}</span>
-                              </button>
-                            );
+                    return lane ? [laneRowView(view, lane, row)] : [];
+                  })}
+                  {doneLaneRows && doneLaneRows.length > 0 && (
+                    <div className="boring-done-lanes" data-testid="boring-done-lanes">
+                      <button type="button" className="boring-idle-toggle boring-done-lanes-toggle" data-testid="boring-done-lanes-toggle"
+                        aria-expanded={doneFoldOpen} aria-controls="boring-done-lanes-list" onClick={() => setDoneFoldOpen(o => !o)}>
+                        <span className="boring-idle-chev" aria-hidden="true">{doneFoldOpen ? "▾" : "▸"}</span>Done ({doneLaneRows.length})
+                      </button>
+                      {doneFoldOpen && (
+                        <div id="boring-done-lanes-list" className="boring-done-lanes-list" data-testid="boring-done-lanes-list">
+                          {doneLaneRows.flatMap(row => {
+                            const lane = model.doneConversations?.find(item => item.laneId === row.laneId);
+                            return lane ? [laneRowView(view, lane, row)] : [];
                           })}
                         </div>
-                        {pin.workers.length > 0 && workerList(view, pin, laneId, pin.workers,
-                          `boring-project-workers-${laneId}`, `boring-project-workers-fold-${laneId}`, false, open, "boring-project-worker")}
-                        {row.lastEvent && <p className="boring-lane-event">{row.lastEvent}</p>}
-                      </article>
-                    );
-                  })}
+                      )}
+                    </div>
+                  )}
                 </section>
               </>
             )}
