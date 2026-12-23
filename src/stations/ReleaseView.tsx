@@ -1,6 +1,7 @@
 import "./release.css";
 import type { FeedEntry } from "../demo";
 import type { BugsHits } from "../shellV2BugsHits";
+import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../ShellV2StationFrame";
 import type { PublishedReleaseRow, ReleaseCheckRow, ReleaseMeta } from "./releaseLogic";
 
 export interface ReleaseMockViewProps {
@@ -67,6 +68,8 @@ export function ReleaseInfoView({ name, meta, lines, loading = false, error = nu
 
 /** Final-mock Release view (active only under html[data-skin="final-mock"]). Never executes/publishes/tags/signs. */
 export function ReleaseMockView(p: ReleaseMockViewProps) {
+  const inMockFrame = useStationMockFrame();
+  useStationFrameTitle(inMockFrame ? "Release: ship a version" : null);
   const isFrozen = Boolean(p.meta.commit);
   const latestPublished = p.published[0] ?? null;
   const heroVersion = p.meta.release ?? latestPublished?.version ?? null;
@@ -75,39 +78,45 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
   const reportsHeading = latestPublished ? `Reports since ${latestPublished.version}` : "Open reports";
   const hits = p.bugsHits?.hits ?? [];
 
-  return (
-    <div className="station-release sr-mock-root mock-win" data-testid="release-station">
-      <div className="mock-ramp sr-mock-titlebar">
-        <span className="mock-px sr-mock-title">Release: ship a version</span>
-        <span className="mock-win-btns" aria-hidden="true">
-          <span className="mock-win-btn-min" />
-          <span className="mock-win-btn-max" />
-          <span className="mock-win-btn-close" />
-        </span>
+  const subbar = (
+    <div className="sr-mock-sub">
+      <div className="sr-mock-sub-left">
+        <button
+          type="button"
+          className="mock-t sr-mock-sub-btn"
+          data-testid="release-hold-btn"
+          aria-expanded={p.freezeOpen}
+          disabled={!p.ownerCanEdit || p.freezeBusy}
+          title={p.ownerCanEdit ? undefined : "Only the owner can hold or unfreeze release scope."}
+          onClick={p.onToggleFreeze}
+        >
+          {isFrozen ? "Unfreeze releases" : "Hold releases"}
+        </button>
+        <button type="button" className="mock-t sr-mock-sub-btn" onClick={p.onLastReport}>
+          Last report
+        </button>
+        <button type="button" className="mock-t sr-mock-sub-btn" onClick={p.onAskOverlord}>
+          Ask Overlord
+        </button>
       </div>
+      <span className="sr-mock-sub-note">Only checked builds get signed</span>
+    </div>
+  );
 
-      <div className="sr-mock-sub">
-        <div className="sr-mock-sub-left">
-          <button
-            type="button"
-            className="mock-t sr-mock-sub-btn"
-            data-testid="release-hold-btn"
-            aria-expanded={p.freezeOpen}
-            disabled={!p.ownerCanEdit || p.freezeBusy}
-            title={p.ownerCanEdit ? undefined : "Only the owner can hold or unfreeze release scope."}
-            onClick={p.onToggleFreeze}
-          >
-            {isFrozen ? "Unfreeze releases" : "Hold releases"}
-          </button>
-          <button type="button" className="mock-t sr-mock-sub-btn" onClick={p.onLastReport}>
-            Last report
-          </button>
-          <button type="button" className="mock-t sr-mock-sub-btn" onClick={p.onAskOverlord}>
-            Ask Overlord
-          </button>
+  return (
+    <div className={inMockFrame ? "station-release sr-mock-root" : "station-release sr-mock-root mock-win"} data-testid="release-station">
+      {!inMockFrame && (
+        <div className="mock-ramp sr-mock-titlebar">
+          <span className="mock-px sr-mock-title">Release: ship a version</span>
+          <span className="mock-win-btns" aria-hidden="true">
+            <span className="mock-win-btn-min" />
+            <span className="mock-win-btn-max" />
+            <span className="mock-win-btn-close" />
+          </span>
         </div>
-        <span className="sr-mock-sub-note">Only checked builds get signed</span>
-      </div>
+      )}
+
+      {inMockFrame ? <StationSubbar ownActions>{subbar}</StationSubbar> : subbar}
 
       {p.freezeOpen && (
         <div className="sr-mock-freeze-panel mock-well" role="region" aria-label={isFrozen ? "Unfreeze release scope" : "Freeze release scope"} data-testid="release-freeze-panel">

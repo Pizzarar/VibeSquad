@@ -10,6 +10,7 @@ import {
   type SchedulerWork,
 } from "./shellV2Logic";
 import { skyZonesFor } from "./skyZonesLogic";
+import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import { useStationProjects } from "./stations/project";
 import {
   boxLimitStale,
@@ -411,6 +412,8 @@ export function UsageMockView({
   onBackToSummary: () => void;
   detailsContent: ReactNode;
 }) {
+  const inMockFrame = useStationMockFrame();
+  useStationFrameTitle(inMockFrame ? "Usage: what's left" : null);
   const views = useStationProjects();
   const status = useSchedulerStatusForUsage();
 
@@ -482,6 +485,57 @@ export function UsageMockView({
     ? `${noDataCount} ${noDataCount === 1 ? "provider has" : "providers have"} no limit data`
     : formatEtAsOf(now);
 
+  const toolbar = (
+    <div className="usage-mock-toolbar" role="toolbar" aria-label="Usage controls">
+      <div className="usage-mock-toolbar-left">
+        {detailsOpen ? (
+          <button
+            type="button"
+            className="mock-t usage-mock-tb-btn"
+            data-testid="usage-mock-back"
+            onClick={onBackToSummary}
+          >
+            ← Summary
+          </button>
+        ) : null}
+        {data.squads && data.squads.length > 0 && (
+          <label className="usage-mock-squad-label">
+            <span className="usage-sr">Squad filter</span>
+            <select
+              className="usage-mock-select"
+              data-testid="usage-mock-squad-select"
+              aria-label="Squad filter"
+              value={activeSquad ?? ""}
+              onChange={(e) => onPickSquad(e.target.value || null)}
+            >
+              <option value="">All squads</option>
+              {data.squads.map((id) => (
+                <option key={id} value={id}>{squadLabel(id)}</option>
+              ))}
+            </select>
+          </label>
+        )}
+        <button
+          type="button"
+          className={`mock-t usage-mock-tb-btn${detailsOpen ? " is-active" : ""}`}
+          data-testid="usage-mock-routing"
+          onClick={() => onOpenTab("routing")}
+        >
+          Model routing
+        </button>
+        <button
+          type="button"
+          className="mock-t usage-mock-tb-btn"
+          data-testid="usage-mock-more"
+          onClick={() => onOpenTab(detailsOpen ? "overview" : "providers")}
+        >
+          {detailsOpen ? "Overview details" : "More"}
+        </button>
+      </div>
+      <span className="usage-mock-toolbar-note" data-testid="usage-mock-toolbar-note">{toolbarNote}</span>
+    </div>
+  );
+
   return (
     <div
       className={`usage-mock${stale ? " is-stale" : ""}`}
@@ -489,54 +543,7 @@ export function UsageMockView({
       data-view="usage-mock"
       aria-busy={stale}
     >
-      <div className="usage-mock-toolbar" role="toolbar" aria-label="Usage controls">
-        <div className="usage-mock-toolbar-left">
-          {detailsOpen ? (
-            <button
-              type="button"
-              className="mock-t usage-mock-tb-btn"
-              data-testid="usage-mock-back"
-              onClick={onBackToSummary}
-            >
-              ← Summary
-            </button>
-          ) : null}
-          {data.squads && data.squads.length > 0 && (
-            <label className="usage-mock-squad-label">
-              <span className="usage-sr">Squad filter</span>
-              <select
-                className="usage-mock-select"
-                data-testid="usage-mock-squad-select"
-                aria-label="Squad filter"
-                value={activeSquad ?? ""}
-                onChange={(e) => onPickSquad(e.target.value || null)}
-              >
-                <option value="">All squads</option>
-                {data.squads.map((id) => (
-                  <option key={id} value={id}>{squadLabel(id)}</option>
-                ))}
-              </select>
-            </label>
-          )}
-          <button
-            type="button"
-            className={`mock-t usage-mock-tb-btn${detailsOpen ? " is-active" : ""}`}
-            data-testid="usage-mock-routing"
-            onClick={() => onOpenTab("routing")}
-          >
-            Model routing
-          </button>
-          <button
-            type="button"
-            className="mock-t usage-mock-tb-btn"
-            data-testid="usage-mock-more"
-            onClick={() => onOpenTab(detailsOpen ? "overview" : "providers")}
-          >
-            {detailsOpen ? "Overview details" : "More"}
-          </button>
-        </div>
-        <span className="usage-mock-toolbar-note" data-testid="usage-mock-toolbar-note">{toolbarNote}</span>
-      </div>
+      {inMockFrame ? <StationSubbar>{toolbar}</StationSubbar> : toolbar}
 
       {detailsOpen ? (
         <div className="usage-mock-details" data-testid="usage-mock-details">

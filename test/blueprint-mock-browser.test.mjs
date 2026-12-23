@@ -302,8 +302,9 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     assert.equal(await inspector.getByText("Dead end", { exact: true }).count(), 1);
     assert.equal(await root.getByTestId("bp-mock-summary").textContent(), "3 dead ends, 7 working screens");
 
-    // Mock toolbar buttons exist and Fit/dead-ends toggle works
-    const toolbar = root.locator(".bp-mock-toolbar");
+    // Mock toolbar buttons exist and Fit/dead-ends toggle works (portaled into the shared station subbar)
+    const panel = page.getByTestId("shell-v2-station-panel");
+    const toolbar = panel.locator(".bp-mock-toolbar");
     await toolbar.getByRole("button", { name: "Show dead ends" }).waitFor();
     await toolbar.getByRole("button", { name: "Fit" }).click();
     await toolbar.getByRole("button", { name: "Rebuild map" }).waitFor();
@@ -345,7 +346,7 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     // Force dark theme right before contrast check & shot (in case app init reset dataset.theme)
     await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
     await page.waitForTimeout(100);
-    await checkContrast(root);
+    await checkContrast(panel);
     if (SHOTS_DIR) {
       await page.screenshot({ path: join(SHOTS_DIR, "blueprint-dark-1920x1040.png"), fullPage: false });
     }
@@ -375,7 +376,7 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     // Verify Light theme readability + screenshot
     await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
     await page.waitForTimeout(100);
-    await checkContrast(root);
+    await checkContrast(panel);
     if (SHOTS_DIR) {
       await page.screenshot({ path: join(SHOTS_DIR, "blueprint-light-1920x1040.png"), fullPage: false });
     }

@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { bustUrl, type BustRole } from "../boringBusts";
 import { prefillOverlordChat } from "../prefillOverlordChat";
 import { SKIN_EVENT, SKIN_VALUE } from "../shellV2Logic";
+import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../ShellV2StationFrame";
 import { useTheme } from "../useBotFace";
+import { useStationProject } from "./project";
 import "./gallery.css";
 import { StationConceptCard } from "./StationConceptCard";
 import type { StationDescriptor } from "./types";
@@ -157,6 +159,10 @@ function saveRoleDefaults(project: string, defaults: Record<string, boolean>): v
 
 export function GalleryStationBody({ project }: { project: string; screenId?: string; artifactId?: string }) {
   const skinOn = useFinalMockSkin();
+  const inMockFrame = useStationMockFrame();
+  const view = useStationProject(project);
+  const projectName = view?.team.name;
+  useStationFrameTitle(skinOn && inMockFrame ? (projectName ? `Gallery: how ${projectName} looks` : "Gallery") : null);
   const [manifest, setManifest] = useState<BustManifest | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [askNote, setAskNote] = useState<{ text: string; error?: boolean } | null>(null);
@@ -215,30 +221,33 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
 
   if (skinOn) {
     const swatches = MOCK_PALETTES[theme];
+    const mockToolbar = (
+      <div className="sg-toolbar sg-mock-toolbar">
+        <div className="sg-mock-toolbar-left">
+          <button type="button" className="mock-t" onClick={askOverlord}>Ask Overlord</button>
+          <div className="sg-mock-themes" role="group" aria-label="Gallery bust theme">
+            {(["dark", "light"] as const).map((option) => (
+              <button
+                key={option}
+                type="button"
+                className="mock-t"
+                aria-pressed={theme === option}
+                onClick={() => setOverrideTheme(option)}
+              >
+                {option === "dark" ? "Dark" : "Light"}
+              </button>
+            ))}
+          </div>
+          {askNote && (
+            <span className="sg-mock-ask-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</span>
+          )}
+        </div>
+        <span className="sg-mock-toolbar-right">Approved art only</span>
+      </div>
+    );
     return (
       <div className="sg-root sg-mock-root" data-testid="station-gallery-body">
-        <div className="sg-toolbar sg-mock-toolbar">
-          <div className="sg-mock-toolbar-left">
-            <button type="button" className="mock-t" onClick={askOverlord}>Ask Overlord</button>
-            <div className="sg-mock-themes" role="group" aria-label="Gallery bust theme">
-              {(["dark", "light"] as const).map((option) => (
-                <button
-                  key={option}
-                  type="button"
-                  className="mock-t"
-                  aria-pressed={theme === option}
-                  onClick={() => setOverrideTheme(option)}
-                >
-                  {option === "dark" ? "Dark" : "Light"}
-                </button>
-              ))}
-            </div>
-            {askNote && (
-              <span className="sg-mock-ask-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</span>
-            )}
-          </div>
-          <span className="sg-mock-toolbar-right">Approved art only</span>
-        </div>
+        {inMockFrame ? <StationSubbar ownActions>{mockToolbar}</StationSubbar> : mockToolbar}
 
         <div className="sg-mock-scroll">
           <section className="sg-mock-cast-wrap" aria-label="Agent mascot cast">

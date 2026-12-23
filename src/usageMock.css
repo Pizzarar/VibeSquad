@@ -30,6 +30,16 @@ html[data-skin="final-mock"] .usage-mock-toolbar {
   border-bottom: 1px solid var(--line);
 }
 
+html[data-skin="final-mock"] .shell-v2-station-subbar-slot .usage-mock-toolbar {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  padding: 0 4px 0 0;
+  background: transparent;
+  border-bottom: 0;
+}
+
 html[data-skin="final-mock"] .usage-mock-toolbar-left {
   display: flex;
   align-items: center;

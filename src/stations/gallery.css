@@ -429,6 +429,15 @@ html[data-skin="final-mock"] .sg-mock-toolbar {
   flex-wrap: nowrap;
 }
 
+html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sg-mock-toolbar {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  padding: 0 4px 0 0;
+  background: transparent;
+}
+
 html[data-skin="final-mock"] .sg-mock-toolbar-left {
   display: flex;
   align-items: center;
@@ -456,13 +465,15 @@ html[data-skin="final-mock"] .sg-mock-toolbar button.mock-t {
 }
 
 html[data-skin="final-mock"] .sg-mock-toolbar button.mock-t:hover:not(:disabled),
-html[data-skin="final-mock"] .sg-mock-toolbar button.mock-t[aria-pressed="true"] {
+html[data-skin="final-mock"] .sg-mock-toolbar button.mock-t[aria-pressed="true"],
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar-slot .sg-mock-toolbar button.mock-t[aria-pressed="true"] {
   background: var(--violet, #9b72e8);
   color: var(--mock-ink, #07040f);
 }
 
 html[data-skin="final-mock"][data-theme="light"] .sg-mock-toolbar button.mock-t:hover:not(:disabled),
-html[data-skin="final-mock"][data-theme="light"] .sg-mock-toolbar button.mock-t[aria-pressed="true"] {
+html[data-skin="final-mock"][data-theme="light"] .sg-mock-toolbar button.mock-t[aria-pressed="true"],
+html[data-vibe="boring"][data-skin="final-mock"][data-theme="light"] .shell-v2-station-subbar-slot .sg-mock-toolbar button.mock-t[aria-pressed="true"] {
   background: var(--violet, #9a7fe0);
   color: #2b1840;
 }

@@ -344,7 +344,7 @@ test("B10 Storybook final-mock dark 1920x1040: layout, Follow filter, playthroug
 
     // Ensure final-mock root + title bar + Follow + map + bottom 2-col render
     assert.equal(await view.getAttribute("data-skin-view"), "final-mock");
-    await page.locator(".sb-mock-ramp").waitFor();
+    await page.getByTestId("shell-v2-station-ramp").waitFor();
     await page.getByTestId("sb-mock-follow").waitFor();
     await page.getByTestId("sb-mock-scene").waitFor();
     await page.getByTestId("sb-mock-aside").waitFor();

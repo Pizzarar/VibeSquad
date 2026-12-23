@@ -34,6 +34,7 @@ import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardIt
 import { TEAMS, subscribeTeams, teamsSettledNow, useTeams } from "./teams";
 import { StudioWorkspace } from "./storybook/StudioWorkspace";
 import { storybookProjectFromSearch, storybookUrlWithProject } from "./storybook/studioGraphModel";
+import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./storybook.css";
 
 // ── open/close store (module-level, like openOverlay) ───────────────────────────
@@ -1251,21 +1252,27 @@ export function buildStoryMap(
 }
 
 function FinalMockStorybookFrame({ name, onClose, children }: { name: string; onClose: () => void; children: React.ReactNode }) {
+  const inMockFrame = useStationMockFrame();
+  useStationFrameTitle(inMockFrame ? (name ? `Storybook: ${name}` : "Storybook") : null);
   return (
-    <section className="sb-root sb-mock-win mock-win" data-testid="storybook-view" data-skin-view="final-mock" aria-label={name ? `Storybook: ${name}` : "Storybook"}>
-      <header className="mock-ramp sb-mock-ramp">
-        <span className="mock-px sb-mock-ramp-title">{name ? `Storybook: ${name}` : "Storybook"}</span>
-        <span className="mock-win-btns" aria-hidden="true">
-          <i className="mock-win-btn-min" />
-          <i className="mock-win-btn-max" />
-          <i className="mock-win-btn-close" />
-        </span>
-      </header>
-      <div className="sb-mock-subbar">
-        <div className="sb-mock-subbar-left">
-          <button type="button" className="mock-t sb-mock-standalone-only" data-testid="sb-back" onClick={() => onClose()}>← Back</button>
+    <section className={inMockFrame ? "sb-root sb-mock-win sb-mock-in-frame" : "sb-root sb-mock-win mock-win"} data-testid="storybook-view" data-skin-view="final-mock" aria-label={name ? `Storybook: ${name}` : "Storybook"}>
+      {!inMockFrame && (
+        <header className="mock-ramp sb-mock-ramp">
+          <span className="mock-px sb-mock-ramp-title">{name ? `Storybook: ${name}` : "Storybook"}</span>
+          <span className="mock-win-btns" aria-hidden="true">
+            <i className="mock-win-btn-min" />
+            <i className="mock-win-btn-max" />
+            <i className="mock-win-btn-close" />
+          </span>
+        </header>
+      )}
+      {!inMockFrame && (
+        <div className="sb-mock-subbar">
+          <div className="sb-mock-subbar-left">
+            <button type="button" className="mock-t sb-mock-standalone-only" data-testid="sb-back" onClick={() => onClose()}>← Back</button>
+          </div>
         </div>
-      </div>
+      )}
       <div className="sb-mock-state-body">{children}</div>
     </section>
   );
@@ -1707,6 +1714,8 @@ function StorybookLoading({ onClose }: { onClose: () => void }) {
 
 function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onNeedsYou }: StorybookViewProps) {
   const { finalMock, lightTheme } = useFinalMockState();
+  const inMockFrame = useStationMockFrame();
+  useStationFrameTitle(finalMock && inMockFrame ? (name ? `Storybook: ${name}` : "Storybook") : null);
   const [state, setState] = useState<LoadState>(initial ? { kind: "ok", snap: initial } : { kind: "loading" });
   const [mockView, setMockView] = useState<"map" | "tabs">("map");
   const [viewsOpen, setViewsOpen] = useState(false);
@@ -2212,58 +2221,66 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       openReviewRow(e);
     };
 
-    return (
-      <section ref={rootRef} className="sb-root sb-mock-win mock-win" data-testid="storybook-view" data-skin-view="final-mock" aria-label={`Storybook: ${name}`}>
-        <header className="mock-ramp sb-mock-ramp">
-          <span className="mock-px sb-mock-ramp-title">{name ? `Storybook: ${name}` : "Storybook"}</span>
-          <span className="mock-win-btns" aria-hidden="true">
-            <i className="mock-win-btn-min" />
-            <i className="mock-win-btn-max" />
-            <i className="mock-win-btn-close" />
-          </span>
-        </header>
-
-        <div className="sb-mock-subbar">
-          <div className="sb-mock-subbar-left">
+    const subbar = (
+      <div className="sb-mock-subbar">
+        <div className="sb-mock-subbar-left">
+          {!inMockFrame && (
             <button type="button" className="mock-t sb-mock-standalone-only" data-testid="sb-back" onClick={() => onClose()}>← Back</button>
-            {mockView === "map" ? (
-              <>
-                <button type="button" className="mock-t" data-testid="sb-mock-restart" disabled={!storyMap?.startId} onClick={handleRestart}>Play from the start</button>
-                <button type="button" className="mock-t" data-testid="sb-mock-back-step" disabled={playPath.length <= 1} onClick={handleBackStep}>Back a step</button>
-                <button type="button" className="mock-t" data-testid="sb-mock-riff" disabled={!snap} onClick={() => handleRiff(currentNode)}>Riff on this scene</button>
-              </>
-            ) : (
-              <button type="button" className="mock-t" data-testid="sb-mock-to-map" onClick={() => setMockView("map")}>← Story map</button>
-            )}
-            <div className="sb-mock-views-wrap">
-              <button type="button" className="mock-t" data-testid="sb-mock-views-btn" aria-expanded={viewsOpen} onClick={() => setViewsOpen(o => !o)}>Views ▾</button>
-              {viewsOpen && (
-                <div className="sb-mock-views-menu" role="menu" aria-label="Storybook views" data-testid="sb-mock-views-menu">
-                  <button type="button" role="menuitem" className="mock-t" aria-current={mockView === "map" ? "true" : undefined} onClick={() => { setViewsOpen(false); setMockView("map"); }}>Story map</button>
-                  {TABS.filter(t => t.built).map(({ id: t, label }) => (
-                    <button key={t} type="button" role="menuitem" className="mock-t" data-testid={`sb-mock-view-${t}`} aria-current={mockView === "tabs" && tab === t ? "true" : undefined} onClick={() => openClassicTab(t)}>
-                      {label}{t === "problems" ? ` (${problems})` : ""}
-                    </button>
-                  ))}
-                  {snap && <button type="button" role="menuitem" className="mock-t" onClick={() => { setViewsOpen(false); setGuideOpen(true); }}>How to use</button>}
-                </div>
-              )}
-            </div>
-            <button type="button" className="mock-t" data-testid="sb-refresh" aria-busy={busy} disabled={busy || state.kind === "loading"} onClick={() => void refresh()}>
-              {busy ? "Refreshing…" : "Refresh"}
-            </button>
-          </div>
-          <div className="sb-mock-subbar-right">
-            {needsYou > 0 && onNeedsYou && (
-              <button type="button" className="mock-t sb-mock-needs" data-testid="sb-needs-you" onClick={onNeedsYou}>{needsYou} need{needsYou === 1 ? "s" : ""} you</button>
-            )}
-            {snap && mockSummaryText && (
-              <span className="sb-mock-summary" data-testid="sb-mock-summary" title={`${snap.ref} @ ${snap.sha} · generated ${snap.generatedAt}`}>
-                {mockSummaryText}
-              </span>
+          )}
+          {mockView === "map" ? (
+            <>
+              <button type="button" className="mock-t" data-testid="sb-mock-restart" disabled={!storyMap?.startId} onClick={handleRestart}>Play from the start</button>
+              <button type="button" className="mock-t" data-testid="sb-mock-back-step" disabled={playPath.length <= 1} onClick={handleBackStep}>Back a step</button>
+              <button type="button" className="mock-t" data-testid="sb-mock-riff" disabled={!snap} onClick={() => handleRiff(currentNode)}>Riff on this scene</button>
+            </>
+          ) : (
+            <button type="button" className="mock-t" data-testid="sb-mock-to-map" onClick={() => setMockView("map")}>← Story map</button>
+          )}
+          <div className="sb-mock-views-wrap">
+            <button type="button" className="mock-t" data-testid="sb-mock-views-btn" aria-expanded={viewsOpen} onClick={() => setViewsOpen(o => !o)}>Views ▾</button>
+            {viewsOpen && (
+              <div className="sb-mock-views-menu" role="menu" aria-label="Storybook views" data-testid="sb-mock-views-menu">
+                <button type="button" role="menuitem" className="mock-t" aria-current={mockView === "map" ? "true" : undefined} onClick={() => { setViewsOpen(false); setMockView("map"); }}>Story map</button>
+                {TABS.filter(t => t.built).map(({ id: t, label }) => (
+                  <button key={t} type="button" role="menuitem" className="mock-t" data-testid={`sb-mock-view-${t}`} aria-current={mockView === "tabs" && tab === t ? "true" : undefined} onClick={() => openClassicTab(t)}>
+                    {label}{t === "problems" ? ` (${problems})` : ""}
+                  </button>
+                ))}
+                {snap && <button type="button" role="menuitem" className="mock-t" onClick={() => { setViewsOpen(false); setGuideOpen(true); }}>How to use</button>}
+              </div>
             )}
           </div>
+          <button type="button" className="mock-t" data-testid="sb-refresh" aria-busy={busy} disabled={busy || state.kind === "loading"} onClick={() => void refresh()}>
+            {busy ? "Refreshing…" : "Refresh"}
+          </button>
         </div>
+        <div className="sb-mock-subbar-right">
+          {needsYou > 0 && onNeedsYou && (
+            <button type="button" className="mock-t sb-mock-needs" data-testid="sb-needs-you" onClick={onNeedsYou}>{needsYou} need{needsYou === 1 ? "s" : ""} you</button>
+          )}
+          {snap && mockSummaryText && (
+            <span className="sb-mock-summary" data-testid="sb-mock-summary" title={`${snap.ref} @ ${snap.sha} · generated ${snap.generatedAt}`}>
+              {mockSummaryText}
+            </span>
+          )}
+        </div>
+      </div>
+    );
+
+    return (
+      <section ref={rootRef} className={inMockFrame ? "sb-root sb-mock-win sb-mock-in-frame" : "sb-root sb-mock-win mock-win"} data-testid="storybook-view" data-skin-view="final-mock" aria-label={`Storybook: ${name}`}>
+        {!inMockFrame && (
+          <header className="mock-ramp sb-mock-ramp">
+            <span className="mock-px sb-mock-ramp-title">{name ? `Storybook: ${name}` : "Storybook"}</span>
+            <span className="mock-win-btns" aria-hidden="true">
+              <i className="mock-win-btn-min" />
+              <i className="mock-win-btn-max" />
+              <i className="mock-win-btn-close" />
+            </span>
+          </header>
+        )}
+
+        {inMockFrame ? <StationSubbar>{subbar}</StationSubbar> : subbar}
 
         {(mockChatNote || notice || checked) && (
           <div className="sb-mock-notice" role="status" data-testid="sb-mock-notice">

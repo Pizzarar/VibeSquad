@@ -366,14 +366,14 @@ html[data-skin="final-mock"][data-plain="1"] .mock-stars {
 }
 
 html[data-skin="final-mock"][data-plain="1"] .mock-win {
-  border-image: none;
+  border-image-source: none;
   border: 1px solid var(--line);
   padding: 5px 9px 9px 5px;
   background: var(--panel);
 }
 
 html[data-skin="final-mock"][data-plain="1"] .mock-well {
-  border-image: none;
+  border-image-source: none;
   border: 1px solid var(--line);
   background: var(--bg);
 }
@@ -389,27 +389,27 @@ html[data-skin="final-mock"][data-plain="1"] .mock-win-btns {
 }
 
 html[data-skin="final-mock"][data-plain="1"] .mock-rule {
-  border-image: none;
+  border-image-source: none;
   height: 1px;
   background: var(--line);
 }
 
 html[data-skin="final-mock"][data-plain="1"] .mock-b1 {
-  border-image: none;
+  border-image-source: none;
   border: 1px solid var(--cyan-fill);
   background: var(--cyan-fill);
   color: var(--on-cyan-fill);
 }
 
 html[data-skin="final-mock"][data-plain="1"] .mock-b2 {
-  border-image: none;
+  border-image-source: none;
   border: 1px solid var(--line);
   background: var(--panel-hi);
   color: var(--text);
 }
 
 html[data-skin="final-mock"][data-plain="1"] .mock-chip {
-  border-image: none;
+  border-image-source: none;
   border: 1px solid var(--mock-chip-bg);
   background: var(--mock-chip-bg);
   color: var(--mock-ink-btn);
@@ -523,7 +523,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-wi
   overflow: hidden;
 }
 html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-station-panel.mock-win {
-  border-image: none;
+  border-image-source: none;
   border: 1px solid var(--line);
   padding: 5px 9px 9px 5px;
   background: var(--panel);
@@ -1164,7 +1164,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-decide .shell-v2
   justify-content: center;
 }
 html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-mock-decide .shell-v2-decide-count {
-  border-image: none;
+  border-image-source: none;
   border: 1px solid var(--mock-chip-bg);
   background: var(--mock-chip-bg);
 }

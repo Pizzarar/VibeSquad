@@ -327,7 +327,7 @@ test("Release final-mock dark 1920x1040: layout, fonts, contrast, side-by-side s
     });
     assert.ok(fonts.includes("DotGothic16"), `expected DotGothic16 loaded, got ${JSON.stringify(fonts)}`);
     assert.equal(await page.getByTestId("release-meta").innerText(), "0.4.1 beta 1");
-    assert.equal(await page.locator(".mock-win-btns").getAttribute("aria-hidden"), "true");
+    assert.equal(await page.getByTestId("shell-v2-station-ramp").locator(".mock-win-btns").getAttribute("aria-hidden"), "true");
     assert.equal(await page.locator(".sr-mock-report-row").count(), 3);
     assert.equal(await page.locator(".sr-mock-out-row").count(), 4);
     assert.match(await page.getByTestId("release-note").innerText(), /Release Desk/);
@@ -357,7 +357,7 @@ test("Release final-mock plain mode falls back cleanly", { skip, timeout: 120_00
   await openReleasePage(t, makeFixture({ frozen: true }), { skin: true, theme: "dark", plain: true, shot: plainShot }, async ({ page }) => {
     const styles = await page.evaluate(() => ({
       plain: document.documentElement.dataset.plain,
-      winBorderImage: getComputedStyle(document.querySelector(".sr-mock-root")).borderImageSource,
+      winBorderImage: getComputedStyle(document.querySelector('[data-testid="shell-v2-station-panel"]')).borderImageSource,
       ruleBorderImage: getComputedStyle(document.querySelector(".mock-rule")).borderImageSource,
     }));
     assert.equal(styles.plain, "1");

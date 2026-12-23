@@ -13,6 +13,7 @@ import {
 import { DEMO } from "./demoFlag";
 import { ProjectTabs } from "./ProjectTabs";
 import { SKIN_EVENT, SKIN_VALUE } from "./shellV2Logic";
+import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import { useStorybookPresent } from "./StorybookView";
 import { vsListProjectMedia } from "./vsFiles";
 import type { TeamView } from "./teams";
@@ -393,6 +394,8 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   targets: RewireTargets;
 }) {
   const skinOn = useFinalMockSkin();
+  const inMockFrame = useStationMockFrame();
+  useStationFrameTitle(skinOn && inMockFrame ? "Blueprint: how the screens connect" : null);
   const storybookPresent = useStorybookPresent(projectId);
   const [graph, setGraph] = useState<BlueprintGraph>();
   const [attempt, setAttempt] = useState(0);
@@ -731,65 +734,71 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     }, stage, layout));
   }
 
+  const mockToolbar = skinOn ? (
+    <div className="bp-toolbar bp-mock-toolbar">
+      <button type="button" className="mock-t" disabled={pickingTarget} aria-pressed={health === "dead"}
+        onClick={() => { setHealth(health === "dead" ? "all" : "dead"); setHovered(undefined); moveCamera(); }}>
+        {health === "dead" ? "Show all screens" : "Show dead ends"}
+      </button>
+      <button type="button" className="mock-t" onClick={() => moveCamera(fitViewport(stage, layout))}>Fit</button>
+      <button type="button" className="mock-t" aria-busy={busy} disabled={busy} onClick={refresh}>Rebuild map</button>
+      <details className="bp-mock-tools" open={toolsOpen} onToggle={(event) => setToolsOpen(event.currentTarget.open)}>
+        <summary className="mock-t">Filters ▾</summary>
+        <div className="bp-mock-tools-menu" role="group" aria-label="Blueprint filters and tools">
+          <div className="bp-tools" role="group" aria-label="Health filters">
+            {filters.map((filter) => (
+              <button key={filter} type="button" disabled={pickingTarget} aria-pressed={health === filter} onClick={() => {
+                setHealth(filter);
+                setHovered(undefined);
+                moveCamera();
+              }}>{healthLabels[filter]} <span>{counts[filter]}</span></button>
+            ))}
+          </div>
+          <input ref={searchRef} disabled={pickingTarget} type="search" aria-label="Search Blueprint" placeholder="Search nodes" value={search}
+            onChange={(event) => { setSearch(event.target.value); setHovered(undefined); moveCamera(); }} />
+          <div className="bp-tools">
+            <button className="bp-controls" type="button" aria-pressed={showControls} disabled={pickingTarget || !controlCount}
+              onClick={() => { setShowControls(!showControls); setHovered(undefined); moveCamera(); }}>
+              {showControls ? `Controls (${controlCount})` : "Show controls"}
+            </button>
+            <div className="bp-tools bp-zoom" role="group" aria-label="Canvas zoom">
+              <button type="button" aria-label="Zoom out" onClick={() => zoom(1 / 1.25)}>−</button>
+              <output aria-label="Zoom level">{Math.round(view.scale * 100)}%</output>
+              <button type="button" aria-label="Zoom in" onClick={() => zoom(1.25)}>+</button>
+            </div>
+            <button type="button" ref={rewireToggle} aria-pressed={rewire.step !== "off"} disabled={!graph}
+              onClick={() => {
+                setToolsOpen(false);
+                if (rewire.step === "off") {
+                  setSourceFeedback("");
+                  setHovered(undefined);
+                  moveCamera();
+                  changeRewire({ type: "toggle" });
+                } else cancelRewire();
+              }}>Rewire</button>
+            <button type="button" aria-expanded={inspector} aria-controls={inspector ? "bp-inspector" : undefined}
+              onClick={() => { setToolsOpen(false); if (inspector) closeInspector(); else setInspector(true); }}>Inspector</button>
+          </div>
+        </div>
+      </details>
+      <span className="bp-mock-map-note">
+        {busy ? (graph ? "Refreshing map…" : "Loading map…") : graph?.truncated ? `Partial map of ${name}` : `Live map of ${name}`}
+      </span>
+    </div>
+  ) : null;
+
   return (
     <main className="bp-root" data-testid="blueprint-view"
       data-owns-escape={(rewire.step !== "off" || toolsOpen || Boolean(search)) || undefined}>
-      <header className="bp-header">
-        <button type="button" onClick={onClose}>← Back</button>
-        <h1><span>Blueprint</span> · {name}</h1>
-        <ProjectTabs projectId={projectId} name={name} active="blueprint" storybookPresent={storybookPresent} />
-      </header>
+      {!(skinOn && inMockFrame) && (
+        <header className="bp-header">
+          <button type="button" onClick={onClose}>← Back</button>
+          <h1><span>Blueprint</span> · {name}</h1>
+          <ProjectTabs projectId={projectId} name={name} active="blueprint" storybookPresent={storybookPresent} />
+        </header>
+      )}
       {skinOn ? (
-        <div className="bp-toolbar bp-mock-toolbar">
-          <button type="button" className="mock-t" disabled={pickingTarget} aria-pressed={health === "dead"}
-            onClick={() => { setHealth(health === "dead" ? "all" : "dead"); setHovered(undefined); moveCamera(); }}>
-            {health === "dead" ? "Show all screens" : "Show dead ends"}
-          </button>
-          <button type="button" className="mock-t" onClick={() => moveCamera(fitViewport(stage, layout))}>Fit</button>
-          <button type="button" className="mock-t" aria-busy={busy} disabled={busy} onClick={refresh}>Rebuild map</button>
-          <details className="bp-mock-tools" open={toolsOpen} onToggle={(event) => setToolsOpen(event.currentTarget.open)}>
-            <summary className="mock-t">Filters ▾</summary>
-            <div className="bp-mock-tools-menu" role="group" aria-label="Blueprint filters and tools">
-              <div className="bp-tools" role="group" aria-label="Health filters">
-                {filters.map((filter) => (
-                  <button key={filter} type="button" disabled={pickingTarget} aria-pressed={health === filter} onClick={() => {
-                    setHealth(filter);
-                    setHovered(undefined);
-                    moveCamera();
-                  }}>{healthLabels[filter]} <span>{counts[filter]}</span></button>
-                ))}
-              </div>
-              <input ref={searchRef} disabled={pickingTarget} type="search" aria-label="Search Blueprint" placeholder="Search nodes" value={search}
-                onChange={(event) => { setSearch(event.target.value); setHovered(undefined); moveCamera(); }} />
-              <div className="bp-tools">
-                <button className="bp-controls" type="button" aria-pressed={showControls} disabled={pickingTarget || !controlCount}
-                  onClick={() => { setShowControls(!showControls); setHovered(undefined); moveCamera(); }}>
-                  {showControls ? `Controls (${controlCount})` : "Show controls"}
-                </button>
-                <div className="bp-tools bp-zoom" role="group" aria-label="Canvas zoom">
-                  <button type="button" aria-label="Zoom out" onClick={() => zoom(1 / 1.25)}>−</button>
-                  <output aria-label="Zoom level">{Math.round(view.scale * 100)}%</output>
-                  <button type="button" aria-label="Zoom in" onClick={() => zoom(1.25)}>+</button>
-                </div>
-                <button type="button" ref={rewireToggle} aria-pressed={rewire.step !== "off"} disabled={!graph}
-                  onClick={() => {
-                    setToolsOpen(false);
-                    if (rewire.step === "off") {
-                      setSourceFeedback("");
-                      setHovered(undefined);
-                      moveCamera();
-                      changeRewire({ type: "toggle" });
-                    } else cancelRewire();
-                  }}>Rewire</button>
-                <button type="button" aria-expanded={inspector} aria-controls={inspector ? "bp-inspector" : undefined}
-                  onClick={() => { setToolsOpen(false); if (inspector) closeInspector(); else setInspector(true); }}>Inspector</button>
-              </div>
-            </div>
-          </details>
-          <span className="bp-mock-map-note">
-            {busy ? (graph ? "Refreshing map…" : "Loading map…") : graph?.truncated ? `Partial map of ${name}` : `Live map of ${name}`}
-          </span>
-        </div>
+        inMockFrame ? <StationSubbar>{mockToolbar}</StationSubbar> : mockToolbar
       ) : (
         <div className="bp-toolbar">
           <div className="bp-tools" role="group" aria-label="Health filters">

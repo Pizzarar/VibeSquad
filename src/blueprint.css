@@ -293,25 +293,36 @@ html[data-skin="final-mock"][data-theme="light"] .bp-root {
   --bp-dot: #9e8199;
 }
 
-/* Sub-toolbar (34px, plum) */
-html[data-skin="final-mock"] .bp-root .bp-mock-toolbar {
+/* Sub-toolbar (34px, plum) — works both inline and when portaled into .shell-v2-station-subbar-slot */
+html[data-skin="final-mock"] .bp-mock-toolbar {
   box-sizing: border-box;
+  display: flex;
+  align-items: center;
   min-height: 34px;
   height: 34px;
   padding: 0 8px 0 6px;
   gap: 4px;
   flex-wrap: nowrap;
   border-bottom: 0;
-  background: var(--bp-control);
+  background: var(--panel-hi);
 }
 
-html[data-skin="final-mock"] .bp-root .bp-mock-toolbar > button.mock-t,
-html[data-skin="final-mock"] .bp-root .bp-mock-tools > summary.mock-t {
+html[data-skin="final-mock"] .shell-v2-station-subbar-slot .bp-mock-toolbar {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  padding: 0 4px 0 0;
+  background: transparent;
+}
+
+html[data-skin="final-mock"] .bp-mock-toolbar > button.mock-t,
+html[data-skin="final-mock"] .bp-mock-tools > summary.mock-t {
   border: 0;
   border-radius: 0;
   box-shadow: none;
   background: transparent;
-  color: var(--bp-body);
+  color: var(--mock-body);
   font-size: 13px;
   font-weight: 600;
   height: 26px;
@@ -324,31 +335,35 @@ html[data-skin="final-mock"] .bp-root .bp-mock-tools > summary.mock-t {
   white-space: nowrap;
 }
 
-html[data-skin="final-mock"] .bp-root .bp-mock-tools > summary.mock-t::-webkit-details-marker {
+html[data-skin="final-mock"] .bp-mock-tools > summary.mock-t::-webkit-details-marker {
   display: none;
 }
 
-html[data-skin="final-mock"] .bp-root .bp-mock-toolbar > button.mock-t:hover:not(:disabled),
-html[data-skin="final-mock"] .bp-root .bp-mock-toolbar > button.mock-t[aria-pressed="true"],
-html[data-skin="final-mock"] .bp-root .bp-mock-tools[open] > summary.mock-t,
-html[data-skin="final-mock"] .bp-root .bp-mock-tools > summary.mock-t:hover {
+html[data-skin="final-mock"] .bp-mock-toolbar > button.mock-t:hover:not(:disabled),
+html[data-skin="final-mock"] .bp-mock-toolbar > button.mock-t[aria-pressed="true"],
+html[data-skin="final-mock"] .bp-mock-tools[open] > summary.mock-t,
+html[data-skin="final-mock"] .bp-mock-tools > summary.mock-t:hover,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar-slot .bp-mock-toolbar > button.mock-t[aria-pressed="true"],
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar-slot .bp-mock-tools[open] > summary.mock-t {
   background: var(--violet);
   color: var(--mock-ink, #07040f);
 }
 
-html[data-skin="final-mock"][data-theme="light"] .bp-root .bp-mock-toolbar > button.mock-t:hover:not(:disabled),
-html[data-skin="final-mock"][data-theme="light"] .bp-root .bp-mock-toolbar > button.mock-t[aria-pressed="true"],
-html[data-skin="final-mock"][data-theme="light"] .bp-root .bp-mock-tools[open] > summary.mock-t,
-html[data-skin="final-mock"][data-theme="light"] .bp-root .bp-mock-tools > summary.mock-t:hover {
+html[data-skin="final-mock"][data-theme="light"] .bp-mock-toolbar > button.mock-t:hover:not(:disabled),
+html[data-skin="final-mock"][data-theme="light"] .bp-mock-toolbar > button.mock-t[aria-pressed="true"],
+html[data-skin="final-mock"][data-theme="light"] .bp-mock-tools[open] > summary.mock-t,
+html[data-skin="final-mock"][data-theme="light"] .bp-mock-tools > summary.mock-t:hover,
+html[data-vibe="boring"][data-skin="final-mock"][data-theme="light"] .shell-v2-station-subbar-slot .bp-mock-toolbar > button.mock-t[aria-pressed="true"],
+html[data-vibe="boring"][data-skin="final-mock"][data-theme="light"] .shell-v2-station-subbar-slot .bp-mock-tools[open] > summary.mock-t {
   background: var(--violet);
   color: #2b1840;
 }
 
-html[data-skin="final-mock"] .bp-root .bp-mock-tools {
+html[data-skin="final-mock"] .bp-mock-tools {
   position: relative;
 }
 
-html[data-skin="final-mock"] .bp-root .bp-mock-tools-menu {
+html[data-skin="final-mock"] .bp-mock-tools-menu {
   position: absolute;
   top: calc(100% + 4px);
   left: 0;
@@ -357,32 +372,38 @@ html[data-skin="final-mock"] .bp-root .bp-mock-tools-menu {
   gap: 8px;
   min-width: 340px;
   padding: 10px;
-  border: 2px solid var(--bp-line);
+  border: 2px solid var(--line);
   border-radius: 0;
-  background: var(--bp-panel);
+  background: var(--panel);
   box-shadow: 0 8px 24px #0006;
 }
 
-html[data-skin="final-mock"] .bp-root .bp-mock-tools-menu :is(button, input) {
+html[data-skin="final-mock"] .bp-mock-tools-menu :is(button, input) {
   border-radius: 0;
   box-shadow: none;
-  border: 1px solid var(--bp-line);
-  background: var(--bp-bg);
-  color: var(--bp-ink);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
   font-size: 13px;
+  padding: 5px 9px;
 }
 
-html[data-skin="final-mock"] .bp-root .bp-mock-tools-menu button[aria-pressed="true"],
-html[data-skin="final-mock"] .bp-root .bp-mock-tools-menu button[aria-expanded="true"] {
-  border-color: var(--bp-active);
-  background: var(--bp-control);
-  color: var(--bp-ink);
+html[data-skin="final-mock"] .bp-mock-tools-menu button[aria-pressed="true"],
+html[data-skin="final-mock"] .bp-mock-tools-menu button[aria-expanded="true"] {
+  border-color: var(--cyan);
+  background: var(--panel-hi);
+  color: var(--text);
 }
 
-html[data-skin="final-mock"] .bp-root .bp-mock-map-note {
+html[data-skin="final-mock"][data-theme="light"] .bp-mock-tools-menu button[aria-pressed="true"],
+html[data-skin="final-mock"][data-theme="light"] .bp-mock-tools-menu button[aria-expanded="true"] {
+  border-color: var(--cyan-t, #1f5f61);
+}
+
+html[data-skin="final-mock"] .bp-mock-map-note {
   margin-left: auto;
   font-size: 13px;
-  color: var(--bp-muted);
+  color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -609,7 +630,7 @@ html[data-skin="final-mock"] .bp-root .bp-mock-actions button.mock-b1 {
 }
 
 html[data-skin="final-mock"][data-plain="1"] .bp-root .bp-mock-actions button.mock-b1 {
-  border-image: none;
+  border-image-source: none;
   border: 1px solid var(--cyan-fill);
   background: var(--cyan-fill);
   color: var(--on-cyan-fill);

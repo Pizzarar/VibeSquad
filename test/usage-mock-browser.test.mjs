@@ -1,10 +1,13 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { browserSkipReason, ensureDist, findBrowser, resolvePlaywright, serveDist, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const distFontsDir = join(fileURLToPath(new URL("..", import.meta.url)), "dist", "fonts");
 
 const shotsDir = process.env.VS_TEST_USAGE_MOCK_SHOTS || join(homedir(), ".cache", "vs-test-tmp", "hub-mock-usage");
 mkdirSync(shotsDir, { recursive: true });
@@ -129,6 +132,11 @@ function makeSchedulerFixture() {
 
 function makeRoutes(usageFixture, schedulerFixture, sentPrompts) {
   return [
+    ["**/fonts/*.woff2", route => {
+      const fpath = join(distFontsDir, basename(new URL(route.request().url()).pathname));
+      if (existsSync(fpath)) return route.fulfill({ status: 200, contentType: "font/woff2", body: readFileSync(fpath) });
+      return route.continue();
+    }],
     ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
     ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, role: "owner", lanEnabled: false } })],
     ["**/__vibesquad/providers/usage*", route => {
@@ -282,6 +290,14 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       // All projects groups across projects
       assert.equal((await page.getByTestId("usage-mock-project-costs-total").innerText()).trim(), "$6.75");
       assert.equal(await page.getByTestId("usage-mock-project-costs-row").count(), 3);
+
+      // Wait for real local mock fonts (DotGothic16 + Plus Jakarta Sans)
+      const loadedFonts = await page.evaluate(async () => {
+        await document.fonts.ready;
+        return [...new Set([...document.fonts].filter(f => f.status === "loaded").map(f => f.family.replace(/"/g, "")))];
+      });
+      assert.ok(loadedFonts.includes("DotGothic16"), `expected DotGothic16 loaded, got ${JSON.stringify(loadedFonts)}`);
+      assert.ok(loadedFonts.includes("Plus Jakarta Sans"), `expected Plus Jakarta Sans loaded, got ${JSON.stringify(loadedFonts)}`);
 
       // Dark contrast check
       const darkFails = await checkTextContrast(page, '.usage-mock-toolbar *, .usage-mock-banner *, .usage-mock-grid h2, .usage-mock-limit-head *, .usage-mock-limit-sub, .usage-mock-cost-label, .usage-mock-cost-value, .usage-mock-sec-total');

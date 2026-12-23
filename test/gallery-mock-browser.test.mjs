@@ -137,7 +137,8 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
     ]);
 
     // Honest fallbacks: NO fake lint verdicts, NO rule-violation box, NO unbacked toolbar buttons, NO internal art notes
-    const text = await body.innerText();
+    const panel = page.getByTestId("shell-v2-station-panel");
+    const text = await panel.innerText();
     assert.doesNotMatch(text, /Reads fine|Hard to tell|Mixed up|New art that breaks a rule|Roach walk|Ask for a redraw|Allow it|Add to the cast|Check new art against this/);
     assert.doesNotMatch(text, /canon brain-jar TV|CRT head|Hypnospace roach|H0 bust|fx layer hidden|S2 mechanical bust/);
     assert.match(text, /Approved art only/);
@@ -184,20 +185,20 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
 
     // Dark theme contrast + screenshot (explicitly ensure dark theme)
     await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
-    await body.getByRole("button", { name: "Dark", exact: true }).click();
+    await panel.getByRole("button", { name: "Dark", exact: true }).click();
     await page.waitForTimeout(100);
-    await checkContrast(body);
+    await checkContrast(panel);
     if (SHOTS_DIR) {
       await page.screenshot({ path: join(SHOTS_DIR, "gallery-dark-1920x1040.png"), fullPage: false });
     }
 
     // Light theme toggle + contrast + screenshot
     await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
-    await body.getByRole("button", { name: "Light", exact: true }).click();
+    await panel.getByRole("button", { name: "Light", exact: true }).click();
     const firstLightSrc = await body.locator(".sg-mock-cast-item").first().locator("img").getAttribute("src");
     assert.match(firstLightSrc ?? "", /-light\.png$/);
     await page.waitForTimeout(100);
-    await checkContrast(body);
+    await checkContrast(panel);
     if (SHOTS_DIR) {
       await page.screenshot({ path: join(SHOTS_DIR, "gallery-light-1920x1040.png"), fullPage: false });
     }
@@ -207,8 +208,8 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
       document.documentElement.dataset.theme = "dark";
       document.documentElement.dataset.plain = "1";
     });
-    await body.getByRole("button", { name: "Dark", exact: true }).click();
-    await checkContrast(body);
+    await panel.getByRole("button", { name: "Dark", exact: true }).click();
+    await checkContrast(panel);
     if (SHOTS_DIR) {
       await page.screenshot({ path: join(SHOTS_DIR, "gallery-plain-1920x1040.png"), fullPage: false });
     }
