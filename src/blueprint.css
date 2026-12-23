@@ -316,6 +316,17 @@ html[data-skin="final-mock"] .shell-v2-station-subbar-slot .bp-mock-toolbar {
   background: transparent;
 }
 
+/* A toolbar that does not fit wraps to a second line instead of sliding under the station buttons. */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar:has(.bp-mock-toolbar) {
+  height: auto;
+  min-height: 34px;
+}
+html[data-skin="final-mock"] .shell-v2-station-subbar-slot .bp-mock-toolbar {
+  height: auto;
+  min-height: 33px;
+  flex-wrap: wrap;
+}
+
 html[data-skin="final-mock"] .bp-mock-toolbar > button.mock-t,
 html[data-skin="final-mock"] .bp-mock-tools > summary.mock-t {
   border: 0;
