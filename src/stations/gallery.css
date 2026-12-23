@@ -533,22 +533,10 @@ html[data-skin="final-mock"] .sg-mock-cast-wrap {
   background: var(--panel, #21163d);
 }
 
-/* The floor under the cast: square pixels thicken toward the bottom edge. */
-html[data-skin="final-mock"] .sg-mock-cast-wrap::after {
-  content: "";
-  position: absolute;
-  inset: auto 0 0;
-  z-index: -1;
-  height: 126px;
-  background:
-    linear-gradient(var(--panel-hi, #33255c) 0 0) bottom / 100% 24px no-repeat,
-    conic-gradient(var(--panel-hi, #33255c) 25%, transparent 0 50%, var(--panel-hi, #33255c) 0 75%, transparent 0) bottom / 4px 4px repeat;
-  -webkit-mask-image: linear-gradient(transparent, #000 80%);
-  mask-image: linear-gradient(transparent, #000 80%);
-}
-
-html[data-skin="final-mock"][data-plain="1"] .sg-mock-cast-wrap::after {
-  content: none;
+/* The floor under the cast: the mock's dither tile, thickening toward the bottom edge. */
+html[data-skin="final-mock"]:not([data-plain="1"]) .sg-mock-cast-wrap {
+  background: var(--panel, #21163d) var(--mock-dith-img) 0 100% / 32px 256px repeat-x;
+  image-rendering: pixelated;
 }
 
 html[data-skin="final-mock"] .sg-mock-empty {

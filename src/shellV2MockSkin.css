@@ -93,6 +93,7 @@ html[data-vibe="boring"][data-theme="dark"][data-skin="final-mock"] {
   --mock-b2-active-img: url("/ui/shell-v2/mock/btn-sec-active-dark.png");
   --mock-chip-img: url("/ui/shell-v2/mock/chip-dark.png");
   --mock-rule-img: url("/ui/shell-v2/mock/rule-dark.png");
+  --mock-dith-img: url("/ui/shell-v2/mock/dith-dark.png");
   --mock-row-hover-img: url("/ui/shell-v2/mock/row-hover-dark.png");
   --mock-win-min-img: url("/ui/shell-v2/mock/win-btn-min-dark.png");
   --mock-win-max-img: url("/ui/shell-v2/mock/win-btn-max-dark.png");
@@ -154,6 +155,7 @@ html[data-vibe="boring"][data-theme="light"][data-skin="final-mock"] {
   --mock-b2-active-img: url("/ui/shell-v2/mock/btn-sec-active-light.png");
   --mock-chip-img: url("/ui/shell-v2/mock/chip-light.png");
   --mock-rule-img: url("/ui/shell-v2/mock/rule-light.png");
+  --mock-dith-img: url("/ui/shell-v2/mock/dith-light.png");
   --mock-row-hover-img: url("/ui/shell-v2/mock/row-hover-light.png");
   --mock-win-min-img: url("/ui/shell-v2/mock/win-btn-min-light.png");
   --mock-win-max-img: url("/ui/shell-v2/mock/win-btn-max-light.png");
@@ -455,6 +457,13 @@ html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"] > 
     column-gap: 6px;
     padding-inline-end: 8px;
   }
+  /* Same left edge as the cockpit pages: 66px rail plus the 6px gutter. */
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]):has(> .shell-v2-home-rail) {
+    padding-inline-start: 72px;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]):has(> .shell-v2-home-rail) > .shell-v2-frame {
+    margin-inline-start: -72px;
+  }
   html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]):has(> .shell-v2-right-stack) > .shell-v2-right-stack {
     margin-block-end: 8px;
   }
@@ -722,8 +731,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar button.sh
   border-radius: 0;
   background: transparent;
   color: var(--text);
-  font-size: 13px;
-  font-weight: 700;
+  font-size: 14px;
+  font-weight: 500;
   white-space: nowrap;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar button.shell-v2-mock-project-btn:hover,
@@ -1165,8 +1174,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-decide button[da
   border-radius: 0;
   background: transparent;
   color: var(--text);
-  font-size: 13px;
-  font-weight: 700;
+  font-size: 14px;
+  font-weight: 500;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-decide button[data-testid="shell-v2-decide-open"]:hover {
   background: var(--panel-hi);
@@ -1206,12 +1215,15 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2
   height: 30px;
   min-height: 30px;
   padding: 0 10px;
-  border: 1px solid var(--line);
+  border: 1px solid transparent;
   border-radius: 0;
   background: transparent;
   color: var(--text);
   font-size: 13px;
   font-weight: 600;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2-hold-button:not([data-held]) > span[aria-hidden="true"]:first-child {
+  display: none; /* the mock's Hold is plain words; a held one keeps its sign and amber outline */
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2-hold-button:hover:not(:disabled) {
   background: var(--panel-hi);

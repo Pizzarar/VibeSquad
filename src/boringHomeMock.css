@@ -172,14 +172,7 @@ html[data-skin="final-mock"] .home-mock-kpi-strip {
   gap: 14px 44px;
   padding: 18px 22px;
   flex: none;
-  background-color: var(--bg-future);
-  background-image:
-    linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--panel-hi) 80%, transparent) 100%),
-    repeating-conic-gradient(
-      color-mix(in srgb, var(--panel-hi) 46%, transparent) 0% 25%,
-      transparent 0% 50%
-    );
-  background-size: 100% 100%, 4px 4px;
+  background: var(--panel) var(--mock-dith-img) 0 100% / 32px 256px repeat-x;
   image-rendering: pixelated;
 }
 

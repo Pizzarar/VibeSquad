@@ -278,7 +278,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-tools {
   flex: 0 0 60px;
   padding-top: 6px;
   overflow-y: auto;
-  background: var(--panel);
+  background: var(--bg-future);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-tools button {
   display: block;
@@ -537,7 +537,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-feedback[ro
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-session {
   flex: none;
   padding: 8px 18px 10px;
-  background: var(--panel);
+  background: var(--bg-future);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-session-head {
   display: flex;
@@ -597,7 +597,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-aside {
   display: flex;
   flex-direction: column;
   border-inline-start: 2px solid var(--try-stage);
-  background: var(--panel);
+  background: var(--bg-future);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-marks {
   flex: 1;
