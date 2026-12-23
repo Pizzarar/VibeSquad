@@ -225,14 +225,22 @@ test("three notices stack in the dock, capped and scrolling, clear of the compos
     state.items = [];
     await page.getByRole("button", { name: "Home", exact: true }).first().click();
     await page.waitForFunction(() => !location.search.includes("view=decisions"), null, { timeout: 5000 });
+    const home = await page.evaluate(() => location.pathname + location.search);
     await page.getByRole("button", { name: /^Decide/ }).first().click();
     await page.locator('[data-testid="answer-notice-gone:b3"]').waitFor({ timeout: 8000 });
-    // Leave Decide: no answer surface is mounted, so the shell's dock lists them.
-    await page.getByRole("button", { name: "Home", exact: true }).first().click();
+    // Leave Decide with focus on the page body (Back, not a button that keeps focus): no answer surface is mounted, so
+    // the shell's dock lists them. They were already shown on Decide, so the dock mounting does not take focus or scroll.
+    await page.evaluate(url => {
+      document.activeElement?.blur?.();
+      history.pushState(null, "", url);
+      dispatchEvent(new PopStateEvent("popstate"));
+    }, home);
     await page.waitForFunction(() => !location.search.includes("view=decisions"), null, { timeout: 5000 });
     const dock = page.getByTestId("answer-notice-dock");
     await dock.waitFor({ timeout: 5000 });
     assert.equal(await dock.locator("li").count(), 3);
+    await page.waitForTimeout(150);
+    assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-notice-key") ?? false), false, "notices already shown on Decide are not revealed again by the dock");
     await shots(page, "dock-stacked", { dock: true });
     assert.equal(state.posts.length, 0);
   });
