@@ -188,3 +188,24 @@ test("F1: phone Open chat opens the worker chat with permission prompt, deep lin
     await page.locator(".perm-card").waitFor({ timeout: 10_000 });
   });
 });
+
+test("F2: answered ask appears under Done recently as ask → choice, plain owner messages excluded, no nested closed fold", { skip, timeout: 120_000 }, async (t) => {
+  const initialLog = [
+    { ts: new Date(Date.now() - 120_000).toISOString(), agent: "Aub", lane: "main", type: "you", text: "Just a normal owner message" },
+    { ts: new Date(Date.now() - 110_000).toISOString(), agent: "Aub", lane: "main", type: "you", text: "Idea note", refs: ["idea-42"] },
+  ];
+  await openMockPage(t, { items: [ask("a1", "alpha")], agents: [lead("alpha")], log: initialLog }, async (page) => {
+    await page.getByTestId("boring-decision-alt-a1-0").click();
+    await page.getByTestId("boring-decision-send-btn").click();
+    await page.waitForTimeout(6000);
+
+    await page.locator('[data-testid="decide-more-fold"] > summary').click();
+    const done = page.getByTestId("boring-recent-done");
+    await done.waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByTestId("boring-recent-done-toggle").count(), 0, "Done recently must not sit inside a second closed fold");
+    await done.getByText(/You answered: Ask a1\? → option 1 "Yes for a1"/).waitFor({ timeout: 10_000 });
+    assert.equal(await done.getByText("Just a normal owner message").count(), 0, "ordinary owner message excluded");
+    assert.equal(await done.getByText("Idea note").count(), 0, "non-decision ref message excluded");
+    assert.match(await page.getByTestId("boring-recent-done-head").innerText(), /Done recently · 1/);
+  });
+});

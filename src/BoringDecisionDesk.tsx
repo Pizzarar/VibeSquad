@@ -2264,6 +2264,7 @@ export function BoringDecisionDesk({
   scope,
   attention,
   doneSlot,
+  onLogChanged,
   waitingInChat = [],
   stoppedAgents = [],
   blockedWork = [],
@@ -2286,6 +2287,7 @@ export function BoringDecisionDesk({
   scope: ReturnType<typeof useDecisionScope>;
   attention?: React.ReactNode;
   doneSlot?: React.ReactNode;
+  onLogChanged?: () => void;
   waitingInChat?: NeedsYouRow[];
   stoppedAgents?: NeedsYouRow[];
   blockedWork?: BuildNeed[];
@@ -2312,6 +2314,11 @@ export function BoringDecisionDesk({
   const trimmedNote = note.trim();
   const [logsByTeam, setLogsByTeam] = useState<Record<string, FeedEntry[]>>({});
   const [logRev, setLogRev] = useState(0);
+  const onLogChangedRef = useRef(onLogChanged);
+  onLogChangedRef.current = onLogChanged;
+  useEffect(() => {
+    if (logRev > 0) onLogChangedRef.current?.();
+  }, [logRev]);
   const [pending, setPending] = useState<PendingSend | null>(null);
   const [sending, setSending] = useState(false);
   const [progress, setProgress] = useState<{ sent: number; total: number } | null>(null);

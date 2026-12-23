@@ -83,12 +83,10 @@ test("Done recently ignores malformed log payloads and renders valid entries", {
         ["**/__vibesquad/log?*", route => route.fulfill({ json: new URL(route.request().url()).searchParams.get("team") === "vibesquad" ? [entry] : { ok: false } })],
       ],
     });
-    const done = page.getByTestId("boring-recent-done-toggle");
-    // Done recently lives under the One Decide More fold.
+    // Done recently lives directly inside the One Decide More fold (no second closed fold).
     const moreFold = page.getByTestId("decide-more-fold");
     await moreFold.locator(":scope > summary").click();
-    await done.waitFor({ state: "attached" });
-    await done.evaluate(button => button.click());
+    await page.getByTestId("boring-recent-done-head").waitFor({ state: "attached" });
     await page.getByText(entry.text, { exact: true }).waitFor({ state: "attached" });
     assert.equal(await page.getByTestId("root-error").count(), 0);
   });

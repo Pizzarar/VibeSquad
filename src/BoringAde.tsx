@@ -1447,10 +1447,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     : [];
   const blockedWork = blockedViews.flatMap(v => blockedWorkNeeds(v.team.id, schedulerFeed.status, v));
   const blockedWorkUnknown = shellV2 && owner && blockedViews.length > 0 && (!schedulerFeed.status || schedulerFeed.error);
+  const [doneLogRev, setDoneLogRev] = useState(0);
   const decisionDesk = (
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
       <BoringDecisionDesk views={allViews} folders={folders} scope={decisionScope} key={decisionProject ?? ""}
-        doneSlot={<BoringInbox views={awakeViews} rows={inboxRows} now={now} onOpen={openNeedsYou} showEveryRow doneOnly />}
+        doneSlot={<BoringInbox views={awakeViews} rows={inboxRows} now={now} onOpen={openNeedsYou} showEveryRow doneOnly refreshKey={doneLogRev} />}
+        onLogChanged={() => setDoneLogRev((n) => n + 1)}
         waitingInChat={waitingInChat}
         stoppedAgents={stoppedAgents}
         blockedWork={blockedWork}

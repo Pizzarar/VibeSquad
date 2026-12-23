@@ -148,13 +148,43 @@ export function needsYouRows(views: TeamView[], now = Date.now()): NeedsYouRow[]
 }
 
 export type DoneRow = { entry: FeedEntry; project: string; teamId: string };
-/** Newest `done` entries across every Squad. */
+const DECISION_REF_PREFIX = "decision:";
+
+/** True when a log entry records an owner decision answer written by server/decisions.mjs (`type: "you"`, `refs: ["decision:..."]`). */
+export function isDecisionAnswerLog(entry: FeedEntry | null | undefined): boolean {
+  if (!entry || (entry.type !== "you" && entry.type !== "user")) return false;
+  return Array.isArray(entry.refs) && entry.refs.some((r) => typeof r === "string" && r.startsWith(DECISION_REF_PREFIX));
+}
+
+/** Format a server/decisions.mjs `deliveryLogSummary` string as "You answered: <ask> → <choice>". */
+export function formatDecisionAnswerText(rawText: string): string {
+  const body = rawText.replace(/^Decision Desk:\s*/, "");
+  const reIdx = body.lastIndexOf(' re "');
+  if (reIdx !== -1 && body.endsWith('"')) {
+    const askJson = body.slice(reIdx + 4);
+    try {
+      const ask = JSON.parse(askJson);
+      if (typeof ask === "string" && ask.length > 0) {
+        let choice = body.slice(0, reIdx);
+        const arrowIdx = choice.lastIndexOf(" → ");
+        const lastQuoteIdx = choice.lastIndexOf('"');
+        if (arrowIdx !== -1 && arrowIdx > lastQuoteIdx) {
+          choice = choice.slice(0, arrowIdx);
+        }
+        return `You answered: ${ask} → ${choice.trim()}`;
+      }
+    } catch { /* fall through to plain prefix */ }
+  }
+  return `You answered: ${body}`;
+}
+
+/** Newest `done` entries and answered decision (`you` + `decision:` ref) entries across every Squad. */
 export function recentDone(logs: DoneLog[], limit = 12): DoneRow[] {
   const out: DoneRow[] = [];
   for (const l of logs) {
     if (!Array.isArray(l?.entries)) continue;
     for (const entry of l.entries) {
-      if (entry?.type === "done" && typeof entry.ts === "string" && typeof entry.text === "string") {
+      if ((entry?.type === "done" || isDecisionAnswerLog(entry)) && typeof entry.ts === "string" && typeof entry.text === "string") {
         out.push({ entry, project: l.project, teamId: l.teamId });
       }
     }
@@ -163,10 +193,16 @@ export function recentDone(logs: DoneLog[], limit = 12): DoneRow[] {
 }
 
 type DoneItem = { key: string; text: string; where: string; age: string; ts: number; row?: NeedsYouRow };
-/** Done recently: agents that finished and wait to be read, plus the newest `done` log entries; newest first, capped. */
+/** Done recently: agents that finished and wait to be read, plus the newest `done` and decision-answer log entries; newest first, capped. */
 export function doneRecently(finished: NeedsYouRow[], logs: DoneLog[], limit = RECENT_DONE_VISIBLE, now = Date.now(), views: TeamView[] = []): DoneItem[] {
   const fromAgents: DoneItem[] = finished.map((r) => ({ key: `fin|${r.item.id}`, text: needsYouReason(r.item), where: `${r.project} › ${r.lane}`, age: r.age, ts: Number.isFinite(r.since) ? r.since : 0, row: r }));
-  const fromLog: DoneItem[] = recentDone(logs, limit).map((d) => ({ key: `${d.teamId}|${d.entry.ts}|${d.entry.agent}`, text: d.entry.text, where: `${d.project} › ${boringLocationLane(views.find((v) => v.team.id === d.teamId)?.team ?? { id: d.teamId, lanes: [] }, d.entry.lane, views.find((v) => v.team.id === d.teamId)?.lanes?.map((l) => l.lane))}`, age: formatAge(Date.parse(d.entry.ts), now), ts: Date.parse(d.entry.ts) || 0 }));
+  const fromLog: DoneItem[] = recentDone(logs, limit).map((d) => ({
+    key: `${d.teamId}|${d.entry.ts}|${d.entry.agent}`,
+    text: isDecisionAnswerLog(d.entry) ? formatDecisionAnswerText(d.entry.text) : d.entry.text,
+    where: `${d.project} › ${boringLocationLane(views.find((v) => v.team.id === d.teamId)?.team ?? { id: d.teamId, lanes: [] }, d.entry.lane, views.find((v) => v.team.id === d.teamId)?.lanes?.map((l) => l.lane))}`,
+    age: formatAge(Date.parse(d.entry.ts), now),
+    ts: Date.parse(d.entry.ts) || 0,
+  }));
   return [...fromAgents, ...fromLog].sort((a, b) => b.ts - a.ts).slice(0, limit);
 }
 
@@ -194,7 +230,7 @@ export function InboxChatDecisions({ member, onChange, onStatus }: {
   return null;
 }
 
-export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount, logDecisions, chat, doneOnly = false, noDone = false, hideEmpty = false }: { doneOnly?: boolean; noDone?: boolean; hideEmpty?: boolean; views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[]; chat?: { offers: readonly ChatDecisionState[]; render: (offer: ChatDecisionState, agentId: string) => React.ReactNode } }) {
+export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount, logDecisions, chat, doneOnly = false, noDone = false, hideEmpty = false, refreshKey = 0 }: { doneOnly?: boolean; noDone?: boolean; hideEmpty?: boolean; refreshKey?: number; views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[]; chat?: { offers: readonly ChatDecisionState[]; render: (offer: ChatDecisionState, agentId: string) => React.ReactNode } }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
@@ -208,7 +244,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
       if (live) setFetched(all.filter((x): x is DoneLog => x !== null));
     });
     return () => { live = false; };
-  }, [teamKey, injected]);
+  }, [teamKey, injected, refreshKey]);
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
   const [offersByAgent, setOffersByAgent] = useState<Record<string, ChatDecisionState[]>>({});
@@ -318,10 +354,14 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
         </button>
       )}
       {!showAll && !noDone && <div className="boring-recent-done" data-testid="boring-recent-done">
-        <button type="button" className="boring-idle-toggle" data-testid="boring-recent-done-toggle" aria-expanded={doneOpen} onClick={() => setDoneOpen((v) => !v)}>
-          {doneOpen ? "▾" : "▸"} {doneLabel(done.length)}
-        </button>
-        {doneOpen && (
+        {doneOnly ? (
+          <div className="boring-section-label boring-recent-done-head" data-testid="boring-recent-done-head">{doneLabel(done.length)}</div>
+        ) : (
+          <button type="button" className="boring-idle-toggle" data-testid="boring-recent-done-toggle" aria-expanded={doneOpen} onClick={() => setDoneOpen((v) => !v)}>
+            {doneOpen ? "▾" : "▸"} {doneLabel(done.length)}
+          </button>
+        )}
+        {(doneOnly || doneOpen) && (
           <ul className="boring-done-rows">
             {done.map((d) =>
               d.row ? (
