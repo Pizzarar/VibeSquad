@@ -411,3 +411,175 @@ test("the bar message's Close by keyboard keeps focus on the bar, not BODY", { s
     assert.equal(state.posts.length, 1);
   });
 });
+
+// ---- desk254: real browser tests for review items 1, 2, and 5 -------------------------------------------------------
+test("review item 1 (browser): a stale poll resolving late after a send cannot bring an answered ask back", { skip, timeout: 120_000 }, async t => {
+  const a1 = ask("br1", "Answered in browser?");
+  const a2 = ask("br2", "Still open in browser?");
+  const state = { items: [a1, a2], gets: 0, posts: [] };
+  let releaseStale = null;
+  let staleHeld = false;
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+        ["**/__vibesquad/decisions", async route => {
+          state.gets++;
+          if (state.gets === 2 && !staleHeld) {
+            staleHeld = true;
+            await new Promise(r => { releaseStale = r; });
+            return route.fulfill({ json: { items: [a1, a2] } }).catch(() => {});
+          }
+          return route.fulfill({ json: { items: state.items } });
+        }],
+        ["**/__vibesquad/decisions/answer", route => {
+          const req = route.request().postDataJSON();
+          state.posts.push(req);
+          const ids = new Set(req.answers.map(a => a.id));
+          state.items = state.items.filter(i => !ids.has(i.id));
+          return route.fulfill({ json: { ok: true, results: req.answers.map(a => ({ id: a.id, choice: a.choice, status: "delivered" })) } });
+        }],
+      ],
+      url: baseUrl + DESK,
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+    });
+    await page.getByTestId("boring-decision-card-br1").waitFor({ timeout: 8000 });
+    await page.getByTestId("boring-decision-card-br2").waitFor({ state: "attached", timeout: 8000 });
+    // Trigger a refresh GET that hangs with the old snapshot [a1, a2].
+    await page.getByTestId("boring-decision-refresh").first().click();
+    await page.waitForFunction(() => true);
+    for (let i = 0; i < 40 && !releaseStale; i++) await page.waitForTimeout(25);
+    assert.ok(releaseStale, "stale poll GET is in flight");
+    // Send br1 while the stale poll is still hanging.
+    await typeAnswer(page, "br1", "Ship it");
+    await keyboardSend(page);
+    await waitActive(page, "boring-decision-undo-btn", 3000);
+    await page.getByTestId("boring-decision-send-now-btn").first().click();
+    await page.getByTestId("boring-decision-card-br1").waitFor({ state: "detached", timeout: 8000 });
+    assert.equal(state.posts.length, 1);
+    assert.ok(state.gets >= 3, `expected fresh GET after send, got ${state.gets}`);
+    // Now release the stale poll that would have returned [a1, a2].
+    releaseStale();
+    await page.waitForTimeout(300);
+    assert.equal(await page.getByTestId("boring-decision-card-br1").count(), 0, "answered ask br1 must not come back");
+    assert.equal(await page.getByTestId("boring-decision-card-br2").isVisible(), true, "still-open ask br2 stays visible");
+  });
+});
+
+test("review item 2 (browser): closed-elsewhere rejection shows one readable gone notice and never says kept open below", { skip, timeout: 120_000 }, async t => {
+  const item = yn("bc1", "Pick a color?");
+  item.alts = ["Red", "Blue"];
+  const state = { items: [item], posts: [] };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: state.items } })],
+        ["**/__vibesquad/decisions/answer", route => {
+          const req = route.request().postDataJSON();
+          state.posts.push(req);
+          state.items = []; // closed elsewhere
+          return route.fulfill({ json: { ok: false, results: req.answers.map(a => ({ id: a.id, choice: a.choice, status: "rejected", error: "unknown or closed decision id" })) } });
+        }],
+      ],
+      url: baseUrl + DESK,
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+    });
+    const card = page.getByTestId("boring-decision-card-bc1");
+    await card.waitFor({ timeout: 8000 });
+    await card.getByRole("button", { name: /Blue/ }).click();
+    await keyboardSend(page);
+    await waitActive(page, "boring-decision-undo-btn", 3000);
+    await page.getByTestId("boring-decision-send-now-btn").first().click();
+    const notice = page.locator('[data-testid="answer-notice-gone:bc1"]').first();
+    await notice.waitFor({ timeout: 8000 });
+    const allNotices = await page.locator('[data-testid="answer-notices"] > li').allInnerTexts();
+    assert.equal(allNotices.length, 1, `expected exactly 1 notice, got ${JSON.stringify(allNotices)}`);
+    assert.match(allNotices[0], /No longer open, your draft is saved/);
+    assert.match(allNotices[0], /Pick a color\?/);
+    assert.match(allNotices[0], /option 2 "Blue"/);
+    assert.doesNotMatch(allNotices[0], /\balt:1\b/);
+    assert.doesNotMatch(allNotices[0], /\bbc1\b/);
+    const bannerText = await page.getByTestId("boring-decision-banner").innerText();
+    assert.doesNotMatch(bannerText, /kept open below/i, "banner must not say kept open below for a gone card");
+    assert.match(bannerText, /no longer open/i);
+    assert.equal(state.posts.length, 1);
+  });
+});
+
+test("review item 5 (browser): answer notice dock stays visible while a station panel is open without covering its controls at 1440x900", { skip, timeout: 120_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const state = { items: [ask("st1", "Notice over station?")], posts: [] };
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: state.items } })],
+        ["**/__vibesquad/decisions/answer", route => {
+          const req = route.request().postDataJSON();
+          state.posts.push(req);
+          const ids = new Set(req.answers.map(a => a.id));
+          state.items = state.items.filter(i => !ids.has(i.id));
+          return route.fulfill({ json: { ok: true, results: req.answers.map(a => ({ id: a.id, choice: a.choice, status: "delivered" })) } });
+        }],
+      ],
+      url: baseUrl + DESK,
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+    });
+    const notice = await sendAndLeave(page, "st1", "Keep visible");
+    await page.getByTestId("answer-notice-dock").waitFor({ timeout: 5000 });
+    // Open the Usage station panel while the dock is up.
+    const usageTab = page.locator("#station-tab-usage");
+    await usageTab.waitFor({ timeout: 8000 });
+    await usageTab.click();
+    const panel = page.getByTestId("shell-v2-station-panel");
+    await panel.waitFor({ timeout: 8000 });
+    await notice.waitFor({ state: "attached", timeout: 5000 });
+    const checkDockWithPanel = (label) => page.evaluate((lbl) => {
+      const dock = document.querySelector('[data-testid="answer-notice-dock"]');
+      const panelEl = document.querySelector('[data-testid="shell-v2-station-panel"]');
+      const dockBox = dock?.getBoundingClientRect().toJSON() ?? null;
+      const dockDisplay = dock ? getComputedStyle(dock).display : "missing";
+      const controls = [...(panelEl?.querySelectorAll("button, input, select, textarea, a, [role='button']") ?? [])]
+        .map(el => ({ text: (el.textContent || el.getAttribute("aria-label") || el.tagName).trim(), box: el.getBoundingClientRect().toJSON() }))
+        .filter(c => c.box.width > 0 && c.box.height > 0);
+      const overlaps = dockBox
+        ? controls.filter(c => dockBox.left < c.box.right && c.box.left < dockBox.right && dockBox.top < c.box.bottom && c.box.top < dockBox.bottom)
+        : [];
+      return {
+        lbl,
+        directChild: Boolean(panelEl && panelEl.parentElement?.classList.contains("boring-main")),
+        dockDisplay,
+        dockBox,
+        overlaps,
+        vw: innerWidth,
+        vh: innerHeight,
+        sw: document.documentElement.scrollWidth,
+      };
+    }, label);
+    // 1. Workspace layout with Usage station panel open.
+    const ws = await checkDockWithPanel("workspace");
+    assert.notEqual(ws.dockDisplay, "none", "answer notice dock visible with workspace station panel");
+    assert.ok(ws.dockBox && ws.dockBox.height > 0 && ws.dockBox.bottom <= ws.vh + 1, `dock is on screen: ${JSON.stringify(ws.dockBox)}`);
+    assert.deepEqual(ws.overlaps, [], `dock must not cover station panel controls: ${JSON.stringify(ws.overlaps)}`);
+    assert.ok(ws.sw <= ws.vw, `no horizontal overflow (${ws.sw} > ${ws.vw})`);
+    // 2. Direct-child layout (.boring-main > .shell-v2-station-panel), matching ShellV2StationStrip's non-workspace portal host.
+    await page.evaluate(() => {
+      const main = document.querySelector(".boring-main");
+      const panelEl = document.querySelector('[data-testid="shell-v2-station-panel"]');
+      const dock = document.querySelector('[data-testid="answer-notice-dock"]');
+      if (main && panelEl && dock && panelEl.parentElement !== main) main.insertBefore(panelEl, dock);
+    });
+    const direct = await checkDockWithPanel("direct");
+    assert.equal(direct.directChild, true, "station panel is a direct child of .boring-main");
+    assert.notEqual(direct.dockDisplay, "none", "answer notice dock must stay visible when station panel is a direct child of .boring-main");
+    assert.ok(direct.dockBox && direct.dockBox.height > 0 && direct.dockBox.bottom <= direct.vh + 1, `dock is on screen: ${JSON.stringify(direct.dockBox)}`);
+    assert.deepEqual(direct.overlaps, [], `dock must not cover station panel controls: ${JSON.stringify(direct.overlaps)}`);
+    assert.ok(direct.sw <= direct.vw, `no horizontal overflow (${direct.sw} > ${direct.vw})`);
+    await notice.getByRole("button", { name: /^Close/ }).click();
+    await page.getByTestId("answer-notice-dock").waitFor({ state: "detached", timeout: 3000 });
+    assert.equal(state.posts.length, 1);
+  });
+});
