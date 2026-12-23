@@ -422,7 +422,7 @@ export function NeedsCaption({ features, openAsks }: { features: number | null; 
   const open = () => window.dispatchEvent(new CustomEvent(NEEDS_CHIP_OPEN_EVENT));
   const text = openAsks === null ? "Features only. Other open asks are in Needs you."
     : openAsks === 0 ? "Features only. No other ask is open."
-    : `Features only. ${openAsks.toLocaleString("en-US")} open ${openAsks === 1 ? "ask" : "asks"} in all ${openAsks === 1 ? "waits" : "wait"} in Needs you${features === 0 ? ", none tied to a running feature" : ""}.`;
+    : `Features only. ${openAsks.toLocaleString("en-US")} open ${openAsks === 1 ? "ask" : "asks"} in all ${openAsks === 1 ? "waits" : "wait"} in Needs you${features === 0 ? ", none tied to a feature" : ""}.`;
   return <small className="fx-needs-cap" data-testid="fx-needs-caption">{text}
     {openAsks !== 0 && <button type="button" className="fx-linkbtn" onClick={open} title="Open the Needs you list">Open Needs you</button>}</small>;
 }

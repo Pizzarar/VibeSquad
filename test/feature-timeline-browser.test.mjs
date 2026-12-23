@@ -382,6 +382,11 @@ test("Major 2: errored rows with the same reason fold into one row with a count;
     await rows.first().getByTestId("fx-dismiss").click();
     await page.waitForTimeout(300);
     assert.match(await group.innerText(), /^[\s\S]*2 stopped with an error/);
+    // Dismissing one agent hides only that agent: the group stays open with the other two listed, and nothing reads as new.
+    assert.equal(await head.getAttribute("aria-expanded"), "true");
+    assert.deepEqual(await rows.locator(".fx-name").allInnerTexts().then(t => t.map(s => s.split("\n")[0]).sort()), ["Silent three", "Silent two"]);
+    assert.equal(await group.getByTestId("fx-error-group-new").count(), 0, "a dismissal is not a new error");
+    assert.ok(await page.evaluate(() => !!document.activeElement?.closest("[data-testid='fx-error-group'] .fx-row")), "focus stays in the group, on the next row");
     await head.click();
     assert.equal(await group.getByTestId("fx-error-group-new").count(), 0, "nothing new since the owner looked");
     // A new error with the same reason arrives: the closed group says so instead of swallowing it.
