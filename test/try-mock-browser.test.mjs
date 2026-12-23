@@ -27,7 +27,7 @@ const previewHtml = n => `<!doctype html><body style="margin:0;height:100vh;back
 const fakes = skin => `if (window.top === window) {
   localStorage.setItem("vs.vibePicked", "1");
   localStorage.setItem("vs.shell", "v2");
-  ${skin ? 'localStorage.setItem("vs.skin", "final-mock")' : 'localStorage.removeItem("vs.skin")'};
+  ${skin ? 'localStorage.setItem("vs.skin", "final-mock")' : 'localStorage.setItem("vs.skin", "off")'};
   localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));
   const realNow = Date.now.bind(Date);
   window.__skew = 0;
@@ -420,7 +420,7 @@ test("Try mock: fits the narrowest desktop shell (601px; phones get PhoneCockpit
     await page.setViewportSize({ width: 1920, height: 1040 });
     // The same three steps as Settings (writeSkin): the shared frame listens for the event, not the attribute.
     const skinOff = () => page.evaluate(() => {
-      localStorage.removeItem("vs.skin");
+      localStorage.setItem("vs.skin", "off");
       delete document.documentElement.dataset.skin;
       window.dispatchEvent(new Event("vs:skin-changed"));
     });

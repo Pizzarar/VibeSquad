@@ -53,7 +53,7 @@ test("context answer: chip in One Chat, countdown in the form, old box without t
     const open = async (shell, extra = "", viewport = wide) => (await openPage({
       url: `${baseUrl}/?demo=1&view=home`, routeHandlers,
       contextOptions: { viewport, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "${shell}"); localStorage.setItem("vs.context-panel.open", "0"); ${extra}`,
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "${shell}"); localStorage.setItem("vs.context-panel.open", "0"); ${extra}`,
     })).page;
     const agentId = "demo-lead-ui-bois";
     const QUESTION = "Which header should ship first, the slim one or the tall one?";

@@ -52,7 +52,7 @@ const DECISIONS = [
 ];
 
 function initScript(agents = AGENTS) {
-  return `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));
+  return `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));
     window.EventSource = class {
       constructor() {
         setTimeout(() => {

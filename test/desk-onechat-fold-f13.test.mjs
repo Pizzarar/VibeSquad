@@ -26,7 +26,7 @@ async function open({ openPage, baseUrl }, { fold, shell = "v2", theme = "dark",
     url: `${baseUrl}/?team=garden${agentId ? `&agent=${agentId}` : ""}`,
     defaultTimeout: 10_000,
     contextOptions: { viewport: { width, height: 900 } },
-    initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)});
+    initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)});
       localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": ${JSON.stringify(theme)} }));
       ${fold === undefined ? "" : `localStorage.setItem("vs.onechat.fold.f13", ${JSON.stringify(fold)});`}
       ${draft ? `localStorage.setItem("vs.draft:rn-garden-ovl:draft", ${JSON.stringify(draft)});` : ""}`,

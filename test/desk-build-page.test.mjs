@@ -66,7 +66,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
       defaultTimeout: 6000,
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 2560, height: 1369 }, colorScheme: "dark" },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work, projects: {} } })],
@@ -195,7 +195,7 @@ test("Build keeps gates in view during flow overflow and caps the Needs you rail
       defaultTimeout: 6000,
       url: buildUrl,
       contextOptions: { viewport: { width: 1280, height: 800 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: busyWork, projects: {} } })],
@@ -270,7 +270,7 @@ test("Build quiet state is loud, needs-you auto-hides, and a failed status never
       defaultTimeout: 6000,
       url: baseUrl + "/?team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 2560, height: 1369 }, colorScheme: "dark" },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill(failStatus ? { status: 503 } : { json: { work: [], projects: {} } })],

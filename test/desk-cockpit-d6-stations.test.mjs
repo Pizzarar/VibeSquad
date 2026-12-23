@@ -38,7 +38,7 @@ test("station takeover keeps attention (no Promise track column), labels concept
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
       defaultTimeout: 8_000,
     });
@@ -140,7 +140,7 @@ test("project cockpit stations replace the Build workspace beneath the station s
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
       defaultTimeout: 8_000,
     });
@@ -185,7 +185,7 @@ test("registered Release station renders display-only: no send/ask/hit controls 
     const { page } = await openPage({
       url: baseUrl + "/?riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
         ["**/__vibesquad/log**", route => route.fulfill({ json: [{ ts: "2026-12-21T01:00:00Z", agent: "x", lane: "", type: "done", text: "release FAIL 3/3/0 abc1234" }, { ts: "2026-12-21T00:00:00Z", agent: "x", lane: "", type: "done", text: "release malformed ???" }] })],

@@ -161,7 +161,7 @@ async function newDeskPage(t, context) {
 async function openDesk({ theme, width, height, dpr = 1, fresh = false }, t) {
   const context = await newDeskContext(t, { viewport: { width, height }, deviceScaleFactor: dpr, colorScheme: theme });
   await bstep("openDesk: context.addInitScript", () => context.addInitScript(HISTORY_WRAP), t);
-  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`), t);
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`), t);
   const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
@@ -447,7 +447,7 @@ test("D4 UX R37 M2: with 20+ lanes the strip folds quiet lanes and a decision ca
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
   const context = await newDeskContext(t, { viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, colorScheme: "dark" });
-  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"dark"})); }catch{}`), t);
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"dark"})); }catch{}`), t);
   const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
@@ -505,7 +505,7 @@ test("D4 r3 (R38 m1): a fresh ?view=decisions load never writes ?team= (no flash
   resetBackend();
   const context = await newDeskContext(t, { viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, colorScheme: "dark" });
   await bstep("openDesk: context.addInitScript", () => context.addInitScript(HISTORY_WRAP), t);
-  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`), t);
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`), t);
   const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
@@ -585,7 +585,7 @@ for (const cfg of [
     if (unavailable) { t.skip(unavailable); return; }
     resetBackend();
     const context = await newDeskContext(t, { viewport: { width: cfg.width, height: cfg.height }, deviceScaleFactor: cfg.dpr, colorScheme: cfg.theme });
-    await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${cfg.theme}"})); }catch{}`), t);
+    await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${cfg.theme}"})); }catch{}`), t);
     const page = await newDeskPage(t, context);
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));

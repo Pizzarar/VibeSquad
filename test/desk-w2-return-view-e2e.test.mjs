@@ -66,7 +66,7 @@ for (const theme of ["dark", "light"]) {
         routes: null,
         routeHandlers: [[/\/(api|__vibesquad)\//, api]],
         contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 10_000,
       });
       await page.getByRole("heading", { name: "While you were away" }).waitFor();

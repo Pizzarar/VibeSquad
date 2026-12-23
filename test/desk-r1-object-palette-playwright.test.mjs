@@ -28,7 +28,7 @@ test("Normal Ctrl+K binds a lane and sends once in dark and light", async (t) =>
         url: baseUrl,
         defaultTimeout: 8_000,
         contextOptions: { viewport: { width: 1920, height: 1080 } },
-        initScript: `localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "${theme}" }));`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "${theme}" }));`,
         routes: async (context) => {
           await context.route("**/api/teams", (route) => route.fulfill({ json: teams }));
           await context.route("**/__vibesquad/**", (route) => {

@@ -84,7 +84,7 @@ for (const phone of [false, true]) {
     try {
       const theme = phone ? "dark" : "light";
       await context.addInitScript(theme => {
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": theme }));
       }, theme);
       const page = await context.newPage();
@@ -282,7 +282,7 @@ for (const [device, width, height] of [["desktop", 1280, 800], ["phone", 390, 84
     });
     try {
       await context.addInitScript(theme => {
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": theme }));
       }, device === "phone" ? "dark" : "light");
       const page = await context.newPage();
@@ -372,7 +372,7 @@ for (const phone of [false, true]) {
     });
     try {
       await context.addInitScript(theme => {
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": theme }));
       }, phone ? "dark" : "light");
       const page = await context.newPage();
@@ -557,7 +557,7 @@ for (const phone of [false, true]) {
     const releaseCreate = Promise.withResolvers();
     try {
       await context.addInitScript(({ agent, phone }) => {
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.firstRunDone", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": phone ? "dark" : "light" }));
         window.EventSource = class {

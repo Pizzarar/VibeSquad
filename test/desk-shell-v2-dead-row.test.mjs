@@ -20,7 +20,7 @@ test("Home header: only live controls, Hold reachable, dead Ship wave removed", 
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
@@ -43,7 +43,7 @@ test("project cockpit transport bar: no Ship wave anywhere, Hold present", { ski
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [
         ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],

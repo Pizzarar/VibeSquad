@@ -66,7 +66,7 @@ async function setupContext(registry, viewport = { width: 1920, height: 1080 }) 
   context.setDefaultTimeout(30_000);
   await context.addInitScript(() => {
     localStorage.setItem("vs.vibeMigratedNormal", "1");
-    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
     localStorage.setItem("vs.sidebarSignalsOpen", "1");
     localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "fun", "app.theme": "light" }));
   });

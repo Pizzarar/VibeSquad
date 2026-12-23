@@ -245,7 +245,7 @@ test("Conference B6: skin OFF stays unchanged", { skip }, async t => {
       routeHandlers: makeRoutes(state),
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.removeItem("vs.skin"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
       defaultTimeout: 10_000,
     });
     await openConference(page);

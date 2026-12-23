@@ -37,7 +37,7 @@ async function open({ openPage, baseUrl }, { store = {}, theme = "dark", width =
     url: `${baseUrl}/?team=garden&tab=standup`,
     defaultTimeout: 10_000,
     contextOptions: { viewport: { width, height: 900 }, colorScheme: theme },
-    initScript: `for (const [k, v] of Object.entries(${JSON.stringify({ "vs.vibePicked": "1", "vs.shell": shell, "vs.prefs.v1": JSON.stringify({ "app.theme": theme }), ...store })})) localStorage.setItem(k, v);`,
+    initScript: `for (const [k, v] of Object.entries(${JSON.stringify({ "vs.skin": "off", "vs.vibePicked": "1", "vs.shell": shell, "vs.prefs.v1": JSON.stringify({ "app.theme": theme }), ...store })})) localStorage.setItem(k, v);`,
     routes: async (ctx) => {
       await ctx.route("**/api/teams", (route) => route.fulfill({ json: teams }));
       await ctx.route("**/__vibesquad/**", (route) => {

@@ -41,7 +41,7 @@ for (const theme of ["dark", "light"]) for (const [w, h] of [[1440, 720], [1920,
         const { context, page } = await openPage({
           label,
           contextOptions: { viewport: { width: w, height: h }, colorScheme: theme },
-          initScript: `try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`,
+          initScript: `try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`,
           routes: false,
           url: `${baseUrl}/?demo=1&riff=1&crowd=1&view=decisions`,
           defaultTimeout: STEP_MS,

@@ -71,7 +71,7 @@ const options = ({ skin = true, theme = "dark", speech = FAKE_SPEECH, viewport =
     localStorage.setItem("vs.vibePicked", "1");
     localStorage.setItem("vs.shell", "v2");
     localStorage.setItem("vs.firstRunDone", "1");
-    ${skin ? 'localStorage.setItem("vs.skin", "final-mock");' : 'localStorage.removeItem("vs.skin");'}
+    ${skin ? 'localStorage.setItem("vs.skin", "final-mock");' : 'localStorage.setItem("vs.skin", "off");'}
     localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "${theme}" }));
     ${speech}
     window.EventSource = class {

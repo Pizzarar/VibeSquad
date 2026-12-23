@@ -19,7 +19,7 @@ const mk = (id, role, status = "running") => ({ id, title: id, status, cwd: "/wo
 const roster = [mk("rn-desk-lead", "lead"), mk("rn-desk-buddy", "brainstorm")];
 
 const initScript = `
-  localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.firstRunDone", "1"); localStorage.setItem("vs.shell", "v2");
+  localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.firstRunDone", "1"); localStorage.setItem("vs.shell", "v2");
   localStorage.setItem("vs.timeline.view.v1", "waves");
   class FakeES { constructor() { window.emitRunner = e => this.onmessage?.({ data: JSON.stringify(e) });
     setTimeout(() => { this.onopen?.(); window.emitRunner({ kind: "connected" }); window.emitRunner({ kind: "roster", agents: ${JSON.stringify(roster)} }); }, 0); } close() {} }

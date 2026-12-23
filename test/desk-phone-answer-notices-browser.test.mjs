@@ -32,7 +32,7 @@ async function openStackedNotices(t, { width, height, phone }, body) {
       ],
       url: baseUrl + DESK,
       contextOptions: { viewport: { width, height }, hasTouch: phone, isMobile: phone },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
     if (phone) await page.locator("button", { hasText: /^Needs you/ }).first().click();
     await page.locator('[data-testid="boring-decision-input-b1"]:visible').first().waitFor({ timeout: 8000 });

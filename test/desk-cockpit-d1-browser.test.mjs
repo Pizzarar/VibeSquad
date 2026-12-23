@@ -23,7 +23,7 @@ test("D-1 cockpit has no Promise track column and fits on desktop and phone (App
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, work, projects: { vibesquad: {} } } })],

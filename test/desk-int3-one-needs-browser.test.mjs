@@ -20,7 +20,7 @@ async function visit(t, { items = [], width = 1440, height = 900, registry = TEA
       ],
       url: baseUrl + path,
       contextOptions: { viewport: { width, height } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
     await page.getByTestId("shell-v2-decide-open").waitFor();
     await page.waitForTimeout(800);

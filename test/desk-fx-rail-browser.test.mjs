@@ -24,7 +24,7 @@ async function visit(t, { items, width = 1440, height = 900, path = COCKPIT, pro
       ],
       url: baseUrl + path,
       contextOptions: { viewport: { width, height } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
     await page.getByTestId("shell-v2-decide-open").waitFor();
     await body(page);
@@ -175,7 +175,7 @@ async function paletteNeverSends(t, { hideStack, noChat = false }) {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1024, height: 800 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
         window.EventSource = class { constructor() { setTimeout(() => { this.onopen(); this.onmessage({ data: JSON.stringify({ kind: "roster", agents: [${JSON.stringify(agent)}, ${JSON.stringify(beta)}] }) }); }, 0); } close() {} };`,
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: { teams, folders: [] } })],

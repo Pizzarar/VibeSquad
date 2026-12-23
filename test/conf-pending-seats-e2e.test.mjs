@@ -58,7 +58,7 @@ async function routeLaunchCard(context, page, phone, seats, creates) {
   const agent = RIFF;
   const entries = launchEntries();
   await context.addInitScript(({ agent, phone }) => {
-    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
     localStorage.setItem("vs.firstRunDone", "1");
     localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": phone ? "dark" : "light" }));
     window.EventSource = class {
@@ -171,7 +171,7 @@ test("room Seat Tray shows a pending seat as checking, then enables it", { timeo
   const { context, page, errors } = await newPage(false);
   try {
     await context.addInitScript(() => {
-      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
       localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "light" }));
     });
     const room = { id: "p4", title: "Pending tray", lineup: [CLAUDE], finalizer: 0, slate: "", slateFlagged: false, archived: false, rounds: [], docs: [] };

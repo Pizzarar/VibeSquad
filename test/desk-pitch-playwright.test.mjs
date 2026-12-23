@@ -45,7 +45,7 @@ test("New Squad attaches and seeds a pitch in Normal mode, dark and light", { sk
       const { context, page } = await openPage({
         label: theme,
         contextOptions: { viewport: { width: 1920, height: 1080 } },
-        initScript: `localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "${theme}" }));`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "${theme}" }));`,
         routes: async (context) => {
           await context.route("**/__vibesquad/**", (route) => route.fulfill({ json: {} }));
           await context.route("**/api/teams", async (route) => {

@@ -43,7 +43,7 @@ async function session(t, viewport, work, body, hooks = {}) {
       ],
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport, colorScheme: "light" },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v2", "waves")`,
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v2", "waves")`,
       defaultTimeout: 8_000,
     });
     await page.getByTestId("boring-station-bar").waitFor();

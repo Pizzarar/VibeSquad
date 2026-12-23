@@ -33,7 +33,7 @@ test("S3 transport readouts fit both themes without horizontal clipping (on the 
       const { page } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
         contextOptions: { viewport: { width: 2560, height: 1369 }, colorScheme },
-        initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+        initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
         defaultTimeout: 5000,
         routeHandlers: [
           ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],

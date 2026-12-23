@@ -25,7 +25,7 @@ for (const theme of ["dark", "light"]) {
         ],
         url: baseUrl + "/?demo=1&riff=1&crowd=1&lanes=24",
         contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 8_000,
       });
       const station = page.getByTestId("boring-station-bar");
@@ -177,7 +177,7 @@ test("Home project drag persists order, keeps Main pinned and rejects cross-fold
     const { page } = await openPage({
       url: baseUrl + "/?demo=1",
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1")',
       defaultTimeout: 8_000,
       routes: context => context.route("**/api/teams", route => {
         if (route.request().method() === "PUT") {

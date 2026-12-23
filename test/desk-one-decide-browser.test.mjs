@@ -73,7 +73,7 @@ async function visit(
       ],
       url: baseUrl + path,
       contextOptions: { viewport: { width, height } },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)}); localStorage.setItem("vs.theme", ${JSON.stringify(theme)});`,
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)}); localStorage.setItem("vs.theme", ${JSON.stringify(theme)});`,
     });
     if (width > 480 && shell === "v2") await page.getByTestId("shell-v2-frame").waitFor();
     await body(page);
@@ -188,7 +188,7 @@ test("One Decide: phone drafts on ordinary ask and chat ask survive switching ta
       url: baseUrl + "/?riff=1&calm=1&team=vibesquad",
       contextOptions: { viewport: { width: 390, height: 844 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.firstRunDone", "1");
         window.EventSource = class {
@@ -286,7 +286,7 @@ test("One Decide: openDecideAt highlights present ask and shows gone notice for 
       ],
       url: baseUrl + "/?demo=1&riff=1&calm=1",
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "classic"); localStorage.setItem("vs.theme", "dark");`,
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "classic"); localStorage.setItem("vs.theme", "dark");`,
     });
     // Go to Home (Classic mode shows the Home Decide column with ask rows)
     await page.getByRole("button", { name: "Home", exact: true }).click();
@@ -340,7 +340,7 @@ test("One Decide: no answer buttons exist outside Decide, chat jump lands on the
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.firstRunDone", "1");
@@ -422,7 +422,7 @@ test("One Decide over station tab: Decide button and chat jump show Decide, keep
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.firstRunDone", "1");
@@ -520,7 +520,7 @@ test("One Decide over station tab: direct ?view=decisions shows Decide and reloa
       url: baseUrl + "/?demo=1&riff=1&calm=1&view=decisions",
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.theme", "dark");
         if (!sessionStorage.getItem("seeded-panes")) {
@@ -559,7 +559,7 @@ test("One Decide over wireframe tab: unsaved wireframe work survives opening Dec
       url: baseUrl + "/?demo=1&riff=1&calm=1&team=vibesquad&agent=wireframe%3Asettings",
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.theme", "dark");
         if (!sessionStorage.getItem("seeded-wf")) {
@@ -675,7 +675,7 @@ test("One Decide: jump from worker chat and Buddy chat opens Decide on that exac
       const { page } = await openPage({
         contextOptions: { viewport: { width: 1440, height: 900 } },
         initScript: `
-          localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
           localStorage.setItem("vs.shell", "v2");
           localStorage.setItem("vs.theme", "dark");
           localStorage.setItem("vs.firstRunDone", "1");
@@ -758,7 +758,7 @@ test("One Decide: jumping to an ask in an asleep project reveals and highlights 
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.firstRunDone", "1");
@@ -856,7 +856,7 @@ test("One Decide: jumping to an ask excluded by project filter reveals and highl
       url: baseUrl + "/?team=vibesquad&calm=1&agent=rn-vs-worker",
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.firstRunDone", "1");
@@ -941,7 +941,7 @@ test("One Decide: gone notice stays hidden while data is loading and appears onc
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "classic");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.firstRunDone", "1");
@@ -1048,7 +1048,7 @@ test("One Decide: unlogged Overlord and hub-fallback vs:decision offers appear o
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.firstRunDone", "1");
@@ -1122,7 +1122,7 @@ test("One Decide fix 1: cockpit Wireframe -> Decide hides panel with no tab pres
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&calm=1&team=vibesquad",
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.theme", "dark");`,
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.theme", "dark");`,
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
         ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
@@ -1199,7 +1199,7 @@ test("One Decide fix 2: awake project pill includes chat asks and matches headin
       url: baseUrl + "/?riff=1&calm=1&team=vibesquad&view=decisions",
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.firstRunDone", "1");
@@ -1284,7 +1284,7 @@ test("One Decide pills: chat ask + proposal shows 2; suppressed mirror with no p
       url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.firstRunDone", "1");
@@ -1422,7 +1422,7 @@ test("One Decide fix 5: chat ask card shows Sending… while send is in flight",
       url: baseUrl + "/?riff=1&calm=1&team=vibesquad&view=decisions",
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.firstRunDone", "1");
@@ -1480,7 +1480,7 @@ test("One Decide 1a: leaving Decide after clicking Wireframe keeps Wireframe ope
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&calm=1&team=vibesquad",
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.theme", "dark");`,
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.theme", "dark");`,
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
         ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
@@ -1568,7 +1568,7 @@ test("One Decide R2 fix 1: page total, top tab, rail badge, Home badge, Home pro
       url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.firstRunDone", "1");
@@ -1650,7 +1650,7 @@ for (const vp of [{ width: 1440, height: 900 }, { width: 1280, height: 800 }]) {
         url: baseUrl + "/?riff=1&calm=1&team=vibesquad",
         contextOptions: { viewport: vp },
         initScript: `
-          localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
           localStorage.setItem("vs.shell", "v2");
           localStorage.setItem("vs.theme", "dark");
           localStorage.setItem("vs.firstRunDone", "1");
@@ -1813,7 +1813,7 @@ test("One Decide R2 fix 4+5: Waiting in chat section, Build tile jumps, Blocked 
       url: baseUrl + "/?riff=1&calm=1&team=alpha",
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.firstRunDone", "1");
@@ -1910,7 +1910,7 @@ test("One Decide R2 fix 5b: phone shows Blocked work section with nothing-to-ans
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&calm=1&team=vibesquad",
       contextOptions: { viewport: { width: 390, height: 844 } },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.theme", "dark");`,
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.theme", "dark");`,
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: REGISTRY_WITH_ASLEEP })],
         ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],

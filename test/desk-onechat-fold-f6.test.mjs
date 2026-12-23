@@ -156,7 +156,7 @@ async function openFiles(openPage, baseUrl, { fold, theme = "dark", width = 1440
   const { page } = await openPage({
     url: baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs",
     contextOptions: { viewport: { width, height }, colorScheme: theme },
-    initScript: `for (const [k, v] of Object.entries(${JSON.stringify({ "vs.vibePicked": "1", "vs.shell": "v2", "vs.context-panel.tab": "Files", ...(fold ? {} : { "vs.onechat.fold.f6": "0" }) })})) localStorage.setItem(k, v)`,
+    initScript: `for (const [k, v] of Object.entries(${JSON.stringify({ "vs.skin": "off", "vs.vibePicked": "1", "vs.shell": "v2", "vs.context-panel.tab": "Files", ...(fold ? {} : { "vs.onechat.fold.f6": "0" }) })})) localStorage.setItem(k, v)`,
     routeHandlers: [["**/__vibesquad/health", (route) => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
   });
   await page.getByTestId("boring-context-panel").waitFor({ timeout: 20_000 });
@@ -257,7 +257,7 @@ test("flag ON at 320px: no Files panel or One Chat shell, so Ctrl+K never reache
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs",
       contextOptions: { viewport: { width: 320, height: 700 } },
-      initScript: `for (const [k, v] of Object.entries({"vs.vibePicked":"1","vs.shell":"v2","vs.context-panel.tab":"Files"})) localStorage.setItem(k, v)`,
+      initScript: `for (const [k, v] of Object.entries({"vs.skin":"off","vs.vibePicked":"1","vs.shell":"v2","vs.context-panel.tab":"Files"})) localStorage.setItem(k, v)`,
       routeHandlers: [["**/__vibesquad/health", (route) => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
     });
     await page.waitForLoadState("load");

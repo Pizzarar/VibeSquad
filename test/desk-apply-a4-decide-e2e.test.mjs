@@ -87,7 +87,7 @@ after(async () => { await Promise.all([closeBrowser(browser, { force: true }), c
 
 async function open(viewport, query = "", { waitProposals = true } = {}) {
   const context = await browser.newContext({ viewport });
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`);
   const page = await context.newPage();
   page.setDefaultTimeout(30_000);
   await page.goto(`${baseUrl}/?demo=&view=decisions${query}`, { waitUntil: "domcontentloaded" });

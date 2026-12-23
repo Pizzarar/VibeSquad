@@ -792,7 +792,7 @@ test("phone layout at 390x844 and 320x568 keeps mixed-intent ack titles readable
             url: null,
             contextOptions: { viewport: { width, height }, colorScheme: theme },
             initScript: `
-              localStorage.setItem("vs.vibePicked", "1");
+              localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
               localStorage.setItem("vs.firstRunDone", "1");
               localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme": ${JSON.stringify(theme)}, "app.vibe": "boring"}));
               localStorage.setItem("vs.composer-queue", ${JSON.stringify(JSON.stringify(queuedStorage))});

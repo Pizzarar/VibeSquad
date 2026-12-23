@@ -12,7 +12,7 @@ test("older-build notice sits above the cockpit and leaves Overlord chat clear",
     const { page, context } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad",
       contextOptions: { viewport: { width: 1600, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
         ["**/__vibesquad/health", route => route.fulfill({ json: {

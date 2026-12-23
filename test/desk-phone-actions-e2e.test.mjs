@@ -46,7 +46,7 @@ const waiverItem = { id: "ny-00000000000000000903", kind: "action", source: "log
 
 async function openPhone(theme, width, height, items, setup, { demo = true } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 2, colorScheme: theme, hasTouch: true, isMobile: true });
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}","app.vibe":"boring"})); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}","app.vibe":"boring"})); }catch{}`);
   const page = await context.newPage();
   page.setDefaultTimeout(30_000);
   const live = [...items];

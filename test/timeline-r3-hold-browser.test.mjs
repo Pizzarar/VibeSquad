@@ -39,7 +39,7 @@ async function visit(t, { init = "", work = WORK, promises = [], laneNext = {}, 
     const { page } = await openPage({
       defaultTimeout: 8000,
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","dark");${init}
+      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","dark");localStorage.setItem("vs.skin","off");${init}
         window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); this.onmessage({data:JSON.stringify({kind:"connected"})}); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})});},50);} close(){} addEventListener(){} };`,
       routeHandlers: [
         [url => new URL(url).pathname.startsWith("/api/") || new URL(url).pathname.startsWith("/__vibesquad/"), r => {

@@ -64,7 +64,7 @@ async function open(q = "team=vibesquad", { storybook = false } = {}) {
   const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
   if (storybook) await withStorybook(context);
   await context.addInitScript(HISTORY_WRAP);
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`);
   const page = await newPg(context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));

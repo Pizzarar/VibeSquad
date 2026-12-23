@@ -261,7 +261,7 @@ test("One Chat composer: Switching… locks Send, failure offers Retry, settle r
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&view=home",
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");
         globalThis.__gate = () => new Promise((ok, no) => { globalThis.__ok = ok; globalThis.__no = no; });`,
       routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
     });
@@ -369,7 +369,7 @@ test("One Chat composer: Switching… locks Send, failure offers Retry, settle r
     const { page: classic } = await openPage({
       url: `${baseUrl}/?demo=1&agent=${classicLead}`,
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "classic")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "classic")',
       routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
     });
     const classicPicker = classic.getByTestId("drawer-provider-select").first();

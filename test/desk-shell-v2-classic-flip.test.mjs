@@ -15,7 +15,7 @@ test("Back to Classic keeps the loaded chat and hands off keyboard focus", { ski
       const { page, context } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&agent=demo-aud",
         contextOptions: { viewport: { width, height }, colorScheme: "light" },
-        initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+        initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       });
       const id = name => page.getByTestId(name);
       await id("shell-v2-workspace").waitFor();

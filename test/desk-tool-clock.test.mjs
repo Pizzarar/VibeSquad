@@ -112,7 +112,7 @@ test("Timeline and One Chat rows tick, and the clock goes when the call finishes
         url: null,
         contextOptions: { viewport: { width, height }, colorScheme: "dark" },
         initScript: `
-          localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
           ${agent === "rn-overlord" ? `localStorage.setItem("vs.shell", "v2");` : ""}
           localStorage.setItem("vs.firstRunDone", "1");
           localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme": "dark", "app.vibe": "boring"}));

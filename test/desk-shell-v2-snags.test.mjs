@@ -24,7 +24,7 @@ test("Shell v2 owner snags on Home, Project and Decide", { skip }, async t => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { ok: true, projects: {}, work: [] } })],
@@ -83,7 +83,7 @@ test("Home Try recovers from a stalled request and renders empty and playable re
     const { page } = await openPage({
       url: null,
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [["**/__vibesquad/return?portfolio=1", route => {
         if (++requests === 1) return; // Leave the first request pending.
         const projects = requests === 2 ? [] : [{
@@ -113,7 +113,7 @@ test("cold focus at 320px uses the phone safe area with Shell v2 selected", { sk
     const { page, context } = await openPage({
       url: null,
       contextOptions: { viewport: { width: 320, height: 700 }, isMobile: true, hasTouch: true },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
     const cdp = await context.newCDPSession(page);
     await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 24, bottom: 16, left: 0, right: 0 } });

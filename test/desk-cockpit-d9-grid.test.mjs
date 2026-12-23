@@ -14,7 +14,7 @@ test("Build uses the new grid while station takeovers keep the chat splitter and
       defaultTimeout: 6000,
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [
@@ -166,7 +166,7 @@ test("Overlord chat splitter clamps, persists and resets its width", { skip }, a
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
     });
     const splitter = page.getByRole("separator", { name: "Overlord chat width" });
     const stack = page.getByTestId("shell-v2-right-stack");

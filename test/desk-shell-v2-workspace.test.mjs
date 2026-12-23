@@ -32,7 +32,7 @@ test("Shell v2 desktop workspace (Decide, batch box, Chat) fits narrow viewports
         }]],
         url: baseUrl + "/?demo=1&riff=1",
         contextOptions: { viewport: { width, height }, colorScheme },
-        initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+        initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       });
       const id = name => page.getByTestId(name);
       const workspace = id("shell-v2-workspace");
@@ -95,7 +95,7 @@ test("workspace Chat keeps permission actions and transcript visible at 720p", {
             : route.fulfill({ json: { ok: true, work, projects: {} } })]],
           url: baseUrl + "/?demo=1&riff=1&agent=demo-aud",
           contextOptions: { viewport: { width, height }, colorScheme: theme },
-          initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+          initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         });
         await page.getByTestId("shell-v2-workspace").waitFor();
         assert.equal(await page.getByTestId("shell-v2-track").count(), 0, tag);

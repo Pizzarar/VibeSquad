@@ -22,7 +22,7 @@ async function visit(t, { theme = "dark", scheduler = "down", lan = false, width
       ],
       url: baseUrl + COCKPIT,
       contextOptions: { viewport: { width, height } },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": ${JSON.stringify(theme)} }));`,
     });
     await page.getByTestId("shell-v2-build-timeline").waitFor();

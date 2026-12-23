@@ -13,7 +13,7 @@ test("right-stack Overlord composer gives the model and thinking controls room b
       routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=needs-you",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
     const stack = page.getByTestId("shell-v2-right-stack");
     const chat = stack.getByRole("region", { name: "Overlord chat" });

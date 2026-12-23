@@ -511,7 +511,7 @@ test("B3 Feature page browser: open from Timeline, Ask Overlord prefill, no fake
 
     // Skin off: FeatureTimelineView does NOT show fx-open-feature
     await page.evaluate(() => {
-      localStorage.removeItem("vs.skin");
+      localStorage.setItem("vs.skin", "off");
       delete document.documentElement.dataset.skin;
       window.dispatchEvent(new Event("vs:skin-changed"));
     });

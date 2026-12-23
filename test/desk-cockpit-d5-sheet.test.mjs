@@ -17,7 +17,7 @@ test("Shell v2 opens the live One Decide page from a cold desktop load and flush
     const { page } = await openPage({
       url: `${baseUrl}/?demo=1&focus=1`,
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");`,
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");`,
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
         ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: decisions } })],

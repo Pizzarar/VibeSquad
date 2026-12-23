@@ -127,7 +127,7 @@ async function open({ openPage, baseUrl }, { flags = {}, drafts = {}, theme = "d
     url: baseUrl + "/?demo=&team=vibesquad",
     defaultTimeout: 10_000,
     contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
-    initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.vibeMigratedNormal", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)});
+    initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.vibeMigratedNormal", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)});
       localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": ${JSON.stringify(theme)}, "app.vibe": "fun" }));
       ${Object.entries(flags).map(([k, v]) => `localStorage.setItem("vs.onechat.fold.${k}", ${JSON.stringify(v)});`).join("\n")}
       ${Object.entries(drafts).map(([k, v]) => `localStorage.setItem("vs.draft:${k}", ${JSON.stringify(v)});`).join("\n")}`,

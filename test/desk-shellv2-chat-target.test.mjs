@@ -63,7 +63,7 @@ for (const [width, height] of [[840, 720], [1280, 720], [1600, 900]]) {
         const { page } = await openPage({
           url: baseUrl + `/?demo=1&view=${view}`,
           contextOptions: { viewport: { width, height } },
-          initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+          initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
           routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
         });
         const chat = page.locator("#shell-v2-overlord-chat");
@@ -86,7 +86,7 @@ test("at 840x720 the project cockpit keeps its composer in view on arrival", { s
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad",
       contextOptions: { viewport: { width: 840, height: 720 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
     });
     const area = page.locator("#shell-v2-overlord-chat textarea").first();
