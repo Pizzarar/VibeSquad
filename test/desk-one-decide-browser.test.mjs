@@ -305,3 +305,96 @@ test("One Decide: openDecideAt highlights present ask and shows gone notice for 
     await page.getByTestId("decide-ask-gone-notice").waitFor();
   });
 });
+
+test("One Decide: no answer buttons exist outside Decide, chat jump lands on the ask, and Decide Open chat does not mount ContextAnswerForm", { skip, timeout: 120_000 }, async t => {
+  const overlord = {
+    id: "rn-overlord",
+    title: "Overlord",
+    status: "idle",
+    provider: "codex",
+    cwd: "/workspace/project",
+    labels: { team: "vibesquad", lane: "hub", role: "lead" },
+  };
+  const ts = "2026-12-22T20:00:00.000Z";
+  const entries = [
+    {
+      item: {
+        type: "assistant_message",
+        text: "```vs:decision\nsummary: Ship the One Decide jump row?\ndecides: Whether chat asks jump to Decide\ndo: Ship jump row\nalt: Hold\n```",
+      },
+      timestamp: ts,
+      seqStart: 1,
+    },
+  ];
+  const answerItem = {
+    ...ask("a-ctx", "vibesquad", {
+      kind: "answer",
+      ask: "What release note should go in the header?",
+      lean: undefined,
+      alts: undefined,
+      asker: { id: overlord.id, title: "Overlord", live: true },
+      sourceRef: `message:${overlord.id}/2026-12-22T19:55:00.000Z`,
+    }),
+  };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.firstRunDone", "1");
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: [${JSON.stringify(overlord)}] }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: { teams: [{ id: "vibesquad", name: "VibeSquad", color: "#8b5cf6", lanes: [{ id: "hub", name: "Hub", hub: true }] }], folders: [] } })],
+        ["**/api/auth/status", route => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [answerItem] } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({ json: { entries, hasOlder: false } })],
+      ],
+      url: baseUrl + "/?team=vibesquad&calm=1",
+    });
+
+    await page.getByTestId("shell-v2-frame").waitFor();
+    const chatCard = page.getByTestId("decision-card-inline");
+    await chatCard.waitFor({ timeout: 10_000 });
+    const askId = await chatCard.getAttribute("data-ask-id");
+    assert.ok(askId, "chat jump row carries the ask id");
+    assert.match(await chatCard.innerText(), /Ship the One Decide jump row\?/);
+
+    // No answer buttons exist outside Decide.
+    for (const tid of ["decision-do", "decision-more", "decision-alts", "decision-dismiss", "decision-reply", "decision-riff"]) {
+      assert.equal(await page.getByTestId(tid).count(), 0, `no ${tid} button outside Decide`);
+    }
+    assert.equal(await page.getByRole("button", { name: /Answer in context/i }).count(), 0, "no Answer in context button outside Decide");
+
+    // Clicking the jump control opens Decide and targets that exact chat ask.
+    await page.getByTestId(`decision-jump-${askId}`).click();
+    await page.getByTestId("boring-decision-desk").waitFor();
+    await page.locator(`[data-ask-id="${askId}"][data-targeted="true"]`).waitFor({ timeout: 10_000 });
+    assert.ok(await page.getByTestId(`decide-chat-lean-${askId}`).isVisible(), "Decide shows the chat ask's Lean button");
+
+    // On Decide, answer-kind ask with a live asker shows "Open chat" (not "Answer in context") and never mounts ContextAnswerForm.
+    assert.equal(await page.getByRole("button", { name: /Answer in context/i }).count(), 0, "no Answer in context button on Decide");
+    const openChatBtn = page.getByTestId("boring-decision-open-chat-a-ctx");
+    await openChatBtn.waitFor();
+    assert.equal((await openChatBtn.innerText()).trim(), "Open chat");
+    await openChatBtn.click();
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('form[aria-label="Answer in context"]').count(), 0, "Open chat does not mount ContextAnswerForm");
+  });
+});

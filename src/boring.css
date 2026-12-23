@@ -3601,3 +3601,5 @@ html[data-vibe="boring"] .boring-decision-compact { display: flex; align-items: 
 html[data-vibe="boring"] .boring-decision-compact .boring-decision-ask { flex: 1 1 8rem; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 html[data-vibe="boring"] .boring-decision-compact { flex-direction: row; flex-wrap: wrap; } /* the card base is a column: without row the ask's 8rem basis becomes a 128px-tall empty band */
 html[data-vibe="boring"] .boring-decision-compact .boring-decision-staged-mark { flex: 1 0 100%; font-size: 0.85em; color: var(--accent, var(--text-2)); }
+html[data-vibe="boring"] .boring-decision-compact .dc-decides,
+html[data-vibe="boring"] .boring-decision-compact .decision-apply-slot { flex: 1 0 100%; }

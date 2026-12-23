@@ -1,18 +1,17 @@
 import { ContextChip } from "./ContextChip";
-import { openContextAnswer } from "./chatContext";
 import { encodeChatTransfer, messageSource } from "./contextChipLogic";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
 import { cardTypeLabel } from "./inboxCardType";
 import { CardPayloadLine } from "./CardPayloadLine";
-import { formatAge } from "./attentionItems";
+import { formatAge, matchesChatDecision, withoutChatDecisionMirrors } from "./attentionItems";
 import { etClock, etDateTime } from "./etTime";
 import { clearDecideTarget, useDecideTarget } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
 import { InboxChatDecisions, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
-import { dismissDecision } from "./pinActions";
+import { dismissDecision, dismissedVersion, isDecisionDismissed, subscribeDismissed } from "./pinActions";
 import { clearNeedsYou, getPaseoState, sendMessage } from "./paseo";
 import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { getDeviceRole, getLocalReadOnly } from "./userName";
@@ -2102,6 +2101,7 @@ const chatAskDrafts = new Map<string, string>();
 function OneDecideChatAskCard({
   projectId,
   projectName,
+  laneLabel,
   agentId,
   agentTitle,
   offer,
@@ -2109,6 +2109,7 @@ function OneDecideChatAskCard({
 }: {
   projectId: string;
   projectName: string;
+  laneLabel?: string;
   agentId: string;
   agentTitle: string;
   offer: ChatDecisionState;
@@ -2163,7 +2164,7 @@ function OneDecideChatAskCard({
     >
       <div className="boring-decision-card-meta">
         <span className="boring-decision-tag is-chat">chat</span>
-        <span>{projectName} › Desk · {agentTitle}</span>
+        <span>{projectName} › {laneLabel ? `@${laneLabel.replace(/^@/, "")}` : "Desk"} · {agentTitle}</span>
       </div>
       <div className="boring-decision-ask">{offer.summary}</div>
       {offer.decides && (
@@ -2286,7 +2287,8 @@ export function BoringDecisionDesk({
   slideConfirm?: boolean;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
-  const { overrides, updateOverrides, pills, visibleIds, visibleItems, waitingProposals, totalProposals } = scope;
+  const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
+  const { overrides, updateOverrides, pills, visibleIds, visibleItems: scopeVisibleItems, waitingProposals, totalProposals } = scope;
   const [deferredOpen, setDeferredOpen] = useState(false);
   // Drafts are shared with every other surface showing the same ask (R9); `locked` = asks in a send anywhere.
   const { drafts: staged, locked, undoable } = useDecisionDrafts();
@@ -2401,6 +2403,7 @@ export function BoringDecisionDesk({
   }, []);
 
   const [chatSnapshots, setChatSnapshots] = useState<Record<string, ChatDecisionState[]>>({});
+  const [chatStatuses, setChatStatuses] = useState<Record<string, { loaded: boolean; error: string | null }>>({});
   const noteChatOffers = useCallback((id: string, offers: ChatDecisionState[]) => {
     setChatSnapshots((prev) => {
       if (offers.length) return { ...prev, [id]: offers };
@@ -2410,10 +2413,18 @@ export function BoringDecisionDesk({
       return next;
     });
   }, []);
+  const noteChatStatus = useCallback((id: string, status: { loaded: boolean; error: string | null }) => {
+    setChatStatuses((prev) => {
+      const cur = prev[id];
+      if (cur && cur.loaded === status.loaded && cur.error === status.error) return prev;
+      return { ...prev, [id]: status };
+    });
+  }, []);
+  const decideTarget = useDecideTarget();
   const chatAsks = useMemo(() => {
     if (!isOneDecide) return [];
     const seen = new Set<string>();
-    const out: { projectId: string; projectName: string; agentId: string; agentTitle: string; offer: ChatDecisionState }[] = [];
+    const out: { projectId: string; projectName: string; laneLabel?: string; agentId: string; agentTitle: string; offer: ChatDecisionState }[] = [];
     for (const v of views) {
       const member = skyZonesFor(v).overlord.member;
       if (!member) continue;
@@ -2430,8 +2441,25 @@ export function BoringDecisionDesk({
         });
       }
     }
+    // Include a jumped-from chat ask (worker, Buddy, older timeline entry, other project, or while Overlord timeline is loading/errored)
+    // when it is still unanswered/undismissed and not already represented by an open logged decision.
+    const jumped = decideTarget.chatAsk;
+    if (jumped && !seen.has(jumped.offer.id) && !isDecisionDismissed(jumped.offer.id)) {
+      const mirroredInStore = store.items.some((item) => matchesChatDecision(item, jumped.offer));
+      if (!mirroredInStore) {
+        const view = jumped.projectId ? views.find((v) => v.team.id.toLowerCase() === jumped.projectId.toLowerCase()) : undefined;
+        out.push({
+          projectId: view?.team.id ?? jumped.projectId,
+          projectName: view?.team.name || jumped.projectName || "Chat",
+          laneLabel: jumped.laneLabel,
+          agentId: jumped.agentId,
+          agentTitle: jumped.agentTitle || "Chat",
+          offer: { ...jumped.offer, answered: false },
+        });
+      }
+    }
     return out;
-  }, [isOneDecide, views, chatSnapshots]);
+  }, [isOneDecide, views, chatSnapshots, decideTarget.chatAsk, store.items, dismissedRev]);
   const chatOffersByProject = useMemo(() => {
     const map = new Map<string, ChatDecisionState[]>();
     for (const v of views) {
@@ -2441,6 +2469,14 @@ export function BoringDecisionDesk({
     }
     return map;
   }, [views, chatSnapshots]);
+  const visibleItems = useMemo(() => {
+    if (!isOneDecide) return scopeVisibleItems;
+    let items = scopeVisibleItems;
+    for (const [projectId, offers] of chatOffersByProject) {
+      if (offers.length) items = withoutChatDecisionMirrors(items, projectId, offers);
+    }
+    return items;
+  }, [isOneDecide, scopeVisibleItems, chatOffersByProject]);
   const decideCounts = useMemo(
     () => computeDecideCounts({
       decisions: store.items,
@@ -2453,10 +2489,15 @@ export function BoringDecisionDesk({
   );
   const [showAsleep, setShowAsleep] = useState(false);
   const visibleChatAsks = useMemo(
-    () => chatAsks.filter((c) => visibleIds.has(c.projectId.toLowerCase())),
-    [chatAsks, visibleIds],
+    () => chatAsks.filter((c) => !c.projectId || visibleIds.has(c.projectId.toLowerCase()) || c.offer.id === decideTarget.askId),
+    [chatAsks, visibleIds, decideTarget.askId],
   );
-  const decideTarget = useDecideTarget();
+  const overlordIds = useMemo(
+    () => views.map((v) => skyZonesFor(v).overlord.member?.agent.id).filter((id): id is string => Boolean(id)),
+    [views],
+  );
+  const allChatsLoaded = overlordIds.every((id) => chatStatuses[id]?.loaded);
+  const anyChatError = overlordIds.some((id) => Boolean(chatStatuses[id]?.error));
   const [targetedAskId, setTargetedAskId] = useState<string | null>(null);
   const [askGoneNotice, setAskGoneNotice] = useState(false);
   const handledTargetSeq = useRef(0);
@@ -2467,27 +2508,41 @@ export function BoringDecisionDesk({
       setAskGoneNotice(false);
       return;
     }
-    if (!store.loaded || store.error) return;
     const askId = decideTarget.askId;
-    const selector = `[data-ask-id="${CSS.escape(askId)}"]`;
-    const el = typeof document !== "undefined" ? document.querySelector<HTMLElement>(selector) : null;
+    const matchedItem = store.items.find((i) => i.id === askId || i.sourceIds?.includes(askId));
+    const resolvedId = matchedItem ? matchedItem.id : askId;
+    const el = typeof document !== "undefined"
+      ? (document.querySelector<HTMLElement>(`[data-ask-id="${CSS.escape(askId)}"]`)
+        ?? document.querySelector<HTMLElement>(`[data-ask-id="${CSS.escape(resolvedId)}"]`))
+      : null;
     if (el) {
       if (handledTargetSeq.current !== decideTarget.seq) {
         handledTargetSeq.current = decideTarget.seq;
         el.scrollIntoView?.({ block: "center", behavior: "smooth" });
         el.focus?.({ preventScroll: true });
       }
-      setTargetedAskId(askId);
+      setTargetedAskId(el.dataset.askId ?? resolvedId);
       setAskGoneNotice(false);
-    } else {
-      const inItems = store.items.some((i) => i.id === askId);
-      const inChats = chatAsks.some((c) => c.offer.id === askId);
-      if (!inItems && !inChats) {
-        setTargetedAskId(null);
-        setAskGoneNotice(true);
-      }
+      return;
     }
-  }, [isOneDecide, decideTarget.askId, decideTarget.seq, store.loaded, store.error, store.items, chatAsks]);
+    // Auto-reveal a targeted ask whose project is currently hidden by filter/asleep scope, or sitting in Deferred.
+    if (matchedItem) {
+      const proj = matchedItem.squad.toLowerCase();
+      if (!visibleIds.has(proj)) {
+        const pill = pills.all.find((p) => p.squadId.toLowerCase() === proj);
+        if (pill?.asleep) setShowAsleep(true);
+        updateOverrides({ ...overrides, [proj]: true });
+        return;
+      }
+      if (!deferredOpen) setDeferredOpen(true);
+      return;
+    }
+    const inChats = chatAsks.some((c) => c.offer.id === askId);
+    if (inChats) return;
+    if (!store.loaded || store.error || !allChatsLoaded || anyChatError) return;
+    setTargetedAskId(null);
+    setAskGoneNotice(true);
+  }, [isOneDecide, decideTarget.askId, decideTarget.seq, store.loaded, store.error, store.items, chatAsks, visibleIds, pills.all, overrides, updateOverrides, deferredOpen, allChatsLoaded, anyChatError]);
 
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
   const proposalStatus = useProposalStatus();
@@ -2779,25 +2834,12 @@ export function BoringDecisionDesk({
     if (v) onOpenAgent(v, item.asker.id);
   };
 
-  const openAnswerContext = (item: DecisionItem) => {
+  const openAskChat = (item: DecisionItem) => {
     const source = messageSource(item.sourceRef);
     const agentId = source?.agentId ?? item.asker?.id;
     const view = views.find(candidate => candidate.team.id.toLowerCase() === item.squad.toLowerCase());
     if (!onOpenAgent || !view || !agentId) return;
-    openContextAnswer({
-      agentId,
-      sourceRef: item.sourceRef,
-      question: item.ask,
-      askedAt: item.ts,
-      undoMs,
-      send: async text => {
-        const result = await dispatchAnswerBatch([{ id: item.id, choice: "reply", text }]);
-        const reply = result.results.find(entry => entry.id === item.id);
-        if (reply?.status !== "delivered" && !reply?.already) {
-          throw new Error(reply?.error ?? result.error ?? "Could not deliver the answer.");
-        }
-      },
-    }, () => onOpenAgent(view, agentId));
+    onOpenAgent(view, agentId);
   };
 
   const jumpToOffscreen = () => document.querySelector('[data-testid="boring-decision-offscreen"]')?.scrollIntoView?.({ block: "start", behavior: "smooth" });
@@ -2940,8 +2982,8 @@ export function BoringDecisionDesk({
                 }} />
               ) : <>
               {item.kind === "answer" && item.asker?.live && onOpenAgent && (
-                <button type="button" className="btn ghost small" onClick={() => openAnswerContext(item)}>
-                  Answer in context
+                <button type="button" className="btn ghost small" data-testid={`boring-decision-open-chat-${item.id}`} onClick={() => openAskChat(item)}>
+                  Open chat
                 </button>
               )}
               {item.decides && (
@@ -3135,7 +3177,7 @@ export function BoringDecisionDesk({
     <div className={`boring-decision-desk${wide && !isOneDecide ? " is-wide" : ""}`} data-testid="boring-decision-desk" data-answer-surface={moreOnly ? undefined : cardsOnly ? "column" : "queue"}>
       {isOneDecide && views.map((v) => {
         const member = skyZonesFor(v).overlord.member;
-        return member ? <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatOffers} /> : null;
+        return member ? <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatOffers} onStatus={noteChatStatus} /> : null;
       })}
       {!isOneDecide && attention}
       {!cardsOnly && <header className="boring-decision-head">
@@ -3334,6 +3376,7 @@ export function BoringDecisionDesk({
                 key={c.offer.id}
                 projectId={c.projectId}
                 projectName={c.projectName}
+                laneLabel={c.laneLabel}
                 agentId={c.agentId}
                 agentTitle={c.agentTitle}
                 offer={c.offer}

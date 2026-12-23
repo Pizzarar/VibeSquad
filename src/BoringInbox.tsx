@@ -175,17 +175,22 @@ export function doneRecently(finished: NeedsYouRow[], logs: DoneLog[], limit = R
  * `sidebarMenu` (Psycho left sidebar, default false = Normal markup unchanged): the hover `⋯` menu drops role="menu"/"menuitem", because the
  * always-mounted hidden menu would match SKY_ESC_POPOVER_SELECTOR (`[role='menu']`) and make an open sky takeover ignore Esc.
  */
-export function InboxChatDecisions({ member, onChange }: {
+export function InboxChatDecisions({ member, onChange, onStatus }: {
   member: Member;
   onChange: (agentId: string, decisions: ChatDecisionState[]) => void;
+  onStatus?: (agentId: string, status: { loaded: boolean; error: string | null }) => void;
 }) {
   const { id, status, labels } = member.agent;
   const restartedFrom = labels?.["vs.restarted-from"];
   const predecessorId = restartedFrom && restartedFrom !== "start-brainstorm" ? restartedFrom : undefined;
-  const { entries } = useTimeline(id, status, true, predecessorId);
+  const { entries, loaded, error } = useTimeline(id, status, true, predecessorId);
   const offers = useChatDecisions(id, entries);
   useEffect(() => onChange(id, offers), [id, offers, onChange]);
-  useEffect(() => () => onChange(id, []), [id, onChange]);
+  useEffect(() => onStatus?.(id, { loaded, error }), [id, loaded, error, onStatus]);
+  useEffect(() => () => {
+    onChange(id, []);
+    onStatus?.(id, { loaded: true, error: null });
+  }, [id, onChange, onStatus]);
   return null;
 }
 

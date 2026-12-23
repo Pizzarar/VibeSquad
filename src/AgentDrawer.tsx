@@ -174,7 +174,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const stickyDecisions = pinDecisions && (Boolean(compactOverlordChat) ||
     Boolean(hubPin && isHubPin(hubPin) && hubPin.lead?.agent.id === agent.id));
   const pinnedDecision = usePinnedDecision(agent.id, entries, pinDecisions && !stickyDecisions);
-  const chatDecisions = useChatDecisions(agent.id, entries, stickyDecisions);
+  const chatDecisions = useChatDecisions(agent.id, entries, true);
   const decisionStates = useMemo(() => new Map(chatDecisions.map(offer => [offer.id, offer.answered])), [chatDecisions]);
   useEffect(() => onChatDecisions?.(agent.id, chatDecisions), [agent.id, chatDecisions, onChatDecisions]);
   // Staged switches survive a drawer remount (Boring tab changes, re-keying) for the same agent: kept per agent id outside React state.
@@ -732,7 +732,7 @@ ${draft}`);
   const contextAnswerForm = active && <ContextAnswerForm key={agent.id} agentId={agent.id} />;
 
   return (
-    <ChatDecisionContext.Provider value={{ hasHeader: !chatOnly || stickyDecisions, sticky: stickyDecisions, decisionStates, pinnedAnswerId: pinnedDecision?.kind === "answer" ? pinnedDecision.id : undefined }}>
+    <ChatDecisionContext.Provider value={{ hasHeader: !chatOnly || stickyDecisions, sticky: stickyDecisions && !decisionsInRail, decisionStates, pinnedAnswerId: pinnedDecision?.kind === "answer" ? pinnedDecision.id : undefined }}>
     <aside
       className={boringChat ? "drawer boring-drawer" : "drawer"}
       style={boringChat ? (boringChatVars(agent) as CSSProperties) : undefined}
