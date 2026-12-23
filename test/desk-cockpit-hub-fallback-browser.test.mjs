@@ -14,7 +14,7 @@ const teams = [
 const stamp = new Date(1700000000000).toISOString();
 const offer = "```vs:decision\nsummary: Hub fallback choice\ndo: Take the hub path\nalt: Hold the hub path\n```";
 
-test("M1: a hub-fallback offer is answerable in the expanded fallback chat and is not listed as a project row", {
+test("M1: a hub-fallback offer jumps to Decide, is answerable there, and is not counted under the other project", {
   skip: browserSkipReason({ pw, exe }),
 }, async t => {
   const entries = [{ item: { type: "assistant_message", text: offer }, timestamp: stamp, seqStart: 1 }];
@@ -68,6 +68,7 @@ test("M1: a hub-fallback offer is answerable in the expanded fallback chat and i
     assert.match(await page.getByTestId("one-decide-count").innerText(), /^1 ask needs you$/);
     const offerCard = desk.locator('[data-ask-id]').filter({ hasText: "Hub fallback choice" });
     await offerCard.waitFor();
+    assert.equal(await desk.locator('[data-ask-id]').count(), 1, "Decide card count matches Decide count");
     assert.equal(await offerCard.count(), 1, "hub offer appears once on Decide");
     assert.ok(await offerCard.getByRole("button", { name: /Take the hub path/ }).isVisible(), "hub offer is answerable on Decide");
     assert.equal(await desk.getByTestId("boring-decision-pill-other").locator(".boring-decision-pill-count").innerText(), "0", "not counted under Other Project");
