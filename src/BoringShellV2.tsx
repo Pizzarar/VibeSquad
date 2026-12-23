@@ -8,6 +8,8 @@ import type { NeedsYouRow } from "./BoringInbox";
 // Flipping it reads and writes one localStorage key.
 import { Children, cloneElement, isValidElement, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
 import { openShellStation, ShellV2StationStrip, type MockBarChrome } from "./ShellV2StationStrip";
+import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
+import { stationTabs } from "./stations/catalog";
 import { ShellV2CockpitGrid } from "./ShellV2CockpitGrid";
 import { usePendingPromises } from "./ShellV2PromiseTrack";
 import { useShellV2Workspace } from "./shellV2Workspace";
@@ -81,6 +83,9 @@ const subscribeSkin = (notify: () => void) => {
     window.removeEventListener("storage", notify);
   };
 };
+
+const readActivePaneTab = () => activeTabId(getPanes());
+const knownStationTabIds = new Set(stationTabs.map(item => item.id));
 
 export type SchedulerFeed = { status: SchedulerStatus | null; error: boolean; refresh: () => void };
 
@@ -687,7 +692,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
+export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, cockpit, onCockpit, overview }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -721,6 +726,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   work: SchedulerWork | null;
   /** Display title published by the Timeline row currently on screen, if any. */
   selectedTitle?: string | null;
+  /** True when BoringAde mode is "decisions"; Hold still follows the visible station panel so opening Timeline from Decide makes picked rows holdable while Decide itself stays null. */
+  decideMode?: boolean;
   setSelected: (id: string | null) => void;
   onOpenLane: (projectId: string, laneId: string) => void;
   onClassic: () => void;
@@ -762,6 +769,20 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [projOpen]);
+  const stationSelectionState = useState<{ id: string; routeId: string | null } | undefined>();
+  const stationHiddenState = useState<boolean | undefined>(undefined);
+  const activeRouteId = useSyncExternalStore(subscribePanes, readActivePaneTab, () => null);
+  const activeRoute = resolveTabKind(activeRouteId);
+  const activeStationId = stationSelectionState[0] && stationSelectionState[0].routeId === activeRouteId
+    ? stationSelectionState[0].id
+    : activeRoute?.stationId ?? activeRoute?.kind;
+  const stationPanelVisible = !!activeStationId
+    && knownStationTabIds.has(activeStationId)
+    && stationHiddenState[0] === false;
+  const decideOnScreen = !!decideMode && !stationPanelVisible;
+  const effectiveSelected = decideOnScreen ? null : selected;
+  const effectiveWork = decideOnScreen ? null : work;
+  const effectiveSelectedTitle = decideOnScreen || !work ? null : (selectedTitle ?? null);
   const holdPending = useRef(false);
   const [holdBusy, setHoldBusy] = useState(false);
   const holdRequest = { pending: holdPending, busy: holdBusy, setBusy: setHoldBusy };
@@ -770,14 +791,14 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
     ? cockpitTrack(feed.status, project.id, pending.rows).slots.find(slot => slot.state === "proposed")
     : undefined;
   const targetsFor = (status: SchedulerStatus | null) => holdTargets(status, {
-    projectId: project?.id ?? null, projectName: project?.name, laneId, laneName, workId: work?.workId ?? null,
+    projectId: project?.id ?? null, projectName: project?.name, laneId, laneName, workId: effectiveWork?.workId ?? null,
   });
   const targets = targetsFor(feed.status);
-  const mockCardName = work
-    ? (selectedTitle?.trim() || (work.nextAction?.trim() ? (featureName(work.nextAction) || work.nextAction.trim()) : work.workId))
+  const mockCardName = effectiveWork
+    ? (effectiveSelectedTitle?.trim() || (effectiveWork.nextAction?.trim() ? (featureName(effectiveWork.nextAction) || effectiveWork.nextAction.trim()) : effectiveWork.workId))
     : targets.card.label;
-  const resolvedLaneId = laneId ?? work?.lane ?? null;
-  const resolvedLaneProject = project?.id ?? work?.project ?? null;
+  const resolvedLaneId = laneId ?? effectiveWork?.lane ?? null;
+  const resolvedLaneProject = project?.id ?? effectiveWork?.project ?? null;
   const mockLaneName = (() => {
     if (!resolvedLaneId) return targets.lane.label;
     const base = resolvedLaneProject
@@ -804,8 +825,6 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   const direction = useDirectionQueue(projectViews.find(view => view.team.id === project?.id), attention);
   const [directionRequested, setDirectionRequested] = useState(false);
   const directionOpened = useCallback(() => setDirectionRequested(false), []);
-  const stationSelectionState = useState<{ id: string; routeId: string | null } | undefined>();
-  const stationHiddenState = useState<boolean | undefined>(undefined);
   const homeRail = !cockpit && workspace;
   const railProjects = cockpit || homeRail ? projectRailItems(projectViews, projectFolders, attention.counts, feed.status) : [];
   const railProject = railProjects.find(item => item.id === project?.id);
@@ -820,7 +839,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   const revert = owner && project && <RevertToClassic key={project.id} project={project} />;
   const scope = project?.name ?? "all projects";
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
-  const exploring = parseExploringLaneKey(selected);
+  const exploring = parseExploringLaneKey(effectiveSelected);
   // Selection follows what the track shows (same trackMode as the track): once Promise slots replace the Live rows without any
   // scheduled work (a proposal arrived), a selected lane row no longer exists, so its card is dropped.
   const mode = trackMode(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
@@ -953,8 +972,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   const header = <header className="shell-v2-header" data-cockpit={!!cockpit || undefined}>
     <div className="shell-v2-title">
       <strong data-testid="shell-v2-project" title={scope}>{project?.name ?? "All projects"}</strong>
-      <span className={cockpit ? "shell-v2-selection-hidden" : "shell-v2-sub"} data-testid="shell-v2-selection" title={work ? `${work.nextAction?.trim() || work.workId} · ${work.lane}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}` : undefined}>
-        {work ? `Card: ${work.nextAction?.trim() || work.workId} · ${laneLabel(work.project, work.lane)}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}`
+      <span className={cockpit ? "shell-v2-selection-hidden" : "shell-v2-sub"} data-testid="shell-v2-selection" title={effectiveWork ? `${effectiveWork.nextAction?.trim() || effectiveWork.workId} · ${effectiveWork.lane}${project ? "" : ` · ${projectLabel?.(effectiveWork.project) ?? effectiveWork.project}`} · ${effectiveWork.state}` : undefined}>
+        {effectiveWork ? `Card: ${effectiveWork.nextAction?.trim() || effectiveWork.workId} · ${laneLabel(effectiveWork.project, effectiveWork.lane)}${project ? "" : ` · ${projectLabel?.(effectiveWork.project) ?? effectiveWork.project}`} · ${effectiveWork.state}`
           : laneName ? `Lane: ${laneName}` : "Shell v2 preview"}
       </span>
       {cockpit && <>
@@ -965,7 +984,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
         {railProject && !statusUnknown && railProject.state !== "asleep" && <WorkingSignal running={railProject.running} labelled testId="header-working-signal" />}
       </>}
     </div>
-    {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
+    {effectiveWork && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(effectiveWork.lane, effectiveWork.project)}>Open lane</button>}
     {attention.canDecide && <ShellV2Decide count={decideCount} onDecide={() => (onDecide ? onDecide() : openDecideAt())} />}
     {!cockpit && controllerFlip}
     {!cockpit && revert}

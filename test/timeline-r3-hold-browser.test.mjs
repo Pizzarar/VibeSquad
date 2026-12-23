@@ -415,3 +415,76 @@ test("hub112 addition (final-mock): 'no guess yet' label never overlaps incoming
     assert.deepEqual(issues, [], `expected zero 'no guess yet' overlaps: ${JSON.stringify(issues)}`);
   });
 });
+
+test("hub134 (final-mock): Timeline -> pick -> Decide (feature hold disabled) -> Timeline tab -> pick -> Hold sends right workId (two trips)", { skip, timeout: 90_000 }, async t => {
+  const decisions = [
+    { id: "dec-1", squad: "vibesquad", lane: "desk", ask: "Ship tile sizing?", kind: "yesno", decides: "Unblocks preview", lean: "Yes", alts: ["Yes", "No"], ts: Date.now() - 60_000 },
+  ];
+  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");' }, async (page, holds) => {
+    await page.route("**/__vibesquad/decisions", r => r.fulfill({ json: { items: decisions } }));
+
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor();
+    const tileRow = gantt.locator('.fg-row[data-feature="work:w-tile"]');
+    const quietRow = gantt.locator('.fg-row[data-feature="work:w-quiet"]');
+    const holdTrigger = page.getByTestId("shell-v2-hold-all");
+    const holdMenu = page.getByTestId("shell-v2-hold-menu");
+    const holdCard = holdMenu.getByTestId("shell-v2-hold-card");
+    const decideBtn = page.getByTestId("shell-v2-decide-open");
+    const timelineTab = page.locator("#station-tab-timeline");
+
+    // Trip 1: Timeline -> pick w-tile -> Decide (feature hold not offered) -> Timeline tab -> pick w-tile -> Hold sends w-tile
+    await tileRow.waitFor();
+    await tileRow.click();
+    await holdTrigger.click();
+    await page.waitForFunction(() => /Tile sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
+    assert.equal(await holdCard.isDisabled(), false);
+    await holdTrigger.click();
+
+    await decideBtn.click();
+    await page.getByTestId("boring-decisions-view").waitFor();
+    await holdTrigger.click();
+    await page.getByTestId("shell-v2-hold-menu").waitFor();
+    assert.equal(await holdCard.isDisabled(), true, "trip 1 on Decide: feature hold must be disabled");
+    assert.match(await page.getByTestId("shell-v2-hold-card-hint").innerText(), /Timeline chart/);
+    assert.doesNotMatch((await holdCard.getAttribute("aria-label")) ?? "", /Tile sizing|tile-sizing/);
+    await holdTrigger.click();
+
+    await timelineTab.click();
+    await gantt.waitFor({ state: "visible" });
+    await tileRow.click();
+    await holdTrigger.click();
+    await page.getByTestId("shell-v2-hold-menu").waitFor();
+    assert.equal(await holdCard.isDisabled(), false, "trip 1 back on Timeline: feature hold must be enabled after pick");
+    assert.equal(await holdCard.getAttribute("aria-label"), "Hold this feature: Tile sizing");
+    await holdCard.click();
+    await page.getByTestId("shell-v2-hold-confirm").waitFor();
+    await page.getByTestId("shell-v2-hold-yes").click();
+    await waitForHold(holds, 1);
+    assert.equal(holds.length, 1);
+    assert.equal(holds[0].workId, "w-tile");
+
+    // Trip 2: Decide again (feature hold not offered) -> Timeline tab -> pick w-quiet -> Hold sends w-quiet
+    await decideBtn.click();
+    await page.getByTestId("boring-decisions-view").waitFor();
+    await holdTrigger.click();
+    await page.getByTestId("shell-v2-hold-menu").waitFor();
+    assert.equal(await holdCard.isDisabled(), true, "trip 2 on Decide: feature hold must be disabled");
+    assert.doesNotMatch((await holdCard.getAttribute("aria-label")) ?? "", /Tile sizing|Quiet fold rule/);
+    await holdTrigger.click();
+
+    await timelineTab.click();
+    await gantt.waitFor({ state: "visible" });
+    await quietRow.click();
+    await holdTrigger.click();
+    await page.getByTestId("shell-v2-hold-menu").waitFor();
+    assert.equal(await holdCard.isDisabled(), false, "trip 2 back on Timeline: feature hold must be enabled after pick");
+    assert.equal(await holdCard.getAttribute("aria-label"), "Hold this feature: Quiet fold rule");
+    await holdCard.click();
+    await page.getByTestId("shell-v2-hold-confirm").waitFor();
+    await page.getByTestId("shell-v2-hold-yes").click();
+    await waitForHold(holds, 2);
+    assert.equal(holds.length, 2);
+    assert.equal(holds[1].workId, "w-quiet");
+  });
+});

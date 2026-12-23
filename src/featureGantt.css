@@ -535,11 +535,21 @@ html[data-skin="final-mock"][data-theme="light"] .fg-mascot-more {
 }
 
 /* Light theme contrast overrides (idea-3598): dark theme stays untouched.
- * Amber and pink text >= 4.5:1 across --panel (#ebe0e8), --bg-future (#dccad7),
+ * Amber, pink, and green text >= 4.5:1 across --panel (#ebe0e8), --bg-future (#dccad7),
  * --panel-hi (#d6c2d0), and pressed row (#d9c8e8). */
 html[data-skin="final-mock"][data-theme="light"] .fg-win {
   --fg-amber-text: #754a00;
   --fg-pink-text: #9c1d5b;
+  --fg-green-text: #145d3a;
+}
+
+html[data-skin="final-mock"][data-theme="light"] .fg-kpi[data-cat="moving"] .fg-kpi-num,
+html[data-skin="final-mock"][data-theme="light"] .fg-row[data-cat="moving"]:not([data-idle="true"]):not([data-dim="true"]) .fg-row-sub {
+  color: var(--fg-green-text);
+}
+
+html[data-skin="final-mock"][data-theme="light"] .fg-kpi[data-cat="moving"][aria-pressed="true"] {
+  box-shadow: inset 0 -2px 0 var(--fg-green-text);
 }
 
 html[data-skin="final-mock"][data-theme="light"] .fg-notice,

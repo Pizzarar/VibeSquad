@@ -1647,8 +1647,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam
           ? <DeskControllerFlip key={controllerTeam.id} team={controllerTeam} />
           : laneFlip} feed={schedulerFeed} workspace={workspace}
-        selected={mode === "decisions" ? null : selectedCard} work={mode === "decisions" ? null : selectedWork}
-        selectedTitle={mode === "decisions" || !selectedWork ? null : (shellCardTitle?.workId === selectedWork.workId ? shellCardTitle.title : null)}
+        selected={selectedCard} work={selectedWork}
+        selectedTitle={!selectedWork ? null : (shellCardTitle?.workId === selectedWork.workId ? shellCardTitle.title : null)}
+        decideMode={mode === "decisions"}
         setSelected={setShellCardId}
         cockpit={cockpit ? {
           mainRef, banners: <>{bannerItems.filter(banner => banner !== exposure)}{asleepBar}</>,
