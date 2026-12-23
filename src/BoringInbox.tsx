@@ -355,7 +355,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
       )}
       {!showAll && !noDone && <div className="boring-recent-done" data-testid="boring-recent-done">
         {doneOnly ? (
-          <div className="boring-section-label boring-recent-done-head" data-testid="boring-recent-done-head">{doneLabel(done.length)}</div>
+          <div className="boring-section-label" data-testid="boring-recent-done-head">{doneLabel(done.length)}</div>
         ) : (
           <button type="button" className="boring-idle-toggle" data-testid="boring-recent-done-toggle" aria-expanded={doneOpen} onClick={() => setDoneOpen((v) => !v)}>
             {doneOpen ? "▾" : "▸"} {doneLabel(done.length)}

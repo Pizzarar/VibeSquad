@@ -940,6 +940,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   useEffect(() => {
     if (mode !== "chat" || !agent || pendingChatFocusRef.current !== agent.id) return;
     pendingChatFocusRef.current = null;
+    if (typeof requestAnimationFrame !== "function" || typeof document === "undefined") return;
     const raf = requestAnimationFrame(() => {
       const col = document.querySelector<HTMLElement>('[data-testid="boring-chat-column"]');
       if (!col) return;
