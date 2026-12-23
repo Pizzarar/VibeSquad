@@ -1414,3 +1414,213 @@ test("hub118: after an earlier finished landing for the same feature label, only
 
   assert.equal(res.rows["feat:relanded"].startedAt, now - 40 * MIN, "only workers/history created strictly after landing and <= now count");
 });
+
+test("hub120 item 1: history landedAt overrides late-stamped promise.landedAt by SHA or exact unit id only", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 22, 41, 0);
+  const lateStamp = etWallTimeToUtcMs(2026, 12, 22, 21, 31, 32);
+  const realMerge = etWallTimeToUtcMs(2026, 12, 17, 8, 19, 36);
+  const realStart = realMerge - 13 * MIN;
+
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      promises: [
+        {
+          project: P,
+          lane: "hub",
+          proposalId: "prop-sha",
+          title: "R22: Try it big",
+          state: "landed",
+          revision: 2,
+          landedAt: iso(lateStamp),
+          landedSha: "fe35ac30834cadd5a80821cfd7341275a36c59d3",
+          workIds: [],
+        },
+        {
+          project: P,
+          lane: "hub",
+          proposalId: "prop-unit",
+          title: "Matched by unit id",
+          state: "landed",
+          revision: 1,
+          landedAt: iso(lateStamp),
+          landedSha: null,
+          workIds: ["hub-exact-unit"],
+        },
+        {
+          project: P,
+          lane: "hub",
+          proposalId: "prop-nomatch",
+          title: "Same title only",
+          state: "landed",
+          revision: 1,
+          landedAt: iso(lateStamp),
+          landedSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          workIds: [],
+        },
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{ lane: laneDef("hub"), members: [] }])],
+    now,
+    history: {
+      generatedAt: now,
+      units: [
+        {
+          unit: "hub-r22-try-big",
+          feature: null,
+          kind: null,
+          writerStartAt: realStart,
+          lastEventAt: realMerge - 10_000,
+          landedAt: realMerge,
+          landedSha: "fe35ac30834cadd5a80821cfd7341275a36c59d3",
+        },
+        {
+          unit: "hub-exact-unit",
+          feature: null,
+          kind: null,
+          writerStartAt: realStart,
+          lastEventAt: realMerge,
+          landedAt: realMerge,
+          landedSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        },
+        {
+          unit: "hub-other-sha",
+          feature: "Same title only",
+          kind: null,
+          writerStartAt: realStart,
+          lastEventAt: realMerge,
+          landedAt: realMerge,
+          landedSha: "cccccccccccccccccccccccccccccccccccccccc",
+        },
+      ],
+    },
+  });
+
+  const shaRow = res.finishedRows.find(r => r.key === "promise:prop-sha");
+  const unitRow = res.finishedRows.find(r => r.key === "promise:prop-unit");
+  const noMatchRow = res.finishedRows.find(r => r.key === "promise:prop-nomatch");
+  assert.equal(shaRow?.endedAt, realMerge, "matching SHA uses history landedAt");
+  assert.equal(res.rows["promise:prop-sha"].endedAt, realMerge);
+  assert.equal(res.rows["promise:prop-sha"].lastSignAt, realMerge - 10_000, "late promise stamp must not linger as lastSignAt");
+  assert.equal(unitRow?.endedAt, realMerge, "matching exact unit id uses history landedAt");
+  assert.equal(noMatchRow?.endedAt, lateStamp, "promise with no SHA/unit-id match keeps its own landedAt");
+  assert.deepEqual(res.finishedTodayKeys, ["promise:prop-nomatch"], "only unmatched today landing counts in finishedToday");
+  assert.equal(res.finishedToday, 1);
+});
+
+test("hub120 item 2: refused start that never ran is not frozen-building and shares one plain reason across row and gap", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 22, 41, 0);
+  const refusedAt = etWallTimeToUtcMs(2026, 12, 22, 13, 36, 57);
+
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      work: [
+        work("wrk_refused", "feature-wave", "parked", {
+          kind: "deliver",
+          nextAction: "Feature-based Timeline",
+          parkedAt: iso(refusedAt),
+          updatedAt: iso(refusedAt),
+          retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: iso(refusedAt) },
+        }),
+        work("wrk_held", "feature-wave", "held", {
+          kind: "deliver",
+          nextAction: "Open owner hold",
+          heldAt: iso(refusedAt),
+          updatedAt: iso(refusedAt),
+          blockReason: "PROMISE_UNAUTHORIZED",
+        }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{ lane: laneDef("feature-wave"), members: [] }])],
+    now,
+  });
+
+  const refused = res.rows["work:wrk_refused"];
+  assert.equal(refused.neverStarted, true);
+  assert.equal(refused.askOpen, undefined);
+  assert.equal(refused.frozenMs, null, "refused start that never ran must not carry frozenMs");
+  assert.equal(refused.plainReason, "No approved Promise covered this start");
+
+  const gap = res.gaps.find(g => g.refId === "work:wrk_refused");
+  assert.ok(gap, "refused start appears in What looks missing");
+  assert.equal(gap.title, "Feature-based Timeline not started");
+  assert.equal(gap.description, refused.plainReason, "gap description must match row plainReason");
+  assert.doesNotMatch(gap.description, /Waiting for your OK/i);
+
+  const held = res.rows["work:wrk_held"];
+  assert.equal(held.neverStarted, undefined);
+  assert.equal(held.askOpen, true);
+  assert.equal(held.plainReason, "Waiting for your OK before it can start");
+});
+
+test("hub120 item 3: leads and buddies without a recorded work/run/feature link do not appear as mascots, providers, or activity", () => {
+  const now = etWallTimeToUtcMs(2026, 12, 22, 22, 41, 0);
+  const workerAct = now - 20 * MIN;
+  const leadAct = now - 10_000;
+
+  const res = buildFeatureTimelineTiming({
+    status: status({
+      work: [
+        work("w-linked", "desk-redesign", "active", {
+          nextAction: "Linked work row",
+          dispatch: { attempts: [{ agentId: "a-w2", ts: iso(workerAct) }] },
+        }),
+      ],
+    }),
+    projectId: P,
+    pending: [],
+    views: [view([{
+      lane: laneDef("desk-redesign"),
+      members: [
+        member(agent("a-rev", {
+          provider: "antigravity-cli",
+          status: "running",
+          lastActivityAt: iso(workerAct),
+          updatedAt: iso(workerAct),
+          labels: { role: "worker", profile: "UX Review", feature: "Timeline shows features" },
+        })),
+        member(agent("a-lead-unlinked", {
+          provider: "claude",
+          status: "running",
+          lastActivityAt: iso(leadAct),
+          updatedAt: iso(leadAct),
+          labels: { role: "lead", profile: "Lead - Claude" },
+        }), { kind: "lead", agentType: "lead" }),
+        member(agent("a-buddy-unlinked", {
+          provider: "openai",
+          status: "running",
+          lastActivityAt: iso(leadAct),
+          updatedAt: iso(leadAct),
+          labels: { role: "brainstorm", profile: "Buddy" },
+        }), { kind: "brainstorm", agentType: "brainstorm" }),
+        member(agent("a-w2", {
+          provider: "antigravity-cli",
+          status: "running",
+          lastActivityAt: iso(workerAct),
+          updatedAt: iso(workerAct),
+          labels: { role: "worker", profile: "Implement", "vs.work-id": "w-linked", feature: "Linked work row" },
+        })),
+        member(agent("a-lead-linked", {
+          provider: "claude",
+          status: "running",
+          lastActivityAt: iso(workerAct + 5_000),
+          updatedAt: iso(workerAct + 5_000),
+          labels: { role: "lead", profile: "Lead - Claude", "vs.work-id": "w-linked" },
+        }), { kind: "lead", agentType: "lead" }),
+      ],
+    }])],
+    now,
+  });
+
+  const featRow = res.rows["feat:timeline shows features"];
+  assert.deepEqual(featRow.agentBadges.map(b => b.id), ["a-rev"], "unlinked lead/buddy must not appear on worker row");
+  assert.deepEqual(featRow.providers, ["Gemini"], "unlinked lead provider must not leak onto worker row");
+  assert.equal(featRow.lastSignAt, workerAct, "unlinked lead activity must not bump worker row lastSignAt");
+
+  const linkedRow = res.rows["work:w-linked"];
+  assert.deepEqual(linkedRow.agentBadges.map(b => b.id).sort(), ["a-lead-linked", "a-w2"], "lead with recorded vs.work-id appears");
+  assert.equal(linkedRow.lastSignAt, workerAct + 5_000);
+});

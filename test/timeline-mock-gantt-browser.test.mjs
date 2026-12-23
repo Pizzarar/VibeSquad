@@ -854,9 +854,11 @@ for (const useSharedPromiseRef of [false, true]) {
       });
       assert.deepEqual(hiddenMoving, [], `moving rows must be visible without scrolling at 1920x1040: ${JSON.stringify(hiddenMoving)}`);
 
-      // Plain words only under What looks missing
+      // Plain words only under What looks missing (matches stopped/never-started row with 0 waiting on you)
       const missingText = await gantt.getByTestId("fg-missing").innerText();
-      assert.match(missingText, /Waiting for your OK before it can start/);
+      assert.match(missingText, /Release signing pass not started/i);
+      assert.match(missingText, /No approved Promise covered this start/i);
+      assert.doesNotMatch(missingText, /Waiting for your OK/i);
       assert.doesNotMatch(missingText, /PROMISE_UNAUTHORIZED/);
 
       const labelCheck = await checkLabelsAndOverlap(page);
@@ -946,5 +948,153 @@ test("B2 final-mock Gantt: skin switch off sends exact /scheduler/status without
     await page.getByTestId("feature-gantt").waitFor();
     await page.waitForTimeout(300);
     assert.ok(statusUrls.some(u => new URL(u).search === "?project=vibesquad"), `expected ?project=vibesquad after live flip, got ${JSON.stringify(statusUrls)}`);
+  });
+});
+
+test("hub120 browser: items 1-5 (late promise stamp, refused start, unlinked lead mascot, old idle bar, no sliced last row)", { skip, timeout: 90_000 }, async t => {
+  const nowMs = Date.parse("2026-12-23T03:41:12.860Z"); // 2026-12-22 10:41 PM ET
+  const realDec17 = Date.parse("2026-12-17T13:19:36.000Z"); // Dec 17 8:19 AM ET
+  const idleDec19 = Date.parse("2026-12-19T06:00:48.178Z"); // Dec 19 1:00 AM ET
+  const idleRecent = nowMs - 90 * MIN; // 9:11 PM ET (inside visible range)
+  const extraPlanned = Array.from({ length: 18 }, (_, i) => ({
+    id: `u-pad-${i}`,
+    goal: `Planned filler row number ${i + 1}`,
+    status: "todo",
+  }));
+
+  const fixture = {
+    teams: [{
+      id: "vibesquad",
+      name: "VibeSquad",
+      lanes: [
+        { id: "hub", name: "Hub", hub: true },
+        { id: "desk-redesign", name: "Desk Redesign" },
+        { id: "feature-wave", name: "Feature Wave" },
+      ],
+    }],
+    agents: [
+      { cwd: "/workspace/project", id: "rn-overlord", provider: "gemini", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+      {
+        cwd: "/workspace/project", id: "rn-rev", provider: "antigravity-cli", title: "Desk215 · UX review",
+        status: "running", updatedAt: iso(nowMs - 5 * MIN), lastActivityAt: iso(nowMs - 5 * MIN),
+        labels: { team: "vibesquad", lane: "desk-redesign", role: "worker", profile: "UX Review", feature: "Timeline shows features" },
+      },
+      {
+        cwd: "/workspace/project", id: "rn-lead", provider: "claude", title: "★ Desk6",
+        status: "running", updatedAt: iso(nowMs - MIN), lastActivityAt: iso(nowMs - MIN),
+        labels: { team: "vibesquad", lane: "desk-redesign", role: "lead", profile: "Lead - Claude" },
+      },
+      {
+        cwd: "/workspace/project", id: "rn-idle-old", provider: "codex", title: "Hub39 · W2 suite fix",
+        status: "idle", createdAt: iso(idleDec19 - 9 * MIN), updatedAt: iso(idleDec19), lastActivityAt: iso(idleDec19),
+        labels: { team: "vibesquad", lane: "hub", role: "worker", profile: "Implement", "vs.promise-ref": "proposal:prop-old-idle" },
+      },
+      {
+        cwd: "/workspace/project", id: "rn-idle-recent", provider: "codex", title: "Hub40 · Recent idle",
+        status: "idle", createdAt: iso(idleRecent - 30 * MIN), updatedAt: iso(idleRecent), lastActivityAt: iso(idleRecent),
+        labels: { team: "vibesquad", lane: "hub", role: "worker", profile: "Implement", "vs.promise-ref": "proposal:prop-recent-idle" },
+      },
+    ],
+    work: [
+      {
+        workId: "wrk_mxz1pldf_102de1",
+        project: "vibesquad",
+        lane: "feature-wave",
+        kind: "deliver",
+        state: "parked",
+        nextAction: "Feature-based Timeline",
+        parkedAt: "2026-12-22T18:36:57.078Z",
+        updatedAt: "2026-12-22T18:36:57.078Z",
+        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: "2026-12-22T18:36:57.078Z" },
+      },
+    ],
+    laneNext: { "vibesquad/hub": extraPlanned },
+    promises: [
+      {
+        project: "vibesquad", lane: "hub", proposalId: "prop-r22", title: "R22: Try it big",
+        revision: 2, state: "landed", landedAt: "2026-12-23T02:31:32.891Z",
+        landedSha: "fe35ac30834cadd5a80821cfd7341275a36c59d3", workIds: [],
+      },
+      {
+        project: "vibesquad", lane: "hub", proposalId: "prop-old-idle", title: "Try/Ship roadmap P1-P5 (One Chat)",
+        revision: 2, state: "awaiting-start", workIds: [],
+      },
+      {
+        project: "vibesquad", lane: "hub", proposalId: "prop-recent-idle", title: "Recent idle feature",
+        revision: 1, state: "awaiting-start", workIds: [],
+      },
+    ],
+    proposals: [],
+    hits: [],
+    inbox: [],
+    history: {
+      generatedAt: nowMs,
+      units: [
+        {
+          unit: "hub-r22-try-big", feature: null, kind: null,
+          writerStartAt: realDec17 - 13 * MIN, lastEventAt: realDec17, landedAt: realDec17,
+          landedSha: "fe35ac30834cadd5a80821cfd7341275a36c59d3",
+        },
+      ],
+    },
+  };
+
+  await openFixturePage(t, fixture, { width: 1920, height: 1080, freezeNow: true, nowMs }, async ({ page }) => {
+    const gantt = page.getByTestId("feature-gantt");
+
+    // Item 1: R22 shows Dec 17 ET, no bar, and finishedToday === 0
+    assert.equal((await gantt.getByTestId("fg-kpi-finished").locator(".fg-kpi-num").innerText()).trim(), "0");
+    const r22 = gantt.locator('[data-feature="promise:prop-r22"]');
+    assert.match(await r22.innerText(), /Live since Dec 17, 8:19 AM ET/);
+    assert.equal(await r22.locator(".fg-bar-solid, .fg-bar-stub").count(), 0, "Dec 17 finished row shows no bar in current window");
+
+    // Item 2: refused start tells one story (not building, no frozen pill, no 'Waiting for your OK')
+    assert.equal((await gantt.getByTestId("fg-kpi-waiting").locator(".fg-kpi-num").innerText()).trim(), "0");
+    const refused = gantt.locator('[data-feature="work:wrk_mxz1pldf_102de1"]');
+    const refusedText = await refused.innerText();
+    assert.doesNotMatch(refusedText, /Building, frozen/i);
+    assert.doesNotMatch(refusedText, /Frozen \d/i);
+    assert.match(refusedText, /Not started/);
+    assert.match(refusedText, /No approved Promise covered this start/i);
+    const missingText = await gantt.getByTestId("fg-missing").innerText();
+    assert.match(missingText, /Feature-based Timeline not started/i);
+    assert.match(missingText, /No approved Promise covered this start/i);
+    assert.doesNotMatch(missingText, /Waiting for your OK/i);
+
+    // Item 3: unlinked lead mascot and Claude provider do not appear on Timeline shows features
+    const revRow = gantt.locator('[data-feature="feat:timeline shows features"]');
+    assert.equal(await revRow.locator(".fg-mascot").count(), 1, "only reviewer mascot appears");
+    assert.match(await revRow.innerText(), /Checking, Gemini/);
+    assert.doesNotMatch(await revRow.innerText(), /Claude/);
+
+    // Item 4: old idle shows no bar + last active ET date; recent idle ends bar at lastSignAt with no dashed tail to Now
+    const oldIdle = gantt.locator('[data-feature="promise:prop-old-idle"]');
+    assert.match(await oldIdle.innerText(), /Idle, last active Dec 19, 1:00 AM ET/);
+    assert.equal(await oldIdle.locator(".fg-bar-solid, .fg-bar-stub, .fg-bar-dashed, .fg-mascot").count(), 0);
+    const recentIdle = gantt.locator('[data-feature="promise:prop-recent-idle"]');
+    assert.equal(await recentIdle.locator(".fg-bar-dashed").count(), 0, "idle row must not draw dashed tail to Now");
+    const recentBar = recentIdle.locator(".fg-bar-solid, .fg-bar-stub");
+    assert.equal(await recentBar.count(), 1, "recent idle row draws bar ending at lastSignAt");
+    const rightPct = await recentBar.evaluate(el => parseFloat(el.style.left) + parseFloat(el.style.width));
+    assert.ok(Math.abs(rightPct - 26.8) < 0.5, `expected bar right edge near 26.8% (90m ago), got ${rightPct}`);
+
+    // Item 5: at 1920x1080 no row is sliced across the bottom edge of the scroll viewport
+    const slicedRows = await page.evaluate(() => {
+      const scroll = document.querySelector(".fg-chart-scroll");
+      const bottom = document.querySelector(".fg-bottom");
+      if (!scroll || !bottom) return ["missing scroll or bottom"];
+      const sRect = scroll.getBoundingClientRect();
+      const bRect = bottom.getBoundingClientRect();
+      const cutEdge = Math.min(sRect.bottom, bRect.top);
+      const sliced = [];
+      for (const row of document.querySelectorAll(".fg-row")) {
+        const r = row.getBoundingClientRect();
+        if (r.top < cutEdge - 1 && r.bottom > cutEdge + 1) {
+          sliced.push({ feature: row.getAttribute("data-feature"), top: Math.round(r.top), bottom: Math.round(r.bottom), cutEdge: Math.round(cutEdge) });
+        }
+      }
+      return sliced;
+    });
+    assert.deepEqual(slicedRows, [], `no row should be sliced by the bottom panel at rest: ${JSON.stringify(slicedRows)}`);
   });
 });

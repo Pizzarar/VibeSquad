@@ -46,15 +46,23 @@ const PLAIN_CODE_REASON: Record<string, string> = {
   SPAWN_UNCONFIRMED: "The worker may not have started cleanly",
 };
 
+const PLAIN_REFUSAL_NO_ASK_REASON: Record<string, string> = {
+  PROMISE_UNAUTHORIZED: "No approved Promise covered this start",
+  PROMISE_STALE: "The Promise changed after approval",
+};
+
 const RAW_REASON_CODE = /^([A-Z][A-Z0-9_]{2,})(?:\s*·\s*(.*))?$/;
 
 /** Plain owner-facing wording for a scheduler reason string/code (used by FeatureGantt only). */
-export function plainOwnerReason(raw: string | null | undefined, code?: string | null): string {
+export function plainOwnerReason(raw: string | null | undefined, code?: string | null, opts?: { askOpen?: boolean }): string {
+  const noOpenAsk = opts?.askOpen === false;
   const c = clean(code);
+  if (c && noOpenAsk && PLAIN_REFUSAL_NO_ASK_REASON[c]) return PLAIN_REFUSAL_NO_ASK_REASON[c];
   if (c && PLAIN_CODE_REASON[c]) return PLAIN_CODE_REASON[c];
   const text = clean(raw);
   const m = RAW_REASON_CODE.exec(text);
   if (m && (PLAIN_CODE_REASON[m[1]] || m[1].includes("_") || m[2] !== undefined)) {
+    if (noOpenAsk && PLAIN_REFUSAL_NO_ASK_REASON[m[1]]) return PLAIN_REFUSAL_NO_ASK_REASON[m[1]];
     if (PLAIN_CODE_REASON[m[1]]) return PLAIN_CODE_REASON[m[1]];
     const tail = clean(m[2]);
     return tail ? tail.charAt(0).toUpperCase() + tail.slice(1) : "Stopped without a plain explanation yet";
@@ -134,6 +142,12 @@ export type FeatureRowTiming = {
   dependsOn: string[];
   /** Direct resolved feature keys that depend on this row (reverse of dependsOn). */
   holdsUp: string[];
+  /** True when a stopped refusal never ran (no agent, dispatch attempt, writer provenance, or publish timestamp). */
+  neverStarted?: boolean;
+  /** True when an owner answer is open on this row. */
+  askOpen?: boolean;
+  /** Single plain-words reason shared across header/row/detail/"What looks missing". */
+  plainReason?: string;
 };
 
 export type TimelineGapKind = "unassigned-hit" | "errored-no-retry" | "empty-planned-with-ideas";
@@ -244,12 +258,24 @@ export function etWallTimeToUtcMs(year: number, month: number, day: number, hour
   return guess - etOffsetMs(first);
 }
 
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
+
 /** Format an epoch ms timestamp as 12-hour ET wall-clock time (e.g. "8:36 PM"). */
 export function formatEtTime(ms: number): string {
   const p = etParts(ms);
   const h12 = p.hour % 12 === 0 ? 12 : p.hour % 12;
   const ampm = p.hour >= 12 ? "PM" : "AM";
   return `${h12}:${String(p.minute).padStart(2, "0")} ${ampm}`;
+}
+
+/** Format an epoch ms timestamp as short ET time ("8:19 AM") when today in ET, or "Dec 17, 8:19 AM" when earlier. */
+export function formatEtDateTimeShort(ms: number, todayStartEtMs?: number): string {
+  if (todayStartEtMs !== undefined && ms >= todayStartEtMs) {
+    return formatEtTime(ms);
+  }
+  const p = etParts(ms);
+  const month = SHORT_MONTHS[p.month - 1] ?? String(p.month);
+  return `${month} ${p.day}, ${formatEtTime(ms)}`;
 }
 
 /** Format an epoch ms timestamp as a short ET hour label (e.g. "5 PM", "12 AM"). */
@@ -507,6 +533,16 @@ function isWorkerMember(m: Member | undefined): boolean {
   return !!m && m.kind === "worker";
 }
 
+function hasWorkRunEvidence(works: readonly SchedulerWork[], agentIds: readonly string[]): boolean {
+  if (agentIds.length > 0) return true;
+  for (const w of works) {
+    if ((w.dispatch?.attempts ?? []).some(att => !!clean(att?.agentId))) return true;
+    if ((w.writerProvenance ?? []).length > 0) return true;
+    if (parseMs(w.publish?.startedAt) !== null || parseMs(w.publish?.finishedAt) !== null) return true;
+  }
+  return false;
+}
+
 function agentLabels(a: PaseoAgent | undefined): Record<string, string> {
   return (a?.labels ?? {}) as Record<string, string>;
 }
@@ -653,6 +689,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     name: string;
     liveWord: FeatureFinishedRow["liveWord"];
     endedAt: number | null;
+    endedAtFromHistory?: boolean;
     startedAt: number | null;
     lastSignAt: number | null;
     kind: string | null;
@@ -670,11 +707,24 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       return false;
     });
     if (!match) {
-      completions.push(incoming);
+      completions.push(incoming.source === "history" && incoming.endedAt !== null
+        ? { ...incoming, endedAtFromHistory: true }
+        : incoming);
       return;
     }
     if (match.startedAt === null && incoming.startedAt !== null) match.startedAt = incoming.startedAt;
-    if (match.endedAt === null && incoming.endedAt !== null) match.endedAt = incoming.endedAt;
+    if (incoming.source === "history" && incoming.endedAt !== null) {
+      if (!match.endedAtFromHistory || match.endedAt === null) {
+        const wasLatePromiseStamp = match.source === "promise";
+        match.endedAt = incoming.endedAt;
+        match.endedAtFromHistory = true;
+        if (wasLatePromiseStamp) match.lastSignAt = incoming.lastSignAt ?? incoming.endedAt;
+      } else if (incoming.endedAt > match.endedAt) {
+        match.endedAt = incoming.endedAt;
+      }
+    } else if (match.endedAt === null && incoming.endedAt !== null) {
+      match.endedAt = incoming.endedAt;
+    }
     if (incoming.lastSignAt !== null && (match.lastSignAt === null || incoming.lastSignAt > match.lastSignAt)) {
       match.lastSignAt = incoming.lastSignAt;
     }
@@ -817,6 +867,13 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     promises: SchedulerPromise[];
     shas: Set<string>;
     agentIds?: string[];
+    linkedAgentIds?: string[];
+    reason?: string | null;
+    reasonCode?: string | null;
+    askOpen?: boolean;
+    neverStarted?: boolean;
+    workLastSignAt?: number | null;
+    toolSince?: number | null;
   };
 
   const rawRows: RawRow[] = [];
@@ -857,15 +914,22 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const endTimes = works.map(workEndedAt).filter((x): x is number => x !== null);
     const endedAt = endTimes.length ? Math.max(...endTimes) : null;
     const candidates: number[] = [];
+    let workLastSign: number | null = null;
     for (const wk of works) {
       const wLast = workLastSignAt(wk);
-      if (wLast !== null) candidates.push(wLast);
+      if (wLast !== null) {
+        candidates.push(wLast);
+        workLastSign = workLastSign === null ? wLast : Math.max(workLastSign, wLast);
+      }
     }
-    if (row.tool?.since != null && Number.isFinite(row.tool.since)) candidates.push(row.tool.since);
+    const toolSince = row.tool?.since != null && Number.isFinite(row.tool.since) ? row.tool.since : null;
+    if (toolSince !== null) candidates.push(toolSince);
     for (const id of row.agentIds) {
       const ts = agentLastSign.get(id);
       if (ts !== undefined) candidates.push(ts);
     }
+    const askOpen = row.state === "needs-owner" && row.ask !== null;
+    const neverStarted = row.stopped && !askOpen && !hasWorkRunEvidence(works, row.agentIds);
     const currentWorkers = row.agentIds
       .filter(id => {
         const role = badgeRoleOf(memberById.get(id));
@@ -910,6 +974,12 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       promises,
       shas,
       agentIds: row.agentIds,
+      reason: row.reason,
+      reasonCode: row.reasonCode,
+      askOpen,
+      neverStarted,
+      workLastSignAt: workLastSign,
+      toolSince,
     });
   }
 
@@ -1101,6 +1171,33 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const rowPromiseRevs = new Map<string, number | null>();
     for (const p of r.promises) {
       rowPromiseRevs.set(low(clean(p.proposalId)), parseRev(p.revision));
+    }
+    // Recorded link filter for mascots/providers/activity:
+    // workers and reviewers stay on their grouped row; leads and buddies only appear with an explicit
+    // recorded link (dispatch attempt, vs.work-id, vs.controller-run, or matching normalized feature label).
+    if (r.agentIds) {
+      r.linkedAgentIds = r.agentIds.filter(id => {
+        const m = memberById.get(id);
+        if (isWorkerMember(m)) return true;
+        if (!m) return false;
+        const lbl = agentLabels(m.agent);
+        if (r.works.some(wk => (wk.dispatch?.attempts ?? []).some(att => sameStr(att?.agentId, id)))) return true;
+        const lWork = low(clean(lbl["vs.work-id"]));
+        if (lWork && rowWorkIds.has(lWork)) return true;
+        const lRun = low(clean(lbl["vs.controller-run"]));
+        if (lRun && rowControllerRunIds.has(lRun)) return true;
+        const lFeat = normFeature(lbl.feature);
+        if (lFeat && rowFeatures.has(lFeat)) return true;
+        return false;
+      });
+      const signCandidates: number[] = [];
+      if (r.workLastSignAt !== null && r.workLastSignAt !== undefined) signCandidates.push(r.workLastSignAt);
+      if (r.toolSince !== null && r.toolSince !== undefined) signCandidates.push(r.toolSince);
+      for (const id of r.linkedAgentIds) {
+        const ts = agentLastSign.get(id);
+        if (ts !== undefined) signCandidates.push(ts);
+      }
+      r.lastSignAt = signCandidates.length ? Math.max(...signCandidates) : null;
     }
     const featureLandingFloor = (feat: string): number | null => {
       let floor: number | null = null;
@@ -1366,9 +1463,11 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
 
   const rows: Record<string, FeatureRowTiming> = {};
   for (const r of rawRows) {
-    const isFrozen = r.state === "errored" || r.allCurrentWorkersStalled;
+    const neverStarted = r.neverStarted === true;
+    const askOpen = r.askOpen === true;
+    const isFrozen = !neverStarted && (r.state === "errored" || r.allCurrentWorkersStalled);
     const frozenMs = isFrozen && r.lastSignAt !== null ? Math.max(0, now - r.lastSignAt) : null;
-    const agentIds = r.agentIds ?? [];
+    const agentIds = r.linkedAgentIds ?? r.agentIds ?? [];
     const agentBadges: FeatureAgentBadge[] = agentIds.map(id => {
       const m = memberById.get(id);
       const a = rosterById.get(id);
@@ -1382,6 +1481,9 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       workState === "in-review" ||
       workState === "evidence-ready" ||
       (workerBadges.length > 0 && workerBadges.every(b => b.role === "reviewer"));
+    const plainReason = (r.reason || r.reasonCode)
+      ? plainOwnerReason(r.reason, r.reasonCode, { askOpen })
+      : undefined;
     rows[r.key] = {
       key: r.key,
       kind: r.kind,
@@ -1395,6 +1497,9 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       estimate: computeEstimate(r.key),
       dependsOn: dependsOnMap.get(r.key) ?? [],
       holdsUp: holdsUpMap.get(r.key) ?? [],
+      ...(neverStarted ? { neverStarted: true } : {}),
+      ...(askOpen ? { askOpen: true } : {}),
+      ...(plainReason ? { plainReason } : {}),
     };
   }
 
@@ -1426,11 +1531,13 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       const rWorks = (r.workIds ?? (r.key.startsWith("work:") ? [r.key.slice(5)] : []))
         .map(id => workById.get(id)).filter((x): x is SchedulerWork => !!x);
       if (rWorks.some(wk => hasActiveRetry(wk, rosterById))) continue;
+      const rt = rows[r.key];
+      const neverStarted = rt?.neverStarted === true;
       gaps.push({
         key: `gap:errored:${r.key}`,
         kind: "errored-no-retry",
-        title: `${r.name} stopped`,
-        description: r.reason || "No active retry recorded.",
+        title: neverStarted ? `${r.name} not started` : `${r.name} stopped`,
+        description: rt?.plainReason ?? (r.reason ? plainOwnerReason(r.reason, r.reasonCode, { askOpen: false }) : "No active retry recorded."),
         actionLabel: "Ask what happened",
         refId: r.key,
       });

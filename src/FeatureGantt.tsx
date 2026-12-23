@@ -6,6 +6,7 @@ import {
   etParts,
   formatAgoShort,
   formatDurationShort,
+  formatEtDateTimeShort,
   formatEtHour,
   formatEtTime,
   HOUR_MS,
@@ -61,6 +62,8 @@ export type GanttRow = {
   awaitingOwnerOk: boolean;
   isReadyToTry: boolean;
   isIdle: boolean;
+  neverStarted: boolean;
+  plainReason: string | null;
   reason: string | null;
   reasonCode: string | null;
   next: string | null;
@@ -125,26 +128,41 @@ function subLabelFor(cat: GanttCategory, opts: {
   isChecking?: boolean;
   providers: string[];
   endedAt: number | null;
+  lastSignAt: number | null;
+  todayStartEtMs: number;
+  now: number;
   liveWord?: "Live since" | "Finished";
   awaitingOwnerOk?: boolean;
   isReadyToTry?: boolean;
   isIdle?: boolean;
+  neverStarted?: boolean;
   frozenMs: number | null;
 }): string {
+  const windowStartMs = opts.now - PAST_SPAN_HOURS * HOUR_MS;
   const prov = joinGanttProviderNames(opts.providers);
   if (cat === "finished") {
     const word = opts.liveWord ?? "Finished";
-    return opts.endedAt !== null ? `${word} ${formatEtTime(opts.endedAt)}` : word;
+    if (opts.endedAt === null) return word;
+    if (opts.endedAt < opts.todayStartEtMs) {
+      return `${word} ${formatEtDateTimeShort(opts.endedAt, opts.todayStartEtMs)} ET`;
+    }
+    return `${word} ${formatEtTime(opts.endedAt)}`;
   }
   if (cat === "moving") {
     const verb = opts.isChecking ? "Checking" : "Building";
     return prov ? `${verb}, ${prov}` : verb;
   }
   if (cat === "frozen") {
+    if (opts.neverStarted) return "Not started";
     return opts.frozenMs !== null ? "Building, frozen" : "Stopped";
   }
   if (cat === "waiting") {
-    if (opts.isIdle) return "Idle, no running worker confirmed";
+    if (opts.isIdle) {
+      if (opts.lastSignAt !== null && opts.lastSignAt < windowStartMs) {
+        return `Idle, last active ${formatEtDateTimeShort(opts.lastSignAt, opts.todayStartEtMs)} ET`;
+      }
+      return "Idle, no running worker confirmed";
+    }
     return opts.isReadyToTry ? "Ready for you to try" : "Blocked, waiting on you";
   }
   return opts.awaitingOwnerOk ? "Planned, needs your OK" : "Planned";
@@ -164,8 +182,8 @@ function ideaTitle(card: InboxCard): string {
   return firstLine.length > 56 ? `${firstLine.slice(0, 55).trimEnd()}…` : firstLine || "Untitled idea";
 }
 
-function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
-  const { timeline, rows: tMap, finishedRows } = timing;
+function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
+  const { timeline, rows: tMap, finishedRows, todayStartEtMs } = timing;
   const out: GanttRow[] = [];
   const seen = new Set<string>();
 
@@ -177,6 +195,7 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
     const providers = t?.providers ?? [];
     const isIdle = row.state === "idle" && cat === "waiting";
     const isReadyToTry = cat === "waiting" && !isIdle && /ready for you to try/i.test(row.ask?.text ?? row.reason ?? "");
+    const neverStarted = t?.neverStarted === true;
     out.push({
       key: row.key,
       name: row.name,
@@ -185,9 +204,13 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
         isChecking: t?.isChecking,
         providers,
         endedAt: t?.endedAt ?? null,
+        lastSignAt: t?.lastSignAt ?? null,
+        todayStartEtMs,
+        now,
         awaitingOwnerOk: false,
         isReadyToTry,
         isIdle,
+        neverStarted,
         frozenMs: t?.frozenMs ?? null,
       }),
       startedAt: t?.startedAt ?? null,
@@ -202,6 +225,8 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
       awaitingOwnerOk: false,
       isReadyToTry,
       isIdle,
+      neverStarted,
+      plainReason: t?.plainReason ?? null,
       reason: row.reason,
       reasonCode: row.reasonCode,
       next: row.next,
@@ -225,6 +250,9 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
       subLabel: subLabelFor("finished", {
         providers: t?.providers ?? [],
         endedAt: fr.endedAt,
+        lastSignAt: t?.lastSignAt ?? fr.endedAt,
+        todayStartEtMs,
+        now,
         liveWord: fr.liveWord,
         frozenMs: null,
       }),
@@ -240,6 +268,8 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
       awaitingOwnerOk: false,
       isReadyToTry: false,
       isIdle: false,
+      neverStarted: false,
+      plainReason: null,
       reason: null,
       reasonCode: null,
       next: null,
@@ -269,6 +299,9 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
       subLabel: subLabelFor("planned", {
         providers: t?.providers ?? [],
         endedAt: null,
+        lastSignAt: t?.lastSignAt ?? null,
+        todayStartEtMs,
+        now,
         awaitingOwnerOk: c.awaitingOwnerOk,
         frozenMs: null,
       }),
@@ -284,6 +317,8 @@ function buildRows(timing: FeatureTimelineTiming): GanttRow[] {
       awaitingOwnerOk: c.awaitingOwnerOk,
       isReadyToTry: false,
       isIdle: false,
+      neverStarted: false,
+      plainReason: null,
       reason: null,
       reasonCode: null,
       next: null,
@@ -382,8 +417,10 @@ function computeBar(row: GanttRow, now: number): BarGeometry {
     dashedLabelMuted: false,
   };
 
+  const windowStartMs = now - PAST_SPAN_HOURS * HOUR_MS;
+
   if (row.category === "finished") {
-    if (row.endedAt === null) return empty;
+    if (row.endedAt === null || row.endedAt < windowStartMs) return empty;
     const endPct = pastPct(row.endedAt, now);
     if (row.startedAt !== null) {
       const startPct = pastPct(row.startedAt, now);
@@ -410,6 +447,14 @@ function computeBar(row: GanttRow, now: number): BarGeometry {
   }
 
   if (row.category === "frozen") {
+    if (row.neverStarted) {
+      return {
+        ...empty,
+        dashedLabel: row.plainReason || "not started",
+        dashedLabelLeftPct: GANTT_NOW_PCT,
+        dashedLabelMuted: true,
+      };
+    }
     const lastPct = row.lastSignAt !== null ? pastPct(row.lastSignAt, now) : GANTT_NOW_PCT - STUB_WIDTH_PCT;
     const edgePct = clamp(lastPct, STUB_WIDTH_PCT, GANTT_NOW_PCT - 2);
     const hasStart = row.startedAt !== null;
@@ -428,6 +473,20 @@ function computeBar(row: GanttRow, now: number): BarGeometry {
   }
 
   if (row.category === "waiting") {
+    if (row.isIdle) {
+      if (row.lastSignAt !== null && row.lastSignAt < windowStartMs) return empty;
+      if (row.lastSignAt !== null) {
+        const endPct = pastPct(row.lastSignAt, now);
+        if (row.startedAt !== null) {
+          const startPct = pastPct(row.startedAt, now);
+          return { ...empty, solidLeftPct: startPct, solidWidthPct: Math.max(1.5, endPct - startPct), edgePct: endPct };
+        }
+        const stubStart = Math.max(0, endPct - STUB_WIDTH_PCT);
+        return { ...empty, solidLeftPct: stubStart, solidWidthPct: Math.max(1.5, endPct - stubStart), isStub: true, edgePct: endPct };
+      }
+      const startPct = GANTT_NOW_PCT - STUB_WIDTH_PCT;
+      return { ...empty, solidLeftPct: startPct, solidWidthPct: STUB_WIDTH_PCT, isStub: true, edgePct: GANTT_NOW_PCT };
+    }
     const hasStart = row.startedAt !== null;
     const startPct = hasStart ? pastPct(row.startedAt!, now) : GANTT_NOW_PCT - STUB_WIDTH_PCT;
     if (row.isReadyToTry || row.lastSignAt === null || row.lastSignAt >= now - 60_000) {
@@ -554,8 +613,12 @@ export function FeatureGantt({
   const [edges, setEdges] = useState<DepEdge[]>([]);
   const [labelClear, setLabelClear] = useState<Readonly<Record<string, { leftPx?: number; above?: boolean }>>>({});
   const [svgSize, setSvgSize] = useState<{ w: number; h: number }>({ w: 1000, h: 400 });
+  const [scrollMaxHeight, setScrollMaxHeight] = useState<number | null>(null);
 
+  const chartSlotRef = useRef<HTMLDivElement>(null);
+  const chartScrollRef = useRef<HTMLDivElement>(null);
   const chartInnerRef = useRef<HTMLDivElement>(null);
+  const axisRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef(new Map<string, HTMLButtonElement>());
   const barAnchorRefs = useRef(new Map<string, HTMLSpanElement>());
 
@@ -569,7 +632,7 @@ export function FeatureGantt({
   }, [inboxCards]);
 
   const known = live && timing.timeline.known;
-  const allRows = useMemo(() => buildRows(timing), [timing]);
+  const allRows = useMemo(() => buildRows(timing, now), [timing, now]);
   const rowByKey = useMemo(() => new Map(allRows.map(r => [r.key, r])), [allRows]);
   const barsByKey = useMemo(() => new Map(allRows.map(r => [r.key, computeBar(r, now)])), [allRows, now]);
 
@@ -683,6 +746,45 @@ export function FeatureGantt({
     };
   }, [allRows, rowByKey, selectedKey, depSignature, barsByKey]);
 
+  // Snap the chart scroll viewport height to whole rows when overflowing so no row title is sliced at rest.
+  useLayoutEffect(() => {
+    const snap = () => {
+      const slot = chartSlotRef.current;
+      const scroll = chartScrollRef.current;
+      const inner = chartInnerRef.current;
+      if (!slot || !scroll || !inner || !allRows.length) {
+        setScrollMaxHeight(null);
+        return;
+      }
+      const avail = slot.clientHeight;
+      if (avail <= 0) return;
+      const axisH = axisRef.current?.offsetHeight || 30;
+      const firstRowEl = rowRefs.current.get(allRows[0].key);
+      const rowH = firstRowEl?.offsetHeight || 48;
+      const contentH = axisH + allRows.length * rowH;
+      if (contentH > avail + 1) {
+        const wholeRows = Math.max(1, Math.floor((avail - axisH) / rowH));
+        const nextMax = axisH + wholeRows * rowH;
+        setScrollMaxHeight(prev => (prev === nextMax ? prev : nextMax));
+      } else {
+        setScrollMaxHeight(prev => (prev === null ? prev : null));
+      }
+    };
+    snap();
+    const slot = chartSlotRef.current;
+    if (!slot || typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", snap);
+      return () => window.removeEventListener("resize", snap);
+    }
+    const ro = new ResizeObserver(snap);
+    ro.observe(slot);
+    window.addEventListener("resize", snap);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", snap);
+    };
+  }, [allRows]);
+
   const toggleFilter = (cat: GanttCategory) => setFilter(cur => (cur === cat ? null : cat));
 
   const onRowKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
@@ -759,8 +861,9 @@ export function FeatureGantt({
     if (plannedBlocked > 0) {
       return `${plannedBlocked} planned ${plannedBlocked === 1 ? "feature" : "features"} can't start until this is live.`;
     }
+    if (selected.plainReason) return selected.plainReason;
     if (selected.ask?.text) return plainOwnerReason(selected.ask.text);
-    if (selected.reason) return plainOwnerReason(selected.reason, selected.reasonCode);
+    if (selected.reason) return plainOwnerReason(selected.reason, selected.reasonCode, { askOpen: selected.category === "waiting" && !selected.isIdle });
     if (selected.next) return selected.next;
     return "";
   })();
@@ -818,7 +921,13 @@ export function FeatureGantt({
       </div>
 
       {/* 4–10. Scrollable Gantt chart with sticky time axis */}
-      <div className="fg-chart-scroll" data-testid="fg-chart-scroll">
+      <div className="fg-chart-slot" ref={chartSlotRef}>
+      <div
+        className="fg-chart-scroll"
+        data-testid="fg-chart-scroll"
+        ref={chartScrollRef}
+        style={scrollMaxHeight !== null ? { maxHeight: `${scrollMaxHeight}px`, flex: "0 0 auto" } : undefined}
+      >
         <div className="fg-chart-inner" ref={chartInnerRef}>
           <div className="fg-grid-layer" aria-hidden="true">
             <div className="fg-future-tint" />
@@ -831,7 +940,7 @@ export function FeatureGantt({
             <span className="fg-now-line" />
           </div>
 
-          <div className="fg-axis" role="presentation">
+          <div className="fg-axis" role="presentation" ref={axisRef}>
             <div className="fg-axis-label" />
             <div className="fg-axis-track">
               <div className="fg-axis-future-bg" aria-hidden="true" />
@@ -885,7 +994,7 @@ export function FeatureGantt({
                 && row.startedAt !== null
                 && row.estimate.medianMs !== null
                 && now - row.startedAt > row.estimate.medianMs;
-              const showFrozenPill = row.category === "frozen" && row.frozenMs !== null;
+              const showFrozenPill = row.category === "frozen" && !row.neverStarted && row.frozenMs !== null;
               const badges = row.agentBadges.slice(0, MAX_MASCOTS);
               const extraBadges = Math.max(0, row.agentBadges.length - MAX_MASCOTS);
 
@@ -1012,6 +1121,7 @@ export function FeatureGantt({
           </div>
         </div>
       </div>
+      </div>
 
       {/* 11–13. Bottom 3-column inspector strip */}
       <footer className="fg-bottom">
@@ -1109,7 +1219,7 @@ export function FeatureGantt({
                 <li key={gap.key} className="fg-gap-item">
                   <div className="fg-gap-copy">
                     <div className="fg-gap-title">{gap.title}</div>
-                    <div className="fg-gap-desc">{plainOwnerReason(gap.description)}</div>
+                    <div className="fg-gap-desc">{plainOwnerReason(gap.description, undefined, { askOpen: false })}</div>
                   </div>
                   <button type="button" className="mock-t" onClick={() => askForGap(gap)}>
                     {gap.actionLabel}
