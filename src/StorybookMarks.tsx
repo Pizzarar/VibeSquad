@@ -168,10 +168,10 @@ export function MarkButtons({ e, m }: { e: SbEntity | null | undefined; m: Marks
       </span>
       {!open && (kept("edit") || kept("redo") || kept("note")) && <span className="sb-mark-hint" data-testid="sb-mark-unsaved">You have unsaved text here. Open {kept("edit") ? "Edit" : kept("redo") ? "Redo" : "Note"} to finish it.</span>}
       {open && (
-        <form className="sb-mark-form" data-testid="sb-mark-form" onSubmit={(ev) => { ev.preventDefault(); void send(formMark(open, draft, hit.contract)); }}>
+        <form className="sb-mark-form" data-testid="sb-mark-form" data-owns-escape="mark" onSubmit={(ev) => { ev.preventDefault(); void send(formMark(open, draft, hit.contract)); }}>
           {open === "note" && <span className="sb-mark-hint">Note for this contract only: the shared {String(e.data?.type ?? "")} title template is not changed.</span>}
           <textarea className="sb-mark-input" aria-label={open === "redo" ? "What should change" : open === "note" ? "Note for this contract" : "New text"} placeholder={open === "redo" ? "What should change?" : open === "note" ? "How should this contract read?" : ""} rows={open === "edit" ? 3 : 2} value={draft} autoFocus
-            onChange={(ev) => { setDraft(ev.target.value); unsavedDrafts.set(draftKey(open), ev.target.value); }} onKeyDown={(ev) => { if (ev.key === "Escape") setOpen(null); if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) (ev.currentTarget.form as HTMLFormElement | null)?.requestSubmit(); ev.stopPropagation(); }} />
+            onChange={(ev) => { setDraft(ev.target.value); unsavedDrafts.set(draftKey(open), ev.target.value); }} onKeyDown={(ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.currentTarget.closest(".sb-mark")?.querySelector<HTMLElement>("[aria-expanded='true']")?.focus(); setOpen(null); } if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) (ev.currentTarget.form as HTMLFormElement | null)?.requestSubmit(); ev.stopPropagation(); }} />
           <span className="sb-mark-formbtns">
             <button type="submit" className={`sb-mbtn sb-mbtn-save${busyAction ? " sb-mbtn-busy" : ""}`} aria-busy={Boolean(busyAction) || undefined} disabled={disabled || !draft.trim()}>{busyAction ? "Saving…" : open === "edit" ? "Save edit" : "Save note"}</button>
             <button type="button" className="sb-mbtn" onClick={() => { unsavedDrafts.delete(draftKey(open)); setOpen(null); }}>Cancel</button>

@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { buildSnapshot, ADAPTERS } from "../server/storybook/api.mjs";
 import { marksFor } from "../server/storybook/marks.mjs";
-import { git, makeFakeRepo } from "./storybook-fake-repo.mjs";
+import { FILES, git, makeFakeRepo } from "./storybook-fake-repo.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 const SHOTS = process.env.VS_TEST_STORYBOOK_SHOTS || path.join(os.homedir(), ".cache", "vs-test-tmp", "hub-mock-storybook");
@@ -724,7 +724,10 @@ test("B10 Storybook story map: picking a scene shows the route there and what th
 test("B10 Storybook story map: text edited on the map is saved to a review copy of a fixture game, never its main files", { skip }, async t => {
   const browserTmp = process.env.TMPDIR;
   process.env.TMPDIR = TEST_TMP;
-  const fake = makeFakeRepo();
+  const sheet = "docs/review/text_review.csv";
+  const rows = FILES[sheet].replace(',popper_2,"Bring', ',popper_2.story,"Bring').replace(',,Dock Runs,', ',popper_2.title,Dock Runs,'); // ids as the real game writes them
+  assert.match(rows, /popper_2\.story.*[^]*popper_2\.title/);
+  const fake = makeFakeRepo({ ...FILES, [sheet]: rows });
   if (browserTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = browserTmp;
   try {
     const snapshot = await buildSnapshot("efi", { resolveProject: async () => ({ adapter: ADAPTERS.efi, repoPath: fake.clone, key: "efi" }) });
