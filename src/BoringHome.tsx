@@ -28,9 +28,12 @@ import { formatUsd, type SchedulerStatus } from "./shellV2Logic";
 import { useSkin } from "./useSkin";
 import type { SchedulerFeed } from "./BoringShellV2";
 import { useUsage } from "./UsageDashboard";
-import { providerBoxes } from "./usageHelpers";
+import { OPEN_USAGE_EVENT, providerBoxes } from "./usageHelpers";
 import { railInitials } from "./shellV2RailInitials";
 import { inkFor } from "./pixel";
+import { useHomeProjectStatuses, type HomeProjectStatus } from "./homeFeatureStatus";
+import { featureTabId, openAgent } from "./panes";
+import { useRunnerLink } from "./WorkingSignal";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./boringHome.css";
 import "./boringHomeMock.css";
@@ -257,6 +260,9 @@ function HomeMockView({
   // Sorted so a drag reorder does not restart the feed.
   const okProjectIds = useMemo(() => views.map(view => view.team.id).filter(id => id !== UNASSIGNED.id).sort(), [views]);
   const waitingOk = usePendingPromises(okProjectIds);
+  const statuses = useHomeProjectStatuses(okProjectIds);
+  const statusFailed = [...statuses.byProject.values()].some(entry => entry.error);
+  const runnerLink = useRunnerLink();
   const [projectsMenuOpen, setProjectsMenuOpen] = useState(false);
   const [newFolderSignal, setNewFolderSignal] = useState(0);
   const projectsMenuRef = useRef<HTMLDivElement>(null);
@@ -291,30 +297,39 @@ function HomeMockView({
 
   const agentsWorking = views.reduce((sum, v) => sum + (v.running > 0 ? v.running : 0), 0);
   const topDecide = decideRows[0] ?? null;
-  const topHeadline = topDecide
-    ? ("row" in topDecide ? needsYouReason(topDecide.row.item) || topDecide.row.who : topDecide.item.ask)
-    : "Nothing needs you right now";
-  const topMeta = (() => {
-    if (!topDecide) return "All open decisions are cleared. New items will show up here.";
-    const wait = formatWaitingDuration(topDecide.since, now);
-    if ("row" in topDecide) {
-      return [topDecide.row.project, wait ? `waiting ${wait}` : null, topDecide.row.who].filter(Boolean).join(", ");
+  const busiest = runnerLink === "up" ? [...views].sort((a, b) => b.running - a.running).find(view => view.running > 0) : undefined;
+  // What to do first: answer, then try, then look at what is moving. Nothing is claimed clear while the count is unknown.
+  const start: { title: string; meta: string; label?: string; primary?: boolean; run?: () => void; tryRow?: HomeTryRow } = (() => {
+    if (topDecide) {
+      const wait = formatWaitingDuration(topDecide.since, now);
+      const waiting = wait === "just now" ? "asked just now" : wait ? `waiting ${wait}` : null;
+      if ("row" in topDecide) {
+        const { row } = topDecide;
+        return {
+          title: needsYouReason(row.item) || row.who, meta: [row.project, waiting, row.who].filter(Boolean).join(", "), label: "Decide", primary: true,
+          run: () => row.chatDecisionId ? openDecideAt(row.chatDecisionId) : openNeedsYouRow(row, onOpenAttentionRow),
+        };
+      }
+      const { item } = topDecide;
+      const base = [item.squadName ?? item.squad, waiting].filter(Boolean).join(", ");
+      const decides = item.decides?.trim();
+      return { title: item.ask, meta: decides ? `${base}. ${decides}` : base, label: "Decide", primary: true, run: () => openDecideAt(item.id) };
     }
-    const base = [topDecide.item.squadName ?? topDecide.item.squad, wait ? `waiting ${wait}` : null].filter(Boolean).join(", ");
-    const decides = topDecide.item.decides?.trim();
-    return decides ? `${base}. ${decides}` : base;
+    if (badgeCount === null) return { title: "Checking what needs you", meta: "Your open decisions have not loaded yet.", label: "Open Decide", run: onOpenAttention };
+    if (badgeCount > 0) return {
+      title: `${badgeCount} ${badgeCount === 1 ? "thing waits" : "things wait"} for your answer`, meta: "Open Decide to see what each one changes.", label: "Decide", primary: true, run: onOpenAttention,
+    };
+    if (active[0]) return { title: `Try ${active[0].label}`, meta: `${active[0].projectName}. Nothing needs a decision, and this is ready for you to look at.`, label: "Try it", primary: true, tryRow: active[0] };
+    if (busiest) return {
+      title: "Nothing needs you right now", meta: `Most is moving in ${busiest.team.name}: ${busiest.running} ${busiest.running === 1 ? "agent" : "agents"} working.`,
+      label: `Open ${busiest.team.name}`, run: () => onOpenProject(busiest.team.id),
+    };
+    return { title: "Nothing needs you right now", meta: "New decisions and results to try will show up here." };
   })();
-  const openTopDecide = () => {
-    if (!topDecide) {
-      onOpenAttention();
-      return;
-    }
-    if ("row" in topDecide) {
-      if (topDecide.row.chatDecisionId) openDecideAt(topDecide.row.chatDecisionId);
-      else openNeedsYouRow(topDecide.row, onOpenAttentionRow);
-      return;
-    }
-    openDecideAt(topDecide.item.id);
+  const jumpTo = (id: string) => {
+    const target = document.getElementById(id);
+    target?.scrollIntoView({ block: "start" });
+    target?.focus({ preventScroll: true });
   };
 
   const toolbar = (
@@ -396,14 +411,16 @@ function HomeMockView({
           <span className="home-mock-kpi-num">{formatDecideCount(badgeCount)}</span>
           <span className="home-mock-kpi-label">to decide</span>
         </button>
-        <div className="home-mock-kpi" data-tone="amber" data-testid="home-kpi-try">
+        <button type="button" className="home-mock-kpi" data-tone="amber" data-testid="home-kpi-try" onClick={() => jumpTo("home-try")}>
           <span className="home-mock-kpi-num">{digest ? active.length : "—"}</span>
           <span className="home-mock-kpi-label">to try</span>
-        </div>
-        <div className="home-mock-kpi" data-tone="mint" data-testid="home-kpi-working">
-          <span className="home-mock-kpi-num">{agentsWorking}</span>
+        </button>
+        <button type="button" className="home-mock-kpi" data-tone="mint" data-testid="home-kpi-working" disabled={!busiest}
+          title={busiest ? `Open ${busiest.team.name}, where most agents are working` : runnerLink === "up" ? "No agents are working" : "Can't tell what is running right now"}
+          onClick={() => busiest && onOpenProject(busiest.team.id)}>
+          <span className="home-mock-kpi-num">{runnerLink === "up" ? agentsWorking : "—"}</span>
           <span className="home-mock-kpi-label">agents working</span>
-        </div>
+        </button>
         <div
           className="home-mock-kpi"
           data-tone="muted"
@@ -420,16 +437,16 @@ function HomeMockView({
       <section className="home-mock-start" aria-labelledby="home-start-heading" data-testid="home-start-here">
         <div className="home-mock-start-copy">
           <h2 id="home-start-heading" className="home-mock-start-eyebrow">Start here</h2>
-          <p className="home-mock-start-title">{topHeadline}</p>
-          <p className="home-mock-start-meta">{topMeta}</p>
+          <p className="home-mock-start-title">{start.title}</p>
+          <p className="home-mock-start-meta">{start.meta}</p>
         </div>
-        <button
-          type="button"
-          className={topDecide ? "mock-b1 home-mock-start-cta" : "mock-b2 home-mock-start-cta"}
-          onClick={openTopDecide}
-        >
-          Decide
-        </button>
+        {start.tryRow ? (
+          <a className="mock-b1 home-mock-start-cta" href={start.tryRow.href} target="_blank" rel="noopener noreferrer"
+            onClick={() => record(start.tryRow!, "openedAt")}
+            onAuxClick={event => { if (event.button === 1) record(start.tryRow!, "openedAt"); }}>{start.label}</a>
+        ) : start.label && (
+          <button type="button" className={`${start.primary ? "mock-b1" : "mock-b2"} home-mock-start-cta`} onClick={start.run}>{start.label}</button>
+        )}
       </section>
 
       <div className="home-mock-body">
@@ -443,6 +460,12 @@ function HomeMockView({
           <p className="home-mock-feed-note" role="status" data-testid="home-ok-feed-error">
             <span>Plans waiting for your OK could not refresh.</span>
             <button type="button" className="mock-t" aria-label="Retry loading plans waiting for your OK" onClick={waitingOk.refresh}>Retry</button>
+          </p>
+        )}
+        {statusFailed && (
+          <p className="home-mock-feed-note" role="status" data-testid="home-status-feed-error">
+            <span>Some projects could not refresh. Their features may be out of date.</span>
+            <button type="button" className="mock-t" aria-label="Retry loading features" onClick={statuses.refresh}>Retry</button>
           </p>
         )}
 
@@ -461,7 +484,8 @@ function HomeMockView({
           watch={watch}
           mockLayout
           newFolderSignal={newFolderSignal}
-          scheduler={scheduler}
+          statuses={statuses.byProject}
+          runnerKnown={runnerLink === "up"}
           activeTryRows={active}
           waitingOkRows={waitingOk.rows}
           onRecordTry={record}
@@ -470,7 +494,7 @@ function HomeMockView({
         <div className="home-mock-bottom-grid">
           <section className="home-mock-section" aria-labelledby="home-try">
             <div className="home-mock-section-head">
-              <h2 id="home-try" className="home-mock-section-title">Ready to try</h2>
+              <h2 id="home-try" tabIndex={-1} className="home-mock-section-title">Ready to try</h2>
               <span className="mock-rule" aria-hidden="true" />
             </div>
             {active.length ? (
@@ -506,7 +530,7 @@ function HomeMockView({
               </ul>
             ) : !error && (
               <p className="home-mock-empty" role="status">
-                {digest ? "No unopened results" : "Loading playable results…"}
+                {digest ? "Nothing new to try." : "Loading results to try…"}
               </p>
             )}
             {moreTry > 0 && (
@@ -517,7 +541,7 @@ function HomeMockView({
             )}
             {!!discovery.length && (
               <details className="home-mock-discovery">
-                <summary>Discovery <span className="home-mock-count-pill">{discovery.length}</span></summary>
+                <summary>Older, not tried yet <span className="home-mock-count-pill">{discovery.length}</span></summary>
                 <ul className="home-mock-list">
                   {discovery.map(row => (
                     <li className="home-mock-try-row" key={row.id}>
@@ -553,11 +577,13 @@ function HomeMockView({
                   const tone = entry.kind === "merge" ? "mint" : /block/i.test(entry.text) ? "pink" : "cyan";
                   return (
                     <li className="home-mock-away-row" key={entry.key}>
-                      <span className="home-mock-dot" data-tone={tone} aria-hidden="true" />
-                      <span>
-                        <strong>{entry.text}</strong>{" "}
-                        <span className="home-mock-away-meta">{entry.projectName}</span>
-                      </span>
+                      <button type="button" className="home-mock-lane-btn" title={`Open ${entry.projectName}`} onClick={() => onOpenProject(entry.projectId)}>
+                        <span className="home-mock-dot" data-tone={tone} aria-hidden="true" />
+                        <span>
+                          <strong>{entry.text}</strong>{" "}
+                          <span className="home-mock-away-meta">{entry.projectName}</span>
+                        </span>
+                      </button>
                     </li>
                   );
                 })}
@@ -599,6 +625,7 @@ function HomeMockView({
                 {usage.error ? "Limit data unavailable." : usage.data ? "No limit data yet." : "Loading limits…"}
               </p>
             )}
+            <button type="button" className="mock-t home-mock-lane-more" onClick={() => window.dispatchEvent(new Event(OPEN_USAGE_EVENT))}>Open Usage</button>
           </section>
         </div>
       </div>
@@ -611,13 +638,16 @@ type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "atten
   watch: ReturnType<typeof buildHomePortfolio>["watch"];
   mockLayout?: boolean;
   newFolderSignal?: number;
-  scheduler?: SchedulerStatus | null;
+  /** Each project's own status, the feed the Timeline reads. A project with no entry has not answered yet. */
+  statuses?: ReadonlyMap<string, HomeProjectStatus>;
+  /** False when it cannot be confirmed that anything is running. */
+  runnerKnown?: boolean;
   activeTryRows?: readonly HomeTryRow[];
   waitingOkRows?: readonly WaitingRow[];
   onRecordTry?: (row: HomeTryRow, action: "openedAt" | "restoredAt") => void;
 };
 
-function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, watch, mockLayout, newFolderSignal, scheduler = null, activeTryRows = [], waitingOkRows = [], onRecordTry }: ProjectsProps) {
+function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, watch, mockLayout, newFolderSignal, statuses, runnerKnown = true, activeTryRows = [], waitingOkRows = [], onRecordTry }: ProjectsProps) {
   // Only the Home cards use this roster. Project actions still receive the full view.
   const cardViews = new Map(views.map((view): [TeamView, TeamView] => {
     const lanes = view.lanes.filter(({ lane }) => !lane.id.toLowerCase().startsWith("bk-") && !isThrowawayLane(lane.id));
@@ -808,10 +838,11 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
       const tileColor = team.color || "#9b72e8";
       const tileInk = inkFor(tileColor);
       const isHeld = Boolean(status?.held) || heldByDirection;
+      const projectStatus = statuses?.get(team.id);
       const featureRows = buildProjectFeatureRows({
         projectId: team.id,
-        scheduler,
-        view: cardView,
+        scheduler: projectStatus?.status ?? null,
+        view,
         activeTryRows,
         pending: waitingOkRows,
         now,
@@ -820,10 +851,11 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
       const statusLine = resolveProjectStatusLine({
         projectErr: Boolean(projectErr),
         isHeld,
-        runningAgents: cardView.running,
+        runningAgents: view.running,
         hasBuildingWork,
         decideCount: projectDecideCount,
         asleep: folder?.asleep,
+        runnerKnown,
       });
       const moreFeatures = featureRows.length - HOME_FEATURES_VISIBLE;
       const visibleFeatures = expanded ? featureRows : featureRows.slice(0, HOME_FEATURES_VISIBLE);
@@ -916,7 +948,9 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
 
           <span className="mock-rule home-mock-project-rule" aria-hidden="true" />
 
-          {featureRows.length > 0 ? (
+          {!projectStatus && team.id !== UNASSIGNED.id ? (
+            <p className="home-mock-empty home-mock-no-features" role="status">Loading features…</p>
+          ) : featureRows.length > 0 ? (
             <ul className="home-mock-lane-list" aria-label={`${team.name} features`}>
               {visibleFeatures.map(feature => (
                 <li className="home-mock-lane-row" key={feature.key}>
@@ -940,7 +974,10 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
                       onClick={() => {
                         if (feature.decideId) openDecideAt(feature.decideId);
                         else if (feature.state === "needs you" || feature.state === "needs your ok") onOpenAttention();
-                        else onOpenProject(team.id);
+                        else {
+                          onOpenProject(team.id);
+                          if (feature.featureKey) openAgent(featureTabId(feature.featureKey));
+                        }
                       }}
                     >
                       <span className="home-mock-dot" data-tone={feature.dotTone} aria-hidden="true" />
@@ -952,9 +989,9 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
               ))}
             </ul>
           ) : (
-            <p className="home-mock-empty home-mock-no-features">No features tracked yet.</p>
+            <p className="home-mock-empty home-mock-no-features">{projectStatus?.error && !projectStatus.status ? "Features could not load." : "Nothing in progress or planned."}</p>
           )}
-          {moreFeatures > 0 && (
+          {projectStatus && moreFeatures > 0 && (
             <button
               type="button"
               className="mock-t home-mock-lane-more"
