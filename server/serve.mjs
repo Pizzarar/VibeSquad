@@ -11,7 +11,7 @@ import { startLoopLagMonitor } from "../runner/loop-lag.mjs";
 import { sharedSchedules, vsHome } from "./schedules.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
-import { isLockStale, processStart, reapStaleLock } from "./file-lock.mjs";
+import { REAP_GUARD_STALE_MS, isLockStale, processStart, reapStaleLock } from "./file-lock.mjs";
 import { pidAlive, readLock, tryCreateLock } from "../runner/lock.mjs";
 import {
   createVibesquadMiddleware,
@@ -499,7 +499,7 @@ const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(import.me
 
 export const SERVER_LOCK_HELD = "SERVER_LOCK_HELD";
 export const SERVER_LOCK_REAP_TIMEOUT = "SERVER_LOCK_REAP_TIMEOUT";
-const SERVER_LOCK_REAP_TIMEOUT_MS = 2000;
+export const SERVER_LOCK_REAP_TIMEOUT_MS = REAP_GUARD_STALE_MS + 1000;
 const SERVER_LOCK_POLL_MS = 10;
 let activeServerLock = null;
 let lockSleepBuf = null;
@@ -588,12 +588,21 @@ export function acquireServerLock({
       return handle;
     }
     const mtime = statMtime(lockFile);
-    if (mtime === null) continue; // vanished between create and stat
+    if (mtime === null) {
+      if (Date.now() >= deadline) throw reapTimeoutError(null);
+      continue; // vanished between create and stat
+    }
     const info = readLock(lockFile);
     if (!isLockStale(info, mtime, staleOptions)) throw heldError(info);
-    if (reapStaleLock(lockFile, info, mtime, staleOptions)) continue;
+    if (reapStaleLock(lockFile, info, mtime, staleOptions)) {
+      if (Date.now() >= deadline) throw reapTimeoutError(info);
+      continue;
+    }
     const afterMtime = statMtime(lockFile);
-    if (afterMtime === null) continue;
+    if (afterMtime === null) {
+      if (Date.now() >= deadline) throw reapTimeoutError(null);
+      continue;
+    }
     const afterInfo = readLock(lockFile);
     if (!isLockStale(afterInfo, afterMtime, staleOptions)) throw heldError(afterInfo);
     if (Date.now() >= deadline) throw reapTimeoutError(afterInfo);
@@ -628,6 +637,7 @@ if (isMain) {
   getLocalToken();
   installUncaughtGuard();
   startLoopLagMonitor("server");
+  getApi();
   server.listen(port, "127.0.0.1", async () => {
     // Only the bound server owns the lifecycle. Attach it before opening the shared runner stream for push notifications.
     if (process.env.VS_RUNNER_HOOKS !== "0") {

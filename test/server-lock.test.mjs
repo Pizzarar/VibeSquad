@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -11,10 +11,11 @@ import { fileURLToPath } from "node:url";
 import {
   SERVER_LOCK_HELD,
   SERVER_LOCK_REAP_TIMEOUT,
+  SERVER_LOCK_REAP_TIMEOUT_MS,
   acquireServerLock,
   serverLockPath,
 } from "../server/serve.mjs";
-import { processStart } from "../server/file-lock.mjs";
+import { REAP_GUARD_STALE_MS, processStart } from "../server/file-lock.mjs";
 
 const serveScript = fileURLToPath(new URL("../server/serve.mjs", import.meta.url));
 
@@ -437,4 +438,37 @@ test("server.lock release removes lock only while still owned by the same pid an
   handle.release();
   assert.equal(existsSync(lockFile), true);
   assert.equal(JSON.parse(readFileSync(lockFile, "utf8")).bootId, "owner-2");
+});
+
+test("server.lock acquires when a dead .reap guard is just under REAP_GUARD_STALE_MS", (t) => {
+  assert.ok(
+    SERVER_LOCK_REAP_TIMEOUT_MS > REAP_GUARD_STALE_MS,
+    `SERVER_LOCK_REAP_TIMEOUT_MS (${SERVER_LOCK_REAP_TIMEOUT_MS}) must be strictly greater than REAP_GUARD_STALE_MS (${REAP_GUARD_STALE_MS})`,
+  );
+  const homeDir = makeHome(t);
+  const lockFile = serverLockPath(homeDir);
+  const reapFile = `${lockFile}.reap`;
+  mkdirSync(path.dirname(lockFile), { recursive: true });
+
+  writeFileSync(lockFile, JSON.stringify({
+    pid: 2147483000,
+    bootId: "stale-dead-reaper",
+    startedAt: Date.now() - 10_000,
+    processStart: "boot-1/100",
+  }));
+  writeFileSync(reapFile, JSON.stringify({ pid: 2147483001, startedAt: Date.now() }));
+  // Set .reap mtime to just under REAP_GUARD_STALE_MS ago so acquireServerLock must outlast the guard's remaining age.
+  const almostStale = new Date(Date.now() - (REAP_GUARD_STALE_MS - 150));
+  utimesSync(reapFile, almostStale, almostStale);
+  t.after(() => rmSync(reapFile, { force: true }));
+
+  const acquired = acquireServerLock({
+    homeDir,
+    bootId: "after-dead-reap-guard",
+    alive: () => false,
+    pollMs: 10,
+  });
+  t.after(() => acquired.release());
+  assert.equal(acquired.bootId, "after-dead-reap-guard");
+  assert.equal(JSON.parse(readFileSync(lockFile, "utf8")).bootId, "after-dead-reap-guard");
 });
