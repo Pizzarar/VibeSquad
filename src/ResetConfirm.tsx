@@ -67,8 +67,10 @@ export function InPageConfirm({ title, yes, trigger, onConfirm, onClose, testId,
   return (
     <div ref={root} className={`settings-reset-confirm small ${className}`.trim()} role="alertdialog" aria-label={title} data-testid={testId} data-page-question="" data-owns-escape="">
       <span><b>{title}</b> {children}</span>
-      <button type="button" className="btn small" data-testid={`${testId}-yes`} onClick={() => { onConfirm(); onClose(); }}>{yes}</button>
-      <button type="button" ref={cancel} className="btn ghost small" onClick={close}>Cancel</button>
+      <span style={{ display: "inline-flex", gap: 8, flex: "none", marginLeft: "auto" }}>
+        <button type="button" ref={cancel} className="btn ghost small" onClick={close}>Cancel</button>
+        <button type="button" className="btn small" data-testid={`${testId}-yes`} onClick={() => { onConfirm(); onClose(); }}>{yes}</button>
+      </span>
     </div>
   );
 }

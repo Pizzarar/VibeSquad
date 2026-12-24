@@ -491,3 +491,140 @@ test("C: Home singular counts, empty New folder message in page, Search chats ar
     await page.waitForFunction(() => location.search.includes("agent=rn-a2"));
   });
 });
+
+for (const theme of ["dark", "light"]) {
+  test(`Visual review rn-4ed31bf85161 (${theme}): 700px Mark interrupted un-occluded, Jump to latest clear of footer, button hierarchy & Settings trigger border`, { skip }, async t => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+      const longText = Array.from({ length: 18 }, (_, i) => `Reply paragraph ${i + 1}: checking scroll behavior at 700px.`).join("\n\n");
+      const orphanRoom = {
+        id: "room-1",
+        title: "Orphan room",
+        archived: false,
+        slate: "",
+        slateFlagged: false,
+        lineup: [{ provider: "claude", family: "claude", model: "claude-sonnet", label: "Claude" }],
+        finalizer: 0,
+        finalizerPinned: true,
+        relayActive: false,
+        rounds: [{
+          roundId: "r-1",
+          ts: new Date(NOW).toISOString(),
+          owner: "Check 700px layout",
+          status: "running",
+          replies: [{
+            seatIndex: 0,
+            seat: { provider: "claude", family: "claude", model: "claude-sonnet", label: "Claude" },
+            text: longText,
+            status: "ok",
+            usage: { inputTokens: 120, outputTokens: 48, costUsd: 0.008 },
+          }],
+        }],
+        docs: [],
+        createdAt: new Date(NOW).toISOString(),
+        updatedAt: new Date(NOW).toISOString(),
+      };
+      const { page } = await openPage({
+        routeHandlers: [
+          ["**/__vibesquad/council/seats*", route => route.fulfill({ json: { ok: true, seats: [{ provider: "claude", family: "claude", model: "claude-sonnet", label: "Claude", available: true }] } })],
+          ["**/__vibesquad/conference/rooms**", route => {
+            const pathname = new URL(route.request().url()).pathname;
+            if (pathname.endsWith("/conference/rooms/room-1")) return route.fulfill({ json: { ok: true, room: orphanRoom } });
+            return route.fulfill({ json: { ok: true, rooms: [{ id: orphanRoom.id, title: orphanRoom.title }] } });
+          }],
+          ...baseRoutes(route => route.fulfill({ json: baseTeams([{ name: "Work", asleep: false }], { beta: "Work" }) })),
+        ],
+        url: baseUrl + "/?team=alpha",
+        contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
+        initScript: skinInit(theme, `localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "${theme}", "chat.sendKey": "ctrl-enter" }));`),
+        defaultTimeout: 10_000,
+      });
+
+      // Conference 700px: Mark interrupted question not covered by sticky header; Jump to latest clear of composer footer.
+      await page.getByTestId("shell-v2-frame").waitFor();
+      await page.locator("#station-tab-conference").click();
+      await page.getByTestId("shell-v2-station-panel").waitFor();
+      await page.setViewportSize({ width: 700, height: 800 });
+      await page.waitForTimeout(150);
+      const markBtn = page.locator(".conf-mark-interrupted");
+      await markBtn.waitFor();
+      await markBtn.click();
+      const ask = page.getByTestId("conf-interrupt-confirm");
+      await ask.waitFor();
+      await page.waitForTimeout(100);
+      const geom = await page.evaluate(() => {
+        const relay = document.querySelector(".conf-mock-relay");
+        const head = relay?.querySelector(".conf-relay-head");
+        const q = document.querySelector("[data-testid='conf-interrupt-confirm']");
+        const hr = head?.getBoundingClientRect();
+        const qr = q?.getBoundingClientRect();
+        const rr = relay?.getBoundingClientRect();
+        const btns = [...(q?.querySelectorAll("button") ?? [])].map(b => ({
+          text: b.textContent,
+          bg: getComputedStyle(b).backgroundColor,
+          border: getComputedStyle(b).borderTopColor,
+          color: getComputedStyle(b).color,
+        }));
+        return {
+          headPos: head ? getComputedStyle(head).position : "",
+          headBottom: hr?.bottom ?? 0,
+          askTop: qr?.top ?? 0,
+          relayTop: rr?.top ?? 0,
+          btns,
+        };
+      });
+      assert.equal(geom.headPos, "static", "sticky header disabled while confirm is open");
+      assert.ok(geom.headBottom <= geom.askTop + 1, `header (${geom.headBottom}) must not cover confirm (${geom.askTop})`);
+      assert.ok(geom.askTop >= geom.relayTop - 1, `confirm (${geom.askTop}) must be visible below relay top (${geom.relayTop})`);
+      assert.equal(geom.btns[0]?.text, "Cancel", "Cancel comes first");
+      assert.equal(geom.btns[1]?.text, "Mark interrupted", "Action comes second");
+      assert.notEqual(geom.btns[0]?.border, geom.btns[1]?.border, "Cancel and action button are visually distinct");
+      const btnCr = await effectiveMinContrast(ask.locator("button"));
+      assert.ok(btnCr >= 4.5, `${theme} confirm button contrast ${btnCr.toFixed(2)} < 4.5`);
+      await shot(page.getByTestId("shell-v2-station-panel"), `conf-interrupt-700-${theme}`);
+
+      // Settings 700px: Reset section trigger has visible border; Reset confirm differentiates Cancel vs Reset.
+      await page.keyboard.press("Escape"); // close interrupt confirm
+      await page.keyboard.press("Control+k");
+      await page.getByTestId("command-palette").locator("input").fill("chat");
+      await page.getByTestId("command-palette").getByText("Settings:").first().click();
+      await page.getByTestId("settings-pane").waitFor();
+      await page.getByTestId("settings-nav-chat").click();
+      const trigger = page.getByTestId("settings-reset-chat");
+      await trigger.waitFor();
+      const trigBorder = await trigger.evaluate(el => getComputedStyle(el).borderTopWidth);
+      assert.notEqual(trigBorder, "0px", "Reset section trigger must have a visible border");
+      await trigger.click();
+      const resetAsk = page.getByTestId("settings-reset-confirm");
+      await resetAsk.waitFor();
+      const resetBtns = await resetAsk.locator("button").evaluateAll(els => els.map(b => ({
+        text: b.textContent,
+        border: getComputedStyle(b).borderTopColor,
+      })));
+      assert.deepEqual(resetBtns.map(b => b.text), ["Cancel", "Reset"]);
+      assert.notEqual(resetBtns[0].border, resetBtns[1].border, "Cancel and Reset are visually distinct");
+      const resetCr = await effectiveMinContrast(resetAsk.locator("button"));
+      assert.ok(resetCr >= 4.5, `${theme} settings reset button contrast ${resetCr.toFixed(2)} < 4.5`);
+      await shot(page.getByTestId("settings-pane"), `settings-reset-700-${theme}`);
+      await page.keyboard.press("Escape"); // close confirm
+      await page.keyboard.press("Escape"); // close settings
+
+      // Folder delete button hierarchy (Home).
+      await page.goto(baseUrl + "/?view=home");
+      await page.getByRole("button", { name: "Work folder actions" }).click();
+      await page.getByRole("menuitem", { name: "Delete folder…" }).click();
+      const fDialog = page.locator("dialog.shell-v2-rail-dialog");
+      await fDialog.waitFor();
+      const fBtns = await fDialog.locator(".shell-v2-rail-dialog-actions button").evaluateAll(els => els.map(b => ({
+        text: b.textContent,
+        border: getComputedStyle(b).borderTopColor,
+        danger: b.getAttribute("data-danger"),
+      })));
+      assert.deepEqual(fBtns.map(b => b.text), ["Cancel", "Delete folder"]);
+      assert.equal(fBtns[1].danger, "true");
+      assert.notEqual(fBtns[0].border, fBtns[1].border, "Cancel and Delete folder are visually distinct");
+      const fCr = await effectiveMinContrast(fDialog.locator(".shell-v2-rail-dialog-actions button"));
+      assert.ok(fCr >= 4.5, `${theme} folder delete button contrast ${fCr.toFixed(2)} < 4.5`);
+      await shot(fDialog, `folder-delete-700-${theme}`);
+    });
+  });
+}

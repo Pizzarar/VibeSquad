@@ -822,6 +822,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     <FolderDialog dialogRef={folderDialogRef} saving={saving} pending={pending} error={error} onSubmit={submitFolder}
       title={folderDialog.remove ? `Delete the folder ${folderDialog.folder?.name}?` : folderDialog.folder ? "Rename folder" : "New folder"}
       submitLabel={folderDialog.remove ? "Delete folder" : folderDialog.folder ? "Rename" : "Create"}
+      danger={Boolean(folderDialog.remove)}
       onClosed={() => { setFolderDialog(null); setError(""); }}>
       {folderDialog.remove && folderDialog.folder ? <FolderDeleteNote folder={folderDialog.folder} /> : <>
         <FolderNameField defaultValue={folderDialog.folder?.name} onChange={() => { if (error === "Enter a folder name.") setError(""); }} />

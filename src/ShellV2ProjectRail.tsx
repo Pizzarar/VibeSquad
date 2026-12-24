@@ -349,6 +349,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
       {canEdit && dialog && <FolderDialog dialogRef={dialogRef} saving={saving} pending={pending} error={error} onSubmit={submitFolder}
         title={dialog.kind === "move" ? "Move to folder…" : dialog.kind === "manage" ? "Manage folder" : dialog.kind === "delete" ? `Delete the folder ${dialog.folder.name}?` : "New folder"}
         submitLabel={dialog.kind === "move" ? "Move" : dialog.kind === "manage" ? "Rename" : dialog.kind === "delete" ? "Delete folder" : "Create"}
+        danger={dialog.kind === "delete"}
         onClosed={() => { setDialog(null); setError(""); }}
         extraAction={dialog.kind === "manage" && <button type="button" disabled={pending} onClick={() => openDialog({ kind: "delete", folder: dialog.folder })}>Delete folder</button>}>
         {dialog.kind === "move" ? <label>{dialog.project.name}

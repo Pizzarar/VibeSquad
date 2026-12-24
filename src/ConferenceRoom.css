@@ -1351,6 +1351,23 @@ html[data-skin="final-mock"] .conf-mock-relay > .conf-relay-head {
   justify-content: flex-end;
   background: var(--panel);
 }
+/* Never let the sticky header slide over its own open confirmation question when the relay scrolls. */
+html[data-skin="final-mock"] .conf-mock-relay:has(.conf-ask) > .conf-relay-head {
+  position: static;
+}
+html[data-skin="final-mock"] .conf-mock-relay > .conf-ask {
+  scroll-margin-top: 14px;
+}
+/* Keep Jump to latest anchored inside the scrolling relay instead of overlapping the composer footer. */
+html[data-skin="final-mock"] .conf-mock-relay .conf-jump {
+  position: sticky;
+  bottom: 0;
+  right: auto;
+  align-self: flex-end;
+  flex: none;
+  margin-top: auto;
+  z-index: 2;
+}
 
 @media (max-width: 680px) {
   html[data-skin="final-mock"] .conf-mock-body { flex-direction: column; overflow: auto; }

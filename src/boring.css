@@ -2814,6 +2814,11 @@ html[data-vibe="boring"] .cmd-chat-search .cmd-item.on,
 html[data-vibe="boring"] .cmd-chat-search .cmd-item:hover { background: var(--surface-3); background-image: none; }
 html[data-vibe="boring"] .cmd-chat-search .cmd-empty .btn, html[data-vibe="boring"] .settings-reset-confirm .btn { background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; color: var(--text-1); }
 html[data-vibe="boring"] .cmd-chat-search .cmd-empty .btn:hover, html[data-vibe="boring"] .settings-reset-confirm .btn:hover { background: var(--surface-3); }
+html[data-vibe="boring"] .settings-reset-confirm .btn:not(.ghost) { background: var(--st-err-bg); border-color: var(--st-err); color: var(--st-err); font-weight: 600; }
+html[data-vibe="boring"] .settings-reset-confirm .btn:not(.ghost):hover { background: var(--st-err-bg); filter: brightness(1.06); }
+html[data-vibe="boring"] .settings-pane h2 .btn { background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; color: var(--text-1); font-weight: 500; }
+html[data-vibe="boring"] .settings-pane h2 .btn:hover:not(:disabled) { background: var(--surface-3); }
+html[data-vibe="boring"] .settings-pane h2 .btn:disabled { opacity: 0.5; cursor: default; }
 
 /* @desk D4 r2 (UX R37): lean opt-in, quiet-lane fold, wide right rail, slim header */
 html[data-vibe="boring"] .boring-decision-head { align-items: center; }
