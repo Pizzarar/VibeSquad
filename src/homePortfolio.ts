@@ -437,7 +437,7 @@ export function buildProjectFeatureRows({
 }
 
 export type ProjectStatusLine = {
-  state: "error" | "held" | "running" | "idle";
+  state: "error" | "held" | "running" | "idle" | "unknown";
   lead: string;
   needComma: boolean;
   needCount: number;
@@ -454,6 +454,7 @@ export function resolveProjectStatusLine({
   hasBuildingWork,
   decideCount,
   asleep,
+  runnerKnown = true,
 }: {
   projectErr: boolean;
   isHeld: boolean;
@@ -461,10 +462,12 @@ export function resolveProjectStatusLine({
   hasBuildingWork: boolean;
   decideCount: number;
   asleep?: boolean;
+  runnerKnown?: boolean;
 }): ProjectStatusLine {
   const safeNeed = Math.max(0, decideCount);
   if (projectErr) return { state: "error", lead: "Needs attention", needComma: false, needCount: safeNeed };
   if (isHeld) return { state: "held", lead: "On hold", needComma: false, needCount: safeNeed };
+  if (!runnerKnown && !asleep) return { state: "unknown", lead: "Status unknown", needComma: false, needCount: safeNeed };
   if (runningAgents > 0) {
     if (hasBuildingWork && safeNeed > 0) {
       return { state: "running", lead: "Building", needComma: true, needCount: safeNeed };

@@ -15,8 +15,10 @@ import {
   recentAwayEntries,
   resolveProjectStatusLine,
 } from "../src/homePortfolio.ts";
+import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
+const NOW_FIXED = Date.parse("2026-12-23T18:00:00.000Z");
 const distFontsDir = join(fileURLToPath(new URL("..", import.meta.url)), "dist", "fonts");
 const shotsDir = process.env.VS_TEST_HOME_MOCK_SHOTS || join(homedir(), ".cache", "vs-test-tmp", "hub-mock-home");
 const pw = resolvePlaywright({ npx: false });
@@ -245,6 +247,45 @@ test("resolveProjectStatusLine never says Building when 0 agents are working", (
     resolveProjectStatusLine({ projectErr: false, isHeld: true, runningAgents: 2, hasBuildingWork: true, decideCount: 0, asleep: false }),
     { state: "held", lead: "On hold", needComma: false, needCount: 0 },
   );
+});
+
+// --- Home and the Timeline read one truth ---
+
+const MIN = 60_000;
+const wtAgent = (unit, over = {}) => ({
+  id: `a-${unit}`, status: "running", title: "Builder", createdAt: new Date(NOW_FIXED - 200 * MIN).toISOString(), updatedAt: new Date(NOW_FIXED - MIN).toISOString(),
+  labels: { role: "worker", profile: "Implement" }, cwd: `/home/x/.vibesquad/worktrees/alpha/${unit}`, ...over,
+});
+function agreementCase(agents, units, laneId = "core") {
+  const lane = { id: laneId, name: laneId };
+  const members = agents.map(agent => ({ agent, kind: "worker", agentType: "implement", attention: null }));
+  const view = { team: { id: "alpha", name: "AlphaApp", paths: [], lanes: [lane] }, lanes: [{ lane, members }], members, running: 1 };
+  const scheduler = { projects: {}, work: [], history: { generatedAt: NOW_FIXED, units } };
+  return {
+    home: buildProjectFeatureRows({ projectId: "alpha", scheduler, view, now: NOW_FIXED }),
+    timeline: buildFeatureTimelineTiming({ status: scheduler, projectId: "alpha", pending: [], views: [view], now: NOW_FIXED, history: scheduler.history }),
+  };
+}
+
+test("Home and the Timeline agree: merged work with a crashed agent is finished, an unmerged crash is frozen", () => {
+  const key = "wt:alpha/card-grid";
+  const crashed = wtAgent("card-grid", { status: "error", updatedAt: new Date(NOW_FIXED - 90 * MIN).toISOString() });
+  const landed = { unit: "card-grid", feature: null, kind: null, writerStartAt: NOW_FIXED - 200 * MIN, lastEventAt: NOW_FIXED - 90 * MIN, landedAt: NOW_FIXED - 60 * MIN, landedSha: "abc1234" };
+  const done = agreementCase([crashed], [landed]);
+  assert.ok(done.timeline.finishedRows.some(r => r.key === key));
+  assert.deepEqual(done.home, [], "finished work is not listed as open on Home");
+  const open = agreementCase([crashed], []);
+  assert.ok(open.timeline.rows[key].frozenMs > 0);
+  assert.deepEqual(open.home.map(r => [r.featureKey, r.state, r.dotTone]), [[key, "frozen", "pink"]]);
+});
+
+test("Home and the Timeline agree: a worker that went quiet is frozen, not building, until it moves again", () => {
+  const quiet = agreementCase([wtAgent("export", { updatedAt: new Date(NOW_FIXED - 180 * MIN).toISOString() })], []);
+  assert.ok(quiet.timeline.rows["wt:alpha/export"].frozenMs > 0);
+  assert.deepEqual(quiet.home.map(r => r.state), ["frozen"]);
+  const moving = agreementCase([wtAgent("export")], []);
+  assert.equal(moving.timeline.rows["wt:alpha/export"].frozenMs, null);
+  assert.deepEqual(moving.home.map(r => r.state), ["building"]);
 });
 
 // --- Contrast helper ---
@@ -522,11 +563,11 @@ for (const theme of ["dark", "light"]) {
       await alphaCard.getByRole("button", { name: "2 more features" }).waitFor();
 
       const gammaCard = page.getByTestId("home-project-gamma");
-      await gammaCard.getByText("No features tracked yet.").waitFor();
+      await gammaCard.getByText("Nothing in progress or planned.").waitFor();
       assert.equal(await gammaCard.getByText("Landing page").count(), 0, "empty project must not fall back to lane names");
 
-      // Item 2: Status line agrees with 0 agents working (never says "Building")
-      assert.equal(await page.getByTestId("home-kpi-working").locator(".home-mock-kpi-num").innerText(), "0");
+      // Item 2: Status line agrees with no confirmed agents (never says "Building")
+      assert.equal(await page.getByTestId("home-kpi-working").locator(".home-mock-kpi-num").innerText(), "—", "no runner answered, so no count is claimed");
       for (const id of ["alpha", "beta", "gamma"]) {
         const subText = await page.getByTestId(`home-project-${id}`).locator(".home-mock-project-sub").innerText();
         assert.doesNotMatch(subText, /\bBuilding\b/, `${id} status line must not say Building when 0 agents are working`);
@@ -697,6 +738,57 @@ test("Home final-mock at 620px, the narrowest window before the phone layout, sc
     }));
     for (const b of boxes) assert.ok(b.width > 0 && b.left >= 0 && b.right <= 620, `cut off at 620px: ${JSON.stringify(b)}`);
     await page.screenshot({ path: join(shotsDir, "home-mock-620-limits.png"), animations: "disabled" });
+  });
+});
+
+// A confirmed runner link with a real roster: one crashed agent on merged work, one crashed on open work, one working.
+const liveRunner = agents => `window.EventSource = class { constructor(){ setTimeout(() => { this.onopen?.(); this.onmessage?.({data:JSON.stringify({kind:"up"})}); this.onmessage?.({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); }, 0); } close(){} addEventListener(){} removeEventListener(){} };`;
+const liveAgent = (unit, status, agoMin) => ({
+  id: `live-${unit}`, status, title: `Builder ${unit}`, provider: "claude", createdAt: new Date(NOW - 200 * MIN).toISOString(), updatedAt: new Date(NOW - agoMin * MIN).toISOString(),
+  labels: { team: "alpha", lane: "core", role: "worker", profile: "Implement" }, cwd: `/home/x/.vibesquad/worktrees/alpha/${unit}`,
+});
+
+for (const [width, height] of [[1440, 900], [1920, 1040]]) test(`Home final-mock: every item leads somewhere, and only the project's own feed says what is finished (${width}x${height})`, { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const history = { generatedAt: NOW, units: [{ unit: "folder-grouping", feature: null, kind: null, writerStartAt: NOW - 200 * MIN, lastEventAt: NOW - 90 * MIN, landedAt: NOW - 60 * MIN, landedSha: "abc1234" }] };
+    const { page } = await openPage({
+      routeHandlers: [
+        ...makeRoutes(),
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        // Like the server: landing history only comes with a named project.
+        ["**/__vibesquad/scheduler/status?project=*", route => {
+          const project = new URL(route.request().url()).searchParams.get("project");
+          return route.fulfill({ json: { projects: {}, work: [], promises: [], history: project === "alpha" ? history : null, events: [], pending: {} } });
+        }],
+      ],
+      url: baseUrl + "/?view=home",
+      contextOptions: { viewport: { width, height }, colorScheme: "dark" },
+      initScript: skinInit("dark") + liveRunner([liveAgent("folder-grouping", "error", 90), liveAgent("search-cache", "error", 90), liveAgent("quick-export", "running", 0)]),
+      defaultTimeout: 10_000,
+    });
+    const alpha = page.getByTestId("home-project-alpha");
+    await alpha.getByRole("button", { name: /quick export\s*building/i }).waitFor();
+    await alpha.getByRole("button", { name: /search cache\s*frozen/i }).waitFor();
+    assert.equal(await alpha.getByRole("button", { name: /folder grouping/i }).count(), 0, "merged work is not listed as stopped");
+    const working = page.getByTestId("home-kpi-working");
+    assert.equal(await working.locator(".home-mock-kpi-num").innerText(), "1");
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: join(shotsDir, `home-final-${width}x${height}.png`), animations: "disabled" });
+
+    await page.getByTestId("home-kpi-try").click();
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "home-try");
+
+    await alpha.getByRole("button", { name: /search cache/i }).click();
+    await page.getByTestId("feature-detail-frame").waitFor();
+    await page.getByTestId("feature-detail-frame").getByText(/search cache/i).first().waitFor();
+    await page.goBack();
+    await page.getByTestId("boring-home-view").waitFor();
+
+    await page.getByRole("region", { name: "While you were away" }).getByRole("button", { name: /Folder grouping landed/ }).click();
+    await page.getByTestId("boring-home-view").waitFor({ state: "detached" });
+    await page.goBack();
+    await page.getByTestId("home-limits-panel").getByRole("button", { name: "Open Usage" }).click();
+    await page.getByTestId("boring-usage-view").waitFor();
   });
 });
 

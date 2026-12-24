@@ -887,3 +887,9 @@ html[data-skin="final-mock"][data-plain="1"] .home-mock-limit-track {
     margin: 14px 14px 0;
   }
 }
+
+html[data-skin="final-mock"] button.home-mock-kpi:disabled { cursor: default; background: none; outline: 0; }
+html[data-skin="final-mock"] a.home-mock-start-cta { text-decoration: none; }
+html[data-skin="final-mock"] .home-mock-section-title:focus { outline: none; }
+html[data-skin="final-mock"] .home-mock-section-title:focus-visible { outline: 1px solid var(--line); outline-offset: 3px; }
+html[data-skin="final-mock"] .home-mock-away-row .home-mock-lane-btn { font-size: 14px; }
