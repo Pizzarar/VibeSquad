@@ -1471,8 +1471,9 @@ async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string):
 }
 
 // Resolve a lane @code, alias, name or id strictly within `team` so cross-team handles never collide.
-// Fail closed ("") when the team is missing/ambiguous, the lane is removed, or more than one live lane
-// in the team matches the handle by id, alias, name or code (stored or generated).
+// Exact live lane id (case-insensitive) wins before alias, name or code; fail closed ("") when the team
+// is missing/ambiguous, more than one live lane shares that id case-insensitively, the lane is removed,
+// or the fallback lookup hits zero or multiple live lanes.
 function canonicalOverrideLane(rawLane: string, teams: ReturnType<typeof loadTeams>, team: string): string {
   const q = String(rawLane ?? "").trim().replace(/^@+/, "").trim().toLowerCase();
   if (!q) return "";
@@ -1481,9 +1482,11 @@ function canonicalOverrideLane(rawLane: string, teams: ReturnType<typeof loadTea
   if (matches.length !== 1) return "";
   const teamRec = matches[0];
   const liveLanes = (teamRec.lanes || []).filter((l) => !isRemovedLane(l));
+  const idHits = liveLanes.filter((l) => String(l?.id ?? "").trim().toLowerCase() === q);
+  if (idHits.length === 1) return String(idHits[0]?.id ?? "").trim();
+  if (idHits.length > 1) return "";
   const codes = laneCodesForTeam(teamRec);
   const hits = liveLanes.filter((l) => {
-    if (String(l?.id ?? "").trim().toLowerCase() === q) return true;
     if (Array.isArray(l?.aliases) && l.aliases.some((a) => String(a ?? "").trim().toLowerCase() === q)) return true;
     if (String(l?.name ?? "").trim().toLowerCase() === q) return true;
     const storedCode = String(l?.code ?? "").trim().toLowerCase();

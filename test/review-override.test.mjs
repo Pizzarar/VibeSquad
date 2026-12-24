@@ -2062,7 +2062,7 @@ test("idea-3614 B4 H1: canonicalOverrideLane refuses id/alias, name, and code co
   ]) {
     await runCollisionCase(lanes, "art", "design", false, "caller=art decision=design refused");
     await runCollisionCase(lanes, "design", "art", false, "caller=design decision=art refused");
-    await runCollisionCase(lanes, "art", "art", false, "caller=art decision=art refused (ambiguous handle)");
+    await runCollisionCase(lanes, "art", "art", true, "caller=art decision=art allowed (exact lane id wins over alias)");
     await runCollisionCase(lanes, "design", "design", true, "caller=design decision=design allowed (unambiguous)");
   }
 
@@ -2091,6 +2091,27 @@ test("idea-3614 B4 H1: canonicalOverrideLane refuses id/alias, name, and code co
 
   // Removed lane holding an alias does not collide with a live lane of the same id.
   await runCollisionCase(collisionLanes, "clean", "clean", true, "removed alias does not block live id");
+
+  // Live desk vs desk-redesign layout: exact id `desk` wins over desk-redesign's stored code `Desk`.
+  const deskLanes = [
+    { id: team },
+    { id: "desk", name: "Desk", code: "Des" },
+    { id: "desk-redesign", name: "Desk Redesign", code: "Desk" },
+  ];
+  await runCollisionCase(deskLanes, "desk", "desk", true, "desk caller + desk decision allowed");
+  await runCollisionCase(deskLanes, "desk-redesign", "desk", false, "desk-redesign caller + desk decision refused");
+  await runCollisionCase(deskLanes, "desk", "desk-redesign", false, "desk caller + desk-redesign decision refused");
+  await runCollisionCase(deskLanes, "desk", "Desk", true, "desk caller + Desk decision allowed (case-insensitive id match -> desk)");
+  await runCollisionCase(deskLanes, "Desk", "desk", true, "Desk caller + desk decision allowed (case-insensitive id match -> desk)");
+  await runCollisionCase(deskLanes, "desk-redesign", "Desk", false, "desk-redesign caller + Desk decision refused (Desk -> desk)");
+  await runCollisionCase(deskLanes, "Desk", "desk-redesign", false, "Desk caller + desk-redesign decision refused (Desk -> desk)");
+  await runCollisionCase(deskLanes, "desk-redesign", "desk-redesign", true, "desk-redesign caller + desk-redesign decision allowed");
+
+  // Duplicate live ids differing only in case fail closed.
+  const dupIdCaseLanes = [{ id: team }, { id: "DupCase" }, { id: "dupcase" }];
+  await runCollisionCase(dupIdCaseLanes, "dupcase", "dupcase", false, "case-colliding duplicate ids refused (lowercase)");
+  await runCollisionCase(dupIdCaseLanes, "DupCase", "dupcase", false, "case-colliding duplicate ids refused (mixed vs lower)");
+  await runCollisionCase(dupIdCaseLanes, "DupCase", "DupCase", false, "case-colliding duplicate ids refused (mixed)");
 });
 
 test("idea-3614 B4: specific refusal text (expected caller/lane, hub lead unverifiable, expired) and pin-only hints", async t => {
