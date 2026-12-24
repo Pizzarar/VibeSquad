@@ -87,6 +87,12 @@ export function rememberUndatedResults(digest: ReturnDigest, history: TryHistory
 /** Each project's recorded work units, keyed by project id. */
 export type HomeUnits = ReadonlyMap<string, readonly TimelineHistoryUnit[]>;
 
+/** A project's units. Ids match in any letter case. */
+function unitsOf(units: HomeUnits, projectId: string): readonly TimelineHistoryUnit[] {
+  const id = projectId.toLowerCase();
+  return units.get(projectId) ?? [...units].find(([key]) => key.toLowerCase() === id)?.[1] ?? [];
+}
+
 /** The feature a branch was built for, else the branch in plain words ("hub-fin-try" -> "Fin try"). */
 function branchWords(branch: string, units: readonly TimelineHistoryUnit[] = []): string {
   const id = branch.trim().toLowerCase();
@@ -135,7 +141,8 @@ export function buildHomePortfolio(
     // Several previews of one feature: only the newest is worth trying. Builds without a name may be different features.
     const madeAt = (item: ReturnPlayable) => item.kind === "version" ? Date.parse(item.createdAt) || 0 : 0;
     const newest = new Map<string, ReturnPlayable>();
-    const plain = project.playable.filter(item => item.href).map(item => ({ item, label: homeTryLabel(item, units.get(projectId)) }));
+    const projectUnits = unitsOf(units, projectId);
+    const plain = project.playable.filter(item => item.href).map(item => ({ item, label: homeTryLabel(item, projectUnits) }));
     const grouped = (item: ReturnPlayable, label: string) => label !== item.label && label !== UNNAMED_BUILD;
     for (const { item, label } of plain) {
       const held = newest.get(label);
@@ -262,7 +269,7 @@ export function recentAwayEntries(digest: ReturnDigest | null, limit = 5, units:
   const since = Date.parse(digest.since) || 0;
   const rows: (HomeAwayRow & { ts: number })[] = [];
   for (const project of digest.projects) {
-    const projectUnits = units.get(project.projectId) ?? [];
+    const projectUnits = unitsOf(units, project.projectId);
     const add = (text: string, ts: number) => {
       if (text) rows.push({ key: `${project.projectId}:${normalizeFeatureName(text)}`, projectId: project.projectId, projectName: project.name, text, what: "went live", ts });
     };

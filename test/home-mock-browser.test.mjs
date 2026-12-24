@@ -151,6 +151,9 @@ test("Home names builds and merges in plain words, never by branch, commit or re
   const { active } = buildHomePortfolio(digest, [], {}, Date.parse("2026-12-22T13:00:00Z"), undefined, byProject);
   assert.equal(active.length, 1);
   assert.match(active[0].id, /"b"/, "the newest build of a feature is the one to try");
+  const otherCase = new Map([["Alpha", units]]);
+  assert.equal(recentAwayEntries(digest, 5, otherCase)[0].text, "Try page finished", "project ids match in any letter case");
+  assert.equal(buildHomePortfolio(digest, [], {}, Date.parse("2026-12-22T13:00:00Z"), undefined, otherCase).active[0].label, "Try page finished");
 });
 
 test("two builds without a name of their own both stay in Ready to try", () => {
