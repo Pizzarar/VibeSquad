@@ -189,10 +189,28 @@ export function describeCancelFailure(opts: {
       tone: "warn",
     };
   }
+  if (opts.code === "JOB_MISMATCH") {
+    return {
+      title: "A newer build is now running",
+      nextStep: "A newer build is now running and was not cancelled. You are now viewing the newer build.",
+      missingItems: [],
+      details,
+      tone: "warn",
+    };
+  }
   if (opts.code === "NO_ACTIVE_DEPLOY") {
     return {
       title: "Build was not cancelled here",
       nextStep: "This server is not running that build right now. Check the status before starting another one.",
+      missingItems: [],
+      details,
+      tone: "warn",
+    };
+  }
+  if (opts.code === "BAD_JOB_ID") {
+    return {
+      title: "Could not confirm which build to cancel",
+      nextStep: "Refresh the phone pane and try cancelling again.",
       missingItems: [],
       details,
       tone: "warn",
@@ -716,6 +734,50 @@ export function shouldPollDeploy(opts: {
   if (!opts.job) return false;
   if (opts.job.deviceId !== opts.selectedDeviceId) return false;
   return isActiveDeployPhase(opts.job.phase);
+}
+
+/** Timestamp (ms) representing a job's recency for ordering comparisons. */
+function deployJobTimestampMs(job: DeployJob | null | undefined): number {
+  if (!job) return Number.NaN;
+  const raw = job.finishedAt || job.updatedAt || job.startedAt || "";
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+
+/** True when `candidate` is strictly older than `reference` by timestamp. */
+export function isDeployJobOlderThan(
+  candidate: DeployJob,
+  reference: DeployJob | null | undefined,
+): boolean {
+  if (!reference) return false;
+  const candMs = deployJobTimestampMs(candidate);
+  const refMs = deployJobTimestampMs(reference);
+  if (Number.isFinite(candMs) && Number.isFinite(refMs)) {
+    return candMs < refMs;
+  }
+  return false;
+}
+
+/** Decides whether a terminal job returned after a peer lock clears should be shown (never surfaces an older result over a newer one). */
+export function shouldAdoptPeerFinishedJob(opts: {
+  candidate: DeployJob;
+  current: DeployJob | null;
+  prePeerJob?: DeployJob | null;
+}): boolean {
+  const { candidate, current, prePeerJob = null } = opts;
+  if (isActiveDeployPhase(candidate.phase)) return true;
+  if (current && current.jobId !== candidate.jobId && isDeployJobOlderThan(candidate, current)) {
+    return false;
+  }
+  if (prePeerJob) {
+    if (candidate.jobId === prePeerJob.jobId && !isActiveDeployPhase(prePeerJob.phase)) {
+      return false;
+    }
+    if (isDeployJobOlderThan(candidate, prePeerJob)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Pure decision: is a network response still fresh for the currently selected device? */

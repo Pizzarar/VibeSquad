@@ -25,6 +25,7 @@ import { basename, delimiter, dirname, join, relative, resolve, sep } from "node
 import { pidAlive as defaultPidAlive, readLock, tryCreateLock } from "../runner/lock.mjs";
 import { ANDROID_TARGETS, resolveAndroidEnv } from "./build-android.mjs";
 import { isLockStale, processStart as defaultProcessStart, reapStaleLock, withFileLock } from "./file-lock.mjs";
+import { DEVICE_KEY_RE } from "./device-host.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { assertManagedScratchPath, createLocalScratch, removeLocalScratch, resolveManagedScratchRoot } from "./managed-scratch.mjs";
 import { previewSlug, readJson, safeNameOf } from "./preview-read.mjs";
@@ -44,6 +45,8 @@ export const DEFAULT_CANCEL_WAIT_MS = 1500;
 export const DEFAULT_SHUTDOWN_WAIT_MS = 2000;
 export const DEFAULT_ERROR_TAIL_BYTES = 4096;
 export const DEFAULT_ERROR_TAIL_LINES = 40;
+export const JOB_ID_RE = /^dep_[A-Za-z0-9_-]{4,64}$/;
+export { DEVICE_KEY_RE };
 const MAX_CAPTURE_BYTES = 64 * 1024;
 const SHA_RE = /^[0-9a-f]{40}$/i;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
@@ -107,6 +110,7 @@ export function sanitizeErrorTail(text, {
     .replace(/\b(x-vibesquad-token|x-vs-[a-z-]+|authorization)\s*[:=]\s*\S+/gi, "$1: <redacted>")
     .replace(/\b((?:VS_KS_PASS|VS_DEBUG_KS_PASS|VIBESQUAD_[A-Z0-9_]+|VS_[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASS)[A-Z0-9_]*|ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GH_TOKEN|GITHUB_TOKEN|NPM_TOKEN|AWS_SECRET_ACCESS_KEY|PASSWORD|PASS|SECRET|TOKEN|API_KEY))\s*=\s*\S+/gi, "$1=<redacted>")
     .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{20,})\b/g, "<redacted>")
+    .replace(/\bdk_[0-9a-f]{64}\b/gi, "<device-key>")
     .replace(/emulator-\d+/g, "emulator-<redacted>")
     .replace(/\b\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}\b/g, "<addr>");
 
@@ -386,11 +390,26 @@ function writeTextAtomic(file, text) {
   }
 }
 
-function publicView(rec, { otherServer = false, busy = false } = {}) {
+function compareRecRecency(a, b) {
+  const keyOf = (r) => {
+    const primary = String(r?.finishedAt ?? r?.updatedAt ?? r?.startedAt ?? "");
+    const updated = String(r?.updatedAt ?? "");
+    const started = String(r?.startedAt ?? "");
+    return [primary, updated, started];
+  };
+  const ka = keyOf(a);
+  const kb = keyOf(b);
+  for (let i = 0; i < 3; i++) {
+    if (ka[i] !== kb[i]) return ka[i] > kb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+function publicView(rec, { otherServer = false, busy = false, deviceId = null } = {}) {
   if (!rec) return null;
   const view = {
     jobId: rec.jobId,
-    deviceId: rec.deviceId,
+    deviceId: deviceId ?? rec.deviceId,
     project: rec.project,
     ref: rec.ref,
     slug: rec.slug,
@@ -431,6 +450,7 @@ export function createDeviceDeployManager({
   checkToolchain = checkAndroidToolchain,
   builder = null, // optional test seam: async ({ cwd, outDir, target, ref, sha, env, signal, onSpawn }) => apkPath
   onBeforePruneUnlink = null, // optional test seam for L1 cache prune/pin race
+  onAcquireCacheLock = null, // optional test seam for L1 cache acquire handshake
   fakeStepDelayMs = 25,
   now = Date.now,
   pidAlive = defaultPidAlive,
@@ -445,10 +465,64 @@ export function createDeviceDeployManager({
   const deviceLockStaleOpts = { staleMs: resolvedDeviceLockStaleMs, alive: pidAlive, checkProcessStart: true, getProcessStart, keepProvenLive: true };
 
   const activeByDevice = new Map(); // deviceId -> live job control (also reserved synchronously before listDevices, and kept while an unabortable install settles)
-  const latestByDevice = new Map(); // deviceId -> latest persisted rec
+  const activeByDeviceKey = new Map(); // deviceKey -> live job control
+  const latestByDeviceKey = new Map(); // deviceKey -> latest persisted rec
+  const deviceKeyById = new Map(); // deviceId -> stable opaque deviceKey (never logged or returned)
   const byJobId = new Map(); // jobId -> rec
   const hostQueues = new Map(); // hostKey -> tail Promise (one build at a time per host in-process)
   const inUseApks = new Map(); // apk basename -> count (in-process pin defense in depth)
+
+  const isValidDeviceKey = (key) => typeof key === "string" && DEVICE_KEY_RE.test(key);
+  const isRecOwnedByThisProcess = (rec) => Boolean(
+    rec
+    && rec.serverPid === process.pid
+    && (!rec.serverProcessStart || rec.serverProcessStart === ownProcessStart),
+  );
+  const isRecActiveOtherLive = (rec) => {
+    if (!rec || TERMINAL_PHASES.has(rec.phase)) return false;
+    if (isRecOwnedByThisProcess(rec)) return false;
+    return !isOwnerProvablyDead(rec.serverPid, rec.serverProcessStart, procCheckOpts);
+  };
+
+  function tryComputeDeviceKey(host, deviceId) {
+    if (!host || typeof host.deviceKey !== "function") return null;
+    try {
+      const key = host.deviceKey(deviceId, { home });
+      if (!isValidDeviceKey(key)) return null;
+      deviceKeyById.set(deviceId, key);
+      return key;
+    } catch {
+      return null;
+    }
+  }
+
+  function requireDeviceKey(host, deviceId) {
+    const key = tryComputeDeviceKey(host, deviceId);
+    if (!key) {
+      throw new DeployError("DEVICE_KEY_UNAVAILABLE", "cannot compute a stable device key for deploy locking", { status: 503 });
+    }
+    return key;
+  }
+
+  function rememberDeviceKey(deviceId, host) {
+    return Boolean(tryComputeDeviceKey(host, deviceId));
+  }
+
+  function resolveDeviceKey(deviceId, host = null) {
+    if (host) {
+      const k = tryComputeDeviceKey(host, deviceId);
+      if (k) return k;
+    }
+    return deviceKeyById.get(deviceId) ?? null;
+  }
+
+  function recordLatestForKey(rec) {
+    if (!rec || !isValidDeviceKey(rec.deviceKey)) return;
+    const prev = latestByDeviceKey.get(rec.deviceKey);
+    if (!prev || compareRecRecency(rec, prev) >= 0) {
+      latestByDeviceKey.set(rec.deviceKey, { ...rec });
+    }
+  }
 
   function pruneRetainedJobs() {
     const dir = deployStateDir(projectName, home);
@@ -466,8 +540,8 @@ export function createDeviceDeployManager({
     const keep = Math.max(0, maxRetainedJobs);
     for (const old of finished.slice(keep)) {
       try { rmSync(old.full, { force: true }); } catch {}
-      const latestForDev = [...latestByDevice.values()].some((r) => r.jobId === old.jobId);
-      if (!latestForDev) byJobId.delete(old.jobId);
+      const latestForKey = [...latestByDeviceKey.values()].some((r) => r.jobId === old.jobId);
+      if (!latestForKey) byJobId.delete(old.jobId);
     }
   }
 
@@ -475,7 +549,7 @@ export function createDeviceDeployManager({
     rec.updatedAt = nowIso();
     const file = deployStateFile(projectName, rec.jobId, home);
     writeJsonAtomic(file, rec);
-    latestByDevice.set(rec.deviceId, { ...rec });
+    recordLatestForKey(rec);
     byJobId.set(rec.jobId, { ...rec });
     if (TERMINAL_PHASES.has(rec.phase)) pruneRetainedJobs();
   }
@@ -522,10 +596,7 @@ export function createDeviceDeployManager({
         recovered++;
       }
       byJobId.set(rec.jobId, { ...rec });
-      const prev = latestByDevice.get(rec.deviceId);
-      if (!prev || String(rec.updatedAt ?? "") >= String(prev.updatedAt ?? "")) {
-        latestByDevice.set(rec.deviceId, { ...rec });
-      }
+      recordLatestForKey(rec);
     }
     const lockFiles = readdirSync(dir).filter((f) => f.startsWith("device-") && f.endsWith(".lock"));
     for (const f of lockFiles) {
@@ -543,22 +614,20 @@ export function createDeviceDeployManager({
 
   reconcileOnStart();
 
-  function deviceSlotLockFile(deviceId) {
-    let safeId;
-    try {
-      safeId = safeNameOf(deviceId, "deviceId");
-    } catch {
-      throw new DeployError("UNKNOWN_DEVICE", "no such device online", { status: 404 });
+  function deviceSlotLockFile(deviceKey) {
+    if (!isValidDeviceKey(deviceKey)) {
+      throw new DeployError("DEVICE_KEY_UNAVAILABLE", "cannot compute a stable device key for deploy locking", { status: 503 });
     }
-    return join(deployStateDir(projectName, home), `device-${safeId}.lock`);
+    return join(deployStateDir(projectName, home), `device-${deviceKey}.lock`);
   }
 
-  function readBusyJobFromLock(info, expectedDeviceId = null) {
+  function readBusyJobFromLock(info, expectedDeviceKey) {
     if (!info || typeof info.jobId !== "string" || !info.jobId) return null;
+    if (!isValidDeviceKey(expectedDeviceKey)) return null;
+    if (info.deviceKey !== expectedDeviceKey) return null;
     try {
       const rec = readJson(deployStateFile(projectName, info.jobId, home));
-      if (!rec || !rec.deviceId) return null;
-      if (expectedDeviceId && rec.deviceId !== expectedDeviceId) return null;
+      if (!rec || !isValidDeviceKey(rec.deviceKey) || rec.deviceKey !== expectedDeviceKey) return null;
       return rec;
     } catch {
       return null;
@@ -566,13 +635,14 @@ export function createDeviceDeployManager({
   }
 
   /**
-   * Returns live lock info when another VS server process currently holds deviceId's occupancy lock, else null.
-   * Re-reads the peer's persisted job record from disk (validated against deviceId) so GET/cancel stay truthful.
+   * Returns live lock info when another VS server process currently holds deviceKey's occupancy lock, else null.
+   * Re-reads the peer's persisted job record from disk (validated strictly against deviceKey) so GET/cancel stay truthful.
    */
-  function getPeerLockState(deviceId) {
+  function getPeerLockState(deviceKey) {
+    if (!isValidDeviceKey(deviceKey)) return null;
     let lockFile;
     try {
-      lockFile = deviceSlotLockFile(deviceId);
+      lockFile = deviceSlotLockFile(deviceKey);
     } catch {
       return null;
     }
@@ -584,22 +654,22 @@ export function createDeviceDeployManager({
     if (info?.pid === process.pid && (!info.processStart || info.processStart === ownProcessStart)) {
       return null;
     }
-    const rec = readBusyJobFromLock(info, deviceId);
+    const rec = readBusyJobFromLock(info, deviceKey);
     return { info, rec };
   }
 
   /**
-   * Atomically acquire the cross-process per-device occupancy lock (O_EXCL via tryCreateLock).
+   * Atomically acquire the cross-process per-device occupancy lock (O_EXCL via tryCreateLock) keyed on stable deviceKey.
    * No check-then-act gap: creates first, only inspects/reaps on contention.
    * Proven live owners (live PID with matching processStart) never expire by age;
    * provably dead owners (dead PID or mismatched processStart) are reaped immediately;
    * unsure owners (live PID with missing or unreadable processStart) expire after resolvedDeviceLockStaleMs.
    */
-  function acquireDeviceSlotLock(deviceId, jobId) {
-    const lockFile = deviceSlotLockFile(deviceId);
+  function acquireDeviceSlotLock(deviceKey, jobId, deviceId) {
+    const lockFile = deviceSlotLockFile(deviceKey);
     mkdirSync(dirname(lockFile), { recursive: true });
     const token = randomBytes(8).toString("hex");
-    const body = { token, processStart: ownProcessStart, jobId, deviceId };
+    const body = { token, processStart: ownProcessStart, jobId, deviceKey };
 
     for (let attempt = 0; attempt < 4; attempt++) {
       let created = false;
@@ -626,7 +696,7 @@ export function createDeviceDeployManager({
       if (isLockStale(info, mtime, deviceLockStaleOpts)) {
         if (reapStaleLock(lockFile, info, mtime, deviceLockStaleOpts)) continue;
       }
-      const running = readBusyJobFromLock(info, deviceId);
+      const running = readBusyJobFromLock(info, deviceKey);
       const isPeer = !(info?.pid === process.pid && (!info.processStart || info.processStart === ownProcessStart));
       const msg = running?.code === "CANCELLED_INSTALL_IN_FLIGHT"
         ? "a previous install for this device is still in progress"
@@ -636,16 +706,16 @@ export function createDeviceDeployManager({
       throw new DeployError("DEPLOY_BUSY", msg, {
         status: 409,
         otherServer: isPeer,
-        job: running ? publicView(running, isPeer ? { otherServer: true, busy: true } : { busy: true }) : null,
+        job: running ? publicView(running, isPeer ? { otherServer: true, busy: true, deviceId } : { busy: true, deviceId }) : null,
       });
     }
     const info = readLock(lockFile);
-    const running = readBusyJobFromLock(info, deviceId);
+    const running = readBusyJobFromLock(info, deviceKey);
     const isPeer = !(info?.pid === process.pid && (!info.processStart || info.processStart === ownProcessStart));
     throw new DeployError("DEPLOY_BUSY", isPeer ? "another VibeSquad server is already deploying to this device" : "a deploy is already running for this device", {
       status: 409,
       otherServer: isPeer,
-      job: running ? publicView(running, isPeer ? { otherServer: true, busy: true } : { busy: true }) : null,
+      job: running ? publicView(running, isPeer ? { otherServer: true, busy: true, deviceId } : { busy: true, deviceId }) : null,
     });
   }
 
@@ -699,6 +769,7 @@ export function createDeviceDeployManager({
   async function acquireCachedApk(sha, target) {
     const p = cacheFileFor(sha, target);
     if (!p || !existsSync(apkCacheDir(projectName, home))) return null;
+    if (onAcquireCacheLock) await onAcquireCacheLock(p);
     return withApkCacheLock(() => {
       if (!existsSync(p)) return null;
       const releasePin = pinApk(p);
@@ -964,11 +1035,12 @@ export function createDeviceDeployManager({
       });
     }
 
-    // Reserve per-device slot synchronously (both in-process and cross-process) BEFORE any await (H1, M1).
+    // Reserve per-device slot synchronously (both in-process and cross-process when key is already known) BEFORE any await (H1, M1).
     const jobId = `dep_${randomBytes(8).toString("base64url")}`;
-    const releaseDeviceLock = acquireDeviceSlotLock(deviceId, jobId);
     const ac = new AbortController();
     const live = {
+      jobId,
+      deviceKey: null,
       reserving: true,
       rec: null,
       abortController: ac,
@@ -977,7 +1049,7 @@ export function createDeviceDeployManager({
       terminal: false,
       installStillRunning: false,
       scratchPath: null,
-      releaseDeviceLock,
+      releaseDeviceLock: null,
       done: null,
     };
     activeByDevice.set(deviceId, live);
@@ -988,7 +1060,37 @@ export function createDeviceDeployManager({
     let resolvedTarget;
     let sha;
     let slug;
+    let deviceKey = null;
+    let releaseDeviceLock = null;
+    const reserveByKey = (key) => {
+      const existingByKey = activeByDeviceKey.get(key);
+      if (existingByKey && existingByKey !== live) {
+        const msg = existingByKey.installStillRunning
+          ? "a previous install for this device is still in progress"
+          : "a deploy is already running for this device";
+        throw new DeployError("DEPLOY_BUSY", msg, {
+          status: 409,
+          job: existingByKey.rec ? publicView(existingByKey.rec, { busy: true, deviceId }) : null,
+        });
+      }
+      activeByDeviceKey.set(key, live);
+      live.deviceKey = key;
+      try {
+        releaseDeviceLock = acquireDeviceSlotLock(key, jobId, deviceId);
+        live.releaseDeviceLock = releaseDeviceLock;
+      } catch (e) {
+        if (activeByDeviceKey.get(key) === live) activeByDeviceKey.delete(key);
+        live.deviceKey = null;
+        throw e;
+      }
+    };
     try {
+      const knownKey = tryComputeDeviceKey(host, deviceId);
+      if (knownKey) {
+        deviceKey = knownKey;
+        reserveByKey(deviceKey);
+      }
+
       let devices;
       try {
         devices = await host.listDevices();
@@ -1005,6 +1107,11 @@ export function createDeviceDeployManager({
       const dev = devices.find((d) => d.id === deviceId && d.state === "device");
       if (!dev) {
         throw new DeployError("UNKNOWN_DEVICE", "no such device online", { status: 404 });
+      }
+
+      if (!deviceKey) {
+        deviceKey = requireDeviceKey(host, deviceId);
+        reserveByKey(deviceKey);
       }
 
       resolvedTarget = target ?? (dev.kind === "emulator" ? "x86_64" : "aarch64");
@@ -1024,6 +1131,7 @@ export function createDeviceDeployManager({
       rec = {
         jobId,
         deviceId,
+        deviceKey,
         project: projectName,
         ref,
         slug,
@@ -1047,8 +1155,9 @@ export function createDeviceDeployManager({
       live.reserving = false;
       saveRec(rec);
     } catch (e) {
+      if (deviceKey && activeByDeviceKey.get(deviceKey) === live) activeByDeviceKey.delete(deviceKey);
       if (activeByDevice.get(deviceId) === live) activeByDevice.delete(deviceId);
-      try { releaseDeviceLock(); } catch {}
+      try { releaseDeviceLock?.(); } catch {}
       throw e;
     }
 
@@ -1256,66 +1365,111 @@ export function createDeviceDeployManager({
           saveRec(rec);
         }
         live.installStillRunning = false;
+        if (deviceKey && activeByDeviceKey.get(deviceKey) === live) activeByDeviceKey.delete(deviceKey);
         if (activeByDevice.get(deviceId) === live) activeByDevice.delete(deviceId);
-        try { releaseDeviceLock(); } catch {}
+        try { releaseDeviceLock?.(); } catch {}
       }
     })();
 
-    return publicView(rec);
+    return publicView(rec, { deviceId });
   }
 
-  function getDeployStatus(deviceId) {
+  function findLatestRecordForKey(deviceKey) {
+    if (!isValidDeviceKey(deviceKey)) return null;
+    let best = latestByDeviceKey.get(deviceKey) ?? null;
+    const dir = deployStateDir(projectName, home);
+    if (existsSync(dir)) {
+      for (const f of readdirSync(dir)) {
+        if (!f.endsWith(".json")) continue;
+        const rec = readJson(join(dir, f));
+        if (!rec || typeof rec.jobId !== "string" || !isValidDeviceKey(rec.deviceKey) || rec.deviceKey !== deviceKey) {
+          continue;
+        }
+        if (!best || compareRecRecency(rec, best) >= 0) {
+          best = rec;
+        }
+      }
+    }
+    if (best) recordLatestForKey(best);
+    return best;
+  }
+
+  function getDeployStatus(deviceId, { host = null } = {}) {
     const live = activeByDevice.get(deviceId);
     if (live) {
       return {
-        job: live.rec ? publicView(live.rec, { busy: true }) : null,
+        job: live.rec ? publicView(live.rec, { busy: true, deviceId }) : null,
         busy: true,
         otherServer: false,
       };
     }
-    const peer = getPeerLockState(deviceId);
+    const deviceKey = resolveDeviceKey(deviceId, host);
+    if (!deviceKey) {
+      return { job: null, busy: false, otherServer: false };
+    }
+    const liveByKey = activeByDeviceKey.get(deviceKey);
+    if (liveByKey) {
+      return {
+        job: liveByKey.rec ? publicView(liveByKey.rec, { busy: true, deviceId }) : null,
+        busy: true,
+        otherServer: false,
+      };
+    }
+    const peer = getPeerLockState(deviceKey);
     if (peer) {
       return {
-        job: peer.rec ? publicView(peer.rec, { otherServer: true, busy: true }) : null,
+        job: peer.rec ? publicView(peer.rec, { otherServer: true, busy: true, deviceId }) : null,
         busy: true,
         otherServer: true,
       };
     }
-    const latest = latestByDevice.get(deviceId);
+    const latest = findLatestRecordForKey(deviceKey);
+    if (!latest) {
+      return { job: null, busy: false, otherServer: false };
+    }
+    const otherLive = isRecActiveOtherLive(latest);
     return {
-      job: latest ? publicView(latest) : null,
-      busy: false,
-      otherServer: false,
+      job: publicView(latest, otherLive ? { otherServer: true, busy: true, deviceId } : { deviceId }),
+      busy: otherLive,
+      otherServer: otherLive,
     };
   }
 
-  function getDeploy(deviceId) {
-    return getDeployStatus(deviceId).job;
+  function getDeploy(deviceId, opts = {}) {
+    return getDeployStatus(deviceId, opts).job;
   }
 
-  function getDeployById(deviceId, jobId) {
+  function getDeployById(deviceId, jobId, { host = null } = {}) {
     const live = activeByDevice.get(deviceId);
     if (live?.rec?.jobId === jobId) {
-      return publicView(live.rec, live.installStillRunning ? { busy: true } : undefined);
+      return publicView(live.rec, live.installStillRunning ? { busy: true, deviceId } : { deviceId });
     }
-    const peer = getPeerLockState(deviceId);
+    const deviceKey = resolveDeviceKey(deviceId, host);
+    if (!deviceKey) return null;
+    const liveByKey = activeByDeviceKey.get(deviceKey);
+    if (liveByKey?.rec?.jobId === jobId) {
+      return publicView(liveByKey.rec, liveByKey.installStillRunning ? { busy: true, deviceId } : { deviceId });
+    }
+    const peer = getPeerLockState(deviceKey);
     if (peer?.info?.jobId === jobId) {
-      return peer.rec ? publicView(peer.rec, { otherServer: true, busy: true }) : null;
+      return peer.rec ? publicView(peer.rec, { otherServer: true, busy: true, deviceId }) : null;
     }
     const cached = byJobId.get(jobId);
-    if (cached && cached.deviceId === deviceId && TERMINAL_PHASES.has(cached.phase)) {
-      return publicView(cached);
+    if (cached && isValidDeviceKey(cached.deviceKey) && cached.deviceKey === deviceKey && TERMINAL_PHASES.has(cached.phase)) {
+      return publicView(cached, { deviceId });
     }
     try {
       const diskRec = readJson(deployStateFile(projectName, jobId, home));
-      if (diskRec && diskRec.jobId === jobId && diskRec.deviceId === deviceId) {
-        return publicView(diskRec);
+      if (diskRec && diskRec.jobId === jobId && isValidDeviceKey(diskRec.deviceKey) && diskRec.deviceKey === deviceKey) {
+        const otherLive = isRecActiveOtherLive(diskRec);
+        return publicView(diskRec, otherLive ? { otherServer: true, busy: true, deviceId } : { deviceId });
       }
     } catch {
       // Invalid jobId or missing record file.
     }
-    if (cached && cached.deviceId === deviceId) {
-      return publicView(cached);
+    if (cached && isValidDeviceKey(cached.deviceKey) && cached.deviceKey === deviceKey) {
+      const otherLive = isRecActiveOtherLive(cached);
+      return publicView(cached, otherLive ? { otherServer: true, busy: true, deviceId } : { deviceId });
     }
     return null;
   }
@@ -1344,6 +1498,11 @@ export function createDeviceDeployManager({
       const [ref, _sha, updatedAt, ...subjectParts] = line.split("\t");
       const trimmedRef = ref?.trim();
       if (!trimmedRef || seen.has(trimmedRef)) continue;
+      try {
+        checkRef(trimmedRef);
+      } catch {
+        continue;
+      }
       seen.add(trimmedRef);
       const rawSubject = subjectParts.join(" ").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 120);
       const entry = {
@@ -1361,10 +1520,20 @@ export function createDeviceDeployManager({
     return { app: DEPLOY_APP_NAME, repo: repoLabel, options };
   }
 
-  async function cancelDeploy(deviceId) {
+  async function cancelDeploy(deviceId, expectedJobId, { host = null } = {}) {
+    if (typeof expectedJobId !== "string" || !JOB_ID_RE.test(expectedJobId)) {
+      throw new DeployError("BAD_JOB_ID", "cancel requires a valid jobId", { status: 400 });
+    }
     const live = activeByDevice.get(deviceId);
     if (!live || live.reserving || live.terminal) {
-      const peer = getPeerLockState(deviceId);
+      if (live?.reserving && live.jobId !== expectedJobId) {
+        throw new DeployError("JOB_MISMATCH", "a newer deploy is starting for this device and was not cancelled", {
+          status: 409,
+          job: null,
+        });
+      }
+      const deviceKey = resolveDeviceKey(deviceId, host);
+      const peer = getPeerLockState(deviceKey);
       if (peer) {
         throw new DeployError(
           "DEPLOY_BUSY",
@@ -1372,13 +1541,20 @@ export function createDeviceDeployManager({
           {
             status: 409,
             otherServer: true,
-            job: peer.rec ? publicView(peer.rec, { otherServer: true, busy: true }) : null,
+            job: peer.rec ? publicView(peer.rec, { otherServer: true, busy: true, deviceId }) : null,
           },
         );
       }
       throw new DeployError("NO_ACTIVE_DEPLOY", "no deploy in progress for this device", {
         status: 409,
-        job: getDeploy(deviceId),
+        job: getDeploy(deviceId, { host }),
+      });
+    }
+    // Synchronous check-and-set: no await between verifying expectedJobId and setting cancelRequested.
+    if (live.rec?.jobId !== expectedJobId) {
+      throw new DeployError("JOB_MISMATCH", "a newer build is now running for this device and was not cancelled", {
+        status: 409,
+        job: live.rec ? publicView(live.rec, { busy: true, deviceId }) : null,
       });
     }
     live.cancelRequested = true;
@@ -1405,7 +1581,7 @@ export function createDeviceDeployManager({
       live.rec.buildProcessStart = null;
       saveRec(live.rec);
     }
-    return publicView(live.rec);
+    return publicView(live.rec, { deviceId });
   }
 
   async function closeAll() {
@@ -1458,6 +1634,8 @@ export function createDeviceDeployManager({
     getDeployById,
     listRefs,
     cancelDeploy,
+    rememberDeviceKey,
+    readBusyJobFromLock,
     reconcileOnStart,
     closeAll,
     listCachedApks,

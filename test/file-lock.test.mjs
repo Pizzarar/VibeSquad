@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isLockStale, reapStaleLock, updateJsonFileSync, withFileLockSync } from "../server/file-lock.mjs";
+import { isLockStale, reapStaleLock, updateJsonFileSync, withFileLock, withFileLockSync } from "../server/file-lock.mjs";
 import { budget } from "./helpers/load-budget.mjs";
 
 const modUrl = pathToFileURL(fileURLToPath(new URL("../server/file-lock.mjs", import.meta.url))).href;
@@ -176,4 +176,54 @@ test("keepProvenLive (opt-in): never expires a proven live owner by age, reaps d
   const unreadableOpts = { ...keepOpts, getProcessStart: () => undefined };
   assert.equal(isLockStale(unsureUnreadable, Date.now(), unreadableOpts), false);
   assert.equal(isLockStale({ ...unsureUnreadable, startedAt: oldStartedAt }, mtime, unreadableOpts), true);
+});
+
+test("withFileLock with keepProvenLive: live owner held past staleMs is not reaped", async (t) => {
+  const dir = tmp(t);
+  const f = path.join(dir, "kept");
+  const lockFile = `${f}.lock`;
+  const readyFile = path.join(dir, "ready");
+  const releaseFile = path.join(dir, "release");
+  const resultFile = path.join(dir, "result.json");
+  const childCode = `
+    import { existsSync, writeFileSync } from "node:fs";
+    import { withFileLock } from ${JSON.stringify(modUrl)};
+    await withFileLock(
+      ${JSON.stringify(f)},
+      async (lock) => {
+        writeFileSync(${JSON.stringify(readyFile)}, String(process.pid));
+        while (!existsSync(${JSON.stringify(releaseFile)})) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({ stillOwned: lock.stillOwned() }));
+      },
+      { staleMs: 50, timeoutMs: 2000, checkProcessStart: true, keepProvenLive: true },
+    );
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", childCode], { stdio: "inherit" });
+  const exitP = new Promise((resolve, reject) => {
+    child.on("exit", (rc) => (rc === 0 ? resolve() : reject(new Error(`child exit ${rc}`))));
+    child.on("error", reject);
+  });
+  try {
+    const deadline = Date.now() + 5000;
+    while (!existsSync(readyFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(existsSync(readyFile), "child must acquire lock and write ready file");
+    const holderBody = readFileSync(lockFile, "utf8");
+    // Wait strictly past staleMs (50 ms) while the live child keeps holding the lock.
+    await new Promise((r) => setTimeout(r, 120));
+    await assert.rejects(
+      () => withFileLock(f, () => "stolen", { staleMs: 50, timeoutMs: 120, checkProcessStart: true, keepProvenLive: true }),
+      (e) => e?.code === "ELOCKTIMEOUT",
+    );
+    assert.equal(readFileSync(lockFile, "utf8"), holderBody, "live owner's lock must not be reaped past staleMs");
+    writeFileSync(releaseFile, "go");
+    await exitP;
+    assert.deepEqual(JSON.parse(readFileSync(resultFile, "utf8")), { stillOwned: true });
+    assert.equal(existsSync(lockFile), false, "child must release its lock on exit");
+  } finally {
+    try { child.kill("SIGKILL"); } catch {}
+  }
 });

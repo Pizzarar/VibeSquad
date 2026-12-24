@@ -5,6 +5,7 @@
 // It never runs adb, opens no socket and touches no file.
 import { EventEmitter } from "node:events";
 import { Duplex } from "node:stream";
+import { computeDeviceKey, loadOrCreateDeviceKeySalt } from "./device-host.mjs";
 import { encodeScrcpyHeader, encodeScrcpyPacket, CONTROL } from "./device-stream.mjs";
 
 // ---- minimal H.264 baseline writer: SPS, PPS and IDR slices made of I_PCM macroblocks ----------------------------
@@ -146,7 +147,7 @@ function waitReadable(sock, timeoutMs) {
  * start acquires after stop() survives; a stop pass retries `leaseRetryMs` times, then the lease ends `stuck`.
  */
 export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name = "VS Fake Phone", refuseConnects = 0, acceptDelayMs = 0, delays = {},
-  leaseRetryMs = [5, 10, 20], devices = [{ id: "dev_fakeemulator01", serial: "dev_fakeemulator01", state: "device", kind: "emulator" }] } = {}) {
+  leaseRetryMs = [5, 10, 20], home = undefined, targetKey = "fake", devices = [{ id: "dev_fakeemulator01", serial: "dev_fakeemulator01", state: "device", kind: "emulator" }] } = {}) {
   const controlLog = [];
   const installLog = [];
   const shellLog = [];
@@ -342,8 +343,14 @@ export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name
     signal?.addEventListener("abort", onAbort, { once: true });
   });
   const host = {
-    kind: "fake", targetKey: "fake", controlLog, installLog, shellLog, servers, forwards, leases, events, fail, deployFail, calls,
-    async listDevices() { return devices.map((d) => ({ ...d })); },
+    kind: "fake", targetKey, controlLog, installLog, shellLog, servers, forwards, leases, events, fail, deployFail, calls,
+    async listDevices() { return devices.map((d) => ({ ...d, serial: d.id })); },
+    deviceKey(id, { home: callHome } = {}) {
+      const dev = devices.find((d) => d.id === id);
+      if (!dev) throw new FakeHostError("UNKNOWN_DEVICE", "unknown device id");
+      const salt = loadOrCreateDeviceKeySalt(callHome ?? home);
+      return computeDeviceKey(salt, host.targetKey, dev.serial);
+    },
     async install(id, apkPath, { signal = null } = {}) {
       known(id);
       if (typeof apkPath !== "string" || !/\.apk$/i.test(apkPath)) throw new FakeHostError("BAD_ARGS", "install needs a .apk path");

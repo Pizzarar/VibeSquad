@@ -15,8 +15,9 @@
 //   GET  /__vibesquad/device/<id>/deploy       -> 200 {job: DeployJob | null} (latest deploy for <id>; optional ?jobId=<id>
 //                                              returns 404 NOT_FOUND when absent).
 //   GET  /__vibesquad/device/<id>/deploy/<jid> -> 200 {job: DeployJob} (or 404 NOT_FOUND).
-//   POST /__vibesquad/device/<id>/deploy/cancel -> 200 {job} (cancels active deploy, kills build process group, cleans scratch;
-//                                              409 NO_ACTIVE_DEPLOY {job} when no deploy is active).
+//   POST /__vibesquad/device/<id>/deploy/cancel {jobId} -> 200 {job} (cancels active deploy matching jobId, kills build process group, cleans scratch;
+//                                              400 BAD_JOB_ID if jobId missing/invalid, 409 JOB_MISMATCH {job} if another job is live,
+//                                              409 DEPLOY_BUSY {job, otherServer} if owned by another server, 409 NO_ACTIVE_DEPLOY {job} when idle).
 //   DeployJob: {jobId, deviceId, project, ref, slug, sha, target, phase, reusedApk, startedAt, updatedAt, finishedAt, code, error}
 //   Phases: queued | preparing | building | installing | launching | done | failed | cancelled.
 //
@@ -57,7 +58,7 @@ import {
 import { isRelayRequest as realIsRelayRequest } from "./relay-tunnel.mjs";
 import { createDeviceHost } from "./device-host.mjs";
 import { createFakeDeviceHost } from "./device-fake.mjs";
-import { DeployError, createDeviceDeployManager } from "./device-deploy.mjs";
+import { DeployError, JOB_ID_RE, createDeviceDeployManager } from "./device-deploy.mjs";
 import { DeviceStream, KEY_ACTION, MAX_TEXT_BYTES, MOTION, encodeKey, encodeResetVideo, encodeTouch, inputCost, retargetTouch, translateInput } from "./device-stream.mjs";
 import { acceptUpgrade, handshakeKey, rejectUpgrade } from "./device-ws.mjs";
 
@@ -67,7 +68,6 @@ export const TOKEN_PROTOCOL_PREFIX = "vs-token.";
 export const VIDEO_KIND = 1;
 export const FLAG_KEYFRAME = 0x01;
 const ID_RE = /^dev_[A-Za-z0-9_-]{4,64}$/;
-const JOB_ID_RE = /^dep_[A-Za-z0-9_-]{4,64}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{32}$/;
 const MAX_DEPLOY_BODY_BYTES = 4096;
 const DEFAULT_BODY_TIMEOUT_MS = 10_000;
@@ -222,21 +222,33 @@ export function createDeviceRoutes({
   // (or touches a device host) that the pane never used.
   const usedHosts = new Set();
   const host = () => { const h = getHost(); usedHosts.add(h); return h; };
+  // Never calls getHost(): GET status lookups must not start or boot a device host.
+  const peekHostFor = (id) => {
+    for (const h of usedHosts) {
+      if (typeof h?.deviceKey !== "function") continue;
+      try {
+        if (h.deviceKey(id)) return h;
+      } catch { /* unknown on this host */ }
+    }
+    return null;
+  };
   const leaseStateOf = (id) => { try { return host().leaseState?.(id) ?? "none"; } catch { return "none"; } };
   const stuckError = (id) => `device ${id} cleanup is not confirmed (TEARDOWN_FAILED): its adb forward or scrcpy server may remain; POST ${DEVICE_PREFIX}${id}/reset retries`;
 
   async function listDevices(res) {
     let h, list;
     try { h = host(); list = await h.listDevices(); } catch (e) { return sendJson(res, 503, { error: "device host unavailable", code: e?.code ?? "HOST_ERROR" }); }
+    for (const d of list) deploy.rememberDeviceKey?.(d.id, h);
     sendJson(res, 200, { devices: list.map((d) => ({ id: d.id, kind: d.kind, state: d.state })), fake: h.kind === "fake" });
   }
 
   async function mintSession(res, id, principal) {
     // A stuck lease locks only its own device (checked before the list: the host is not asked for anything else).
     if (leaseStateOf(id) === "stuck") return sendJson(res, 503, { error: stuckError(id), code: "TEARDOWN_FAILED" });
-    let list;
-    try { list = await host().listDevices(); } catch (e) { return sendJson(res, 503, { error: "device host unavailable", code: e?.code ?? "HOST_ERROR" }); }
+    let h, list;
+    try { h = host(); list = await h.listDevices(); } catch (e) { return sendJson(res, 503, { error: "device host unavailable", code: e?.code ?? "HOST_ERROR" }); }
     if (!list.some((d) => d.id === id && d.state === "device")) return sendJson(res, 404, { error: "no such device online" });
+    deploy.rememberDeviceKey?.(id, h);
     sweepTokens();
     if (tokens.size >= maxPendingTokens) return sendJson(res, 429, { error: "too many pending stream sessions" });
     const token = randomBytes(24).toString("base64url");
@@ -292,9 +304,20 @@ export function createDeviceRoutes({
     }
   }
 
-  async function cancelDeviceDeploy(res, id) {
+  async function cancelDeviceDeploy(req, res, id) {
+    let body;
     try {
-      const job = await deploy.cancelDeploy(id);
+      body = await readJsonBody(req, { maxBytes: MAX_DEPLOY_BODY_BYTES, timeoutMs: bodyTimeoutMs });
+    } catch (e) {
+      const closeSocket = e?.status === 413 || e?.status === 408;
+      return sendDeployError(res, e, { closeSocket, req });
+    }
+    const jobId = body?.jobId;
+    if (typeof jobId !== "string" || !JOB_ID_RE.test(jobId)) {
+      return sendDeployError(res, new DeployError("BAD_JOB_ID", "cancel requires a valid jobId", { status: 400 }));
+    }
+    try {
+      const job = await deploy.cancelDeploy(id, jobId, { host: peekHostFor(id) });
       return sendJson(res, 200, { job });
     } catch (e) {
       return sendDeployError(res, e);
@@ -341,30 +364,30 @@ export function createDeviceRoutes({
         if (req.method === "GET" || req.method === "HEAD") {
           const params = new URLSearchParams(query);
           const jobId = params.get("jobId");
+          const knownHost = peekHostFor(rest[0]);
           if (jobId) {
-            const job = deploy.getDeployById(rest[0], jobId);
+            const job = deploy.getDeployById(rest[0], jobId, { host: knownHost });
             return job ? sendJson(res, 200, { job }) : sendJson(res, 404, { error: "deploy job not found", code: "NOT_FOUND" });
           }
           if (typeof deploy.getDeployStatus === "function") {
-            const status = deploy.getDeployStatus(rest[0]);
+            const status = deploy.getDeployStatus(rest[0], { host: knownHost });
             const body = { job: status.job };
             if (status.busy) body.busy = true;
             if (status.otherServer) body.otherServer = true;
             return sendJson(res, 200, body);
           }
-          return sendJson(res, 200, { job: deploy.getDeploy(rest[0]) });
+          return sendJson(res, 200, { job: deploy.getDeploy(rest[0], { host: knownHost }) });
         }
         return sendJson(res, 405, { error: "method not allowed" });
       }
       if (rest.length === 3 && ID_RE.test(rest[0]) && rest[1] === "deploy" && rest[2] === "cancel") {
-        req.resume?.();
-        if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
-        return cancelDeviceDeploy(res, rest[0]);
+        if (req.method !== "POST") { req.resume?.(); return sendJson(res, 405, { error: "method not allowed" }); }
+        return cancelDeviceDeploy(req, res, rest[0]);
       }
       if (rest.length === 3 && ID_RE.test(rest[0]) && rest[1] === "deploy" && JOB_ID_RE.test(rest[2])) {
         req.resume?.();
         if (req.method !== "GET" && req.method !== "HEAD") return sendJson(res, 405, { error: "method not allowed" });
-        const job = deploy.getDeployById(rest[0], rest[2]);
+        const job = deploy.getDeployById(rest[0], rest[2], { host: peekHostFor(rest[0]) });
         return job ? sendJson(res, 200, { job }) : sendJson(res, 404, { error: "deploy job not found", code: "NOT_FOUND" });
       }
       req.resume?.();
