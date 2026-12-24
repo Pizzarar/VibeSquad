@@ -46,14 +46,14 @@ const options = viewport => ({
   ],
 });
 
-async function open(openPage, baseUrl, viewport = { width: 1440, height: 900 }) {
+async function open(openPage, baseUrl, viewport = { width: 1440, height: 900 }, { narrow = false } = {}) {
   const { page } = await openPage(options(viewport));
   const loads = [];
   page.on("request", request => { if (request.url().includes(`${OVERLORD}/timeline`)) loads.push(request.url()); });
   await page.goto(`${baseUrl}/?team=vibesquad`);
   await page.locator("#station-tab-timeline").click();
   const chat = page.locator("#shell-v2-overlord-chat");
-  await chat.getByText("Answer 20.").waitFor();
+  await chat.getByText("Answer 20.").waitFor({ state: narrow ? "attached" : "visible" });
   const go = async where => {
     await page.locator({ decide: '[data-testid="shell-v2-decide-open"]', home: '[data-testid="shell-v2-wordmark"]', project: "[data-rail-project]" }[where] ?? `#station-tab-${where}`).first().click();
     await page.waitForTimeout(250);
@@ -139,16 +139,81 @@ test("a prompt goes into the box with the cursor after it, and nothing is sent",
   });
 });
 
-test("one chat on a narrow screen: Home and a project keep the draft and fit", { skip }, async t => {
+for (const width of [1090, 700]) test(`narrow window (${width}px): the page or the chat fills it, and one button switches`, { skip }, async t => {
   await session(t, async ({ openPage, baseUrl }) => {
-    const { page } = await openPage(options({ width: 1000, height: 800 }));
-    await page.goto(`${baseUrl}/?team=vibesquad`);
+    const { page, chat, go } = await open(openPage, baseUrl, { width, height: 800 }, { narrow: true });
+    const flip = page.getByTestId("shell-v2-chat-switch");
     const box = page.locator("#shell-v2-overlord-chat textarea");
+    const list = chat.locator(".timeline");
+    const center = page.locator(".shell-v2-cockpit-center");
+    const pageOnly = async where => {
+      assert.equal(await flip.innerText(), "Open Overlord chat", where);
+      assert.equal(await box.isVisible(), false, where);
+      assert.ok((await page.locator(".mock-ramp:visible").first().boundingBox()).width > width - 120, where);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), where);
+    };
+    await pageOnly("start");
+    await flip.click();
+    assert.equal(await flip.innerText(), "Back to page");
+    assert.equal(await center.isVisible(), false);
+    const size = await chat.boundingBox();
+    assert.ok(size.height > 650 && size.width > width - 120, JSON.stringify(size));
     await box.fill("narrow draft");
-    await page.getByTestId("shell-v2-wordmark").click();
-    await page.waitForTimeout(300);
+    await list.evaluate(el => { el.scrollTop = 300; });
+    await page.waitForTimeout(100);
+    const place = await list.evaluate(el => el.scrollTop);
+    assert.ok(place > 200);
+
+    // Tools opens inside the chat, above the message box.
+    await chat.getByRole("button", { name: "Tools", exact: true }).click();
+    const tools = await page.getByTestId("chat-tools-panel").boundingBox();
+    assert.ok(tools.x >= size.x && tools.x + tools.width <= size.x + size.width && tools.y + tools.height <= (await box.boundingBox()).y, JSON.stringify(tools));
+    await page.keyboard.press("Escape");
+    await page.getByTestId("chat-tools-panel").waitFor({ state: "detached" });
+
+    await flip.click();
+    await pageOnly("switched back");
+    await flip.click();
+    assert.ok(Math.abs(await list.evaluate(el => el.scrollTop) - place) <= 1, "scroll place");
     assert.equal(await box.inputValue(), "narrow draft");
+
+    // Asking for a page shows the page, also the one already open.
+    for (const where of ["timeline", "try", "timeline"]) {
+      if (await flip.innerText() !== "Back to page") await flip.click();
+      await go(where);
+      await pageOnly(where);
+    }
+    await flip.click();
+    assert.equal(await box.inputValue(), "narrow draft");
+  });
+});
+
+test("narrow window: Home fits, keeps the draft, and typing in the chat survives the window getting narrow", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page, go } = await open(openPage, baseUrl);
+    const flip = page.getByTestId("shell-v2-chat-switch");
+    const box = page.locator("#shell-v2-overlord-chat textarea");
+    assert.equal(await flip.isVisible(), false);
+    await box.fill("narrow draft");
+    await page.setViewportSize({ width: 1000, height: 800 });
+    await page.waitForTimeout(100);
     assert.equal(await box.isVisible(), true);
+    await go("home");
+    assert.equal(await box.isVisible(), false);
+    await flip.click();
+    assert.equal(await box.inputValue(), "narrow draft");
+    const rect = await box.boundingBox(), bar = await flip.boundingBox();
+    assert.ok(rect.y + rect.height < bar.y && bar.y + bar.height <= 800);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  });
+});
+
+test("narrow window: a page that hands text to the chat brings the chat to the front with the cursor in it", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page, go } = await open(openPage, baseUrl, { width: 1000, height: 800 }, { narrow: true });
+    await go("try");
+    await page.getByRole("button", { name: "Ask Overlord" }).first().click();
+    await page.waitForFunction(() => document.activeElement?.matches("#shell-v2-overlord-chat textarea"));
+    assert.equal(await page.getByTestId("shell-v2-chat-switch").innerText(), "Back to page");
   });
 });

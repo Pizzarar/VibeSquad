@@ -680,7 +680,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview }: {
+export function BoringShellV2({ project, onNeedsProject, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -689,6 +689,8 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   onSettings: () => void;
   onSuccessor?: OpenSuccessor;
   onHome?: () => void;
+  /** Home, new look: opens the last used project. */
+  onNeedsProject?: () => void;
   onSearch?: () => void;
   onSearchChats?: () => void;
   onShortcuts?: () => void;
@@ -1043,7 +1045,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant={skinOn ? "cockpit" : undefined} /></div>}
     {skinOn
       ? <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} mockBar={mockBar} />
+          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} mockBar={mockBar} onNeedsProject={onNeedsProject} />
       : frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
           onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} />)}{right}{skinOn && <ShellV2PageChatSplitter />}{!skinOn && navigate}</>{oneChat}</>;
 }

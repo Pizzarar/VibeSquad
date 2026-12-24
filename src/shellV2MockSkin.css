@@ -546,6 +546,64 @@ html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"] > 
     grid-area: 1 / 2 / -1 / -1;
   }
 }
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-chat-switch { display: none; }
+/* Narrow: the page or the chat fills the window, with one switch at the bottom (idea-3629).
+   Both stay laid out in the same cell and only one is visible, so scroll place and draft survive the switch. */
+@media (max-width: 1090px) {
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]):has(> .shell-v2-right-stack) {
+    grid-template-rows: 0 50px minmax(0, 1fr) calc(48px + env(safe-area-inset-bottom));
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]) > .shell-v2-right-stack {
+    grid-area: 3 / 1 / 5 / -1;
+    padding: 0 6px env(safe-area-inset-bottom) 0;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid:is([data-build], :not([data-build])) {
+    grid-template: minmax(0, 1fr) 42px / 64px minmax(0, 1fr);
+    overflow: hidden;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid > .shell-v2-rail-slot { grid-area: 1 / 1 / 3 / 2; }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid > .shell-v2-cockpit-center { grid-area: 1 / 2; min-height: 0; overflow: auto; }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid:is([data-build], :not([data-build])) > .shell-v2-right-stack {
+    position: static;
+    grid-area: 1 / 2 / 3 / 3;
+    align-self: stretch;
+    height: auto;
+    max-height: none;
+    overflow: visible;
+    background: transparent;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack {
+    display: flex;
+    flex-direction: column;
+    z-index: 3;
+    pointer-events: none;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack > .shell-v2-right-panels { flex: 1 1 0; height: auto; pointer-events: auto; }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack > .shell-v2-chat-switch {
+    display: block;
+    order: 1;
+    flex: none;
+    height: 36px;
+    margin: 6px 0;
+    text-align: center;
+    pointer-events: auto;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid > .shell-v2-right-stack > .shell-v2-chat-switch { margin-block-end: 0; }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack[data-narrow-view="page"] > .shell-v2-right-panels { visibility: hidden; }
+  html[data-vibe="boring"][data-skin="final-mock"] :is(.boring-app, .shell-v2-cockpit-grid):has(> .shell-v2-right-stack[data-narrow-view="chat"]) > :is(.boring-main, .shell-v2-cockpit-center, .shell-v2-build-timeline) { visibility: hidden; }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-chat-full-btn { display: none; }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-vbar > .shell-v2-chat-full-btn + .mock-win-btns { margin-inline-start: auto; }
+  /* The chat fills its window, as it does beside the page on wide screens. */
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack .shell-v2-right-chat,
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack .shell-v2-right-chat > .drawer > .drawer-shell,
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack .shell-v2-right-chat .timeline { flex: 1 1 auto; max-height: none; }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack .shell-v2-right-chat .timeline { justify-content: safe flex-end; }
+}
+@media (max-width: 767px) {
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid:is([data-build], :not([data-build])) { grid-template-columns: minmax(0, 1fr); }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid > .shell-v2-cockpit-center { grid-area: 1 / 1; }
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-cockpit-grid:is([data-build], :not([data-build])) > .shell-v2-right-stack { grid-area: 1 / 1 / 3 / 2; }
+}
 /* Station panel .win / .ramp frame under final-mock (Timeline owns its own locked .fg-win.mock-win). */
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel[data-mock-own-frame="true"] {
   border: 0;

@@ -210,7 +210,7 @@ function selectSlot() {
   const tick = () => {
     const box = document.querySelector<HTMLTextAreaElement>("#shell-v2-overlord-chat .composer textarea");
     const at = box?.value.lastIndexOf(EDIT_SLOT) ?? -1;
-    if (box && at >= 0 && box.offsetParent !== null) {
+    if (box && at >= 0 && box.offsetParent !== null && box.checkVisibility?.({ visibilityProperty: true }) !== false) {
       box.focus({ preventScroll: true });
       box.setSelectionRange(at, at + EDIT_SLOT.length);
       box.scrollIntoView({ block: "nearest", inline: "nearest" }); // in a lane One Chat can open below the fold
