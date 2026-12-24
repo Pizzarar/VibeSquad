@@ -568,3 +568,10 @@ test("Godot reads a full-size script of lookups in one pass", () => {
     assert.ok(took < 5000, JSON.stringify(shape) + " took " + Math.round(took) + " ms");
   }
 });
+
+test("React does not take any object with a title and content for a tab", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", 'import { Icon } from "./Icon";\nconst info = { title: "Info", content: <Icon /> };\nexport default function App() { return <p>{info.content}</p>; }');
+  put("src/Icon.tsx", "export function Icon() { return <i />; }");
+  assert.deepEqual(scanBlueprint(root).nodes.filter(({ kind }) => kind === "screen").map(({ label }) => label), ["App"]);
+});

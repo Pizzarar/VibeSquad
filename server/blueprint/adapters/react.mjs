@@ -483,6 +483,7 @@ function references(modules) {
   return refs;
 }
 
+const idKeys = new Set(["id", "key", "path", "value"]);
 const titleKeys = new Set(["label", "title", "name"]);
 const bodyKeys = new Set(["Body", "body", "Component", "component", "element", "render", "view", "screen", "content"]);
 
@@ -494,6 +495,7 @@ function namedScreens(module) {
     if (tokens[i].raw !== "{" || tokens[i].close == null) continue;
     let title;
     let body;
+    let id = false; // Without one it is any object with a title and some content, not a table entry.
     let key = true;
     for (let at = i + 1; at < tokens[i].close; at = (tokens[at].close ?? at) + 1) {
       const { raw } = tokens[at];
@@ -502,13 +504,14 @@ function namedScreens(module) {
       key = false;
       const name = literal(raw) ?? raw;
       const next = rawAt(tokens, at + 1);
+      if (idKeys.has(name) && next === ":") id = true;
       if (titleKeys.has(name) && next === ":" && [",", "}"].includes(rawAt(tokens, at + 3))) title = literal(rawAt(tokens, at + 2));
       if (!bodyKeys.has(name) || ![":", "("].includes(next)) continue;
       let end = at + 1;
       while (end < tokens[i].close && tokens[end].raw !== ",") end = (tokens[end].close ?? end) + 1;
       body = { start: at + 2, end };
     }
-    if (title?.trim() && body) found.push({ title: title.trim(), line: tokens[i].line, names: [...new Set(tokens.slice(body.start, body.end)
+    if (title?.trim() && body) found.push({ title: title.trim(), id, line: tokens[i].line, names: [...new Set(tokens.slice(body.start, body.end)
       .filter(({ raw }, n) => capitalized.test(raw) && ![".", "?."].includes(rawAt(tokens, body.start + n - 1))).map(({ raw }) => raw))] });
   }
   return found;
@@ -671,9 +674,9 @@ export function scanReact(files, truncated) {
   }
 
   for (const module of modules.values()) {
-    for (const { title, names, line } of namedScreens(module)) {
+    for (const { title, id, names, line } of namedScreens(module)) {
       const known = names.map((name) => component(module, name)).find(Boolean);
-      const screen = known ?? names.map((name) => component(module, name, true)).find(Boolean);
+      const screen = known ?? (id ? names.map((name) => component(module, name, true)).find(Boolean) : undefined);
       if (!screen) continue;
       screen.meta = { title, ...screen.meta };
       graph.entry(screen);

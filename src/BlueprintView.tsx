@@ -124,6 +124,7 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
     return { control, issues, badges: nodeBadges(control, issues) };
   }).sort((a, b) => Number(b.badges.length > 0) - Number(a.badges.length > 0));
   const problemControls = controls.filter(({ badges }) => badges.length > 0);
+  const unsureControls = controls.filter(({ control, badges }) => !badges.length && control.meta?.unsure);
   const connections = (edges: BlueprintEdge[], end: "from" | "to") => edges.length
     ? <ul>{edges.map((edge) => (
         <li key={edge.id}>
@@ -163,7 +164,8 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
       ? `${named(edge.from)} leads to ${named(edge.to)}${link?.via ? `, through ${nameList(link.via.map(readableLabel))}` : ""}.`
       : node
         ? badges.includes(healthLabels.dead) ? "The scan found nothing in the app that leads to this screen."
-          : node.meta?.unsure ? "The code mentions this screen, but the scan couldn't tell what opens it."
+          : node.meta?.unsure ? (node.kind === "control" ? "The code may use this button in a way the scan couldn't follow."
+            : "The code mentions this screen, but the scan couldn't tell what opens it.")
           : [openedFrom && `Opened from ${openedFrom}.`, leadsTo && `Leads to ${leadsTo}.`].filter(Boolean).join(" ")
             || (node.kind === "control" ? "The scan found nothing this button does." : "The scan found no link to or from this.")
         : note ?? "Pick a screen or a line on the map.";
@@ -184,6 +186,9 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
               <button type="button" className="mock-t" aria-label={`Connect ${control.label}`} onClick={() => onWire(control)}>Connect it</button>
             </li>)}</ul>
             {problemControls.length > 6 && <span>{problemControls.length - 6} more in Details.</span>}
+          </div>}
+          {!composer && !!unsureControls.length && <div className="bp-mock-checks">
+            <span>Couldn't tell what {unsureControls.length === 1 ? "this button does" : "these buttons do"}: {nameList(unsureControls.map(({ control }) => control.label))}.</span>
           </div>}
           {composer ? composer : (node || edge) && (
             <div className="bp-mock-actions">
