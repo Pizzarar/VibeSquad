@@ -453,3 +453,33 @@ test("@Dra U3 round3: banner in flow with a cap, badge in header flow, focus rin
   assert.doesNotMatch(st, /note: diffToast/); // no snapshot at toggle time
   assert.match(st, /key=\{`\$\{i\}:\$\{n\}`\}/);
 });
+
+test("live captures and last-open survive a round trip and drop damaged entries", async () => {
+  const m = L;
+  const mem = new Map();
+  const store = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v), removeItem: (k) => mem.delete(k) };
+  const cap = { artifactId: "ma_1", name: "Usage", at: "2026-12-23T01:00:00.000Z", regions: [{ id: "p1", title: "Limits", kind: "cards", x: 0, y: 0, w: 10, h: 10 }], viewport: { width: 1440, height: 900 } };
+  assert.equal(m.saveLiveCapture("vibesquad", "usage", cap, store), true);
+  assert.equal(m.saveLiveCapture("vibesquad", "../x", cap, store), false);
+  assert.deepEqual(m.loadLiveCaptures("vibesquad", store), { usage: cap });
+  const key = [...mem.keys()][0];
+  mem.set(key, JSON.stringify({ usage: { ...cap, artifactId: "../etc" }, decide: { ...cap, regions: [null, { id: 1 }] } }));
+  assert.deepEqual(Object.keys(m.loadLiveCaptures("vibesquad", store)), ["decide"]);
+  assert.deepEqual(m.loadLiveCaptures("vibesquad", store).decide.regions, []);
+  mem.set(key, "{not json");
+  assert.deepEqual(m.loadLiveCaptures("vibesquad", store), {});
+  assert.equal(m.saveLiveCapture("vibesquad", "usage", cap, { ...store, setItem() { throw new Error("full"); } }), false);
+  assert.equal(m.loadLastOpen("vibesquad", store), null);
+  m.saveLastOpen("vibesquad", { screenId: "usage", view: "boxes", step: "make" }, store);
+  const last = m.loadLastOpen("vibesquad", store);
+  assert.deepEqual([last.screenId, last.view, last.step, last.at > 0], ["usage", "boxes", "make", true]);
+});
+test("a layout instruction reads as plain words in the version list", async () => {
+  const m = L;
+  const text = m.boxesInstruction("Usage", 24, 16, [{ id: "a", title: "Limits", kind: "cards", x: 0, y: 0, w: 12, h: 4, intent: "", steer: [] }]);
+  assert.match(text, /Limits \(cards\): columns 1–12, rows 1–4/);
+  assert.equal(m.shortNote(text), "Rearranged to match your boxes");
+  assert.equal(m.shortNote("Bigger numbers"), "“Bigger numbers”");
+  assert.equal(m.shortNote("x".repeat(300)).length, 142);
+  assert.ok(m.buildRequestText({ screenName: "Usage", version: 2, note: text, artifactId: "ma_1" }).split("\n").length <= 5, "the build request does not carry the whole box list");
+});

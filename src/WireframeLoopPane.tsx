@@ -252,7 +252,7 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
                         <li key={s.id}>
                           <span className="wfl-cap"><b>{s.name}</b><span>{has ? "You have a mock of this" : captures[s.id] ? `Last picture ${formatCapturedAt(captures[s.id].at)}` : "No picture yet"}</span></span>
                           {has && onContinue ? <button type="button" className="mock-b1" data-testid={`wfl-continue-${s.id}`} disabled={busy || taking} onClick={() => onContinue(s.id)}>Keep going</button> : null}
-                          <button type="button" className={has ? "mock-b2" : "mock-b1"} data-testid={`wfl-live-${s.id}`} aria-label={`Start a new mock from ${s.name} as it looks now`} disabled={busy || taking} onClick={() => void takePicture(s, true)}>{has ? "Start over" : "Start"}</button>
+                          <button type="button" className="mock-b2" data-testid={`wfl-live-${s.id}`} aria-label={`Start a new mock from ${s.name} as it looks now`} disabled={busy || taking} onClick={() => void takePicture(s, true)}>{has ? "Start over" : "Start"}</button>
                         </li>
                       );
                     })}

@@ -1,6 +1,5 @@
 // "A real screen": opens a page of this app, copies it as it looks right now, and comes back to Wireframe.
 import { getStations } from "./stations/index";
-import { openAgent } from "./panes";
 import { openDecideAt } from "./decideLink";
 import { createMock } from "./mockApi";
 import { snapshotScreen } from "./wireframeSnapshot";
@@ -36,6 +35,14 @@ async function settled(id: string): Promise<Element> {
   return panelOf(id) ?? el;
 }
 
+/** The same request the station tabs answer to (SHELL_OPEN_STATION_EVENT in ShellV2StationStrip). It also closes Decide. */
+const showStation = (stationId: string) => window.dispatchEvent(new CustomEvent("vs:shell-open-station", { detail: { stationId } }));
+const shown = () => [...document.querySelectorAll('[data-testid="wireframe-unified"]')].some((el) => el.checkVisibility());
+async function backToWireframe(): Promise<void> {
+  showStation("wireframe");
+  for (let i = 0; i < 40 && !shown(); i++) await pause(50);
+}
+
 let running = false;
 /** `start` true: the picture becomes a new mock of that screen. False: only today's picture is refreshed (the before/after and Diff use it). */
 export async function captureLiveScreen(project: string, screen: LiveScreen, start: boolean): Promise<void> {
@@ -47,7 +54,7 @@ export async function captureLiveScreen(project: string, screen: LiveScreen, sta
   cover.textContent = `Taking a picture of ${screen.name}. Coming right back.`;
   document.body.append(cover);
   try {
-    if (screen.id === "decide") openDecideAt(); else openAgent(`station:${screen.id}`);
+    if (screen.id === "decide") openDecideAt(); else showStation(screen.id);
     const shot = await snapshotScreen(await settled(screen.id));
     const made = await createMock(project, shot.html, `${screen.name} as it looks today`);
     saveLiveCapture(project, screen.id, { artifactId: made.artifactId, name: screen.name, at: new Date().toISOString(), regions: shot.regions, viewport: shot.viewport });
@@ -56,7 +63,7 @@ export async function captureLiveScreen(project: string, screen: LiveScreen, sta
       saveLastOpen(project, { screenId: screen.id, view: "mock", step: "riff" });
     }
   } finally {
-    openAgent("station:wireframe");
+    await backToWireframe();
     cover.remove();
     running = false;
     window.dispatchEvent(new CustomEvent(WIREFRAME_OPEN_EVENT, { detail: { project } }));

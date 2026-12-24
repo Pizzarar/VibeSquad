@@ -38,6 +38,8 @@ function makeApi() {
       return route.fulfill({ json: { ok: true, artifactId: state.made.length === 1 ? "ma_one" : id, version: 1 } });
     }
     const other = /^\/(ma_new\d+)$/.exec(rest);
+    const list = /^\/(ma_new\d+)\/versions$/.exec(rest);
+    if (list && state.extra[list[1]]) { const { html: _h, ...v } = state.extra[list[1]]; return route.fulfill({ json: { ok: true, versions: [v] } }); }
     if (other && state.extra[other[1]]) return route.fulfill({ json: { ok: true, ...state.extra[other[1]] } });
     if (rest === "/ma_one/riff") {
       const body = route.request().postDataJSON();
@@ -329,6 +331,12 @@ test("Wireframe final-mock: a page of the running app goes through the whole loo
     assert.ok(made.bytes > 5_000 && made.bytes < 400_000, `size ${made.bytes}`);
     assert.doesNotMatch(made.html, /<script|<iframe|\son[a-z]+=/i);
     assert.match(made.html, /Usage/);
+    // The picture keeps the look: the captured panel fills the page and has the app's own colour behind it.
+    const probe = await openPage({ label: "snapshot", contextOptions: { viewport: { width: 1440, height: 900 } } });
+    await probe.page.setContent(made.html);
+    const look = await probe.page.locator("[data-vs-screen]").evaluate((el) => ({ w: el.getBoundingClientRect().width, h: el.getBoundingClientRect().height, bg: getComputedStyle(document.documentElement).backgroundColor }));
+    assert.deepEqual([look.w, look.h], [1440, 900]);
+    assert.notEqual(look.bg, "rgb(255, 255, 255)");
     await page.waitForFunction(() => /Usage/.test(document.querySelector('[data-testid="wf-screen-picker"]')?.selectedOptions[0]?.textContent ?? ""));
     assert.match(await page.getByTestId("wfl-version-1").innerText(), /Usage as it looks today/);
     await shot(page, "live-riff");
@@ -386,6 +394,14 @@ test("Wireframe final-mock: a page of the running app goes through the whole loo
     await shot(page, "live-diff");
     await page.getByTestId("wf-step-mock").click();
     await page.getByTestId("wfl-continue-usage").filter({ visible: true }).waitFor();
+
+    // Decide is not a station: it still comes back here, as its own screen, and Usage keeps its mock.
+    await page.getByTestId("wfl-live-decide").filter({ visible: true }).click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="wireframe-unified"]')?.getAttribute("data-screen") === "decide" && !document.querySelector(".wfl-capturing"), null, { timeout: 25_000 });
+    assert.equal(api.state.made[2].title, "Decide as it looks today");
+    await page.getByTestId("wf-screen-picker").selectOption("usage");
+    await page.getByTestId("wf-step-riff").click();
+    await page.getByTestId("wfl-version-3").filter({ visible: true }).waitFor();
     assert.deepEqual(api.state.prompts, []);
     assert.deepEqual(pageErrors, []);
   });

@@ -310,6 +310,8 @@ test("UI: MockArtifactPane renders empty state, picker cards, snapshot inert ban
       .replace(/from "\.\/drafts"/g, 'from "data:text/javascript,export const getDraft=()=>String()"')
       .replace(/from "\.\/prefillOverlordChat"/g, 'from "data:text/javascript,export const focusOneChat=()=>{};export const prefillOverlordChat=()=>{}"')
       .replace(/from "\.\/openOneChat"/g, 'from "data:text/javascript,export const openOneChat=async()=>null"');
+    // Taking a picture needs a real browser (test/wireframe-mock-browser.test.mjs); server rendering never does it.
+    code = code.replace(/from "\.\/wireframeLiveCapture"/g, `from "data:text/javascript,${encodeURIComponent('export const APP_PROJECT="vibesquad";export const liveScreens=()=>[];export const captureLiveScreen=async()=>{};')}"`);
     writeFileSync(join(compileDir, `${name}.mjs`), code);
   }
 

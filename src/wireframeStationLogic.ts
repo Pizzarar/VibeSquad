@@ -905,7 +905,7 @@ export function saveChosenVersion(project: string, artifactId: string, version: 
 export function buildRequestText(o: { screenName: string; screenId?: string; version: number; note?: string | null; file?: string; artifactId: string }): string {
   return [
     `Build this Wireframe mock into the real app: ${o.screenName}, version ${o.version}.`,
-    ...(o.note ? [`Last change: "${o.note}"`] : []),
+    ...(o.note ? [`Last change: ${shortNote(o.note).replace(/[“”]/g, '"')}`] : []),
     ...(o.screenId ? [`Screen: ${o.screenId}`] : []),
     `Mock: ${o.file ?? `${o.artifactId} v${o.version}`}`,
     "Use the app's existing components, build it on a branch, and show me before and after. Do not merge it until I accept it.",

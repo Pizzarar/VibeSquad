@@ -297,7 +297,7 @@ function Editor({ project, screenId, screenLabel, artifactId, active = true, dif
                 <Mini cols={d.cols} rows={d.rows} boxes={r.boxes} h={30} /><span><b>{r.model}</b><em>{r.name}</em></span>
               </button>
             ))}
-            {d.riffs.length === 0 ? <span className="wf-xs dim wf-pad">No riffs yet.</span> : null}
+            {d.riffs.length === 0 && !onUseBoxes ? <span className="wf-xs dim wf-pad">No riffs yet.</span> : null}
           </div>
           {riff ? (
             <div className="wf-rw wf-rbar">

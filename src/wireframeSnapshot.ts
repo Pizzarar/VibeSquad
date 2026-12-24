@@ -12,13 +12,13 @@ const KEEP_ATTRS = new Set(["class", "id", "style", "type", "disabled", "checked
 
 export type Snapshot = { html: string; regions: UiPackRegion[]; viewport: { width: number; height: number } };
 
-/** Names of the custom properties that are really used: only those declarations are worth keeping. */
-export function usedVars(css: string): Set<string> {
+const refs = (s: string) => [...s.matchAll(/var\(\s*(--[\w-]+)/g)].map((m) => m[1]);
+/** Custom properties a page really uses, following one property into the next. `declared` = every declaration, `text` = everything else that can use one. */
+export function usedVars(declared: readonly (readonly [string, string])[], text: string): Set<string> {
   const body = new Map<string, string[]>();
+  for (const [name, value] of declared) body.set(name, [...(body.get(name) ?? []), ...refs(value)]);
   const used = new Set<string>();
-  const refs = (s: string) => [...s.matchAll(/var\(\s*(--[\w-]+)/g)].map((m) => m[1]);
-  for (const m of css.matchAll(/(--[\w-]+)\s*:([^;{}]*)/g)) body.set(m[1], [...(body.get(m[1]) ?? []), ...refs(m[2])]);
-  const queue = refs(css.replace(/--[\w-]+\s*:[^;{}]*;?/g, ""));
+  const queue = refs(text);
   while (queue.length) {
     const name = queue.pop()!;
     if (used.has(name)) continue;
@@ -28,10 +28,20 @@ export function usedVars(css: string): Set<string> {
   return used;
 }
 
-/** Drop custom-property declarations nothing refers to. */
-export function dropUnusedVars(css: string): string {
-  const used = usedVars(css);
-  return css.replace(/(--[\w-]+)\s*:([^;{}]*);?/g, (all, name: string) => (used.has(name) ? all : ""));
+/** Drop custom properties nothing uses. The browser's own parser does the reading: values can hold semicolons and braces. */
+function dropUnusedVars(css: string, inline: string): string {
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(css);
+  const styles: CSSStyleDeclaration[] = [];
+  const walk = (rules: CSSRuleList) => { for (const r of rules) { if (r instanceof CSSStyleRule) styles.push(r.style); if ("cssRules" in r) walk((r as CSSGroupingRule).cssRules); } };
+  walk(sheet.cssRules);
+  const declared: [string, string][] = [];
+  const rest: string[] = [inline];
+  for (const s of styles) for (const name of s) { if (name.startsWith("--")) declared.push([name, s.getPropertyValue(name)]); }
+  for (const s of styles) { const t = s.cssText; rest.push([...s].some((n) => n.startsWith("--")) ? [...s].filter((n) => !n.startsWith("--")).map((n) => s.getPropertyValue(n)).join(" ") + t.replace(/--[\w-]+\s*:\s*[^;]*/g, "") : t); }
+  const used = usedVars(declared, rest.join("\n"));
+  for (const s of styles) for (const name of [...s]) if (name.startsWith("--") && !used.has(name)) s.removeProperty(name);
+  return [...sheet.cssRules].map((r) => r.cssText).join("\n");
 }
 
 type Img = { get: (url: string, w: number, h: number) => Promise<string> };
@@ -62,6 +72,12 @@ function pictureStore(): Img {
 }
 
 const visible = (el: Element) => { const s = getComputedStyle(el); return s.display !== "none" && s.visibility !== "hidden"; };
+
+/** The first solid colour behind the screen. */
+function backdrop(el: Element): string {
+  for (let p: Element | null = el; p; p = p.parentElement) { const c = getComputedStyle(p).backgroundColor; if (c && !/^(transparent|rgba\(.*, 0\))$/.test(c)) return c; }
+  return "white";
+}
 
 async function copyTree(node: Element, floor: number, pics: Img): Promise<Element | null> {
   if (SKIP.has(node.tagName.toUpperCase()) || !visible(node)) return null;
@@ -154,22 +170,25 @@ export async function snapshotScreen(target: Element): Promise<Snapshot> {
   const regions = regionsOf(target);
   let node = await copyTree(target, box.bottom, pics);
   if (!node) throw new Error("That screen was not showing, so there was nothing to copy.");
-  let css = dropUnusedVars(await inlineCssPictures(collectCss(target), pics));
+  const inline = [...(node as Element).querySelectorAll("[style]"), node].map((e) => e.getAttribute("style") ?? "").join("\n");
+  let css = await inlineCssPictures(dropUnusedVars(collectCss(target), inline), pics);
   const root = node as HTMLElement;
   root.setAttribute("data-vs-screen", "");
   // Ancestors carry the colours and the look, so they come along empty.
-  for (let p = target.parentElement; p; p = p.parentElement) { const shell = p.cloneNode(false) as Element; shell.appendChild(node); node = shell; }
+  for (let p = target.parentElement; p; p = p.parentElement) { const shell = p.cloneNode(false) as Element; shell.setAttribute("data-vs-shell", ""); shell.appendChild(node); node = shell; }
   const doc = node;
   for (const el of [doc, ...doc.querySelectorAll("*")]) {
     for (const a of [...el.attributes]) {
       const svg = el.namespaceURI === "http://www.w3.org/2000/svg" && !a.name.startsWith("on") && !a.name.includes("href");
       const inUse = a.name !== "data-testid" && (a.name.startsWith("data-") || a.name.startsWith("aria-")) && css.includes(`[${a.name}`);
-      if (!svg && !inUse && !KEEP_ATTRS.has(a.name) && !(a.name === "src" && a.value.startsWith("data:")) && a.name !== "value" && a.name !== "data-vs-screen") el.removeAttribute(a.name);
+      if (!svg && !inUse && !KEEP_ATTRS.has(a.name) && !(a.name === "src" && a.value.startsWith("data:")) && a.name !== "value" && !a.name.startsWith("data-vs-")) el.removeAttribute(a.name);
       else if (a.name === "id" && !css.includes(`#${a.value}`)) el.removeAttribute("id");
       else if (a.name === "style" && /url\((?!["']?data:)/.test(a.value)) el.setAttribute("style", a.value.replace(/url\((?!["']?data:)[^)]*\)/g, "none"));
     }
   }
-  css += `\n[data-vs-screen]{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;margin:0!important;transform:none!important}`;
+  // Every shell becomes the whole page, or a grid column or a contained parent would squeeze the screen inside it.
+  css += `\n[data-vs-shell],[data-vs-screen]{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;margin:0!important;transform:none!important;zoom:1!important}`;
+  css += `\n[data-vs-shell]{display:block!important;padding:0!important;border:0!important;background:${backdrop(target)}!important}[data-vs-shell]::before,[data-vs-shell]::after{display:none!important}`;
   css += `\n*,*::before,*::after{animation:none!important;transition:none!important}`;
   const head = document.createElement("head");
   const style = document.createElement("style");
