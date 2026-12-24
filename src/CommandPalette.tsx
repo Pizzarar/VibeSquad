@@ -929,7 +929,10 @@ export function CommandPaletteHost(props: {
   // binding (data-keyscope on an ancestor of the focused element) wins over a global one.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") return dismissRef.current();
+      if (e.key === "Escape") {
+        if (modeRef.current) e.preventDefault();
+        return dismissRef.current();
+      }
       if (e.isComposing) return;
       const combo = comboFromEvent(e);
       if (!combo) return;
