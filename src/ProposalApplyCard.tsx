@@ -26,12 +26,28 @@ type PhoneApproval = {
 
 export const PhoneProposalApprovalContext = createContext<PhoneApproval | null>(null);
 
+/** What the owner was doing when it failed: the new look says that first and keeps the original text under details. */
+export type ApplyFailure = "load" | "apply" | "revoke";
+const PLAIN_FAILURE: Record<ApplyFailure, string> = {
+  load: "This proposal could not be loaded. Check that VibeSquad is running, then try again.",
+  apply: "Your go-ahead could not be saved. Check what it says above before you try again.",
+  revoke: "Taking it back did not work. Check what it says above before you try again.",
+};
+function ApplyError({ plain, failure, error }: { plain: boolean; failure: ApplyFailure; error: string }) {
+  if (!plain) return <p role="alert" className="proposal-apply-error">{clip(error, 200)}</p>;
+  return <div className="proposal-apply-error">
+    <p role="alert">{PLAIN_FAILURE[failure]}</p>
+    <details data-testid="proposal-apply-error-details"><summary>Details</summary>{clip(error, 200)}</details>
+  </div>;
+}
+
 export type ProposalApplyViewProps = {
   item: ApplyItem;
   owner: boolean;
   phase?: ApplyPhase;
   remainingSec?: number;
   error?: string;
+  failure?: ApplyFailure;
   callerLane?: string;
   phoneApproval?: PhoneApproval | null;
   /** New look on a wide screen: everyday words, no id, revision or lane. Wording and button style only. */
@@ -62,7 +78,7 @@ const fieldLabel = (f: string) => f.startsWith("cap:") ? `Cap ${f.slice(4)}` : F
 
 /** Presentational card: all states render from props so they can be tested with fixtures. */
 export function ProposalApplyView(props: ProposalApplyViewProps) {
-  const { item, owner, phase = "idle", remainingSec = 0, error, reviewed, phoneApproval, plain = false } = props;
+  const { item, owner, phase = "idle", remainingSec = 0, error, failure = "apply", reviewed, phoneApproval, plain = false } = props;
   const { proposal, authorizationState: state } = item;
   const laneNote = plain ? "" : laneMismatchNote(props.callerLane, item);
   const stale = isStaleReview(reviewed, proposal);
@@ -142,7 +158,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
         </div>, toastHost)}
       {phase === "sending" && <p role="status" className="muted">Sending…</p>}
       {phase === "done" && <p role="status" className="proposal-apply-ok">{plain ? "Approved ✓" : <>Authorized r{proposal.revision} ✓</>}</p>}
-      {phase === "error" && error && <p role="alert" className="proposal-apply-error">{clip(error, 200)}</p>}
+      {phase === "error" && error && <ApplyError plain={plain} failure={failure} error={error} />}
       {owner && (
         <div className="proposal-apply-actions">
           {waiting ? (!toastHost && undo) : (
@@ -181,6 +197,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   const [phase, setPhase] = useState<ApplyPhase>("idle");
   const [remaining, setRemaining] = useState(Math.ceil(APPLY_DELAY_MS / 1000));
   const [error, setError] = useState("");
+  const [failure, setFailure] = useState<ApplyFailure>("apply");
   const [dismissed, setDismissed] = useState(false);
   const win = useRef<ReturnType<typeof createApplyWindow>>(undefined);
   const latest = useRef(createLatest());
@@ -210,11 +227,12 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
 
   if (dismissed) return null;
   if (!item) return <section className="proposal-apply-card" data-testid="proposal-apply-card" data-proposal-id={proposalId} aria-busy={!error}>
-    {error ? <p role="alert" className="proposal-apply-error">{clip(error, 200)}</p> : <p className="muted" role="status">{plain ? "Loading this proposal…" : <>Loading {proposalId}…</>}</p>}
+    {error ? <ApplyError plain={plain} failure="load" error={error} /> : <p className="muted" role="status">{plain ? "Loading this proposal…" : <>Loading {proposalId}…</>}</p>}
   </section>;
 
   const apply = () => {
     if (!owner || phase === "sending" || win.current?.active) return;
+    setFailure("apply");
     const req = buildAuthorizeRequest(item, reviewed, teamId);
     if (!req.ok) { setPhase("error"); setError(req.error); return; }
     win.current?.dispose();
@@ -236,6 +254,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   };
   const revoke = async () => {
     const req = buildRevokeRequest(item, teamId);
+    setFailure("revoke");
     setPhase("sending");
     try { await post(req.path, req.body); }
     catch (e) { setPhase("error"); setError((e as Error).message); return; }
@@ -243,7 +262,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     try { await load(); } catch { /* revoked; the view refreshes on next load */ }
   };
   return (
-    <ProposalApplyView item={item} owner={owner} phase={phase} remainingSec={remaining} error={error} reviewed={reviewed} callerLane={laneId} phoneApproval={phoneApproval} plain={plain}
+    <ProposalApplyView item={item} owner={owner} phase={phase} remainingSec={remaining} error={error} failure={failure} reviewed={reviewed} callerLane={laneId} phoneApproval={phoneApproval} plain={plain}
       onApply={apply}
       onUndo={() => { if (win.current?.undo()) setPhase("idle"); }}
       onReview={() => { setReviewed(item.proposal); setPhase("idle"); setError(""); }}

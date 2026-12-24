@@ -610,6 +610,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
 
   usePlainAttribute();
   const skinOn = useSkin();
+  const [wakeError, setWakeError] = useState<{ teamId: string; text: string } | null>(null);
   const mockSingleBar = shellV2 && skinOn;
   // "Back to Classic" and "Use the old look" both remove the button that was pressed, so focus goes to the page instead.
   useLayoutEffect(() => {
@@ -1369,7 +1370,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   /** B13c: Overlord + RiffBot + Bugs as a 3-tile mascot grid in the always-visible Desk card, separate from the feature lanes. */
   const folderOp = async (op: FolderOp) => {
     const r = await patchTeamsFolder(op);
-    if (!r.ok) window.alert(`Folder change failed: ${r.error ?? "unknown error"}`);
+    if (skinOn) setWakeError(r.ok ? null : { teamId: view?.team.id ?? "", text: `Not woken: ${r.error ?? "unknown error"}` });
+    else if (!r.ok) window.alert(`Folder change failed: ${r.error ?? "unknown error"}`);
     return r.ok;
   };
   const bugsPin = core.bugs.pin;
@@ -1591,6 +1593,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     <div className="boring-asleep-bar" data-testid="boring-asleep-bar" role="status">
       <span>Asleep · Automated wake-ups paused</span>
       <button type="button" className="boring-asleep-wake" data-testid="boring-asleep-wake-btn" title={`Move ${view.team.name} out of ${view.team.folder ?? "its folder"} to Active (other projects in ${view.team.folder ?? "it"} stay asleep)`} onClick={() => { const prev = view.team.folder; void folderOp({ op: "setTeamFolder", teamId: view.team.id, folder: null }).then((ok) => { if (ok) setLastFolder(view.team.id, prev ?? null); }); }}>Wake project</button>
+      {wakeError?.teamId === view.team.id && <span role="alert">{wakeError.text}</span>}
     </div>
   );
   // App provides its health banners as siblings in a fragment.
@@ -1940,7 +1943,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         {!mockSingleBar && topbar}
         {!mockSingleBar && asleepBar}
         {opening && (
-          <div className="boring-opening" data-testid="boring-opening" role="status">Opening agent…</div>
+          <div className="boring-opening" data-testid="boring-opening" role="status">{skinOn ? "Opening…" : "Opening agent…"}</div>
         )}
         {wrapWorkspace(<>
         {!opening && homeView && (() => {

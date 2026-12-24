@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "rea
 import { useOpenDecisions } from "./BoringDecisionDesk";
 import { migrateLastFolder, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { refreshTeams, SLEEP_FOLDER_NAME, snapshotTeams, type FolderDef } from "./teams";
-import { FolderDialog, FolderNameField } from "./FolderDialog";
+import { FolderDeleteNote, FolderDialog, FolderNameField } from "./FolderDialog";
 import { setPref } from "./prefs";
 import { useSkin } from "./useSkin";
 import { useTheme } from "./useBotFace";
@@ -55,7 +55,7 @@ const TOP_LEVEL = "";
 type FolderDialog =
   | { kind: "move"; project: RailProject; folder?: string }
   | { kind: "create"; pair?: [RailProject, RailProject] }
-  | { kind: "manage"; folder: FolderDef };
+  | { kind: "manage" | "delete"; folder: FolderDef };
 
 function readCollapsed(): Record<string, boolean> {
   try {
@@ -201,6 +201,16 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
       move(dialog.project, String(values.get("folder") ?? "") || null);
       return;
     }
+    if (dialog.kind === "delete") {
+      const { name } = dialog.folder;
+      void save({ op: "deleteFolder", name }, () => {
+        migrateLastFolder(name);
+        const next = { ...collapsed };
+        delete next[name];
+        rememberCollapsed(next);
+      });
+      return;
+    }
     const name = String(values.get("name") ?? "").trim();
     if (!name) return;
     if (dialog.kind === "create") {
@@ -337,25 +347,16 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
       </div>
       {canEdit && !dialog && error && <div role="alert" className="shell-v2-rail-error">{error}</div>}
       {canEdit && dialog && <FolderDialog dialogRef={dialogRef} saving={saving} pending={pending} error={error} onSubmit={submitFolder}
-        title={dialog.kind === "move" ? "Move to folder…" : dialog.kind === "manage" ? "Manage folder" : "New folder"}
-        submitLabel={dialog.kind === "move" ? "Move" : dialog.kind === "manage" ? "Rename" : "Create"}
+        title={dialog.kind === "move" ? "Move to folder…" : dialog.kind === "manage" ? "Manage folder" : dialog.kind === "delete" ? `Delete the folder ${dialog.folder.name}?` : "New folder"}
+        submitLabel={dialog.kind === "move" ? "Move" : dialog.kind === "manage" ? "Rename" : dialog.kind === "delete" ? "Delete folder" : "Create"}
         onClosed={() => { setDialog(null); setError(""); }}
-        extraAction={dialog.kind === "manage" && <button type="button" disabled={pending} onClick={() => {
-          const { name } = dialog.folder;
-          if (window.confirm(`Delete ${name}? Its projects will move to the top level.`))
-            void save({ op: "deleteFolder", name }, () => {
-              migrateLastFolder(name);
-              const next = { ...collapsed };
-              delete next[name];
-              rememberCollapsed(next);
-            });
-        }}>Delete folder</button>}>
+        extraAction={dialog.kind === "manage" && <button type="button" disabled={pending} onClick={() => openDialog({ kind: "delete", folder: dialog.folder })}>Delete folder</button>}>
         {dialog.kind === "move" ? <label>{dialog.project.name}
           <select name="folder" defaultValue={dialog.folder ?? (folders.some(folder => folder.name === dialog.project.folder) ? dialog.project.folder : TOP_LEVEL)} autoFocus>
             <option value={TOP_LEVEL}>Top level</option>
             {folders.map(folder => <option key={folder.name} value={folder.name}>{folder.name}</option>)}
           </select>
-        </label> : <FolderNameField defaultValue={dialog.kind === "manage" ? dialog.folder.name : ""} />}
+        </label> : dialog.kind === "delete" ? <FolderDeleteNote folder={dialog.folder} /> : <FolderNameField defaultValue={dialog.kind === "manage" ? dialog.folder.name : ""} />}
       </FolderDialog>}
       {cockpit ? <>
         <details ref={phoneHint} className="shell-v2-rail-plus"

@@ -6,11 +6,16 @@ import { sortProviders, providerState, type CatalogProvider } from "./paseoProvi
 /** Runner & Providers: edits the `runner` block of ~/.vibesquad/settings.json (merged server-side, other keys untouched) and shows usage rollups. */
 const csv = (v?: string[]) => (v ?? []).join(", ");
 const splitCsv = (v: string) => v.split(",").map((x) => x.trim()).filter(Boolean);
+const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+/** Any part of the usage answer can be missing: name what is not known instead of showing a zero. */
+const count = (v: unknown, what: string) => (isNum(v) ? `${v} ${what}` : `${what} not available`);
+const cost = (v: unknown) => (isNum(v) ? `$${v.toFixed(2)}` : "cost not available");
+const list = <T,>(v: T[] | undefined): T[] => (Array.isArray(v) ? v.filter(Boolean) : []);
 export function RunnerSettingsSection() {
   const [rows, setRows] = useState<(CatalogProvider & { version?: string })[]>([]);
   const [draft, setDraft] = useState<Record<string, RunnerProviderSettings>>({});
   const [path, setPath] = useState("");
-  const [usage, setUsage] = useState<RunnerUsage | null>(null);
+  const [usage, setUsage] = useState<Partial<RunnerUsage> | null>(null);
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
@@ -33,11 +38,11 @@ export function RunnerSettingsSection() {
   const load = useCallback(async (force = false) => {
     setErr("");
     try {
-      const [prov, set, use] = await Promise.all([listAvailableProviders(), loadRunnerSettings(), loadRunnerUsage(force)]);
+      const [prov, set, use] = await Promise.all([listAvailableProviders(), loadRunnerSettings(), loadRunnerUsage(force).catch((): Partial<RunnerUsage> => ({}))]);
       setRows(sortProviders((prov.providers ?? []) as (CatalogProvider & { version?: string })[]));
       setDraft(set.runner.providers);
       setPath(set.path);
-      setUsage(use);
+      setUsage(use ?? {});
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     }
@@ -85,7 +90,7 @@ export function RunnerSettingsSection() {
             </div>
             <div data-testid={`runner-offered-${p.provider}`} style={{ marginTop: 6 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <span className="field-label">OFFERED MODELS ({offered[p.provider]?.models.length ?? 0})</span>
+                <span className="field-label">OFFERED MODELS ({offered[p.provider]?.models?.length ?? 0})</span>
                 {offered[p.provider]?.probed && (
                   <>
                     <span className="muted small" data-testid={`runner-offered-source-${p.provider}`} title={offered[p.provider]?.error ?? ""}>
@@ -102,7 +107,7 @@ export function RunnerSettingsSection() {
                 {(offered[p.provider]?.models ?? []).map((m) => (
                   <span key={m.id} className="def-badge" title={m.id}>{m.label === m.id ? m.id : `${m.label} · ${m.id}`}</span>
                 ))}
-                {!(offered[p.provider]?.models.length) && <span className="muted small">none reported</span>}
+                {!(offered[p.provider]?.models?.length) && <span className="muted small">none reported</span>}
               </div>
             </div>
             <div className="row2" style={{ marginTop: 6 }}>
@@ -126,16 +131,18 @@ export function RunnerSettingsSection() {
         <button type="button" className="btn ghost small" onClick={() => void load(true)}>Reload</button>
       </div>
       <div className="ts-team" data-testid="runner-usage" style={{ padding: "8px 10px" }}>
-        <div className="field-label">RUNNER USAGE ({usage?.files ?? 0} agent logs · {usage?.totals.turns ?? 0} turns · ${(usage?.totals.costUsd ?? 0).toFixed(2)})</div>
+        <div className="field-label" data-testid="runner-usage-totals">RUNNER USAGE{usage ? ` (${count(usage.files, "agent logs")} · ${count(usage.totals?.turns, "turns")} · ${cost(usage.totals?.costUsd)})` : ""}</div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
-          {(usage?.byModel ?? []).map((m) => (
-            <span key={m.model} className="def-badge"><b>{m.model}</b> {m.turns} turns · ${m.costUsd.toFixed(2)}</span>
+          {list(usage?.byModel).map((m) => (
+            <span key={m.model} className="def-badge"><b>{m.model}</b> {count(m.turns, "turns")} · {cost(m.costUsd)}</span>
           ))}
-          {(usage?.byLane ?? []).map((l) => (
-            <span key={"l" + l.lane} className="def-badge"><b>{l.lane || "(no lane)"}</b> ${l.costUsd.toFixed(2)}</span>
+          {list(usage?.byLane).map((l) => (
+            <span key={"l" + l.lane} className="def-badge"><b>{l.lane || "(no lane)"}</b> {cost(l.costUsd)}</span>
           ))}
         </div>
-        {usage && <div className="muted small" style={{ marginTop: 4 }}>{usage.note}</div>}
+        {usage && !Array.isArray(usage.byModel) && <div className="muted small">Usage by model isn't available.</div>}
+        {usage && !Array.isArray(usage.byLane) && <div className="muted small">Usage by lane isn't available.</div>}
+        {usage?.note && <div className="muted small" style={{ marginTop: 4 }}>{usage.note}</div>}
       </div>
     </div>
   );
@@ -149,7 +156,7 @@ export function RunnerUsageHeaderChip({ onOpenSettings }: { onOpenSettings?: () 
     let alive = true;
     loadRunnerUsage()
       .then((u) => {
-        if (alive) setRows((u.byProvider ?? []).filter((r) => r.costUsd > 0).sort((a, b) => b.costUsd - a.costUsd));
+        if (alive) setRows(list(u?.byProvider).filter((r) => r.costUsd > 0).sort((a, b) => b.costUsd - a.costUsd));
       })
       .catch(() => {});
     return () => {

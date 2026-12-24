@@ -30,11 +30,9 @@ Wireframe Riff, Make, Implement and Diff were walked in dark and light: the Blue
 
 ## Left: page | click | what happens | where | suggestion
 - Home | New project | script's click timed out in both themes, cause not found | src/BoringHome.tsx:341 | click it by hand first; may be the script
-- Home | New folder, Rename folder | opens a plain browser prompt, not a new-look box | src/BoringHome.tsx:755,766 | small in-page form (file has another owner now)
 - Timeline | point at or pick a row, light | row text measures 4.32 to 1, just under 4.5 | src/featureGantt.css:297 | slightly darker text (idea-3598)
 - Usage | Model routing, light | panel headings and notes measure 2.53 to 1 | .usage-panel-head, .usage-sub, .usage-empty; cause not found | use the readable text colour; check by eye
 - Usage and Wireframe | Send to | greyed out in test data with no reason shown | src/ShellV2StationFrame.tsx:177 | add a reason, or hide it
-- Release | Hold releases | form asks for a "Commit hash" | src/stations/ReleaseView.tsx:227 | fill in the current version by itself (Release has another owner)
 - Release | Freeze release scope with empty boxes | only the browser's own "fill this in" hint | src/stations/ReleaseView.tsx:227 | same
 
 ### Second walk: Feature page and Decide (findings as walked; the Decide and proposal card ones were fixed later on hub-final-walk and hub-decide-skips, except See it > Open with a data: address)
@@ -64,11 +62,25 @@ Known false alarms here: pressing the page or section already open; Retry when t
 Changed and tested (test/station-send-to-browser.test.mjs is new): Send to opens and says why it cannot send; "Crunch mode" in More; the network warning, Before you leave, While you were away and two Settings rows in plain words.
 Also fixed and tested in test/chat-mock-browser.test.mjs (dark and light): Settings > Done has dark text in light; a tool line under the pointer is readable (its words kept a muted colour on violet); Agent traffic shows names, or "Another agent" when the sender is not in the list; plain words in Secure input, Settings > Team and Settings > About.
 Left:
-- Chat | the Secure input menu item's tooltip still says "0600 temp file" | src/Composer.tsx:945, src/BoringComposerBar.tsx:48 | plain words in the new look (test/secret-input.test.mjs pins the Composer one)
-- Settings, Team | "Reset to disk" and the id, path and token fields are still technical | src/TeamSettingsModal.tsx | plain words in the new look
 - Settings, About | Done (hub-unstick-asks): Unstick lists what it found and closes only what is picked | server/unstick.mjs | nothing
-- Project rail | Delete folder uses the browser's own box | src/ShellV2ProjectRail.tsx | in-page confirm
+- Done on hub-walk-leftovers: folder boxes (new, rename, delete) are in the page; plain words for the Secure input tooltip, Settings > Team, the Hold releases form and errors on the proposal card (original text under Details). No browser test yet reads the new Team labels, the tooltip, the release labels or the proposal error.
+- Any project's folder menu | a failed Move to, Back to or Remove from folder still shows a browser alert | src/CommandPalette.tsx (`fail` in teamCtxItems) | show the error in the page
+- Settings search | still lists "Path matchers" and "Token thresholds" | src/prefs.ts:480,483 | plain words in the new look
 - Not walked: the rail on Home, the rail with folders, controls inside the other Settings sections, Apply to Promise in chat (shows on hover, the script could not reach it), Search chats
+
+### Fourth walk: rail with folders, Home, Settings (Hub370, partial; no code changed yet)
+Walked at 1440x900 on test data with three folders (one asleep). Dark: every rail control and Home's top half. Dark and light: Settings > App, Chat, Notifications, New Agent defaults, Keybindings. Settings > Profiles, Team, Remote Control and About were opened and read, not clicked.
+Fixed after the walk by Hub372, new look only (Models & Providers in both looks):
+- More > Search chats | opens, but its box is the browser's plain grey input and says "Search all transcripts…" | TranscriptSearch, src/CommandPalette.tsx:754 | wrap the input in .boring-palette-input as the command palette does; say "Search chats"
+- Search chats | "No results found", though it only reads 12 chats and their last 60 entries | searchTranscripts, src/CommandPalette.tsx:711 | say what was searched
+- Settings > Reset section, Keybindings > Reset all | browser confirm box | src/SettingsHome.tsx:231, src/KeybindingsEditor.tsx:48 | ask in the page
+- Settings > Team | "this Squad's Storybook opens Studio instead of the EFI view" | src/TeamSettingsModal.tsx:254 | plain words
+- Settings > Models & Providers | a usage answer without totals takes down the whole screen (seen with bad test data) | src/RunnerSettingsSection.tsx:40 | ignore usage without totals
+- Settings > App > Revert One Chat | the confirm step says "Revert to classic" | src/SettingsHome.tsx:621 | plain words
+- Feature page before the agent list arrives | says "Opening agent…" | src/BoringAde.tsx:1822 | "Opening…"
+False alarms: "Opening agent…" that never ends (test data without an agent list); "2 to try" (it moves to Ready to try); Enable alerts (not explained by the walk: check by hand that it shows a reason when permission is refused).
+Not walked: Home's cards inside an open folder (the walker had folded it), clicks in Settings > Team, Remote Control, Models & Providers, Profiles and About, Apply to Promise, results in Search chats.
+Tools: ~/.vibesquad/scratch/VibeSquad/hub370 (walk.sh, probe.sh, home-append.mjs with folders, an agent list and provider data in fx.json).
 
 ## Old cards
 - idea-3607 Darkroom "Make the N missing": the button, the list and the confirm step work. The Painting state was not checked.

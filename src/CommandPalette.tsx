@@ -12,13 +12,14 @@ import { openDarkroom } from "./darkroomNavigation";
 import { clampCtxMenu, rootZoom } from "./pinMenuPlace";
 import { isStorybookMissing, openStorybook, useStorybookProbes } from "./StorybookView";
 import { paletteWindow } from "./paletteWindow";
+import { useSkin } from "./useSkin";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { LaneStageBadges, useLaneStages } from "./LaneStageBadges";
 import { runnerFetchTimeline } from "./runnerBridge";
 import { DEMO } from "./demoFlag";
 import { clearCtxAnchor, ctxTabAction, markCtxAnchor, rememberCtxAnchor, restoreFocusReturn, scrollClosesCtxMenu } from "./ctxMenuLogic";
 import { getPanes, openAgent, subscribePanes } from "./panes";
-import { AGENT_TYPE_LABEL, UNASSIGNED, getTeams, type FolderDef, type Member, type TeamView } from "./teams";
+import { AGENT_TYPE_LABEL, UNASSIGNED, getTeams, type FolderDef, type Member, type TeamDef, type TeamView } from "./teams";
 import { setCrunchMode, setLaneCrunchMode } from "./CrunchToggle";
 import { getCurrentSquadId } from "./currentSquad";
 import { crunchLanePaletteItems, crunchPaletteItems, isLaneRemoved, laneCrunchValue, nextLaneCrunch } from "./crunchMode";
@@ -29,7 +30,7 @@ import { getLastFolder, patchTeamsFolder, setLastFolder } from "./boringFolders"
 import type { Pin } from "./pins";
 import { Ago, cleanTitle } from "./ui";
 import { settingsPaletteItems, useKeyBindings } from "./prefs";
-import { FIXED_SHORTCUTS, KEY_COMMANDS, bindingLabel, comboFromEvent, firesWhileTyping, resolveCommand, type Bindings, type KeyScope } from "./keymap";
+import { FIXED_SHORTCUTS, KEY_COMMANDS, commandLabel, bindingLabel, comboFromEvent, firesWhileTyping, resolveCommand, type Bindings, type KeyScope } from "./keymap";
 import { openInFiles, QuickOpen, type NavAgent } from "./QuickOpen";
 import { FindInFiles } from "./FindInFiles";
 import { prefillOverlordChat } from "./prefillOverlordChat";
@@ -118,6 +119,8 @@ export type PaletteItem = PaletteTarget & {
   kind: "agent" | "team" | "lane" | "card" | "decision" | "plan" | "action";
   label: string;
   hint: string;
+  /** Extra words that find this entry but are not shown. */
+  keywords?: string;
   /** Lowercased structured alias for ranking exact jumps (e.g. a lead's lane name without its display star/ordinal). */
   rankKey?: string;
   ts?: string | null;
@@ -132,7 +135,7 @@ export function filterPalette(items: PaletteItem[], q: string): PaletteItem[] {
   if (!needle) return items;
   const terms = needle.split(/\s+/);
   return items.filter((it) => {
-    const hay = `${it.label} ${it.hint} ${it.objectRef ?? ""}`.toLowerCase();
+    const hay = `${it.label} ${it.hint} ${it.objectRef ?? ""} ${it.keywords ?? ""}`.toLowerCase();
     return terms.every((t) => hay.includes(t));
   });
 }
@@ -544,7 +547,9 @@ function AgentOpConfirmHost() {
 }
 
 /** Team ⋯ menu entries (stop / interrupt all running agents in the team, each with a confirm). Both cancel the current turn through stopAgents: the runner has no bare-interrupt route. */
-export function teamCtxItems(view: TeamView, opts?: { folders?: FolderDef[] }): CtxItem[] {
+export function teamCtxItems(view: TeamView, opts?: { folders: FolderDef[]; onNewFolder: (team: TeamDef) => void;
+  /** Called after a folder move with the message to show ("" when it worked). Without it a failure uses the browser's own box. */
+  onFolderResult?: (error: string) => void }): CtxItem[] {
   const targets = bulkStopTargets(
     view.members.map((m) => ({ agent: m.agent, teamId: view.team.id })),
     { teamId: view.team.id },
@@ -565,9 +570,12 @@ export function teamCtxItems(view: TeamView, opts?: { folders?: FolderDef[] }): 
       },
     },
   ];
-  if (opts?.folders) {
+  if (opts) {
     // B11b: folder actions (Normal sidebar). Current folder is shown checked and inert.
-    const fail = (r: { ok: boolean; error?: string }) => { if (!r.ok) window.alert(`Folder change failed: ${r.error ?? "unknown error"}`); };
+    const fail = (r: { ok: boolean; error?: string }) => {
+      if (opts.onFolderResult) opts.onFolderResult(r.ok ? "" : `${view.team.name} did not move: ${r.error ?? "unknown error"}`);
+      else if (!r.ok) window.alert(`Folder change failed: ${r.error ?? "unknown error"}`);
+    };
     const cur = view.team.folder;
     const last = !cur ? getLastFolder(view.team.id) : undefined;
     const back = last && opts.folders.some((f) => f.name === last) ? last : undefined;
@@ -586,11 +594,7 @@ export function teamCtxItems(view: TeamView, opts?: { folders?: FolderDef[] }): 
     items.push({
       label: "New folder…",
       separatorBefore: rows.length === 0 && !back,
-      run: () => {
-        const name = window.prompt("New folder name")?.trim();
-        if (!name) return;
-        void patchTeamsFolder({ op: "createFolder", name }).then((r) => (r.ok ? patchTeamsFolder({ op: "setTeamFolder", teamId: view.team.id, folder: name }) : r)).then((r) => { if (r.ok) setLastFolder(view.team.id, null); fail(r); });
-      },
+      run: () => opts.onNewFolder(view.team),
     });
     // PLAN_PROJECT_ORDER O1: Main flag + keyboard/phone reorder inside the folder/list (Normal sidebar only: Psycho passes no folders).
     const known = knownFolderNames(opts.folders);
@@ -656,19 +660,20 @@ export function laneCtxItems(
 // ---- shortcut cheat sheet -----------------------------------------------------------------
 
 /** Effective (rebindable) bindings first, then the fixed ones, as [row key, keys, label]. Unbound commands are left out. */
-export function shortcutRows(b: Bindings): [string, string, string][] {
-  const bound = KEY_COMMANDS.flatMap<[string, string, string]>((c) => (bindingLabel(b, c.id) ? [[c.id, bindingLabel(b, c.id), c.label]] : []));
+export function shortcutRows(b: Bindings, plain = false): [string, string, string][] {
+  const bound = KEY_COMMANDS.flatMap<[string, string, string]>((c) => (bindingLabel(b, c.id) ? [[c.id, bindingLabel(b, c.id), commandLabel(c, plain)]] : []));
   return [...bound, ...FIXED_SHORTCUTS.map<[string, string, string]>(([k, d]) => [`fixed:${k}`, k, d])];
 }
 
 function ShortcutSheet({ onClose, bindings, onEdit }: { onClose: () => void; bindings: Bindings; onEdit: () => void }) {
+  const plain = useSkin();
   return (
     <div className="modal-back" onMouseDown={onClose}>
       <div className="shortcut-modal" data-testid="shortcut-cheat-sheet" role="dialog" aria-label="Keyboard shortcuts" onMouseDown={(e) => e.stopPropagation()}>
         <h3>Keyboard shortcuts</h3>
         <table>
           <tbody>
-            {shortcutRows(bindings).map(([id, k, d]) => (
+            {shortcutRows(bindings, plain).map(([id, k, d]) => (
               <tr key={id}>
                 <td>
                   <kbd>{k}</kbd>
@@ -694,78 +699,109 @@ function ShortcutSheet({ onClose, bindings, onEdit }: { onClose: () => void; bin
 
 // ---- transcript search --------------------------------------------------------------------
 
-async function textsFor(agentId: string): Promise<string[]> {
+/** The chat's latest messages, or null when they could not be read in time. */
+async function textsFor(agentId: string): Promise<string[] | null> {
   if (DEMO) return [];
   try {
     const p = Promise.race([
       runnerFetchTimeline(agentId, { limit: 60 }),
-      new Promise<any>((r) => setTimeout(() => r({ entries: [] }), 600)),
+      new Promise<null>((r) => setTimeout(() => r(null), 600)),
     ]);
-    const t = await p;
+    const t = (await p) as any;
+    if (!t) return null;
     return ((t.entries ?? []) as any[])
       .map((e) => e?.item)
       .filter((it) => it && (it.type === "user_message" || it.type === "assistant_message") && typeof it.text === "string")
       .map((it) => it.text as string);
   } catch {
-    return [];
+    return null;
   }
 }
 
-export async function searchTranscripts(members: Member[], q: string): Promise<SearchHit[]> {
+const SEARCH_BATCH = 12;
+
+/** Searches one batch of chats, starting at `from`. `searched` counts the chats that could be read. */
+export async function searchTranscripts(members: Member[], q: string, from = 0): Promise<{ hits: SearchHit[]; searched: number }> {
   const query = q.trim();
-  if (!query) return [];
-  const candidates = members.slice(0, 12);
+  if (!query) return { hits: [], searched: 0 };
+  let searched = 0;
   const per = await Promise.all(
-    candidates.map(async (m) => {
+    members.slice(from, from + SEARCH_BATCH).map(async (m) => {
       const title = cleanTitle(m.agent.title) || m.agent.id.slice(0, 8);
       const own = snippetAround(title, query);
-      if (own) return { agentId: m.agent.id, title, team: m.team.name, snippet: own };
-      for (const text of await textsFor(m.agent.id)) {
+      if (own) {
+        searched++;
+        return { agentId: m.agent.id, title, team: m.team.name, snippet: own };
+      }
+      const texts = await textsFor(m.agent.id);
+      if (texts) searched++;
+      for (const text of texts ?? []) {
         const snippet = snippetAround(text, query);
         if (snippet) return { agentId: m.agent.id, title, team: m.team.name, snippet };
       }
       return null;
     }),
   );
-  return per.filter((h): h is SearchHit => !!h);
+  return { hits: per.filter((h): h is SearchHit => !!h), searched };
 }
 
+type SearchState = { hits: SearchHit[]; searched: number; next: number };
+
 function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onPick: (m: Member) => void; onClose: () => void }) {
+  const plain = useSkin();
   const [q, setQ] = useState("");
-  const [hits, setHits] = useState<SearchHit[] | null>(null);
+  const [found, setFound] = useState<SearchState | null>(null);
   const [busy, setBusy] = useState(false);
+  const run = useRef(0); // a newer search makes older answers stale
+  const input = useRef<HTMLInputElement>(null);
+  // New look: a routine roster refresh must not throw away the extra chats already searched.
+  const roster = plain ? members.length : members;
   useEffect(() => {
+    const id = ++run.current;
     if (!q.trim()) {
-      setHits(null);
+      setFound(null);
+      setBusy(false);
       return;
     }
-    let live = true;
     setBusy(true);
     const h = setTimeout(() => {
       void searchTranscripts(members, q).then((r) => {
-        if (live) {
-          setHits(r);
-          setBusy(false);
-        }
+        if (run.current !== id) return;
+        setFound({ ...r, next: SEARCH_BATCH });
+        setBusy(false);
       });
     }, 250);
     return () => {
-      live = false;
+      run.current++;
       clearTimeout(h);
     };
-  }, [q, members]);
+  }, [q, roster]);
+  const hits = found?.hits;
+  const left = found ? Math.max(0, members.length - found.next) : 0;
+  const searchMore = () => {
+    if (!found || busy) return;
+    const id = run.current;
+    setBusy(true);
+    input.current?.focus(); // the button goes away while searching
+    void searchTranscripts(members, q, found.next).then((r) => {
+      if (run.current !== id) return;
+      setFound({ hits: [...found.hits, ...r.hits.filter((h) => !found.hits.some((x) => x.agentId === h.agentId))], searched: found.searched + r.searched, next: found.next + SEARCH_BATCH });
+      setBusy(false);
+    });
+  };
+  const box = <input ref={input} autoFocus data-testid="transcript-search-input" value={q} placeholder={plain ? "Search chats…" : "Search all transcripts…"} aria-label={plain ? "Search chats" : undefined} onChange={(e) => setQ(e.target.value)} />;
   return (
     <div className="modal-back" onMouseDown={onClose}>
-      <div className="cmd-palette" data-testid="transcript-search" onMouseDown={(e) => e.stopPropagation()}>
-        <input autoFocus data-testid="transcript-search-input" value={q} placeholder="Search all transcripts…" onChange={(e) => setQ(e.target.value)} />
+      <div className="cmd-palette" data-testid="transcript-search" role={plain ? "dialog" : undefined} aria-label={plain ? "Search chats" : undefined} onMouseDown={(e) => e.stopPropagation()}>
+        {plain ? <div className="boring-palette-input">{box}</div> : box}
         <div className="cmd-list">
           {busy && <div className="cmd-empty muted">Searching…</div>}
-          {!busy && hits && hits.length === 0 && (
+          {!plain && !busy && hits && hits.length === 0 && (
             <div className="cmd-empty" data-testid="transcript-search-empty">
               No results found
             </div>
           )}
-          {!busy &&
+          {(!busy || plain) &&
             hits?.map((h) => (
               <button
                 key={h.agentId}
@@ -780,6 +816,17 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
                 <div className="small muted">{h.snippet}</div>
               </button>
             ))}
+          {plain && !busy && found && (
+            <div className="cmd-empty small" role="status" data-testid="transcript-search-scope">
+              {found.hits.length === 0 && "Nothing found so far. "}
+              Searched the latest messages in {found.searched} of {members.length} {members.length === 1 ? "chat" : "chats"}.{" "}
+              {left > 0 && (
+                <button type="button" className="btn ghost small" data-testid="transcript-search-more" onClick={searchMore}>
+                  Search {Math.min(left, SEARCH_BATCH)} more
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -873,6 +920,7 @@ export function CommandPaletteHost(props: {
   const laneStages = useLaneStages(mode === "palette");
   const [navAgent, setNavAgent] = useState<NavAgent | null>(null);
   const { bindings } = useKeyBindings();
+  const plain = useSkin();
   const [q, setQ] = useState("");
   const [sel, setSel] = useState(0);
   const [bound, setBound] = useState<PaletteItem | null>(null);
@@ -990,9 +1038,9 @@ export function CommandPaletteHost(props: {
     // 40-80 ms/s of main thread (docs/lanes/bug-chaser/perf-1206e.md).
     if (!paletteOpen) return [];
     if (bound) return [];
-    const act = (id: string, label: string): PaletteItem => {
+    const act = (id: string, label: string, keywords?: string): PaletteItem => {
       const keys = bindingLabel(bindings, id);
-      return { id: `action:${id}`, kind: "action", label: keys ? `${label} (${keys})` : label, hint: "" };
+      return { id: `action:${id}`, kind: "action", label: keys ? `${label} (${keys})` : label, hint: "", keywords };
     };
     const agents = all.map<PaletteItem>((m) => {
       const label = cleanTitle(m.agent.title) || m.agent.id.slice(0, 8);
@@ -1076,7 +1124,7 @@ export function CommandPaletteHost(props: {
       act("conference", "Conference Room"),
       act("quickOpen", "Quick Open File…"),
       act("findInFiles", "Find in Files…"),
-      act("search", "Search All Transcripts…"),
+      plain ? act("search", "Search Chats…", "transcripts") : act("search", "Search All Transcripts…"),
       act("shortcuts", "Keyboard Shortcuts"),
       act("settings", "Settings"),
       act("focus", "Toggle Focus Mode"),
@@ -1096,9 +1144,9 @@ export function CommandPaletteHost(props: {
       ...ops,
       ...(hasQuery ? [] : laneCrunches),
       // Last so an empty query still lists agents first; typing "settings" or a setting name finds them.
-      ...settingsPaletteItems().map<PaletteItem>((s) => ({ id: `action:${s.id}`, kind: "action", label: s.label, hint: "settings" })),
+      ...settingsPaletteItems().map<PaletteItem>((s) => ({ id: `action:${s.id}`, kind: "action", label: s.label, hint: "settings", keywords: s.keywords })),
     ];
-  }, [all, props.members, props.views, bindings, paletteOpen, q, storybookProbeRev, bound, cards, decisions, plans]);
+  }, [all, props.members, props.views, bindings, paletteOpen, q, storybookProbeRev, bound, cards, decisions, plans, plain]);
 
   const [showAll, setShowAll] = useState(false);
   useEffect(() => {

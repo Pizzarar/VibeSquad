@@ -1,4 +1,5 @@
-import { useEffect, type FormEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, type FormEvent, type ReactNode, type RefObject } from "react";
+import { getTeams, type FolderDef } from "./teams";
 import "./shellV2ProjectRail.css";
 
 /** The folder box shared by the project rail and Home. The parent closes it through `dialogRef` once a save worked. */
@@ -38,6 +39,21 @@ export function FolderDialog({ dialogRef, saving, title, submitLabel, pending, e
       </div>
     </form>
   </dialog>;
+}
+
+const NAMES_SHOWN = 5;
+
+/** What deleting a folder does to the projects in it. Moving out of a sleeping folder wakes them, so that is said too. */
+export function FolderDeleteNote({ folder }: { folder: FolderDef }) {
+  const ref = useRef<HTMLParagraphElement>(null);
+  // The button that opened this step is gone from the box: put the focus on Cancel, never on the delete button.
+  useEffect(() => { ref.current?.closest("form")?.querySelector<HTMLElement>(".shell-v2-rail-dialog-actions button")?.focus(); }, []);
+  const names = getTeams().filter(team => team.folder === folder.name).map(team => team.name || team.id);
+  const one = names.length === 1;
+  const more = names.length - NAMES_SHOWN;
+  return <p ref={ref} data-testid="folder-delete-note">{names.length === 0 ? "This folder is empty. Only the folder is deleted."
+    : `Only the folder is deleted. ${one ? "Its project stays and moves" : `Its ${names.length} projects stay and move`} out of the folder: ${names.slice(0, NAMES_SHOWN).join(", ")}${more > 0 ? ` and ${more} more` : ""}.`}
+    {names.length > 0 && folder.asleep && ` ${one ? "It wakes up, so its" : "They wake up, so their"} agents can start work again.`}</p>;
 }
 
 export function FolderNameField({ defaultValue = "" }: { defaultValue?: string }) {

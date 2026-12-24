@@ -127,26 +127,39 @@ test("rail folders move by drag and keyboard, persist, and respect read-only acc
 
     // Home's plain rail has the Manage box: submitting the unchanged name while a delete is saving must not close it.
     const { page: home } = await open("owner", 1920, "");
-    home.on("dialog", box => void box.accept());
+    let browserBoxes = 0;
+    home.on("dialog", box => { browserBoxes++; void box.dismiss(); });
     const manage = home.getByRole("dialog");
     await home.getByRole("button", { name: "Manage Pair folder", exact: true }).click();
+    const beforeDelete = edits.length;
+    await manage.getByRole("button", { name: "Delete folder", exact: true }).click();
+    await manage.getByRole("heading", { name: "Delete the folder Pair?" }).waitFor();
+    assert.match(await manage.getByTestId("folder-delete-note").textContent(), /^Only the folder is deleted\. Its 2 projects stay and move out of the folder: .*Garden.*\.$/);
+    assert.equal(await home.evaluate(() => document.activeElement?.textContent), "Cancel", "the focus is never on the delete button");
+    assert.equal(edits.length, beforeDelete, "asking deletes nothing");
     gate = new Promise(resolve => { release = resolve; });
     conflict = true;
-    const beforeDelete = edits.length;
-    await manage.locator("form").evaluate(form => {
-      [...form.querySelectorAll("button")].find(button => button.textContent === "Delete folder").click();
-      form.requestSubmit();
-    });
+    await manage.locator("form").evaluate(form => { form.requestSubmit(); form.requestSubmit(); });
     await home.waitForTimeout(100);
-    assert.equal(await manage.isVisible(), true, "Manage box still open while the delete is saving");
+    assert.equal(await manage.isVisible(), true, "the box is still open while the delete is saving");
     release();
     gate = null;
     await manage.getByRole("alert").getByText("teams.json changed").waitFor();
     conflict = false;
     assert.deepEqual(edits.slice(beforeDelete).map(op => op.op), ["deleteFolder"]);
+    await manage.getByRole("button", { name: "Cancel", exact: true }).click();
+    await manage.waitFor({ state: "detached" });
+    await home.getByRole("button", { name: "Manage Pair folder", exact: true }).click();
     await manage.getByRole("button", { name: "Rename", exact: true }).click();
     await manage.waitFor({ state: "detached" });
     assert.equal(edits.length, beforeDelete + 1, "an unchanged name still just closes the box");
+    await home.getByRole("button", { name: "Manage Pair folder", exact: true }).click();
+    await manage.getByRole("button", { name: "Delete folder", exact: true }).click();
+    await manage.getByRole("heading", { name: "Delete the folder Pair?" }).waitFor();
+    await manage.getByRole("button", { name: "Delete folder", exact: true }).click();
+    await manage.waitFor({ state: "detached" });
+    assert.equal(await home.getByRole("button", { name: "Manage Pair folder", exact: true }).count(), 0);
+    assert.equal(browserBoxes, 0, "no browser confirm");
 
     const { page: small } = await open("owner", 320);
     await small.getByTestId("phone-cockpit").waitFor();

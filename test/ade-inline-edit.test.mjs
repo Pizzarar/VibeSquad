@@ -163,7 +163,7 @@ test("FilesPanel / InlineEdit wiring: keyscope, key-command event, existing send
 
 test("review nits: cheat-sheet rows keyed by command id, stale-session guards, banner stats from live hunks", () => {
   const cp = src("CommandPalette.tsx");
-  assert.match(cp, /\[\[c\.id, bindingLabel\(b, c\.id\), c\.label\]\]/, "bound rows carry the command id");
+  assert.match(cp, /\[\[c\.id, bindingLabel\(b, c\.id\), commandLabel\(c, plain\)\]\]/, "bound rows carry the command id");
   assert.match(cp, /`fixed:\$\{k\}`/, "fixed rows get their own key");
   assert.match(cp, /<tr key=\{id\}>/);
   const ie = src("InlineEdit.tsx");

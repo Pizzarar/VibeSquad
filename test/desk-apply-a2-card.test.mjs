@@ -559,3 +559,26 @@ test("plain: a closed proposal says so and offers nothing", () => {
     assert.doesNotMatch(out, /proposal-apply-btn|proposal-apply-revoke|proposal-apply-notnow/);
   }
 });
+
+test("new look: a failure says what did not work in plain words and keeps the original text under Details; the old look shows it as is", () => {
+  const raw = "409 revision_conflict";
+  for (const [failure, words] of [["load", /could not be loaded/], ["apply", /go-ahead could not be saved/], ["revoke", /Taking it back did not work/]]) {
+    const out = html({ item: item("none"), plain: true, phase: "error", failure, error: raw });
+    const alert = out.match(/<p role="alert">([^<]*)<\/p>/)?.[1] ?? "";
+    assert.match(alert, words);
+    assert.ok(!alert.includes(raw));
+    assert.match(out, /<details data-testid="proposal-apply-error-details"><summary>Details<\/summary>409 revision_conflict<\/details>/);
+  }
+  const old = html({ item: item("none"), phase: "error", failure: "revoke", error: raw });
+  assert.match(old, /role="alert" class="proposal-apply-error">409 revision_conflict</);
+  assert.doesNotMatch(old, /proposal-apply-error-details/);
+});
+
+test("new look: the card's buttons and state use everyday words, with no id, revision, caps or authorize", () => {
+  const ready = html({ item: item("none"), plain: true });
+  assert.match(ready, />Go ahead</);
+  assert.match(html({ item: item("authorized", { buildAuthorization: { revision: 2 } }), plain: true }), />Take it back</);
+  assert.match(html({ item: item("none", { revision: 3, title: "New title" }), reviewed: prop({ revision: 2 }), plain: true }), />I have read the changes</);
+  const words = ready.replace(/<[^>]*>/g, " ");
+  assert.doesNotMatch(words, /prop-fixture1|\br2\b|Caps|Authoriz/);
+});

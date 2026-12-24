@@ -8,6 +8,7 @@ import { useSkin, useSkinChoice } from "./useSkin";
 import { getCurrentSquadId } from "./currentSquad";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams } from "./teams";
 import { Modal } from "./TeamActions";
+import { ResetConfirm } from "./ResetConfirm";
 import { TeamSettingsModal, type TeamSettingsPart } from "./TeamSettingsModal";
 import { PushNotificationControls, playAlertChime } from "./notifications";
 import { checkForUpdates, updateLabel, type UpdateCheck } from "./DiagnosticsModal";
@@ -157,10 +158,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
         {searching && <SearchResults hits={hits} q={q} onOpen={jumpTo} />}
         {NAV.filter((n) => visited.has(n.id)).map((n) => (
           <div key={n.id} hidden={searching || section !== n.id} data-testid={`settings-section-${n.id}`}>
-            <h2>
-              {n.label}
-              {PREF_SECTIONS.has(n.id) && <ResetSectionButton section={n.id as PrefSection} onDone={setMsg} />}
-            </h2>
+            {PREF_SECTIONS.has(n.id) ? <ResettableHeading section={n.id as PrefSection} onDone={setMsg} /> : <h2>{n.label}</h2>}
             {n.id === "app" && (
               <p className="settings-note" data-testid="settings-agents-keep-running">
                 Agents keep running when you close this window — they live in the VibeSquad runner.
@@ -218,24 +216,38 @@ function SearchResults({ hits, q, onOpen }: { hits: SettingHit[]; q: string; onO
   );
 }
 
-function ResetSectionButton({ section, onDone }: { section: PrefSection; onDone: (m: string) => void }) {
+function ResettableHeading({ section, onDone }: { section: PrefSection; onDone: (m: string) => void }) {
   usePrefsVersion();
-  const dirty = PREF_DEFS.some((d) => d.section === section && !d.readonly && !d.hidden && JSON.stringify(PREF_DEFAULTS[d.key]) !== JSON.stringify(getPref(d.key)));
-  return (
+  const inPage = useSkin();
+  const [asking, setAsking] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const label = navLabel(section as HomeSection);
+  const changed = PREF_DEFS.filter((d) => d.section === section && !d.readonly && !d.hidden && JSON.stringify(PREF_DEFAULTS[d.key]) !== JSON.stringify(getPref(d.key)));
+  const reset = () => {
+    resetSection(section);
+    onDone(`${label} settings reset to defaults`);
+  };
+  return (<>
+    <h2>
+    {label}
     <button
+      ref={trigger}
       className="btn ghost small"
       data-testid={`settings-reset-${section}`}
-      disabled={!dirty}
+      disabled={!changed.length}
+      aria-expanded={inPage ? asking : undefined}
       onClick={() => {
-        const label = navLabel(section as HomeSection);
-        if (!window.confirm(`Reset all ${label} settings to their defaults?`)) return;
-        resetSection(section);
-        onDone(`${label} settings reset to defaults`);
+        if (inPage) return setAsking((v) => !v);
+        if (window.confirm(`Reset all ${label} settings to their defaults?`)) reset();
       }}
     >
       Reset section
     </button>
-  );
+    </h2>
+    {inPage && asking && changed.length > 0 && (
+      <ResetConfirm title={`Reset the ${label} settings?`} names={changed.map((d) => d.label)} trigger={trigger} onConfirm={reset} onClose={() => setAsking(false)} />
+    )}
+  </>);
 }
 
 function PrefRow({ k, sectionTag }: { k: PrefKey; sectionTag?: string }) {
@@ -535,7 +547,7 @@ function ShellModeToggle() {
         <div className="settings-row-label">{plain ? "Old look layout" : "Shell frame"}</div>
         <div className="muted small">{plain ? "Only changes the old look. You will see it after you switch back to the old look." : "Switch the old look between Shell v2 and Classic. The new look has its own single top bar, so this has no effect there."}</div>
       </div>
-      <div className="settings-row-control" data-testid="settings-shell-toggle" role="group" aria-label="Shell frame" style={{ display: "flex", gap: 6 }}>
+      <div className="settings-row-control" data-testid="settings-shell-toggle" role="group" aria-label={plain ? "Old look layout" : "Shell frame"} style={{ display: "flex", gap: 6 }}>
         <button type="button" className={`btn small ${shell === "classic" ? "on" : "ghost"}`} aria-pressed={shell === "classic"} data-testid="settings-shell-back-classic" onClick={() => writeShell("classic")}>
           Back to Classic
         </button>
@@ -592,7 +604,7 @@ function RevertOneChatSetting() {
   const team = TEAMS.find(t => t.id.toLowerCase() === selectedId.toLowerCase()) ?? TEAMS[0];
   if (!team) return null;
   const projectName = team.name || team.id;
-  const { count, enabled, title } = revertState(team, projectName);
+  const { count, enabled, title } = revertState(team, projectName, plain);
   const run = async () => {
     setConfirming(false);
     setBusy(true);
@@ -601,7 +613,7 @@ function RevertOneChatSetting() {
       const result = await revertProjectToClassic(team.id, { revision: () => snapshotTeams().revision, refresh: refreshTeams });
       if (result.ok) {
         if (result.revision) applyControllerRevert(team.id, result.revision);
-        setNote({ text: revertNote(result), error: false });
+        setNote({ text: revertNote(result, plain), error: false });
       } else {
         setNote({ text: `Revert failed: ${result.error}`, error: true });
       }
@@ -616,9 +628,9 @@ function RevertOneChatSetting() {
         <div className="settings-row-label">Revert One Chat</div>
         <div className="muted small">{plain ? "Send a project back to the older chat, with a separate chat for each area of work." : "Switch every lane of a project back to the classic lane chat controller."}</div>
         {confirming && (
-          <div className="small" style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }} role="alertdialog" aria-label={`Revert ${projectName} to the classic controller`} data-testid="settings-revert-one-chat-confirm">
-            <span>{revertConfirmText(projectName, count)}</span>
-            <button type="button" className="btn small" data-testid="settings-revert-one-chat-yes" onClick={() => void run()}>Revert to classic</button>
+          <div className="small" style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }} role="alertdialog" aria-label={plain ? `Send ${projectName} back to the older chat` : `Revert ${projectName} to the classic controller`} data-testid="settings-revert-one-chat-confirm">
+            <span>{revertConfirmText(projectName, count, plain)}</span>
+            <button type="button" className="btn small" data-testid="settings-revert-one-chat-yes" onClick={() => void run()}>{plain ? "Use the older chat" : "Revert to classic"}</button>
             <button type="button" className="btn ghost small" data-testid="settings-revert-one-chat-no" onClick={() => setConfirming(false)}>Keep as is</button>
           </div>
         )}

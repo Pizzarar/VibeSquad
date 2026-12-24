@@ -14,7 +14,8 @@ import { formatSize, stageFiles, type useAttachments } from "./attachments";
 import { isImeComposing, shouldComposerSubmit } from "./IdeaInbox";
 import { SecretInputPopover } from "./SecretInputPopover";
 import { ComposerMore } from "./ComposerMore";
-import { BoringComposerBar } from "./BoringComposerBar";
+import { BoringComposerBar, PLAIN_SECRET_TITLE } from "./BoringComposerBar";
+import { useSkin } from "./useSkin";
 import { UtilityIcon } from "./utilityIcons";
 import type { useAgentConfig } from "./useAgentConfig";
 import { composerKeyAction, usePref } from "./prefs";
@@ -255,6 +256,7 @@ export function Composer({
     };
     requestAnimationFrame(place);
   };
+  const plainWords = useSkin();
   const [dragOver, setDragOver] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -942,7 +944,7 @@ export function Composer({
             {
               key: "secret",
               label: "🔒 Secure input",
-              title: "Insert sealed secret (written to 0600 temp file, never shown in chat)",
+              title: plainWords ? PLAIN_SECRET_TITLE : "Insert sealed secret (written to 0600 temp file, never shown in chat)",
               ariaLabel: "Secure Input",
               testid: "composer-secret-btn",
               onSelect: () => setSecretOpen((v) => !v),

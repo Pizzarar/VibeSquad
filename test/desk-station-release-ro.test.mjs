@@ -81,7 +81,18 @@ test("labels, note, and neutral loading/error states", () => {
   assert.match(render(releaseMeta(freeze), [], { error: "boom" }), /Could not load the team feed: boom[\s\S]*Couldn&#x27;t read the log/);
 });
 
-test("read-only: only GET requests, no write path or request button", async () => {
+// Hold releases saves the project's release scope on purpose: one read of the newest commit, one save through the freeze action.
+const HOLD_READ = "fetchHubCwd({ squad: team, lane }, (url) => fetch(url, { signal: ctrl.signal }))";
+const HOLD_SAVE = "const [, freezeAction] = directionPaletteActions(team.id, team.direction, ownerCanEdit, (next) => saveTeamDirection(team.id, next));";
+const HOLD_RUN = "await freezeAction.run(payload ? { ...payload, at: new Date().toISOString() } : undefined);";
+/** The source without the first copy of each hold line; a missing line means the hold changed and this check needs a fresh look. */
+const withoutHold = (src) => [HOLD_READ, HOLD_SAVE, HOLD_RUN].reduce((out, piece) => {
+  assert.ok(out.includes(piece), `Hold releases no longer contains: ${piece}`);
+  return out.replace(piece, "");
+}, src);
+const writePaths = (src) => src.match(/\bfetch\(|\bmethod\s*[:,}]|localStorage|sessionStorage|[aA]ction\.run\(|\bdirectionPaletteActions\(|\b(?:save|post|patch|put|delete|remove|create)[A-Z]\w*\(|\bvsGit(?!ReleaseTip\b)\w+\(/g) ?? [];
+
+test("read-only: only GET requests, no write path or request button except the Hold releases save", async () => {
   const calls = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
@@ -96,9 +107,16 @@ test("read-only: only GET requests, no write path or request button", async () =
   assert.ok(calls.length >= 1);
   assert.deepEqual(calls.filter((c) => c.method !== "GET"), []);
   assert.match(readFileSync(new URL("../src/stations/release.tsx", import.meta.url), "utf8"), /import \{ fetchLog \} from "\.\.\/TeamFeed"/);
-  for (const f of ["release.tsx", "ReleaseView.tsx", "releaseLogic.ts"]) {
-    const src = readFileSync(new URL(`../src/stations/${f}`, import.meta.url), "utf8");
-    assert.doesNotMatch(src, /postLog|postReleaseRequest|method:\s*["'](POST|PUT|DELETE|PATCH)|localStorage|sessionStorage|\bfetch\(/, f);
-  }
+  const read = (f) => readFileSync(new URL(`../src/stations/${f}`, import.meta.url), "utf8");
+  for (const f of ["ReleaseView.tsx", "releaseLogic.ts"]) assert.deepEqual(writePaths(read(f)), [], f);
+  const station = read("release.tsx");
+  assert.deepEqual(writePaths(withoutHold(station)), [], "release.tsx");
+
+  // Hold releases is the only exception: any other write, or a second use of the hold's own helpers, is still caught.
+  for (const extra of [
+    'fetch("/x", { method: "POST" });', "fetch(url, { signal: ctrl.signal, method });", 'request("/x", { method: "PUT" });',
+    "saveTeamDirection(team.id, {});", "saveTeams((t) => t);", "patchTeamsFolder(op);", "postLog(team.id);", "vsGitPush(cwd);", "polishAction.run();",
+    'localStorage.setItem("a", "b");', HOLD_SAVE, HOLD_READ,
+  ]) assert.notDeepEqual(writePaths(withoutHold(`${station}\n${extra}`)), [], extra);
   assert.doesNotMatch(render(releaseMeta(freeze)), /<button/);
 });
