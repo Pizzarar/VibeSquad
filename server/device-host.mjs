@@ -10,6 +10,7 @@
 //  - callers get opaque ids; raw serials stay inside the host's id<->serial map and are redacted from all output.
 import { spawn } from "node:child_process";
 import net from "node:net";
+import { Duplex } from "node:stream";
 import { randomBytes, randomInt } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { endianness, homedir } from "node:os";
@@ -45,6 +46,7 @@ function assertAdbArgs(args) {
   if (kind === "forward") {
     if (rest.length === 3 && rest[0] === "--no-rebind" && /^tcp:\d{1,5}$/.test(rest[1]) && /^localabstract:[A-Za-z0-9_.-]+$/.test(rest[2])) return;
     if (rest.length === 2 && rest[0] === "--remove" && /^tcp:\d{1,5}$/.test(rest[1])) return;
+    if (rest.length === 1 && rest[0] === "--list") return; // read-only: forward removal is reconciled against it
   }
   throw new DeviceHostError("ADB_SUBCOMMAND", "adb command shape not allowed");
 }
@@ -234,6 +236,82 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const EMU_PORT_MIN = 5554, EMU_PORT_MAX = 5680; // even console ports; adb serial is emulator-<port>
 const FORWARD_PORT_MIN = 20000, FORWARD_PORT_MAX = 60000;
 const DEVICE_SPEC_RE = /^localabstract:[A-Za-z0-9_.-]+$/;
+// Stream lease (idea-2868 L1, docs/PLAN_PHONE_STREAM_LEASE_1224.md): a stop pass retries exactly 3 times with this backoff,
+// each try waiting up to scrcpyStopTimeoutMs for the killed child to settle; then the lease is `stuck` (no infinite timer).
+const SCRCPY_STOP_TIMEOUT_MS = 5000;
+const LEASE_RETRY_MS = [250, 1000, 3000];
+/** Fixed on-device path for the pushed scrcpy server jar. */
+const SCRCPY_DEVICE_JAR = "/data/local/tmp/vs-scrcpy-server.jar";
+const SCRCPY_OPTION_KEYS = new Set(["log_level", "control", "max_size", "video_bit_rate", "max_fps", "cleanup", "power_on", "stay_awake",
+  "show_touches", "send_device_meta", "send_frame_meta", "send_dummy_byte", "send_codec_meta", "display_id", "video", "power_off_on_close"]);
+/** `adb forward --list` text ("<serial> tcp:<port> <remote>" per line) -> whether local spec tcp:<port> is listed. */
+const listHasPort = (text, port) => String(text).split(/\r?\n/).some((line) => line.trim().split(/\s+/)[1] === `tcp:${port}`);
+/** Read exactly one byte (the scrcpy dummy byte) or fail: EOF/error/close/timeout -> null. Leaves the rest unread. */
+function readFirstByte(sock, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; clearTimeout(t); sock.off("readable", onReadable); sock.off("end", onEnd); sock.off("error", onEnd); sock.off("close", onEnd); resolve(v); };
+    const onReadable = () => { const b = sock.read(1); if (b) finish(b[0]); };
+    const onEnd = () => finish(null);
+    const t = setTimeout(onEnd, timeoutMs);
+    sock.on("readable", onReadable); sock.once("end", onEnd); sock.once("error", onEnd); sock.once("close", onEnd);
+    if (sock.destroyed || sock.readableEnded) onEnd(); else onReadable();
+  });
+}
+/** Resolve true once `sock` has at least one unread byte (peeked and put back), false on EOF/error/close/timeout. */
+function waitReadable(sock, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; clearTimeout(t); sock.off("readable", onReadable); sock.off("end", onEnd); sock.off("error", onEnd); sock.off("close", onEnd); resolve(v); };
+    const onReadable = () => { const b = sock.read(); if (b?.length) { sock.unshift(b); finish(true); } };
+    const onEnd = () => finish(false);
+    const t = setTimeout(onEnd, timeoutMs);
+    sock.on("readable", onReadable); sock.once("end", onEnd); sock.once("error", onEnd); sock.once("close", onEnd);
+    if (sock.destroyed || sock.readableEnded) onEnd(); else onReadable();
+  });
+}
+/** Validated scrcpy server argv (after `-P <port>`): fixed shape, tunnel_forward/no audio/h264 forced, never adb reverse. */
+function scrcpyServerArgs(serial, scid, version, kv) {
+  const args = ["-s", serial, "shell", `CLASSPATH=${SCRCPY_DEVICE_JAR}`, "app_process", "/", "com.genymobile.scrcpy.Server", version, `scid=${scid}`,
+    ...kv, "tunnel_forward=true", "audio=false", "video_codec=h264"];
+  assertAdbArgs(args);
+  return args;
+}
+function validateLeaseOpts(o) {
+  if (!o || typeof o !== "object") throw new DeviceHostError("BAD_ARGS", "stream lease options must be an object");
+  if (typeof o.version !== "string" || !/^\d{1,3}\.\d{1,3}(?:\.\d{1,3})?$/.test(o.version)) throw new DeviceHostError("BAD_ARGS", "bad scrcpy version");
+  if (!o.skipPush && (typeof o.serverPath !== "string" || !o.serverPath)) throw new DeviceHostError("BAD_ARGS", "serverPath (the scrcpy server jar) is required unless skipPush");
+  const kv = [];
+  for (const [k, v] of Object.entries(o.options ?? {})) {
+    if (!SCRCPY_OPTION_KEYS.has(k)) throw new DeviceHostError("BAD_ARGS", `scrcpy option not allowed: ${String(k).slice(0, 40)}`);
+    const val = String(v);
+    if (!/^[A-Za-z0-9._-]{1,32}$/.test(val)) throw new DeviceHostError("BAD_ARGS", `bad value for scrcpy option ${k}`);
+    kv.push(`${k}=${val}`);
+  }
+  const ms = (v, d) => (Number.isInteger(v) && v > 0 && v <= 600_000 ? v : d);
+  return { version: o.version, serverPath: o.serverPath, skipPush: !!o.skipPush, kv,
+    connectTimeoutMs: ms(o.connectTimeoutMs, 15_000), attemptTimeoutMs: ms(o.attemptTimeoutMs, 3000), retryMs: ms(o.retryMs, 150) };
+}
+
+/**
+ * Internal per-device record (never handed out: callers get the handle from acquireStreamLease). State machine and rules:
+ * docs/PLAN_PHONE_STREAM_LEASE_1224.md. `stopP` holds ONLY an in-flight stop pass and is cleared when that pass settles.
+ */
+class StreamLease {
+  state = "starting"; // starting | active | stopping | stuck | closed
+  scrcpyChild = null; childSettled = false; childGone = null;
+  forwardPorts = new Set(); // ports this lease created and has not yet confirmed gone
+  streams = new Set();      // every socket / ssh bridge opened to the forward (attempts, video, control)
+  inflight = new Set();     // raw adb exec promises that may still create or remove a forward (stop passes wait for them)
+  stopP = null; startP = null;
+  constructor(deviceId, serial, opts) { this.deviceId = deviceId; this.serial = serial; this.opts = opts; }
+  get held() {
+    const h = [];
+    if (this.scrcpyChild && !this.childSettled) h.push("server");
+    if (this.forwardPorts.size) h.push("forward");
+    return h;
+  }
+}
 
 // Per-machine state shared by every host object for the same target ("local" / "ssh:<alias>"): the boot queue and the
 // console ports we handed out, plus `unresolved` (the adb server PORTS whose detached launch outcome was lost: a port stays in the set until a host verifying THAT port succeeds in verifyRecovery). A second object for the same machine therefore cannot race the first.
@@ -253,9 +331,14 @@ class BaseHost {
   #bySerial = new Map(); // serial -> id
   #children = new Map(); // id -> emulator child we started
   #forwards = new Map(); // id -> Set of local ports we created
-  /** `t` is the private transport: { run(file,args,opts), spawn(file,args), stage(localPath, fn), sdkPaths({timeoutMs}), portFree(p) }. */
-  constructor(targetKey, t, serverPort = DEFAULT_ADB_SERVER_PORT, { forwardTimeoutMs = DEFAULT_ADB_TIMEOUT_MS, emuExitBudgetMs = EMU_EXIT_BUDGET_MS } = {}) { this.targetKey = targetKey; this.#t = t; this.#state = stateFor(targetKey); this.#serverPort = serverPort; this.#fwdTimeout = forwardTimeoutMs; this.#emuExitBudget = emuExitBudgetMs; }
-  #fwdTimeout; #emuExitBudget;
+  /** `t` is the private transport: { run(file,args,opts), spawn(file,args), connect(port), kill?(child), stage(localPath, fn), sdkPaths({timeoutMs}), portFree(p) }. */
+  constructor(targetKey, t, serverPort = DEFAULT_ADB_SERVER_PORT, { forwardTimeoutMs = DEFAULT_ADB_TIMEOUT_MS, emuExitBudgetMs = EMU_EXIT_BUDGET_MS, scrcpyStopTimeoutMs = SCRCPY_STOP_TIMEOUT_MS, leaseRetryMs = LEASE_RETRY_MS } = {}) {
+    this.targetKey = targetKey; this.#t = t; this.#state = stateFor(targetKey); this.#serverPort = serverPort; this.#fwdTimeout = forwardTimeoutMs ?? DEFAULT_ADB_TIMEOUT_MS; this.#emuExitBudget = emuExitBudgetMs ?? EMU_EXIT_BUDGET_MS;
+    this.#scrcpyStopTimeoutMs = scrcpyStopTimeoutMs ?? SCRCPY_STOP_TIMEOUT_MS;
+    this.#leaseRetryMs = Array.isArray(leaseRetryMs) && leaseRetryMs.length === 3 && leaseRetryMs.every((n) => Number.isInteger(n) && n >= 0) ? [...leaseRetryMs] : [...LEASE_RETRY_MS]; // always exactly 3 bounded retries
+  }
+  #fwdTimeout; #emuExitBudget; #scrcpyStopTimeoutMs; #leaseRetryMs;
+  #leases = new Map(); // id -> StreamLease: the ONE owner of a device's scrcpy child, its forwards and its sockets
   #unconfirmedEmus = new Set(); // ids whose remote stop could not be confirmed after a failed boot: ownership is kept
   #serverPort; #running = false; #stopping = 0; #startP = null; #chain = Promise.resolve(); #ops = 0; #poisoned = false;
   /** Poisoned, or a lost detached launch is still unresolved for this target: both need verifyRecovery() before the host is trusted (or replaced) again. */
@@ -387,9 +470,17 @@ class BaseHost {
     });
   }
   async #shutdownOp() {
+    // One final stop pass per stream lease FIRST (joining an in-flight pass, fresh from stuck). A lease that stays stuck keeps
+    // its child and forwards: kill-server is skipped (the forwards stay pinned for /reset or a later shutdown) and we throw.
+    const stuck = await this.#stopAllLeases();
+    if (stuck.length) {
+      const e = new DeviceHostError("SHUTDOWN_UNCONFIRMED", `stream teardown unconfirmed for ${stuck.join(", ")}; adb kill-server skipped and their forwards kept, retry /reset or shutdown()`);
+      e.stuck = stuck;
+      throw e;
+    }
     const adb = (await this.#t.sdkPaths({ timeoutMs: 20_000 })).adb;
     if (await this.#stopAndConfirm(adb, "shutdown")) {
-      this.#running = false; this.#forwards.clear();
+      this.#running = false; this.#clearUnpinnedForwards();
       // An empty port right after a lost launch proves nothing (the launch may still land): same snapshots, same non-answer.
       if (this.#state.unresolved.has(this.#serverPort)) throw new DeviceHostError("SHUTDOWN_UNCONFIRMED", `a detached adb launch on ${this.targetKey} has an unknown outcome; the port is empty now but that does not prove it stays stopped. Verify/kill on the device host, then call verifyRecovery()`);
       return { stopped: true };
@@ -405,6 +496,12 @@ class BaseHost {
     this.#stopping++;
     return this.#enqueue(async () => {
       try {
+        const stuck = await this.#stopAllLeases(); // stream leases first; a stuck one keeps its forwards pinned (never cleared below)
+        // Unlike shutdown(), kill-server still runs with a stuck lease: (1) it is the recovery proof itself (a poisoned host may
+        // hold a non-loopback listener, the bigger risk), and (2) it orphans nothing. The lease stays in #leases holding its
+        // scrcpyChild handle and its pinned ports (#clearUnpinnedForwards keeps them); that child is an `adb shell` client of
+        // the server we kill, so it loses its session and exits, and the next /reset pass sees it settled and the forwards gone
+        // from `forward --list`. shutdown() skips kill-server only because the process exits right after and the handle is lost.
         const adb = (await this.#t.sdkPaths({ timeoutMs: 20_000 })).adb;
         for (const id of [...this.#unconfirmedEmus]) {
           const serial = this.#byId.get(id);
@@ -413,8 +510,8 @@ class BaseHost {
         if (!(await this.#stopAndConfirm(adb, "recovery verify"))) throw new DeviceHostError("RECOVERY_UNCONFIRMED", `could not confirm the adb server on port ${this.#serverPort} stopped; host stays poisoned`);
         for (const id of this.#unconfirmedEmus) { const c = this.#children.get(id); if (c && alive(c)) killTree(c.pid, { sync: true }); this.#children.delete(id); const sr = this.#byId.get(id); if (sr) this.#state.ports.delete(Number(sr.slice("emulator-".length))); }
         this.#unconfirmedEmus.clear();
-        this.#poisoned = false; this.#state.unresolved.delete(this.#serverPort); this.#running = false; this.#forwards.clear();
-        return { recovered: true };
+        this.#poisoned = false; this.#state.unresolved.delete(this.#serverPort); this.#running = false; this.#clearUnpinnedForwards();
+        return stuck.length ? { recovered: true, stuck } : { recovered: true };
       } finally { this.#stopping--; }
     });
   }
@@ -482,7 +579,7 @@ class BaseHost {
       const id = this.#idFor(m[1]);
       out.push({ id, serial: id, state: m[2], kind: m[1].startsWith("emulator-") ? "emulator" : "phone" }); // serial = opaque id
     }
-    for (const [s, id] of [...this.#bySerial]) if (!seen.has(s) && !this.#children.has(id)) { this.#bySerial.delete(s); this.#byId.delete(id); }
+    for (const [s, id] of [...this.#bySerial]) if (!seen.has(s) && !this.#children.has(id) && !this.#leases.has(id)) { this.#bySerial.delete(s); this.#byId.delete(id); }
     return out;
   }
 
@@ -541,7 +638,7 @@ class BaseHost {
    * kill-server exited 0 AND that the port is no longer listening. Anything else poisons the host and keeps all handles.
    * `ambiguous` = we never saw adb's answer (timeout, ssh drop): first look at the port; no listener means nothing to undo.
    */
-  async #rollbackForward(serial, port, cause, { ambiguous = false } = {}) {
+  async #rollbackForward(serial, port, cause, { ambiguous = false, except = null } = {}) {
     console.error(`[device-host] REFUSED forward on port ${port}: ${cause.message}`);
     let removed = false;
     try { removed = (await this.#adbRedacted(["-s", serial, "forward", "--remove", `tcp:${port}`], { timeoutMs: 15_000 })).code === 0; } catch { /* below */ }
@@ -552,30 +649,58 @@ class BaseHost {
       try { listening = (await this.#t.listeners(port, { timeoutMs: 10_000 })).length > 0; } catch { /* unknown */ }
       // Only a SUCCESSFUL remove plus an empty port ends the rollback usable; an empty snapshot after a failed/errored remove
       // proves nothing (the forward may land later, and any fixed delay can be outlasted), so go on to kill-server.
-      if (removed && !listening) return;
-    } else if (removed) return;
+      if (removed && !listening) return true;
+    } else if (removed) return true;
     console.error(`[device-host] forward --remove failed for port ${port}; killing our adb server to drop all its forwards`);
+    // kill-server ends every stream's adb session underneath it: stop the stream leases (other than the caller's own, which
+    // tears itself down when its start throws) first. A lease that stays stuck keeps its forwards pinned below.
+    await this.#stopAllLeases(except);
     let safe = false;
     try {
       const k = await this.#adb(["kill-server"], { timeoutMs: 15_000 });
       if (k.code === 0 && (await this.#t.listeners(port, { timeoutMs: 10_000 })).length === 0) {
         safe = true;
-        this.#running = false; this.#forwards.clear(); // only now: the next call restarts and re-verifies the server
+        this.#running = false; this.#clearUnpinnedForwards(); // only now: the next call restarts and re-verifies the server
       }
     } catch { /* safe stays false */ }
     if (!safe) {
       this.#poisoned = true; // handles are kept
       console.error(`[device-host] POISONED ${this.targetKey}: port ${port} may still be listening on a non-loopback address; all further calls refuse until the host is recreated`);
     }
+    return safe;
+  }
+  /** Drop host forward records, except ports a live stream lease still pins (its own teardown must still confirm them). */
+  #clearUnpinnedForwards() {
+    for (const [id, set] of [...this.#forwards]) {
+      const lease = this.#leases.get(id);
+      if (!lease) { this.#forwards.delete(id); continue; }
+      for (const p of [...set]) if (!lease.forwardPorts.has(p)) set.delete(p);
+    }
   }
   async removeForward(id, localPort) {
     this.#guard();
     const set = this.#forwards.get(id);
     if (!Number.isInteger(localPort) || !set?.has(localPort)) throw new DeviceHostError("BAD_ARGS", "not a forward this host created for that device");
-    const r = await this.#adbRedacted(["-s", this.#serialOf(id), "forward", "--remove", `tcp:${localPort}`], {}); // the same plain name adb stored
-    if (r.code !== 0) throw new DeviceHostError("FORWARD_REMOVE_FAILED", r.stderr.trim() || "adb forward --remove failed"); // stays tracked: retry works
-    set.delete(localPort);
-    return { ok: true };
+    if (this.#leases.get(id)?.forwardPorts.has(localPort)) throw new DeviceHostError("LEASE_OWNED", "that forward belongs to a stream lease; stop the lease instead");
+    const serial = this.#serialOf(id);
+    let r = null, removeErr = null;
+    try { r = await this.#adbRedacted(["-s", serial, "forward", "--remove", `tcp:${localPort}`], {}); } // the same plain name adb stored
+    catch (e) { removeErr = e; }
+    // The exit code alone is not the truth: reconcile with OUR server's `forward --list`. A remove that "failed" because the
+    // forward is already gone is a confirmed release; a remove that exited 0 while it is still listed is NOT. An unreadable
+    // list leaves the remove's own answer (fail closed).
+    const listed = await this.#forwardListed(serial, localPort);
+    if (listed === false || (listed === null && r?.code === 0)) { set.delete(localPort); return { ok: true }; }
+    if (removeErr && listed === null) throw removeErr; // stays tracked: retry works
+    const why = listed ? `forward tcp:${localPort} is still listed by adb forward --list` : (r?.stderr.trim() || "adb forward --remove failed");
+    throw new DeviceHostError("FORWARD_REMOVE_FAILED", why); // stays tracked: retry works
+  }
+  /** true = `tcp:<port>` is a local spec in our server's `forward --list`; false = it is not; null = the list could not be read. */
+  async #forwardListed(serial, port) {
+    try {
+      const l = await this.#adbRedacted(["-s", serial, "forward", "--list"], { timeoutMs: 15_000 });
+      return l.code === 0 ? listHasPort(l.stdout, port) : null;
+    } catch { return null; }
   }
 
   bootEmulator(avdName, opts = {}) {
@@ -708,12 +833,278 @@ class BaseHost {
     if (value.code !== 0) { const e = new DeviceHostError(failCode, value.stderr.trim() || value.stdout.trim()); e.stageCleanup = cleanup; throw e; }
     return { ok: true, stageCleanup: cleanup };
   }
-  /** P3 fills this in. Signature fixed now: returns the child handle of the device-side scrcpy server (tunnel_forward=true). */
-  async spawnScrcpyServer(id, _opts = {}) {
-    this.#guard();
-    this.#serialOf(id);
-    throw new DeviceHostError("NOT_IMPLEMENTED", "spawnScrcpyServer lands in P3");
+  // ---- stream lease (idea-2868 L1) ----------------------------------------------------------------------------------
+  /**
+   * The ONE owner of a device's scrcpy stream: its server child, its forwards and its sockets (docs/PLAN_PHONE_STREAM_LEASE_1224.md).
+   * Synchronous: fences, refuses LEASE_BUSY while this device already has a lease, resolves the serial (UNKNOWN_DEVICE before
+   * any pin), validates the options, then pins the device in `starting`. Returns the caller's handle:
+   * { deviceId, state, held, start() -> {video, control}, stop() }. While a lease exists listDevices() never reaps the device.
+   */
+  acquireStreamLease(id, opts = {}) {
+    this.#fence();
+    if (this.#leases.has(id)) throw new DeviceHostError("LEASE_BUSY", "that device already has a stream lease");
+    const serial = this.#serialOf(id);
+    const lease = new StreamLease(id, serial, validateLeaseOpts(opts));
+    this.#leases.set(id, lease);
+    return Object.freeze({
+      deviceId: id,
+      get state() { return lease.state; },
+      get held() { return lease.held; },
+      start: () => { lease.startP ??= this.#leaseStart(lease); return lease.startP; },
+      stop: () => this.#stopLease(lease),
+    });
   }
+  /** none | starting | active | stopping | stuck (a closed lease is deleted, so it reads `none`). */
+  leaseState(id) { return this.#leases.get(id)?.state ?? "none"; }
+  /**
+   * /reset: from `stuck` start ONE fresh stop pass (concurrent callers share it); while `stopping` join the in-flight pass.
+   * Any other state rejects LEASE_NOT_STUCK with `.state`. Resolves {state:"closed"} or rejects TEARDOWN_FAILED.
+   */
+  retryLeaseStop(id) {
+    const lease = this.#leases.get(id);
+    const state = lease?.state ?? "none";
+    if (state !== "stuck" && state !== "stopping") {
+      const e = new DeviceHostError("LEASE_NOT_STUCK", `no stuck stream teardown for that device (state ${state})`);
+      e.state = state;
+      return Promise.reject(e);
+    }
+    return this.#stopLease(lease);
+  }
+  /**
+   * Single-flight stop: join an in-flight pass; otherwise (starting, active, or stuck) start ONE new pass and store it in
+   * `stopP` until it settles. A settled (rejected) pass is never replayed: the next call from `stuck` runs a fresh one.
+   */
+  #stopLease(lease) {
+    if (lease.stopP) return lease.stopP;
+    if (lease.state === "closed") return Promise.resolve({ state: "closed" });
+    const p = this.#stopPass(lease).finally(() => { if (lease.stopP === p) lease.stopP = null; });
+    lease.stopP = p;
+    p.catch(() => {}); // internal callers do not always await it; callers that do still see the rejection
+    return p;
+  }
+  /** Stop every lease (except `except`), one pass each; resolves the ids of the leases left stuck. Never throws. */
+  async #stopAllLeases(except = null) {
+    const ls = [...this.#leases.values()].filter((l) => l !== except);
+    await Promise.allSettled(ls.map((l) => this.#stopLease(l)));
+    return ls.filter((l) => l.state === "stuck").map((l) => l.deviceId);
+  }
+  #kill(child) { if (this.#t.kill) this.#t.kill(child); else killTree(child.pid, { sync: true }); }
+  /** Teardown adb: direct on our port with the lease's own serial, bypassing #guard()/#stopping (a stop must work while shutting down or poisoned). */
+  async #rawAdb(args, timeoutMs = 15_000) {
+    assertAdbArgs(args);
+    const { adb } = await this.#t.sdkPaths({ timeoutMs });
+    return this.#t.run(adb, ["-P", String(this.#serverPort), ...args], { timeoutMs });
+  }
+  #pinPort(lease, port) {
+    lease.forwardPorts.add(port);
+    if (!this.#forwards.has(lease.deviceId)) this.#forwards.set(lease.deviceId, new Set());
+    this.#forwards.get(lease.deviceId).add(port);
+  }
+  #unpinPort(lease, port) { lease.forwardPorts.delete(port); this.#forwards.get(lease.deviceId)?.delete(port); }
+  /** Remove one lease forward by lease.serial and reconcile with `forward --list`. True = confirmed gone (and unpinned). */
+  #leaseRemovePort(lease, port) {
+    const run = (async () => {
+      let r = null;
+      try { r = await this.#rawAdb(["-s", lease.serial, "forward", "--remove", `tcp:${port}`]); } catch { /* reconciled below */ }
+      let listed = null;
+      try { const l = await this.#rawAdb(["-s", lease.serial, "forward", "--list"]); if (l.code === 0) listed = listHasPort(l.stdout, port); } catch { /* unknown */ }
+      const gone = listed === false || (listed === null && r?.code === 0);
+      if (gone) this.#unpinPort(lease, port);
+      return gone;
+    })();
+    lease.inflight.add(run);
+    run.finally(() => lease.inflight.delete(run)).catch(() => {});
+    return run;
+  }
+  /** Fence for stream start: host fence (poison / shutdown pending) plus this lease still `starting`. */
+  #leaseFence(lease) {
+    this.#fence();
+    if (lease.state !== "starting") throw new DeviceHostError("LEASE_STOPPED", "stream lease was stopped while starting");
+  }
+  /** Fenced spawn of the device-side scrcpy server; the child is owned by the lease and settles on `exit` OR `error`. */
+  #spawnScrcpyServer(lease, adb, scid) {
+    const args = scrcpyServerArgs(lease.serial, scid, lease.opts.version, lease.opts.kv);
+    this.#leaseFence(lease); // (i) right before spawn
+    const child = this.#t.spawn(adb, ["-P", String(this.#serverPort), ...args]);
+    lease.scrcpyChild = child;
+    lease.childGone = new Promise((res) => {
+      const settle = () => { lease.childSettled = true; res(); };
+      if (!alive(child)) return settle();
+      child.once("exit", settle);
+      child.once("error", settle); // a child that never started has no exit code but is gone (L1: no 5 s stall)
+    });
+  }
+  /** Fenced `adb forward --no-rebind` for the lease; the port is pinned the moment adb may have created it. */
+  async #leaseForward(lease, spec) {
+    const fence = () => this.#leaseFence(lease);
+    let last = "";
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await this.#assertLoopbackListener(this.#serverPort, "adb server"); fence(); // (d)
+      const { adb } = await this.#t.sdkPaths({}); fence();
+      await this.#ensureServer(adb, DEFAULT_ADB_TIMEOUT_MS); fence();
+      const port = FORWARD_PORT_MIN + randomInt(FORWARD_PORT_MAX - FORWARD_PORT_MIN);
+      const args = ["-s", lease.serial, "forward", "--no-rebind", `tcp:${port}`, spec];
+      assertAdbArgs(args);
+      fence(); // (ii) right before forward
+      // Pinned in the FIRST reaction to the exec, so a stop pass awaiting `inflight` always sees the port.
+      const exec = this.#t.run(adb, ["-P", String(this.#serverPort), ...args], { timeoutMs: this.#fwdTimeout })
+        .then((r) => { if (r.code === 0) this.#pinPort(lease, port); return r; }, (e) => { this.#pinPort(lease, port); throw e; });
+      lease.inflight.add(exec);
+      exec.finally(() => lease.inflight.delete(exec)).catch(() => {});
+      let r;
+      try { r = await exec; }
+      catch (e) {
+        // Timeout / transport loss: the forward may exist. Same rollback as forward(), never stopping this lease from inside its own start.
+        if (await this.#rollbackForward(lease.serial, port, e, { ambiguous: true, except: lease })) this.#unpinPort(lease, port);
+        throw e;
+      }
+      fence(); // (e)
+      if (r.code !== 0) {
+        last = this.#redact(r.stderr).trim();
+        if (/already in use|cannot rebind existing socket|EADDRINUSE/i.test(last)) continue;
+        throw new DeviceHostError("FORWARD_FAILED", last || "adb forward failed");
+      }
+      try { await this.#assertLoopbackListener(port, "forward listener"); }
+      catch (e) {
+        if (await this.#rollbackForward(lease.serial, port, e, { except: lease })) this.#unpinPort(lease, port);
+        throw e;
+      }
+      fence(); // (f)
+      return port;
+    }
+    throw new DeviceHostError("FORWARD_FAILED", last || "adb forward collided 8 times");
+  }
+  /** Fenced connect to the lease's own verified-loopback forward: local TCP 127.0.0.1 or an `ssh -W` stdio bridge. */
+  #openForwardStream(lease, port) {
+    this.#leaseFence(lease); // (iii) right before connect
+    if (!lease.forwardPorts.has(port)) throw new DeviceHostError("BAD_ARGS", "not a forward this lease created");
+    const s = this.#t.connect(port);
+    s.on("error", () => {});
+    lease.streams.add(s);
+    return s;
+  }
+  /**
+   * push -> spawn -> verified forward -> connect video (dummy byte) + control (device meta readable) -> R2 forward drop.
+   * #leaseFence() at entry, after every await and right before every side effect. Any failure or trip stops the lease
+   * (kills the child, removes forwards by lease.serial) before rethrowing.
+   */
+  async #leaseStart(lease) {
+    const o = lease.opts;
+    const fence = () => this.#leaseFence(lease);
+    try {
+      fence();
+      if (!o.skipPush) {
+        await this.#transfer(o.serverPath, (p) => this.#adbRedacted(["-s", lease.serial, "push", p, SCRCPY_DEVICE_JAR], { timeoutMs: 300_000 }), "PUSH_FAILED");
+        fence(); // (a)
+      }
+      const { adb } = await this.#t.sdkPaths({}); fence(); // (b)
+      await this.#ensureServer(adb, DEFAULT_ADB_TIMEOUT_MS); fence(); // (c)
+      await this.#assertLoopbackListener(this.#serverPort, "adb server"); fence(); // (d)
+      const scid = randomInt(0, 0x7fffffff).toString(16).padStart(8, "0");
+      this.#spawnScrcpyServer(lease, adb, scid);
+      const port = await this.#leaseForward(lease, `localabstract:scrcpy_${scid}`);
+      const deadline = Date.now() + o.connectTimeoutMs;
+      const left = () => Math.min(o.attemptTimeoutMs, Math.max(1, deadline - Date.now()));
+      // adb accepts our TCP connection before the device socket exists, then drops it: the dummy byte proves we reached the server.
+      let video = null;
+      while (!video) {
+        fence();
+        if (Date.now() > deadline) throw new DeviceHostError("CONNECT_TIMEOUT", "scrcpy server did not answer in time");
+        const s = this.#openForwardStream(lease, port);
+        const b = await readFirstByte(s, left());
+        fence(); // (g)
+        if (b === 0) video = s;
+        else { s.destroy(); lease.streams.delete(s); await sleep(o.retryMs); fence(); }
+      }
+      const control = this.#openForwardStream(lease, port);
+      // scrcpy writes the device meta on video only after it accepted the control socket.
+      const ready = await waitReadable(video, Math.max(1, deadline - Date.now()));
+      fence(); // (h)
+      if (!ready) throw new DeviceHostError("CONNECT_TIMEOUT", "scrcpy server did not accept the control socket in time");
+      if (control.destroyed || control.readableEnded) throw new DeviceHostError("CONTROL_CLOSED", "control socket closed while connecting");
+      // R2: both connections are established; drop the host listener. A failed drop keeps the port for stop().
+      if (!(await this.#leaseRemovePort(lease, port))) console.warn(`[device-host] forward drop after connect not confirmed on ${this.targetKey}; retried on stop`);
+      fence(); // (i)
+      lease.state = "active";
+      return { video, control };
+    } catch (e) {
+      if (e instanceof DeviceHostError) e.message = this.#redact(e.message);
+      if (lease.state === "starting") await this.#stopLease(lease).catch(() => {});
+      else if (lease.stopP) await lease.stopP.catch(() => {});
+      throw e;
+    }
+  }
+  /**
+   * One stop pass: destroy sockets, wait for in-flight forward execs, then up to 1 + 3 tries ([250, 1000, 3000] ms apart): kill
+   * the child if still alive and wait <= scrcpyStopTimeoutMs for it to settle (exit OR error), remove every pinned forward by
+   * lease.serial with a `forward --list` reconcile. All clear -> `closed` (deleted from #leases); else `stuck` + TEARDOWN_FAILED.
+   */
+  async #stopPass(lease) {
+    lease.state = "stopping";
+    for (const s of lease.streams) { try { s.destroy(); } catch { /* already gone */ } }
+    lease.streams.clear();
+    for (const wait of [0, ...this.#leaseRetryMs]) {
+      if (wait) await sleep(wait);
+      await Promise.allSettled([...lease.inflight]);
+      const child = lease.scrcpyChild;
+      if (child && !lease.childSettled) {
+        if (alive(child)) this.#kill(child); // (iv) liveness re-checked right after the last await
+        let timer;
+        await Promise.race([lease.childGone, new Promise((r) => { timer = setTimeout(r, this.#scrcpyStopTimeoutMs); })]);
+        clearTimeout(timer);
+      }
+      for (const port of [...lease.forwardPorts]) await this.#leaseRemovePort(lease, port);
+      if (lease.inflight.size) continue; // a late exec may still pin a port: check again
+      if ((!child || lease.childSettled) && lease.forwardPorts.size === 0) {
+        lease.state = "closed";
+        if (this.#leases.get(lease.deviceId) === lease) this.#leases.delete(lease.deviceId);
+        return { state: "closed" };
+      }
+    }
+    lease.state = "stuck";
+    const e = new DeviceHostError("TEARDOWN_FAILED", `stream teardown for ${lease.deviceId} not confirmed: ${lease.held.join(", ") || "in-flight adb"} still held; POST /reset retries`);
+    e.deviceId = lease.deviceId; e.held = lease.held;
+    console.error(`[device-host] ${e.message}`);
+    throw e;
+  }
+}
+
+/**
+ * ssh argv for the stdio bridge to a remote loopback port. Our hardening options come FIRST (ssh keeps the first value),
+ * ClearAllForwardings drops any -L/-R/-D from the user's ssh config or caller sshArgs, and -W only ever names 127.0.0.1.
+ */
+export function buildStdioForwardArgs(alias, port, sshArgs = []) {
+  if (typeof alias !== "string" || !ALIAS_RE.test(alias)) throw new DeviceHostError("BAD_ALIAS", "unsafe ssh alias");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new DeviceHostError("BAD_ARGS", "bad port");
+  return ["-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ExitOnForwardFailure=yes",
+    ...sshArgs, "-W", `127.0.0.1:${port}`, "--", alias];
+}
+
+/** A Duplex over a child's stdin/stdout (the ssh -W bridge). Destroying it kills the child's process tree; the child exiting ends it. */
+class ChildDuplex extends Duplex {
+  #child;
+  constructor(child) {
+    super();
+    this.#child = child;
+    child.stdin.on("error", () => {});
+    child.stdout.on("data", (c) => { if (!this.push(c)) child.stdout.pause(); });
+    child.stdout.on("end", () => this.push(null));
+    child.on("error", (e) => this.destroy(new DeviceHostError("ESPAWN", `stream bridge failed: ${e.message}`)));
+    child.on("exit", () => setImmediate(() => { if (!this.destroyed) { this.push(null); this.destroy(); } }));
+  }
+  _read() { this.#child.stdout.resume(); }
+  _write(chunk, _enc, cb) { if (this.#child.stdin.destroyed) return cb(new Error("bridge closed")); this.#child.stdin.write(chunk, cb); }
+  _final(cb) { this.#child.stdin.end(); cb(); }
+  _destroy(err, cb) { if (alive(this.#child)) killTree(this.#child.pid, { sync: true }); cb(err); }
+}
+
+/**
+ * Test seam (like resetDeviceHostRegistry): a host over a caller-supplied transport, never registered in createDeviceHost's
+ * registry. Transport shape: { remote, run, listeners, spawn, connect, kill?, portFree, stage, sdkPaths, startServer?, adbProcesses? }.
+ * Every adb argv still goes through assertAdbArgs; the transport only replaces how processes run.
+ */
+export function createHostWithTransport(transport, { targetKey = "test", serverPort = DEFAULT_ADB_SERVER_PORT, ...opts } = {}) {
+  return new BaseHost(targetKey, transport, serverPort, opts);
 }
 
 function localTransport(config, serverPort) {
@@ -745,6 +1136,7 @@ function localTransport(config, serverPort) {
     },
     run: async (file, args, opts) => lostCheck(await runArgv(file, args, { ...opts, env: envOf() }), false, file),
     spawn: (file, args) => spawnArgv(file, args, { env: envOf() }),
+    connect: (port) => net.connect({ host: "127.0.0.1", port }), // the forward is verified loopback; never a hostname lookup
     portFree: (p) => {
       // The console port and the adb port (p+1) must both be bindable on loopback.
       const probe = (port) => new Promise((res) => { const sv = net.createServer(); sv.once("error", () => res(false)); sv.listen(port, "127.0.0.1", () => sv.close(() => res(true))); });
@@ -796,6 +1188,8 @@ function sshTransport(alias, config, stageRoot, serverPort) {
       return r.stdout.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
     },
     spawn: (file, args) => spawnArgv(config.sshBin ?? "ssh", sshArgv(file, args), { env: envOf() }),
+    // The forward lives on the remote loopback: an `ssh -W 127.0.0.1:<port>` stdio channel, no listener opened anywhere.
+    connect: (port) => new ChildDuplex(spawnArgv(config.sshBin ?? "ssh", buildStdioForwardArgs(alias, port, config.sshArgs ?? []), { env: envOf(), stdio: ["pipe", "pipe", "ignore"] })),
     portFree: async () => true, // remote hosts: adb's own device list is the only signal
     async stage(localPath, fn, onCleanup = () => {}) {
       // scp over the same ssh alias (no new port) into a random per-upload subdir; run adb on it; remove it, success or failure.
@@ -836,7 +1230,7 @@ function sshTransport(alias, config, stageRoot, serverPort) {
 
 export class LocalDeviceHost extends BaseHost {
   kind = "local";
-  constructor(config = {}) { const port = resolveServerPort(config); super("local", localTransport(config, port), port, { forwardTimeoutMs: config.forwardTimeoutMs, emuExitBudgetMs: config.emuExitBudgetMs }); }
+  constructor(config = {}) { const port = resolveServerPort(config); super("local", localTransport(config, port), port, { forwardTimeoutMs: config.forwardTimeoutMs, emuExitBudgetMs: config.emuExitBudgetMs, scrcpyStopTimeoutMs: config.scrcpyStopTimeoutMs, leaseRetryMs: config.leaseRetryMs }); }
 }
 
 export class SshDeviceHost extends BaseHost {
@@ -849,7 +1243,7 @@ export class SshDeviceHost extends BaseHost {
       if (!STAGE_RE.test(stage) || stage.split("\\").includes("..")) throw new DeviceHostError("BAD_STAGE", "VS_DEVICE_REMOTE_STAGE must be an absolute Windows path like C:\\VsStage (letters, digits, . _ - only, no spaces)");
     }
     const port = resolveServerPort(config);
-    super(`ssh:${alias}`, sshTransport(alias, config, stage, port), port, { forwardTimeoutMs: config.forwardTimeoutMs, emuExitBudgetMs: config.emuExitBudgetMs });
+    super(`ssh:${alias}`, sshTransport(alias, config, stage, port), port, { forwardTimeoutMs: config.forwardTimeoutMs, emuExitBudgetMs: config.emuExitBudgetMs, scrcpyStopTimeoutMs: config.scrcpyStopTimeoutMs, leaseRetryMs: config.leaseRetryMs });
     this.alias = alias;
   }
 }
