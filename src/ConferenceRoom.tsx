@@ -1103,6 +1103,8 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   }
 
   async function markInterrupted(roundId: string) {
+    if (stopping || lock.current) return;
+    lock.current = true;
     setStopping(true);
     setError("");
     try {
@@ -1110,7 +1112,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       roomGen.current += 1;
       setRoom(room);
     } catch (error) { setError(errorText(error)); }
-    finally { setStopping(false); }
+    finally { setStopping(false); lock.current = false; }
   }
 
   async function stop() {

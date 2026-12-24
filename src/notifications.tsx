@@ -252,7 +252,7 @@ export const PushNotificationControls = memo(function PushNotificationControls()
       if ("Notification" in window && Notification.permission !== "granted") {
         const perm = await Notification.requestPermission();
         if (perm !== "granted") {
-          setStatusMsg("Permission denied");
+          setStatusMsg("Your browser is blocking alerts. Allow them in the site settings, then try again.");
           return;
         }
       }

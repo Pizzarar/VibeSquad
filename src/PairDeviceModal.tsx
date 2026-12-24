@@ -858,7 +858,7 @@ export function PairDeviceModal({
             <div className="field-label" style={{ color: "var(--cyan-t)" }}>
               🖥️ WINDOWS DESKTOP APP — ZERO-CERT PAIRING (RECOMMENDED)
             </div>
-            <span className="badge">PINNED CA · LAN + MESHNET AUTO-DISCOVERY</span>
+            <span className="badge">Found automatically on your network</span>
           </div>
           <div className="muted small" style={{ marginTop: 4, marginBottom: 10 }}>
             Install the app, open it, and enter this 6-digit code — auto-discovers Home LAN (<code>{lanIp}:{port}</code>) first, then falls back to Meshnet (<code>{host}:{port}</code>).

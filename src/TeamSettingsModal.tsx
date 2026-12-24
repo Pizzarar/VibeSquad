@@ -336,8 +336,8 @@ export function TeamSettingsModal({
       setProfileSaveError(null);
     } catch (e) {
       const text = String((e as Error)?.message ?? e);
+      setMsg("");
       setProfileSaveError(text);
-      setMsg(`Seed default pack error: ${text}`);
     }
   };
 
@@ -363,8 +363,19 @@ export function TeamSettingsModal({
 
   const onSaveProfile = async () => {
     if (!draftProfile) return;
+    let parsedFv: Record<string, unknown> | undefined;
+    if (featuresJson.trim()) {
+      try {
+        const val = JSON.parse(featuresJson);
+        if (!val || typeof val !== "object" || Array.isArray(val)) throw new Error("must be an object");
+        parsedFv = val as Record<string, unknown>;
+      } catch {
+        setMsg("");
+        setProfileSaveError("Extra values (JSON) is not valid JSON. Use an object such as {} and try again.");
+        return;
+      }
+    }
     try {
-      const parsedFv = featuresJson.trim() ? JSON.parse(featuresJson) : undefined;
       const cleanFv = parsedFv && Object.keys(parsedFv).length > 0 ? parsedFv : undefined;
       await saveProfile({
         ...draftProfile,
@@ -373,12 +384,12 @@ export function TeamSettingsModal({
       setSelectedProfileName(draftProfile.name);
       setProfileDirty(false);
       setProfileSaveError(null);
-      setMsg(`Saved profile "${draftProfile.name}" to ~/.vibesquad/profiles.json`);
+      setMsg(`Saved profile "${draftProfile.name}"`);
     } catch (e) {
       // P5d C2: a 409 (profiles.json migrated by a role save, maybe in another tab) says which role and where to edit it.
       const text = String((e as Error)?.message ?? e);
+      setMsg("");
       setProfileSaveError(text);
-      setMsg(`Profile save error: ${text}`);
     }
   };
 
@@ -466,7 +477,7 @@ export function TeamSettingsModal({
       )}
       {show("account") && <section className="ts-team" data-testid="user-name-section" data-setting-id="user-name">
         <div className="field-label">YOUR NAME</div>
-        <div className="muted small">Shown on NEEDS badges, the owner feed entries and push notifications.</div>
+        <div className="muted small">{plain ? "Shown on items that need you, in the feed, and in alerts." : "Shown on NEEDS badges, the owner feed entries and push notifications."}</div>
         <input
           data-testid="settings-user-name-input"
           value={nameDraft}
@@ -483,7 +494,7 @@ export function TeamSettingsModal({
           <div>
             <div className="field-label">ALLOW OTHER DEVICES (HOME LAN / MESHNET)</div>
             <div className="muted small">
-              Saved in <code>~/.vibesquad/settings.json</code> so restarts keep your choice. Pairing with a 6-digit code is still required.
+              {plain ? "Saved so restarts keep your choice. Pairing with a 6-digit code is still required." : <>Saved in <code>~/.vibesquad/settings.json</code> so restarts keep your choice. Pairing with a 6-digit code is still required.</>}
               {lanEnabled && exposedIps.length > 0 ? ` Active on: ${exposedIps.join(", ")}.` : ""}
             </div>
           </div>
@@ -497,7 +508,7 @@ export function TeamSettingsModal({
                   void saveLanEnabled(e.target.checked);
                 }}
               />
-              <span>{lanEnabled ? "Enabled" : "Off (loopback only)"}</span>
+              <span>{lanEnabled ? "Enabled" : plain ? "Off (this computer only)" : "Off (loopback only)"}</span>
             </label>
             <button
               type="button"
@@ -516,7 +527,9 @@ export function TeamSettingsModal({
               <div>
                 <div className="field-label">REMOTE CONTROL &amp; REMOTE ACCESS</div>
                 <div className="muted small">
-                  Allow paired phones, tablets, and laptops to open VibeSquad over Home LAN or NordVPN Meshnet (<code>~/.vibesquad/settings.json</code> → <code>remote.enabled</code>). Fixes &quot;VibeSquad remote access is off on the PC&quot;.
+                  {plain
+                    ? "Allow paired phones, tablets, and laptops to open VibeSquad over your home network or NordVPN Meshnet."
+                    : <>Allow paired phones, tablets, and laptops to open VibeSquad over Home LAN or NordVPN Meshnet (<code>~/.vibesquad/settings.json</code> → <code>remote.enabled</code>). Fixes &quot;VibeSquad remote access is off on the PC&quot;.</>}
                 </div>
               </div>
               <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontWeight: 700 }}>
@@ -550,7 +563,7 @@ export function TeamSettingsModal({
                     void saveLanEnabled(e.target.checked);
                   }}
                 />
-                <span>{lanEnabled ? "Enabled" : "Off (loopback only)"}</span>
+                <span>{lanEnabled ? "Enabled" : plain ? "Off (this computer only)" : "Off (loopback only)"}</span>
               </label>
             </div>
           </section>
@@ -699,7 +712,7 @@ export function TeamSettingsModal({
         <LegacyWrap readOnly={legacyReadOnly} count={pickableProfiles(profiles, selectedProfileName).length}>
         {!legacyReadOnly && <div className="ts-scale-head" style={{ marginBottom: 8 }}>
           <div>
-            <div className="field-label">LEGACY AGENT PROFILES (~/.vibesquad/profiles.json · {pickableProfiles(profiles, selectedProfileName).length} profiles)</div>
+            <div className="field-label">{plain ? `Older agent profiles (${pickableProfiles(profiles, selectedProfileName).length})` : `LEGACY AGENT PROFILES (~/.vibesquad/profiles.json · ${pickableProfiles(profiles, selectedProfileName).length} profiles)`}</div>
             <div className="muted small" data-testid="legacy-profiles-subtitle">
               Spawns that ask for an old profile name (like &quot;Implement - Sonnet&quot;) use these. Until you save a role above,
               the Roles editor shows roles built from these profiles; the first role save makes this list read-only.
@@ -712,7 +725,7 @@ export function TeamSettingsModal({
               data-testid="settings-seed-default-pack-btn"
               onClick={() => void onSeedDefaultPackInSettings()}
             >
-              Seed Default Pack ({DEFAULT_PROFILES.length})
+              {plain ? `Add default profiles (${DEFAULT_PROFILES.length})` : <>Seed Default Pack ({DEFAULT_PROFILES.length})</>}
             </button>
             <button
               type="button"
@@ -864,7 +877,7 @@ export function TeamSettingsModal({
               </Field>
             </div>
             <div className="row2">
-              <Field label="MODE ID">
+              <Field label={plain ? "Mode" : "MODE ID"}>
                 <input
                   value={draftProfile.modeId ?? ""}
                   placeholder="auto / accept-edits / build / plan / default"
@@ -886,7 +899,7 @@ export function TeamSettingsModal({
                   }}
                 />
               </Field>
-              <Field label="FEATURE VALUES (JSON)">
+              <Field label={plain ? "Extra values (JSON)" : "FEATURE VALUES (JSON)"}>
                 <input
                   value={featuresJson}
                   data-testid="settings-profile-features"

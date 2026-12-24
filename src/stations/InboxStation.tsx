@@ -262,7 +262,7 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
       <div className="ibg">
         <div className="ib-box">
           <div className="ib-bh">
-            <span>Waiting · across lanes</span>
+            <span>Waiting</span>
             {visibleItems.length !== allItems.length && (
               <span className="ib-xs ib-dim" style={{ marginLeft: "auto" }}>
                 {visibleItems.length} of {allItems.length}

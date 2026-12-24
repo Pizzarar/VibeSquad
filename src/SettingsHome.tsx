@@ -158,7 +158,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
         {searching && <SearchResults hits={hits} q={q} onOpen={jumpTo} />}
         {NAV.filter((n) => visited.has(n.id)).map((n) => (
           <div key={n.id} hidden={searching || section !== n.id} data-testid={`settings-section-${n.id}`}>
-            {PREF_SECTIONS.has(n.id) ? <ResettableHeading section={n.id as PrefSection} onDone={setMsg} /> : <h2>{n.label}</h2>}
+            {PREF_SECTIONS.has(n.id) ? <ResettableHeading section={n.id as PrefSection} active={!searching && section === n.id} onDone={setMsg} /> : <h2>{n.label}</h2>}
             {n.id === "app" && (
               <p className="settings-note" data-testid="settings-agents-keep-running">
                 Agents keep running when you close this window — they live in the VibeSquad runner.
@@ -216,16 +216,16 @@ function SearchResults({ hits, q, onOpen }: { hits: SettingHit[]; q: string; onO
   );
 }
 
-function ResettableHeading({ section, onDone }: { section: PrefSection; onDone: (m: string) => void }) {
+function ResettableHeading({ section, active, onDone }: { section: PrefSection; active: boolean; onDone: (m: string) => void }) {
   usePrefsVersion();
   const inPage = useSkin();
   const [asking, setAsking] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const label = navLabel(section as HomeSection);
   const changed = PREF_DEFS.filter((d) => d.section === section && !d.readonly && !d.hidden && JSON.stringify(PREF_DEFAULTS[d.key]) !== JSON.stringify(getPref(d.key)));
-  // Putting the last change back by its own arrow answers the question; the next edit must not reopen it.
+  // Putting the last change back by its own arrow answers the question; leaving the section closes it too.
   const dirty = changed.length > 0;
-  useEffect(() => { if (!dirty) setAsking(false); }, [dirty]);
+  useEffect(() => { if (!dirty || !active) setAsking(false); }, [dirty, active]);
   const reset = () => {
     resetSection(section);
     onDone(`${label} settings reset to defaults`);

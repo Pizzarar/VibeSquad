@@ -614,6 +614,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   usePlainAttribute();
   const skinOn = useSkin();
   const [wakeError, setWakeError] = useState<{ teamId: string; text: string } | null>(null);
+  const [waking, setWaking] = useState(false);
+  const wakingRef = useRef(false);
   const mockSingleBar = shellV2 && skinOn;
   // "Back to Classic" and "Use the old look" both remove the button that was pressed, so focus goes to the page instead.
   useLayoutEffect(() => {
@@ -758,6 +760,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   // ONE `now` for the project badges and the Needs-you list (R3 L1): both must cross the 600s stall boundary together.
   const now = useNowTick();
   const activeAsleep = view ? isViewAsleep(view, folders) : false;
+  useEffect(() => {
+    if (!activeAsleep && wakeError && wakeError.teamId === activeTeamId) setWakeError(null);
+  }, [activeAsleep, activeTeamId, wakeError]);
   const model = boringSidebarModel(view, now, activeAsleep);
   const laneRows = boringLaneTableRows(model, feedRows);
   const doneLaneRows = boringDoneLaneRows(model, feedRows);
@@ -1372,10 +1377,21 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   };
   /** B13c: Overlord + RiffBot + Bugs as a 3-tile mascot grid in the always-visible Desk card, separate from the feature lanes. */
   const folderOp = async (op: FolderOp) => {
-    const r = await patchTeamsFolder(op);
-    if (skinOn) setWakeError(r.ok ? null : { teamId: view?.team.id ?? "", text: `Could not wake ${view?.team.name ?? "the project"}: ${r.error ?? "unknown error"}` });
-    else if (!r.ok) window.alert(`Folder change failed: ${r.error ?? "unknown error"}`);
-    return r.ok;
+    if (wakingRef.current) return false;
+    const teamId = view?.team.id ?? "";
+    const teamName = view?.team.name ?? "the project";
+    wakingRef.current = true;
+    setWaking(true);
+    if (skinOn) setWakeError(null);
+    try {
+      const r = await patchTeamsFolder(op);
+      if (skinOn) setWakeError(r.ok ? null : { teamId, text: `Could not wake ${teamName}: ${r.error ?? "unknown error"}` });
+      else if (!r.ok) window.alert(`Folder change failed: ${r.error ?? "unknown error"}`);
+      return r.ok;
+    } finally {
+      wakingRef.current = false;
+      setWaking(false);
+    }
   };
   const bugsPin = core.bugs.pin;
   const openBugsMenu = view && bugsPin ? (event: MouseEvent<HTMLElement>) =>
@@ -1595,7 +1611,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const asleepBar = view && activeAsleep && !homeView && (
     <div className="boring-asleep-bar" data-testid="boring-asleep-bar" role="status">
       <span>Asleep · Automated wake-ups paused</span>
-      <button type="button" className="boring-asleep-wake" data-testid="boring-asleep-wake-btn" title={`Move ${view.team.name} out of ${view.team.folder ?? "its folder"} to Active (other projects in ${view.team.folder ?? "it"} stay asleep)`} onClick={() => { const prev = view.team.folder; void folderOp({ op: "setTeamFolder", teamId: view.team.id, folder: null }).then((ok) => { if (ok) setLastFolder(view.team.id, prev ?? null); }); }}>Wake project</button>
+      <button type="button" className="boring-asleep-wake" data-testid="boring-asleep-wake-btn" disabled={waking} title={`Move ${view.team.name} out of ${view.team.folder ?? "its folder"} to Active (other projects in ${view.team.folder ?? "it"} stay asleep)`} onClick={() => { const prev = view.team.folder; void folderOp({ op: "setTeamFolder", teamId: view.team.id, folder: null }).then((ok) => { if (ok) setLastFolder(view.team.id, prev ?? null); }); }}>Wake project</button>
       {wakeError?.teamId === view.team.id && <span role="alert">{wakeError.text}</span>}
     </div>
   );
