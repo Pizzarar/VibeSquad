@@ -74,7 +74,8 @@ export function parseUrlState(search: string): UrlState {
   const rawTab = p.get("tab");
   const tab = !agent && !slot && !lane && (rawTab === "inbox" || rawTab === "standup") ? rawTab : null;
   const rawView = p.get("view");
-  const view: UrlView | null = !agent && !slot && !lane && !tab && (rawView === "decisions" || rawView === "conference" || rawView === "return" || rawView === "home") ? rawView : null;
+  const homeStation = rawView === "home" && !p.get("team") && (agent === "station:usage" || agent === "station:gallery");
+  const view: UrlView | null = (!agent || homeStation) && !slot && !lane && !tab && (rawView === "decisions" || rawView === "conference" || rawView === "return" || rawView === "home") ? rawView : null;
   const room = view === "conference" && p.get("room");
   const decisionProject = view === "decisions" && p.get("decisionProject");
   return { team: p.get("team") || null, agent, slot, ...(lane ? { lane } : {}), ...(role ? { role } : {}), tab, ...(view ? { view } : {}), ...(room ? { room } : {}), ...(decisionProject ? { decisionProject } : {}) };
@@ -97,6 +98,9 @@ export function serializeUrlState(state: UrlState & { squadsHome?: boolean }, se
     if (state.decisionProject) p.set("decisionProject", state.decisionProject);
   } else if (state.view === "return" || state.view === "home") {
     p.set("view", state.view);
+    if (state.view === "home" && (state.agent === "station:usage" || state.agent === "station:gallery")) {
+      p.set("agent", state.agent);
+    }
   } else if (state.view === "conference") {
     if (state.team) p.set("team", state.team);
     p.set("view", "conference");
