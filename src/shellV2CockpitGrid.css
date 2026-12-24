@@ -66,6 +66,14 @@ html[data-vibe="boring"] .boring-app[data-cockpit] > .shell-v2-frame > .shell-v2
 }
 .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-cockpit-center { grid-area: 2 / 2; }
 .shell-v2-cockpit-center > .shell-v2-station-panel { flex: 1; margin: 0; }
+.shell-v2-feature-host {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.shell-v2-feature-host[hidden] { display: none; }
 .shell-v2-cockpit-overview {
   display: flex;
   flex: 1;

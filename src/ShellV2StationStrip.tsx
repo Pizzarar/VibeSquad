@@ -722,7 +722,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     screenId={tab.id === route?.kind ? route?.screenId : undefined}
     artifactId={tab.id === route?.kind ? route?.artifactId : undefined} />) : null;
 
-  return renderCockpit ? renderCockpit(stripContent, panel, tab.id, panelHidden) : <>
+  return renderCockpit ? renderCockpit(stripContent, panel, tab.id, panelHidden || hiddenByOverview) : <>
     {stripContent}
     {panel && host?.isConnected && createPortal(panel, host)}
   </>;

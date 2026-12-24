@@ -32,7 +32,6 @@ import "./shellV2Weird.css";
 import { useSkin } from "./useSkin";
 import "./shellV2MockSkin.css";
 import { ChromeStrip, PlainToggle } from "./ShellV2Weird";
-import { CrunchToggle } from "./CrunchToggle";
 import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
 import { projectRailItems } from "./shellV2ProjectRailLogic";
