@@ -858,28 +858,35 @@ test('idea-3585: reviewer done digest quotes the final assistant message, never 
   }
 });
 
-test('idea-3584: only typed FAIL H/M/L <sha-or-range> body audit rows are ignored; other body FAILs still fail', () => {
+test('idea-3584: only bare unadorned typed FAIL H/M/L <sha-or-range> body audit rows are ignored; wrapped/prefixed/suffixed/final FAILs still fail', () => {
   const impl = { profile: 'Implement', labels: { role: 'worker', profile: 'Implement' } };
   const passWithAuditRows = [
     'PASS: committed fix abc1234',
     '',
     'Audit rows verified:',
-    'FAIL 1/0/0 deadbeef (old round before fix)',
-    'FAIL 0/2/1 cafebabe (expected negative test)',
-    'FAIL 1/0/0 deadbeef..cafebabe (earlier range)',
+    'FAIL 1/0/0 deadbeef',
+    'FAIL 0/2/1 cafebabe',
+    'FAIL 0/1/0/2 deadbeef',
+    'FAIL 1/0/0 deadbeef..cafebabe',
     '',
     'All 42 tests green.',
   ].join('\n');
   assert.equal(formatInlineDigest(passWithAuditRows, impl), 'PASS: committed fix abc1234');
-  // Heading before PASS head still skips interior typed audit rows.
+  // Heading before PASS head still skips interior bare typed audit rows.
   assert.equal(formatInlineDigest(`## Report\n${passWithAuditRows}`, impl), 'PASS: committed fix abc1234');
-  // No explicit PASS prefix + FAIL 1/0/0 audit row in body does not trigger the test-count heuristic.
+  // No explicit PASS prefix + bare FAIL 1/0/0 audit row in body does not trigger the test-count heuristic.
   const committedBodyFail = [
     'Committed fix abc1234',
-    'FAIL 1/0/0 deadbeef (historical audit row)',
+    'FAIL 1/0/0 deadbeef',
     'All 42 tests green.',
   ].join('\n');
   assert.equal(formatInlineDigest(committedBodyFail, impl), 'PASS: Committed fix abc1234');
+  // Wrapped, prefixed, or suffixed interior FAIL rows MUST stay FAIL (fail-closed).
+  assert.equal(formatInlineDigest('PASS: tried fix\n**FAIL 1/0/0 deadbeef**\nAll 42 tests green.', impl), 'FAIL: **FAIL 1/0/0 deadbeef**');
+  assert.equal(formatInlineDigest('PASS: tried fix\nVERDICT: FAIL 1/0/0 deadbeef\nAll 42 tests green.', impl), 'VERDICT: FAIL 1/0/0 deadbeef');
+  assert.equal(formatInlineDigest('PASS: tried fix\n**VERDICT:** FAIL 1/0/0 deadbeef\nAll 42 tests green.', impl), '**VERDICT:** FAIL 1/0/0 deadbeef');
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0 deadbeef — 2 tests still red\nAll 42 tests green.', impl), 'FAIL 1/0/0 deadbeef — 2 tests still red');
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0 deadbeef (historical audit row)\nAll 42 tests green.', impl), 'FAIL 1/0/0 deadbeef (historical audit row)');
   // M1: a body `FAIL: 2 tests red` with a prose last line stays FAIL.
   assert.equal(formatInlineDigest('PASS: tried fix\nFAIL: 2 tests red\nDone.', impl), 'FAIL: 2 tests red');
   // M1: a body `FAIL 1/0/0` (no target) followed by other FAIL prose stays FAIL.
@@ -889,8 +896,10 @@ test('idea-3584: only typed FAIL H/M/L <sha-or-range> body audit rows are ignore
   assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0 deadbeef\nFAIL: 2 tests red\nDone.', impl), 'FAIL: 2 tests red');
   assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0 deadbeef — FAIL: still red\nDone.', impl), 'FAIL 1/0/0 deadbeef — FAIL: still red');
   assert.equal(formatInlineDigest('PASS: tried fix\nFAIL crit=1 major=0 minor=0 (fixture)\nDone.', impl), 'FAIL crit=1 major=0 minor=0 (fixture)');
-  // Real FAIL at head or tail still yields FAIL.
+  // Real FAIL at head or tail (including FAIL 0/0/0 <sha>) still yields FAIL.
   assert.equal(formatInlineDigest('FAIL 1/0/0 abc1234\nH1: broken guard\nDone.', impl), 'FAIL 1/0/0 abc1234');
   assert.equal(formatInlineDigest('FAIL: 2 tests red\nDetails\nDone.', impl), 'FAIL: 2 tests red');
   assert.equal(formatInlineDigest('PASS: tried fix\nNotes\nFAIL 1/0/0 abc1234', impl), 'FAIL 1/0/0 abc1234');
+  assert.equal(formatInlineDigest('FAIL 0/0/0 deadbeef', impl), 'FAIL 0/0/0 deadbeef');
+  assert.equal(formatInlineDigest('PASS: tried fix\nNotes\nFAIL 0/0/0 deadbeef', impl), 'FAIL 0/0/0 deadbeef');
 });

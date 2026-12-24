@@ -1646,11 +1646,13 @@ test("idea-2827: ~50k-char adversarial lines parse in well under 100 ms on every
   assert.deepEqual(slow, []);
 });
 
-test("idea-3584: non-reviewer digests ignore only typed FAIL H/M/L <sha-or-range> body audit rows; other body FAILs still win", () => {
+test("idea-3584: non-reviewer digests ignore only bare unadorned typed FAIL H/M/L <sha-or-range> body audit rows; wrapped/prefixed/suffixed/final FAILs still win", () => {
   const passWithAuditRow = [
     "PASS: committed fix abc1234",
     "Audit rows:",
-    "FAIL 1/0/0 deadbeef (historical)",
+    "FAIL 1/0/0 deadbeef",
+    "FAIL 0/1/0/2 cafebabe",
+    "FAIL 1/0/0 deadbeef..cafebabe",
     "All tests green.",
   ].join("\n");
   const bodyProseFail = "PASS: tried fix\nFAIL: 2 tests red\nDone.";
@@ -1658,12 +1660,37 @@ test("idea-3584: non-reviewer digests ignore only typed FAIL H/M/L <sha-or-range
   const bodyTiplessThenProse = "PASS: tried fix\nFAIL 1/0/0\nother failure prose\nDone.";
   const bodyAuditThenFail = "PASS: tried fix\nFAIL 1/0/0 deadbeef\nFAIL: 2 tests red\nDone.";
   const bodyKvFail = "PASS: tried fix\nFAIL crit=1 major=0 minor=0 (fixture)\nDone.";
+  const bodyBoldWrapped = "PASS: tried fix\n**FAIL 1/0/0 deadbeef**\nAll tests green.";
+  const bodyUnderscoreWrapped = "PASS: tried fix\n__FAIL 1/0/0 deadbeef__\nAll tests green.";
+  const bodyVerdictPrefix = "PASS: tried fix\nVERDICT: FAIL 1/0/0 deadbeef\nAll tests green.";
+  const bodyBoldVerdictPrefix = "PASS: tried fix\n**VERDICT:** FAIL 1/0/0 deadbeef\nAll tests green.";
+  const bodySuffixedOutcome = "PASS: tried fix\nFAIL 1/0/0 deadbeef — 2 tests still red\nAll tests green.";
+  const bodySuffixedParen = "PASS: tried fix\nFAIL 1/0/0 deadbeef (historical)\nAll tests green.";
+  const bodyZeroCountsSingle = "FAIL 0/0/0 deadbeef";
+  const bodyZeroCountsHead = "FAIL 0/0/0 deadbeef\nDetails\nDone.";
+  const bodyZeroCountsTail = "PASS: tried fix\nNotes\nFAIL 0/0/0 deadbeef";
+  const mustFail = [
+    bodyProseFail,
+    bodyTiplessThenFail,
+    bodyTiplessThenProse,
+    bodyAuditThenFail,
+    bodyKvFail,
+    bodyBoldWrapped,
+    bodyUnderscoreWrapped,
+    bodyVerdictPrefix,
+    bodyBoldVerdictPrefix,
+    bodySuffixedOutcome,
+    bodySuffixedParen,
+    bodyZeroCountsSingle,
+    bodyZeroCountsHead,
+    bodyZeroCountsTail,
+  ];
 
   // digestVerdictText
   const dPass = digestVerdictText({ workerText: passWithAuditRow, digestText: "PASS: committed fix", reviewer: false });
   assert.equal(dPass.text, "PASS: committed fix");
   assert.equal(dPass.mismatch, false);
-  for (const workerText of [bodyProseFail, bodyTiplessThenFail, bodyTiplessThenProse, bodyAuditThenFail, bodyKvFail]) {
+  for (const workerText of mustFail) {
     const d = digestVerdictText({ workerText, digestText: "PASS: ok", reviewer: false });
     assert.equal(reportsFailure(d.text), true, workerText);
     assert.equal(d.mismatch, true, workerText);
@@ -1682,13 +1709,13 @@ test("idea-3584: non-reviewer digests ignore only typed FAIL H/M/L <sha-or-range
   if (unverifiedDigestText && formatInlineDigest) {
     // unverifiedDigestText
     assert.equal(unverifiedDigestText("orphaned", passWithAuditRow, NON_REVIEWERS.worker), "UNVERIFIED (digest orphaned): PASS: committed fix abc1234");
-    for (const workerText of [bodyProseFail, bodyTiplessThenFail, bodyTiplessThenProse, bodyAuditThenFail, bodyKvFail]) {
+    for (const workerText of mustFail) {
       assert.equal(reportsFailure(unverifiedDigestText("orphaned", workerText, NON_REVIEWERS.worker)), true, workerText);
     }
     assert.equal(unverifiedDigestText("orphaned", "FAIL 1/0/0 deadbeef\nDetails\nDone.", NON_REVIEWERS.worker), "UNVERIFIED (digest orphaned): FAIL 1/0/0 deadbeef");
     // formatInlineDigest
     assert.equal(formatInlineDigest(passWithAuditRow, NON_REVIEWERS.worker), "PASS: committed fix abc1234");
-    for (const workerText of [bodyProseFail, bodyTiplessThenFail, bodyTiplessThenProse, bodyAuditThenFail, bodyKvFail]) {
+    for (const workerText of mustFail) {
       assert.equal(reportsFailure(formatInlineDigest(workerText, NON_REVIEWERS.worker)), true, workerText);
     }
   }

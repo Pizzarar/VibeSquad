@@ -299,22 +299,22 @@ function lastLine(text) {
 }
 
 const PURE_HEADING_RE = /^(?:#{1,6}(?:\s+.*)?|[-=*_]{3,})$/;
+const BARE_FAIL_AUDIT_ROW_RE = new RegExp(`^[ \\t]*FAIL[ \\t]+\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?[ \\t]+${SHA_SRC}(?:\\.\\.${SHA_SRC})?[ \\t]*$`);
 
-/** A line whose verdict is a typed `FAIL H/M/L <sha-or-range>` (or C/H/M/L) audit row, with no FAIL prose after it.
- * Excludes docs:/plan: targets, letter severities, key=value forms, and tipless FAILs. */
+/** A strictly unadorned bare typed `FAIL H/M/L <sha-or-range>` (or C/H/M/L) audit row: no wrapper (`**…**`, `__…__`, backticks),
+ * no prefix (`VERDICT:`), and no suffix (`— text`, `(note)`, `.`). Excludes docs:/plan: targets, letter severities, key=value
+ * forms, and tipless FAILs so any wrapped, prefixed, or suffixed FAIL stays in the scan (fail-closed). */
 function isTypedFailAuditRow(line) {
   const s = String(line ?? "");
-  const m = LINE_PARSE_RE.exec(s);
-  if (!m) return false;
+  if (!BARE_FAIL_AUDIT_ROW_RE.test(s)) return false;
   const v = parseVerdictLine(s);
-  if (!v || v.verdict !== "FAIL" || v.high === null) return false;
-  if (isDocsTarget(v.hash) || v.hash.startsWith("plan:")) return false;
-  return !/\bFAIL(?:ED|URE)?\b/i.test(s.slice(m[0].length));
+  return Boolean(v && v.verdict === "FAIL" && v.high !== null);
 }
 
-/** idea-3584: full-body verdict text for non-reviewers, excluding only strictly interior quoted audit rows of the typed
- * `FAIL H/M/L <sha-or-range>` shape. Every other FAIL attempt anywhere in the body still wins over a PASS head, and
- * head/tail substantive lines always remain in the scan. Reviewers still scan the full turn (idea-2727 / idea-2804). */
+/** idea-3584: full-body verdict text for non-reviewers, excluding only strictly interior unadorned bare typed
+ * `FAIL H/M/L <sha-or-range>` audit rows. Every wrapped, prefixed, suffixed, or other FAIL attempt anywhere in the body
+ * still wins over a PASS head, and head/tail substantive lines always remain in the scan. Reviewers still scan the full turn
+ * (idea-2727 / idea-2804). */
 export function nonReviewerVerdictText(text) {
   const raw = String(text ?? "");
   const lines = raw.split(/\r?\n/);
