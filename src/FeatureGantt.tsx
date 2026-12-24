@@ -688,7 +688,7 @@ export function FeatureGantt({
                   aria-expanded={showFinished}
                   onClick={() => {
                     if (showFinished) {
-                      if (finishedPicked) setPieceKey(null);
+                      if (finishedPicked) pick(null);
                       setShowFinishedPieces(false);
                     } else {
                       setShowFinishedPieces(true);

@@ -583,6 +583,10 @@ html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-gap-desc {
   overflow-wrap: break-word;
 }
 
+html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-sel-actions {
+  margin-left: -8px;
+}
+
 html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-sel-actions .mock-t {
   display: block;
   min-width: 0;
@@ -590,6 +594,10 @@ html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-sel-actions .mock-t {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-sel-actions .mock-t:first-child {
+  margin-left: 0;
 }
 
 html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-sec-head h2 {
