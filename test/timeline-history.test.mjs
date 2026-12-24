@@ -105,7 +105,7 @@ test("matching, exact contract keys, non-writer ignored, main checkout & other p
   // second Implement agent (later, must NOT override earliest writerStartAt).
   writeAgent(agentsDir, "rn-rev", [
     createdLine({ ts: now - 500_000, cwd: wt("alpha"), profile: "Review", labels: { feature: "Feat A", stakes: "tierA-security" } }),
-    { seq: 1, ts: now - 10_000, type: "archive", text: "SECRET_MSG_MUST_NOT_LEAK" },
+    { seq: 1, ts: now - 10_000, type: "turn_done", text: "SECRET_MSG_MUST_NOT_LEAK" },
   ], now - 10_000);
   writeAgent(agentsDir, "rn-w1", [
     createdLine({ ts: now - 400_000, cwd: wt("alpha"), profile: "Implement", labels: { feature: "Timeline", stakes: "normal" } }),
@@ -281,7 +281,7 @@ test("caching: unchanged file is not reread; changed file is reread", async t =>
   // File grows and mtime advances: reread picks up new lastEventAt.
   writeAgent(agentsDir, "rn-cache", [
     createdLine({ ts: now - 100_000, cwd: wt("cache-unit"), profile: "Implement" }),
-    { seq: 1, ts: now - 5_000, type: "archive" },
+    { seq: 1, ts: now - 5_000, type: "turn_done" },
   ], now - 5_000);
   const reads3 = [];
   const s3 = await scanTimelineHistory({
