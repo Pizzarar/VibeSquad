@@ -190,6 +190,56 @@ test("missing origin/master and nested non-git directories do not resolve or wal
   assert.equal(proposals.shaOnOriginMaster(join(repo, "does-not-exist"), merged), null);
 });
 
+test("main-default repos resolve origin/main (with or without origin/HEAD) and fail closed otherwise", () => {
+  const mkMainRepo = (prefix, { setOriginHead = true, setOriginMain = true, pushSide = false } = {}) => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const g = (...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8",
+      env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim();
+    g("init", "-q", "-b", "main");
+    g("commit", "-q", "--allow-empty", "-m", "main base");
+    const mainSha = g("rev-parse", "HEAD");
+    if (setOriginMain) g("update-ref", "refs/remotes/origin/main", mainSha);
+    if (setOriginHead) g("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    g("checkout", "-q", "-b", "side");
+    g("commit", "-q", "--allow-empty", "-m", "unmerged side");
+    const sideSha = g("rev-parse", "HEAD");
+    if (pushSide) g("update-ref", "refs/remotes/origin/side", sideSha);
+    else g("checkout", "-q", "main");
+    return { dir, mainSha, sideSha };
+  };
+
+  // With origin/HEAD -> origin/main
+  const withHead = mkMainRepo("vs-landing-main-head-");
+  assert.equal(proposals.shaOnOriginMaster(withHead.dir, withHead.mainSha), withHead.mainSha);
+  assert.equal(proposals.shaOnOriginMaster(withHead.dir, withHead.mainSha.slice(0, 9)), withHead.mainSha);
+  assert.equal(proposals.shaOnOriginMaster(withHead.dir, withHead.sideSha), null);
+  proposals.upsertProposal("alpha", "ui", { id: "main-ok", title: "main-ok", promise }, owner, withHead.dir, withHead.dir);
+  proposals.authorizeProposalBuild("alpha", "ui", { proposalId: "main-ok", revision: 1 }, owner, withHead.dir, withHead.dir);
+  assert.equal(
+    proposals.landProposal("alpha", "ui", { proposalId: "main-ok", sha: withHead.mainSha }, lead, withHead.dir, withHead.dir).landing.sha,
+    withHead.mainSha,
+  );
+  assert.throws(
+    () => proposals.landProposal("alpha", "ui", { proposalId: "main-ok", sha: withHead.sideSha }, lead, withHead.dir, withHead.dir),
+    e => e.code === "PROPOSAL_LANDING_NOT_ON_MASTER" && e.statusCode === 409,
+  );
+
+  // Without origin/HEAD, checked out on a pushed feature branch: must validate against origin/main, not origin/side.
+  const noHead = mkMainRepo("vs-landing-main-nohead-", { setOriginHead: false, pushSide: true });
+  assert.equal(proposals.shaOnOriginMaster(noHead.dir, noHead.mainSha), noHead.mainSha);
+  assert.equal(proposals.shaOnOriginMaster(noHead.dir, noHead.sideSha), null);
+
+  // Local-only main (no refs/remotes/origin/main): fail closed.
+  const noOrigin = mkMainRepo("vs-landing-main-noorigin-", { setOriginHead: false, setOriginMain: false });
+  assert.equal(proposals.shaOnOriginMaster(noOrigin.dir, noOrigin.mainSha), null);
+  proposals.upsertProposal("alpha", "ui", { id: "main-local", title: "main-local", promise }, owner, noOrigin.dir, noOrigin.dir);
+  proposals.authorizeProposalBuild("alpha", "ui", { proposalId: "main-local", revision: 1 }, owner, noOrigin.dir, noOrigin.dir);
+  assert.throws(
+    () => proposals.landProposal("alpha", "ui", { proposalId: "main-local", sha: noOrigin.mainSha }, lead, noOrigin.dir, noOrigin.dir),
+    e => e.code === "PROPOSAL_LANDING_NOT_ON_MASTER" && e.statusCode === 409,
+  );
+});
+
 test("only an authorized Promise lands; a worker or Buddy actor is refused", () => {
   proposals.upsertProposal("alpha", "ui", { id: "draft", title: "draft", promise }, owner, repo, repo);
   assert.throws(() => land("draft"), e => e.code === "PROPOSAL_NOT_AUTHORIZED");
@@ -236,6 +286,12 @@ test("HTTP: worker and Buddy refused; lead and Overlord stamp; owner unlands", a
   const hub = await post(agent("hub"), { team: "alpha", lane: "ui", action: "land-promise", proposalId: "http", sha: merged });
   assert.equal(hub.status, 200, JSON.stringify(hub.json));
   assert.equal(hub.json.landing.kind, "landed");
+  for (const id of ["worker", "buddy"]) {
+    const refused = await post(agent(id), { team: "alpha", lane: "ui", action: "unland-promise", proposalId: "http" });
+    assert.equal(refused.status, 403, JSON.stringify(refused.json));
+    if (id === "buddy") assert.equal(refused.json.code, "PROPOSAL_LANDING_FORBIDDEN");
+  }
+  assert.equal(proposals.readLaneProposals("alpha", "ui", repo, repo).proposals.find(p => p.id === "http").landing?.kind, "landed");
   const undo = await post({ "x-vibesquad-token": getLocalToken() }, { team: "alpha", lane: "ui", action: "unland-promise", proposalId: "http" });
   assert.equal(undo.status, 200, JSON.stringify(undo.json));
   assert.equal(undo.json.landing, null);
@@ -266,6 +322,7 @@ test("CLI vs proposal landed and unland work end to end against the API", async 
   });
   const leadEnv = { VS_AGENT_ID: "lead", VS_AGENT_TOKEN: "good" };
   const workerEnv = { VS_AGENT_ID: "worker", VS_AGENT_TOKEN: "good" };
+  const buddyEnv = { VS_AGENT_ID: "buddy", VS_AGENT_TOKEN: "good" };
 
   await assert.rejects(
     run(["landed", "cli-e2e", "--sha", merged, "--lane", "ui", "--team", "alpha"], workerEnv),
@@ -284,6 +341,15 @@ test("CLI vs proposal landed and unland work end to end against the API", async 
   assert.match(landed.stdout, new RegExp(`Stamped cli-e2e landed at ${merged.slice(0, 12)} \\(revision 1\\)`));
   assert.equal(find("cli-e2e").state, "landed");
 
+  for (const callerEnv of [workerEnv, buddyEnv]) {
+    await assert.rejects(
+      run(["unland", "cli-e2e", "--lane", "ui", "--team", "alpha"], callerEnv),
+      e => e.code === 1 && /403:/.test(e.stderr),
+    );
+  }
+  assert.equal(find("cli-e2e").state, "landed");
+
+  getLocalToken(); // ensure the hermetic home has its local-token file even if this test runs alone
   const cleared = await run(["unland", "cli-e2e", "--lane", "ui", "--team", "alpha"]);
   assert.match(cleared.stdout, /Cleared the landing stamp on cli-e2e/);
   assert.equal(find("cli-e2e").state, "awaiting-start");
