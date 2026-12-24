@@ -189,6 +189,8 @@ function Editor({ project, screenId, screenLabel, artifactId, active = true, dif
   const showBanner = !!diffNote || (diff.on && yours && !diff.dismissed && builtOnly.length > 0);
   const [bpMsg, setBpMsg] = useState<string | null>(null);
   const openBlueprint = () => {
+    // The new look has tabs, not panes: ask the tab strip, which is the only thing there that can show Blueprint.
+    if (document.querySelector('[data-testid="shell-v2-station-strip"]')) { window.dispatchEvent(new CustomEvent("vs:shell-open-station", { detail: { stationId: "blueprint" } })); return; }
     if (!paneHostMounted(typeof document === "undefined" ? null : document)) { setBpMsg(BP_NO_HOST); return; } // standalone ?wireframe: nothing could show it
     void import("./panes").then((m) => { m.openAgent("station:blueprint"); setBpMsg(m.isShown(m.getPanes(), "station:blueprint") ? null : BP_NO_HOST); }, () => setBpMsg("Could not open Blueprint."));
   };
@@ -325,20 +327,20 @@ function Editor({ project, screenId, screenLabel, artifactId, active = true, dif
               <div className="wf-rw">
                 <b className="wf-sm">What agents get</b>
                 <span className="wf-segc" role="group" aria-label="Brief format">
-                  <button type="button" className={onCls(isText)} aria-pressed={isText} onClick={() => setBriefMode("text")}>Brief</button>
-                  <button type="button" className={onCls(!isText)} aria-pressed={!isText} onClick={() => setBriefMode("json")}>Spec JSON</button>
+                  <button type="button" className={onCls(isText)} aria-pressed={isText} onClick={() => setBriefMode("text")}>In words</button>
+                  <button type="button" className={onCls(!isText)} aria-pressed={!isText} onClick={() => setBriefMode("json")}>Layout code</button>
                 </span>
                 <span className="wf-grow" />
-                <button type="button" className="wf-btn sm" onClick={() => setImporting(!importing)} aria-pressed={importing}>Import JSON</button>
-                <button type="button" className="wf-btn sm" onClick={copy} disabled={specErrors.length > 0} title={specErrors.length ? "Fix the spec first" : undefined}>Copy</button>
+                <button type="button" className="wf-btn sm" onClick={() => setImporting(!importing)} aria-pressed={importing}>Paste a layout</button>
+                <button type="button" className="wf-btn sm" onClick={copy} disabled={specErrors.length > 0} title={specErrors.length ? "This layout cannot be copied yet" : undefined}>Copy</button>
               </div>
-              {specErrors.length ? <ul className="wf-err" role="alert" data-testid="wf-spec-errors"><li>This spec is not valid yet, so it cannot be copied:</li>{specErrors.slice(0, 5).map((m) => <li key={m}>{m}</li>)}</ul> : null}
+              {specErrors.length ? <ul className="wf-err" role="alert" data-testid="wf-spec-errors"><li title={specErrors.slice(0, 5).join("\n")}>{shown.length ? "Something in this layout is not right yet, so it cannot be copied." : "Draw a box first, then you can copy this."}</li></ul> : null}
               {copied ? <span className="wf-xs dim" role="status">{copied}</span> : null}
               {importing ? (
                 <div className="wf-import">
-                  <textarea className="wf-in" rows={4} aria-label="Spec JSON to import" placeholder='{"screen":"…","grid":[24,16],"boxes":[…]}' value={importText} onChange={(e) => { setImportText(e.target.value); setImportErr([]); }} />
-                  <div className="wf-rw"><button type="button" className="wf-btn sm primary" disabled={!importText.trim()} onClick={applyImport}>Import</button><span className="wf-xs dim">Replaces the layout. Your old one goes to Versions.</span></div>
-                  {importErr.length ? <ul className="wf-err" role="alert">{importErr.slice(0, 5).map((m) => <li key={m}>{m}</li>)}</ul> : null}
+                  <textarea className="wf-in" rows={4} aria-label="Layout code to paste" placeholder="Paste layout code copied from another screen" value={importText} onChange={(e) => { setImportText(e.target.value); setImportErr([]); }} />
+                  <div className="wf-rw"><button type="button" className="wf-btn sm primary" disabled={!importText.trim()} onClick={applyImport}>Use it</button><span className="wf-xs dim">Replaces the layout. Your old one goes to Versions.</span></div>
+                  {importErr.length ? <ul className="wf-err" role="alert"><li title={importErr.slice(0, 5).join("\n")}>That is not a layout this page can read, so nothing changed. Copy all of the layout code and paste it again.</li></ul> : null}
                 </div>
               ) : null}
               <pre className="wf-log" data-testid="wf-brief-text">{briefText}</pre>

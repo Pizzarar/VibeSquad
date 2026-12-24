@@ -2468,7 +2468,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
           )}
           {mockView === "map" ? (
             <>
-              <button type="button" className="mock-t" data-testid="sb-mock-restart" disabled={!storyMap?.startId} onClick={handleRestart}>Play from the start</button>
+              <button type="button" className="mock-t" data-testid="sb-mock-restart" disabled={!storyMap?.startId || (playPath.length === 1 && playPath[0] === storyMap.startId)} onClick={handleRestart}>Play from the start</button>
               <button type="button" className="mock-t" data-testid="sb-mock-back-step" disabled={playPath.length <= 1} onClick={handleBackStep}>Back a step</button>
               <button type="button" className="mock-t" data-testid="sb-mock-riff" disabled={!snap} onClick={() => handleRiff(currentNode)}>Riff on this scene</button>
             </>

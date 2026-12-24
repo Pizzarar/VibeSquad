@@ -10,7 +10,6 @@ Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light:
 - Feature page states: parked, stopped, finished, could not load
 - Try with a new build waiting, and Try comparing two builds
 - Decide in light: most clicks came back GONE (the test data's mock stream), so only the look was checked there
-- Wireframe steps Riff, Make, Implement and Diff
 - Top bar, More menu, left project rail, Settings and the chat column
 
 ## Fixed on this branch
@@ -20,6 +19,9 @@ Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light:
 - Storybook > Views > Home: commit ids and "EFI" removed from the text. src/storybookLogic.ts firstSessionCopy, src/StorybookHome.tsx:28
 - Decide: "N lanes" is now "N areas". src/BoringDecisionDesk.tsx:4439,6167
 
+Branch hub-final-words, 12-24: Darkroom take states, Storybook Play from the start, Blueprint Details, the Wireframe agent brief.
+Wireframe Riff, Make, Implement and Diff were walked in dark and light: the Blueprint button now opens the Blueprint tab, and a missing mock gets a plain message.
+
 ## Left: page | click | what happens | where | suggestion
 - Home | New project | script's click timed out in both themes, cause not found | src/BoringHome.tsx:341 | click it by hand first; may be the script
 - Home | New folder, Rename folder | opens a plain browser prompt, not a new-look box | src/BoringHome.tsx:755,766 | small in-page form (file has another owner now)
@@ -28,12 +30,8 @@ Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light:
 - Usage and Wireframe | Send to | greyed out in test data with no reason shown | src/ShellV2StationFrame.tsx:177 | add a reason, or hide it
 - Release | Hold releases | form asks for a "Commit hash" | src/stations/ReleaseView.tsx:227 | fill in the current version by itself (Release has another owner)
 - Release | Freeze release scope with empty boxes | only the browser's own "fill this in" hint | src/stations/ReleaseView.tsx:227 | same
-- Darkroom | Filter > Needs Review or Good | tiles say NEEDS_REVIEW / PASS | from takeVerdict, src/darkroomBoard.ts:121; exact tile line not found | show "To review" / "Good"
-- Blueprint | Details | shows "Adapter", "Kind" and a source file path | src/BlueprintView.tsx | plain words, or drop
-- Storybook | Play from the start, when already there | nothing visible | src/StorybookView.tsx | grey it out at the start
-- Wireframe | Agent brief | "Spec JSON", "Import JSON" | src/stations/WireframeBody.tsx | plain words
 
-### Second walk: Feature page and Decide (nothing fixed yet, no code changed)
+### Second walk: Feature page and Decide (findings as walked; the Decide and proposal card ones were fixed later on hub-final-walk and hub-decide-skips, except See it > Open with a data: address)
 Feature page: every button did something in dark and light, and no text was cut, faint or in code words. No fix needed in the three states walked.
 Decide, all in the new look only (`useMockLayout`; keep the old look and the phone as they are):
 - More > who is working | @lane codes; tag "done" (4.07 to 1 in light) | src/BoringDecisionDesk.tsx:4496,4501 | leave both out in the new look

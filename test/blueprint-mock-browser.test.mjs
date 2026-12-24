@@ -442,11 +442,13 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     await page.keyboard.press("Escape");
     await root.locator(".bp-node").filter({ hasText: "Playtest" }).click();
 
-    // Verify Details expands real metadata honestly ("Open screen" says it is not built yet and cannot be pressed)
+    // Details says what the scan found in plain words, with the file only in the hover text ("Open screen" says it is not built yet and cannot be pressed)
     const openScreen = inspector.getByRole("button", { name: "Open screen Coming soon" });
     assert.equal(await openScreen.isDisabled(), true);
     await inspector.getByRole("button", { name: "Details" }).click();
-    await inspector.getByText("src/Playtest.tsx:14", { exact: true }).first().waitFor();
+    await inspector.getByText("A screen", { exact: true }).waitFor();
+    assert.doesNotMatch(await inspector.innerText(), /\.tsx|Adapter|Kind|Unwired|Incoming|Outgoing/);
+    await inspector.locator('dl[title="src/Playtest.tsx:14"]').waitFor();
     await inspector.getByRole("button", { name: "Hide details" }).click();
 
     // Show dead ends keeps the map in place and leaves only the 3 dead screens lit (as in the approved mock)

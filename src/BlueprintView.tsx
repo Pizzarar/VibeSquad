@@ -3,7 +3,7 @@ import { closeBlueprint, useBlueprintTarget } from "./blueprintNavigation";
 import {
   blueprintMap, centerViewport, clampViewport, edgePath, filterBlueprint, fitViewport, healthLabels, indexBlueprint, issueLabel, nodeBadges,
   FLOW_COL_STEP, layoutBlueprint, layoutBlueprintFlow, spreadBlueprintFlow, summarizeHealth, zoomViewport,
-  type BlueprintEdge, type BlueprintGraph, type BlueprintNode, type HealthFilter, type Viewport,
+  type BlueprintEdge, type BlueprintGraph, type BlueprintIssue, type BlueprintNode, type HealthFilter, type Viewport,
 } from "./blueprintLogic";
 import { dispatchBlueprintRewire, resolveBlueprintTargets } from "./blueprintDispatch";
 import {
@@ -95,6 +95,17 @@ function locationLabel(source: { file: string; line: number }) {
   return `${source.file}:${source.line}`;
 }
 
+/** What Details calls things. File and line stay in the hover text, for an agent or a curious reader. */
+const plainNodeKind: Record<BlueprintNode["kind"], string> = { screen: "A screen", control: "A button", system: "A code file" };
+const plainEdgeKind: Record<BlueprintEdge["kind"], string> = {
+  nav: "Opens it", scene: "Loads it", action: "Runs it", signal: "Tells it something happened", state: "Shares saved information with it",
+};
+const plainIssue: Record<BlueprintIssue["kind"], readonly [string, string]> = {
+  "dead-screen": ["Dead end", "The scan found nothing that leads here."],
+  "unwired-control": ["Button to check", "The scan found nothing this does."],
+  duplicate: ["Looks like a copy", "It shares a name or a destination with something else."],
+};
+
 type Selection = { kind: "node" | "edge"; id: string };
 
 function BlueprintInspector({ node, edge, index, select, close, actions, composer, wireControl, mockMode, summaryText, showDetails, onToggleDetails, onChangeThis, canChange, onWire, links = [], partial, note }: {
@@ -143,6 +154,11 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
       : badges.includes(healthLabels.unwired) || problemControls.length > 0 || node.meta?.unsure ? "warn"
       : "ok";
     const named = (id: string) => index.nodes.has(id) ? nodeName(index.nodes.get(id)!) : id;
+    const plainConnections = (edges: BlueprintEdge[], end: "from" | "to") => edges.length
+      ? <ul>{[...new Map(edges.map((item) => [item[end], item])).values()].map((item) => (
+          <li key={item.id} title={locationLabel(item)}><button type="button" onClick={() => select(item[end])}>{named(item[end])}</button></li>
+        ))}</ul>
+      : <p>Nothing found</p>;
     const link = edge && links.find(({ id }) => id === edge.id);
     const linked = (end: "from" | "to") => {
       if (!node) return "";
@@ -203,55 +219,49 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
           )}
           {!composer && showDetails && (edge ? (
             <div className="bp-mock-details">
-              <code>{locationLabel(edge)}</code>
-              <dl>
-                <dt>Kind</dt><dd>{edge.kind}{edge.label && ` · ${edge.label}`}</dd>
-                <dt>Source</dt><dd><button type="button" className="mock-t" onClick={() => select(edge.from)}>{index.nodes.get(edge.from)?.label}</button></dd>
-                <dt>Target</dt><dd><button type="button" className="mock-t" onClick={() => select(edge.to)}>{index.nodes.get(edge.to)?.label}</button></dd>
+              <dl title={locationLabel(edge)}>
+                <dt>From</dt><dd><button type="button" className="mock-t" onClick={() => select(edge.from)}>{named(edge.from)}</button></dd>
+                <dt>What it does</dt><dd>{plainEdgeKind[edge.kind]}</dd>
+                <dt>To</dt><dd><button type="button" className="mock-t" onClick={() => select(edge.to)}>{named(edge.to)}</button></dd>
               </dl>
             </div>
           ) : node ? (
             <div className="bp-mock-details">
               {actions}
-              <code>{locationLabel(node)}</code>
-              <dl>
-                <dt>Adapter</dt><dd>{node.adapter}</dd>
-                <dt>Kind</dt><dd>{node.kind}</dd>
+              <dl title={locationLabel(node)}>
+                <dt>What it is</dt><dd>{plainNodeKind[node.kind]}</dd>
+                <dt>Made with</dt><dd>{node.adapter === "godot" ? "Godot" : "React"}</dd>
               </dl>
               <section aria-labelledby="bp-inspector-issues">
-                <h3 id="bp-inspector-issues">Issues</h3>
+                <h3 id="bp-inspector-issues">Problems</h3>
                 {issues.length || problemControls.length ? <ul>
                   {issues.map((issue) => (
-                    <li key={issue.id}><strong>{issueLabel(issue.kind)}</strong><div>{issue.message}</div><code>{locationLabel(issue)}</code></li>
+                    <li key={issue.id} title={locationLabel(issue)}><strong>{plainIssue[issue.kind][0]}</strong><div>{plainIssue[issue.kind][1]}</div></li>
                   ))}
-                  {problemControls.map(({ control, issues, badges }) => (
-                    <li key={control.id}>
-                      <button type="button" onClick={() => select(control.id)}>{control.label}</button>
-                      <strong> {badges.join(" · ")}</strong>
-                      {wireControl && badges.includes(healthLabels.unwired) && <>
-                        {" "}<button type="button" onClick={() => wireControl(control)}>Wire to target…</button>
+                  {problemControls.map(({ control, issues, badges }, i) => (
+                    <li key={control.id} title={locationLabel(control)}>
+                      <button type="button" onClick={() => select(control.id)}>{nodeName(control)}</button>
+                      {/* The first six already have this button above. */}
+                      {i >= 6 && onWire && badges.includes(healthLabels.unwired) && <>
+                        {" "}<button type="button" aria-label={`Connect ${control.label}`} onClick={() => onWire(control)}>Connect it</button>
                       </>}
-                      {issues.length ? issues.map((issue) => (
-                        <div key={issue.id}><div>{issue.message}</div><code>{locationLabel(issue)}</code></div>
-                      )) : <code>{locationLabel(control)}</code>}
+                      {issues.map((issue) => <div key={issue.id}>{plainIssue[issue.kind][1]}</div>)}
                     </li>
                   ))}
-                </ul> : <p>None</p>}
+                </ul> : <p>None found</p>}
               </section>
               {!!controls.length && <section aria-labelledby="bp-inspector-controls">
-                <h3 id="bp-inspector-controls">Controls ({controls.length})</h3>
-                <ul>{controls.map(({ control, badges }) => (
-                  <li key={control.id}>
-                    <button type="button" onClick={() => select(control.id)}>{control.label}</button>
-                    {badges.map((label) => <span className="bp-badge" key={label}>{label}</span>)}
-                    <code>{locationLabel(control)}</code>
+                <h3 id="bp-inspector-controls">Buttons ({controls.length})</h3>
+                <ul>{controls.map(({ control }) => (
+                  <li key={control.id} title={locationLabel(control)}>
+                    <button type="button" onClick={() => select(control.id)}>{nodeName(control)}</button>
                   </li>
                 ))}</ul>
               </section>}
-              <h3>Incoming</h3>
-              {connections(index.incoming.get(node.id) ?? [], "from")}
-              <h3>Outgoing</h3>
-              {connections(index.outgoing.get(node.id) ?? [], "to")}
+              <h3>What leads here</h3>
+              {plainConnections(index.incoming.get(node.id) ?? [], "from")}
+              <h3>Where it leads</h3>
+              {plainConnections(index.outgoing.get(node.id) ?? [], "to")}
             </div>
           ) : null)}
         </div>

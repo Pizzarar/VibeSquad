@@ -53,11 +53,12 @@ export function plainMockError(e: unknown): string {
   if (/no complete HTML|NOT_HTML/i.test(msg)) return "The agent did not send back a usable page. Nothing was changed.";
   if (/size cap|too large|TOO_LARGE/i.test(msg)) return "That page is too big. The limit is 512 KB.";
   if (/failed to fetch|networkerror/i.test(msg)) return "VibeSquad did not answer. Check that it is running, then try again.";
+  if (/unknown mock artifact/i.test(msg)) return "This mock is no longer saved. Open Mock and start it again.";
   return msg;
 }
 
 const isMissingMockError = (msg: string) =>
-  /unknown mock artifact|not found|404/i.test(msg);
+  /unknown mock artifact|no longer saved|not found|404/i.test(msg);
 
 export default function MockStation({
   project,
