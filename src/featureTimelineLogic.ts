@@ -383,6 +383,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
 
   const work = (status?.work ?? []).filter(w => sameStr(w.project, projectId));
   const workById = new Map(work.map(w => [w.workId, w]));
+  const isLandedWork = (x: SchedulerWork) => x.state === "done" || x.retired?.outcome === "merged" || x.publish?.state === "published";
   type PromiseEntry = NonNullable<SchedulerStatus["promises"]>[number];
   const parseRev = parseRevision;
   const promiseById = new Map<string, PromiseEntry>();
@@ -632,7 +633,8 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     const at = [...[a.lastActivityAt, a.updatedAt].map(ms).map(worked), ...[a.lastUserMessageAt, a.openToolSince].map(ms)].filter(Number.isFinite);
     return at.length ? at : [Infinity];
   };
-  /** An agent that crashed more than OPEN_ROW_MS ago and never moved again. On its own it is leftover, not a frozen feature: Decide still lists it. */
+  /** An agent that crashed more than OPEN_ROW_MS ago and never moved again. On its own it is leftover, not a frozen feature: Decide still lists it.
+   *  Its row stays only for recorded open work (`recordedFor`) or a landing (`hasLanding`). */
   const longDead = (m: Member) => now - Math.max(...signsOf(m)) > OPEN_ROW_MS;
   const stateOf = (m: Member & { lane: string }): { state: WorkState; dismiss?: AgentError; ask?: string } => {
     const kind = kindOfAttention(m);
@@ -828,9 +830,18 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   const coveredPromiseIds = new Set<string>();
   const runningPromiseIds = new Set<string>();
   const promiseKeyOfAgent = (p: PromiseEntry) => promiseKeyOf(p.proposalId, p.revision);
+  /** The agent belongs to something recorded: a promise, a unit in a lane's plan, or a work item that is neither finished nor retired. */
+  const recordedFor = (m: Member & { lane: string }): boolean => {
+    if (workKeyOfAgent.has(m.agent.id) || promiseOfAgent(m) || /^(?:work|unit|promise):/.test(targetOf(m))) return true;
+    const l = labelsOf(m.agent);
+    const names = [l.unit, l["vs.work-id"], wtOf(m)?.unit].map(v => low(clean(v))).filter(Boolean);
+    return names.some(n => units.has(n)) || work.some(w => !isLandedWork(w) && !w.retired
+      && (names.includes(low(w.workId)) || (w.dispatch?.attempts ?? []).some(x => x?.agentId === m.agent.id)));
+  };
+  const leftovers: (Member & { lane: string })[] = [];
   for (const m of workers) {
-    let st = stateOf(m);
-    if (st.state === "errored" && !workKeyOfAgent.get(m.agent.id) && longDead(m)) st = { state: "idle" };
+    const st = stateOf(m);
+    if (st.state === "errored" && longDead(m) && !recordedFor(m)) { leftovers.push(m); continue; }
     if (st.state === "idle") {
       // An idle worker is not news, unless it carries vs.promise-ref for a non-landed promise (and no work item names it).
       if (!workKeyOfAgent.get(m.agent.id)) {
@@ -865,6 +876,15 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       // A lead or Buddy alone is not a feature; only its question or its error is news.
       absorb(acc(`lane:${low(m.lane)}`, m.lane), m, st);
     }
+  }
+  // Leftover crashed agents come after the chat loop, so a running lead never revives one. They join the row they name; a row made only of
+  // them is kept just long enough to see whether its work landed (step 3).
+  const leftoverKeys = new Set<string>();
+  for (const m of leftovers) {
+    const key = targetOf(m);
+    if (key.startsWith("lane:")) continue; // Names no work at all.
+    if (!accs.get(key)?.states.length) leftoverKeys.add(key);
+    absorb(accs.get(key) ?? acc(key, m.lane), m, stateOf(m));
   }
   // Idle live workers linked to a non-landed promise join its row (or create an honest idle/quiet one, never falling back to "not started").
   // Done after the chat loop so an unrelated running lead/buddy in the same lane does not turn an idle promise row into "running".
@@ -968,7 +988,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       if (r.key.startsWith("promise:")) entry.hasRunningPromiseRow = true;
     }
   }
-  const activeRows = rows.filter(r => {
+  const openRows = rows.filter(r => {
     if (!r.stopped || r.state !== "errored" || !r.reasonCode || !PROMISE_REFUSAL_CODES.has(r.reasonCode)) return true;
     if (!r.key.startsWith("work:")) return true;
     const wRec = workById.get(r.key.slice(5)) as WorkMeta | undefined;
@@ -1012,7 +1032,6 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   const historyUnits = (Array.isArray(history?.units) ? history.units : []).filter(Boolean);
   const everyone = [...new Map([...(view?.lanes ?? []).flatMap(l => l.members), ...(view?.members ?? [])].map(m => [m.agent.id, m])).values()];
   type Landing = { at: number; sha: string };
-  const isLandedWork = (x: SchedulerWork) => x.state === "done" || x.retired?.outcome === "merged" || x.publish?.state === "published";
   const unitOf = (u: (typeof historyUnits)[number]) => low(clean(u.unit));
   const featureOfUnit = (u: (typeof historyUnits)[number]) => low(clean(u.feature).replace(/\s+/g, " "));
   /** The unit's newest landing, or null when there is none or anything happened in the unit after it. With `workIds`, records and agents
@@ -1106,8 +1125,16 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       units: [...rowUnits, ...rowWorkIds],
     };
   };
-  const landedRows = activeRows.map(landingOfRow).filter((l): l is LandedRow => l !== null);
+  const landedRows = openRows.map(landingOfRow).filter((l): l is LandedRow => l !== null);
   const landedKeys = new Set(landedRows.map(l => l.row.key));
+  /** Any landing recorded for a worktree on the row, or for the feature the row or its worktrees belong to. */
+  const hasLanding = (r: FeatureRow): boolean => {
+    const own = new Set(r.agentIds.map(id => { const m = rosterById.get(id); return m ? wtOf(m)?.unit ?? "" : ""; }).filter(Boolean));
+    const feats = new Set([r.key.startsWith("feat:") ? r.key.slice(5) : "", ...historyUnits.filter(u => own.has(unitOf(u))).map(featureOfUnit)].map(titleKey).filter(Boolean));
+    return historyUnits.some(u => typeof u.landedAt === "number" && u.landedAt <= now && (own.has(unitOf(u)) || feats.has(titleKey(featureOfUnit(u)))));
+  };
+  // A row made only of agents that crashed long ago leaves the page, unless its work landed, in whole (a finished row) or in part.
+  const activeRows = openRows.filter(r => !leftoverKeys.has(r.key) || landedKeys.has(r.key) || hasLanding(r));
 
   const folded = foldQuiet(activeRows.filter(r => !landedKeys.has(r.key)) as unknown as (FeatureRow & { id: string; state: WorkState; hasOneTapAction: boolean; _lane: string })[]);
   const strip = ({ _lane, id: _id, hasOneTapAction: _h, ...row }: any): FeatureRow => row;
