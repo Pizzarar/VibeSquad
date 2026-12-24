@@ -108,6 +108,58 @@ function stationAccent(id: string): CSSProperties {
   return { "--station-accent": `hsl(${Math.abs(hash) % 360} 82% 58%)` } as CSSProperties;
 }
 
+export function applyStationStripPop({
+  isMock,
+  selectionRef,
+  commitSelection,
+  setHiddenByDecide,
+}: {
+  isMock: boolean;
+  selectionRef: MutableRefObject<{ id: string; routeId: string | null } | undefined>;
+  commitSelection: (next: { id: string; routeId: string | null } | undefined) => void;
+  setHiddenByDecide: (next: boolean) => void;
+}) {
+  const p = new URLSearchParams(location.search);
+  const view = p.get("view");
+  if (view === "home" || view === "decisions" || view === "return") {
+    const urlAgent = p.get("agent");
+    const urlRoute = urlAgent ? resolveTabKind(urlAgent) : null;
+    if (view === "home" && urlRoute?.kind === "station" && urlRoute.stationId && NO_PROJECT_STATIONS.has(urlRoute.stationId)) {
+      const cur = selectionRef.current;
+      if (cur?.id === "__closed__") commitSelection(undefined);
+      setBackedOutTab(null);
+      setHiddenByDecide(false);
+      return;
+    }
+    const active = readActiveTab();
+    if (active && resolveTabKind(active)) {
+      commitSelection({ id: "__closed__", routeId: active });
+      setBackedOutTab(view === "home" ? active : null);
+    } else {
+      commitSelection(undefined);
+      setBackedOutTab(null);
+    }
+    if (view === "decisions" || view === "return") setHiddenByDecide(true);
+    return;
+  }
+  const urlAgent = p.get("agent");
+  if (urlAgent && resolveTabKind(urlAgent)) {
+    const cur = selectionRef.current;
+    if (cur?.id === "__closed__") commitSelection(undefined);
+    setBackedOutTab(null);
+    setHiddenByDecide(false);
+  } else if (isMock && !urlAgent && !view) {
+    // Back past the station: its tab is still the active one, so close it here or this step would do nothing.
+    // Gate on isMock, not timelineInUrl, because Back can pass through a non-cockpit view (?view=decisions/home) first.
+    const active = readActiveTab();
+    if (active && resolveTabKind(active)) {
+      commitSelection({ id: "__closed__", routeId: active });
+      setBackedOutTab(active);
+    }
+    setHiddenByDecide(false);
+  }
+}
+
 export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, overviewRequest, mockBar, onNeedsProject, onStationOpen }: {
   project: { id: string; name: string } | null;
   owner: boolean;
@@ -251,49 +303,6 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   useLayoutEffect(() => {
     if (!selection) setBackedOutTab(null);
   }, [selection]);
-  useEffect(() => {
-    const onPop = () => {
-      const p = new URLSearchParams(location.search);
-      const view = p.get("view");
-      if (view === "home" || view === "decisions" || view === "return") {
-        const urlAgent = p.get("agent");
-        const urlRoute = urlAgent ? resolveTabKind(urlAgent) : null;
-        if (view === "home" && urlRoute?.kind === "station" && urlRoute.stationId && NO_PROJECT_STATIONS.has(urlRoute.stationId)) {
-          const cur = selectionRef.current;
-          if (cur?.id === "__closed__") commitSelection(undefined);
-          setBackedOutTab(null);
-          setHiddenByDecide(false);
-          return;
-        }
-        const active = readActiveTab();
-        if (active && resolveTabKind(active)) {
-          commitSelection({ id: "__closed__", routeId: active });
-          setBackedOutTab(view === "home" ? active : null);
-        } else {
-          commitSelection(undefined);
-          setBackedOutTab(null);
-        }
-        if (view === "decisions" || view === "return") setHiddenByDecide(true);
-        return;
-      }
-      const urlAgent = p.get("agent");
-      if (urlAgent && resolveTabKind(urlAgent)) {
-        const cur = selectionRef.current;
-        if (cur?.id === "__closed__") commitSelection(undefined);
-        setBackedOutTab(null);
-        setHiddenByDecide(false);
-      } else if (timelineInUrl && !urlAgent && !view) {
-        // Back past the station: its tab is still the active one, so close it here or this step would do nothing.
-        const active = readActiveTab();
-        if (active && resolveTabKind(active)) {
-          commitSelection({ id: "__closed__", routeId: active });
-          setBackedOutTab(active);
-        }
-      }
-    };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, [timelineInUrl, commitSelection, setHiddenByDecide]);
   useLayoutEffect(() => {
     if (!directionRequested || !direction.canDecide || cockpit) return;
     commitSelection({ id: "direction", routeId });

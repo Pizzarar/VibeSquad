@@ -1,5 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ProjectTabs } from "../ProjectTabs";
+import { useStationMockFrame } from "../ShellV2StationFrame";
+import { useSkin } from "../useSkin";
 import { studioCall } from "./studioApi";
 import {
   dialogueRootsFor,
@@ -41,8 +43,9 @@ const STUDIO_POLL_RETRY_MAX_MS = 15_000;
 const messageOf = (error: unknown) => error instanceof Error ? error.message : "Request failed.";
 const isChildOf = (id: string, parent: string) => id.startsWith(parent + "#");
 const isPhone = () => typeof window !== "undefined" && window.innerWidth <= 600;
-/** Studio scene changes are history entries (Back returns to the quest web); sbNav.depth lets closeStorybook rewind past them. */
-type SceneHistoryState = { studioScene?: StudioGraphScene | null; sbNav?: { depth?: number } } & Record<string, unknown>;
+/** Studio scene changes are history entries (Back returns to the quest web); sbNav.depth lets closeStorybook rewind past them.
+ *  In the new-look station, history entries keep the URL untouched and carry { sbStation, studioNode } instead of ?ws=storybook&node=. */
+type SceneHistoryState = { sbStation?: string; studioScene?: StudioGraphScene | null; studioNode?: string; sbNav?: { depth?: number } } & Record<string, unknown>;
 const historyState = (): SceneHistoryState => (typeof history !== "undefined" && history.state && typeof history.state === "object" ? history.state : {});
 const historyDepth = () => {
   const depth = historyState().sbNav?.depth;
@@ -116,6 +119,9 @@ function buildOutline(items: Record<string, StudioNode>, flags: Record<string, S
 }
 
 export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeedsYou, graphHighlight }: Props) {
+  const finalMock = useSkin();
+  const inMockFrame = useStationMockFrame();
+  const inStation = finalMock && inMockFrame;
   const [index, setIndex] = useState<StudioIndex | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [indexError, setIndexError] = useState("");
@@ -293,11 +299,15 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
     setSelected(id);
     handledDeepLink.current = `${projectId}:${id}`; // our own URL write is not a new deep link for the next index update
     if (typeof window !== "undefined") {
-      window.history.replaceState(window.history.state, "", studioDeepLink(window.location.href, projectId, id));
+      if (inStation) {
+        window.history.replaceState({ ...historyState(), sbStation: projectId, studioNode: id }, "");
+      } else {
+        window.history.replaceState(window.history.state, "", studioDeepLink(window.location.href, projectId, id));
+      }
     }
     if (reveal) requestGraph(id, false);
     if (focus) focusCard();
-  }, [projectId, requestGraph, focusCard]);
+  }, [projectId, inStation, requestGraph, focusCard]);
   const selectFromGraph = useCallback((id: string) => select(id, false, false), [select]);
   const openFindings = useCallback((id: string) => {
     select(id, false, false);
@@ -319,10 +329,14 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
     setSelected(target);
     handledDeepLink.current = `${projectId}:${target}`;
     // One history entry per scene change: browser Back returns to the quest web instead of leaving Studio.
-    window.history.pushState({ ...historyState(), studioScene: next, sbNav: { ...historyState().sbNav, depth: historyDepth() + 1 } }, "",
-      studioDeepLink(window.location.href, projectId, target));
+    const nextState: SceneHistoryState = { ...historyState(), studioScene: next, sbNav: { ...historyState().sbNav, depth: historyDepth() + 1 } };
+    if (inStation) {
+      window.history.pushState({ ...nextState, sbStation: projectId, studioNode: target }, "");
+    } else {
+      window.history.pushState(nextState, "", studioDeepLink(window.location.href, projectId, target));
+    }
     requestGraph(target, true);
-  }, [index, scene, activeId, first, canOpen, projectId, requestGraph]);
+  }, [index, scene, activeId, first, canOpen, projectId, inStation, requestGraph]);
   const backToQuests = useCallback(() => {
     if (scene.kind !== "dialogue") return;
     // Our own drill entry: step Back so history and screen agree (popstate restores the quest web and its focus).
@@ -333,18 +347,27 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
     // A cold dialogue link has no quest-web entry beneath it: switch in place.
     const backId = scene.backId || first;
     setScene({ kind: "quests" });
-    window.history.replaceState({ ...historyState(), studioScene: null }, "", window.location.href);
+    if (inStation) {
+      window.history.replaceState({ ...historyState(), sbStation: projectId, studioScene: null }, "");
+    } else {
+      window.history.replaceState({ ...historyState(), studioScene: null }, "", window.location.href);
+    }
     select(backId, false, false);
     requestGraph(backId, true);
-  }, [scene, first, select, requestGraph]);
+  }, [scene, first, select, requestGraph, inStation, projectId]);
   const backToQuestsRef = useRef(backToQuests);
   backToQuestsRef.current = backToQuests;
   useEffect(() => {
     function onPop() {
-      if (!storybookProjectFromSearch(window.location.search)) return; // Studio itself is closing
-      const next = sceneFromHistory(historyState());
+      const st = historyState();
+      if (inStation) {
+        if (st.sbStation !== projectId && new URLSearchParams(window.location.search).get("agent") !== "station:storybook") return;
+      } else if (!storybookProjectFromSearch(window.location.search)) {
+        return; // Studio itself is closing
+      }
+      const next = sceneFromHistory(st);
       const previous = sceneRef.current;
-      const id = new URLSearchParams(window.location.search).get("node") ?? "";
+      const id = (inStation ? st.studioNode : new URLSearchParams(window.location.search).get("node")) ?? "";
       handledDeepLink.current = `${projectId}:${id}`;
       setScene(next);
       if (id) setSelected(id);
@@ -354,7 +377,7 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
     }
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [projectId, requestGraph]);
+  }, [projectId, inStation, requestGraph]);
   useEffect(() => {
     if (!pendingDrawer.current || !drawer) return;
     pendingDrawer.current = false;
@@ -371,18 +394,19 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
   }, [projectId]);
   useEffect(() => {
     if (!index) return;
-    const id = new URLSearchParams(window.location.search).get("node") ?? "";
+    const st = historyState();
+    const id = (inStation && st.sbStation === projectId ? st.studioNode : new URLSearchParams(window.location.search).get("node")) ?? "";
     const marker = `${projectId}:${id}`;
     // Mark the link handled only once its node can open: a first (partial) index must not swallow it.
     if (!id || handledDeepLink.current === marker || !canOpen(id)) return;
     handledDeepLink.current = marker;
     setSelected(id);
-    const restored = sceneFromHistory(historyState()); // a reload of a drill entry keeps its own Back target
+    const restored = sceneFromHistory(st); // a reload of a drill entry keeps its own Back target
     const roots = dialogueRootsFor(index.index, id);
     if (restored.kind === "dialogue") setScene(restored);
     else if (id.startsWith("dlg.") && roots.length) setScene({ kind: "dialogue", roots, backId: first });
     requestGraph(id, false);
-  }, [index, projectId, first, canOpen, requestGraph]);
+  }, [index, projectId, inStation, first, canOpen, requestGraph]);
 
   const reload = () => {
     setIndexError("");

@@ -376,3 +376,35 @@ test("Overlord title says how many agents work in full at 1280, and While you we
     assert.equal((await page.locator(".return-mock-frame .shell-v2-station-ramp-title").innerText()).trim(), "While you were away");
   });
 });
+
+test("Project overview shows Back to Cockpit in the new look and returns to the cockpit (idea-3648)", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    // 601px is the narrowest viewport where the desktop shell mounts (<=600px uses PhoneCockpit).
+    for (const [label, viewport] of [["1280", { width: 1280, height: 720 }], ["narrow-601", { width: 601, height: 844 }]]) {
+      const { page } = await openPage({
+        routeHandlers: routes(), url: baseUrl + "/?demo=1&riff=1&team=vibesquad", initScript: init({ shell: "v2" }), defaultTimeout: 10_000,
+        contextOptions: { viewport, colorScheme: "dark" },
+      });
+      await page.getByTestId("shell-v2-cockpit-grid").waitFor();
+      await page.getByTestId("shell-v2-mock-more-trigger").click();
+      await page.getByTestId("shell-v2-mock-overview").click();
+      await page.locator(".project-mock-frame").waitFor();
+      const btn = page.getByTestId("boring-overview-back-cockpit");
+      await btn.waitFor({ timeout: 3_000 });
+      assert.equal(await btn.isVisible(), true, `${label}: button visible`);
+      assert.match(await btn.innerText(), /Back to Cockpit/);
+      const fits = await btn.evaluate(el => {
+        const b = el.getBoundingClientRect();
+        const r = el.closest(".mock-ramp").getBoundingClientRect();
+        return b.width > 0 && b.height > 0 && b.left >= r.left - 1 && b.right <= r.right + 1 && b.top >= r.top - 1 && b.bottom <= r.bottom + 1;
+      });
+      assert.equal(fits, true, `${label}: Back to Cockpit stays inside the title bar`);
+      mkdirSync(shotsDir, { recursive: true });
+      await page.screenshot({ path: join(shotsDir, `overview-back-cockpit-${label}.png`) });
+      await btn.click();
+      await page.getByTestId("boring-project-view").waitFor({ state: "hidden", timeout: 5_000 });
+      assert.equal(await page.getByTestId("shell-v2-cockpit-grid").isVisible(), true, `${label}: returns to cockpit`);
+      await page.close();
+    }
+  });
+});

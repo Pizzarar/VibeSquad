@@ -1065,6 +1065,82 @@ for (const [how, openTimeline] of [
   });
 }
 
+test("Back past a Timeline opened after Decide or Home keeps the bare address on reload (idea-3615)", { skip, timeout: 90_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+    const { page } = await openFixture(session, { search: "/?team=vibesquad&focus=1" });
+    const agentInUrl = () => page.evaluate(() => new URLSearchParams(location.search).get("agent"));
+    const viewInUrl = () => page.evaluate(() => new URLSearchParams(location.search).get("view"));
+    const waitBare = () => page.waitForFunction(() => {
+      const p = new URLSearchParams(location.search);
+      return p.get("agent") === null && p.get("view") === null;
+    }, null, { timeout: 5_000 });
+    await page.locator("#station-tab-timeline").waitFor();
+    await page.waitForTimeout(400);
+    await page.keyboard.press("Shift");
+
+    // bare -> decide -> timeline -> back -> back -> reload
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decisions-view").waitFor();
+    await page.waitForTimeout(200);
+    await page.locator("#station-tab-timeline").click();
+    await page.getByTestId("feature-gantt").waitFor();
+    await page.waitForTimeout(200);
+    await page.goBack();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions", null, { timeout: 5_000 });
+    await page.getByTestId("boring-decisions-view").waitFor();
+    await page.waitForTimeout(200);
+    await page.goBack();
+    await waitBare();
+    await page.waitForTimeout(400);
+    assert.equal(await agentInUrl(), null, "back from decide->timeline keeps bare address");
+    assert.equal(await viewInUrl(), null, "back from decide->timeline clears view");
+    await page.reload();
+    await page.locator("#station-tab-timeline").waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(await agentInUrl(), null, "reload after decide->timeline->back->back does not reopen station:timeline");
+
+    // bare -> timeline -> decide -> back -> back -> reload
+    await page.keyboard.press("Shift");
+    await page.locator("#station-tab-timeline").click();
+    await page.getByTestId("feature-gantt").waitFor();
+    await page.waitForTimeout(200);
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decisions-view").waitFor();
+    await page.waitForTimeout(200);
+    await page.goBack();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("agent") === "station:timeline", null, { timeout: 5_000 });
+    await page.waitForTimeout(200);
+    await page.goBack();
+    await waitBare();
+    await page.waitForTimeout(400);
+    assert.equal(await agentInUrl(), null, "back from timeline->decide keeps bare address");
+    await page.reload();
+    await page.locator("#station-tab-timeline").waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(await agentInUrl(), null, "reload after timeline->decide->back->back does not reopen station:timeline");
+
+    // bare -> home -> timeline -> back -> back -> reload
+    await page.keyboard.press("Shift");
+    await page.getByTestId("shell-v2-wordmark").click();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "home", null, { timeout: 5_000 });
+    await page.waitForTimeout(200);
+    await page.locator("#station-tab-timeline").click();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("agent") === "station:timeline", null, { timeout: 5_000 });
+    await page.waitForTimeout(200);
+    await page.goBack();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "home", null, { timeout: 5_000 });
+    await page.waitForTimeout(200);
+    await page.goBack();
+    await waitBare();
+    await page.waitForTimeout(400);
+    assert.equal(await agentInUrl(), null, "back from home->timeline keeps bare address");
+    await page.reload();
+    await page.locator("#station-tab-timeline").waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(await agentInUrl(), null, "reload after home->timeline->back->back does not reopen station:timeline");
+  });
+});
+
 test("Feature page: hold-up links and actions work, Esc goes back, a failed refresh says so, and it fits a narrow window", { skip, timeout: 90_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
     let down = false;

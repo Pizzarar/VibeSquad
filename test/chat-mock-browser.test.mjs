@@ -187,7 +187,7 @@ test("new look: View and Apply name the proposal by title on desktop; the phone 
     ]) {
       const read = new Set();
       const { page } = await openPage({
-        url: `${baseUrl}/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs&a3fixture=1`,
+        url: `${baseUrl}/?demo=1&riff=1&team=vibesquad&agent=demo-bs-vs&a3fixture=1`,
         routes: null,
         contextOptions: { viewport },
         initScript: 'localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.vibePicked", "1");',
@@ -427,3 +427,98 @@ for (const theme of ["dark", "light"]) {
     });
   });
 }
+
+test("mock desktop: Overlord link focuses One Chat instead of mounting Overlord twice (idea-3616)", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const linkAgents = [
+      { id: OVERLORD, title: "Overlord", status: "idle", model: "claude-opus-5-6", cwd: "/workspace/VibeSquad", provider: "claude", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } },
+      { id: "rn-riffbot", title: "RiffBot", status: "idle", model: "claude-opus-5-6", cwd: "/workspace/VibeSquad", provider: "claude", labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } },
+      { id: "rn-buddy", title: "Buddy", status: "idle", model: "claude-opus-5-6", cwd: "/workspace/VibeSquad", provider: "claude", labels: { team: "vibesquad", lane: "feature", role: "brainstorm" } },
+      { id: "rn-worker", title: "Worker", status: "running", model: "claude-opus-5-6", cwd: "/workspace/VibeSquad", provider: "claude", labels: { team: "vibesquad", lane: "feature", role: "worker" } },
+    ];
+    const openWith = async (urlPath, roster = linkAgents) => {
+      const opts = options({ viewport: { width: 1440, height: 900 } });
+      opts.initScript = opts.initScript.replace(JSON.stringify(JSON.stringify({ kind: "roster", agents })), JSON.stringify(JSON.stringify({ kind: "roster", agents: roster })));
+      const { page } = await openPage({ ...opts, url: baseUrl + urlPath });
+      await page.locator("#shell-v2-overlord-chat").waitFor();
+      await page.waitForTimeout(400);
+      return page;
+    };
+    const stateOf = page => page.evaluate(() => ({
+      search: location.search,
+      cockpit: !!document.querySelector('[data-testid="shell-v2-cockpit-grid"]'),
+      chatCol: document.querySelectorAll('[data-testid="boring-chat-column"]').length,
+      overlordChat: document.querySelectorAll('#shell-v2-overlord-chat').length,
+      drawers: document.querySelectorAll('.drawer').length,
+    }));
+
+    // 1. Cold link to Overlord mounts Overlord once (in One Chat), keeping cockpit open.
+    const p1 = await openWith(`/?team=vibesquad&agent=${OVERLORD}`);
+    const s1 = await stateOf(p1);
+    assert.equal(s1.cockpit, true, "Overlord link stays in cockpit");
+    assert.equal(s1.chatCol, 0, "Overlord link does not open a second chat column");
+    assert.equal(s1.overlordChat, 1, "Overlord One Chat stays mounted once");
+    assert.equal(new URLSearchParams(s1.search).get("agent"), null, "Overlord link canonicalizes off ?agent=");
+    await p1.reload();
+    await p1.locator("#shell-v2-overlord-chat").waitFor();
+    await p1.waitForTimeout(400);
+    const s1Reload = await stateOf(p1);
+    assert.equal(s1Reload.cockpit, true, "reload keeps cockpit");
+    assert.equal(s1Reload.chatCol, 0, "reload does not open a second Overlord");
+
+    // 2. Opening Overlord card from Project overview focuses One Chat without opening a second chat column.
+    await p1.getByTestId("shell-v2-mock-more-trigger").click();
+    await p1.getByTestId("shell-v2-mock-overview").click();
+    await p1.getByTestId("boring-project-core-overlord").click();
+    await p1.waitForTimeout(300);
+    const sCard = await stateOf(p1);
+    assert.equal(sCard.cockpit, true, "Overlord card returns to cockpit");
+    assert.equal(sCard.chatCol, 0, "Overlord card does not open a second chat column");
+    await p1.close();
+
+    // 3. RiffBot, Buddy, and worker links still open a separate chat column beside the Overlord.
+    for (const id of ["rn-riffbot", "rn-buddy", "rn-worker"]) {
+      const p = await openWith(`/?team=vibesquad&agent=${id}`);
+      const s = await stateOf(p);
+      assert.equal(s.chatCol, 1, `${id} opens beside One Chat`);
+      assert.equal(s.overlordChat, 1, `${id} keeps One Chat mounted`);
+      await p.close();
+    }
+
+    // 4. Back/Forward between Buddy and an Overlord URL keeps Overlord single.
+    const pNav = await openWith(`/?team=vibesquad&agent=rn-buddy`);
+    await pNav.getByTestId("boring-chat-column").waitFor();
+    await pNav.keyboard.press("Shift");
+    await pNav.evaluate(id => {
+      history.pushState(null, "", `/?team=vibesquad&agent=${id}`);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    }, OVERLORD);
+    await pNav.waitForTimeout(400);
+    const sFwd = await stateOf(pNav);
+    assert.equal(sFwd.cockpit, true, "pop to Overlord lands in cockpit");
+    assert.equal(sFwd.chatCol, 0, "pop to Overlord does not double-mount");
+    await pNav.close();
+
+    // 5. No-Overlord roster still opens RiffBot in the chat column.
+    const noOverlord = linkAgents.filter(a => a.id !== OVERLORD);
+    const pNo = await openWith(`/?team=vibesquad&agent=rn-riffbot`, noOverlord);
+    const sNo = await stateOf(pNo);
+    assert.equal(sNo.chatCol, 1, "without Overlord, RiffBot link still opens chat column");
+    await pNo.close();
+
+    // 6. Cold Overlord link with ?focus=usage (coldUsage set) still opens One Chat on desktop;
+    //    bare ?focus=usage without an Overlord link stays on Usage.
+    const pCold = await openWith(`/?team=vibesquad&agent=${OVERLORD}&focus=usage`);
+    const sCold = await stateOf(pCold);
+    assert.equal(sCold.cockpit, true, "cold Overlord link with focus=usage opens cockpit");
+    assert.equal(sCold.chatCol, 0, "cold Overlord link with focus=usage does not open a second chat column");
+    assert.equal(sCold.overlordChat, 1, "cold Overlord link with focus=usage mounts One Chat once");
+    assert.equal(await pCold.locator(".usage-mock-frame").count(), 0, "cold Overlord link does not stay on Usage");
+    await pCold.close();
+
+    const pUsage = await openWith(`/?team=vibesquad&focus=usage`);
+    await pUsage.locator(".usage-mock-frame").waitFor();
+    assert.equal(await pUsage.locator(".usage-mock-frame").isVisible(), true, "bare ?focus=usage stays on Usage");
+    await pUsage.close();
+  });
+});

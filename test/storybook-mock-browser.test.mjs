@@ -792,3 +792,119 @@ test("B10 Storybook: a failed load offers Try again, and a game with no story sa
     await page.getByTestId("sb-mock-map").waitFor();
   });
 });
+
+test("B10 Studio station: Back walks dialogue to quest web without triggering full-page takeover (idea-3617)", { skip }, async t => {
+  const studioTeams = [
+    {
+      id: "vibesquad",
+      name: "VibeSquad",
+      color: "#9b72e8",
+      studioEnabled: true,
+      paths: ["/workspace/VibeSquad"],
+      lanes: [{ id: "vibesquad", name: "VibeSquad", hub: true, state: "pinned", paths: ["/workspace/VibeSquad"] }],
+    },
+  ];
+  const studioIndex = {
+    seq: "1",
+    initialized: true,
+    truncated: false,
+    findings: [],
+    index: {
+      errors: [],
+      symbols: {
+        "quest.a": { kind: "quest", id: "quest.a", parent: null, deleted: false, data: { title: "Quest Alpha", act: "1", steps: [{ id: "s1", text: "Go talk" }] }, location: { file: "studio/narrative/quests/a.yaml", pointer: "" } },
+        "quest.b": { kind: "quest", id: "quest.b", parent: null, deleted: false, data: { title: "Quest Beta", act: "1" }, location: { file: "studio/narrative/quests/b.yaml", pointer: "" } },
+        "dlg.hello": { kind: "dialogue", id: "dlg.hello", parent: null, deleted: false, data: { title: "Hello dialogue", start: "start" }, location: { file: "studio/narrative/dialogues/hello.yaml", pointer: "" } },
+        "dlg.hello#start": { kind: "dialogue", id: "dlg.hello#start", parent: "dlg.hello", deleted: false, data: { text: "Hi there!", speaker: "npc.ada" }, location: { file: "studio/narrative/dialogues/hello.yaml", pointer: "nodes/start" } },
+      },
+      flags: {},
+      edges: [{ source: { kind: "quest", id: "quest.a" }, target: { kind: "dialogue", id: "dlg.hello" }, ref: "dlg.hello", relation: "dialogue", status: "resolved", location: { file: "studio/narrative/quests/a.yaml", pointer: "steps/0/dialogue" } }],
+    },
+  };
+  const stateOf = page => page.evaluate(() => ({
+    search: location.search,
+    hasWs: new URLSearchParams(location.search).has("ws"),
+    hasNode: new URLSearchParams(location.search).has("node"),
+    inStation: !!document.querySelector('[data-testid="shell-v2-station-panel"] [data-testid="studio-workspace"]'),
+    takeover: [...document.querySelectorAll('[data-testid="storybook-view"]')].some(el => !el.closest('[data-testid="shell-v2-station-panel"]')),
+    sceneBack: !!document.querySelector('[data-testid="studio-graph-back"]'),
+  }));
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?team=vibesquad",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: `
+        for (const [k, v] of [["vs.vibePicked", "1"], ["vs.shell", "v2"], ["vs.skin", "final-mock"], ["vs.firstRunDone", "1"]]) localStorage.setItem(k, v);
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "connected" }) });
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([OVERLORD_AGENT])} }) });
+            }, 0);
+          }
+          close() {}
+          addEventListener() {}
+          removeEventListener() {}
+        };
+      `,
+      routeHandlers: [
+        [/\/(__vibesquad|api)\//, route => {
+          const u = new URL(route.request().url());
+          const p = u.pathname;
+          if (p.includes("/api/storybook/vibesquad/index")) {
+            return route.fulfill({ json: u.searchParams.get("since") ? { seq: "1", changed: false } : studioIndex });
+          }
+          if (p.includes("/api/storybook/vibesquad/node")) {
+            const id = u.searchParams.get("id") || "quest.a";
+            return route.fulfill({ json: { node: studioIndex.index.symbols[id] || studioIndex.index.symbols["quest.a"], inbound: [], outbound: [] } });
+          }
+          const json = p.endsWith("/teams") ? { teams: studioTeams, folders: [] }
+            : p.endsWith("/health") ? { ok: true, role: "owner", localAccess: "owner", lanEnabled: false, exposedIps: [] }
+            : p.endsWith("/first-run/status") ? { ready: true, providers: [], git: { installed: true } }
+            : p.endsWith("/runner/status") ? { enabled: true }
+            : p.endsWith("/timeline") ? { entries: [], hasOlder: false }
+            : p.endsWith("/log") ? []
+            : p.endsWith("/decisions") ? { ok: true, items: [], agentsOk: true }
+            : p.endsWith("/inbox") ? { ok: true, cards: [] }
+            : p.includes("/scheduler/") ? { ok: true, projects: { vibesquad: { project: "vibesquad", held: false, waveNumber: 2 } }, work: [], promises: [], events: [], pending: {} }
+            : { ok: true, items: [], projects: [], rooms: [], stages: {} };
+          return route.fulfill({ json });
+        }],
+      ],
+    });
+    await page.locator("#station-tab-storybook").waitFor();
+    await page.waitForTimeout(300);
+    await page.keyboard.press("Shift");
+    await page.locator("#station-tab-storybook").click();
+    await page.getByTestId("studio-workspace").waitFor({ timeout: 8_000 });
+    await page.getByRole("button", { name: "Quest Beta", exact: true }).click();
+    await page.waitForTimeout(200);
+    const afterSelect = await stateOf(page);
+    assert.equal(afterSelect.hasWs, false, "select keeps station URL without ?ws=");
+    assert.equal(afterSelect.hasNode, false, "select keeps station URL without ?node=");
+    assert.equal(afterSelect.takeover, false, "select stays in station");
+
+    await page.getByRole("button", { name: "Quest Alpha", exact: true }).focus();
+    await page.keyboard.press("Shift+Enter");
+    await page.waitForTimeout(300);
+    const afterDrill = await stateOf(page);
+    assert.equal(afterDrill.sceneBack, true, "drill opened dialogue scene");
+    assert.equal(afterDrill.hasWs, false, "drill keeps station URL without ?ws=");
+    assert.equal(afterDrill.hasNode, false, "drill keeps station URL without ?node=");
+
+    await page.goBack();
+    await page.waitForTimeout(400);
+    const afterBack1 = await stateOf(page);
+    assert.equal(afterBack1.takeover, false, "Back 1 does not trigger full-page takeover");
+    assert.equal(afterBack1.inStation, true, "Back 1 stays inside the station");
+    assert.equal(afterBack1.sceneBack, false, "Back 1 returns to quest web");
+    assert.equal(afterBack1.hasWs, false, "Back 1 has no ?ws=");
+
+    await page.goBack();
+    await page.waitForTimeout(400);
+    const afterBack2 = await stateOf(page);
+    assert.equal(afterBack2.takeover, false, "Back 2 does not trigger full-page takeover");
+    assert.equal(afterBack2.inStation, false, "Back 2 leaves Storybook station");
+  });
+});
