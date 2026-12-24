@@ -223,6 +223,9 @@ function ResettableHeading({ section, onDone }: { section: PrefSection; onDone: 
   const trigger = useRef<HTMLButtonElement>(null);
   const label = navLabel(section as HomeSection);
   const changed = PREF_DEFS.filter((d) => d.section === section && !d.readonly && !d.hidden && JSON.stringify(PREF_DEFAULTS[d.key]) !== JSON.stringify(getPref(d.key)));
+  // Putting the last change back by its own arrow answers the question; the next edit must not reopen it.
+  const dirty = changed.length > 0;
+  useEffect(() => { if (!dirty) setAsking(false); }, [dirty]);
   const reset = () => {
     resetSection(section);
     onDone(`${label} settings reset to defaults`);
@@ -234,7 +237,7 @@ function ResettableHeading({ section, onDone }: { section: PrefSection; onDone: 
       ref={trigger}
       className="btn ghost small"
       data-testid={`settings-reset-${section}`}
-      disabled={!changed.length}
+      disabled={!dirty}
       aria-expanded={inPage ? asking : undefined}
       onClick={() => {
         if (inPage) return setAsking((v) => !v);
@@ -244,7 +247,7 @@ function ResettableHeading({ section, onDone }: { section: PrefSection; onDone: 
       Reset section
     </button>
     </h2>
-    {inPage && asking && changed.length > 0 && (
+    {inPage && asking && dirty && (
       <ResetConfirm title={`Reset the ${label} settings?`} names={changed.map((d) => d.label)} trigger={trigger} onConfirm={reset} onClose={() => setAsking(false)} />
     )}
   </>);

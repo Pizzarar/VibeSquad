@@ -40,6 +40,7 @@ export function KeybindingsEditor() {
   }, [rec, overrides, bindings]);
 
   const anyOverride = Object.keys(overrides).length > 0;
+  useEffect(() => { if (!anyOverride) setAsking(false); }, [anyOverride]); // nothing left to reset: the next edit must not reopen the question
   return (
     <div data-testid="keybindings-editor">
       <p className="settings-note">

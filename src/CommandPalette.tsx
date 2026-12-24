@@ -708,8 +708,8 @@ async function textsFor(agentId: string): Promise<string[] | null> {
       new Promise<null>((r) => setTimeout(() => r(null), 600)),
     ]);
     const t = (await p) as any;
-    if (!t) return null;
-    return ((t.entries ?? []) as any[])
+    if (!t || t.error || !Array.isArray(t.entries)) return null;
+    return (t.entries as any[])
       .map((e) => e?.item)
       .filter((it) => it && (it.type === "user_message" || it.type === "assistant_message") && typeof it.text === "string")
       .map((it) => it.text as string);
@@ -720,37 +720,33 @@ async function textsFor(agentId: string): Promise<string[] | null> {
 
 const SEARCH_BATCH = 12;
 
-/** Searches one batch of chats, starting at `from`. `searched` counts the chats that could be read. */
-export async function searchTranscripts(members: Member[], q: string, from = 0): Promise<{ hits: SearchHit[]; searched: number }> {
+type SearchBatch = { hits: SearchHit[]; read: string[]; unread: string[] };
+
+/** Searches the next batch of chats, leaving out the ids in `done`. `read` and `unread` name the chats that could and could not be read. */
+export async function searchTranscripts(members: Member[], q: string, done: readonly string[] = []): Promise<SearchBatch> {
   const query = q.trim();
-  if (!query) return { hits: [], searched: 0 };
-  let searched = 0;
+  const out: SearchBatch = { hits: [], read: [], unread: [] };
+  if (!query) return out;
+  const skip = new Set(done);
   const per = await Promise.all(
-    members.slice(from, from + SEARCH_BATCH).map(async (m) => {
-      const title = cleanTitle(m.agent.title) || m.agent.id.slice(0, 8);
+    members.filter((m) => !skip.has(m.agent.id)).slice(0, SEARCH_BATCH).map(async (m) => {
+      const id = m.agent.id;
+      const title = cleanTitle(m.agent.title) || id.slice(0, 8);
       const own = snippetAround(title, query);
-      if (own) {
-        searched++;
-        return { agentId: m.agent.id, title, team: m.team.name, snippet: own };
-      }
-      const texts = await textsFor(m.agent.id);
-      if (texts) searched++;
-      for (const text of texts ?? []) {
-        const snippet = snippetAround(text, query);
-        if (snippet) return { agentId: m.agent.id, title, team: m.team.name, snippet };
-      }
-      return null;
+      const texts = own ? [] : await textsFor(id);
+      (texts ? out.read : out.unread).push(id);
+      const snippet = own ?? texts?.map((text) => snippetAround(text, query)).find(Boolean);
+      return snippet ? { agentId: id, title, team: m.team.name, snippet } : null;
     }),
   );
-  return { hits: per.filter((h): h is SearchHit => !!h), searched };
+  out.hits = per.filter((h): h is SearchHit => !!h);
+  return out;
 }
-
-type SearchState = { hits: SearchHit[]; searched: number; next: number };
 
 function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onPick: (m: Member) => void; onClose: () => void }) {
   const plain = useSkin();
   const [q, setQ] = useState("");
-  const [found, setFound] = useState<SearchState | null>(null);
+  const [found, setFound] = useState<SearchBatch | null>(null);
   const [busy, setBusy] = useState(false);
   const run = useRef(0); // a newer search makes older answers stale
   const input = useRef<HTMLInputElement>(null);
@@ -767,7 +763,7 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
     const h = setTimeout(() => {
       void searchTranscripts(members, q).then((r) => {
         if (run.current !== id) return;
-        setFound({ ...r, next: SEARCH_BATCH });
+        setFound(r);
         setBusy(false);
       });
     }, 250);
@@ -777,15 +773,18 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
     };
   }, [q, roster]);
   const hits = found?.hits;
-  const left = found ? Math.max(0, members.length - found.next) : 0;
+  // Counted by chat id, because the list reorders while people work.
+  const searched = members.filter((m) => found?.read.includes(m.agent.id)).length;
+  const unread = members.filter((m) => found?.unread.includes(m.agent.id)).length;
+  const left = members.length - searched - unread;
   const searchMore = () => {
     if (!found || busy) return;
     const id = run.current;
     setBusy(true);
     input.current?.focus(); // the button goes away while searching
-    void searchTranscripts(members, q, found.next).then((r) => {
+    void searchTranscripts(members, q, [...found.read, ...found.unread]).then((r) => {
       if (run.current !== id) return;
-      setFound({ hits: [...found.hits, ...r.hits.filter((h) => !found.hits.some((x) => x.agentId === h.agentId))], searched: found.searched + r.searched, next: found.next + SEARCH_BATCH });
+      setFound({ hits: [...found.hits, ...r.hits], read: [...found.read, ...r.read], unread: [...found.unread, ...r.unread] });
       setBusy(false);
     });
   };
@@ -818,10 +817,11 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
             ))}
           {plain && !busy && found && (
             <div className="cmd-empty small" role="status" data-testid="transcript-search-scope">
-              {found.hits.length === 0 && "Nothing found so far. "}
-              Searched the latest messages in {found.searched} of {members.length} {members.length === 1 ? "chat" : "chats"}.{" "}
+              {found.hits.length === 0 && (left > 0 ? "Nothing found so far. " : "Nothing found. ")}
+              Searched the latest messages in {searched} of {members.length} {members.length === 1 ? "chat" : "chats"}.{" "}
+              {unread > 0 && `${unread} ${unread === 1 ? "chat" : "chats"} could not be read. `}
               {left > 0 && (
-                <button type="button" className="btn ghost small" data-testid="transcript-search-more" onClick={searchMore}>
+                <button type="button" className="btn small" data-testid="transcript-search-more" onClick={searchMore}>
                   Search {Math.min(left, SEARCH_BATCH)} more
                 </button>
               )}

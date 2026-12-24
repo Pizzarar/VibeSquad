@@ -81,10 +81,11 @@ export function NoticesChip({ children }: { children: ReactNode }) {
     return () => watch.disconnect();
   }, [host]);
   // Diagnostics and Usage open under a popover's top layer, so those buttons close the panel. Dismissing one keeps the rest open.
+  // Wake project stays open too: a failure is said beside the button, and a success removes the notice.
   const onAction = (event: MouseEvent<HTMLDivElement>) => {
     const button = (event.target as Element).closest("button");
     if (!button?.closest(NOTICE)) return;
-    if (button.matches('.quota-alert-dismiss, [data-testid^="dismiss-"], [data-testid^="update-"]')) return;
+    if (button.matches('.quota-alert-dismiss, [data-testid^="dismiss-"], [data-testid^="update-"], [data-testid="boring-asleep-wake-btn"]')) return;
     panel.current?.hidePopover();
   };
   const all = labels.join(", ");
