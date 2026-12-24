@@ -783,8 +783,15 @@ export function maskVerdictWords(text) {
 function itemLine(item) {
   // idea-883 / idea-1126: a finished agent item leads with its code-read verdict (or NO VERDICT for reviewers/unknowns), so the
   // 400-char cap can never cut a trailing FAIL off; known non-reviewer roles without a verdict show `done (impl)` instead of NO VERDICT.
-  const body = item.report ? oneLine(item.report) : "";
   const v = finishedAgent(item) ? itemVerdict(item) : null;
+  let body = item.report ? oneLine(item.report) : "";
+  // idea-3585: when the watch falls back to a raw multi-message review turn (before a digest entry lands), start the snippet
+  // at the verdict line instead of quoting mid-turn narration before it.
+  if (v && item.final && item.report === item.final) {
+    const line = reviewVerdict(item.final)?.line;
+    const at = line ? item.report.indexOf(line) : -1;
+    if (at > 0) body = oneLine(item.report.slice(at));
+  }
   const impl = finishedAgent(item) && !v && isImplItem(item);
   const tag = finishedAgent(item) ? (v ?? (impl ? "" : NO_VERDICT)) : "";
   const lead = tag && !body.startsWith(tag) ? `${tag}${body ? " — " : ""}` : "";

@@ -153,6 +153,28 @@ export function reviewTurnText(timeline) {
   return parts.join("\n");
 }
 
+/** The final assistant message in the latest turn (same turn bounds as reviewTurnText).
+ * Returns "" if it is missing or blank so earlier mid-turn text is never quoted instead (giving NO-VERDICT). */
+export function lastTurnAssistantText(timeline) {
+  const entries = Array.isArray(timeline) ? timeline : timeline?.entries ?? [];
+  let start = entries.length;
+  let turnId;
+  while (start > 0) {
+    const e = entries[start - 1];
+    if ((e?.item ?? e)?.type === "user_message") break;
+    if (start < entries.length && e?.turnEnd) break;
+    if (turnId != null && e?.turnId != null && turnId !== e.turnId) break;
+    turnId ??= e?.turnId;
+    start--;
+  }
+  const turn = coalesceReplies(entries.slice(start));
+  for (let i = turn.length - 1; i >= 0; i--) {
+    const item = turn[i]?.item ?? turn[i];
+    if (item?.type === "assistant_message") return String(item.text ?? "").trim();
+  }
+  return "";
+}
+
 /** Display the first FAIL, otherwise only an unambiguous PASS. */
 export function extractVerdictLine(text) {
   return effectiveVerdict(text)?.line ?? null;
@@ -274,6 +296,38 @@ function lastLine(text) {
     return lines[i].replace(/\s+$/, "");
   }
   return "";
+}
+
+const PURE_HEADING_RE = /^(?:#{1,6}(?:\s+.*)?|[-=*_]{3,})$/;
+const BARE_FAIL_AUDIT_ROW_RE = new RegExp(`^[ \\t]*FAIL[ \\t]+\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?[ \\t]+${SHA_SRC}(?:\\.\\.${SHA_SRC})?[ \\t]*$`);
+
+/** A strictly unadorned bare typed `FAIL H/M/L <sha-or-range>` (or C/H/M/L) audit row: no wrapper (`**…**`, `__…__`, backticks),
+ * no prefix (`VERDICT:`), and no suffix (`— text`, `(note)`, `.`). Excludes docs:/plan: targets, letter severities, key=value
+ * forms, and tipless FAILs so any wrapped, prefixed, or suffixed FAIL stays in the scan (fail-closed). */
+function isTypedFailAuditRow(line) {
+  const s = String(line ?? "");
+  if (!BARE_FAIL_AUDIT_ROW_RE.test(s)) return false;
+  const v = parseVerdictLine(s);
+  return Boolean(v && v.verdict === "FAIL" && v.high !== null);
+}
+
+/** idea-3584: full-body verdict text for non-reviewers, excluding only strictly interior unadorned bare typed
+ * `FAIL H/M/L <sha-or-range>` audit rows. Every wrapped, prefixed, suffixed, or other FAIL attempt anywhere in the body
+ * still wins over a PASS head, and head/tail substantive lines always remain in the scan. Reviewers still scan the full turn
+ * (idea-2727 / idea-2804). */
+export function nonReviewerVerdictText(text) {
+  const raw = String(text ?? "");
+  const lines = raw.split(/\r?\n/);
+  const subIndices = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (!l.trim() || TRANSPORT_NOISE_RE.test(l) || PURE_HEADING_RE.test(l.trim())) continue;
+    subIndices.push(i);
+  }
+  if (subIndices.length <= 2) return raw;
+  const first = subIndices[0];
+  const last = subIndices[subIndices.length - 1];
+  return lines.filter((l, i) => !(i > first && i < last && isTypedFailAuditRow(l))).join("\n");
 }
 
 // A malformed PASS can be corrected in the same message. Even an incomplete FAIL
@@ -478,7 +532,10 @@ const LEAD_WORD_RE = /^\s*[*_`]*(PASS|FAIL)\b[*_`]*\s*[:.!]?[*_`]*\s*/;
  */
 export function digestVerdictText({ workerText, digestText, reviewer = false, profile = null }) {
   const digest = String(digestText ?? "").trim();
-  const line = extractVerdictLine(workerText);
+  // idea-3584: for non-reviewers, scan the full body minus strictly interior typed `FAIL H/M/L <sha-or-range>` audit rows;
+  // reviewers still scan the full turn (idea-2727 / idea-2804).
+  const scanText = reviewer ? workerText : nonReviewerVerdictText(workerText);
+  const line = extractVerdictLine(scanText);
   const lead = LEAD_WORD_RE.exec(digest);
   const digestWord = lead ? lead[1] : (/\b(PASS|FAIL)\b/.exec(digest)?.[1] ?? null);
   const summary = (lead ? digest.slice(lead[0].length) : digest).trim();
@@ -504,8 +561,9 @@ export function digestVerdictText({ workerText, digestText, reviewer = false, pr
     }
     return { text: `NO-VERDICT: ${summary || "reviewer's final message has no PASS|FAIL H/M/L <hash> line"}`, verdictLine: null, mismatch: false, noVerdict: true };
   }
-  // rn-50c9aed38f39 M1: a non-reviewer's (plain worker, UX reviewer) unparsed FAIL attempt is never digested into a pass.
-  const failLine = reportsFailure(digest) ? null : failureVerdictLine(workerText);
+  // rn-50c9aed38f39 M1 / idea-3584: a non-reviewer's (plain worker, UX reviewer) FAIL attempt anywhere in the body (except a
+  // strictly interior typed `FAIL H/M/L <sha-or-range>` audit row) is never digested into a pass.
+  const failLine = reportsFailure(digest) ? null : failureVerdictLine(scanText);
   if (failLine) {
     const mismatch = digestWord === "PASS";
     const rest = mismatch ? `VERDICT-MISMATCH: digest said PASS, the worker's FAIL line wins${summary ? `; ${summary}` : ""}` : summary;

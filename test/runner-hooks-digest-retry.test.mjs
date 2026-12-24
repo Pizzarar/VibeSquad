@@ -761,3 +761,145 @@ test('idea-3401: the inline reviewer digest tags an untyped FAIL so a report-onl
   assert.equal(itemVerdict(item(formatInlineDigest('looked fine, nothing to flag', rev))), null);
   assert.match(formatInlineDigest('FAIL 0/1/0 c03a33d3', rev), /^FAIL 0\/1\/0 c03a33d3/);
 });
+
+test('idea-3585: reviewer done digest quotes the final assistant message, never mid-turn narration', async () => {
+  const { lastTurnAssistantText, reviewTurnText } = await import('../server/verdict.mjs');
+  const rev = { profile: 'Review', model: 'gemini-4-pro', labels: { role: 'worker', profile: 'Review', 'vs.model': 'gemini-4-pro' } };
+  const passLine = 'PASS 0/0/4 823839cd8..cef871aa2';
+  const tlPass = {
+    entries: [
+      { item: { type: 'user_message', text: 'Review 823839cd8..cef871aa2' } },
+      { item: { type: 'assistant_message', text: 'Checking the round-1 fixes...' } },
+      { item: { type: 'tool_call', name: 'run_command' } },
+      { item: { type: 'assistant_message', text: 'Release files are display-only. Now check the tests.' } },
+      { item: { type: 'tool_call', name: 'read_file' } },
+      { item: { type: 'assistant_message', text: `${passLine}\nAll findings resolved.` }, turnEnd: true },
+    ],
+  };
+  const fullPass = reviewTurnText(tlPass);
+  const finalPass = lastTurnAssistantText(tlPass);
+  assert.equal(finalPass, `${passLine}\nAll findings resolved.`);
+  assert.equal(
+    formatInlineDigest(fullPass, rev, { finalMessage: finalPass }),
+    `${passLine} reviewer=Review · gemini-4-pro — All findings resolved.`,
+  );
+  // Final message with only the verdict line quotes no mid-turn text at all.
+  assert.equal(
+    formatInlineDigest(fullPass, rev, { finalMessage: passLine }),
+    `${passLine} reviewer=Review · gemini-4-pro`,
+  );
+  // No verdict in the turn: quotes the final message, never the mid-turn line.
+  const tlNoV = {
+    entries: [
+      { item: { type: 'user_message', text: 'Review 823839cd8..cef871aa2' } },
+      { item: { type: 'assistant_message', text: 'Checking the round-1 fixes...' } },
+      { item: { type: 'tool_call', name: 'run_command' } },
+      { item: { type: 'assistant_message', text: 'Looks fine overall, nothing major.' }, turnEnd: true },
+    ],
+  };
+  assert.equal(
+    formatInlineDigest(reviewTurnText(tlNoV), rev, { finalMessage: lastTurnAssistantText(tlNoV) }),
+    'NO-VERDICT: Looks fine overall, nothing major.',
+  );
+  // No final message: fails closed as NO-VERDICT, never PASS.
+  assert.equal(formatInlineDigest('Checking the round-1 fixes...', rev, { finalMessage: '' }), 'NO-VERDICT: no final message');
+  assert.equal(lastTurnAssistantText({ entries: [{ item: { type: 'assistant_message', text: 'old turn' }, turnEnd: true }, { item: { type: 'user_message', text: 'new turn' } }] }), '');
+  // L1: a blank final assistant message in the turn returns "" (NO-VERDICT) and never falls back to earlier text.
+  const tlBlankFinal = {
+    entries: [
+      { item: { type: 'user_message', text: 'Review 823839cd8..cef871aa2' } },
+      { item: { type: 'assistant_message', text: 'Checking the round-1 fixes...' } },
+      { item: { type: 'tool_call', name: 'run_command' } },
+      { item: { type: 'assistant_message', text: '   \n  ' }, turnEnd: true },
+    ],
+  };
+  assert.equal(lastTurnAssistantText(tlBlankFinal), '');
+  assert.equal(formatInlineDigest(reviewTurnText(tlBlankFinal), rev, { finalMessage: lastTurnAssistantText(tlBlankFinal) }), 'NO-VERDICT: no final message');
+  const tlEmptyFinal = {
+    entries: [
+      { item: { type: 'user_message', text: 'Review 823839cd8..cef871aa2' } },
+      { item: { type: 'assistant_message', text: `${passLine}\nLooks fine.` } },
+      { item: { type: 'tool_call', name: 'read_file' } },
+      { item: { type: 'assistant_message', text: '' }, turnEnd: true },
+    ],
+  };
+  assert.equal(lastTurnAssistantText(tlEmptyFinal), '');
+  assert.match(formatInlineDigest(reviewTurnText(tlEmptyFinal), rev, { finalMessage: lastTurnAssistantText(tlEmptyFinal) }), /^PASS 0\/0\/4 823839cd8\.\.cef871aa2 reviewer=Review · gemini-4-pro$/);
+  // Security invariant: an earlier mid-turn FAIL still beats a final PASS.
+  const failLine = 'FAIL 1/0/0 823839cd8..cef871aa2';
+  const tlFail = {
+    entries: [
+      { item: { type: 'user_message', text: 'Review 823839cd8..cef871aa2' } },
+      { item: { type: 'assistant_message', text: `${failLine}\nH1: regression` } },
+      { item: { type: 'tool_call', name: 'run_command' } },
+      { item: { type: 'assistant_message', text: `${passLine}\nLooks fine.` }, turnEnd: true },
+    ],
+  };
+  assert.match(formatInlineDigest(reviewTurnText(tlFail), rev, { finalMessage: lastTurnAssistantText(tlFail) }), /^FAIL 1\/0\/0 823839cd8\.\.cef871aa2/);
+
+  // Integration through createRunnerHookHost (agent.turn_ended -> team log done entry).
+  const workerId = 'rn-w-3585-midturn';
+  const f = fakeRunner([], workerId, { workerLabels: { profile: 'Review', 'vs.model': 'gemini-4-pro' }, workerModel: 'gemini-4-pro', workerFinal: '' });
+  const fetch = f.backend.fetchAgentTimeline;
+  f.backend.fetchAgentTimeline = async (id, opts) => {
+    if (id !== workerId) return fetch(id, opts);
+    return { entries: opts?.limit ? tlPass.entries.slice(-opts.limit) : tlPass.entries };
+  };
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host);
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && e.agent === workerId);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].text, `${passLine} reviewer=Review · gemini-4-pro — All findings resolved.`);
+    assert.equal(entries[0].verdict.line, passLine);
+  } finally {
+    host.dispose();
+  }
+});
+
+test('idea-3584: only bare unadorned typed FAIL H/M/L <sha-or-range> body audit rows are ignored; wrapped/prefixed/suffixed/final FAILs still fail', () => {
+  const impl = { profile: 'Implement', labels: { role: 'worker', profile: 'Implement' } };
+  const passWithAuditRows = [
+    'PASS: committed fix abc1234',
+    '',
+    'Audit rows verified:',
+    'FAIL 1/0/0 deadbeef',
+    'FAIL 0/2/1 cafebabe',
+    'FAIL 0/1/0/2 deadbeef',
+    'FAIL 1/0/0 deadbeef..cafebabe',
+    '',
+    'All 42 tests green.',
+  ].join('\n');
+  assert.equal(formatInlineDigest(passWithAuditRows, impl), 'PASS: committed fix abc1234');
+  // Heading before PASS head still skips interior bare typed audit rows.
+  assert.equal(formatInlineDigest(`## Report\n${passWithAuditRows}`, impl), 'PASS: committed fix abc1234');
+  // No explicit PASS prefix + bare FAIL 1/0/0 audit row in body does not trigger the test-count heuristic.
+  const committedBodyFail = [
+    'Committed fix abc1234',
+    'FAIL 1/0/0 deadbeef',
+    'All 42 tests green.',
+  ].join('\n');
+  assert.equal(formatInlineDigest(committedBodyFail, impl), 'PASS: Committed fix abc1234');
+  // Wrapped, prefixed, or suffixed interior FAIL rows MUST stay FAIL (fail-closed).
+  assert.equal(formatInlineDigest('PASS: tried fix\n**FAIL 1/0/0 deadbeef**\nAll 42 tests green.', impl), 'FAIL: **FAIL 1/0/0 deadbeef**');
+  assert.equal(formatInlineDigest('PASS: tried fix\nVERDICT: FAIL 1/0/0 deadbeef\nAll 42 tests green.', impl), 'VERDICT: FAIL 1/0/0 deadbeef');
+  assert.equal(formatInlineDigest('PASS: tried fix\n**VERDICT:** FAIL 1/0/0 deadbeef\nAll 42 tests green.', impl), '**VERDICT:** FAIL 1/0/0 deadbeef');
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0 deadbeef — 2 tests still red\nAll 42 tests green.', impl), 'FAIL 1/0/0 deadbeef — 2 tests still red');
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0 deadbeef (historical audit row)\nAll 42 tests green.', impl), 'FAIL 1/0/0 deadbeef (historical audit row)');
+  // M1: a body `FAIL: 2 tests red` with a prose last line stays FAIL.
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL: 2 tests red\nDone.', impl), 'FAIL: 2 tests red');
+  // M1: a body `FAIL 1/0/0` (no target) followed by other FAIL prose stays FAIL.
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0\nFAIL: 2 tests red\nDone.', impl), 'FAIL: 2 tests red');
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0\nother failure prose\nDone.', impl), 'FAIL 1/0/0');
+  // Typed audit row followed by a FAIL prose line or same-line FAIL prose still fails closed.
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0 deadbeef\nFAIL: 2 tests red\nDone.', impl), 'FAIL: 2 tests red');
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0 deadbeef — FAIL: still red\nDone.', impl), 'FAIL 1/0/0 deadbeef — FAIL: still red');
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL crit=1 major=0 minor=0 (fixture)\nDone.', impl), 'FAIL crit=1 major=0 minor=0 (fixture)');
+  // Real FAIL at head or tail (including FAIL 0/0/0 <sha>) still yields FAIL.
+  assert.equal(formatInlineDigest('FAIL 1/0/0 abc1234\nH1: broken guard\nDone.', impl), 'FAIL 1/0/0 abc1234');
+  assert.equal(formatInlineDigest('FAIL: 2 tests red\nDetails\nDone.', impl), 'FAIL: 2 tests red');
+  assert.equal(formatInlineDigest('PASS: tried fix\nNotes\nFAIL 1/0/0 abc1234', impl), 'FAIL 1/0/0 abc1234');
+  assert.equal(formatInlineDigest('FAIL 0/0/0 deadbeef', impl), 'FAIL 0/0/0 deadbeef');
+  assert.equal(formatInlineDigest('PASS: tried fix\nNotes\nFAIL 0/0/0 deadbeef', impl), 'FAIL 0/0/0 deadbeef');
+});
