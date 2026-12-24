@@ -544,7 +544,9 @@ function AgentOpConfirmHost() {
 }
 
 /** Team ⋯ menu entries (stop / interrupt all running agents in the team, each with a confirm). Both cancel the current turn through stopAgents: the runner has no bare-interrupt route. */
-export function teamCtxItems(view: TeamView, opts?: { folders: FolderDef[]; onNewFolder: (team: TeamDef) => void }): CtxItem[] {
+export function teamCtxItems(view: TeamView, opts?: { folders: FolderDef[]; onNewFolder: (team: TeamDef) => void;
+  /** Called after a folder move with the message to show ("" when it worked). Without it a failure uses the browser's own box. */
+  onFolderResult?: (error: string) => void }): CtxItem[] {
   const targets = bulkStopTargets(
     view.members.map((m) => ({ agent: m.agent, teamId: view.team.id })),
     { teamId: view.team.id },
@@ -567,7 +569,10 @@ export function teamCtxItems(view: TeamView, opts?: { folders: FolderDef[]; onNe
   ];
   if (opts) {
     // B11b: folder actions (Normal sidebar). Current folder is shown checked and inert.
-    const fail = (r: { ok: boolean; error?: string }) => { if (!r.ok) window.alert(`Folder change failed: ${r.error ?? "unknown error"}`); };
+    const fail = (r: { ok: boolean; error?: string }) => {
+      if (opts.onFolderResult) opts.onFolderResult(r.ok ? "" : `${view.team.name} did not move: ${r.error ?? "unknown error"}`);
+      else if (!r.ok) window.alert(`Folder change failed: ${r.error ?? "unknown error"}`);
+    };
     const cur = view.team.folder;
     const last = !cur ? getLastFolder(view.team.id) : undefined;
     const back = last && opts.folders.some((f) => f.name === last) ? last : undefined;

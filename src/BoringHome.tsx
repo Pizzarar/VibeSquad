@@ -679,6 +679,14 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
   const [pending, setPending] = useState(false);
   const saving = useRef(false);
   const [error, setError] = useState("");
+  // The message sits above the projects, so bring it into view: the card that was moved may be far down the page.
+  const errorRef = useRef<HTMLParagraphElement>(null);
+  const [failedMoves, setFailedMoves] = useState(0);
+  useEffect(() => { if (failedMoves) errorRef.current?.scrollIntoView({ block: "center" }); }, [failedMoves]);
+  const onFolderResult = mockLayout ? (message: string) => {
+    setError(message);
+    if (message) setFailedMoves(n => n + 1);
+  } : undefined;
   const [folderDialog, setFolderDialog] = useState<HomeFolderDialog | null>(null);
   const folderDialogRef = useRef<HTMLDialogElement>(null);
   const [removing, setRemoving] = useState<{ team: TeamDef; returnTo: unknown } | null>(null);
@@ -955,7 +963,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
                     disabled={pending}
                     onClick={event => {
                       const trigger = event.currentTarget;
-                      openContextMenu(event, [...teamCtxItems(view, { folders, onNewFolder: newFolderFor }), {
+                      openContextMenu(event, [...teamCtxItems(view, { folders, onNewFolder: newFolderFor, onFolderResult }), {
                         label: "Remove project…", danger: true, separatorBefore: true,
                         run: () => { setError(""); setRemoving({ team, returnTo: captureFocusReturn(trigger) }); },
                       }]);
@@ -1085,7 +1093,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
           <button type="button" className="home-action" aria-label={`${team.name} actions`} aria-haspopup="menu"
             disabled={pending} onClick={event => {
               const trigger = event.currentTarget;
-              openContextMenu(event, [...teamCtxItems(view, { folders, onNewFolder: newFolderFor }), {
+              openContextMenu(event, [...teamCtxItems(view, { folders, onNewFolder: newFolderFor, onFolderResult }), {
                 label: "Remove project…", danger: true, separatorBefore: true,
                 run: () => { setError(""); setRemoving({ team, returnTo: captureFocusReturn(trigger) }); },
               }]);
@@ -1124,7 +1132,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
   if (mockLayout) {
     return (
       <section aria-label="Projects" className="home-mock-projects-section">
-        {error && !removing && !folderDialog && <p className="home-mock-error" role="alert">{error}</p>}
+        {error && !removing && !folderDialog && <p ref={errorRef} className="home-mock-error" role="alert">{error}</p>}
         {(main || allActive.length > 0) && (
           <div className="home-mock-projects-grid">
             {main && card(main, folders.find(folder => folder.name === main.team.folder))}
