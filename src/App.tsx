@@ -2292,6 +2292,7 @@ export function App() {
         onSpinUp={onSpinUpPin}
         onSpinUpOverlord={onSpinUpOverlord}
         overlordBusy={overlordBusy}
+        overlordError={overlordErr}
         onSettings={openSettings}
         onConference={() => openConference()}
         bugSlot={view ? <PhoneBugPill view={view} /> : undefined}

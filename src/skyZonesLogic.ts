@@ -91,6 +91,21 @@ export function resolveRightChatTarget(views: readonly TeamView[], projectId: st
   return { kind: "none", agent: null, view: undefined, label: "nobody", note: gone };
 }
 
+/** The project whose chat must offer Start Overlord: it is known, is not the hub itself, and has no live Overlord (a live lead does not count). */
+export function projectWithoutOverlord(views: readonly TeamView[], projectId: string | null): TeamView | undefined {
+  if (projectId === null || projectId.toLowerCase() === "vibesquad") return undefined;
+  const view = views.find(v => v.team.id.toLowerCase() === projectId.toLowerCase());
+  return view && hubPinForSquad(view) && !skyZonesFor(view).overlord.member ? view : undefined;
+}
+
+/** What the right-stack chat shows. A project without its own Overlord gets `start` and no recipient, unless the owner chose the fallback chat (`chosenId`). */
+export function rightChatFor(views: readonly TeamView[], projectId: string | null, chosenId: string | null): { target: RightChatTarget; start?: TeamView; other?: RightChatTarget } {
+  const target = resolveRightChatTarget(views, projectId);
+  const start = projectWithoutOverlord(views, projectId);
+  if (!start || (target.agent && target.agent.id === chosenId)) return { target, start };
+  return { target: { kind: "none", agent: null, view: undefined, label: "nobody", note: "this project has no Overlord" }, start, other: target.agent ? target : undefined };
+}
+
 /** The slice of a profile the Overlord spawn needs (src/profiles.ts Profile satisfies it). */
 export type OverlordProfile = {
   name: string;
@@ -179,7 +194,7 @@ async function doSpinUp(view: TeamView, hub: Pin, deps: Parameters<typeof spinUp
   const inHub = (view.members ?? []).filter((m) => (m.laneId ?? "").toLowerCase() === lane.toLowerCase());
   // Same order as server/brainstorm.mjs: the agent's own cwd, else the Squad/lane folder from the registry.
   const cwd = hub.brainstorm?.agent.cwd || inHub.find((m) => m.agent.cwd)?.agent.cwd || (await deps.resolveCwd?.(hub).catch(() => null));
-  if (!cwd) throw new Error(`No working directory known for the ${view.team.name ?? view.team.id} hub: add a project folder to the Squad`);
+  if (!cwd) throw new Error(`No project folder found for ${view.team.name ?? view.team.id}. Add its folder to the project, then try again`);
   const ord = Math.max(0, ...inHub.filter((m) => m.kind === "lead" || m.kind === "old-lead").map((m) => ordOf(m.agent))) + 1;
   const p = deps.profile;
   if (!p) throw new Error("No active Lead provider");

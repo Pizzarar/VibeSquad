@@ -273,6 +273,7 @@ export type HomeFeatureState =
   | "try it"
   | "checking"
   | "building"
+  | "built, not live yet"
   | "idle"
   | "ready to start";
 
@@ -298,6 +299,7 @@ const FEATURE_RANK: Record<HomeFeatureState, number> = {
   "try it": 3,
   checking: 4,
   building: 5,
+  "built, not live yet": 5.5,
   idle: 6,
   "ready to start": 7,
 };
@@ -310,6 +312,7 @@ const FEATURE_DOT: Record<HomeFeatureState, HomeFeatureRow["dotTone"]> = {
   "try it": "amber",
   checking: "mint",
   building: "mint",
+  "built, not live yet": "hollow",
   idle: "hollow",
   "ready to start": "hollow",
 };
@@ -328,6 +331,7 @@ function homeStateOf(row: FeatureRow, t: FeatureRowTiming | undefined): HomeFeat
   const stalled = t?.frozenMs !== null && t?.frozenMs !== undefined;
   if (stalled && !t?.neverStarted) return "frozen";
   if (stalled || row.state === "errored" || row.stopped) return "blocked";
+  if (row.built) return "built, not live yet";
   if (t?.isChecking) return "checking";
   return row.state === "running" ? "building" : "idle";
 }

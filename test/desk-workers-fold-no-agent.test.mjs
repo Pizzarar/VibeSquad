@@ -34,6 +34,7 @@ stub("ui", "export const Ago = () => null; export const useLaneMembers = (lane) 
 stub("condenseReason", "export const condenseReason = (s) => s;");
 stub("pins", "export const isLive = () => true;");
 stub("RightDock", "");
+stub("chatToolsDock", "export const useToolsDock = () => null;");
 stub("BoringDecisionDesk", "export const WorkspaceTitle = () => null;");
 stub("shellV2Workspace", "export const WorkspaceEmpty = () => null;");
 fs.writeFileSync(path.join(dir, "utilityIconsLogic.mjs"), transformSync("utilityIconsLogic.ts", fs.readFileSync(path.join(root, "src", "utilityIconsLogic.ts"), "utf8"), { lang: "ts" }).code);

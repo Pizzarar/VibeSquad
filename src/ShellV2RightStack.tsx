@@ -1,4 +1,5 @@
 import { type MouseEvent, type ReactNode, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
 import { needsYouReason, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
@@ -15,15 +16,18 @@ import { ApprovalDialog } from "./ShellV2PromiseTrack";
 import { publishRailNeeds, usePublishedAttention } from "./shellV2AttentionCounts";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
-import { getDraft, setDraft } from "./drafts";
+import { clearDraft, getDraft, setDraft, useDraft } from "./drafts";
 import type { OpenSuccessor } from "./handoffDraft";
+import { SHELL_NAV_SELECTOR, useChatHostSpot } from "./ShellV2ChatDock";
 import { startOneChatSwap } from "./oneChatSwap";
 import { etClock, etDateTime } from "./etTime";
 import { quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import { RIGHT_STACK_DECISION_LIMIT, rightStackAnswerError } from "./shellV2RightStackLogic";
-import { resolveRightChatTarget } from "./skyZonesLogic";
+import { overlordStarting, rightChatFor } from "./skyZonesLogic";
+import { chooseFallbackChat, useFallbackChatChoice } from "./overlordFallbackChoice";
+import { getPaseoState } from "./paseo";
 import type { TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
@@ -55,7 +59,9 @@ const overlordPrompts = [
 function addOverlordPrompt(agentId: string, prompt: string) {
   const key = `${agentId}:draft`;
   const draft = getDraft(key);
-  setDraft(key, draft.trim() ? `${draft}\n${prompt}` : prompt);
+  const next = draft.trim() ? `${draft}\n${prompt}` : prompt;
+  setDraft(key, next);
+  return next.length;
 }
 
 
@@ -102,6 +108,7 @@ function useRailRow(id: string, defaultOpen: boolean, reveal: RailReveal | undef
 }
 
 const readViews = () => derived().views;
+const readRosterLoaded = () => getPaseoState().rosterLoaded;
 type OwnerResults = { onSweep: (result: SweepResult) => void; onCatchUp: (result: CatchUpResult) => void };
 function DecisionRow({ item, defaultOpen, reveal, chatReady, onDecide, results }: { item: DecisionItem; defaultOpen: boolean; reveal?: RailReveal; chatReady: boolean; onDecide?: () => void; results: OwnerResults }) {
   const { folded, setFolded, row } = useRailRow(item.id, defaultOpen, reveal);
@@ -378,18 +385,43 @@ function useComposer(selector: string) {
   return present;
 }
 
-/** No-recipient recovery: Start Overlord, and after a failed start the reason, a CLI hint and Retry. Pure so tests can drive it. */
-export function StartOverlordRecovery({ error, busy, onStart }: { error?: string | null; busy?: boolean; onStart?: () => void }) {
+/** Start Overlord, and after a failed start the reason and Try again. Pure so tests can drive it. */
+export function StartOverlordRecovery({ name, error, busy, onStart }: { name?: string; error?: string | null; busy?: boolean; onStart?: () => void }) {
   return <>
     {error && !busy && <p role="alert" className="shell-v2-right-chat-error" data-testid="shell-v2-start-overlord-error">
-      Could not start the Overlord: {error}. Retry, or start it from a terminal with <code>vs spawn overlord</code> (it needs a hub working directory).
+      Could not start the Overlord{name ? ` for ${name}` : ""}: {error}
     </p>}
-    {onStart && <button type="button" disabled={busy} onClick={onStart}>{busy ? "Starting…" : error ? "Retry" : "Start Overlord"}</button>}
+    {onStart && <button type="button" data-testid="shell-v2-start-overlord" aria-label={name && !busy ? `${error ? "Try again: start Overlord" : "Start Overlord"} for ${name}` : undefined}
+      disabled={busy} onClick={onStart}>{busy ? "Starting…" : error ? "Try again" : "Start Overlord"}</button>}
   </>;
 }
 
-export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor, onDecide, onStartOverlord, overlordBusy, overlordError }: {
+/** The first message, typed before the project has an Overlord. It moves into the new Overlord's box and is never sent by itself. */
+const startDraftKey = (projectId: string) => `start-overlord:${projectId.toLowerCase()}:draft`;
+
+/** A project's chat while it has no Overlord: says so, starts one for this project, and only on request opens the other chat. */
+function NoOverlordYet({ view, other, checking, error, busy, onStart, onOther }: {
+  view: TeamView; other?: string; checking: boolean; error?: string | null; busy?: boolean; onStart?: () => void; onOther?: () => void;
+}) {
+  const [draft, setText] = useDraft(startDraftKey(view.team.id));
+  const name = view.team.name || view.team.id;
+  if (checking) return <div role="status" className="shell-v2-right-chat-none" data-testid="shell-v2-no-overlord"><p>Looking for {name}'s Overlord…</p></div>;
+  return <div className="shell-v2-right-chat-none" data-testid="shell-v2-no-overlord">
+    <p role="status">{busy ? <>Starting an Overlord for <strong>{name}</strong>. Its chat opens here when it is ready.</>
+      : <><strong>{name}</strong> has no Overlord running.{onStart ? " Start one to work on this project." : " Only the owner can start one."}</>}</p>
+    {onStart && <textarea rows={3} value={draft} aria-label={`First message for ${name}'s Overlord`} placeholder="First message (optional). You can send it once the Overlord is running."
+      onChange={event => setText(event.target.value)} />}
+    <StartOverlordRecovery name={name} error={error} busy={busy} onStart={onStart} />
+    {other && onOther && <button type="button" className="shell-v2-right-chat-other" data-testid="shell-v2-message-other" onClick={onOther}>Message {other} instead</button>}
+  </div>;
+}
+
+export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor, onDecide, onStartOverlord, overlordBusy, overlordError, host, pageKey }: {
   projectId: string | null;
+  /** New look: the element the chat lives in. It is moved from page to page, so the chat is never rebuilt. */
+  host?: HTMLElement;
+  /** Which page is on screen. A full-size chat steps back to the side when it changes. */
+  pageKey?: string;
   /** Start the hub Overlord (for the selected project when there is one); the visible way out of the no-agent state. */
   onStartOverlord?: (view: TeamView) => void | Promise<unknown>;
   overlordBusy?: boolean;
@@ -420,11 +452,27 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
     if (!chatFull) setChatClosed(false);
     setChatFull(!chatFull);
   }
+  // Before the effect below: the reader's place is measured in the new width.
+  useLayoutEffect(() => { if (host) { if (chatFull) host.dataset.chatFull = "true"; else delete host.dataset.chatFull; } }, [host, chatFull]);
   useLayoutEffect(() => {
     const list = chatList();
     restoreChatSpot(list, chatSpot.current);
     settledAt.current = list?.scrollTop ?? null;
   }, [chatFull]);
+  useChatHostSpot(host);
+  // Asking for a page while the chat covers it has to show the page, also when it is the page already open underneath.
+  const shownPage = useRef(pageKey);
+  useEffect(() => {
+    if (shownPage.current === pageKey) return;
+    shownPage.current = pageKey;
+    if (chatFull) toggleChatFull();
+  }, [pageKey]);
+  useEffect(() => {
+    if (!host || !chatFull) return;
+    const back = (event: Event) => { if ((event.target as Element | null)?.closest?.(SHELL_NAV_SELECTOR)) toggleChatFull(); };
+    document.addEventListener("click", back);
+    return () => document.removeEventListener("click", back);
+  }, [host, chatFull]);
   const [ready, setReady] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
@@ -453,7 +501,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const listBody = useRef<HTMLDivElement>(null);
   const needsId = useId();
   const toggleCountId = useId();
-  const stack = useRef<HTMLElement>(null);
+  const stack = useRef<HTMLElement | null>(host ?? null);
   const [wide, setWide] = useState(false);
   const showPanels = wide || expanded;
   // Collapsed drawer outside a lane: the composer alone stays visible (a lane has its own composer).
@@ -461,6 +509,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const centreComposer = useComposer(".shell-v2-center footer.composer textarea");
   const chatReady = useComposer(ONE_CHAT_COMPOSER);
   const compact = !showPanels && !centreComposer;
+  useLayoutEffect(() => { if (host) { if (compact) host.dataset.compact = "true"; else delete host.dataset.compact; } }, [host, compact]);
   // Narrow screens stack the page above a lane's chat: bring its composer into view when the chat arrives (the owner can scroll away afterwards).
   useEffect(() => {
     if (!centreComposer || !window.matchMedia("(max-width: 1090px)").matches) return;
@@ -469,8 +518,32 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   }, [centreComposer]);
   const views = useSyncExternalStore(subscribeTree, readViews, readViews);
   const view = projectId === null ? undefined : views.find(v => v.team.id.toLowerCase() === projectId.toLowerCase());
-  // Always a chat to talk in: project Overlord, else hub Overlord, else the best live lead, with the recipient named.
-  const target = resolveRightChatTarget(views, projectId);
+  // The project's own Overlord; without one, a start screen for this project. Another chat opens there only when the owner picks it.
+  const { target, start: noOverlord, other } = rightChatFor(views, projectId, useFallbackChatChoice(projectId));
+  const rosterLoaded = useSyncExternalStore(subscribeTree, readRosterLoaded, readRosterLoaded);
+  const [, redrawStart] = useState(0);
+  const startHere = noOverlord && onStartOverlord ? () => {
+    void Promise.resolve(onStartOverlord(noOverlord)).finally(() => redrawStart(n => n + 1));
+    redrawStart(n => n + 1);
+  } : undefined;
+  const otherName = other?.kind === "hub-overlord" ? `${other.view?.team.name || "VibeSquad"}'s Overlord` : other?.label;
+  // Leaving the project drops the pick, so coming back never lands in someone else's chat.
+  const lastProject = useRef(projectId);
+  useEffect(() => {
+    if (lastProject.current !== projectId && lastProject.current !== null) chooseFallbackChat(lastProject.current, null);
+    lastProject.current = projectId;
+  }, [projectId]);
+  // The new Overlord is live: the first message moves into its box, unsent.
+  const ownOverlordId = target.kind === "project-overlord" ? target.agent.id : null;
+  useEffect(() => {
+    if (!ownOverlordId || projectId === null) return;
+    chooseFallbackChat(projectId, null);
+    const text = getDraft(startDraftKey(projectId));
+    if (!text.trim()) return;
+    clearDraft(startDraftKey(projectId));
+    const minLen = addOverlordPrompt(ownOverlordId, text);
+    if (!document.activeElement || document.activeElement === document.body) focusOneChat(ownOverlordId, { minLen, atEnd: true });
+  }, [ownOverlordId, projectId]);
   const overlord = target.agent ?? undefined;
   const startView = view ?? views.find(v => v.team.id.toLowerCase() === "vibesquad") ?? views[0];
   const chatView = target.view;
@@ -638,8 +711,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
     return () => { active = false; };
   }, []);
 
-  return (
-    <aside ref={stack} className="shell-v2-right-stack" data-compact={compact || undefined} data-chat-full={skinOn && chatFull ? "true" : undefined} aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
+  const content = <>
       <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded} data-chat-label={chatLabel}
         aria-describedby={canDecide && decisionCount > 0 ? toggleCountId : undefined}
         onClick={() => setExpanded(value => !value)}>
@@ -688,6 +760,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
           {overlord
             ? <>
               <p className="shell-v2-right-chat-to" data-testid="shell-v2-right-chat-to" data-target-id={overlord.id} data-explicit={noteFallback || undefined}>To: <strong>{target.label}</strong>{target.kind === "hub-overlord" ? (hubFallback ? " (this project has none)" : "") : target.note && ` — ${target.note}`}</p>
+              {noOverlord && <p className="shell-v2-right-chat-own"><button type="button" data-testid="shell-v2-back-to-start" onClick={() => chooseFallbackChat(noOverlord.team.id, null)}>Back to {noOverlord.team.name || noOverlord.team.id}</button></p>}
               {(compact || chatClosed) && <LatestReceipt chatId={overlord.id} />}
               <div className="shell-v2-right-chat" data-minimized={chatClosed || undefined}>
                 <MockChatContext.Provider value={mockChat}><AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
@@ -702,12 +775,16 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
                   composerPrompts={(canDecide || skinOn) && (
                     <div className="shell-v2-right-prompts" role="group" aria-label={isOverlord ? "Overlord prompts" : "Chat prompts"}>
                       {canDecide && overlordPrompts.map(([label, prompt]) => <button type="button" key={label} title={prompt}
-                        onClick={() => addOverlordPrompt(overlord.id, prompt)}>{label}</button>)}
+                        onClick={() => { const minLen = addOverlordPrompt(overlord.id, prompt); if (skinOn) focusOneChat(overlord.id, { minLen, atEnd: true }); }}>{label}</button>)}
                       {skinOn && <span className="shell-v2-right-traffic-slot" ref={setTrafficSlot} />}
                     </div>
                   )}
                 /></MockChatContext.Provider>
               </div></>
+            : noOverlord ? <NoOverlordYet key={noOverlord.team.id} view={noOverlord} other={otherName} checking={!rosterLoaded && link !== "down"}
+              error={overlordError?.squadId.toLowerCase() === noOverlord.team.id.toLowerCase() ? overlordError.message : null}
+              busy={overlordStarting(noOverlord.team.id)} onStart={startHere}
+              onOther={other?.agent ? () => chooseFallbackChat(noOverlord.team.id, other.agent!.id) : undefined} />
             : <div role="status" className="shell-v2-right-chat-none" data-testid="shell-v2-right-chat-none">
               <p>To: <strong>nobody</strong> — hub Overlord isn't running and no lead is live, so there is no one to message.</p>
               <StartOverlordRecovery error={startView && overlordError?.squadId.toLowerCase() === startView.team.id.toLowerCase() ? overlordError.message : null} busy={overlordBusy} onStart={onStartOverlord && startView ? () => void onStartOverlord(startView) : undefined} />
@@ -715,6 +792,10 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
         </section>
       </div></OpenRowsContext.Provider>}
       {approving && proposal && canDecide && <ApprovalDialog slot={proposal} close={() => setApproving(false)} refresh={() => onRefresh?.()} />}
+  </>;
+  return host ? createPortal(content, host) : (
+    <aside ref={stack} className="shell-v2-right-stack" data-compact={compact || undefined} data-chat-full={skinOn && chatFull ? "true" : undefined} aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
+      {content}
     </aside>
   );
 }

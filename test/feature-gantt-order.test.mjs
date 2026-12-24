@@ -37,6 +37,12 @@ test("a dependency loop still lists every row once; no rows stays empty", () => 
   assert.deepEqual(order([]), []);
 });
 
+test("a row behind a dependency loop never comes before the loop", () => {
+  const at = ms => ({ estimate: { projectedEndMs: ms } });
+  const rows = [row("a", "planned", { dependsOn: ["b"], ...at(20) }), row("b", "planned", { dependsOn: ["a"], ...at(30) }), row("d", "planned", { dependsOn: ["a"], ...at(10) })];
+  assert.deepEqual(order(rows), ["b", "d", "a"], "read from the bottom: a is next, then d which waits on it");
+});
+
 test("fold label counts, and only calls live work live", () => {
   const live = { liveWord: "Live since" }, done = { liveWord: "Finished" };
   assert.equal(finishedFoldLabel(Array(12).fill(live)), "Live · 12");

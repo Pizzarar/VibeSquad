@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
-import { resolveRightChatTarget } from "../src/skyZonesLogic.ts";
+import { resolveRightChatTarget, rightChatFor } from "../src/skyZonesLogic.ts";
 
 const member = (id, laneId, kind = "lead", status = "idle") => ({ kind, laneId, agent: { id, status, labels: { role: kind, lane: laneId } }, state: status });
 /** A project view: `overlord` = live hub-lane lead, `leads` = live lane leads by lane id. */
@@ -42,6 +42,36 @@ test("chat recipient label names exactly the agent that is posted to, in every a
   const closed = project("site", { leads: ["feat"] });
   closed.lanes[1].lead.agent.status = "closed";
   assert.equal(resolveRightChatTarget([closed], "site").kind, "none", "a closed lead is not a live recipient");
+});
+
+test("a project without its own Overlord gets the start screen, never another chat unless it was chosen", () => {
+  const hub = project("vibesquad", { overlord: true });
+  for (const [name, site] of [["no agents", project("site")], ["a live lead, no Overlord", project("site", { leads: ["feat"] })]]) {
+    const chat = rightChatFor([hub, site], "SITE", null);
+    assert.equal(chat.target.agent, null, `${name}: nobody to post to`);
+    assert.equal(chat.start, site, `${name}: starts this project, not the hub`);
+    assert.equal(chat.other.agent.id, "ovl-vibesquad", name);
+    const picked = rightChatFor([hub, site], "site", "ovl-vibesquad");
+    assert.equal(picked.target.agent.id, "ovl-vibesquad", name);
+    assert.equal(picked.start, site, `${name}: the way back stays`);
+    assert.equal(rightChatFor([hub, site], "site", "ovl-gone").target.agent, null, `${name}: an old pick never moves to another agent`);
+  }
+  const down = rightChatFor([project("vibesquad"), project("site", { leads: ["feat"] })], "site", null);
+  assert.equal(down.target.agent, null);
+  assert.equal(down.other.agent.id, "lead-site-feat");
+  assert.equal(rightChatFor([project("vibesquad"), project("site")], "site", null).other, undefined, "nobody else to message");
+  // Once live, the project's own Overlord wins over an earlier pick.
+  const live = rightChatFor([hub, project("site", { overlord: true })], "site", "ovl-vibesquad");
+  assert.deepEqual([live.target.agent.id, live.start], ["ovl-site", undefined]);
+});
+
+test("the hub, All projects and an unknown project keep their chat", () => {
+  const views = [project("vibesquad", { overlord: true }), project("site")];
+  for (const id of ["vibesquad", null, "gone"]) {
+    assert.deepEqual(rightChatFor(views, id, null), { target: resolveRightChatTarget(views, id), start: undefined }, String(id));
+  }
+  const down = [project("vibesquad", { leads: ["a"] })];
+  assert.equal(rightChatFor(down, "vibesquad", null).target.agent.id, "lead-vibesquad-a");
 });
 
 test("the right stack posts only to the resolved target and offers a start action when nobody is live", () => {

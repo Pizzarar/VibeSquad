@@ -95,7 +95,7 @@ for (const shell of [undefined, "v2"]) {
 
         await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad");
         await page.getByTestId("shell-v2-cockpit-grid").waitFor();
-        const tabs = await page.locator("button[id^='station-tab-']").evaluateAll(els => els.map(el => el.id));
+        const tabs = await page.locator("button[id^='station-tab-']:enabled").evaluateAll(els => els.map(el => el.id));
         assert.ok(tabs.length >= 9, `expected every station tab, got ${tabs.join(", ")}`);
         for (const id of tabs) {
           const tab = page.locator(`#${id}`);
