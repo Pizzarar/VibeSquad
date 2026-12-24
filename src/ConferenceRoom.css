@@ -1271,9 +1271,11 @@ html[data-skin="final-mock"] .conf-start-unavail ul {
   margin: 4px 0 0;
   padding: 0;
   list-style: none;
-  columns: 2 260px;
 }
-html[data-skin="final-mock"] .conf-start-unavail li { break-inside: avoid; padding: 2px 0; }
+html[data-skin="final-mock"] .conf-start-unavail li { padding: 2px 0; overflow-wrap: anywhere; }
+html[data-skin="final-mock"] .conf-start-unavail li strong { display: inline-block; font-weight: 600; }
+html[data-skin="final-mock"] .conf-start-unavail li strong::first-letter { text-transform: uppercase; }
+html[data-skin="final-mock"] .conf-start-unavail summary { width: fit-content; cursor: pointer; }
 html[data-skin="final-mock"] .conf-start-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 6px; }
 html[data-skin="final-mock"] .conf-start-actions .mock-b1:disabled {
   border-image-source: none;

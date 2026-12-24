@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { hasWebSearch } from "./councilAsk";
 import { conference, MAX_LINEUP, type Room, type RoomSummary, type Seat, type TraySeat } from "./conferenceRoomClient";
-import { plainSeatReason, topicTitle } from "./conferenceRoomLogic";
+import { modelName, topicTitle, unavailableGroups, unavailableLine } from "./conferenceRoomLogic";
 import { watchSeats } from "./seatWatch";
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -94,22 +94,22 @@ export function ConferenceStartForm({ squad, lastLineup, onCreated, onCancel }: 
               <button key={seatKey(seat)} type="button" className="conf-start-seat" data-testid="conf-start-seat" aria-pressed={at >= 0}
                 disabled={busy || (at < 0 && lineup.length >= MAX_LINEUP)} onClick={() => toggle(seat)}>
                 <span className="conf-start-num" aria-hidden="true">{at >= 0 ? at + 1 : "+"}</span>
-                {seat.label}
+                <span title={seat.label}>{modelName(seat)}</span>
                 {hasWebSearch(seat.toolsAllowed) && <small>web</small>}
                 {at >= 0 && at === lineup.length - 1 && <small>writes the Slate</small>}
               </button>
             );
           })}
-          {pending.map(seat => <span key={seatKey(seat)} className="conf-start-off" role="status">{seat.label}: checking…</span>)}
+          {pending.map(seat => <span key={seatKey(seat)} className="conf-start-off" role="status">{modelName(seat)}: checking…</span>)}
         </div>
         {seats && !ready.length && !pending.length && (
           <p className="conf-warning" role="status" data-testid="conf-start-none">No model can answer right now. You can save the topic and start it later.</p>
         )}
         {unavailable.length > 0 && (
-          <div className="conf-start-unavail" data-testid="conf-start-unavailable">
-            <strong>Can’t answer now</strong>
-            <ul>{unavailable.map(seat => <li key={seatKey(seat)} title={seat.reason}>{seat.label}: {plainSeatReason(seat.reason)}</li>)}</ul>
-          </div>
+          <details className="conf-start-unavail" data-testid="conf-start-unavailable">
+            <summary>{unavailableLine(unavailable)}</summary>
+            <ul>{unavailableGroups(unavailable).map(({ reason, names }) => <li key={reason}><strong>{reason}:</strong> {names.join(", ")}</li>)}</ul>
+          </details>
         )}
       </fieldset>
       {error && <p className="conf-warning" role="alert">{error}</p>}

@@ -6,11 +6,42 @@ export function plainSeatReason(reason?: string): string {
   if (!text) return "unavailable right now";
   if (/^capped\b/i.test(text)) return "usage limit reached";
   if (/^disabled\b/i.test(text)) return "switched off";
-  if (/no isolated auth/i.test(text)) return "its sign-in can't be kept separate for a conference";
+  if (/no isolated auth/i.test(text)) return "its sign-in doesn't work in conferences yet";
   if (/tools-off mode|not covered by the tools-off probe/i.test(text)) return "not set up for conferences";
   if (/not the tools-off-probed version/i.test(text)) return "its app was updated and needs a safety check first";
   if (/could not read|no recognizable version|launcher script|changed while/i.test(text)) return "its app didn't answer the check";
   return text;
+}
+
+const NAME_PARTS: Record<string, string> = { gpt: "GPT", glm: "GLM", deepseek: "DeepSeek", minimax: "MiniMax" };
+
+/** A model's name for people: "opencode-go/deepseek-v4.1-flash" reads "DeepSeek V4.1 Flash". A label that is already a name stays. */
+export function modelName(seat: Pick<Seat, "label">): string {
+  const label = seat.label.trim();
+  if (!label || /[\sA-Z]/.test(label)) return label;
+  const name = label.slice(label.lastIndexOf("/") + 1)
+    .replace(/(^|-)(\d+)-(\d+)(?=-|$)/g, "$1$2.$3")
+    .split(/[-:]/).filter(Boolean)
+    .map(part => NAME_PARTS[part] ?? (/^\d+b$/.test(part) ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
+    .join(" ");
+  return label.startsWith("ollama/") ? `${name} (local)` : name || label;
+}
+
+/** Models that cannot answer, grouped by plain reason, the most common reason first. */
+export function unavailableGroups(seats: readonly TraySeat[]): { reason: string; names: string[] }[] {
+  const groups = new Map<string, string[]>();
+  for (const seat of seats) {
+    const reason = plainSeatReason(seat.reason);
+    groups.set(reason, [...groups.get(reason) ?? [], modelName(seat)]);
+  }
+  return [...groups].map(([reason, names]) => ({ reason, names })).sort((a, b) => b.names.length - a.names.length);
+}
+
+/** The one line that stands in for every model that cannot answer. */
+export function unavailableLine(seats: readonly TraySeat[]): string {
+  const groups = unavailableGroups(seats);
+  const count = `${seats.length} ${seats.length === 1 ? "model" : "models"} can’t join`;
+  return groups.length ? `${count}: ${groups.length > 1 ? "mostly " : ""}${groups[0].reason}` : count;
 }
 
 export type SeatProblem = { index: number; label: string; reason: string; detail: string };

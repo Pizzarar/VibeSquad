@@ -517,7 +517,9 @@ test("Conference page: start on a topic, an unavailable seat never sticks the ro
     const start = page.getByTestId("conf-start");
     const go = start.getByRole("button", { name: "Start conference" });
     await start.getByTestId("conf-start-unavailable").waitFor();
-    assert.match(await start.getByTestId("conf-start-unavailable").innerText(), /Model Gamma: usage limit reached/);
+    assert.equal(await start.getByTestId("conf-start-unavailable").innerText(), "1 model can’t join: usage limit reached", "one line until opened");
+    await start.getByTestId("conf-start-unavailable").locator("summary").click();
+    assert.match(await start.getByTestId("conf-start-unavailable").innerText(), /usage limit reached: Model Gamma/i);
     assert.equal(await go.isDisabled(), true, "no topic yet");
     await start.getByRole("textbox").fill("Should rivals exist?\nThink about pace.");
     // The last room's models are preselected, without the one that can't answer now.
