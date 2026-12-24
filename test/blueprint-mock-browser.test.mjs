@@ -516,6 +516,47 @@ test("Blueprint final-mock skin renders a 40-screen graph cleanly", { skip }, as
     assert.equal(await root.locator(".bp-node").count(), 40);
     assert.equal(await root.getByTestId("bp-mock-summary").textContent(), "6 dead ends, 34 working screens");
 
+    // Esc undoes the innermost thing first: the Filters menu, then Rewire. Blueprint itself stays open.
+    const filters = page.locator(".bp-mock-tools");
+    const rewire = filters.getByRole("button", { name: "Rewire", exact: true, includeHidden: true });
+    const step = async (what, undone) => {
+      await page.waitForTimeout(100); // Let the last click's state settle, as it would for a person.
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(100);
+      assert.equal(await root.count(), 1, `Esc must not close Blueprint: ${what}`);
+      assert.equal(await undone(), true, `Esc must undo: ${what}`);
+    };
+    const menuClosed = async () => !(await filters.evaluate((el) => el.open));
+    const rewireOff = async () => (await rewire.getAttribute("aria-pressed")) === "false";
+    const openFilters = () => filters.locator("summary").click();
+    await openFilters();
+    await step("Filters menu open", menuClosed);
+    await openFilters();
+    await filters.getByLabel("Zoom level").click(); // Plain text: the click leaves focus off every button.
+    await step("Filters menu open after a click on its text", menuClosed);
+    await openFilters();
+    await rewire.click();
+    assert.equal(await rewireOff(), false);
+    await step("Rewire picked from Filters", rewireOff);
+    await openFilters();
+    await rewire.click();
+    await openFilters();
+    await step("Filters menu open during Rewire", menuClosed);
+    assert.equal(await rewireOff(), false, "that Esc closes only the menu");
+    await step("Rewire after its menu closed", rewireOff);
+    await openFilters();
+    await rewire.click();
+    await root.locator(".bp-node").filter({ hasText: "Legacy Sync" }).click();
+    const picker = root.getByRole("region", { name: "Rewire target picker" });
+    await picker.waitFor();
+    await step("target search focused", () => picker.isVisible());
+    await step("Rewire after leaving target search", rewireOff);
+    // With nothing left to undo, Esc still closes the station.
+    await page.keyboard.press("Escape");
+    await root.waitFor({ state: "detached" });
+    await strip.getByRole("button", { name: "Blueprint", exact: true }).click();
+    await root.locator(".bp-node").filter({ hasText: "Dashboard" }).waitFor();
+
     await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
     await page.waitForTimeout(100);
     if (SHOTS_DIR) {
