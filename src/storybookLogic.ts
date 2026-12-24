@@ -810,12 +810,11 @@ export function changesSince(ch: SbChanges): string {
 export const changesTotal = (ch: SbChanges): number => ch.counts.new + ch.counts.changed + ch.counts.gone;
 
 /** V7 minor 3: Home changes-card copy when no seen baseline exists yet (distinguish truly first visit vs after a review session). */
-export function firstSessionCopy(hasReviewSession: boolean, total: number, sha: string): { title: string; sub: string } {
-  const s = shortSha(sha);
+export function firstSessionCopy(hasReviewSession: boolean, total: number): { title: string; sub: string } {
   if (hasReviewSession) {
-    return { title: "No seen baseline yet", sub: `${total} text rows at ${s}. Mark seen to track what changes in EFI after this commit.` };
+    return { title: "No seen baseline yet", sub: `${total} lines of text so far. Mark seen to track what changes in the game from here on.` };
   }
-  return { title: "First session: everything is new", sub: `${total} text rows at ${s}. Nothing is marked seen yet.` };
+  return { title: "First session: everything is new", sub: `${total} lines of text so far. Nothing is marked seen yet.` };
 }
 
 /** Whether "Mark seen" is useful for the current V8 changes state (no baseline yet, non-zero diff, or moved sha). */
