@@ -734,6 +734,16 @@ html[data-skin="final-mock"] .bp-root .bp-notice button {
   box-shadow: none;
 }
 
+html[data-skin="final-mock"] .bp-root .bp-mock-actions button.mock-t:disabled {
+  background: transparent;
+  color: var(--bp-muted);
+}
+html[data-skin="final-mock"] .bp-root .bp-mock-actions button small {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 400;
+}
+
 /* Buttons the scan could not follow, each with its own fix */
 html[data-skin="final-mock"] .bp-root .bp-mock-checks {
   font-size: 13px;

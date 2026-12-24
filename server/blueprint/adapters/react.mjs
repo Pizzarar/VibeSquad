@@ -476,7 +476,9 @@ export function scanReact(files, truncated) {
       const wired = click || wiredSubmit || (!submits && (spread || menuTrigger ||
         ["onPress", "onSelect"].some((key) => activeHandler(attrs.get(key), module)) ||
         dynamicDestination || !placeholder(destination)));
-      if (!wired) graph.issue(node, "unwired-control");
+      // A button that is always off says so itself; it is not a missing connection.
+      const alwaysOff = attrs.has("disabled") && !attrs.get("disabled")?.length;
+      if (!wired && !alwaysOff) graph.issue(node, "unwired-control");
       if (!placeholder(destination)) link(node, destination, "nav", file, line, tag);
       for (const key of ["onClick", "onPress", "onSelect"]) {
         const handler = attrs.get(key);

@@ -140,13 +140,6 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
       : "ok";
     const named = (id: string) => readableLabel(index.nodes.get(id)?.label ?? id);
     const link = edge && links.find(({ id }) => id === edge.id);
-    const statusText = edge ? "Connection"
-      : !node ? ""
-      : badges.includes(healthLabels.dead) ? "Dead end"
-      : badges.includes(healthLabels.duplicate) ? "Looks like a copy"
-      : badges.includes(healthLabels.unwired) ? "Button to check"
-      : problemControls.length ? `${problemControls.length} ${problemControls.length === 1 ? "button" : "buttons"} to check`
-      : partial ? "No problem found so far" : "Working";
     const linked = (end: "from" | "to") => {
       if (!node) return "";
       const other = end === "from" ? "to" : "from";
@@ -155,6 +148,13 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
       return nameList(from.map((item) => named(item[end])));
     };
     const [openedFrom, leadsTo] = [linked("from"), linked("to")];
+    const statusText = edge ? "Connection"
+      : !node ? ""
+      : badges.includes(healthLabels.dead) ? "Dead end"
+      : badges.includes(healthLabels.duplicate) ? "Looks like a copy"
+      : badges.includes(healthLabels.unwired) ? "Button to check"
+      : problemControls.length ? `${problemControls.length} ${problemControls.length === 1 ? "button" : "buttons"} to check`
+      : partial || (!openedFrom && !leadsTo) ? "No problem found" : "Working";
     const description = edge
       ? `${named(edge.from)} leads to ${named(edge.to)}${link?.via ? `, through ${nameList(link.via.map(readableLabel))}` : ""}.`
       : node
