@@ -398,3 +398,39 @@ test("React follows plain components and lookup tables between screens, and only
   assert.deepEqual(graph.edges.map((edge) => `${label(edge.from)}>${label(edge.to)}`).sort(), ["App>HelpView", "App>MapView"]);
   assert.deepEqual(graph.nodes.filter(({ status }) => status === "dead").map((node) => node.label).sort(), ["LostView", "UnusedView"]);
 });
+
+test("React reads past templates in templates, regular expressions and apostrophes", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", [
+    'import { TryView } from "./TryView";',
+    'import { MoreView } from "./MoreView";',
+    'export default function App({ cap, open }) {',
+    '  const quotes = open.replace(/["\'`]/g, "");',
+    '  return <><p>Don\'t stop</p>',
+    '    <b title={`spent${cap == null ? "" : `, of a ${format({ cap })} limit`}`}>{quotes}</b>',
+    '    {open && <TryView />}<MoreView label="two',
+    '      lines" /></>;',
+    '}',
+  ].join("\n"));
+  put("src/TryView.tsx", "export function TryView() { return <p>Try</p>; }");
+  put("src/MoreView.tsx", "export function MoreView() { return <p>More</p>; }");
+  const graph = scanBlueprint(root);
+  const label = (id) => graph.nodes.find((node) => node.id === id).label;
+  assert.deepEqual(graph.edges.map((edge) => `${label(edge.from)}>${label(edge.to)}`).sort(), ["App>MoreView", "App>TryView"]);
+  assert.equal(graph.summary.deadScreens, 0);
+});
+
+test("A screen mentioned where the scan cannot follow is unsure, not a dead end", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", 'const Lazy = lazy(() => import("./LazyView"));\nexport default function App() { return <Lazy />; }');
+  put("src/LazyView.tsx", "export default function LazyView() { return <p>Lazy</p>; }");
+  put("src/LostView.tsx", "export function LostView() { return <p>Lost</p>; }");
+  put("src/broken.ts", "// LostView was here\nconst open = { ready: true };");
+  const graph = scanBlueprint(root);
+  validateGraph(graph);
+  const node = (name) => graph.nodes.find((item) => item.label === name);
+  assert.equal(node("LazyView").status, "ok");
+  assert.equal(node("LazyView").meta?.unsure, true);
+  assert.equal(node("LostView").status, "dead");
+  assert.equal(graph.summary.deadScreens, 1);
+});

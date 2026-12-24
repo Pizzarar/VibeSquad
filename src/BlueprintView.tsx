@@ -136,7 +136,7 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
     const badges = node ? nodeBadges(node, issues) : [];
     const statusKind = !node ? (edge ? "edge" : "idle")
       : badges.includes(healthLabels.dead) || badges.includes(healthLabels.duplicate) ? "dead"
-      : badges.includes(healthLabels.unwired) || problemControls.length > 0 ? "warn"
+      : badges.includes(healthLabels.unwired) || problemControls.length > 0 || node.meta?.unsure ? "warn"
       : "ok";
     const named = (id: string) => readableLabel(index.nodes.get(id)?.label ?? id);
     const link = edge && links.find(({ id }) => id === edge.id);
@@ -154,11 +154,13 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
       : badges.includes(healthLabels.duplicate) ? "Looks like a copy"
       : badges.includes(healthLabels.unwired) ? "Button to check"
       : problemControls.length ? `${problemControls.length} ${problemControls.length === 1 ? "button" : "buttons"} to check`
+      : node.meta?.unsure ? "Couldn't tell"
       : partial || (!openedFrom && !leadsTo) ? "No problem found" : "Working";
     const description = edge
       ? `${named(edge.from)} leads to ${named(edge.to)}${link?.via ? `, through ${nameList(link.via.map(readableLabel))}` : ""}.`
       : node
-        ? badges.includes(healthLabels.dead) ? "Nothing in the app leads to this screen."
+        ? badges.includes(healthLabels.dead) ? "The scan found nothing in the app that leads to this screen."
+          : node.meta?.unsure ? "The code mentions this screen, but the scan couldn't tell what opens it."
           : [openedFrom && `Opened from ${openedFrom}.`, leadsTo && `Leads to ${leadsTo}.`].filter(Boolean).join(" ")
             || (node.kind === "control" ? "The scan found nothing this button does." : "The scan found no link to or from this.")
         : note ?? "Pick a screen or a line on the map.";
@@ -587,19 +589,22 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     const screens = data.nodes.filter((node) => node.kind === "screen");
     let deadEnds = 0;
     let toCheck = 0;
+    let unsure = 0;
     for (const screen of screens) {
       const badges = nodeBadges(screen, index.issues.get(screen.id) ?? []);
       if (badges.includes(healthLabels.dead)) deadEnds++;
       else if (badges.length > 0) toCheck++;
+      else if (screen.meta?.unsure) unsure++;
     }
     if (!graph) return undefined;
     if (!screens.length) return "No screens found";
     // The scanner does not look for dead ends on a partial map, so neither count would be true.
     if (graph.truncated) return `${screens.length} ${screens.length === 1 ? "screen" : "screens"} found${toCheck ? `, ${toCheck} to check` : ""}. Dead ends not checked: part of the project was skipped.`;
-    const working = screens.length - deadEnds - toCheck;
+    const working = screens.length - deadEnds - toCheck - unsure;
     return [
       `${deadEnds} ${deadEnds === 1 ? "dead end" : "dead ends"}`,
       ...(toCheck ? [`${toCheck} to check`] : []),
+      ...(unsure ? [`${unsure} couldn't tell`] : []),
       `${working} working ${working === 1 ? "screen" : "screens"}`,
     ].join(", ");
   }, [data.nodes, graph, index]);
@@ -952,7 +957,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
                 ? "dead"
                 : badges.includes(healthLabels.unwired) || unwired > 0
                   ? "issue"
-                  : "ok";
+                  : node.meta?.unsure ? "unsure" : "ok";
               return (
                 <button key={node.id} type="button" className="bp-node" aria-pressed={selected?.kind === "node" && selected.id === node.id}
                   data-bp-health={bpHealth}

@@ -91,6 +91,7 @@ export function adapterGraph(adapter, truncated) {
   const edges = new Map();
   const issues = new Map();
   const entries = new Set();
+  const unsure = new Set();
   const incoming = new Set();
   const pairs = new Set();
   function node(kind, label, file, line, details = {}, key = [file, label]) {
@@ -135,10 +136,16 @@ export function adapterGraph(adapter, truncated) {
   return {
     node, edge, issue, duplicates,
     entry: (item) => entries.add(item.id),
+    /** Something mentions this screen in a way the scan cannot follow: neither linked nor a dead end. */
+    unsure: (item) => unsure.add(item.id),
+    unlinked: (item) => !entries.has(item.id) && !incoming.has(item.id),
     linked: (from, to) => pairs.has(from.id + "\n" + to.id),
     finish() {
       for (const item of nodes.values()) {
-        if (item.kind === "screen" && !entries.has(item.id) && !incoming.has(item.id)) issue(item, "dead-screen");
+        if (item.kind === "screen" && !entries.has(item.id) && !incoming.has(item.id)) {
+          if (unsure.has(item.id)) item.meta = { ...item.meta, unsure: true };
+          else issue(item, "dead-screen");
+        }
       }
       return { adapter, nodes: [...nodes.values()], edges: [...edges.values()], issues: [...issues.values()] };
     },

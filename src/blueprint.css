@@ -494,6 +494,9 @@ html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="dead"] {
 }
 
 /* Reachable, but something on it is not connected */
+html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="unsure"] {
+  border-style: dashed;
+}
 html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="issue"] {
   border-color: var(--bp-issue);
 }

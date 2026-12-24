@@ -27,6 +27,8 @@ export type BlueprintNode = Source & {
   status: Exclude<HealthFilter, "all"> | "ok";
   parentId?: string;
   route?: string;
+  /** `unsure`: the code mentions this screen in a way the scan could not follow. */
+  meta?: { unsure?: boolean };
 };
 
 export type BlueprintEdge = Source & {

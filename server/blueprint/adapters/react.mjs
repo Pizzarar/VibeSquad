@@ -6,18 +6,60 @@ const capitalized = /^[A-Z][\w$]*$/;
 const systemName = /(?:^|[\W_])(?:api|stores?|hooks?|services?|context)(?:[\W_]|$)|(?:Store|Context|Service|Api)$|^use[A-Z]/;
 const noOp = /^(?:\(\)|[\w$]+|\([^)]*\))\s*=>\s*(?:\{\s*(?:return\s*(?:undefined|void\s+0)?\s*;?\s*)?\}|undefined|void\s+0)$/;
 
+// A regular expression can only start where a value is expected.
+const beforeRegex = new Set(["(", ",", "=", ":", "[", "!", "&", "|", "?", "{", ";", "=>", "return"]);
+
+/** Where the template starting at `start` ends, following `${}` parts that hold templates of their own. */
+function templateEnd(source, start) {
+  const code = /\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'|[`{}]/g;
+  const text = /\\[\s\S]|`|\$\{/g;
+  // Each entry is an open template, holding how many braces are open in its current ${} part (0: in its text).
+  const open = [0];
+  let at = start + 1;
+  while (open.length) {
+    const scan = open.at(-1) ? code : text;
+    scan.lastIndex = at;
+    const match = scan.exec(source);
+    if (!match) return;
+    at = scan.lastIndex;
+    const raw = match[0];
+    if (scan === text) {
+      if (raw === "`") open.pop();
+      else if (raw === "${") open[open.length - 1] = 1;
+    } else if (raw === "`") open.push(0);
+    else if (raw === "{") open[open.length - 1]++;
+    else if (raw === "}") open[open.length - 1]--;
+  }
+  return at;
+}
+
 function tokenize(source) {
-  // Keep source locations and matched delimiters. Comments, strings, and templates
-  // form single tokens so their contents cannot be mistaken for code.
-  const pattern = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|[\w$]+|=>|[^\s]/g;
+  // Keep source locations and matched delimiters. Comments, strings, templates and regular
+  // expressions form single tokens so their contents cannot be mistaken for code. A quote that
+  // does not close on its line is an apostrophe in page text, unless it is a value after "=".
+  const pattern = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|[\w$]+|=>|[^\s]/g;
+  const multiline = /"[^"]*"|'[^']*'/y;
+  const regex = /\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\[\r\n])+\/[a-z]*/y;
   const tokens = [];
   const stack = [];
   const opening = new Map([["(", ")"], ["{", "}"], ["[", "]"]]);
   let line = 1;
   let offset = 0;
-  for (const match of source.matchAll(pattern)) {
+  let templates = true;
+  for (let match = pattern.exec(source); match; match = pattern.exec(source)) {
     while (offset < match.index) if (source[offset++] === "\n") line++;
-    const raw = match[0];
+    let raw = match[0];
+    const before = tokens.at(-1)?.raw;
+    if (raw === "`" && templates) {
+      const end = templateEnd(source, offset);
+      if (end) raw = source.slice(offset, end);
+      else templates = false;
+    } else if ((raw === '"' || raw === "'") && before === "=" || raw === "/" && (!before || beforeRegex.has(before))) {
+      const whole = raw === "/" ? regex : multiline;
+      whole.lastIndex = offset;
+      raw = whole.exec(source)?.[0] ?? raw;
+    }
+    pattern.lastIndex = offset + raw.length;
     if (!raw.startsWith("//") && !raw.startsWith("/*")) {
       const index = tokens.length;
       tokens.push({ raw, line, start: offset, end: offset + raw.length, parent: stack.at(-1) });
@@ -352,6 +394,36 @@ function references(modules) {
   return refs;
 }
 
+/**
+ * A screen with no link in may still open through something not followed here: a lazy import, a re-export,
+ * a name in a string, or a file whose brackets could not be matched. Those are "couldn't tell", not dead ends.
+ */
+function markUnsure(graph, modules) {
+  const waiting = [];
+  for (const module of modules.values()) for (const screen of module.screens.values()) {
+    if (graph.unlinked(screen)) waiting.push({ module, screen, name: screen.label, file: stem(module.file) });
+  }
+  if (!waiting.length) return;
+  for (const module of modules.values()) {
+    const words = new Set();
+    const paths = new Set();
+    let unread = false;
+    let importing = false;
+    module.tokens.forEach(({ raw, close }, i) => {
+      if (["(", "{", "["].includes(raw) && close == null) unread = true;
+      if (raw === "import" && !["(", "."].includes(rawAt(module.tokens, i + 1))) importing = true;
+      if (!importing) for (const word of raw.match(/[\w$]+/g) ?? []) words.add(word);
+      if (!importing && /^["'`]/.test(raw)) paths.add(stem(raw.slice(1, -1)));
+      if (importing && /^["']/.test(raw)) importing = false;
+    });
+    for (const { module: own, screen, name, file } of waiting) {
+      // Another component with the same name is a mention of itself.
+      if (own === module || module.screens.has(name)) continue;
+      if (words.has(name) || paths.has(file) || (unread && module.source.includes(name))) graph.unsure(screen);
+    }
+  }
+}
+
 export function scanReact(files, truncated) {
   const graph = adapterGraph("react", truncated);
   const modules = new Map([...files].map(([file, source]) => [file, sourceModule(file, source)]));
@@ -518,6 +590,7 @@ export function scanReact(files, truncated) {
       }
     }
   }
+  markUnsure(graph, modules);
   graph.duplicates(routeRecords.filter(({ meta }) => !meta.index), ({ route }) => route?.replace(/\/+$/, "") || (route ? "/" : undefined));
   graph.duplicates(components, ({ label }) => label.toLowerCase());
   return graph.finish();
