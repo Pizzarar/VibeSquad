@@ -382,12 +382,12 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     await page.getByTestId("conf-pin-banner").waitFor();
     await page.getByTestId("conf-lineup-seat").first().click();
     await page.getByTestId("conf-pinned-tag").waitFor();
-    assert.match(await page.getByTestId("conf-pinned-tag").innerText(), /Seat 1, Model Alpha/);
+    assert.match(await page.getByTestId("conf-pinned-tag").innerText(), /Model 1, Model Alpha/);
     // Ask Overlord only fills the chat draft with the pinned spot.
     await page.getByTestId("conf-pinned-tag").getByRole("button", { name: "Ask Overlord" }).click();
     await page.getByTestId("conf-action-notice").waitFor();
     assert.match(await page.getByTestId("conf-action-notice").innerText(), /Nothing was sent/);
-    assert.match(await page.locator("#shell-v2-overlord-chat textarea").inputValue(), /Looking at: Seat 1, Model Alpha/);
+    assert.match(await page.locator("#shell-v2-overlord-chat textarea").inputValue(), /Looking at: Model 1, Model Alpha/);
 
     // 4. Pitch to Conference sends round (and enabled button stays readable)
     await page.getByLabel("Pitch").fill("Follow-up pitch text");
@@ -517,7 +517,7 @@ test("Conference page: start on a topic, an unavailable seat never sticks the ro
     const start = page.getByTestId("conf-start");
     const go = start.getByRole("button", { name: "Start conference" });
     await start.getByTestId("conf-start-unavailable").waitFor();
-    assert.equal(await start.getByTestId("conf-start-unavailable").innerText(), "1 model can’t join: usage limit reached", "one line until opened");
+    assert.equal(await start.getByTestId("conf-start-unavailable").innerText(), "3 models can’t join: mostly usage limit reached", "one line until opened");
     await start.getByTestId("conf-start-unavailable").locator("summary").click();
     assert.match(await start.getByTestId("conf-start-unavailable").innerText(), /usage limit reached: Model Gamma/i);
     assert.equal(await go.isDisabled(), true, "no topic yet");

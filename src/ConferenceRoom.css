@@ -1319,6 +1319,12 @@ html[data-skin="final-mock"] .conf-points > p, html[data-skin="final-mock"] .con
 html[data-skin="final-mock"] .conf-mock-slate-drawer { max-height: 42vh; overflow: auto; }
 /* The open outcome takes the portraits' room, so the rounds and the question box stay in view. */
 html[data-skin="final-mock"] .conf-mock-main:has(.conf-mock-slate-drawer:not([hidden])) .conf-mock-sun { display: none; }
+html[data-skin="final-mock"] .conf-mock-main:has(.conf-mock-slate-drawer:not([hidden])) .conf-mock-lineup { min-height: 0; }
+/* Narrow windows: four models fit side by side instead of cutting the last one. */
+@media (max-width: 1240px) {
+  html[data-skin="final-mock"] .conf-mock-seat, html[data-skin="final-mock"] .conf-mock-win button.conf-mock-seat-card { width: 144px; }
+  html[data-skin="final-mock"] .conf-mock-seat-title { max-width: 144px; white-space: normal; text-align: center; }
+}
 html[data-skin="final-mock"] .conf-mock-slate-form[hidden] { display: none; }
 html[data-skin="final-mock"] .conf-mock-slate-read { display: grid; gap: 10px; justify-items: start; max-width: 90ch; font-size: 14px; }
 html[data-skin="final-mock"] .conf-mock-slate-read .tl-guest-md { color: var(--text); }

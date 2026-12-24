@@ -138,7 +138,7 @@ for (const phone of [false, true]) {
       assert.ok(await thumbs.first().locator("img").evaluate(img => img.complete && img.naturalWidth === 64));
       // Hint names the seats that get text + file names only (live tray flags), before Pitch.
       assert.equal(await screen.getByTestId("conf-images-hint").textContent(),
-        "Text and file names only (can't see images): gpt-6.2-sol, grok-sub/grok-4.7 · 2 of 3 seats");
+        "Text and file names only (can't see images): GPT 6.2 Sol, Grok 4.7 · 2 of 3 models");
       assert.equal(await cue.textContent(), "3 of 4 images · Paste or drop images here");
 
       // 4th is fine even with no MIME type (extension fallback, any case); 5th is refused with a visible message.

@@ -1261,7 +1261,7 @@ test("mark interrupted: a relay never dispatches another seat once the round is 
 test("client labels interrupted distinctly; Mark interrupted shows only for a running round with relayActive=false and sends the round id", () => {
   assert.equal(ROUND_STATUS_LABELS.interrupted, "Interrupted by restart");
   assert.notEqual(ROUND_STATUS_LABELS.interrupted, ROUND_STATUS_LABELS.stopped);
-  assert.match(MARK_INTERRUPTED_CONFIRM, /no live relay/i);
+  assert.match(MARK_INTERRUPTED_CONFIRM, /restarted during this round/i);
   const src = readFileSync(new URL("../src/ConferenceRoom.tsx", import.meta.url), "utf8");
   assert.match(src, /\{running && latest && room\.relayActive === false && <button[\s\S]*?conf-mark-interrupted[\s\S]*?markInterrupted\(latest\.roundId\)[\s\S]*?>Mark interrupted<\/button>\}/);
   assert.match(src, /ROUND_STATUS_LABELS\[round\.status\]/);
