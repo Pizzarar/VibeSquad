@@ -258,7 +258,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     onDirectionOpened();
   }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit]);
   const [host, setHost] = useState<Element | null>(null);
-  const selected = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
+  const chosen = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
+  // The new look has no Build page: a project with no page open shows its Timeline. The selection itself stays closed, so Back and Forward still work.
+  const selected = timelineInUrl && (!chosen || chosen === "__closed__") ? "timeline" : chosen;
   const matchedTab = selected ? orderedTabs.find(item => item.id === selected) : undefined;
   const tab = matchedTab ?? stationTabs[0];
   // Final mock: a Feature page is opened from the Timeline, so that tab stays lit. Home and Decide are not the cockpit, so it never lights there.
