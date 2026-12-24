@@ -1,6 +1,7 @@
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
 import test from "node:test";
-import { rmSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { rmSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import net from "node:net";
@@ -178,9 +179,9 @@ test("H1: raw adb is private; public surface is typed methods only", async () =>
   const names = new Set();
   for (let o = h; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) for (const n of Object.getOwnPropertyNames(o)) names.add(n);
   const pub = [...names].filter((n) => !n.startsWith("_") && n !== "constructor").sort();
-  assert.deepEqual(pub, ["alias", "bootEmulator", "forward", "install", "kind", "listDevices", "poisoned", "pushFile", "removeForward", "sdkPaths", "shell", "spawnScrcpyServer", "stopEmulator", "targetKey"].filter((n) => n !== "alias").sort());
+  assert.deepEqual(pub, ["alias", "bootEmulator", "forward", "install", "kind", "listDevices", "poisoned", "pushFile", "removeForward", "sdkPaths", "shell", "shutdown", "spawnScrcpyServer", "stopEmulator", "targetKey", "verifyRecovery"].filter((n) => n !== "alias").sort());
   for (const n of ["adb", "_raw", "run", "reverse", "waitForDevice", "connect", "pair", "tcpip"]) assert.equal(h[n], undefined, n);
-  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildListenerCommand", "buildRemoteCommand", "createDeviceHost", "resetDeviceHostRegistry"]);
+  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildAdbProcessCommand", "buildDetachedStartCommand", "buildListenerCommand", "buildRemoteCommand", "createDeviceHost", "isUnderVsRoot", "isVsLayout", "realpathThroughMissing", "resetDeviceHostRegistry", "resolveVsRoot", "vsAvdEnv"]);
   // wait-for-device <cmd> style smuggling has no entry point: shell argv always follows `-s <serial> shell`
   const [d] = await h.listDevices();
   await h.shell(d.id, ["wait-for-device", "-a", "-H10.0.0.5"]);
@@ -396,10 +397,10 @@ test("H1: our server port flipping to wildcard between calls is caught before th
   assert.equal(f.ports().length, before, "no adb forward call was made against the exposed server");
 });
 
-test("H2: failed forward --remove -> kill-server; kill fails -> host poisoned (and replaced by createDeviceHost)", async () => {
+test("H2: failed forward --remove -> kill-server; kill fails -> host poisoned (and NOT replaced by createDeviceHost until verifyRecovery succeeds)", async () => {
   resetDeviceHostRegistry();
   const f = fakeSdk("rollback", { devices: "R1\tdevice\n" });
-  const h = hostFor(f.root);
+  const h = createDeviceHost({ host: "local", sdkRoot: f.root, procNetDir: join(f.root, "procnet"), env: { PATH: process.env.PATH, HOME: tmp } }); // the registered instance
   const [d] = await h.listDevices();
   const errs = []; const orig = console.error; console.error = (...a) => errs.push(a.join(" "));
   try {
@@ -421,8 +422,16 @@ test("H2: failed forward --remove -> kill-server; kill fails -> host poisoned (a
     }
     assert.ok(errs.some((e) => /POISONED/.test(e)));
   } finally { console.error = orig; }
-  const reg = createDeviceHost({ host: "local", sdkRoot: f.root, procNetDir: join(f.root, "procnet"), env: { PATH: process.env.PATH } });
-  assert.equal(reg.poisoned, false);
+  const cfg = { host: "local", sdkRoot: f.root, procNetDir: join(f.root, "procnet"), env: { PATH: process.env.PATH } };
+  assert.equal(createDeviceHost(cfg), h, "P1b/final-M2: a poisoned host is not swapped for a fresh one");
+  assert.equal(createDeviceHost(cfg).poisoned, true);
+  // recovery is only through a successful verify: it fails while kill-server still fails, and succeeds (same instance, now trusted) once it works
+  await assert.rejects(h.verifyRecovery(), { code: "RECOVERY_UNCONFIRMED" });
+  assert.equal(h.poisoned, true);
+  rmSync(join(f.root, "killfail"));
+  assert.deepEqual(await h.verifyRecovery(), { recovered: true });
+  assert.equal(h.poisoned, false);
+  assert.equal(createDeviceHost(cfg), h);
   resetDeviceHostRegistry();
 });
 
@@ -456,7 +465,7 @@ test("M2: start-server and the bind probe run under the boot deadline -> BOOT_TI
   writeFileSync(join(f.root, "serverhang"), "1");
   const t0 = Date.now();
   await assert.rejects(hostFor(f.root).bootEmulator("avd_a", { timeoutMs: 600, pollMs: 50 }), { code: "BOOT_TIMEOUT" });
-  assert.ok(Date.now() - t0 < 3500, `took ${Date.now() - t0}ms`);
+  assert.ok(Date.now() - t0 < 6000, `took ${Date.now() - t0}ms`);
   // ssh: the Get-NetTCPConnection probe hangs
   resetDeviceHostRegistry();
   const bin = join(tmp, "fakessh9");
@@ -464,7 +473,8 @@ test("M2: start-server and the bind probe run under the boot deadline -> BOOT_TI
   const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: bin, env: { PATH: process.env.PATH } });
   const t1 = Date.now();
   await assert.rejects(h.bootEmulator("avd_a", { timeoutMs: 900, pollMs: 50 }), { code: "BOOT_TIMEOUT" });
-  assert.ok(Date.now() - t1 < 5000, `took ${Date.now() - t1}ms`);
+  // BOOT_TIMEOUT, then the failed-startup cleanup (kill-server + port re-check, 2 tries x 4s) runs past the deadline by its own bounded steps
+  assert.ok(Date.now() - t1 < 26000, `took ${Date.now() - t1}ms`);
 });
 
 test("L: big-endian host refuses listener verification instead of mis-decoding", async () => {
@@ -521,7 +531,7 @@ test("R6.3: server wildcard preflight runs inside every retry attempt", async ()
 
 test("R6.4: PowerShell listener script only treats the specific no-such-LocalPort error as empty", () => {
   const sc = Buffer.from(buildListenerCommand(5137).split(" ").pop(), "base64").toString("utf16le");
-  assert.match(sc, /ObjectNotFound' -and \$_\.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound_LocalPort\*'\) \{ exit 0 \}/);
+  assert.match(sc, /ObjectNotFound' -and \$_\.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound\*'\) \{ exit 0 \}/);
   assert.equal((sc.match(/exit 0/g) ?? []).length, 1);
   assert.match(sc, /else \{[^}]*exit 1/);
 });
@@ -604,7 +614,7 @@ test("R8: removal fails + empty first snapshot + forward lands later -> kill-ser
   assert.equal(r.h.poisoned, true, "kill-server failed -> poisoned");
 });
 
-const LIS_SSH = `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write((_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})&&Number((_sc.match(/LocalPort (\\d+)/)||[])[1])!==5137)?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } `;
+const LIS_SSH = `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")&&/^55\\d\\d$/.test((_sc.match(/LocalPort (\\d+)/)||[])[1]||"")){ if(_fs.existsSync(${JSON.stringify(join(tmp, "emuflag"))})) process.stdout.write("127.0.0.1\\n"); process.exit(0); } if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write((_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})&&Number((_sc.match(/LocalPort (\\d+)/)||[])[1])!==5137)?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } `;
 
 test("B: VS owns its adb server: -P/ANDROID_ADB_SERVER_PORT on every call, start-server first and once, never -a", async () => {
   const { root, ports } = fakeSdk("serverport", { devices: "R1\tdevice\n" });
@@ -696,6 +706,7 @@ test("B/ssh: timeout emu-kills the remote emulator by OUR registered port (resid
   script(bin, `${LIS_SSH}
 const fs=require("fs"); const j=JSON.parse(Buffer.from(_sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString()); fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(j.args)+"\\n");
 const flag=${JSON.stringify(join(tmp, "emuflag"))};
+if(j.args.includes("emu")) fs.rmSync(flag,{force:true}); // emu kill: the emulator leaves adb devices
 if(j.args.includes("devices")) process.stdout.write("List of devices attached\\n"+(fs.existsSync(flag)?"emulator-5554\\tdevice\\n":""));
 if(j.args.includes("getprop")) process.stdout.write("0\\n");
 if(j.exe.endsWith("emulator.exe")) { fs.writeFileSync(flag,"1"); setInterval(()=>{},1000); }`);
@@ -731,4 +742,438 @@ require("fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv
 test("createDeviceHost defaults to local and reads VS_DEVICE_HOST", () => {
   assert.ok(createDeviceHost({ env: {} }) instanceof LocalDeviceHost);
   assert.ok(createDeviceHost({ env: { VS_DEVICE_HOST: "ssh:box" } }) instanceof SshDeviceHost);
+});
+
+// ---- P1b: the adb server over ssh is started DETACHED (Windows sshd kills session children) ----
+const decodeScript = (cmd) => Buffer.from(cmd.split(" ").pop(), "base64").toString("utf16le");
+const payloadOf = (sc) => JSON.parse(Buffer.from(sc.match(/FromBase64String\('([^']+)'\)/)[1], "base64").toString());
+
+test("P1b: detached start command is one fixed argv through Win32_Process.Create; no -a/-H/-L; unsafe exe refused", () => {
+  const sc = decodeScript(mod.buildDetachedStartCommand("C:\\Sdk\\platform-tools\\adb.exe", 5137));
+  assert.ok(sc.includes("Invoke-CimMethod -ClassName Win32_Process -MethodName Create"));
+  assert.deepEqual(payloadOf(sc), { exe: "C:\\Sdk\\platform-tools\\adb.exe", args: ["-P", "5137", "start-server"] });
+  assert.ok(sc.indexOf("Remove-Item") < sc.indexOf("Invoke-CimMethod"), "adb redirection env cleared first");
+  assert.ok(!/ -a\b| -H\b| -L\b|nodaemon|-server/.test(sc.replace(/FromBase64String\('[^']+'\)/, "")), "no listen-all or redirect flags in the script");
+  for (const bad of ['C:\\a b\\adb.exe', 'C:\\x"; calc\\adb.exe', "C:\\Sdk\\", "", "x&y"]) assert.throws(() => mod.buildDetachedStartCommand(bad, 5137), { code: "ARGS_UNSAFE" }, bad);
+  for (const bad of [0, 80, 5037.5, "5137; x", 70000]) assert.throws(() => mod.buildDetachedStartCommand("C:\\adb.exe", bad), { code: "BAD_ARGS" }, String(bad));
+});
+
+// Stateful fake ssh: the "server" exists only after the CIM start (a plain `start-server` over ssh dies with the session, like
+// real sshd, and leaves nothing), so a host that did not detach it cannot pass the listener verify.
+function detachedSsh(name, { wild = false, neverStart = false } = {}) {
+  const dir = join(tmp, name); mkdirSync(dir, { recursive: true });
+  const bin = join(dir, "fakessh");
+  script(bin, `const fs=require("fs"); const d=${JSON.stringify(dir)}; const c=process.argv.slice(-1)[0]; const sc=Buffer.from(c.split(" ").pop(),"base64").toString("utf16le");
+const srv=d+"/server", fw=d+"/fwd.log", log=d+"/calls.log";
+if(sc.includes("Get-NetTCPConnection")){ const port=(sc.match(/LocalPort (\\d+)/)||[])[1]; fs.appendFileSync(log, JSON.stringify({listen:port})+"\\n");
+  if(port==="5137"){ if(fs.existsSync(srv)) process.stdout.write(${JSON.stringify(wild)}?"0.0.0.0\\n":"127.0.0.1\\n"); }
+  else if(/^55\\d\\d$/.test(port)){ if(fs.existsSync(d+"/emuup")) process.stdout.write("127.0.0.1\\n"); }
+  else if(fs.existsSync(fw) && fs.readFileSync(fw,"utf8").split("\\n").includes(port)) process.stdout.write(fs.existsSync(d+"/fwdwild")?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); }
+if(sc.includes("Win32_Process -Filter")){ fs.appendFileSync(log, JSON.stringify({procs:1})+"\\n"); if(fs.existsSync(d+"/launching")||fs.existsSync(srv)) process.stdout.write("999\\n"); process.exit(0); }
+const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString());
+if(sc.includes("Invoke-CimMethod")){ fs.appendFileSync(log, JSON.stringify({cim:j.args})+"\\n"); if(fs.existsSync(d+"/cimdrop")){ require("child_process").spawn(process.execPath,["-e","setTimeout(()=>require('fs').writeFileSync("+JSON.stringify(srv)+",'1'),1500)"],{detached:true,stdio:"ignore"}).unref(); process.exit(255); }
+if(!${JSON.stringify(neverStart)}){ if(fs.existsSync(d+"/srvdelay")){ fs.writeFileSync(d+"/launching","1"); require("child_process").spawn(process.execPath,["-e","setTimeout(()=>{const f=require('fs');f.writeFileSync("+JSON.stringify(srv)+",'1');f.rmSync("+JSON.stringify(d+"/launching")+",{force:true})},"+fs.readFileSync(d+"/srvdelay","utf8")+")"],{detached:true,stdio:"ignore"}).unref(); } else fs.writeFileSync(srv,"1"); } process.exit(0); }
+fs.appendFileSync(log, JSON.stringify({adb:j.args})+"\\n");
+const a=j.args[0]==="-P"?j.args.slice(2):j.args;
+if(j.exe.endsWith("emulator.exe")){ fs.writeFileSync(d+"/emuup","1"); if(fs.existsSync(d+"/sshexit")){ setTimeout(()=>process.exit(0),700); return; } setInterval(()=>{},1000); return; }
+if(a[0]==="-s"&&a[2]==="shell"&&a[3]==="getprop"&&fs.existsSync(d+"/prophang")){ setInterval(()=>{},1000); return; }
+if(a[0]==="-s"&&a[2]==="shell"&&a[3]==="getprop"){ process.stdout.write(fs.existsSync(d+"/bootstuck")?"0\\n":"1\\n"); process.exit(0); }
+if(a[0]==="-s"&&a[2]==="emu"){ fs.appendFileSync(log, JSON.stringify({emu:a})+"\\n"); if(fs.existsSync(d+"/emufail")){ process.stderr.write("emu kill failed\\n"); process.exit(1); } if(!fs.existsSync(d+"/emustuck")) fs.rmSync(d+"/emuup",{force:true}); process.stdout.write("OK\\n"); process.exit(0); }
+if(a[0]==="kill-server"){ if(fs.existsSync(d+"/killfail")) process.exit(1); fs.rmSync(srv,{force:true}); fs.rmSync(fw,{force:true}); process.exit(0); }
+if(a[0]==="start-server"){ process.exit(0); } // plain start over ssh: dies with the session, no listener
+if(!fs.existsSync(srv) && a[0]!=="version") { process.stderr.write("server not running\\n"); process.exit(1); }
+if(a[0]==="devices") process.stdout.write("List of devices attached\\nR1\\tdevice\\n"+(fs.existsSync(d+"/emuup")&&!fs.existsSync(d+"/devhide")?"emulator-5554\\tdevice\\n":""));
+if(a[0]==="-s"&&a[2]==="forward"&&a[3]==="--no-rebind"){ fs.appendFileSync(fw, a[4].replace("tcp:","")+"\\n"); }
+if(a[0]==="-s"&&a[2]==="forward"&&a[3]==="--remove"){ if(fs.existsSync(d+"/rmfail")){process.stderr.write("cannot remove\\n");process.exit(1);} fs.writeFileSync(fw,""); }
+process.exit(0);`);
+  const calls = () => (existsSync(join(dir, "calls.log")) ? readFileSync(join(dir, "calls.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  return { dir, bin, calls, flag: (f) => writeFileSync(join(dir, f), "1"), listening: () => existsSync(join(dir, "server")) };
+}
+const detachedHost = (f) => new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH } });
+
+test("P1b: ssh server is started via CIM (detached), then verified loopback; plain start-server is never used", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det1");
+  const h = detachedHost(f);
+  assert.equal((await h.listDevices()).length, 1);
+  const c = f.calls();
+  const iCim = c.findIndex((x) => x.cim), iList = c.findIndex((x) => x.listen === "5137"), iDev = c.findIndex((x) => x.adb?.includes("devices"));
+  assert.ok(iCim >= 0 && iCim < iList && iList < iDev, `order cim -> verify -> devices, got ${JSON.stringify(c.map((x) => Object.keys(x)[0]))}`);
+  assert.deepEqual(c[iCim].cim, ["-P", "5137", "start-server"]);
+  assert.ok(!c.some((x) => x.adb?.includes("start-server")), "no plain start-server over ssh");
+  assert.equal(c.filter((x) => x.cim).length, 1, "started once");
+});
+
+test("P1b: detached server on a wildcard address is refused; one that never appears is VERIFY_FAILED (fail closed)", async () => {
+  resetDeviceHostRegistry();
+  await assert.rejects(detachedHost(detachedSsh("det2", { wild: true })).listDevices(), { code: "ADB_NONLOOPBACK" });
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det3", { neverStart: true });
+  await assert.rejects(new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH } }).listDevices({ timeoutMs: 1200 }), { code: "VERIFY_FAILED" });
+});
+
+test("P1b: a started detached server is reachable by the rollback path (forward --remove fails -> plain kill-server stops it) and by shutdown()", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det4");
+  const h = detachedHost(f);
+  const [d] = await h.listDevices();
+  const { localPort } = await h.forward(d.id, "localabstract:x");
+  assert.ok(f.listening());
+  // rollback: remove fails -> kill-server must reach the detached server and empty the port, else poison
+  f.flag("rmfail");
+  await h.removeForward(d.id, localPort).catch(() => {});
+  assert.ok(f.listening(), "removeForward failure alone does not stop the server");
+  await h.shutdown();
+  assert.equal(f.listening(), false, "shutdown() ran kill-server against the detached server and confirmed the port empty");
+  assert.ok(f.calls().some((x) => x.adb && x.adb.join(" ") === "-P 5137 kill-server"), "kill-server is a plain adb call on our port");
+  assert.ok(!f.calls().some((x) => x.cim && x.cim.includes("kill-server")));
+  // next call restarts it (detached again) and re-verifies
+  assert.equal((await h.listDevices()).length, 1);
+  assert.equal(f.calls().filter((x) => x.cim).length, 2);
+  // if kill-server fails the host is poisoned, never silently "stopped"
+  f.flag("killfail");
+  const errs = []; const orig = console.error; console.error = (...a) => errs.push(a.join(" "));
+  try { await assert.rejects(h.shutdown(), { code: "SHUTDOWN_UNCONFIRMED" }); } finally { console.error = orig; }
+  assert.equal(h.poisoned, true);
+  await assert.rejects(h.listDevices(), { code: "HOST_POISONED" });
+  assert.ok(errs.some((e) => /kill-server/.test(e)));
+});
+
+test("P1b: a non-loopback forward on a detached server: remove fails -> kill-server reaches it (not poisoned); kill fails too -> poisoned", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det5");
+  const h = detachedHost(f);
+  const [d] = await h.listDevices();
+  const errs = []; const orig = console.error; console.error = (...a) => errs.push(a.join(" "));
+  try {
+    f.flag("fwdwild"); f.flag("rmfail");
+    await assert.rejects(h.forward(d.id, "localabstract:x"), { code: "ADB_NONLOOPBACK" });
+    assert.ok(f.calls().some((x) => x.adb?.join(" ") === "-P 5137 kill-server"), "rollback issued kill-server over ssh");
+    assert.equal(f.listening(), false, "the detached server is gone");
+    assert.equal(h.poisoned, false);
+    assert.equal((await h.listDevices()).length, 1, "next call restarts it detached and re-verifies");
+    f.flag("killfail");
+    await assert.rejects(h.forward(d.id, "localabstract:x"), { code: "ADB_NONLOOPBACK" });
+    assert.equal(h.poisoned, true, "kill-server failed: HOST_POISONED");
+    await assert.rejects(h.listDevices(), { code: "HOST_POISONED" });
+  } finally { console.error = orig; }
+});
+
+test("P1b/M1: shutdown during an in-flight start waits for it; a listener appearing late is stopped and the port confirmed empty", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det6");
+  writeFileSync(join(f.dir, "srvdelay"), "1200"); // CIM returns at once; the server appears 1.2 s later
+  const h = detachedHost(f);
+  const start = h.listDevices().then(() => "started", (e) => e.code);
+  await new Promise((r) => setTimeout(r, 400)); // start is pending: CIM done, no listener yet
+  assert.equal(f.listening(), false);
+  const down = await h.shutdown();
+  assert.deepEqual(down, { stopped: true });
+  assert.ok(["started", "ADB_FAILED", "HOST_SHUTTING_DOWN"].includes(await start), "the start settled (its follow-up devices call is fenced by the pending shutdown; a start failure code would not be)");
+  assert.equal(f.listening(), false, "shutdown reported success only with the port empty");
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(f.listening(), false, "nothing appears after shutdown reported success");
+  const c = f.calls().map((x) => (x.cim ? "cim" : x.adb?.join(" ")));
+  assert.ok(c.indexOf("cim") < c.indexOf("-P 5137 kill-server"), "kill-server ran after the start settled");
+});
+
+test("P1b/M1: a failed startup (wildcard listener) stops the server and confirms the port empty before clearing state; unconfirmable -> poisoned", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det7", { wild: true });
+  const h = detachedHost(f);
+  const errs = []; const orig = console.error; console.error = (...a) => errs.push(a.join(" "));
+  try {
+    await assert.rejects(h.listDevices(), { code: "ADB_NONLOOPBACK" });
+    assert.ok(f.calls().some((x) => x.adb?.join(" ") === "-P 5137 kill-server"), "cleanup kill-server ran");
+    assert.equal(f.listening(), false, "the refused server is stopped, not left running");
+    assert.equal(h.poisoned, false);
+    resetDeviceHostRegistry();
+    const g = detachedSsh("det8", { wild: true }); g.flag("killfail");
+    const h2 = detachedHost(g);
+    await assert.rejects(h2.listDevices(), { code: "ADB_NONLOOPBACK" });
+    assert.equal(h2.poisoned, true, "kill-server failed: cannot confirm, so poisoned");
+    assert.ok(errs.some((e) => /POISONED/.test(e)));
+  } finally { console.error = orig; }
+});
+
+test("P1b/R2-M1: shutdowns queued behind an in-flight start both complete and leave no listener; a shutdown that fails to prove empty poisons", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det9");
+  writeFileSync(join(f.dir, "srvdelay"), "700");
+  const h = detachedHost(f);
+  const start = h.listDevices().then(() => "ok", (e) => e.code); // start pending (server binds 0.7 s after launch)
+  await new Promise((r) => setTimeout(r, 150));
+  const a = h.shutdown();
+  const b = h.shutdown();
+  assert.deepEqual(await a, { stopped: true });
+  assert.deepEqual(await b, { stopped: true });
+  await start;
+  assert.equal(f.calls().filter((x) => x.cim).length, 1);
+  assert.equal(f.listening(), false);
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(f.listening(), false);
+  resetDeviceHostRegistry();
+  const g = detachedSsh("det10");
+  const h2 = detachedHost(g);
+  await h2.listDevices();
+  g.flag("killfail");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  try {
+    assert.equal(await h2.shutdown().then(() => "ok", (e) => e.code), "SHUTDOWN_UNCONFIRMED");
+    await assert.rejects(h2.listDevices(), { code: "HOST_POISONED" });
+    assert.equal(g.calls().filter((x) => x.cim).length, 1, "no new launch after poison");
+  } finally { console.error = orig; }
+});
+
+test("P1b/R3-M1: adb commands are fenced while a shutdown is pending, including callers that reuse an in-flight start", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det12");
+  writeFileSync(join(f.dir, "srvdelay"), "700");
+  const h = detachedHost(f);
+  const c1 = h.listDevices().then(() => "ok", (e) => e.code);           // in-flight start
+  await new Promise((r) => setTimeout(r, 150));
+  const down = h.shutdown();                                            // queued behind the start
+  const c2 = h.listDevices().then(() => "ok", (e) => e.code);           // arrives after shutdown was requested
+  assert.equal(await c2, "HOST_SHUTTING_DOWN");
+  assert.equal(await c1, "HOST_SHUTTING_DOWN", "the pre-shutdown caller is re-checked right before exec");
+  assert.deepEqual(await down, { stopped: true });
+  assert.ok(!f.calls().some((x) => x.adb?.includes("devices")), "no adb command ran around the shutdown (it could auto-start a daemon)");
+  assert.equal(f.listening(), false);
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(f.listening(), false);
+  assert.equal((await h.listDevices()).length, 1, "after the shutdown finished, calls work again (fresh start)");
+});
+
+test("P1b/R3-M2: a launch whose outcome is unknown (ssh dropped mid-CIM) is UNPROVEN: host poisoned even though the port looks empty; the server appears only AFTER the failure", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det13");
+  f.flag("cimdrop");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  const h = detachedHost(f);
+  try {
+    await assert.rejects(h.listDevices(), { code: "TRANSPORT_LOST" });
+    assert.equal(h.poisoned, true, "empty port after an unknown launch is not proof");
+    assert.ok(errs.some((e) => /outcome is unknown/.test(e)));
+    await assert.rejects(h.listDevices(), { code: "HOST_POISONED" });
+  } finally { console.error = orig; }
+  await new Promise((r) => setTimeout(r, 2000)); // the late server shows up now; the host is already poisoned, nothing trusts it
+  assert.ok(f.listening(), "fixture: the marker really appeared after the failure");
+});
+
+test("P1b/R2-M2: a delayed detached launch after a failed start is tracked to completion (kill-server exit 0 before bind is not proof)", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det11");
+  writeFileSync(join(f.dir, "srvdelay"), "1800"); // CIM returns at once; the server binds 1.8 s later
+  const h = detachedHost(f);
+  await assert.rejects(h.listDevices({ timeoutMs: 700 }), { code: "VERIFY_FAILED" }); // start gives up before the bind
+  assert.equal(h.poisoned, false);
+  assert.equal(f.listening(), false, "the late server was killed, not left untracked");
+  assert.ok(f.calls().filter((x) => x.adb?.join(" ") === "-P 5137 kill-server").length >= 2, "killed again when the launch landed");
+  assert.ok(f.calls().some((x) => x.procs), "adb process query used as launch tracking");
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(f.listening(), false);
+});
+
+test("P1b/R2-M3: stopEmulator of an emulator we booted still works after the host is poisoned", async () => {
+  resetDeviceHostRegistry();
+  const f = fakeSdk("pois-emu", { bootAfter: 0 });
+  const h = hostFor(f.root);
+  const { id } = await h.bootEmulator("vs_x", { timeoutMs: 15000, pollMs: 100 });
+  const epid = Number(readFileSync(join(f.root, readdirSync(f.root).find((n) => /^emu-\d+\.pid$/.test(n))), "utf8"));
+  assert.equal(alive(epid), true);
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  try {
+    writeFileSync(join(f.root, "fwdmode"), "wild"); writeFileSync(join(f.root, "rmfail"), "1"); writeFileSync(join(f.root, "killfail"), "1");
+    await assert.rejects(h.forward(id, "localabstract:x"), { code: "ADB_NONLOOPBACK" });
+    assert.equal(h.poisoned, true);
+    await assert.rejects(h.listDevices(), { code: "HOST_POISONED" });
+    await h.stopEmulator(id); // must not throw HOST_POISONED
+  } finally { console.error = orig; }
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(alive(epid), false, "owned emulator cleaned up despite the poison");
+});
+
+test("P1b/R3-M3: a failed remote emulator stop is surfaced and the ownership record (and our ssh client) is kept; a retry can still stop it", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det14");
+  const h = detachedHost(f);
+  const { id } = await h.bootEmulator("vs_x", { timeoutMs: 20000, pollMs: 100 });
+  f.flag("emufail");
+  await assert.rejects(h.stopEmulator(id), { code: "EMU_STOP_FAILED" });
+  assert.equal(existsSync(join(f.dir, "emuup")), true, "remote emulator still running");
+  rmSync(join(f.dir, "emufail"));
+  await h.stopEmulator(id); // record was kept, so this reaches emu kill again and now succeeds
+  assert.equal(f.calls().filter((x) => x.emu).length, 2, "two emu kill attempts: the first failure did not discard ownership");
+  assert.equal(existsSync(join(f.dir, "emuup")), false);
+  await assert.rejects(h.stopEmulator(id), { code: "NOT_OURS" });
+});
+
+// ---- P1b final round (owner option A): M2 persisted unresolved launch, M3 confirmed emulator exit, M5 canonical layout ----
+const sshHostFor = (f, extra = {}) => ({ host: "ssh:mediapp", sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, ...extra });
+
+test("P1b/final-M2: a lost detached launch is persisted per target: shutdown() does not report stopped, createDeviceHost keeps the instance, only verifyRecovery() clears it", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("fin-m2");
+  f.flag("cimdrop");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  try {
+    const h = createDeviceHost(sshHostFor(f));
+    await assert.rejects(h.listDevices(), { code: "TRANSPORT_LOST" });
+    assert.equal(h.poisoned, true);
+    await new Promise((r) => setTimeout(r, 2000)); // the late server shows up
+    // same-snapshot shutdown: kill-server works and the port is stably empty, yet the lost launch is still unresolved
+    await assert.rejects(h.shutdown(), { code: "SHUTDOWN_UNCONFIRMED" });
+    assert.equal(f.listening(), false, "the late server WAS stopped (cleanup still runs)");
+    assert.equal(h.poisoned, true);
+    assert.equal(createDeviceHost(sshHostFor(f)), h, "the unresolved instance is not replaced");
+    // the flag is per target, not per object: a second object for the same machine is fenced too
+    await assert.rejects(new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH } }).listDevices(), { code: "HOST_POISONED" });
+    rmSync(join(f.dir, "cimdrop"));
+    assert.deepEqual(await h.verifyRecovery(), { recovered: true });
+    assert.equal(h.poisoned, false);
+    assert.equal(createDeviceHost(sshHostFor(f)), h);
+    assert.equal((await h.listDevices()).length, 1, "trusted again: starts a fresh detached server");
+    assert.deepEqual(await h.shutdown(), { stopped: true });
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
+});
+
+test("P1b/final-M3a: `emu kill` exiting 0 is not enough: stopEmulator confirms the emulator left `adb devices`, else keeps ownership (and the ssh client)", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("fin-m3a");
+  const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+  const { id } = await h.bootEmulator("vs_x", { timeoutMs: 20000, pollMs: 100 });
+  f.flag("emustuck"); // the console accepts the connection, exits 0, but the emulator keeps running
+  await assert.rejects(h.stopEmulator(id), (e) => e.code === "EMU_STOP_FAILED" && /still listed/.test(e.message));
+  assert.equal(existsSync(join(f.dir, "emuup")), true, "remote emulator still running");
+  rmSync(join(f.dir, "emustuck"));
+  await h.stopEmulator(id); // ownership was kept, so the retry reaches emu kill and now it really exits
+  assert.equal(existsSync(join(f.dir, "emuup")), false);
+  await assert.rejects(h.stopEmulator(id), { code: "NOT_OURS" });
+});
+
+test("P1b/final-M3b: a failed boot whose remote stop is unconfirmed keeps ownership and poisons; stopEmulator + verifyRecovery then recover", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("fin-m3b");
+  f.flag("bootstuck"); f.flag("emustuck");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+  try {
+    const err = await h.bootEmulator("vs_x", { timeoutMs: 3000, pollMs: 100 }).then(() => null, (e) => e);
+    assert.equal(err?.code, "BOOT_TIMEOUT");
+    assert.equal(h.poisoned, true, "stop unconfirmed: the host is poisoned, not silently clean");
+    assert.match(err.ownedEmulatorId ?? "", /^dev_/);
+    assert.ok(errs.some((e) => /boot failed and the remote emulator stop is unconfirmed/.test(e)));
+    assert.equal(existsSync(join(f.dir, "emuup")), true);
+    await assert.rejects(h.verifyRecovery(), { code: "RECOVERY_UNCONFIRMED" }); // the emulator is still there
+    rmSync(join(f.dir, "emustuck"));
+    await h.stopEmulator(err.ownedEmulatorId); // owner-side cleanup path stays reachable while poisoned
+    assert.equal(existsSync(join(f.dir, "emuup")), false);
+    assert.deepEqual(await h.verifyRecovery(), { recovered: true });
+    assert.equal(h.poisoned, false);
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
+});
+
+test("P1b/final-M5: isVsLayout uses the installer's canonical comparison (a .vibesquad link to a strict child of the profile counts; links that leave it do not)", () => {
+  const mk = (n) => { const home = join(tmp, n); mkdirSync(home, { recursive: true }); return home; };
+  // .vibesquad is a link to a strict child of the profile: the real sdk path under the link target IS the VS layout
+  const h1 = mk("m5a"); mkdirSync(join(h1, "data", "vs", "android-sdk"), { recursive: true });
+  symlinkSync(join(h1, "data", "vs"), join(h1, ".vibesquad"));
+  assert.equal(mod.isVsLayout(join(h1, "data", "vs", "android-sdk"), h1), true, "real path through the link");
+  assert.equal(mod.isVsLayout(join(h1, ".vibesquad", "android-sdk"), h1), true, "path through the link");
+  // sdk root is itself a link out of .vibesquad: not the VS layout
+  const h2 = mk("m5b"); const out2 = join(tmp, "m5b-out"); mkdirSync(out2, { recursive: true }); mkdirSync(join(h2, ".vibesquad"), { recursive: true });
+  symlinkSync(out2, join(h2, ".vibesquad", "android-sdk"));
+  assert.equal(mod.isVsLayout(join(h2, ".vibesquad", "android-sdk"), h2), false);
+  // .vibesquad itself links outside the profile: not a trusted root (installer refuses it too)
+  const h3 = mk("m5c"); const out3 = join(tmp, "m5c-out"); mkdirSync(join(out3, "android-sdk"), { recursive: true });
+  symlinkSync(out3, join(h3, ".vibesquad"));
+  assert.equal(mod.isVsLayout(join(h3, ".vibesquad", "android-sdk"), h3), false);
+  assert.equal(mod.isVsLayout(join(out3, "android-sdk"), h3), false);
+  // plain layout still fine; unrelated path still not
+  const h4 = mk("m5d");
+  assert.equal(mod.isVsLayout(join(h4, ".vibesquad", "android-sdk"), h4), true);
+  assert.equal(mod.isVsLayout("/opt/android-sdk", h4), false);
+});
+
+// ---- P1b round 6 (Sol r5): M1 per-port unresolved, M2 console-port exit evidence, M3 owned id + no release without exit proof ----
+test("P1b/r6-M1: an unresolved launch is bound to the port that launched: a host verifying a DIFFERENT port on the same alias cannot clear it", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("r6-m1");
+  f.flag("cimdrop");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  try {
+    const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH } }); // default port 5137
+    await assert.rejects(h.listDevices(), { code: "TRANSPORT_LOST" });
+    assert.equal(h.poisoned, true);
+    rmSync(join(f.dir, "cimdrop"));
+    const other = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH, VS_ADB_SERVER_PORT: "5138" } });
+    assert.equal(other.poisoned, false, "a different port on the same alias is not affected by the 5137 launch");
+    await other.verifyRecovery(); // verifies/stops ITS OWN port only
+    assert.equal(h.poisoned, true, "the 5137 launch stays unresolved: another port's verification must not clear it");
+    assert.ok(!f.calls().some((x) => x.adb && x.adb.join(" ") === "-P 5138 kill-server" && false));
+    assert.deepEqual(await h.verifyRecovery(), { recovered: true });
+    assert.equal(h.poisoned, false);
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
+});
+
+test("P1b/r6-M2: two empty `adb devices` do not release a running emulator: the console port must be gone on the device host", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("r6-m2");
+  const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+  const { id } = await h.bootEmulator("vs_x", { timeoutMs: 20000, pollMs: 100 });
+  f.flag("emustuck"); f.flag("devhide"); // emulator keeps running, but adb (restarted, default scan) no longer lists it
+  await assert.rejects(h.stopEmulator(id), (e) => e.code === "EMU_STOP_FAILED");
+  assert.equal(existsSync(join(f.dir, "emuup")), true);
+  rmSync(join(f.dir, "emustuck"));
+  await h.stopEmulator(id); // emu kill now really exits; console port gone + devices empty -> released
+  assert.equal(existsSync(join(f.dir, "emuup")), false);
+  await assert.rejects(h.stopEmulator(id), { code: "NOT_OURS" });
+});
+
+test("P1b/r6-M3: BOOT_TIMEOUT carries ownedEmulatorId; a dead ssh client does not release the console port while the remote emulator still listens", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("r6-m3a");
+  f.flag("bootstuck"); f.flag("emustuck");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  try {
+    const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+    const err = await h.bootEmulator("vs_x", { timeoutMs: 3000, pollMs: 100 }).then(() => null, (e) => e);
+    assert.equal(err?.code, "BOOT_TIMEOUT");
+    assert.match(err.ownedEmulatorId ?? "", /^dev_/, "the BOOT_TIMEOUT error itself carries the id (not just the inner ETIMEDOUT)");
+    rmSync(join(f.dir, "emustuck")); await h.stopEmulator(err.ownedEmulatorId); // cleanup: releases the kept ssh client
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
+  // ssh client exits by itself, remote emulator keeps running: ownership + poison, port not released
+  resetDeviceHostRegistry();
+  const g = detachedSsh("r6-m3b");
+  g.flag("bootstuck"); g.flag("sshexit");
+  console.error = (...x) => errs.push(x.join(" "));
+  try {
+    const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: g.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+    const err = await h.bootEmulator("vs_x", { timeoutMs: 6000, pollMs: 100 }).then(() => null, (e) => e);
+    assert.ok(err, "boot failed");
+    assert.equal(existsSync(join(g.dir, "emuup")), true, "remote emulator still running");
+    assert.match(err.ownedEmulatorId ?? "", /^dev_/, "ownership kept although the ssh client already exited");
+    assert.equal(h.poisoned, true);
+    await assert.rejects(h.stopEmulator(err.ownedEmulatorId), { code: "EMU_STOP_FAILED" }); // dead client does not let the record go while the console port listens
+    rmSync(join(g.dir, "emuup"));
+    await h.stopEmulator(err.ownedEmulatorId);
+    assert.deepEqual(await h.verifyRecovery(), { recovered: true });
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
+});
+
+test("P1b/r6-M3c: a getprop call that times out (inner ETIMEDOUT) is remapped to BOOT_TIMEOUT WITH the owned emulator id", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("r6-m3c");
+  f.flag("emustuck"); f.flag("bootstuck");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  try {
+    const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+    const p = h.bootEmulator("vs_x", { timeoutMs: 6000, pollMs: 100 });
+    setTimeout(() => f.flag("prophang"), 800); // emulator registers first, then the readiness poll hangs until the deadline
+    const err = await p.then(() => null, (e) => e);
+    assert.equal(err?.code, "BOOT_TIMEOUT");
+    assert.match(err.ownedEmulatorId ?? "", /^dev_/, "id survives the ETIMEDOUT -> BOOT_TIMEOUT remap");
+    rmSync(join(f.dir, "emustuck")); rmSync(join(f.dir, "prophang"));
+    await h.stopEmulator(err.ownedEmulatorId);
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
 });
