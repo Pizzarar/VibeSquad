@@ -102,7 +102,13 @@ export function recentReleaseLines(entries: unknown): FeedEntry[] {
 }
 
 const VERSION_TOKEN_RE = /\bv?(\d+\.\d+\.\d+(?:[-.\s]?(?:beta|alpha|rc)[-.\s]?\d*)?)\b/i;
-const PUBLISHED_HINT_RE = /\b(?:published|shipped|released|live)\b/i;
+const VERSION_SRC = VERSION_TOKEN_RE.source.slice(2, -2);
+const OUT_SRC = "(?:published|shipped|released|went out)";
+/** "0.4.0 stable published": the version is the subject. A version elsewhere in the sentence is only talked about. */
+const VERSION_OUT_RE = new RegExp(`(?:^|([\\w@.-]+)?([^\\w@.-]+))${VERSION_SRC}(?: (?:stable|beta|is|was|has been))* ${OUT_SRC}\\b`, "i");
+/** "Published VibeSquad v0.4.0": the words between are checked against the project's own names. */
+const OUT_VERSION_RE = new RegExp(`\\b(?:published|shipped|released) ((?:[\\w@.-]+ ){0,3}?)${VERSION_SRC}(?![\\w.-])`, "i");
+const RELEASE_WORDS = new Set(["release", "version", "the", "stable", "beta", "@rel"]);
 const NOT_OUT_YET_RE = /\b(?:not|never|isn't|wasn't|(?:to|will|can|must|should) be|before|until|once|when)\b[^.;]*\b(?:published|shipped|released|live)\b/i;
 
 /** "v0.4.1-beta.1" and "0.4.1 beta 1" are the same version; people read the second form. */
@@ -130,13 +136,23 @@ export function compareVersionsDesc(a: string, b: string): number {
   return 0;
 }
 
-/** Extract verbatim rows from real log entries that explicitly mention a published/shipped release. */
-export function parsePublishedReleases(lines: FeedEntry[]): PublishedReleaseRow[] {
+/** The version a log line says went out, or null. The log also names other projects' and tools' versions, and versions still being worked on. */
+function versionOut(text: string, projectNames: readonly string[]): string | null {
+  const own = (word: string) => RELEASE_WORDS.has(word.toLowerCase()) || projectNames.some((n) => n.toLowerCase() === word.toLowerCase());
+  const subject = text.match(VERSION_OUT_RE);
+  // "drat 0.1.0 published" is another project's; a comma, colon or dash before the version starts a new phrase.
+  if (subject && (!subject[1] || subject[2].trim() || own(subject[1]))) return subject[3];
+  const object = text.match(OUT_VERSION_RE);
+  return object && object[1].split(" ").filter(Boolean).every(own) ? object[2] : null;
+}
+
+/** One row per log entry that plainly says a version of this project went out. Everything else is ignored. */
+export function parsePublishedReleases(lines: unknown, projectNames: readonly string[] = []): PublishedReleaseRow[] {
   const out: PublishedReleaseRow[] = [];
-  for (const line of lines) {
-    if (!line?.text || !PUBLISHED_HINT_RE.test(line.text) || NOT_OUT_YET_RE.test(line.text)) continue;
-    const match = line.text.match(VERSION_TOKEN_RE);
-    const version = match ? displayVersion(match[1]) : null;
+  for (const line of (Array.isArray(lines) ? lines : []) as (FeedEntry | null)[]) {
+    if (typeof line?.text !== "string" || NOT_OUT_YET_RE.test(line.text)) continue;
+    const found = versionOut(line.text, projectNames);
+    const version = found ? displayVersion(found) : null;
     if (!version) continue;
     const details: string[] = [];
     if (/\bbeta\b/i.test(line.text) && !/\bbeta\b/i.test(version)) details.push("beta");
@@ -149,7 +165,7 @@ export function parsePublishedReleases(lines: FeedEntry[]): PublishedReleaseRow[
     out.push({
       version,
       detail: details.length ? details.join(", ") : null,
-      ts: line.ts,
+      ts: String(line.ts ?? ""),
       etLabel: formatReleaseEtTime(line.ts),
       rawText: line.text,
     });
@@ -217,20 +233,30 @@ function recordSection(md: string, title: RegExp): string {
 }
 const isPending = (text: string) => !text || /_?pending_?|\{\{/i.test(text);
 
-const SIG_FAIL_RE = /\b(?:fail(?:ed|s|ure)?|invalid|mismatch(?:ed)?|rejected|corrupt(?:ed)?|bad signature)\b|\bnot valid\b|\b(?:does|did)(?: not|n't) (?:verify|match)\b|"ok":\s*false/i;
-const SIG_UNSURE_RE = /\b(?:not?|never|cannot|without|unverified|unsigned|unknown|skipped|waived|todo|tbd|will|should|must|to be|awaiting|if|once|when|until|needs?|expected)\b|n't\b|\?/i;
-const SIG_PASS_RE = /^(?:pass(?:ed)?|ok|valid|verified)(?:$|\s*[:(-])|^verified (?:cryptographically|against|with)\b|\b(?:signatures?|minisign|minisig|sig)\b.*\b(?:pass(?:ed)?|ok|valid|verified|verifies)\b|"ok":\s*true/i;
+const SIG_FAIL_RE = /\b(?:fail(?:ed|s|ures?)?|false|errors?|aborted|invalid|malformed|mismatch(?:ed)?|rejected|corrupt(?:ed)?|bad signature)\b|\bnot valid\b|\b(?:does|did)(?: not|n't) (?:verify|match)\b/i;
+/** The only words a statement may hold and still be read as a pass or as plain description. Any other word makes the record unclear. */
+const SIG_WORD_RE = new RegExp(`^(?:${[
+  "pass(?:ed)?|ok|valid|verified|verifies|true",
+  "signatures?|sig|minisign|minisig|ed25519|base64|cryptographically|pubkey|public|key|updater|installer|windows(?:-x86_64)?|setup",
+  "file|result|check|audit|b\\d+|equals?|the|an?|is|and|against|with|by|in|from",
+  "s|urls|https|on|repo", // "signature(s) equal .sig; urls https on updater repo", from the audit
+  "[\\w./-]*\\.(?:exe|sig|m?js|json)", // file names
+  "[a-z0-9+/]{40,}={0,2}", // the signature itself, or a checksum
+].join("|")})$`, "i");
+const SIG_PASS_RE = /\b(?:pass(?:ed)?|ok|valid|verified|verifies)\b/i;
 
-/** Reads the signature result one statement at a time. Anything short of an unmixed, plainly stated pass is not a pass. */
+/** Reads the signature result one statement at a time. Only a plainly stated pass with nothing unclear next to it is a pass. */
 function signatureResult(text: string): ReleaseRecord["signed"] {
   if (isPending(text)) return null;
   let pass = false, fail = false, unsure = false;
   for (const raw of plainText(text.replace(/\r?\n/g, "; ")).split(/;|\.(?=\s|$)/)) {
     const line = raw.replace(/^[\s|*-]+|[\s|]+$/g, "").replace(/\b(?:no|0|zero|without) (?:failures?|errors?|mismatch(?:es)?)\b/gi, "");
-    // The Android app and Windows' own certificate are other signatures than the installer's.
-    if (!line || (/\b(?:apk|android|authenticode)\b/i.test(line) && !/\b(?:setup\.exe|installer|minisign)\b/i.test(line))) continue;
-    if (SIG_FAIL_RE.test(line)) fail = true;
-    else if (SIG_UNSURE_RE.test(line)) unsure = true;
+    // The Android app and Windows' own certificate are other signatures than the installer's: their pass proves nothing here.
+    const other = /\b(?:apk|android|authenticode)\b/i.test(line) && !/\b(?:setup\.exe|installer|minisign)\b/i.test(line);
+    if (SIG_FAIL_RE.test(line)) other ? (unsure = true) : (fail = true);
+    else if (other) continue;
+    // "Check the signature is valid" is a task, not a result.
+    else if (/^(?:check|audit) (?!passed\b)/i.test(line) || !line.split(/[\s|:,(){}"']+/).every((w) => /^-*$/.test(w) || SIG_WORD_RE.test(w))) unsure = true;
     else if (SIG_PASS_RE.test(line)) pass = true;
   }
   if (fail) return pass ? "unknown" : "failed";

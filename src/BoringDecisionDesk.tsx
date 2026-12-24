@@ -2761,7 +2761,7 @@ export function AskText({ text }: { text: string | null | undefined }) {
 const STOPPED_RECENT_MS = 24 * HOUR_MS;
 export const isRecentStop = (since: number, now: number) => !Number.isFinite(since) || since <= 0 || now - since < STOPPED_RECENT_MS;
 
-/** Why an agent stopped, in plain words. The provider's own text stays in the agent's chat. */
+/** Why an agent stopped, in plain words. The provider's own text is one press away on the agent's card. */
 export function plainStopReason(raw: string | null | undefined): string {
   const text = raw ?? "";
   if (/\b529\b|overloaded/i.test(text)) return "The AI service was too busy";
@@ -2804,14 +2804,16 @@ const FILE_PATH = /(?<![\w@./-])`?(?!(?:node|next|three|vue)\.js\b)(?:(?:~|\.{1,
 const FOLDER_PATH = /`?(?<![\w/])(?:(?:~|\.{1,2})?\/[\w.@-]+(?:\/[\w.@-]+)*|(?:src|test|docs|server|scripts|cli|runner|public|art|godot)(?:\/[\w.@-]+)+|(?:[\w.@-]+\/){2,}[\w.@-]*)\/?`?/gi;
 const RECORD_ID = /`?\b(?:(?:proposal|promise|wave|work|decision|message):[\w./-]+|wrk_\w+|(?:rn|prop|ny|idea)-[0-9a-f]*\d[0-9a-f]*|(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40})\b`?/gi;
 
+const withoutRefs = (raw: string) => raw.replace(FILE_PATH, "").replace(FOLDER_PATH, "").replace(RECORD_ID, "")
+  .replace(/\(\s*[,;:\s]*\)/g, "").replace(/\s+([,.;:)])/g, "$1").replace(/[,;:](?:\s*[,;:])+/g, ",").replace(/[,;:]+\s*\./g, ".")
+  .replace(/\s{2,}/g, " ").trim();
+const trimEnds = (text: string) => text.replace(/^[\s,.;:—–-]+|[\s,.;:—–-]+$/g, "").replace(/(?:\s+(?:in|at|see|per|from|to|of|on|for|with|and))+$/i, "");
+
 /** A work record's text without file paths and record ids: its first sentence, or "" when nothing readable is left. */
 function plainWorkText(raw: string | null | undefined): string {
-  let text = (raw ?? "").replace(/\*\*/g, "").trim().split(/\r?\n/)[0]
-    .replace(FILE_PATH, "").replace(FOLDER_PATH, "").replace(RECORD_ID, "")
-    .replace(/\(\s*[,;:\s]*\)/g, "").replace(/\s+([,.;:)])/g, "$1").replace(/[,;:](?:\s*[,;:])+/g, ",").replace(/[,;:]+\s*\./g, ".")
-    .replace(/\s{2,}/g, " ").trim();
-  text = (/^.{12,}?[.!?](?=\s+[A-Z])/.exec(text)?.[0] ?? text).replace(/^[\s,.;:\u2014\u2013-]+|[\s,.;:\u2014\u2013-]+$/g, "").replace(/(?:\s+(?:in|at|see|per|from|to|of|on|for|with|and))+$/i, "");
-  if (text.length > 110) text = `${text.slice(0, 109).replace(/\s+\S*$/, "")}\u2026`;
+  let text = withoutRefs((raw ?? "").replace(/\*\*/g, "").trim().split(/\r?\n/)[0]);
+  text = trimEnds(/^.{12,}?[.!?](?=\s+[A-Z])/.exec(text)?.[0] ?? text);
+  if (text.length > 110) text = `${text.slice(0, 109).replace(/\s+\S*$/, "")}…`;
   return /[a-z]{2}/i.test(text) ? text.charAt(0).toUpperCase() + text.slice(1) : "";
 }
 
@@ -2820,6 +2822,23 @@ function fileWords(raw: string): string {
   const name = raw.match(FILE_PATH)?.[0].replace(/[`]|[:#].*$/g, "").split("/").pop()?.replace(/\.\w+$/, "") ?? "";
   const words = name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_.-]+/g, " ").replace(/\b(?:plan|spec|\d+)\b/gi, "").replace(/\s+/g, " ").trim().toLowerCase();
   return words ? words.charAt(0).toUpperCase() + words.slice(1) : "";
+}
+
+/** The recorded words a blocked row's plain text leaves out, so shortening never loses why it is stuck. Bare ids and stock text are not words. */
+export function blockedWorkFullText(need: Pick<BuildNeed, "id" | "title" | "blockReason" | "blockDetail" | "reason">): string[] {
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const shown = plainBlockedWork(need);
+  const out: string[] = [];
+  // A title that only lost its file paths and ids still says everything; one that was cut short does not.
+  const title = need.title.replace(/\*\*/g, "").trim();
+  if (!same(trimEnds(withoutRefs(title)), plainWorkText(title))) out.push(title);
+  for (const raw of [need.blockDetail || need.blockReason, need.reason]) {
+    const text = (raw ?? "").replace(/\*\*/g, "").trim();
+    if (!text || same(text, title) || out.includes(text) || /owner action required/i.test(text)) continue;
+    if (!/[\s/]/.test(text.replace(RECORD_ID, "").trim())) continue;
+    if (!shown.why.toLowerCase().includes(trimEnds(text).toLowerCase())) out.push(text);
+  }
+  return out;
 }
 
 /** A blocked row in plain words: what is stuck, why when a reason was recorded, and what the owner could do. */
@@ -2835,6 +2854,16 @@ export function plainBlockedWork(need: Pick<BuildNeed, "id" | "title" | "blockRe
     title,
     why: `${reason ? `Stuck: ${reason.replace(/[.!?]$/, "")}.` : "Stuck, and no reason was recorded."} Open it to ask what it needs.`,
   };
+}
+
+function FullText({ label, lines, testId }: { label: string; lines: string[]; testId: string }) {
+  if (!lines.length) return null;
+  return (
+    <details className="bdd-full-text" data-testid={testId}>
+      <summary>{label}</summary>
+      {lines.map((line) => <p key={line}>{line}</p>)}
+    </details>
+  );
 }
 
 export function BoringDecisionDesk({
@@ -5311,6 +5340,7 @@ export function BoringDecisionDesk({
                   </div>
                   <div className={useMockLayout ? "boring-decision-ask bdd-mock-q-title" : "boring-decision-ask"}>{words.title}</div>
                   <div className={useMockLayout ? "boring-decision-decides bdd-mock-q-sub" : "boring-decision-decides"}>{words.why}</div>
+                  <FullText label="Show the full text" lines={blockedWorkFullText(need)} testId="decide-blocked-full" />
                 </div>
                 <div className={useMockLayout ? "boring-decision-offscreen-actions bdd-mock-work-actions" : "boring-decision-offscreen-actions"}>
                   <button type="button" className={useMockLayout ? "bdd-mock-q-perm-btn" : "boring-decision-choice"} onClick={() => onOpenLane?.(need.laneId, need.projectId)} aria-label={`Open ${words.title}`}>Open</button>
@@ -5806,7 +5836,9 @@ export function BoringDecisionDesk({
                     <span>{[selectedMockStopped.project, selectedMockStopped.lane, selectedMockStopped.age ? `stopped ${selectedMockStopped.age.replace(/\s+ago$/i, "")}` : ""].filter(Boolean).join(", ")}</span>
                   </div>
                   <h2 className="bdd-mock-focus-title">{plainWho(selectedMockStopped.who)}</h2>
-                  <p className="bdd-mock-decides">{`${plainStopReason(selectedMockStopped.item.reason)}. Its chat has the full message.`}</p>
+                  <p className="bdd-mock-decides">{`${plainStopReason(selectedMockStopped.item.reason)}.`}</p>
+                  <FullText key={selectedMockStopped.item.id} label="Show the full message" testId="decide-stopped-full"
+                    lines={[selectedMockStopped.item.reason?.trim() ?? ""].filter((text) => text && text !== "error")} />
                   <div className="mock-rule" aria-hidden="true" />
                   <div className="bdd-mock-lean-actions">
                     <button type="button" className="mock-b1" onClick={() => (onOpenNeedsRow ? openNeedsYouRow(selectedMockStopped, onOpenNeedsRow) : onOpenAgent?.(selectedMockStopped.view, selectedMockStopped.item.agent.id))}>

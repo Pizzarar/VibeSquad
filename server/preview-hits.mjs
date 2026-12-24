@@ -168,15 +168,27 @@ export function checkRepro(repro) {
 const storeFile = (project, home) => join(home ?? vibesquadHome(), "preview-hits", scratchNameOf(project, "project") + ".json");
 const emptyStore = (project) => ({ schemaVersion: 1, project, hits: [] });
 
+/** Reading never throws: an unreadable file or one of the wrong shape has no hits, and an entry that is not a hit is left out. */
 function read(project, home) {
-  try { return JSON.parse(readFileSync(storeFile(project, home), "utf8")); } catch { return emptyStore(project); }
+  try {
+    const store = JSON.parse(readFileSync(storeFile(project, home), "utf8"));
+    return { ...store, hits: store.hits.filter(isPlainObj) };
+  } catch { return emptyStore(project); }
 }
 
 async function change(project, home, fn) {
   const file = storeFile(project, home);
   mkdirSync(join(file, ".."), { recursive: true });
   let out;
-  await updateJsonFile(file, (s) => { out = fn(s); }, { fallback: emptyStore(project) });
+  await updateJsonFile(file, (s) => {
+    // Refuse rather than start over: the file may still hold saved hits that a person can recover.
+    if (!Array.isArray(s?.hits)) throw new HitError("BAD_STORE", "the saved hits file is damaged; nothing was changed");
+    // `fn` sees only real hits, as read() does; the other entries stay where they are and new hits go after them.
+    const stored = s.hits, hits = stored.filter(isPlainObj), known = hits.length;
+    s.hits = hits;
+    out = fn(s);
+    s.hits = [...stored, ...hits.slice(known)];
+  }, { fallback: emptyStore(project) });
   return out;
 }
 
@@ -215,7 +227,7 @@ const isAncestor = (repoRoot, a, b) => git(repoRoot, "merge-base", "--is-ancesto
 export function resolvedSince(project, ref, pinnedSha, { home, repoRoot, tip } = {}) {
   if (!repoRoot || !tip || !pinnedSha) return 0;
   return listHits(project, { ref, status: "resolved", home })
-    .filter((h) => h.resolvedSha && isAncestor(repoRoot, h.resolvedSha, tip) && !isAncestor(repoRoot, h.resolvedSha, pinnedSha)).length;
+    .filter((h) => typeof h.resolvedSha === "string" && h.resolvedSha && isAncestor(repoRoot, h.resolvedSha, tip) && !isAncestor(repoRoot, h.resolvedSha, pinnedSha)).length;
 }
 
 const insideReal = (root, p) => { try { const r = realpathSync(root), q = realpathSync(p); return q === r || q.startsWith(r + sep); } catch { return false; } };

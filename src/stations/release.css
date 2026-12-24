@@ -681,32 +681,8 @@ html[data-skin="final-mock"] .sr-mock-meta-ok {
 
 /* Already out */
 html[data-skin="final-mock"] .sr-mock-out-list,
-html[data-skin="final-mock"] .sr-mock-log-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-}
-
 html[data-skin="final-mock"] .sr-mock-out-row,
-html[data-skin="final-mock"] .sr-mock-log-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
 html[data-skin="final-mock"] .sr-mock-out-main,
-html[data-skin="final-mock"] .sr-mock-log-main {
-  display: flex;
-  align-items: baseline;
-  gap: 14px;
-  padding: 6px 0;
-  min-width: 0;
-}
-
 html[data-skin="final-mock"] .mock-px.sr-mock-out-ver {
   font-size: 20px;
   line-height: 1.45;
@@ -716,14 +692,6 @@ html[data-skin="final-mock"] .mock-px.sr-mock-out-ver {
 html[data-skin="final-mock"] .sr-mock-out-det {
   font-size: 13px;
   color: var(--sr-m-muted);
-}
-
-html[data-skin="final-mock"] .sr-mock-log-text {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 15px;
-  color: var(--sr-m-body);
-  overflow-wrap: anywhere;
 }
 
 html[data-skin="final-mock"] .sr-mock-out-btn {
@@ -742,12 +710,6 @@ html[data-skin="final-mock"] .sr-mock-out-expand {
   color: var(--sr-m-body);
   background: var(--sr-m-sub);
   overflow-wrap: anywhere;
-}
-
-html[data-skin="final-mock"] .sr-mock-window-note {
-  margin: 2px 0 0;
-  font-size: 12.5px;
-  color: var(--sr-m-muted);
 }
 
 /* What people will read */

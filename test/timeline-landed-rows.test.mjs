@@ -55,9 +55,14 @@ const staysOpen = (name, agents, units, state = "errored", over) => test(name, (
   assert.equal(t.finishedRows.some(r => r.key === KEY), false);
   if (state === "errored") assert.ok(t.rows[KEY].frozenMs > 0, "a real freeze keeps showing");
 });
-staysOpen("no landing recorded: still frozen", [crashed()], [unit({ landedAt: null, landedSha: null })]);
-staysOpen("no history at all: still frozen", [crashed()], [], "errored", { history: null });
-staysOpen("another unit's landing proves nothing", [crashed()], [unit({ unit: "pilot-dryrun-2" })]);
+// A crash with no landing keeps its row for OPEN_ROW_MS only, so these three crashed two days ago.
+const RECENT = NOW - 48 * HOUR_MS;
+const crashedAt = (at, over = {}) => crashed({ createdAt: iso(at - HOUR_MS), updatedAt: iso(at - 60_000), ...over });
+const unitAt = (at, over = {}) => unit({ writerStartAt: at - 2 * HOUR_MS, lastEventAt: at - 30_000, landedAt: at, ...over });
+const UNLANDED = { landedAt: null, landedSha: null };
+staysOpen("no landing recorded: still frozen", [crashedAt(RECENT)], [unitAt(RECENT, UNLANDED)]);
+staysOpen("no history at all: still frozen", [crashedAt(RECENT)], [], "errored", { history: null });
+staysOpen("another unit's landing proves nothing", [crashedAt(RECENT)], [unitAt(RECENT, { unit: "pilot-dryrun-2" })]);
 staysOpen("a landing at the same instant as the last activity is not later", [crashed({ updatedAt: iso(LANDED) })], [unit()]);
 staysOpen("the crash came after the merge: still frozen", [crashed({ updatedAt: iso(LANDED + HOUR_MS) })], [unit()]);
 staysOpen("work that resumed after the merge stays live", [crashed(), crashed({ id: "w2", status: "running", updatedAt: iso(NOW), labels: { role: "worker", profile: "Implement" } })], [unit()], "running");
@@ -181,6 +186,34 @@ test("a crashed reviewer of a landed promise does not keep it open", () => {
   assert.deepEqual(run([unit(), unit({ unit: "pilot-b", promiseId: "p-1", landedAt: null, landedSha: null })]), open, "another unit of the promise is open");
 });
 
+test("a crash with no landing leaves the page after three days, unless recorded work is still open", () => {
+  const edge = NOW - OPEN_ROW_MS;
+  const at = (ms, over) => crashed({ createdAt: iso(ms - HOUR_MS), updatedAt: iso(ms), ...over });
+  const cases = (ms, over) => [
+    build([at(ms, over)], [unitAt(ms, UNLANDED)]),
+    build([at(ms, over)], [], { history: null }),
+    build([at(ms, over)], [unitAt(ms, { unit: "pilot-dryrun-2" })]),
+  ].map(r => [rowsOf(r), doneOf(r).filter(k => k === KEY || k === "feat:pilot"), r.t.gaps.length]);
+  for (const [, done] of cases(edge)) assert.deepEqual(done, []);
+  assert.deepEqual(cases(edge).map(c => c[0]), Array(3).fill([`${KEY} errored`]));
+  assert.deepEqual(cases(edge - 1), Array(3).fill([[], [], 0]));
+  assert.deepEqual(cases(edge - 1, { labels: FEAT }), Array(3).fill([[], [], 0]), "a feature name alone is not recorded work");
+  const old = at(edge - 1), units = [unitAt(edge - 1, UNLANDED)];
+  const lead = crashed({ id: "lead", status: "running", updatedAt: iso(NOW), labels: { role: "lead" }, cwd: "/x" });
+  assert.deepEqual(rowsOf(build([old, lead], units)), [], "a working lead does not revive it");
+  assert.deepEqual(rowsOf(build([at(edge - 1, { cwd: "/x" })], [])), [], "a crash outside any worktree");
+  assert.deepEqual(rowsOf(build([old], units, { laneNext: laneUnit() })), ["unit:pilot-dryrun errored"], "a lane task keeps it");
+  const labels = { role: "worker", profile: "Review", "vs.promise-ref": "proposal:p-1" };
+  const open = promise({ state: "in-progress", landedSha: null, landedAt: null });
+  assert.deepEqual(rowsOf(build([at(edge - 1, { labels })], units, { promises: [open] })), ["promise:p-1 errored"], "an open promise keeps it");
+});
+
+test("finished work keeps its finished row while its lead is working", () => {
+  const lead = crashed({ id: "lead", status: "running", updatedAt: iso(NOW), labels: { role: "lead" }, cwd: "/x" });
+  const r = build([crashed(), lead], [unit()]);
+  assert.deepEqual([rowsOf(r), doneOf(r)], [[], [KEY]]);
+});
+
 // A unit that landed through a join branch has a landing time and no sha of its own.
 test("a feature whose units landed through a join is finished once, and a narrower promise does not replace it", () => {
   const join = { landedAt: LANDED + 1000, landedSha: null };
@@ -260,7 +293,7 @@ test("a stopped review copy with nothing to land does not hold its feature open"
   assert.deepEqual(doneOf(build([reviewer("error")], [landed, copy()])), ["feat:pilot"]);
   assert.deepEqual(doneOf(build([reviewer("running")], [landed, copy()])), []);
   assert.deepEqual(doneOf(build([], [landed, copy({ nothingToLand: undefined })])), [], "a copy we know nothing about still holds it");
-  assert.deepEqual(rowsOf(build([reviewer("error")], [copy()])), ["feat:pilot errored"], "nothing landed: nothing is finished");
+  assert.deepEqual(rowsOf(build([crashedAt(RECENT, { labels: FEAT, cwd: wt("copy") })], [copy()])), ["feat:pilot errored"], "nothing landed: nothing is finished");
 });
 
 test("the status reader passes on what is built and what has nothing to land", () => {

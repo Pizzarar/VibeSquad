@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, shadowSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerUsageText, providerBoxes, boxCreditLines, boxSubCapLines, boxPlanStatusLines, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, providersWithPricingGaps, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { USAGE_LIMITS_URL, type UsageLimits, takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, shadowSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerUsageText, providerBoxes, boxCreditLines, boxSubCapLines, boxPlanStatusLines, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, providersWithPricingGaps, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { useSkin } from "./useSkin";
 import { UsageMockEmpty, UsageMockView } from "./UsageMockView";
 import { AngelBezel } from "./AngelBezel";
@@ -9,6 +9,7 @@ import { CheapPoolSection } from "./CheapPoolSection";
 import type { PinHandler } from "./PinGrid";
 import type { Pin } from "./pins";
 import { refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
+import { refusalText } from "./ownerOnly.ts";
 import { fetchJsonTimeout } from "./fetchTimeout";
 import { isHubLaneId } from "./teams";
 import { agentDisplayName } from "./identity";
@@ -40,7 +41,7 @@ async function postUsageReview(body: { interval?: string; runNow?: boolean }): P
     body: JSON.stringify(body),
   });
   const j = (await res.json().catch(() => ({}))) as UsageReviewPostResponse;
-  if (!res.ok) throw new Error(j.error ?? `usage-review ${res.status}`);
+  if (!res.ok) throw new Error(refusalText(res.status, j, true));
   return j;
 }
 
@@ -405,6 +406,22 @@ export function useUsage(squad: string | null = null): { data: UsageData | null;
   return { data, error, refresh, applyUsageReview };
 }
 
+/** The limits alone, asked for while the full answer is not here yet (a cold server adds up every run first). */
+function useLimitsWhileWaiting(waiting: boolean): UsageLimits | null {
+  const [limits, setLimits] = useState<UsageLimits | null>(null);
+  useEffect(() => {
+    if (!waiting) return;
+    let alive = true;
+    const load = () => fetchJsonTimeout(USAGE_LIMITS_URL, USAGE_TIMEOUT_MS)
+      .then((j) => { if (alive && Array.isArray((j as UsageLimits | null)?.providers)) setLimits(j as UsageLimits); })
+      .catch(() => { /* the page says it is still reading, and why once the full answer fails */ });
+    void load();
+    const timer = window.setInterval(() => { if (document.visibilityState !== "hidden") void load(); }, POLL_MS);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [waiting]);
+  return waiting ? limits : null;
+}
+
 /** C2: the Perfection angel on top opens `perfection` (the standing Workflows/audit lane); null → she shows but is not clickable. */
 export type UsagePerfection = { pin: Pin | null; onOpen?: PinHandler };
 
@@ -458,6 +475,7 @@ export function UsageDashboard({ perfection, project }: {
     try { return localStorage.getItem(USAGE_SQUAD_KEY) || null; } catch { return null; }
   });
   const { data, error, refresh, applyUsageReview } = useUsage(squad);
+  const waitingLimits = useLimitsWhileWaiting(skinOn && !data);
   const pickSquad = (next: string | null) => {
     setSquad(next);
     try { if (next) localStorage.setItem(USAGE_SQUAD_KEY, next); else localStorage.removeItem(USAGE_SQUAD_KEY); } catch { /* storage unavailable */ }
@@ -471,7 +489,7 @@ export function UsageDashboard({ perfection, project }: {
   const [now, setNow] = useState(() => Date.now());
   const [reviewBusy, setReviewBusy] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
-  useEffect(() => { setNow(Date.now()); }, [data]);
+  useEffect(() => { setNow(Date.now()); }, [data, waitingLimits]);
   // While a review is running, force-poll so the last/history/status update as soon as it finishes.
   useEffect(() => {
     if (!data?.usageReview?.inFlight) return;
@@ -513,6 +531,10 @@ export function UsageDashboard({ perfection, project }: {
 
   // usa-83: nearest to cap first (no provider is named here); pool rows follow the provider rows.
   const providerRows = useMemo(() => sortProviders(data?.providers), [data]);
+  const waitingBoxes = useMemo(
+    () => (waitingLimits ? providerBoxes(sortProviders(waitingLimits.providers), now, waitingLimits.creditThresholdUsd) : null),
+    [waitingLimits, now],
+  );
   const rows = useMemo(() => (data ? sortRows(buildRows(data), sort.key, sort.dir) : []), [data, sort]);
   const [kindFilter, setKindFilter] = useState<ProfileKindFilter>(() => {
     try { return parseProfileKind(localStorage.getItem(PROFILE_KIND_KEY)); } catch { return "all"; }
@@ -632,7 +654,7 @@ export function UsageDashboard({ perfection, project }: {
   const running = Boolean(review?.inFlight) || reviewBusy;
   const reviewStatus = usageReviewStatus(review, now);
 
-  if (!data && skinOn) return <UsageMockEmpty error={error} onRetry={() => refresh(true)} />;
+  if (!data && skinOn) return <UsageMockEmpty error={error} boxes={waitingBoxes} now={now} onRetry={() => refresh(true)} />;
   if (!data) {
     return (
       <div className="squads-dashboard" data-testid="squads-dashboard">

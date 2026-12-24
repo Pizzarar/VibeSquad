@@ -152,11 +152,11 @@ const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 const SHOTS = process.env.UPDATE_SHOTS === "1" ? path.join(REPO_ROOT, "docs", "shots", "desk-oc-f6") : null;
 
-async function openFiles(openPage, baseUrl, { fold, theme = "dark", width = 1440, height = 900 }) {
+async function openFiles(openPage, baseUrl, { fold, theme = "dark", width = 1440, height = 900, skin = "off" }) {
   const { page } = await openPage({
     url: baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs",
     contextOptions: { viewport: { width, height }, colorScheme: theme },
-    initScript: `for (const [k, v] of Object.entries(${JSON.stringify({ "vs.skin": "off", "vs.vibePicked": "1", "vs.shell": "v2", "vs.context-panel.tab": "Files", ...(fold ? {} : { "vs.onechat.fold.f6": "0" }) })})) localStorage.setItem(k, v)`,
+    initScript: `for (const [k, v] of Object.entries(${JSON.stringify({ "vs.skin": skin, "vs.vibePicked": "1", "vs.shell": "v2", "vs.context-panel.tab": "Files", ...(fold ? {} : { "vs.onechat.fold.f6": "0" }) })})) localStorage.setItem(k, v)`,
     routeHandlers: [["**/__vibesquad/health", (route) => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
   });
   await page.getByTestId("boring-context-panel").waitFor({ timeout: 20_000 });
@@ -251,6 +251,30 @@ for (const [width, height] of [[1920, 1080]]) {
     });
   });
 }
+
+test("narrow new look: Ctrl+K brings the chat in front of the page, also the second time on the same lines", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const page = await openFiles(openPage, baseUrl, { fold: true, skin: "final-mock", width: 1000 });
+    const flip = page.getByTestId("shell-v2-chat-switch");
+    const box = page.locator("#shell-v2-overlord-chat .composer textarea");
+    const slotSelected = () => page.waitForFunction((slot) => {
+      const el = document.activeElement;
+      return el instanceof HTMLTextAreaElement && !!el.closest("#shell-v2-overlord-chat") && el.value.slice(el.selectionStart, el.selectionEnd) === slot;
+    }, L.EDIT_SLOT, { timeout: 10_000 });
+    await openDemoFile(page);
+    await ctrlK(page);
+    await slotSelected();
+    assert.equal(await flip.innerText(), "Back to page");
+    const draft = await box.inputValue();
+    await flip.click();
+    assert.equal(await box.isVisible(), false);
+    await page.getByTestId("files-editor-textarea").evaluate((el) => { el.focus(); el.setSelectionRange(0, 3); });
+    await page.keyboard.press("Control+k");
+    await slotSelected();
+    assert.equal(await flip.innerText(), "Back to page");
+    assert.equal(await box.inputValue(), draft, "no second copy");
+  });
+});
 
 test("flag ON at 320px: no Files panel or One Chat shell, so Ctrl+K never reaches the fold (phone keeps the old path)", { skip }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {

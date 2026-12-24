@@ -91,7 +91,12 @@ const staysFrozen = (name, events, updatedAt = LATER, git) => test(name, async t
 });
 staysFrozen("real work after the merge, then a label: still frozen", [parked(WORK), parked(AT + 60_000), label(LATER)]);
 staysFrozen("activity newer than the scan saw: still frozen", [parked(WORK), label(LATER)], LATER + 1);
-staysFrozen("a label but no merge: still frozen", [parked(WORK), label(LATER)], LATER, async () => "");
+// With no merge the row stays for three days after its last event, so this one worked two days ago.
+staysFrozen("a label but no merge: still frozen", [parked(NOW - 2 * DAY), label(NOW - DAY)], NOW - DAY, async () => "");
+test("a label but no merge, all of it over three days ago: off the page", async t => {
+  const r = await rowState(setup(t, [parked(WORK), label(LATER)]), LATER, async () => "");
+  assert.deepEqual([r.state, r.landed], [null, 0]);
+});
 staysFrozen("a label that says work moved on: still frozen", [parked(WORK), label(LATER, { respawnedAs: "rn-next" })]);
 staysFrozen("a label patch mixed with another setting: still frozen", [parked(WORK), { ts: LATER, type: "meta", patch: { model: "m", labels: { "vs.parent": "rn-new" } } }]);
 staysFrozen("a broken line before the label hides what happened: still frozen", [parked(WORK), '{"ts":17971', label(LATER)]);

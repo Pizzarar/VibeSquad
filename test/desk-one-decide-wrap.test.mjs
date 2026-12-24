@@ -23,6 +23,8 @@ const BLOCKED_TITLE_300 = `${"B".repeat(295)}-ENDX`;
 assert.equal(BLOCKED_TITLE_300.length, 300, "BLOCKED_TITLE_300 must be exactly 300 characters");
 assert.ok(!/\s/.test(BLOCKED_TITLE_300), "BLOCKED_TITLE_300 must contain no whitespace");
 
+const FULL = ".bdd-full-text > p";
+
 const REGISTRY = {
   folders: [],
   teams: [
@@ -207,7 +209,8 @@ for (const [width, height] of [[1440, 900], [390, 844]]) {
         await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20_000 });
       }
       await page.getByTestId("decide-stopped-agents").waitFor({ timeout: 10_000 });
-      await page.getByTestId("decide-stopped-agents").locator("summary").click();
+      const stoppedFold = page.getByTestId("decide-stopped-agents");
+      if (!(await stoppedFold.evaluate((el) => el.open))) await stoppedFold.locator("summary").click();
       await page.getByTestId("decide-waiting-in-chat").waitFor({ timeout: 10_000 });
       await page.getByTestId("decide-held-work").waitFor({ timeout: 10_000 });
       await page.getByTestId("decide-blocked-work").waitFor({ timeout: 10_000 });
@@ -222,15 +225,30 @@ for (const [width, height] of [[1440, 900], [390, 844]]) {
         }
       };
 
-      await tryCheck(page.locator('.boring-decision-stopped-link[data-ask-id="attention:stop-600"]'), ".boring-decision-stopped-reason", REASON_600, "stopped-600", { isOffscreen: false });
-      await tryCheck(page.locator('.boring-decision-stopped-link[data-ask-id="attention:stop-path"]'), ".boring-decision-stopped-reason", LONG_PATH, "stopped-path", { isOffscreen: false });
+      // Stopped rows carry a plain summary; pressing one opens its card, where the provider's full message is one press away.
+      for (const [id, full] of [["stop-600", REASON_600], ["stop-path", LONG_PATH]]) {
+        const link = page.locator(`.boring-decision-stopped-link[data-ask-id="attention:${id}"]`);
+        await tryCheck(link, ".boring-decision-stopped-reason", "It stopped with an error", `${id} summary`, { isOffscreen: false });
+        await link.click();
+        const card = page.getByTestId(`decide-mock-stopped-focus-${id}`);
+        await card.getByText("Show the full message").click();
+        await card.locator(FULL).waitFor({ timeout: 10_000 });
+        await tryCheck(card, FULL, full, `${id} full message`, { isOffscreen: false });
+      }
       await tryCheck(page.getByTestId("decide-waiting-in-chat-wait-600"), ".boring-decision-decides", REASON_600, "waiting-600", { isOffscreen: true });
       await tryCheck(page.getByTestId("decide-waiting-in-chat-wait-path"), ".boring-decision-decides", LONG_PATH, "waiting-path", { isOffscreen: true });
       await tryCheck(page.getByTestId("decide-held-held:held-600"), ".boring-decision-decides", REASON_600, "held-600", { isOffscreen: true });
       await tryCheck(page.getByTestId("decide-held-held:held-path"), ".boring-decision-decides", LONG_PATH, "held-path", { isOffscreen: true });
-      await tryCheck(page.getByTestId("decide-blocked-blocked:blk-600"), ".boring-decision-decides", REASON_600, "blocked-600", { isOffscreen: true });
-      await tryCheck(page.getByTestId("decide-blocked-blocked:blk-path"), ".boring-decision-decides", LONG_PATH, "blocked-path", { isOffscreen: true });
-      await tryCheck(page.getByTestId("decide-blocked-blocked:blk-title-300"), ".boring-decision-ask", BLOCKED_TITLE_300, "blocked-title-300", { isOffscreen: true });
+      // Blocked rows are shortened too: everything left out must open in the row itself.
+      for (const [id, full] of [["blk-600", REASON_600], ["blk-path", LONG_PATH], ["blk-title-300", BLOCKED_TITLE_300]]) {
+        const row = page.getByTestId(`decide-blocked-blocked:${id}`);
+        await tryCheck(row, ".boring-decision-ask", id === "blk-title-300" ? "BBBB" : "Blocked", `${id} title`, { isOffscreen: true });
+        await tryCheck(row, ".boring-decision-decides", "Stuck", `${id} summary`, { isOffscreen: true });
+        await row.getByText("Show the full text").click();
+        await row.locator(FULL).waitFor({ timeout: 10_000 });
+        await tryCheck(row, FULL, full, `${id} full text`, { isOffscreen: true });
+      }
+      if (process.env.WRAP_SHOTS_DIR) await page.screenshot({ path: `${process.env.WRAP_SHOTS_DIR}/decide-full-${vp}.png` });
 
       assert.equal(errors.length, 0, `Wrapping failures:\n- ${errors.join("\n- ")}`);
     });

@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { armedWatchOwners, createIdleLaneKick, laneHasOpenNeedsYou, unitsHeldByQuestion } from "../server/idle-lane-kick.mjs";
 import { laneArtifactDir } from "../server/lane-spec.mjs";
-import { parseSchedulerStatus, workStoppedText } from "../src/shellV2Logic.ts";
+import { parseSchedulerStatus, workStoppedNotes, workStoppedText } from "../src/shellV2Logic.ts";
 import { schedulerStatus } from "../server/studio-scheduler.mjs";
 import { clearWorkStopped, workStoppedOf } from "../server/work-stopped.mjs";
 
@@ -82,6 +82,18 @@ test("Home words the note in one plain line", () => {
   assert.match(workStoppedText(note, START + 48 * 60 * MIN), /^Work stopped at \w{3},? /);
   assert.equal(workStoppedText(undefined, START), null);
   assert.equal("workStopped" in parseSchedulerStatus({ work: [], workStopped: { left: "x" } }), false);
+});
+
+test("Home names the project in each note when more than one shows", () => {
+  const at = (left) => ({ since: new Date(START).toISOString(), left });
+  const a = { id: "a", name: "Alpha", note: at(["Usage page"]) }, b = { id: "b", name: "Beta", note: at(["Walk", "Art"]) }, idle = { id: "c", name: "Gamma" };
+  const texts = (...list) => workStoppedNotes(list, START).map((n) => n.text);
+  assert.match(texts(a, idle)[0], /^Work stopped at [^:]+:46\s[AP]M: Usage page$/);
+  const two = texts(a, idle, b);
+  assert.equal(two.length, 2);
+  assert.match(two[0], /^Work stopped in Alpha at [^:]+:46\s[AP]M: Usage page$/);
+  assert.match(two[1], /^Work stopped in Beta at [^:]+:46\s[AP]M: Walk \(\+1 more\)$/);
+  assert.deepEqual(texts(idle), []);
 });
 
 test("units finished since the cached read are not nudged", async () => {
@@ -366,4 +378,93 @@ test("the clock stepping back neither stops the nudges nor turns real work into 
   const from = w.now();
   await w.run(11);
   assert.deepEqual(w.ats(), [10, (from - START) / MIN + 10]);
+});
+
+const bugLane = (over = {}) => setup({ lane: "bug", agents: [ag("L", "lead", "bug"), ag("OV", "lead", "vs", { status: "running" })], ...over });
+
+test("units added after a card kick are nudged on the normal gaps; the card is kicked once", async () => {
+  const card = { text: "idea-7 a card" };
+  let work = [card];
+  const s = bugLane({ deps: { openWork: async () => work } });
+  await s.run(12);
+  assert.deepEqual(s.ats(), [10]);
+  assert.match(s.sent[0].text, /idea-7/);
+  work = [{ text: "pages: goal pages", unit: unit("pages") }, card];
+  await s.run(60); // the units are read at 16, but the lead was just kicked at 10
+  assert.deepEqual(s.sent.map((x) => [x.id, x.at]), [["L", 10], ["L", 20], ["L", 40], ["OV", 50]]);
+  assert.match(s.sent[1].text, /open recorded work: pages/);
+  work = [card];
+  await s.run(60);
+  assert.equal(s.sent.filter((x) => /idea-7/.test(x.text)).length, 1);
+});
+
+const noLead = () => setup({ lane: "bug", agents: [ag("B", "brainstorm", "bug"), ag("OV", "lead", "vs", { status: "running" })] });
+const savedTold = (s) => JSON.parse(fs.readFileSync(path.join(s.home, "runner", "idle-nudges.json"), "utf8")).noLeadTold;
+
+test("a lane that got a lead and lost it again is reported again, after a full interval", async () => {
+  const s = noLead();
+  await s.run(20);
+  assert.deepEqual(s.ats(), [10]);
+  s.agents.push(ag("L", "lead", "bug", { status: "running" }));
+  await s.run(20); // to 40
+  assert.deepEqual(savedTold(s), {});
+  const lead = s.agents.pop();
+  await s.run(5); // a short gap: nothing
+  s.agents.push(lead);
+  await s.run(5);
+  assert.deepEqual(s.ats(), [10]);
+  s.agents.pop(); // gone for good at 50
+  await s.run(100);
+  assert.deepEqual(s.ats(), [10, 60]);
+});
+
+test("the no-lead report is forgotten when the units finish, also with nobody left in the lane", async () => {
+  for (const empty of [false, true]) {
+    const s = noLead();
+    await s.run(15);
+    assert.deepEqual(Object.keys(savedTold(s)), ["vs/bug"]);
+    if (empty) s.agents.shift();
+    await s.run(20);
+    assert.deepEqual(Object.keys(savedTold(s)), ["vs/bug"], "still open: kept, so it is not repeated");
+    s.write([unit("pages", "done"), unit("walk", "done")]);
+    await s.run(10);
+    assert.deepEqual(savedTold(s), {});
+    assert.deepEqual(s.ats(), [10]);
+  }
+});
+
+test("a removed lane leaves the saved state; an unreadable registry drops nothing", async () => {
+  const s = noLead();
+  await s.run(15);
+  s.agents.shift();
+  const all = s.cfg.teams;
+  s.cfg.teams = [];
+  await s.run(1);
+  assert.deepEqual(Object.keys(savedTold(s)), ["vs/bug"]);
+  s.cfg.teams = [{ ...all[0], lanes: [all[0].lanes[0], { id: "bug", state: "removed" }] }];
+  await s.run(1);
+  assert.deepEqual(savedTold(s), {});
+});
+
+test("units closed since the cached read: no Work stopped note and no escalation", async () => {
+  for (const lane of ["vs", "bug"]) {
+    const s = lane === "bug" ? bugLane() : setup();
+    await s.run(38); // nudges at 10 and 30, last cached read at 36
+    s.write([unit("pages", "done"), unit("walk", "done")]);
+    for (let i = 0; i < 10; i++) { await s.run(1); assert.equal(workStoppedOf("vs"), null); }
+    assert.deepEqual(s.ats(), [10, 30]);
+    assert.deepEqual(s.results.filter((r) => r.action !== "kick"), []);
+  }
+});
+
+test("units held by an owner question are not called stopped, and the gaps stay as they were", async () => {
+  const s = setup();
+  await s.run(35);
+  s.logEntry({ type: "needs-you", text: "OK to ship pages and walk?" });
+  await s.run(10); // to 45
+  assert.equal(workStoppedOf("vs"), null);
+  s.logEntry({ type: "you", text: "yes" });
+  await s.run(30);
+  assert.deepEqual(s.ats(), [10, 30, 70]);
+  assert.ok(workStoppedOf("vs"));
 });

@@ -33,6 +33,8 @@ export type BuildNeed = {
   reason: string;
   /** Blocked work only: the recorded reason in plain words, absent when none was recorded. */
   blockReason?: string;
+  /** Blocked work only: the reason as recorded, when the plain wording leaves part of it out. */
+  blockDetail?: string;
   workId?: string;
   since?: number;
   agentIds?: string[];
@@ -142,6 +144,8 @@ export function blockedWorkNeeds(
   for (const item of status?.work ?? []) {
     if (item.project.toLowerCase() !== project || !visible(item.lane) || item.state !== "blocked") continue;
     const node = makeNode(item, laneName(item.lane));
+    const recorded = text(item.blockReason);
+    const plain = recorded && plainOwnerReason(recorded);
     out.push({
       id: `blocked:${item.workId}`,
       projectId: view?.team.id ?? projectId,
@@ -150,7 +154,8 @@ export function blockedWorkNeeds(
       laneName: node.laneName,
       title: node.title,
       reason: text(item.promiseRef) || "Promise blocked — owner action required",
-      ...(text(item.blockReason) ? { blockReason: plainOwnerReason(item.blockReason) } : {}),
+      ...(plain ? { blockReason: plain } : {}),
+      ...(plain && plain !== recorded && /\s/.test(recorded) ? { blockDetail: recorded } : {}),
     });
   }
   return out;

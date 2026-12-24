@@ -1,3 +1,4 @@
+import { OWNER_ONLY_READ, readFailure, refusalText } from "./ownerOnly.ts";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { buildFeatureTimeline, featureName } from "./featureTimelineLogic";
 import { prefillOverlordChat } from "./prefillOverlordChat";
@@ -21,7 +22,7 @@ import {
   type UsageTab,
 } from "./usageHelpers";
 import {
-  buildLimitEntries, clockEt, finishedFeatureCosts, monthDayEt, shiftWorkDraft, summarizeLimits, whenEt, type CostItem,
+  buildLimitEntries, clockEt, finishedFeatureCosts, monthDayEt, shiftWorkDraft, summarizeLimits, whenEt, type CostItem, type LimitEntry,
 } from "./usageLimitsLogic";
 import "./usageMock.css";
 
@@ -227,10 +228,7 @@ function otherLimitsText(limit: CapLimit): string {
 const limitKey = (limit: CapLimit) => JSON.stringify(Object.entries(limit).sort(([a], [b]) => a.localeCompare(b)));
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/\.+$/, "");
 
-async function errorText(res: Response): Promise<string> {
-  const body = await res.json().catch(() => null) as { error?: unknown } | null;
-  return typeof body?.error === "string" && body.error ? body.error : `the server answered ${res.status}`;
-}
+const errorText = async (res: Response, write = false): Promise<string> => refusalText(res.status, await res.json().catch(() => null), write);
 
 /** The project's whole limit as saved right now. Throws rather than guess: a wrong read would drop the other limits on save. */
 async function readProjectCap(projectId: string): Promise<CapReading> {
@@ -280,7 +278,7 @@ function CapPanel({ projectId, projectName, onClose }: { projectId: string; proj
       const next = await readProjectCap(projectId);
       if (alive.current) setReading(next);
     } catch (e) {
-      if (alive.current) setError(`Could not read the current cap: ${messageOf(e)}.`);
+      if (alive.current) setError(readFailure("Could not read the current cap", messageOf(e)));
     }
   };
   useEffect(() => {
@@ -340,7 +338,7 @@ function CapPanel({ projectId, projectName, onClose }: { projectId: string; proj
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ project: projectId, spendingLimit: Object.keys(next).length ? next : null, idempotencyKey: key }),
         });
-        if (!res.ok) failure = await errorText(res);
+        if (!res.ok) failure = await errorText(res, true);
       } catch (e) {
         failure = messageOf(e);
       }
@@ -520,17 +518,98 @@ function closeAndRefocus(setOpen: (open: boolean) => void, button: RefObject<HTM
   button.current?.focus();
 }
 
-/** Before the first reading arrives, or when it never did. */
-export function UsageMockEmpty({ error, onRetry }: { error: string | null; onRetry: () => void }) {
-  useStationFrameTitle(useStationMockFrame() ? "Usage: what's left" : null);
+function LimitsSection({ limits, now }: { limits: LimitEntry[]; now: number }) {
   return (
-    <div className="usage-mock" data-testid="squads-dashboard" data-view="usage-mock-empty" aria-busy={!error}>
-      <div className="usage-mock-banner is-none">
-        <div className="usage-mock-banner-copy" role={error ? "alert" : "status"}>
-          <span className="mock-px usage-mock-banner-title">{error ? "Usage could not be read" : "Reading usage…"}</span>
-          <span className="usage-mock-banner-detail">{error ? `${error.replace(/\.+$/, "")}.` : "Adding up every run. This can take a few seconds."}</span>
-        </div>
-        {error ? <button type="button" className="mock-b1" data-testid="usage-mock-retry" onClick={onRetry}>Try again</button> : null}
+    <section data-testid="usage-mock-limits">
+      <div className="usage-mock-sec-head">
+        <h2 className="mock-px usage-mock-sec-title">Limits</h2>
+        <span className="mock-rule" aria-hidden="true" />
+      </div>
+
+      {limits.length === 0 ? (
+        <div className="usage-mock-empty" data-testid="usage-mock-limits-empty">No limit data</div>
+      ) : (
+        <ul className="usage-mock-limit-list">
+          {limits.map((entry) => (
+            <li
+              key={entry.key}
+              className={`usage-mock-limit-row is-${entry.tone}`}
+              data-testid="usage-mock-limit-row"
+              data-provider={entry.providerId}
+              data-has-data={entry.hasFreshData ? "true" : "false"}
+            >
+              <div className="usage-mock-limit-head">
+                <div className="usage-mock-limit-name">
+                  <strong>{entry.providerLabel}</strong>
+                  {entry.windowLabel && <span className="usage-mock-limit-win">{entry.windowLabel}</span>}
+                </div>
+                {entry.hasFreshData ? (
+                  <span className={`mock-px usage-mock-limit-pct is-${entry.tone}`}>{entry.leftText}</span>
+                ) : (
+                  <span className="usage-mock-limit-nodata" data-testid="usage-mock-nodata">No limit data</span>
+                )}
+              </div>
+              {entry.credit ? (
+                <div className="usage-mock-limit-sub">{entry.resetText}</div>
+              ) : entry.hasFreshData ? (
+                <>
+                  <SegmentedBar
+                    usedPct={100 - entry.leftPct}
+                    tone={entry.tone === "none" ? "ok" : entry.tone}
+                    label={`${entry.providerLabel} ${entry.windowLabel}`}
+                    valueText={`${usedText(entry.leftPct)}, ${entry.leftText}`}
+                  />
+                  <div className="usage-mock-limit-sub">
+                    {usedText(entry.leftPct)} · {entry.resetText}
+                    {entry.runsOutAtMs !== null ? <strong> · Runs out {whenEt(entry.runsOutAtMs, now)} at this pace</strong> : null}
+                  </div>
+                  {entry.blockedNote ? <div className="usage-mock-limit-sub">{entry.blockedNote}</div> : null}
+                </>
+              ) : (
+                <div className="usage-mock-limit-sub">{entry.note}</div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/** Before the first full reading arrives, or when it never did. The limits come from a quick answer of their own, so they show
+ * while the costs are still being added up. */
+export function UsageMockEmpty({ error, boxes, now, onRetry }: { error: string | null; boxes: ProviderBox[] | null; now: number; onRetry: () => void }) {
+  useStationFrameTitle(useStationMockFrame() ? "Usage: what's left" : null);
+  const limits = useMemo(() => (boxes ? buildLimitEntries(boxes, now) : []), [boxes, now]);
+  // Giving up waiting is not a failed reading: the server is still adding up, and the next try joins the same count.
+  const slow = error !== null && /^timed out/.test(error);
+  const why = error?.replace(/\.+$/, "");
+  const banner = (title: string, detail: string, failed: boolean) => (
+    <div className="usage-mock-banner is-none">
+      <div className="usage-mock-banner-copy" role={failed ? "alert" : "status"} data-testid="usage-mock-costs-status">
+        <span className="mock-px usage-mock-banner-title">{title}</span>
+        <span className="usage-mock-banner-detail">{detail}</span>
+      </div>
+      {error ? <button type="button" className="mock-b1" data-testid="usage-mock-retry" onClick={onRetry}>Try again</button> : null}
+    </div>
+  );
+  if (!limits.length) {
+    return (
+      <div className="usage-mock" data-testid="squads-dashboard" data-view="usage-mock-empty" aria-busy={!error}>
+        {error ? banner("Usage could not be read", `${why}.`, true) : banner("Reading usage…", "Adding up every run. This can take a minute after a restart.", false)}
+      </div>
+    );
+  }
+  const failed = error !== null && !slow;
+  return (
+    <div className="usage-mock" data-testid="squads-dashboard" data-view="usage-mock-limits-only" aria-busy={!failed}>
+      {failed
+        ? banner("Costs could not be read", `${why}. Your limits are below.`, true)
+        : banner("Still adding up the costs…", slow
+          ? "This is taking longer than usual. Your limits are below."
+          : "Your limits are below. Costs can take a minute after a restart.", false)}
+      <div className="usage-mock-grid">
+        <LimitsSection limits={limits} now={now} />
       </div>
     </div>
   );
@@ -639,7 +718,7 @@ export function UsageMockView({
 
   const toolbarNote = refreshError
     ? "Could not refresh, showing the last reading"
-    : noDataCount > 0 ? `${noDataCount} without limit data` : `As of ${clockEt(now)}`;
+    : noDataCount > 0 ? `${noDataCount} ${noDataCount === 1 ? "lacks" : "lack"} limit data` : `As of ${clockEt(now)}`;
 
   const useFinished = finished !== null && (period === "week" || featureCosts.rows.length === 0);
   const known = (data.squads ?? []).map((id) => ({ id, view: views.find((v) => v.team.id.toLowerCase() === id.toLowerCase()) }));
@@ -788,59 +867,7 @@ export function UsageMockView({
           </div>
 
           <div className="usage-mock-grid">
-            <section data-testid="usage-mock-limits">
-              <div className="usage-mock-sec-head">
-                <h2 className="mock-px usage-mock-sec-title">Limits</h2>
-                <span className="mock-rule" aria-hidden="true" />
-              </div>
-
-              {limits.length === 0 ? (
-                <div className="usage-mock-empty" data-testid="usage-mock-limits-empty">No limit data</div>
-              ) : (
-                <ul className="usage-mock-limit-list">
-                  {limits.map((entry) => (
-                    <li
-                      key={entry.key}
-                      className={`usage-mock-limit-row is-${entry.tone}`}
-                      data-testid="usage-mock-limit-row"
-                      data-provider={entry.providerId}
-                      data-has-data={entry.hasFreshData ? "true" : "false"}
-                    >
-                      <div className="usage-mock-limit-head">
-                        <div className="usage-mock-limit-name">
-                          <strong>{entry.providerLabel}</strong>
-                          {entry.windowLabel && <span className="usage-mock-limit-win">{entry.windowLabel}</span>}
-                        </div>
-                        {entry.hasFreshData ? (
-                          <span className={`mock-px usage-mock-limit-pct is-${entry.tone}`}>{entry.leftText}</span>
-                        ) : (
-                          <span className="usage-mock-limit-nodata" data-testid="usage-mock-nodata">No limit data</span>
-                        )}
-                      </div>
-                      {entry.credit ? (
-                        <div className="usage-mock-limit-sub">{entry.resetText}</div>
-                      ) : entry.hasFreshData ? (
-                        <>
-                          <SegmentedBar
-                            usedPct={100 - entry.leftPct}
-                            tone={entry.tone === "none" ? "ok" : entry.tone}
-                            label={`${entry.providerLabel} ${entry.windowLabel}`}
-                            valueText={`${usedText(entry.leftPct)}, ${entry.leftText}`}
-                          />
-                          <div className="usage-mock-limit-sub">
-                            {usedText(entry.leftPct)} · {entry.resetText}
-                            {entry.runsOutAtMs !== null ? <strong> · Runs out {whenEt(entry.runsOutAtMs, now)} at this pace</strong> : null}
-                          </div>
-                          {entry.blockedNote ? <div className="usage-mock-limit-sub">{entry.blockedNote}</div> : null}
-                        </>
-                      ) : (
-                        <div className="usage-mock-limit-sub">{entry.note}</div>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
+            <LimitsSection limits={limits} now={now} />
 
             <div className="usage-mock-right">
               <CostBarsSection
@@ -851,9 +878,9 @@ export function UsageMockView({
                 totalUsd={useFinished ? finished.totalUsd : featureCosts.totalUsd}
                 rows={useFinished ? finished.rows : featureCosts.rows}
                 emptyText={useFinished ? "Only behind-the-scenes work was finished in this time."
-                    : statusError && !status ? `Could not read feature costs: ${statusError}.`
+                    : statusError && !status ? readFailure("Could not read feature costs", statusError)
                     : !status ? "Reading feature costs…" : `No feature spend recorded yet for ${projectDisplayName}.`}
-                onRetry={!useFinished && statusError && !status ? retryStatus : undefined}
+                onRetry={!useFinished && statusError && statusError !== OWNER_ONLY_READ && !status ? retryStatus : undefined}
                 testId="usage-mock-feature-costs"
               />
               {period === "week" && weekCosts ? (
@@ -874,7 +901,7 @@ export function UsageMockView({
                   note="All time"
                   totalUsd={projectCosts.totalUsd}
                   rows={projectCosts.rows}
-                  emptyText={status ? "No project spend recorded yet." : statusError ? `Could not read project costs: ${statusError}.` : "Reading project costs…"}
+                  emptyText={status ? "No project spend recorded yet." : statusError ? readFailure("Could not read project costs", statusError) : "Reading project costs…"}
                   testId="usage-mock-project-costs"
                 />
               )}

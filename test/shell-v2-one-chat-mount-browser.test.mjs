@@ -217,3 +217,38 @@ test("narrow window: a page that hands text to the chat brings the chat to the f
     assert.equal(await page.getByTestId("shell-v2-chat-switch").innerText(), "Back to page");
   });
 });
+
+test("narrow window: Ask Overlord on the Timeline, with no text to hand over, brings the chat to the front", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page } = await open(openPage, baseUrl, { width: 1000, height: 800 }, { narrow: true });
+    const box = page.locator("#shell-v2-overlord-chat textarea");
+    assert.equal(await box.isVisible(), false);
+    await page.getByTestId("fg-ask-overlord").click();
+    await page.waitForFunction(() => document.activeElement?.matches("#shell-v2-overlord-chat textarea"), null, { timeout: 5_000 });
+    assert.equal(await page.getByTestId("shell-v2-chat-switch").innerText(), "Back to page");
+    assert.equal(await box.inputValue(), "");
+  });
+});
+
+for (const width of [1090, 700]) test(`narrow window (${width}px): with Tools open in the chat, the page still covers the whole chat and takes the clicks`, { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page, chat, go } = await open(openPage, baseUrl, { width, height: 800 }, { narrow: true });
+    const flip = page.getByTestId("shell-v2-chat-switch");
+    const tools = page.getByTestId("chat-tools-panel");
+    const box = page.locator("#shell-v2-overlord-chat textarea");
+    await flip.click();
+    await chat.getByRole("button", { name: "Tools", exact: true }).click();
+    await tools.waitFor();
+    assert.equal(await box.isVisible(), true, "the chat stays readable beside Tools");
+    for (const where of ["back", "try", "timeline"]) {
+      if (await flip.innerText() !== "Back to page") await flip.click();
+      await tools.waitFor();
+      if (where === "back") await flip.click(); else await go(where);
+      assert.equal(await flip.innerText(), "Open Overlord chat", where);
+      const showing = await chat.evaluate(el => [el, ...el.querySelectorAll("*")].filter(node => node.checkVisibility({ visibilityProperty: true })).map(node => node.className).slice(0, 5));
+      assert.deepEqual(showing, [], `${where}: parts of the chat left over the page`);
+      const hit = await chat.evaluate(el => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 3)); });
+      assert.equal(hit, false, `${where}: the chat takes the page's clicks`);
+    }
+  });
+});

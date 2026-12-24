@@ -1,5 +1,6 @@
 import { getDraft, setDraft } from "./drafts";
 import { foldTarget } from "./oneChatFoldReady";
+import { showOneChat } from "./openOneChat";
 
 /** What an empty Park starts the draft with. */
 export const IDEA_STUB = "/idea ";
@@ -32,9 +33,6 @@ export type FocusOneChatOpts = {
   atEnd?: boolean;
 };
 
-/** Narrow screens show the page or the chat: asks for the chat, sent when its box wants the cursor but is behind the page. */
-export const ONE_CHAT_SHOW_EVENT = "vs:one-chat-show";
-
 /** Put the cursor in the docked One Chat once it is showing. With `targetId`, only while the chat is addressed to that agent. */
 export function focusOneChat(targetId?: string, opts: FocusOneChatOpts = {}): void {
   const { flash = false, minLen = 0, atEnd = false } = opts;
@@ -55,7 +53,7 @@ export function focusOneChat(targetId?: string, opts: FocusOneChatOpts = {}): vo
     const ready = !!box && !!to && (!targetId || to === targetId) && box.offsetParent !== null;
     const live = Date.now() - started < 1500;
     if (ready && box && box.checkVisibility?.({ visibilityProperty: true }) === false) {
-      if (!asked) { asked = true; window.dispatchEvent(new Event(ONE_CHAT_SHOW_EVENT)); }
+      if (!asked) { asked = true; showOneChat(); }
       if (live) window.setTimeout(tick, 20);
       return;
     }

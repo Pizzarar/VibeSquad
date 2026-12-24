@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { buildFeatureTimeline, featureName } from "../featureTimelineLogic";
 import { parseSchedulerStatus, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, type SchedulerStatus } from "../shellV2Logic";
+import { refusalText } from "../ownerOnly.ts";
 import type { TeamView } from "../teams.ts";
 import type { FinishedItem } from "./releaseLogic";
 
@@ -25,7 +26,8 @@ export function useFinishedFeatures(active: boolean, projectId: string | undefin
     let alive = true;
     const load = () => void fetch(`${SCHEDULER_STATUS_PATH}?${new URLSearchParams({ project: projectId })}`, { cache: "no-store" })
       .then(async (res) => {
-        const next = res.ok ? parseSchedulerStatus(await res.json()) : null;
+        if (!res.ok) throw new Error(refusalText(res.status, await res.json().catch(() => null)));
+        const next = parseSchedulerStatus(await res.json());
         if (!next) throw new Error(`the server answered ${res.status}`);
         if (alive) { setStatus(next); setError(null); }
       })

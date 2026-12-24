@@ -2,13 +2,13 @@ import "./release.css";
 import type { FeedEntry } from "../demo";
 import type { BugsHits } from "../shellV2BugsHits";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../ShellV2StationFrame";
+import { OWNER_ONLY_READ, readFailure } from "../ownerOnly.ts";
 import { useRef, useState, type KeyboardEvent } from "react";
 import type { ChannelAsk, FinishedItem, RequestChannel, PublishedReleaseRow, ReleaseCheckRow, ReleaseMeta, ReleaseRecord } from "./releaseLogic";
 
 export interface ReleaseMockViewProps {
   name: string;
   meta: ReleaseMeta;
-  lines: FeedEntry[];
   published: PublishedReleaseRow[];
   checks: ReleaseCheckRow[];
   /** Features finished since the newest version went out. */
@@ -118,6 +118,9 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
   const isFrozen = Boolean(p.meta.commit);
   const latest = p.published[0] ?? null;
   const reading = p.recordsLoading || Boolean(p.loading);
+  // The records decide what is out; the log only fills in when it names a version.
+  const unread = p.recordsError ?? p.error ?? null;
+  const ownerOnly = unread === OWNER_ONLY_READ;
   const bugSrc = p.theme === "light" ? "/ui/busts/bugs-light.png" : "/ui/busts/bugs.png";
   const sinceKnown = Boolean(latest?.etLabel);
   const reportsHeading = latest && sinceKnown ? `Reports since ${latest.version}` : "Open reports";
@@ -155,7 +158,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
         >
           {isFrozen ? "Unfreeze releases" : "Hold releases"}
         </button>
-        <button type="button" className="mock-t sr-mock-sub-btn" disabled={!latest} title={latest ? undefined : "No release on record yet."} onClick={p.onLastReport}>
+        <button type="button" className="mock-t sr-mock-sub-btn" disabled={!latest} title={latest ? undefined : ownerOnly ? `${OWNER_ONLY_READ}.` : unread ? "The releases could not be read." : "No release on record yet."} onClick={p.onLastReport}>
           Last report
         </button>
         <button type="button" className="mock-t sr-mock-sub-btn" disabled={!p.canChat} title={p.canChat ? undefined : "The Overlord is not running."} onClick={p.onAskOverlord}>
@@ -253,7 +256,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
           <div className="sr-mock-hero-left">
             <div className="sr-mock-eyebrow">People have</div>
             <div className={`mock-px sr-mock-version${latest ? "" : " sr-mock-version-empty"}`} data-testid="release-meta">
-              {latest?.version ?? (reading ? "Checking…" : "No version on record")}
+              {latest?.version ?? (reading ? "Checking…" : ownerOnly ? "Not shown" : unread ? "Could not be read" : "No version on record")}
             </div>
             {p.meta.commit && (
               <div className="sr-mock-commit" data-testid="release-next-frozen">
@@ -299,7 +302,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
               ) : (
                 <>
                   <p className="sr-mock-empty">No items frozen for the next release.{p.finished.length > 0 ? ` Finished ${latest && sinceKnown ? `since ${latest.version}` : "so far"}, so likely to go in:` : ""}</p>
-                  {p.finishedError ? <p className="sr-mock-error" role="alert">Could not read finished work: {p.finishedError}.</p>
+                  {p.finishedError ? <p className={p.finishedError === OWNER_ONLY_READ ? "sr-mock-empty" : "sr-mock-error"} role={p.finishedError === OWNER_ONLY_READ ? undefined : "alert"}>{readFailure("Could not read finished work", p.finishedError)}</p>
                     : p.finishedLoading ? <p className="sr-mock-empty">Checking what was finished…</p> : null}
                   {p.finished.length > 0 && (
                     <ul className="sr-mock-list" data-testid="release-finished">
@@ -378,39 +381,14 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
                     );
                   })}
                 </ul>
-              ) : p.error ? (
-                <p className="sr-mock-error" role="alert">Could not load the team feed: {p.error}</p>
               ) : reading ? (
                 <p className="sr-mock-empty">Checking what is out…</p>
-              ) : p.lines.length > 0 ? (
-                <>
-                  <ul className="sr-mock-log-list" data-testid="release-lines">
-                    {p.lines.map((l, i) => {
-                      const key = `log-${l.ts}-${i}`;
-                      const open = p.expandedReportKey === key;
-                      const et = p.formatEtTime(l.ts);
-                      return (
-                        <li key={key} className="sr-mock-log-row">
-                          <div className="sr-mock-log-main">
-                            <span className="sr-mock-log-text">{l.text}</span>
-                            <button type="button" className="mock-t sr-mock-out-btn" aria-expanded={open} onClick={() => p.onToggleReport(open ? null : key)}>
-                              Report
-                            </button>
-                          </div>
-                          {open && (
-                            <div className="sr-mock-out-expand">
-                              {et ? `${et} · ` : ""}{l.ts} {l.text}
-                            </div>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                  <p className="sr-mock-window-note">Log window is limited and may be incomplete.</p>
-                </>
+              ) : unread ? (
+                <p className={ownerOnly ? "sr-mock-empty" : "sr-mock-error"} role={ownerOnly ? undefined : "alert"} data-testid="release-out-unread">{readFailure("Could not read which versions are out", unread)}</p>
               ) : (
-                <p className="sr-mock-empty" data-testid="release-lines">No release-related lines in the recent log.</p>
+                <p className="sr-mock-empty" data-testid="release-out-none">Nothing has gone out yet.</p>
               )}
+              {p.published.length > 0 && !reading && p.recordsError && <p className="sr-mock-empty">Some versions may be missing here.</p>}
             </section>
           </div>
 
@@ -420,7 +398,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
               <span className="mock-rule" aria-hidden="true" />
             </div>
             {p.recordsError ? (
-              <p className="sr-mock-error" role="alert">Could not read the release notes: {p.recordsError}</p>
+              <p className={p.recordsError === OWNER_ONLY_READ ? "sr-mock-empty" : "sr-mock-error"} role={p.recordsError === OWNER_ONLY_READ ? undefined : "alert"}>{readFailure("Could not read the release notes", p.recordsError)}</p>
             ) : (
               <div
                 className="sr-mock-notes-card"

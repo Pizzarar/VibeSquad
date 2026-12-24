@@ -5541,6 +5541,30 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
   });
 }
 
+/** The small files behind every limit on the Usage page: windows, credits, plan polls. No agent log is read. */
+function readLimitInputs(home, now) {
+  const rawCredits = readCredits(home);
+  const liveCaps = rawCredits.length ? readLiveCreditCaps({ home, now }) : {};
+  return {
+    limits: readLimits(home, { now }),
+    credits: rawCredits.map((c) => (isProviderDeliberatelyCapped(c.provider, liveCaps) ? { ...c, capped: true } : c)),
+    creditThresholdUsd: loadRunnerSettings(home).creditGuard.thresholdUsd,
+    planUsage: { [OPENCODE_GO_POOL]: readGoUsageState(home), [GROK_SUB_POOL]: readGrokUsageState(home, { now }) },
+    codexPlanType: readCodexPlanType(home),
+  };
+}
+
+/** Provider limits without the log scan, for the Usage page while getUsageAsync is still adding up a cold start.
+ * Same provider rows as getUsage(), except that every figure taken from runs (spend, units, live agents) is empty: costsPending says so. */
+export function getUsageLimits({ home, now = Date.now } = {}) {
+  const inputs = readLimitInputs(home, now());
+  const providers = buildProviderOverview({
+    ...inputs, agents: [], rows: [], providerFamilies: new Map(), merged: [], readyTime: null,
+    home: home || vibesquadHome(), now: now(), probed: probeSeen,
+  });
+  return { costsPending: true, providers, creditThresholdUsd: inputs.creditThresholdUsd };
+}
+
 /** Test seam (test/usage-provider-rows.test.mjs). */
 export const providerOverviewTestHooks = { buildProviderOverview, buildRoutingHealth };
 
@@ -6139,16 +6163,9 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const bootSize = yield* bootSizesSteps(home, { since, until });
   yield;
 
-  const limitRows = readLimits(home, { now: now() });
-  const rawCredits = readCredits(home);
-  const liveCaps = rawCredits.length ? readLiveCreditCaps({ home, now: now() }) : {};
-  const creditRows = rawCredits.map((c) => (isProviderDeliberatelyCapped(c.provider, liveCaps) ? { ...c, capped: true } : c));
-  const creditThresholdUsd = loadRunnerSettings(home).creditGuard.thresholdUsd;
-  const planUsage = {
-    [OPENCODE_GO_POOL]: readGoUsageState(home),
-    [GROK_SUB_POOL]: readGrokUsageState(home, { now: now() }),
-  };
-  const providers = buildProviderOverview({ agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, limits: limitRows, credits: creditRows, home: homeDir, now: now(), probed: probeSeen, since, until, planUsage, codexPlanType: readCodexPlanType(home) });
+  const limitInputs = readLimitInputs(home, now());
+  const { limits: limitRows, credits: creditRows, creditThresholdUsd } = limitInputs;
+  const providers = buildProviderOverview({ ...limitInputs, agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, home: homeDir, now: now(), probed: probeSeen, since, until });
   const result = {
     squad, squads, autonomy,
     ...(meteredSpend && { meteredSpend, [EXPORT_SCOPE]: { since, until, weekStartDay, weekEndDay, weekEnd } }),
@@ -6611,6 +6628,7 @@ export async function handleProvidersApi(req, res, { sendJson, readBody, home, u
       const limits = readLimits(home);
       return sendJson(res, 200, { quotaAlerts: activeQuotaAlerts(limits, home), tripwireAlerts: activeTripwireAlerts(home, { limits }) });
     }
+    if (sub === "usage-limits") return sendJson(res, 200, getUsageLimits({ home }));
     if (sub === "usage") return sendJson(res, 200, await getUsageAsync({ home, since: url.searchParams.get("since") || undefined, until: url.searchParams.get("until") || undefined, squad: url.searchParams.get("squad") || undefined, leadLongThreshold: url.searchParams.get("leadLongThreshold") ?? undefined, git: probeOpts.git, usageReview }));
     return sendJson(res, 404, { error: "not found" });
   } catch (err) {

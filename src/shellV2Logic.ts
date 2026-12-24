@@ -241,12 +241,18 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   };
 }
 
-/** "Work stopped at 11:46 PM: Usage page (+2 more)", or null. A stop more than 20 hours old names its day too. */
-export function workStoppedText(note: SchedulerStatus["workStopped"], now: number): string | null {
+/** "Work stopped at 11:46 PM: Usage page (+2 more)", or null. With a project: "Work stopped in VibeSquad at ...". A stop more than 20 hours old names its day too. */
+export function workStoppedText(note: SchedulerStatus["workStopped"], now: number, project?: string): string | null {
   const at = Date.parse(note?.since ?? "");
   if (!note?.left.length || !Number.isFinite(at)) return null;
   const when = new Date(at).toLocaleString("en-US", { ...(now - at > 20 * 3_600_000 ? { weekday: "short" } : {}), hour: "numeric", minute: "2-digit" });
-  return `Work stopped at ${when}: ${note.left[0]}${note.left.length > 1 ? ` (+${note.left.length - 1} more)` : ""}`;
+  return `Work stopped${project ? ` in ${project}` : ""} at ${when}: ${note.left[0]}${note.left.length > 1 ? ` (+${note.left.length - 1} more)` : ""}`;
+}
+
+/** Home's lines, one per stopped project. They name their project only when more than one shows. */
+export function workStoppedNotes(projects: { id: string; name: string; note?: SchedulerStatus["workStopped"] }[], now: number): { id: string; text: string }[] {
+  const stopped = projects.filter((p) => workStoppedText(p.note, now));
+  return stopped.map((p) => ({ id: p.id, text: workStoppedText(p.note, now, stopped.length > 1 ? p.name : undefined)! }));
 }
 
 const finiteOrNull = (x: unknown): number | null => (typeof x === "number" && Number.isFinite(x) ? x : null);

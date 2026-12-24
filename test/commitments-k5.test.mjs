@@ -4253,7 +4253,7 @@ test("H1 regression (rn-f076640e8c9d): failed refresh rolls back new-SHA promoti
   assert.equal(ledgerA.get(cA.id).buildSource, "preview");
 });
 
-test("H2 regression (rn-f076640e8c9d): badge failure before registration leaves no dead ready version", async (t) => {
+test("H2 regression (rn-f076640e8c9d): a late failure before registration leaves no dead ready version", async (t) => {
   const f = makeRepoFixture(t);
   const { readPreview, startPreview } = await import("../server/branch-preview.mjs");
   const { getVersionHistory, pinJudgingSession } = await import("../server/playable-versions.mjs");
@@ -4271,10 +4271,12 @@ test("H2 regression (rn-f076640e8c9d): badge failure before registration leaves 
   const before = getVersionHistory("vibesquad", { homeDir: f.home });
   assert.deepEqual(before.session.incomingVersionIds, []);
 
-  const failedSha = commit(f.repo, "c.txt", "3", "badge failure must not register");
-  mkdirSync(join(f.home, "preview-hits"), { recursive: true });
-  // Syntactically valid but malformed: resolvedSince -> listHits throws while generating the return badge.
-  writeFileSync(join(f.home, "preview-hits", "vibesquad.json"), JSON.stringify({ schemaVersion: 1, project: "vibesquad" }));
+  const failedSha = commit(f.repo, "c.txt", "3", "late failure must not register");
+  // The commit goes missing during the build, so reading its title fails after the server is ready and before registration.
+  const buildThenLoseCommit = async (cwd) => {
+    await f.fakeBuild(cwd);
+    rmSync(join(f.repo, ".git", "objects", failedSha.slice(0, 2), failedSha.slice(2)));
+  };
 
   await assert.rejects(
     () => startPreview({
@@ -4284,10 +4286,10 @@ test("H2 regression (rn-f076640e8c9d): badge failure before registration leaves 
       refresh: true,
       root: f.scratch,
       home: f.home,
-      build: f.fakeBuild,
+      build: buildThenLoseCommit,
       registerOpts: { homeDir: f.home },
     }),
-    (err) => err instanceof TypeError,
+    /git log -1 --format=%s/,
   );
 
   const after = getVersionHistory("vibesquad", { homeDir: f.home });

@@ -875,3 +875,69 @@ test("Usage on a mixed night (1440x900): used-up plans fold, room to use is name
     assert.ok(over <= 0, `sideways overflow ${over}`);
   });
 });
+
+test("Usage right after a restart: real limits show while the costs are still being added up", { skip }, async t => {
+  await ensureDist();
+  const usage = makeUsageFixture(Date.now());
+  let answer;
+  const held = new Promise(res => { answer = res; });
+  let limitsDown = true;
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const open = viewport => openPage({
+      routeHandlers: [
+        ...makeRoutes(usage, makeSchedulerFixture(), []),
+        ["**/__vibesquad/providers/usage", async route => { const reply = await held; await route.fulfill(reply); }],
+        ["**/__vibesquad/providers/usage-limits", route => limitsDown ? route.fulfill({ status: 500, json: { error: "busy" } }) : route.fulfill({ json: { costsPending: true, providers: usage.providers, creditThresholdUsd: 10 } })],
+      ],
+      url: `${baseUrl}/?demo=1&riff=1&team=vibesquad`,
+      contextOptions: { viewport, colorScheme: "dark" },
+      initScript: DARK_INIT,
+      defaultTimeout: 10_000,
+    });
+    const tab = page => page.getByTestId("shell-v2-station-strip").locator('[data-station-id="usage"] button').click();
+
+    // No limits either: the page keeps saying it is reading
+    const { page: bare } = await open({ width: 1440, height: 900 });
+    await tab(bare);
+    await bare.locator('[data-view="usage-mock-empty"]').getByText("Reading usage…").waitFor();
+    await bare.close();
+
+    limitsDown = false;
+    const { page } = await open({ width: 1440, height: 900 });
+    await tab(page);
+    const quick = page.locator('[data-view="usage-mock-limits-only"]');
+    await quick.waitFor();
+    assert.match(await quick.innerText(), /Still adding up the costs/i);
+    const rows = () => page.getByTestId("usage-mock-limit-row").allInnerTexts();
+    const early = await rows();
+    assert.ok(early.some(r => /Alpha[\s\S]*14% left/.test(r)), early.join(" | "));
+    assert.doesNotMatch(await quick.innerText(), /\$/, "no made-up spending");
+    await page.screenshot({ path: join(shotsDir, "usage-limits-first.png"), animations: "disabled" });
+
+    answer({ json: usage });
+    await page.locator('[data-view="usage-mock"]').waitFor();
+    assert.deepEqual(await rows(), early, "the full answer shows the same limits");
+    assert.equal(await quick.count(), 0);
+  });
+});
+
+test("Usage for a view-only visitor: spending says it is the owner's, never token instructions", { skip }, async t => {
+  await ensureDist();
+  const refusal = { status: 403, json: { readOnly: true, error: "read-only: this loopback request has no VibeSquad local token. Send the x-vibesquad-token header from ~/.vibesquad/local-token." } };
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [...makeRoutes(makeUsageFixture(Date.now()), makeSchedulerFixture(), []), ["**/__vibesquad/scheduler/**", route => route.fulfill(refusal)]],
+      url: `${baseUrl}/?demo=1&riff=1&team=vibesquad`,
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: DARK_INIT,
+      defaultTimeout: 10_000,
+    });
+    await openUsageTab(page);
+    const view = page.locator('[data-view="usage-mock"]');
+    await view.getByText("Only the owner can see this.").nth(1).waitFor(); // cost per feature, all projects
+    await page.getByTestId("usage-mock-set-cap").click();
+    await page.getByTestId("usage-mock-cap").getByText("Only the owner can see this.").waitFor();
+    assert.doesNotMatch(await view.innerText(), /token|loopback|Could not read|\.\./i);
+    await page.screenshot({ path: join(shotsDir, "usage-view-only.png"), animations: "disabled" });
+  });
+});
