@@ -7118,6 +7118,32 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .tl-pinned-todo { background: var(--bg); border-bottom: 1px solid var(--line); padding: 4px 8px; cursor: pointer; }
 .tl-pinned-todo-body { margin-top: 4px; font-size: 0.9em; }
 .tl-load-older { text-align: center; padding: 4px 0; }
+.tl-gap-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 6px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 0.9em;
+}
+.tl-gap-fill-btn {
+  cursor: pointer;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 3px 10px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: inherit;
+}
+.tl-gap-fill-btn:hover:not(:disabled) { border-color: var(--accent, var(--line)); }
+.tl-gap-fill-btn:disabled { opacity: 0.6; cursor: default; }
+.tl-gap-err { color: var(--pink-t); }
 .usage-kind-filter {
   display: flex;
   gap: 6px;

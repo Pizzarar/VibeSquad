@@ -3,6 +3,16 @@ import { joinTarget, joinInto, canExtendThought, coalesceReplies, joinPages, mar
 export { coalesceReplies, joinPages, markTurnBoundary };
 export type TimelineFilter = "all" | "text" | "tools" | "errors";
 export const TIMELINE_FILTERS: TimelineFilter[] = ["all", "text", "tools", "errors"];
+export const MAX_TIMELINE_ENTRIES = 1200;
+export const MAX_GAP_TAIL_ENTRIES = 360;
+
+export type TimelineGap<T extends Ent = Ent> = {
+  entries: T[];
+  cursor: any;
+  epoch: string | null;
+  hasMore: boolean;
+  missedSeqs: number;
+};
 
 type Ent = { item: any; timestamp?: string; seqStart?: number; seqEnd?: number; sourceSeqRanges?: { startSeq: number; endSeq: number }[]; liveSeqs?: number[]; segStart?: number; turnId?: string; turnEnd?: boolean };
 
@@ -13,6 +23,7 @@ export function matchesFilter(it: any, f: TimelineFilter): boolean {
   if (f === "all") return true;
   if (!it || typeof it !== "object") return false;
   const t = String(it.type ?? "");
+  if (t === "timeline_gap") return true;
   switch (f) {
     case "text":
       return t === "user_message" || t === "assistant_message" || t === "reasoning" || t === "provider_switch" || t === "handoff_pickup";
@@ -350,4 +361,145 @@ export function mergeTailPage<T extends Ent>(prev: T[], next: T[], opts: TailMer
 /** "Load older" stays available when the daemon says so, else when the raw (pre-coalesce) page was full. */
 export function hasMoreOf(t: { hasOlder?: boolean; entries?: unknown[] }, limit = 60): boolean {
   return t.hasOlder ?? (t.entries?.length ?? 0) >= limit;
+}
+
+/** Build a paging cursor pointing just before the first entry with a known seq. */
+export function cursorForEntry(entry: Ent | undefined, epoch: string | null): any {
+  if (!entry) return null;
+  const seq = firstSeqOf(entry);
+  if (seq == null) return null;
+  return { epoch: epoch ?? entry.timestamp ?? "runner", seq };
+}
+
+/** Approximate count of skipped canonical seq numbers between loaded older entries and a gap tail. */
+export function calcMissedSeqs(olderEntries: Ent[], gapEntries: Ent[], gapCursor?: any): number {
+  const olderMax = maxEntrySeq(olderEntries);
+  const gapMin =
+    gapEntries.length > 0
+      ? (firstSeqOf(gapEntries[0]) ?? (typeof gapCursor?.seq === "number" ? gapCursor.seq : null))
+      : typeof gapCursor?.seq === "number"
+        ? gapCursor.seq
+        : null;
+  if (olderMax == null || gapMin == null) return 0;
+  return Math.max(0, gapMin - olderMax - 1);
+}
+
+/** Trim a gap tail from the front so memory stays bounded while keeping a valid paging cursor. */
+export function trimGapFront<T extends Ent>(
+  gap: TimelineGap<T>,
+  maxLen = MAX_GAP_TAIL_ENTRIES,
+  olderEntries?: Ent[],
+): TimelineGap<T> {
+  if (gap.entries.length <= maxLen) {
+    return olderEntries
+      ? { ...gap, missedSeqs: calcMissedSeqs(olderEntries, gap.entries, gap.cursor) }
+      : gap;
+  }
+  let start = gap.entries.length - maxLen;
+  // Advance until the new first row has a numeric seq so the `before` cursor stays accurate.
+  let idx = start;
+  while (idx < gap.entries.length && firstSeqOf(gap.entries[idx]) == null) idx++;
+  const trimmed = idx < gap.entries.length ? gap.entries.slice(idx) : gap.entries.slice(start);
+  const nextCursor =
+    trimmed.length > 0 && firstSeqOf(trimmed[0]) != null
+      ? cursorForEntry(trimmed[0], gap.epoch ?? (typeof gap.cursor?.epoch === "string" ? gap.cursor.epoch : null))
+      : gap.cursor;
+  const missedSeqs = olderEntries ? calcMissedSeqs(olderEntries, trimmed, nextCursor) : gap.missedSeqs;
+  return {
+    ...gap,
+    entries: trimmed,
+    cursor: nextCursor,
+    hasMore: true,
+    missedSeqs,
+  };
+}
+
+/** Trim the oldest rows from a contiguous entry list when it exceeds `maxLen`, updating cursor & hasMore. */
+export function trimOldestEntries<T extends Ent>(
+  entries: T[],
+  maxLen: number,
+  cursor: any,
+  epoch: string | null,
+  hasMore: boolean,
+): { entries: T[]; cursor: any; epoch: string | null; hasMore: boolean; trimmed: boolean } {
+  if (entries.length <= maxLen) return { entries, cursor, epoch, hasMore, trimmed: false };
+  if (maxLen <= 0) return { entries: [], cursor: null, epoch, hasMore: true, trimmed: true };
+  const start = entries.length - maxLen;
+  let idx = start;
+  while (idx < entries.length && firstSeqOf(entries[idx]) == null) idx++;
+  const trimmed = idx < entries.length ? entries.slice(idx) : entries.slice(start);
+  const nextCursor =
+    trimmed.length > 0 && firstSeqOf(trimmed[0]) != null
+      ? cursorForEntry(trimmed[0], epoch ?? (typeof cursor?.epoch === "string" ? cursor.epoch : null))
+      : cursor;
+  return { entries: trimmed, cursor: nextCursor, epoch, hasMore: true, trimmed: true };
+}
+
+/**
+ * Keep `entries.length + gap.entries.length <= maxTotal` (default MAX_TIMELINE_ENTRIES).
+ * When `trimFront` is true (live SSE or tail refetch advancing past a gap), trims the front of the gap
+ * down to `maxGapTail` first; then trims the oldest rows of `entries` while keeping at least 60 gap rows.
+ * If `gap` alone reaches `maxTotal`, promotes the tail of `gap` to `entries` and clears the gap.
+ */
+export function boundGapWindow<T extends Ent>(opts: {
+  entries: T[];
+  cursor: any;
+  epoch: string | null;
+  hasMore: boolean;
+  gap: TimelineGap<T>;
+  trimFront?: boolean;
+  maxTotal?: number;
+  maxGapTail?: number;
+}): {
+  entries: T[];
+  cursor: any;
+  epoch: string | null;
+  hasMore: boolean;
+  gap: TimelineGap<T> | null;
+  entriesTrimmed: boolean;
+} {
+  const maxTotal = opts.maxTotal ?? MAX_TIMELINE_ENTRIES;
+  const maxGapTail = opts.maxGapTail ?? MAX_GAP_TAIL_ENTRIES;
+  let nextGap: TimelineGap<T> = opts.trimFront
+    ? trimGapFront(opts.gap, maxGapTail, opts.entries)
+    : opts.gap;
+
+  if (nextGap.entries.length >= maxTotal) {
+    const promoted = trimOldestEntries(nextGap.entries, maxTotal, nextGap.cursor, nextGap.epoch, true);
+    return {
+      entries: promoted.entries,
+      cursor: promoted.cursor,
+      epoch: promoted.epoch,
+      hasMore: true,
+      gap: null,
+      entriesTrimmed: true,
+    };
+  }
+
+  const maxOlder = Math.max(0, maxTotal - nextGap.entries.length);
+  const older = trimOldestEntries(opts.entries, maxOlder, opts.cursor, opts.epoch, opts.hasMore);
+  if (older.entries.length === 0) {
+    const promoted = trimOldestEntries(nextGap.entries, maxTotal, nextGap.cursor, nextGap.epoch, true);
+    return {
+      entries: promoted.entries,
+      cursor: promoted.cursor,
+      epoch: promoted.epoch,
+      hasMore: true,
+      gap: null,
+      entriesTrimmed: true,
+    };
+  }
+
+  nextGap = {
+    ...nextGap,
+    missedSeqs: calcMissedSeqs(older.entries, nextGap.entries, nextGap.cursor),
+  };
+  return {
+    entries: older.entries,
+    cursor: older.cursor,
+    epoch: older.epoch,
+    hasMore: older.hasMore,
+    gap: nextGap,
+    entriesTrimmed: older.trimmed,
+  };
 }

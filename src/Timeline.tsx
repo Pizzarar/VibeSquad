@@ -28,7 +28,7 @@ import { MockChatContext, splitBareRefs, toolRunSummary, unfoldMixedWork } from 
 import { openDecideAt } from "./decideLink";
 import { openRightDockTab } from "./RightDock";
 import { perfEndPainted, perfSendEvent } from "./perf";
-import { TIMELINE_FILTERS, adjacentPrompt, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, mergeTailPage, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, type SearchLocation, type TimelineFilter, type TimelinePrompt } from "./timelineFilter";
+import { TIMELINE_FILTERS, MAX_TIMELINE_ENTRIES, adjacentPrompt, boundGapWindow, calcMissedSeqs, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, mergeTailPage, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, trimOldestEntries, type SearchLocation, type TimelineFilter, type TimelineGap, type TimelinePrompt } from "./timelineFilter";
 import { BARE_NAME_RE, bareNameOf, BARE_PATH_RE, bareNamesVersion, isAbsInlinePath, isLocalHref, localLinkTarget, literalClickTarget, lookupBareName, parseFileToken, parseInlineCodePath, subscribeBareNames } from "./fileLinks";
 import { toolStartsExpanded, usePref } from "./prefs";
 import { TOOL_OUTPUT_FOLD_LINES, diffStats, foldLines, formatDuration, formatElapsed, openToolEntries, summarizeTools, toolDurationMs, toolKind, toolStartMs, toolTarget } from "./toolRows";
@@ -1112,6 +1112,9 @@ export function TimelineItem({
   compactOverlordChat = false,
   blip = null,
   toolOpen = false,
+  onFillGap,
+  fillingGap = false,
+  gapError = null,
 }: {
   e: Entry;
   applyTarget?: { teamId: string; laneId: string };
@@ -1129,6 +1132,9 @@ export function TimelineItem({
   blip?: { raw: string; line: string } | null;
   /** This tool call is running right now (openToolEntries): its row shows the elapsed clock. */
   toolOpen?: boolean;
+  onFillGap?: () => void;
+  fillingGap?: boolean;
+  gapError?: string | null;
 }) {
   const it = e.item;
   const msgId = String(e.seqStart ?? e.timestamp ?? it?.callId ?? "");
@@ -1385,6 +1391,27 @@ export function TimelineItem({
       );
     }
 
+    case "timeline_gap": {
+      const missed = Number(it.missedSeqs) || 0;
+      return (
+        <div className="tl tl-gap-banner" data-testid="tl-gap-banner" role="status">
+          <span className="tl-gap-label">
+            {missed > 0 ? `Gap in chat (${missed} missed events)` : "Gap in chat — newer messages below"}
+          </span>{" "}
+          <button
+            type="button"
+            className="tl-gap-fill-btn"
+            data-testid="tl-gap-fill-btn"
+            disabled={fillingGap}
+            onClick={onFillGap}
+          >
+            {fillingGap ? "Loading…" : gapError ? "Retry loading missed messages" : "Load missed messages"}
+          </button>
+          {gapError && <span className="tl-gap-err" role="alert"> {gapError}</span>}
+        </div>
+      );
+    }
+
     default:
       return null;
   }
@@ -1462,6 +1489,9 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   rootAgentRef.current = rootAgent;
 
   const [entries, setEntries] = useState<Entry[]>([]);
+  const [gap, setGap] = useState<TimelineGap<Entry> | null>(null);
+  const [fillingGap, setFillingGap] = useState(false);
+  const [gapError, setGapError] = useState<string | null>(null);
   const [predecessor, setPredecessor] = useState<{ entries: Entry[]; label: string } | null>(null);
   const [predSegments, setPredSegments] = useState<LoadedPredSegment[]>([]);
   const [nextPredId, setNextPredId] = useState<string | undefined>(undefined);
@@ -1482,6 +1512,9 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   const runnerSched = useRef<ReturnType<typeof createRefreshScheduler> | null>(null);
   const entriesRef = useRef<Entry[]>(entries);
   entriesRef.current = entries;
+  const gapRef = useRef<TimelineGap<Entry> | null>(gap);
+  gapRef.current = gap;
+  const fillingGapRef = useRef(false);
   const hasMoreRef = useRef(hasMore);
   hasMoreRef.current = hasMore;
   const loadedAgentIdRef = useRef<string | null>(loadedAgentId);
@@ -1519,12 +1552,17 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     autoPageStateRef.current = { count: 0, lastSig: "" };
     entriesRef.current = [];
     hasMoreRef.current = false;
+    gapRef.current = null;
+    fillingGapRef.current = false;
     loadedAgentIdRef.current = null;
     earliestCursor.current = null;
     earliestEpochRef.current = null;
     setPredSegments([]);
     setNextPredId(undefined);
     setEntries([]);
+    setGap(null);
+    setFillingGap(false);
+    setGapError(null);
     setPredecessor(null);
     setHasMore(false);
     setError(null);
@@ -1662,6 +1700,14 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   const currentIsHandoffSuccessor = currentLink?.kind === "handoff";
   const currentDivider: "handoff" | "provider_switch" = currentLink?.kind === "provider_switch" ? "provider_switch" : "handoff";
   const currentStartsAtBeginning = loadedAgentId === agentId && !hasMore;
+  const liveEntriesWithGap = useMemo<Entry[]>(() => {
+    if (!gap) return entries;
+    const gapRow: Entry = {
+      item: { type: "timeline_gap", missedSeqs: gap.missedSeqs },
+      ownerBoundary: true,
+    };
+    return [...entries, gapRow, ...gap.entries];
+  }, [entries, gap]);
   const combinedEntries = useMemo<Entry[]>(() => {
     if (handoffChain) {
       return joinHandoffSegments([
@@ -1676,7 +1722,7 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         })),
         {
           agentId,
-          entries,
+          entries: liveEntriesWithGap,
           isHandoffSuccessor: currentIsHandoffSuccessor,
           startsAtBeginning: currentStartsAtBeginning,
           fallbackTimestamp: rootAgent?.createdAt,
@@ -1685,21 +1731,30 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         },
       ]);
     }
-    if (!predecessor) return entries;
+    if (!predecessor) return liveEntriesWithGap;
     const divider: Entry = { item: { type: "provider_switch", label: predecessor.label }, seqStart: -1 };
-    return [...predecessor.entries, divider, ...entries];
-  }, [handoffChain, predSegments, agentId, entries, currentIsHandoffSuccessor, currentStartsAtBeginning, currentDivider, switchLabel, rootAgent?.createdAt, predecessor]);
+    return [...predecessor.entries, divider, ...liveEntriesWithGap];
+  }, [handoffChain, predSegments, agentId, liveEntriesWithGap, currentIsHandoffSuccessor, currentStartsAtBeginning, currentDivider, switchLabel, rootAgent?.createdAt, predecessor]);
 
   useEffect(() => {
-    if (agentId && entries.length) {
-      noteTimelineOffers(agentId, entries);
-      noteAgentSeq(agentId, maxEntrySeq(entries));
+    if (agentId && (entries.length || gap?.entries.length)) {
+      if (entries.length) noteTimelineOffers(agentId, entries);
+      if (gap?.entries.length) noteTimelineOffers(agentId, gap.entries);
+      noteAgentSeq(agentId, maxEntrySeq(gap?.entries.length ? gap.entries : entries));
     }
-  }, [agentId, entries]);
+  }, [agentId, entries, gap]);
 
   useEffect(() => {
     if (agentId) void refreshDismissedCards(); // a card fired on another tab/device while this tab was open
   }, [agentId]);
+
+  const clearGap = useCallback(() => {
+    gapRef.current = null;
+    fillingGapRef.current = false;
+    setGap(null);
+    setFillingGap(false);
+    setGapError(null);
+  }, []);
 
   const commitTailSnapshot = useCallback((
     targetAgentId: string,
@@ -1708,16 +1763,44 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     nextEpoch: string | null,
     nextHasMore: boolean,
   ) => {
-    entriesRef.current = nextEntries;
-    earliestCursor.current = nextCursor;
-    earliestEpochRef.current = nextEpoch;
-    hasMoreRef.current = nextHasMore;
+    const bounded = trimOldestEntries(nextEntries, MAX_TIMELINE_ENTRIES, nextCursor, nextEpoch, nextHasMore);
+    entriesRef.current = bounded.entries;
+    earliestCursor.current = bounded.cursor;
+    earliestEpochRef.current = bounded.epoch;
+    hasMoreRef.current = bounded.hasMore;
     loadedAgentIdRef.current = targetAgentId;
-    lastSeq.current = maxEntrySeq(nextEntries);
+    lastSeq.current = maxEntrySeq(bounded.entries);
     setError(null);
-    setEntries(nextEntries);
-    setHasMore(nextHasMore);
+    setEntries(bounded.entries);
+    setHasMore(bounded.hasMore);
     setLoadedAgentId(targetAgentId);
+  }, []);
+
+  const commitGap = useCallback((nextGap: TimelineGap<Entry>, opts?: { trimFront?: boolean }) => {
+    const bounded = boundGapWindow({
+      entries: entriesRef.current,
+      cursor: earliestCursor.current,
+      epoch: earliestEpochRef.current,
+      hasMore: hasMoreRef.current,
+      gap: nextGap,
+      trimFront: opts?.trimFront,
+    });
+    if (bounded.entriesTrimmed) {
+      entriesRef.current = bounded.entries;
+      earliestCursor.current = bounded.cursor;
+      earliestEpochRef.current = bounded.epoch;
+      hasMoreRef.current = bounded.hasMore;
+      setEntries(bounded.entries);
+      setHasMore(bounded.hasMore);
+    }
+    gapRef.current = bounded.gap;
+    lastSeq.current = maxEntrySeq(bounded.gap ? bounded.gap.entries : bounded.entries);
+    setGap(bounded.gap);
+    if (!bounded.gap) {
+      fillingGapRef.current = false;
+      setFillingGap(false);
+      setGapError(null);
+    }
   }, []);
 
   const applyTailPage = useCallback(async (
@@ -1739,6 +1822,55 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
 
     // First load for this agent (or after a live handoff reset): take the new tail directly.
     if (loadedAgentIdRef.current !== targetAgentId) {
+      clearGap();
+      commitTailSnapshot(targetAgentId, newEntries, nextCursor, nextEpoch, nextHasMore);
+      return;
+    }
+
+    // While a gap exists, merge incoming tail refreshes into the post-gap tail instead of wiping older rows.
+    const existingGap = gapRef.current;
+    if (existingGap) {
+      if (earliestEpochRef.current && nextEpoch && earliestEpochRef.current !== nextEpoch) {
+        clearGap();
+        commitTailSnapshot(targetAgentId, newEntries, nextCursor, nextEpoch, nextHasMore);
+        return;
+      }
+      if (newEntries.length === 0 && !nextHasMore) {
+        clearGap();
+        commitTailSnapshot(targetAgentId, newEntries, nextCursor, nextEpoch, nextHasMore);
+        return;
+      }
+      const gapRes = mergeTailPage(existingGap.entries, newEntries, {
+        prevCursor: existingGap.cursor,
+        prevEpoch: existingGap.epoch,
+        prevHasMore: existingGap.hasMore,
+        nextCursor,
+        nextEpoch,
+        nextHasMore,
+      });
+      if (gapRes.kind === "keep") return;
+      if (gapRes.kind === "merge") {
+        commitGap({
+          entries: gapRes.entries,
+          cursor: gapRes.earliestCursor,
+          epoch: gapRes.earliestEpoch,
+          hasMore: gapRes.hasMore,
+          missedSeqs: calcMissedSeqs(entriesRef.current, gapRes.entries, gapRes.earliestCursor),
+        }, { trimFront: true });
+        return;
+      }
+      if (gapRes.kind === "gap") {
+        commitGap({
+          entries: newEntries,
+          cursor: nextCursor,
+          epoch: nextEpoch,
+          hasMore: nextHasMore,
+          missedSeqs: calcMissedSeqs(entriesRef.current, newEntries, nextCursor),
+        }, { trimFront: true });
+        return;
+      }
+      // Rewind or diverged overlap relative to the gap tail: replace cleanly and clear the gap.
+      clearGap();
       commitTailSnapshot(targetAgentId, newEntries, nextCursor, nextEpoch, nextHasMore);
       return;
     }
@@ -1753,6 +1885,7 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     });
     if (res.kind === "keep") return;
     if (res.kind === "replace" || res.kind === "merge") {
+      clearGap();
       commitTailSnapshot(targetAgentId, res.entries, res.earliestCursor, res.earliestEpoch, res.hasMore);
       return;
     }
@@ -1793,14 +1926,16 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         nextHasMore: bridgeHasMore,
       });
       if (bridged.kind === "merge" || bridged.kind === "replace") {
+        clearGap();
         commitTailSnapshot(targetAgentId, bridged.entries, bridged.earliestCursor, bridged.earliestEpoch, bridged.hasMore);
         return;
       }
     }
 
     // Either no timeline entries existed between prev and bridge (!bridgeHasMore), or the gap exceeded the page cap:
-    // fall back safely without showing a silent hole (contiguous bridge window with Load older messages).
+    // keep the loaded older rows and show an explicit gap banner with the bounded post-gap tail.
     if (!bridgeHasMore) {
+      clearGap();
       commitTailSnapshot(
         targetAgentId,
         joinPages(entriesRef.current, bridge),
@@ -1810,16 +1945,29 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       );
       return;
     }
-    commitTailSnapshot(targetAgentId, bridge, bridgeCursor, bridgeEpoch, true);
-  }, [commitTailSnapshot]);
+    setError(null);
+    setGapError(null);
+    commitGap({
+      entries: bridge,
+      cursor: bridgeCursor,
+      epoch: bridgeEpoch,
+      hasMore: true,
+      missedSeqs: calcMissedSeqs(entriesRef.current, bridge, bridgeCursor),
+    }, { trimFront: true });
+  }, [clearGap, commitGap, commitTailSnapshot]);
 
   useEffect(() => {
     if (DEMO) {
       const demo = demoTimeline(agentId) as Entry[];
       entriesRef.current = demo;
       hasMoreRef.current = false;
+      gapRef.current = null;
+      fillingGapRef.current = false;
       loadedAgentIdRef.current = agentId;
       setEntries(demo);
+      setGap(null);
+      setFillingGap(false);
+      setGapError(null);
       setHasMore(false);
       setLoaded(true);
       setLoadedAgentId(agentId);
@@ -1864,14 +2012,24 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       predFetchedForRef.current = agentId;
       entriesRef.current = [];
       hasMoreRef.current = false;
+      gapRef.current = null;
+      fillingGapRef.current = false;
       loadedAgentIdRef.current = null;
       earliestCursor.current = null;
       earliestEpochRef.current = null;
       setEntries([]);
+      setGap(null);
+      setFillingGap(false);
+      setGapError(null);
       setHasMore(false);
       setLoadedAgentId(null);
       // Keep `loaded` true so no skeleton/empty flash appears during the live handoff!
     } else {
+      gapRef.current = null;
+      fillingGapRef.current = false;
+      setGap(null);
+      setFillingGap(false);
+      setGapError(null);
       setLoaded(false);
       loadedAgentIdRef.current = null;
       setLoadedAgentId(null);
@@ -1941,9 +2099,18 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         const seq = "seq" in ev ? ev.seq : undefined;
         const ts = "timestamp" in ev ? ev.timestamp : undefined;
         perfSendEvent(agentId, (item as any)?.type === "assistant_message");
-        const nextLive = mergeLiveItem(entriesRef.current, item, ts, seq, (ev.event as any).turnId);
-        entriesRef.current = nextLive;
-        setEntries(nextLive);
+        if (gapRef.current) {
+          const nextGapEntries = mergeLiveItem(gapRef.current.entries, item, ts, seq, (ev.event as any).turnId);
+          commitGap({ ...gapRef.current, entries: nextGapEntries }, { trimFront: true });
+        } else {
+          const nextLive = mergeLiveItem(entriesRef.current, item, ts, seq, (ev.event as any).turnId);
+          const bounded = trimOldestEntries(nextLive, MAX_TIMELINE_ENTRIES, earliestCursor.current, earliestEpochRef.current, hasMoreRef.current);
+          entriesRef.current = bounded.entries;
+          earliestCursor.current = bounded.cursor;
+          hasMoreRef.current = bounded.hasMore;
+          setEntries(bounded.entries);
+          if (bounded.trimmed) setHasMore(true);
+        }
         const need = syncNeeded(lastSeq.current, seq);
         if (seq != null && (lastSeq.current == null || seq > lastSeq.current)) lastSeq.current = seq;
         if (need === "gap") soon(600, false);
@@ -1951,9 +2118,13 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       } else {
         // A turn lifecycle event is a real turn boundary: the next turn's text never rejoins this turn's reply.
         if (/^turn_(started|completed|failed|canceled)$/.test(String(ev.event.type))) {
-          const marked = markTurnBoundary(entriesRef.current);
-          entriesRef.current = marked;
-          setEntries(marked);
+          if (gapRef.current) {
+            commitGap({ ...gapRef.current, entries: markTurnBoundary(gapRef.current.entries) });
+          } else {
+            const marked = markTurnBoundary(entriesRef.current);
+            entriesRef.current = marked;
+            setEntries(marked);
+          }
         }
         if (runnerRefresh) {
           if (String(ev.event.type) === "runner-catchup") runnerRefresh.catchUp();
@@ -1969,7 +2140,7 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       if (typeof sub === "function") sub();
       else if (sub && typeof (sub as any).unsubscribe === "function") (sub as any).unsubscribe();
     };
-  }, [agentId, applyTailPage]);
+  }, [agentId, applyTailPage, commitGap]);
 
   const statusRefetchedFor = useRef<{ agentId: string; status: string } | null>(null);
   useEffect(() => {
@@ -2112,12 +2283,92 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     void loadMore();
   }, [autoPageForOwner, loaded, loadedAgentId, agentId, loadingMore, error, totalHasMore, combinedEntries, entries.length, hasMore, predSegments, nextPredId, loadMore]);
 
-  return { entries: combinedEntries, error, hasMore: totalHasMore, loadingMore, loadMore, loaded };
+  const fillGap = useCallback(async () => {
+    if (DEMO || fillingGapRef.current || !gapRef.current) return;
+    const startGap = gapRef.current;
+    fillingGapRef.current = true;
+    setFillingGap(true);
+    setGapError(null);
+    const gen = chainGenRef.current;
+    const targetAgentId = agentId;
+    try {
+      const page = await runnerFetchTimeline(targetAgentId, {
+        direction: "before",
+        cursor: startGap.cursor ?? undefined,
+        limit: 60,
+      });
+      if (gen !== chainGenRef.current || loadedAgentIdRef.current !== targetAgentId) return;
+      const pageAny = page as any;
+      if (pageAny?.error) {
+        setGapError(String(pageAny.error));
+        return;
+      }
+      const liveGap = gapRef.current;
+      if (!liveGap) return;
+      const olderRaw = (pageAny?.entries ?? pageAny?.payload?.entries ?? []) as Entry[];
+      if (olderRaw.length === 0) {
+        clearGap();
+        commitTailSnapshot(
+          targetAgentId,
+          joinPages(entriesRef.current, liveGap.entries),
+          earliestCursor.current,
+          earliestEpochRef.current,
+          hasMoreRef.current,
+        );
+        return;
+      }
+      const nextGapEntries = joinPages(coalesceReplies(olderRaw), liveGap.entries);
+      const nextCursor = cursorFromPage(pageAny, olderRaw);
+      const nextEpoch = realEpochOf(pageAny) ?? liveGap.epoch;
+      const nextHasMore = pageAny?.hasOlder ?? pageAny?.payload?.hasOlder ?? (olderRaw.length >= 60);
+      const bridged = mergeTailPage(entriesRef.current, nextGapEntries, {
+        prevCursor: earliestCursor.current,
+        prevEpoch: earliestEpochRef.current,
+        prevHasMore: hasMoreRef.current,
+        nextCursor,
+        nextEpoch,
+        nextHasMore,
+      });
+      if (bridged.kind === "merge" || bridged.kind === "replace") {
+        clearGap();
+        commitTailSnapshot(targetAgentId, bridged.entries, bridged.earliestCursor, bridged.earliestEpoch, bridged.hasMore);
+        return;
+      }
+      if (!nextHasMore) {
+        clearGap();
+        commitTailSnapshot(
+          targetAgentId,
+          joinPages(entriesRef.current, nextGapEntries),
+          earliestCursor.current,
+          earliestEpochRef.current,
+          hasMoreRef.current,
+        );
+        return;
+      }
+      commitGap({
+        entries: nextGapEntries,
+        cursor: nextCursor,
+        epoch: nextEpoch,
+        hasMore: true,
+        missedSeqs: calcMissedSeqs(entriesRef.current, nextGapEntries, nextCursor),
+      }, { trimFront: false });
+    } catch (e) {
+      if (gen === chainGenRef.current && loadedAgentIdRef.current === targetAgentId) {
+        setGapError(String(e));
+      }
+    } finally {
+      if (gen === chainGenRef.current) {
+        fillingGapRef.current = false;
+        setFillingGap(false);
+      }
+    }
+  }, [agentId, clearGap, commitGap, commitTailSnapshot]);
+
+  return { entries: combinedEntries, error, hasMore: totalHasMore, loadingMore, loadMore, loaded, fillGap, fillingGap, gapError };
 }
 
 export function useTimeline(agentId: string, status: string, active = true, predecessorId?: string, switchLabel?: string) {
-  const { entries: combinedEntries, error, hasMore, loadingMore, loadMore, loaded } = useTimelineImpl(agentId, status, active, predecessorId, switchLabel);
-  return { entries: combinedEntries, error, hasMore, loadingMore, loadMore, loaded };
+  return useTimelineImpl(agentId, status, active, predecessorId, switchLabel);
 }
 
 export function useHandoffTimeline(agentId: string, status: string, active = true, predecessorId?: string, switchLabel?: string, handoffOpts?: TimelineHandoffOpts) {
@@ -2563,6 +2814,9 @@ type TimelineProps = {
   hasMore?: boolean;
   loadMore?: () => void;
   loadingMore?: boolean;
+  onFillGap?: () => void;
+  fillingGap?: boolean;
+  gapError?: string | null;
   /** False until the first fetch for this agent finishes (drives the delayed skeleton). */
   loaded?: boolean;
   agentStatus?: string;
@@ -2595,6 +2849,9 @@ export function Timeline({
   hasMore = false,
   loadMore = () => {},
   loadingMore = false,
+  onFillGap,
+  fillingGap = false,
+  gapError = null,
   loaded = true,
   agentStatus,
   agentTitle,
@@ -2727,6 +2984,7 @@ export function Timeline({
   ].join("|");
   const seenHeight = useRef(0);
   const pendingPrependRef = useRef<{ scrollHeight: number; scrollTop: number; firstKey: string } | null>(null);
+  const pendingGapScrollRef = useRef<{ scrollHeight: number; scrollTop: number; adjust: boolean } | null>(null);
   const handoffSpotRef = useRef<ChatScrollSpot>(null);
   const prevScrollAgentRef = useRef(agentId);
   const prevScrollScopeRef = useRef(scopeKey);
@@ -2750,6 +3008,14 @@ export function Timeline({
       pendingPrependRef.current = null;
       return;
     }
+    const gapPrep = pendingGapScrollRef.current;
+    if (gapPrep && el.scrollHeight !== gapPrep.scrollHeight) {
+      if (gapPrep.adjust) {
+        el.scrollTop = gapPrep.scrollTop + (el.scrollHeight - gapPrep.scrollHeight);
+      }
+      pendingGapScrollRef.current = null;
+      return;
+    }
     if (handoffSpotRef.current) {
       restoreChatSpot(el, handoffSpotRef.current);
       handoffSpotRef.current = null;
@@ -2764,6 +3030,7 @@ export function Timeline({
       prevScrollAgentRef.current = agentId;
       handoffSpotRef.current = null;
       pendingPrependRef.current = null;
+      pendingGapScrollRef.current = null;
       return;
     }
     if (prevScrollAgentRef.current !== agentId) {
@@ -2793,6 +3060,11 @@ export function Timeline({
       pendingPrependRef.current = null;
     }
   }, [loadingMore]);
+  useEffect(() => {
+    if (!fillingGap && pendingGapScrollRef.current) {
+      pendingGapScrollRef.current = null;
+    }
+  }, [fillingGap]);
   // Rows grow without the entry list changing (images, expanding thoughts, markdown): follow while pinned.
   useEffect(() => {
     const el = timelineRef.current;
@@ -2957,6 +3229,20 @@ export function Timeline({
     loadMore();
   };
 
+  const handleFillGap = () => {
+    const el = timelineRef.current;
+    if (el && !pinned.current) {
+      const bannerEl = el.querySelector<HTMLElement>('[data-testid="tl-gap-banner"]');
+      const bannerTop = bannerEl ? bannerEl.getBoundingClientRect().top - el.getBoundingClientRect().top : 0;
+      pendingGapScrollRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        adjust: bannerTop < 0,
+      };
+    }
+    onFillGap?.();
+  };
+
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
   const scopePin = findPinForAgent(agentId);
@@ -3029,6 +3315,9 @@ export function Timeline({
             compactOverlordChat={compactOverlordChat}
             blip={blips.get(e.entry) ?? null}
             toolOpen={openTools.has(e.entry)}
+            onFillGap={handleFillGap}
+            fillingGap={fillingGap}
+            gapError={gapError}
             selected={selectedEntryKey === rowKey}
             onSelect={() => setSelectedEntryKey((k) => (k === rowKey ? null : rowKey))}
           />
