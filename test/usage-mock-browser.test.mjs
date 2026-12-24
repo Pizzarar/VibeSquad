@@ -694,3 +694,115 @@ test("hub234: Escape while a cap is saving closes nothing; the result still show
     assert.equal(await page.getByTestId("phone-usage-view").count(), 1, "that Escape belonged to the panel alone");
   });
 });
+
+/** The new look with two projects in the registry, so a switch has somewhere to go. */
+function twoProjectRoutes() {
+  const registry = structuredClone(TEAMS_REGISTRY);
+  registry.teams.push({ ...structuredClone(registry.teams[0]), id: "pixelforge", name: "PixelForge", paths: ["PixelForge"], lanes: [{ id: "main", name: "Main", paths: ["PixelForge"] }] });
+  return makeRoutes(makeUsageFixture(Date.now()), makeSchedulerFixture(), [])
+    .map(([glob, h]) => (glob === "**/api/teams" ? [glob, route => route.fulfill({ json: registry })] : [glob, h]));
+}
+
+const headerProject = async page => (await page.getByTestId("shell-v2-project").innerText()).trim();
+const openUsageTab = async page => {
+  await page.getByTestId("shell-v2-station-strip").locator('[data-station-id="usage"] button').click();
+  await page.locator('[data-view="usage-mock"]').waitFor();
+  await page.getByTestId("usage-mock-set-cap").waitFor();
+};
+const pickHeaderProject = async (page, name) => {
+  await page.getByTestId("shell-v2-project-switcher").click();
+  await page.locator("#shell-v2-mock-project-list").getByRole("button", { name, exact: true }).click();
+  await page.waitForFunction(want => document.querySelector('[data-testid="shell-v2-project"]')?.textContent?.trim() === want, name);
+};
+/** "Set a cap" is on, and its panel names this project. Leaves the panel closed. */
+async function assertCapFor(page, name) {
+  const cap = page.getByTestId("usage-mock-set-cap");
+  assert.equal(await cap.isDisabled(), false, `Set a cap is on for ${name}`);
+  assert.equal(await page.getByTestId("usage-mock-cap-hint").count(), 0);
+  await cap.click();
+  assert.equal((await page.getByTestId("usage-mock-cap").getByRole("heading").innerText()).trim().toLowerCase(), `spending cap for ${name}`.toLowerCase());
+  await cap.click();
+  await page.getByTestId("usage-mock-cap").waitFor({ state: "detached" });
+}
+async function assertCapOff(page) {
+  assert.equal(await page.getByTestId("usage-mock-set-cap").isDisabled(), true);
+  assert.equal((await page.getByTestId("usage-mock-cap-hint").innerText()).trim(), "Pick a project first");
+}
+/** One line, inside its 34px bar, under the title bar and above the banner; nothing in it overlaps or is cut off. */
+async function assertToolbarOneLine(page, label) {
+  await page.evaluate(() => document.fonts.ready);
+  const got = await page.evaluate(() => {
+    const visible = [...document.querySelectorAll('[data-testid="shell-v2-station-subbar"]')].find(el => el.getClientRects().length);
+    const box = el => { const r = el.getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom }; };
+    const controls = [...visible.querySelectorAll("button, select, .usage-mock-toolbar-note")].filter(el => el.getClientRects().length)
+      .map(el => ({ text: el.tagName === "SELECT" ? el.getAttribute("aria-label") : el.textContent.trim(), cut: el.tagName !== "SELECT" && el.scrollWidth > el.clientWidth + 1, ...box(el) }));
+    return {
+      bar: box(visible), controls,
+      ramp: box(visible.parentElement.querySelector('[data-testid="shell-v2-station-ramp"]')),
+      banner: box(document.querySelector('[data-testid="usage-mock-banner"]')),
+    };
+  });
+  const { bar, ramp, banner, controls } = got;
+  const problems = [];
+  if (bar.b - bar.t > 35) problems.push(`bar is ${bar.b - bar.t}px tall`);
+  if (ramp.b > bar.t + 0.5) problems.push("title bar overlaps the toolbar");
+  if (banner.t < bar.b - 0.5) problems.push("banner overlaps the toolbar");
+  controls.sort((a, b) => a.l - b.l).forEach((c, i) => {
+    if (c.t < bar.t - 0.5 || c.b > bar.b + 0.5 || c.l < bar.l - 0.5 || c.r > bar.r + 0.5) problems.push(`"${c.text}" leaves the bar`);
+    if (c.cut) problems.push(`"${c.text}" is cut off`);
+    if (i && c.l < controls[i - 1].r - 0.5) problems.push(`"${c.text}" overlaps "${controls[i - 1].text}"`);
+  });
+  assert.deepEqual(problems, [], `${label}: ${JSON.stringify(got)}`);
+}
+
+for (const [width, height] of [[1440, 900], [1920, 1080]]) {
+  test(`hub240: Set a cap follows the header's project from Decide and Home, on a one-line toolbar (${width}x${height})`, { skip }, async t => {
+    await ensureDist();
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+      const { page } = await openPage({
+        routeHandlers: twoProjectRoutes(),
+        url: `${baseUrl}/?demo=1&riff=1&team=vibesquad`,
+        contextOptions: { viewport: { width, height }, colorScheme: "dark" },
+        initScript: DARK_INIT,
+        defaultTimeout: 10_000,
+      });
+      const shot = name => page.screenshot({ path: join(shotsDir, `hub240-${name}-${width}x${height}.png`), animations: "disabled" });
+      const urlTeam = () => new URL(page.url()).searchParams.get("team");
+      await page.getByTestId("shell-v2-station-strip").waitFor({ timeout: 20_000 });
+
+      // Decide drops ?team= while the header still names the project
+      await page.locator(".shell-v2-mock-decide button").first().click();
+      await page.waitForFunction(() => !new URLSearchParams(location.search).get("team"));
+      assert.equal(await headerProject(page), "VibeSquad");
+      await openUsageTab(page);
+      assert.equal(urlTeam(), null);
+      await assertCapFor(page, "VibeSquad");
+      await assertToolbarOneLine(page, "enabled");
+      await shot("decide-usage");
+
+      // Another project in the header moves the cap with it
+      await pickHeaderProject(page, "PixelForge");
+      await openUsageTab(page);
+      await assertCapFor(page, "PixelForge");
+
+      // Home is every project: nothing is guessed, and the page's own filter is a choice
+      await page.getByTestId("shell-v2-wordmark").click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-project"]')?.textContent?.trim() === "All projects");
+      await openUsageTab(page);
+      assert.equal(await headerProject(page), "All projects");
+      await assertCapOff(page);
+      await assertToolbarOneLine(page, "disabled");
+      await shot("home-usage-no-project");
+      await page.getByTestId("usage-mock-squad-select").selectOption("pixelforge");
+      await assertCapFor(page, "PixelForge");
+      await assertToolbarOneLine(page, "filter picked");
+
+      // Home, then a project in the header: the header's project wins over a filter left from before
+      await pickHeaderProject(page, "VibeSquad");
+      await openUsageTab(page);
+      await assertCapFor(page, "VibeSquad");
+      await assertToolbarOneLine(page, "from Home");
+      await shot("home-usage");
+    });
+  });
+}
