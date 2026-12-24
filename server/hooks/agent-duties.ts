@@ -165,7 +165,7 @@ import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model-guard.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, reportsFailure, reviewTurnText, reviewVerdict, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, reportsFailure, reviewTurnText, reviewVerdict, UNTYPED_FAIL_TAG, verdictEdgeText, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -1147,15 +1147,18 @@ export function statesVerdict(text: string): boolean {
  * one gets NO-VERDICT, never a PASS; anyone else keeps the first non-blank line as before.
  */
 export function unverifiedDigestText(why: string, last: string, worker?: { title?: string | null; labels?: Labels } | null, opts?: { finalMessage?: string }): string | null {
+  const reviewer = isReviewerAgent(worker);
+  // idea-3584: for non-reviewers, only verdict lines at the head or tail count; reviewers still scan the full turn.
+  const scanText = reviewer ? last : verdictEdgeText(last);
   // A lowercase FAIL attempt (`fail crit=1 ...`) states a verdict too (rn-50c9aed38f39 M1).
-  const failLine = failureVerdictLine(last);
+  const failLine = failureVerdictLine(scanText);
   if (!statesVerdict(last) && !failLine) return null;
   const head = `UNVERIFIED (digest ${why}): `;
-  const line = extractVerdictLine(last);
+  const line = extractVerdictLine(scanText);
   if (line) return head + line;
-  const snippetSource = opts?.finalMessage !== undefined && isReviewerAgent(worker) ? opts.finalMessage : last;
+  const snippetSource = opts?.finalMessage !== undefined && reviewer ? opts.finalMessage : last;
   const first = snippetSource.split(/\r?\n/).find((l) => l.trim()) ?? "no final message";
-  if (isReviewerAgent(worker)) return head + `NO-VERDICT: ${first}`;
+  if (reviewer) return head + `NO-VERDICT: ${first}`;
   // rn-50c9aed38f39 M1: a non-reviewer's unparsed FAIL attempt is never logged under a passing first line.
   return head + (failLine && !reportsFailure(first) ? failureDigestLabel(failLine) : first);
 }
@@ -1184,7 +1187,7 @@ const INLINE_EXPLICIT_PASS_LINE_RE = /^\s*PASS\s*[:—\-]\s+/;
 const INLINE_STARTS_FAIL_OR_BLOCKED_RE = /^[*_\s]*(?:FAIL(?:ED|URE)?|BLOCKED)\b/i;
 const INLINE_COUNT_BEFORE_FAIL_RE = /(?<![\w.-])[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/gi;
 const INLINE_FIXED_PREFIX_RE = /\b(?:fixed|resolved|repaired)\s+(?:the\s+)?$/i;
-const INLINE_FAIL_BEFORE_COUNT_RE = /\b(?:fail(?:ed|ing|ures?)?)\s*:?\s*[1-9]\d*(?![\w.-])/i;
+const INLINE_FAIL_BEFORE_COUNT_RE = /\b(?:fail(?:ed|ing|ures?)?)\s*:?\s*[1-9]\d*(?![\w./-])/i;
 
 /**
  * idea-2856: the verdict word of a line that leads with it inside markdown, and the line's plain `WORD: rest` form, or null.
@@ -1245,9 +1248,10 @@ function isNoWorkReport(text: string): boolean {
 export function formatInlineDigest(last: string, worker?: InlineDigestWorker | null, opts?: { finalMessage?: string }): string | null {
   const text = inlineDigestText(last, worker, opts);
   if (!text || reportsFailure(text)) return text;
-  // rn-50c9aed38f39 M1: a FAIL attempt anywhere in the final (bare, lowercase, emphasis-wrapped, unparsed) is never digested into
-  // a passing label; the sweep and watch coverage read this line with the same reportsFailure rule.
-  const failLine = failureVerdictLine(String(last ?? ""));
+  // rn-50c9aed38f39 M1 / idea-3584: a FAIL attempt at the head or tail (for non-reviewers) or anywhere in the turn (for
+  // reviewers) is never digested into a passing label; audit rows like `FAIL 1/0/0` in a non-reviewer's body do not flip PASS.
+  const scanText = isReviewerAgent(worker) ? String(last ?? "") : verdictEdgeText(last);
+  const failLine = failureVerdictLine(scanText);
   return failLine ? capDigestLine(failureDigestLabel(failLine)) : text;
 }
 
@@ -1303,22 +1307,26 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
 
   if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(first) && bodyLines.length === 1) return null;
 
+  // idea-3584: for non-reviewers, only verdict lines at the head or tail of the final message set the tag;
+  // audit rows like `FAIL x/y/z` inside the body must not flip a passing report to FAIL.
+  const edgeIndices = bodyLines.length <= 2 ? bodyLines.map((_, i) => i) : [0, bodyLines.length - 1];
+  const edgeText = edgeIndices.map((i) => bodyLines[i]).join("\n");
   // idea-2856: a verdict word inside markdown (`**PASS.**`, `` `FAIL` ``) is that word, never prose for the count heuristic
   // below (which labelled a writer's "**PASS.** M1 fixed" over "2 failing before" as "FAIL: **PASS.** ...").
   const mdLeads = bodyLines.map(markdownVerdictLead);
   // A FAIL line keeps its raw text under a FAIL label (failureDigestLabel); a PASS / NO-VERDICT line shows its plain form.
-  const failIdx = bodyLines.findIndex((l, i) => INLINE_EXPLICIT_FAIL_LINE_RE.test(l) || mdLeads[i]?.word === "FAIL");
+  const failIdx = edgeIndices.find((i) => INLINE_EXPLICIT_FAIL_LINE_RE.test(bodyLines[i]) || mdLeads[i]?.word === "FAIL") ?? -1;
   if (failIdx >= 0) return capDigestLine(failureDigestLabel(bodyLines[failIdx]));
-  // Resolve the whole set of verdict lines before falling back to test output.
+  // Resolve the whole set of verdict lines at the head/tail before falling back to test output.
   // A report may include "fail 2" from the run before the fix (idea-2812).
   const startsFail = INLINE_STARTS_FAIL_OR_BLOCKED_RE.test(first);
   const leadingVerdict = INLINE_LEADING_VERDICT_RE.exec(first)?.[1] ?? mdLeads[0]?.word;
-  if (!startsFail && leadingVerdict !== "NO-VERDICT" && VERDICT_LINE_RE.test(raw)) {
-    return capDigestLine(extractVerdictLine(raw) ?? `NO-VERDICT: ${first}`);
+  if (!startsFail && leadingVerdict !== "NO-VERDICT" && VERDICT_LINE_RE.test(edgeText)) {
+    return capDigestLine(extractVerdictLine(edgeText) ?? `NO-VERDICT: ${first}`);
   }
   if (leadingVerdict) return capDigestLine(mdLeads[0]?.plain ?? first);
   if (!startsFail) {
-    const passIdx = bodyLines.findIndex((l, i) => INLINE_EXPLICIT_PASS_LINE_RE.test(l) || mdLeads[i]?.word === "PASS");
+    const passIdx = edgeIndices.find((i) => INLINE_EXPLICIT_PASS_LINE_RE.test(bodyLines[i]) || mdLeads[i]?.word === "PASS") ?? -1;
     if (passIdx >= 0) return capDigestLine(mdLeads[passIdx]?.plain ?? bodyLines[passIdx]);
   }
 

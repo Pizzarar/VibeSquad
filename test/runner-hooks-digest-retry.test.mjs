@@ -836,3 +836,31 @@ test('idea-3585: reviewer done digest quotes the final assistant message, never 
     host.dispose();
   }
 });
+
+test('idea-3584: body audit rows like FAIL x/y/z do not tag a passing implementer digest as FAIL; head/tail FAIL still fails', () => {
+  const impl = { profile: 'Implement', labels: { role: 'worker', profile: 'Implement' } };
+  const passWithAuditRows = [
+    'PASS: committed fix abc1234',
+    '',
+    'Audit rows verified:',
+    'FAIL 1/0/0 deadbeef (old round before fix)',
+    'FAIL 0/2/1 cafebabe (expected negative test)',
+    'FAIL: row 3 had wrong count (resolved)',
+    '',
+    'All 42 tests green.',
+  ].join('\n');
+  assert.equal(formatInlineDigest(passWithAuditRows, impl), 'PASS: committed fix abc1234');
+  // Heading before PASS head still skips body FAIL rows.
+  assert.equal(formatInlineDigest(`## Report\n${passWithAuditRows}`, impl), 'PASS: committed fix abc1234');
+  // No explicit PASS prefix + FAIL 1/0/0 audit row in body does not trigger the test-count heuristic.
+  const committedBodyFail = [
+    'Committed fix abc1234',
+    'FAIL 1/0/0 deadbeef (historical audit row)',
+    'All 42 tests green.',
+  ].join('\n');
+  assert.equal(formatInlineDigest(committedBodyFail, impl), 'PASS: Committed fix abc1234');
+  // Real FAIL at head or tail still yields FAIL.
+  assert.equal(formatInlineDigest('FAIL 1/0/0 abc1234\nH1: broken guard\nDone.', impl), 'FAIL 1/0/0 abc1234');
+  assert.equal(formatInlineDigest('FAIL: 2 tests red\nDetails\nDone.', impl), 'FAIL: 2 tests red');
+  assert.equal(formatInlineDigest('PASS: tried fix\nNotes\nFAIL 1/0/0 abc1234', impl), 'FAIL 1/0/0 abc1234');
+});

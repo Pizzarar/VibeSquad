@@ -298,6 +298,22 @@ function lastLine(text) {
   return "";
 }
 
+const PURE_HEADING_RE = /^(?:#{1,6}(?:\s+.*)?|[-=*_]{3,})$/;
+
+/** idea-3584: the head and tail substantive lines of a message (skipping blank lines, transport noise, and pure markdown
+ * headings when substantive lines exist). Used for non-reviewer digests so audit rows like `FAIL 1/0/0` inside the body
+ * do not tag a passing report as FAIL. Reviewers still scan the full turn (idea-2727 / idea-2804). */
+export function verdictEdgeText(text) {
+  const all = String(text ?? "")
+    .split(/\r?\n/)
+    .filter((l) => l.trim() && !TRANSPORT_NOISE_RE.test(l))
+    .map((l) => l.replace(/\s+$/, ""));
+  if (!all.length) return "";
+  const substantive = all.filter((l) => !PURE_HEADING_RE.test(l.trim()));
+  const lines = substantive.length ? substantive : all;
+  return lines.length === 1 ? lines[0] : `${lines[0]}\n${lines[lines.length - 1]}`;
+}
+
 // A malformed PASS can be corrected in the same message. Even an incomplete FAIL
 // still blocks approval, so scan the whole message before choosing a verdict.
 function scanVerdicts(text) {
@@ -500,7 +516,9 @@ const LEAD_WORD_RE = /^\s*[*_`]*(PASS|FAIL)\b[*_`]*\s*[:.!]?[*_`]*\s*/;
  */
 export function digestVerdictText({ workerText, digestText, reviewer = false, profile = null }) {
   const digest = String(digestText ?? "").trim();
-  const line = extractVerdictLine(workerText);
+  // idea-3584: for non-reviewers, only verdict lines at the head or tail count; reviewers still scan the full turn (idea-2727).
+  const scanText = reviewer ? workerText : verdictEdgeText(workerText);
+  const line = extractVerdictLine(scanText);
   const lead = LEAD_WORD_RE.exec(digest);
   const digestWord = lead ? lead[1] : (/\b(PASS|FAIL)\b/.exec(digest)?.[1] ?? null);
   const summary = (lead ? digest.slice(lead[0].length) : digest).trim();
@@ -526,8 +544,9 @@ export function digestVerdictText({ workerText, digestText, reviewer = false, pr
     }
     return { text: `NO-VERDICT: ${summary || "reviewer's final message has no PASS|FAIL H/M/L <hash> line"}`, verdictLine: null, mismatch: false, noVerdict: true };
   }
-  // rn-50c9aed38f39 M1: a non-reviewer's (plain worker, UX reviewer) unparsed FAIL attempt is never digested into a pass.
-  const failLine = reportsFailure(digest) ? null : failureVerdictLine(workerText);
+  // rn-50c9aed38f39 M1 / idea-3584: a non-reviewer's (plain worker, UX reviewer) unparsed FAIL attempt at the head or tail is
+  // never digested into a pass; audit rows strictly inside the body do not flip a passing report to FAIL.
+  const failLine = reportsFailure(digest) ? null : failureVerdictLine(scanText);
   if (failLine) {
     const mismatch = digestWord === "PASS";
     const rest = mismatch ? `VERDICT-MISMATCH: digest said PASS, the worker's FAIL line wins${summary ? `; ${summary}` : ""}` : summary;
