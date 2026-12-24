@@ -1,10 +1,12 @@
 // Storybook V6 owner marks UI: the useMarks hook (GET/POST /api/storybook/:p/marks), the OK / Redo / Edit trio a Review row
 // or arc line carries, the batch bar on a group/arc header, and the session bar ("End session" = one EFI commit).
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { EntityIndex, SbEntity } from "./storybookLogic";
+import { entityKey, type EntityIndex, type SbEntity } from "./storybookLogic";
 import { allLines, batchMarks, commitSummary, draftRewrite, entityTarget, formMark, hasSessionError, isSessionStatus, markLabel, markState, marksByKey, nextSiblingOks, openContractsHint, progress, siblingOkHint, type Mark, type MarkState, type MarksError, type MarksState, type ServerMark } from "./storybookMarksLogic";
 
 export type MarksApi = {
+  /** Which project these marks belong to. */
+  scope: string;
   state: MarksState;
   busy: boolean;
   /** True while the very first mark of a session is creating the EFI review worktree/branch. */
@@ -96,9 +98,12 @@ export function useMarks(projectId: string, idx: EntityIndex): MarksApi {
     setBusy(true);
     try { await reload(url); } finally { if (cur.current === url) setBusy(false); }
   }, [url, reload]);
-  return { state, busy, starting, error, dismissError, retrySession, lines, byKey, stateOf, mark, commit, lastCommit };
+  return { scope: projectId, state, busy, starting, error, dismissError, retrySession, lines, byKey, stateOf, mark, commit, lastCommit };
 }
 
+
+/** Text typed but not saved yet, by row and form. Kept when the form closes or the owner moves to another scene; gone once saved or cancelled. */
+const unsavedDrafts = new Map<string, string>();
 
 /**
  * OK / Redo / Edit on one entity (a csv line or a contract). data-mark-key 1/2/3 lets the row's keyboard handler press them.
@@ -113,18 +118,20 @@ export function MarkButtons({ e, m }: { e: SbEntity | null | undefined; m: Marks
   if (!e || !hit) return null;
   const st = m.stateOf(e);
   const drafted = draftRewrite(hit.template ?? e);
+  const draftKey = (k: string) => `${m.scope}\u0000${entityKey(e.kind, e.id)}\u0000${k}`;
+  const kept = (k: string) => unsavedDrafts.has(draftKey(k));
   const errBlocked = hasSessionError(m.error, m.state);
   const disabled = m.busy || errBlocked;
   const errTip = "Resolve the review session error in the session bar first";
   const send = async (mk: Omit<Mark, "target">) => {
     setBusyAction(mk.action === "redo" && hit.contract && open === "note" ? "note" : mk.action);
     try {
-      if (await m.mark([{ target: hit.target, ...(hit.contract ? { contract: hit.contract } : {}), ...mk }])) setOpen(null);
+      if (await m.mark([{ target: hit.target, ...(hit.contract ? { contract: hit.contract } : {}), ...mk }])) { if (open) unsavedDrafts.delete(draftKey(open)); setOpen(null); }
     } finally {
       setBusyAction(null);
     }
   };
-  const start = (k: "redo" | "edit" | "note") => { setDraft(k === "redo" ? (st.contractNote || st.note) : k === "note" ? "" : (st.rewrite || drafted || hit.target.seen.replace(/^'(?=[+\-=@])/, ""))); setOpen(open === k ? null : k); };
+  const start = (k: "redo" | "edit" | "note") => { setDraft(unsavedDrafts.get(draftKey(k)) ?? (k === "redo" ? (st.contractNote || st.note) : k === "note" ? "" : (st.rewrite || drafted || hit.target.seen.replace(/^'(?=[+\-=@])/, "")))); setOpen(open === k ? null : k); };
   return (
     <span className="sb-mark" data-testid="sb-mark" data-mark={st.kind}>
       {st.kind === "none" && drafted && <span className="sb-mark-draft" title="Drafted rewrite: OK approves it">Draft: {drafted}</span>}
@@ -159,14 +166,15 @@ export function MarkButtons({ e, m }: { e: SbEntity | null | undefined; m: Marks
           : <button type="button" className={`sb-mbtn sb-mbtn-edit${busyAction === "edit" ? " sb-mbtn-busy" : ""}`} data-mark-key="3" aria-pressed={st.kind === "edit"} aria-expanded={open === "edit"} aria-busy={busyAction === "edit" || undefined} disabled={disabled} title={errBlocked ? errTip : "Edit the text (key 3)"} onClick={() => start("edit")}>Edit</button>}
         {st.kind !== "none" && !hit.contract && <button type="button" className={`sb-mbtn sb-mbtn-clear${busyAction === "clear" ? " sb-mbtn-busy" : ""}`} aria-busy={busyAction === "clear" || undefined} disabled={disabled} title={errBlocked ? errTip : "Undo your mark"} aria-label="Undo mark" onClick={() => void send({ action: "clear" })}>↺</button>}
       </span>
+      {!open && (kept("edit") || kept("redo") || kept("note")) && <span className="sb-mark-hint" data-testid="sb-mark-unsaved">You have unsaved text here. Open {kept("edit") ? "Edit" : kept("redo") ? "Redo" : "Note"} to finish it.</span>}
       {open && (
-        <form className="sb-mark-form" data-testid="sb-mark-form" onSubmit={(ev) => { ev.preventDefault(); void send(formMark(open, draft, hit.contract)); }}>
+        <form className="sb-mark-form" data-testid="sb-mark-form" data-owns-escape="mark" onSubmit={(ev) => { ev.preventDefault(); void send(formMark(open, draft, hit.contract)); }}>
           {open === "note" && <span className="sb-mark-hint">Note for this contract only: the shared {String(e.data?.type ?? "")} title template is not changed.</span>}
           <textarea className="sb-mark-input" aria-label={open === "redo" ? "What should change" : open === "note" ? "Note for this contract" : "New text"} placeholder={open === "redo" ? "What should change?" : open === "note" ? "How should this contract read?" : ""} rows={open === "edit" ? 3 : 2} value={draft} autoFocus
-            onChange={(ev) => setDraft(ev.target.value)} onKeyDown={(ev) => { if (ev.key === "Escape") setOpen(null); if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) (ev.currentTarget.form as HTMLFormElement | null)?.requestSubmit(); ev.stopPropagation(); }} />
+            onChange={(ev) => { setDraft(ev.target.value); unsavedDrafts.set(draftKey(open), ev.target.value); }} onKeyDown={(ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.currentTarget.closest(".sb-mark")?.querySelector<HTMLElement>("[aria-expanded='true']")?.focus(); setOpen(null); } if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) (ev.currentTarget.form as HTMLFormElement | null)?.requestSubmit(); ev.stopPropagation(); }} />
           <span className="sb-mark-formbtns">
             <button type="submit" className={`sb-mbtn sb-mbtn-save${busyAction ? " sb-mbtn-busy" : ""}`} aria-busy={Boolean(busyAction) || undefined} disabled={disabled || !draft.trim()}>{busyAction ? "Saving…" : open === "edit" ? "Save edit" : "Save note"}</button>
-            <button type="button" className="sb-mbtn" onClick={() => setOpen(null)}>Cancel</button>
+            <button type="button" className="sb-mbtn" onClick={() => { unsavedDrafts.delete(draftKey(open)); setOpen(null); }}>Cancel</button>
           </span>
         </form>
       )}
@@ -203,7 +211,7 @@ export function MarkBatch({ entities, label, m }: { entities: SbEntity[]; label?
   );
 }
 
-/** Session bar: branch, pending count, End session (commit), optional post-commit Mark seen, last error. */
+/** Session bar: branch, pending count, Save this review, optional post-commit Mark seen, last error. */
 export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi; onMarkSeen?: () => void; seenBusy?: boolean; canMarkSeen?: boolean }) {
   const n = m.state.marks.length;
   return (
@@ -221,15 +229,15 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi
           </>
         ) : (
           <>
-            <span className="sb-marksbar-full">No review session yet: your first OK / Redo / Edit starts one (an EFI branch, never main).</span>
+            <span className="sb-marksbar-full">No review session yet: your first OK / Redo / Edit starts one (a separate copy, never the main version of the game).</span>
             <span className="sb-marksbar-short">No review session yet · mark a line to start</span>
           </>
         )}
       </span>
-      {m.state.exists && <button type="button" className="sb-btn sb-mbtn-commit" data-testid="sb-end-session" disabled={m.busy || !m.state.pending} title="One commit on the EFI review branch (not pushed)" onClick={() => void m.commit()}>End session (commit)</button>}
+      {m.state.exists && <button type="button" className="sb-btn sb-mbtn-commit" data-testid="sb-end-session" disabled={m.busy || !m.state.pending} title="Saves your marks together in the review copy (not sent anywhere)" onClick={() => void m.commit()}>Save this review</button>}
       {m.lastCommit && <span className="sb-marksbar-ok" data-testid="sb-last-commit">{m.lastCommit}</span>}
       {m.lastCommit && canMarkSeen && onMarkSeen && (
-        <button type="button" className="sb-mbtn sb-marksbar-seen" data-testid="sb-marksbar-seen" disabled={seenBusy} title="Record this snapshot as seen so future sessions show only what changed in EFI" onClick={onMarkSeen}>
+        <button type="button" className="sb-mbtn sb-marksbar-seen" data-testid="sb-marksbar-seen" disabled={seenBusy} title="Record this snapshot as seen so future sessions show only what changed in the game" onClick={onMarkSeen}>
           {seenBusy ? "Saving…" : "Mark seen"}
         </button>
       )}

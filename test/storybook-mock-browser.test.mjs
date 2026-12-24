@@ -4,12 +4,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { buildSnapshot, ADAPTERS } from "../server/storybook/api.mjs";
+import { marksFor } from "../server/storybook/marks.mjs";
+import { FILES, git, makeFakeRepo } from "./storybook-fake-repo.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 const SHOTS = process.env.VS_TEST_STORYBOOK_SHOTS || path.join(os.homedir(), ".cache", "vs-test-tmp", "hub-mock-storybook");
 const REF_IMG = "/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/shots/10-storybook.png";
 const EFI_MINI_PATH = path.resolve("test/fixtures/storybook/efi-mini.json");
 
+const TEST_TMP = os.tmpdir(); // before Playwright setup may move TMPDIR to a browser-only folder, where test git repos do not belong
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
@@ -570,7 +574,7 @@ test("B10 Storybook EFI snapshot honest fallback (no invented endings, durations
   await openStorybookPage(t, { snapshot: efiMini, theme: "dark", width: 1920, height: 1040 }, async ({ page }) => {
     await page.getByTestId("sb-mock-map").waitFor();
     const summary = await page.getByTestId("sb-mock-summary").textContent();
-    assert.match(summary || "", /3 steps, 1 break/);
+    assert.match(summary || "", /3 quests, 1 break/);
     assert.doesNotMatch(summary || "", /ending/i);
     assert.equal(await page.locator(".sb-mock-scene-len").count(), 0, "must not invent duration on EFI quest steps");
     assert.match(await page.getByTestId("sb-mock-flags-note").textContent() || "", /Nothing remembered yet/);
@@ -681,5 +685,109 @@ test("B10 Storybook station: a Refresh error replaces an older chat note", { ski
     await page.getByTestId("sb-refresh").click();
     await note.filter({ hasText: "The story folder is locked." }).waitFor();
     assert.doesNotMatch(await note.textContent() || "", /Nothing was sent/);
+  });
+});
+
+test("B10 Storybook story map: picking a scene shows the route there and what the player remembers", { skip }, async t => {
+  await openStorybookPage(t, {}, async ({ page, pageErrors }) => {
+    const text = id => page.getByTestId(id).textContent();
+    await page.getByTestId("sb-mock-node-vault").click();
+    assert.match(await text("sb-mock-trail"), /^Night arrival, then Customs desk, then Locked archive$/);
+    assert.match(await text("sb-mock-flags"), /Carried the ledger.*Stamped manifest/);
+    assert.match(await text("sb-mock-knows"), /Has met.*Keeper.*Clerk.*Archivist/);
+    await page.getByTestId("sb-mock-node-office").click();
+    assert.doesNotMatch(await text("sb-mock-flags"), /Stamped manifest/, "a scene already played steps back to it");
+    await page.getByTestId("sb-mock-node-hidden_dock").click();
+    await page.getByTestId("sb-mock-cutoff").waitFor();
+
+    // Number keys answer the choice, and keep working scene after scene; a locked choice stays shut.
+    await page.getByTestId("sb-mock-restart").click();
+    await page.getByTestId("sb-mock-scene").focus();
+    await page.keyboard.press("1");
+    await page.keyboard.press("1");
+    await page.keyboard.press("2");
+    assert.match(await text("sb-mock-trail"), /then Locked archive$/);
+
+    // Follow walks one character's scenes.
+    await page.getByTestId("sb-mock-restart").click();
+    await page.getByTestId("sb-mock-follow-clerk").click();
+    assert.match(await text("sb-mock-follow-nav"), /Clerk is in 2 scenes, not this one/);
+    await page.getByTestId("sb-mock-follow-next").click();
+    assert.match(await text("sb-mock-follow-nav"), /Clerk: scene 1 of 2/);
+    await page.getByTestId("sb-mock-follow-next").click();
+    assert.match(await text("sb-mock-follow-nav"), /Clerk: scene 2 of 2/);
+    assert.equal(await page.getByTestId("sb-mock-follow-next").isDisabled(), true);
+    assert.deepEqual(pageErrors, []);
+  });
+});
+
+test("B10 Storybook story map: text edited on the map is saved to a review copy of a fixture game, never its main files", { skip }, async t => {
+  const browserTmp = process.env.TMPDIR;
+  process.env.TMPDIR = TEST_TMP;
+  const sheet = "docs/review/text_review.csv";
+  const rows = FILES[sheet].replace(',popper_2,"Bring', ',popper_2.story,"Bring').replace(',,Dock Runs,', ',popper_2.title,Dock Runs,'); // ids as the real game writes them
+  assert.match(rows, /popper_2\.story.*[^]*popper_2\.title/);
+  const fake = makeFakeRepo({ ...FILES, [sheet]: rows });
+  if (browserTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = browserTmp;
+  try {
+    const snapshot = await buildSnapshot("efi", { resolveProject: async () => ({ adapter: ADAPTERS.efi, repoPath: fake.clone, key: "efi" }) });
+    const api = marksFor(fake.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: (_r, b) => path.join(fake.root, "wt", b.replace(/\//g, "-")) });
+    const mainBefore = git(fake.clone, "rev-parse", "main");
+    await openStorybookPage(t, { snapshot, width: 1440, height: 900 }, async ({ page, pageErrors }) => {
+      let refuse = true;
+      await page.route("**/api/storybook/*/marks", async r => {
+        if (r.request().method() === "GET") return r.fulfill({ json: await api.get() });
+        if (refuse) return r.fulfill({ status: 400, json: { error: "The disk is full." } });
+        return r.fulfill({ json: await api.set(r.request().postDataJSON().marks) });
+      });
+      await page.route("**/api/storybook/*/marks/commit", async r => r.fulfill({ json: await api.commit() }));
+
+      const follow = page.getByTestId("sb-mock-follow").getByRole("button", { name: "Popper", exact: true });
+      assert.equal(await follow.count(), 1, "a character is listed once");
+      await page.getByTestId("sb-mock-node-popper_2").click();
+      const scene = page.getByTestId("sb-mock-scene");
+      assert.equal(await scene.locator(".sb-mock-line").filter({ hasText: "Dock Runs" }).count(), 0, "the title is not dialogue");
+      const line = scene.locator(".sb-mock-line").filter({ has: page.locator("[data-testid=sb-mark]") }).first();
+      const box = line.getByRole("textbox", { name: "New text" });
+      await line.getByRole("button", { name: "Edit" }).click();
+      await box.fill("Thirty clean casings. 2 days.");
+      await box.press("Escape");
+      await line.getByTestId("sb-mark-unsaved").waitFor();
+      await page.getByTestId("sb-mock-back-step").click();
+      await page.getByTestId("sb-mock-node-popper_2").click();
+      await line.getByRole("button", { name: "Edit" }).click();
+      assert.equal(await box.inputValue(), "Thirty clean casings. 2 days.", "typed text survives Esc and a scene change");
+
+      await line.getByRole("button", { name: "Save edit" }).click();
+      await page.getByTestId("sb-marks-error").filter({ hasText: "The disk is full." }).waitFor();
+      assert.equal(await box.inputValue(), "Thirty clean casings. 2 days.", "a refused save keeps the text");
+      assert.equal((await api.get()).marks.filter(m => m.rewrite === "Thirty clean casings. 2 days.").length, 0);
+
+      refuse = false;
+      await line.getByRole("button", { name: "Save edit" }).click();
+      await line.getByText("→ Thirty clean casings. 2 days.").waitFor();
+      assert.equal(await line.getByTestId("sb-mark-unsaved").count(), 0);
+      await page.screenshot({ path: path.join(SHOTS, "storybook-edit-1440.png") });
+      await page.getByTestId("sb-end-session").click();
+      await page.getByTestId("sb-last-commit").waitFor();
+      assert.deepEqual(pageErrors, []);
+    });
+    const after = await api.get();
+    assert.equal(after.marks.filter(m => m.rewrite === "Thirty clean casings. 2 days.").length, 1);
+    assert.equal(after.pending, 0);
+    assert.equal(git(fake.clone, "rev-parse", "main"), mainBefore);
+    assert.equal(git(fake.clone, "status", "--porcelain"), "", "the game's own checkout is untouched");
+  } finally { fake.cleanup(); }
+});
+
+test("B10 Storybook: a failed load offers Try again, and a game with no story says so", { skip }, async t => {
+  await openStorybookPage(t, { snapshot: { broken: true } }, async ({ page }) => {
+    await page.route("**/api/storybook/vibesquad", r => r.fulfill({ status: 500, json: { error: "The story folder is locked." } }));
+    const retry = page.getByTestId("sb-mock-retry");
+    await retry.click();
+    await page.getByRole("alert").filter({ hasText: "The story folder is locked." }).waitFor();
+    await page.route("**/api/storybook/vibesquad", r => r.fulfill({ json: SCENE_SNAPSHOT }));
+    await retry.click();
+    await page.getByTestId("sb-mock-map").waitFor();
   });
 });

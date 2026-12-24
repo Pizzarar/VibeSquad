@@ -63,7 +63,7 @@ export const GUIDE_STEPS: readonly GuideStep[] = [
   {
     id: "session",
     title: "End your session safely",
-    body: "End session commits your marks to a separate EFI review branch—it never touches EFI main, and merging is always your call.",
+    body: "Save this review keeps your marks together in a separate review copy, so the game itself does not change until you merge it.",
     cta: "Show me",
     target: { tab: "review", scrollTestId: "sb-end-session", fallbackScrollTestId: "sb-marksbar", highlight: true },
   },

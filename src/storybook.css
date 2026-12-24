@@ -1172,6 +1172,34 @@ html[data-skin="final-mock"] .sb-mock-quiet {
   font-size: 13px;
 }
 
+html[data-skin="final-mock"] .sb-mock-follow-nav {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-left: auto;
+  color: var(--sb-text2);
+  font-size: 13px;
+}
+html[data-skin="final-mock"] .sb-mock-follow-nav button:disabled { color: var(--sb-text2); cursor: default; text-decoration: none; }
+html[data-skin="final-mock"] .sb-mock-scene:focus { outline: none; }
+html[data-skin="final-mock"] .sb-mock-title-edit {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: -6px 0 12px;
+}
+html[data-skin="final-mock"] .sb-mock-opens { margin: 0 0 12px; }
+html[data-skin="final-mock"] .sb-mock-scene .sb-mark { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+html[data-skin="final-mock"] .sb-mock-scene .sb-mark { justify-content: flex-start; }
+html[data-skin="final-mock"] .sb-mock-title-edit .sb-mark { margin-top: 0; }
+html[data-skin="final-mock"] .sb-mock-scene .sb-mbtn { border-radius: 0; }
+html[data-skin="final-mock"] .sb-mock-save { max-width: 640px; margin-top: 14px; }
+html[data-skin="final-mock"] .sb-mock-more { margin-top: 6px; color: var(--sb-text); text-align: left; }
+html[data-skin="final-mock"] .sb-mock-knows { margin: 10px 0; font-size: 13px; color: var(--sb-text); overflow-wrap: anywhere; }
+html[data-skin="final-mock"] .sb-mock-knows dt { color: var(--sb-text2); }
+html[data-skin="final-mock"] .sb-mock-knows dd { margin: 0 0 8px; }
+
 /* Classic tabs container when opened via Views menu under final-mock */
 html[data-skin="final-mock"] .sb-mock-tabs-scroll {
   flex: 1 1 0;
