@@ -9,7 +9,8 @@ describe("no Paseo daemon is ever started or reached", () => {
   test("serve.mjs has no daemon autostart, listen-exposure check or /ws proxy", async () => {
     const s = read("server/serve.mjs");
     assert.doesNotMatch(s, /ensurePaseoDaemon|shouldAutoStartPaseoDaemon|checkDaemonListenExposure|proxyUpgrade|readPaseo/);
-    assert.doesNotMatch(s, /on\("upgrade"/);
+    // The only allowed upgrade listener is the owner-gated device stream (server/device-ws.mjs).
+    assert.doesNotMatch(s, /on\("upgrade",(?!\s*deviceRoutes\.upgradeListener\b)/);
     const mod = await import("../server/serve.mjs");
     assert.equal("shouldAutoStartPaseoDaemon" in mod, false);
   });
