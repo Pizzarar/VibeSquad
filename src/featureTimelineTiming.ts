@@ -28,6 +28,7 @@ import {
   shaSetHas,
   shaSetsConflict,
   shaSetsOverlap,
+  titleKey,
   workerWrites,
   type FeatureTimeline,
   type FeatureTimelineInput,
@@ -1211,7 +1212,6 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   // Today's landings known only from history: one row per feature, so the features behind "finished today" can be seen.
   // Landings of the same unit or the same feature name join (the newest name wins). A feature still on the page, or already in the
   // finished list, does not get a second row.
-  const titleKey = (name: string) => low(name).replace(/\b(?:the|an?)\b/g, " ").replace(/[^a-z0-9]+/g, " ").trim();
   const team = input.views.find(v => sameStr(v.team.id, input.projectId))?.team;
   const taken = new Set([input.projectId, clean(team?.name), ...[...timeline.shown, ...timeline.quiet, ...finishedRows].map(x => x.name)].map(titleKey));
   const landedToday = completions.filter(c => c.source === "history" && c.name && c.endedAt !== null && c.endedAt >= todayStartEtMs && c.endedAt <= now)

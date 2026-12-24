@@ -103,6 +103,9 @@ const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const low = (v: string) => v.toLowerCase();
 const sameStr = (a?: string | null, b?: string | null) => typeof a === "string" && typeof b === "string" && low(a) === low(b);
 
+/** Feature names that differ only in case, spacing, punctuation or an article are the same feature. */
+export const titleKey = (name: string) => low(name).replace(/\b(?:the|an?)\b/g, " ").replace(/[^a-z0-9]+/g, " ").trim();
+
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 
 /** Shared identity helpers (used for row grouping, fallback keys, landing times, dependencies, and history). */
@@ -972,18 +975,56 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   });
 
   // A crashed or idle agent nobody archived must not keep merged work on the page. A row is finished only when every unit and work item it
-  // names has a recorded landing later than the last activity of all agents and runs in it. Anything unrecorded or later keeps the row.
+  // covers has a recorded landing later than the last activity of all agents and runs in it. That includes units whose agents were archived:
+  // history is their only trace. Anything unrecorded or later keeps the row.
   const ms = (v: unknown): number => (typeof v === "string" ? Date.parse(v) : typeof v === "number" ? v : NaN);
-  const historyUnits = Array.isArray(history?.units) ? history.units : [];
+  const historyUnits = (Array.isArray(history?.units) ? history.units : []).filter(Boolean);
   const everyone = [...new Map([...(view?.lanes ?? []).flatMap(l => l.members), ...(view?.members ?? [])].map(m => [m.agent.id, m])).values()];
   const labelOnly = new Map((Array.isArray(history?.labelOnly) ? history.labelOnly : []).map(l => [l.agentId, l]));
   type Landing = { at: number; sha: string };
-  const landingOf = (isMine: (u: (typeof historyUnits)[number]) => boolean, signs: number[]): Landing | null => {
-    const recs = historyUnits.filter(u => u && isMine(u));
+  const unitOf = (u: (typeof historyUnits)[number]) => low(clean(u.unit));
+  const featureOfUnit = (u: (typeof historyUnits)[number]) => low(clean(u.feature).replace(/\s+/g, " "));
+  const signsOf = (m: Member): number[] => {
+    const a = m.agent as PaseoAgent & { lastActivityAt?: string | null };
+    if (a.status === "running" || a.status === "initializing") return [Infinity];
+    // A label written on a parked agent moves these two times without any work. Past seenAt the scan knows nothing, so the time counts.
+    const l = labelOnly.get(a.id);
+    const worked = (t: number) => (l && t <= l.seenAt ? Math.min(t, l.workAt) : t);
+    const at = [...[a.lastActivityAt, a.updatedAt].map(ms).map(worked), ...[a.lastUserMessageAt, a.openToolSince].map(ms)].filter(Number.isFinite);
+    return at.length ? at : [Infinity];
+  };
+  /** The unit's newest landing, or null when there is none or anything happened in the unit after it. With `workIds`, records and agents
+   *  of other work in a reused worktree are left out: their merge and their activity say nothing about this work. */
+  const landingOfUnit = (unit: string, workIds?: ReadonlySet<string>): Landing | null => {
+    const mine = (id: unknown) => { const k = low(clean(id)); return !workIds?.size || !k || workIds.has(k); };
+    const recs = historyUnits.filter(u => unitOf(u) === unit && mine(u.workId));
     const hit = recs.filter(u => Number.isFinite(u.landedAt) && u.landedAt! <= now).sort((a, b) => b.landedAt! - a.landedAt!)[0];
     if (!hit) return null;
-    const last = [...signs, ...recs.flatMap(u => [u.writerStartAt, u.lastEventAt]).filter((t): t is number => typeof t === "number")];
+    const last = [
+      ...recs.flatMap(u => [u.writerStartAt, u.lastEventAt]).filter((t): t is number => typeof t === "number"),
+      ...everyone.filter(m => wtOf(m)?.unit === unit && mine(labelsOf(m.agent)["vs.work-id"])).flatMap(signsOf),
+    ];
     return last.every(t => t < hit.landedAt!) ? { at: hit.landedAt!, sha: low(clean(hit.landedSha)) } : null;
+  };
+  /** One landing per unit of the work item (named by work id, or by the attempt that ran it), or null when any is missing. */
+  const landingsOfWork = (w: SchedulerWork): Landing[] | null => {
+    const id = low(w.workId);
+    const runs = new Set<string>();
+    for (const r of [w, ...(w.dispatch?.attempts ?? [])] as { agentId?: unknown; runId?: unknown; attemptId?: unknown; id?: unknown }[]) {
+      for (const v of [r?.agentId, r?.runId, r?.attemptId, r?.id]) if (clean(v)) runs.add(low(clean(v)));
+    }
+    const names = new Set(historyUnits.filter(u => {
+      const uw = low(clean(u.workId));
+      return uw ? uw === id : unitOf(u) === id || [u.agentId, u.runId, u.attemptId].some(v => runs.has(low(clean(v))));
+    }).map(unitOf));
+    const landings = [...names].map(unit => landingOfUnit(unit, new Set([id])));
+    if (!landings.length || !landings.every((l): l is Landing => l !== null)) return null;
+    // The record and any attempt outside a worktree belong to no single unit: they only have to be older than the last landing.
+    const newest = Math.max(...landings.map(l => l.at));
+    const signs = [w.updatedAt, w.retired?.ts, w.heldAt, w.parkedAt, w.resumedAt, w.publish?.startedAt, w.publish?.finishedAt,
+      ...(w.checkpoints ?? []).map(c => c?.ts), ...(w.dispatch?.attempts ?? []).map(a => a?.ts)].map(ms).filter(Number.isFinite);
+    const loose = everyone.filter(m => !wtOf(m) && runs.has(low(m.agent.id))).flatMap(signsOf);
+    return [...signs, ...loose].every(t => t < newest) ? landings : null;
   };
   const landingOfRow = (r: FeatureRow): LandedRow | null => {
     if (!historyUnits.length || (r.state !== "errored" && r.state !== "idle")) return null;
@@ -1003,31 +1044,16 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       if (wt) rowUnits.add(wt.unit);
       else if (!attemptIds.has(m.agent.id)) return null; // Work outside a recorded unit: cannot tell.
     }
+    if (feat) for (const u of historyUnits) if (featureOfUnit(u) === feat || (titleKey(feat) && titleKey(clean(u.feature)) === titleKey(feat))) rowUnits.add(unitOf(u));
     if (!rowUnits.size && !rowWorks.length) return null;
-    const signsOf = (m: Member): number[] => {
-      const a = m.agent as PaseoAgent & { lastActivityAt?: string | null };
-      if (a.status === "running" || a.status === "initializing") return [Infinity];
-      // A label written on a parked agent moves these two times without any work. Past seenAt the scan knows nothing, so the time counts.
-      const l = labelOnly.get(a.id);
-      const worked = (t: number) => (l && t <= l.seenAt ? Math.min(t, l.workAt) : t);
-      const at = [...[a.lastActivityAt, a.updatedAt].map(ms).map(worked), ...[a.lastUserMessageAt, a.openToolSince].map(ms)].filter(Number.isFinite);
-      return at.length ? at : [Infinity];
-    };
-    const landings: (Landing | null)[] = [];
-    for (const unit of rowUnits) {
-      landings.push(landingOf(u => low(clean(u.unit)) === unit, everyone.filter(m => wtOf(m)?.unit === unit).flatMap(signsOf)));
+    const rowWorkIds = new Set(rowWorks.map(w => low(w.workId)));
+    const landings: Landing[] = [];
+    for (const found of [...[...rowUnits].map(unit => [landingOfUnit(unit, rowWorkIds)]), ...rowWorks.map(landingsOfWork)]) {
+      for (const l of found ?? [null]) { if (!l) return null; landings.push(l); }
     }
-    for (const w of rowWorks) {
-      const id = low(w.workId);
-      const signs = [w.updatedAt, w.retired?.ts, w.heldAt, w.parkedAt, w.resumedAt, w.publish?.startedAt, w.publish?.finishedAt,
-        ...(w.checkpoints ?? []).map(c => c?.ts), ...(w.dispatch?.attempts ?? []).map(a => a?.ts)].map(ms).filter(Number.isFinite);
-      landings.push(landingOf(u => low(clean(u.workId)) === id || (!clean(u.workId) && low(clean(u.unit)) === id),
-        [...signs, ...everyone.filter(m => attemptIds.has(m.agent.id)).flatMap(signsOf)]));
-    }
-    if (!landings.every((l): l is Landing => l !== null)) return null;
     return {
       row: r, landedAt: Math.max(...landings.map(l => l.at)), shas: landings.map(l => l.sha).filter(Boolean),
-      units: [...rowUnits, ...rowWorks.map(w => low(w.workId))],
+      units: [...rowUnits, ...rowWorkIds],
     };
   };
   const landedRows = activeRows.map(landingOfRow).filter((l): l is LandedRow => l !== null);
