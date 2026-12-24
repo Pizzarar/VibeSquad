@@ -143,6 +143,28 @@ test("dependsOnMerge unmet -> waiting-merge, then runs once the named branch is 
   assert.equal(f.ref("master"), f.master);
 });
 
+test("idea-3659: dependsOnMerge target in an unknown state (missing or symref) stays gated, never ready", async t => {
+  // Missing branch ref (unknown target): unit stays waiting-merge and pending with no dispatch; sibling still runs.
+  {
+    const f = await fixture(t, { units: 2 });
+    await ready(f, u => u.id === "u1" ? { ...u, dependsOnMerge: "missing-unknown-branch" } : u);
+    await f.tick();
+    assert.equal(f.unit("u1").waiting, "waiting-merge");
+    assert.equal(f.unit("u1").status, "pending");
+    assert.equal(f.calls.some(c => c.unitId === "u1"), false, "missing dependsOnMerge target must never dispatch");
+    assert.equal(f.unit("u2").status, "merged", "unrelated sibling still runs and merges");
+  }
+  // Symbolic ref (not a plain branch): tick stops with INVALID_BRANCH and never dispatches the unit.
+  {
+    const f = await fixture(t, { units: 1 });
+    f.git("symbolic-ref", "refs/heads/sym-unknown", "refs/heads/master");
+    await ready(f, u => u.id === "u1" ? { ...u, dependsOnMerge: "sym-unknown" } : u);
+    await assert.rejects(() => f.tick(), err => err?.code === "INVALID_BRANCH");
+    assert.equal(f.unit("u1").status, "pending");
+    assert.equal(f.calls.length, 0, "invalid dependsOnMerge target must never dispatch");
+  }
+});
+
 test("stale run id is refused at dispatch: no dispatch call", async t => {
   const f = await fixture(t, { units: 1 });
   await ready(f);
