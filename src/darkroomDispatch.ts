@@ -29,8 +29,11 @@ export function resolveDarkroomTargets(agents: readonly Target[], { projectId, s
   const artAgents = [...painters, ...directors];
   const defaultTarget = artAgents[0] ?? otherAgents.find(a => a.id === selectedAgentId)
     ?? otherAgents.find(a => a.labels.role === "lead" || a.labels.role === "brainstorm") ?? otherAgents[0];
-  return { defaultTarget, artAgents, painters, otherAgents, hasArtAgent: artAgents.length > 0 };
+  return { defaultTarget, artAgents, otherAgents, hasArtAgent: artAgents.length > 0 };
 }
+
+export const onlyPainters = <T extends Pick<Target, "labels">>(agents: readonly T[]) =>
+  agents.filter(({ labels }) => ART_PAINTERS.has(labels.profile?.trim() || (labels.role ?? "").trim().replaceAll("-", " ").replace(/\b\w/g, c => c.toUpperCase())));
 
 type ExportPayload = ReturnType<typeof buildDarkroomExportPayload>;
 type Attachment = { data: string; mimeType: string };

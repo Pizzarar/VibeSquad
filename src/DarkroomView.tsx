@@ -6,7 +6,7 @@ import {
   annotationLabel, buildDarkroomExportPayload, containsImagePoint, normalizeDragBox, renderAnnotationThumbnail, screenToNatural,
   type Annotation, type Bbox,
 } from "./darkroomAnnotate";
-import { assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, assembleNewTakeBrief, batchTarget, resolveDarkroomTargets, type DarkroomLook } from "./darkroomDispatch";
+import { assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, assembleNewTakeBrief, batchTarget, onlyPainters, resolveDarkroomTargets, type DarkroomLook } from "./darkroomDispatch";
 import { DEMO, prepareMessage, sendMessage } from "./paseo";
 import type { TeamView } from "./teams";
 import { selectAgent, useSelectedId } from "./ui";
@@ -478,6 +478,7 @@ function DeleteButton({ label, disabled, onDelete }: {
   }, [deadline, disabled]);
 
   return <button type="button" disabled={disabled} data-confirm-delete={deadline && !disabled ? "" : undefined}
+    data-owns-escape={deadline && !disabled ? "" : undefined}
     onBlur={() => setDeadline(0)}
     onKeyDown={(e) => {
       if (e.key !== "Escape" || !deadline) return;
@@ -764,7 +765,8 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     };
   }, [watching]);
 
-  // Esc closes the send list, then the big compare view. Capture order: this runs before the page's own Esc.
+  // Esc closes the send list, then the big compare view. data-owns-escape makes the station strip leave the key to us.
+  const ownsEscape = mockSkin && (confirming || mockMode === "compare") ? "" : undefined;
   useEffect(() => {
     if (!mockSkin || hidden || (!confirming && mockMode !== "compare")) return;
     const key = (e: KeyboardEvent) => {
@@ -797,6 +799,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
       saved = true;
       for (const other of release) onChange([other], (await mutateBoardAssets(cwd, "status", [other], "NEEDS_REVIEW")).change);
       setNotice(`Keeping this take of ${card.title}.`);
+      scroll.current?.focus({ preventScroll: true }); // The pressed button is gone; keep the keyboard on this page.
     } catch (error) {
       const why = error instanceof Error ? error.message : "Could not update this asset.";
       setActionError(saved ? "Your pick is saved, but the earlier one is still marked too. " + why : why);
@@ -905,7 +908,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     }
   };
 
-  const addSlotPopover = <div id="dr-add-slot" className="dr-slot-popover" popover="auto" ref={addSlot} aria-labelledby="dr-add-slot-title">
+  const addSlotPopover = <div id="dr-add-slot" className="dr-slot-popover" popover="auto" data-owns-escape="" ref={addSlot} aria-labelledby="dr-add-slot-title">
     <h2 id="dr-add-slot-title">{!mockSkin ? "Add Missing Art Slot" : newPlace ? "Start a new place" : "Add a piece this project needs"}</h2>
     {mockSkin && newPlace && <p className="dr-mock-aside-muted">Name the place and the first piece it needs.</p>}
     <form onSubmit={(e) => {
@@ -1090,7 +1093,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     const anchorTitle = styleAnchor?.asset ? subjectTitle(styleAnchor.asset.name) : styleAnchor?.ref;
 
     const placeToolbar = (
-      <div className="dr-mock-subbar" role="toolbar" aria-label="Places">
+      <div className="dr-mock-subbar" role="toolbar" aria-label="Places" data-owns-escape={ownsEscape}>
         <button type="button" className="mock-t" aria-pressed={!currentUnit}
           onClick={() => { setActiveUnit(""); setMockSelection(undefined); setConfirming(undefined); }}>All</button>
         {units.map((unit) => <button key={unit} type="button" className="mock-t" aria-pressed={currentUnit === unit}
@@ -1105,7 +1108,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
       </div>
     );
 
-    return <section className="dr-board" aria-label="Art Board" hidden={hidden}>
+    return <section className="dr-board" aria-label="Art Board" hidden={hidden} data-owns-escape={ownsEscape}>
       {inMockFrame && !hidden ? <StationSubbar>{placeToolbar}</StationSubbar> : placeToolbar}
       {addSlotPopover}
       <div className="dr-mock-viewbar">
@@ -1185,7 +1188,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
         {notice && <div role="status">{notice}</div>}
       </div>}
       <div className="dr-mock-body">
-        <div className="dr-board-scroll dr-mock-main" ref={scroll}>
+        <div className="dr-board-scroll dr-mock-main" ref={scroll} tabIndex={-1}>
           {loading && !error && <p className="dr-mock-empty" role="status">Indexing media…</p>}
           {!loading && !error && mockMode === "overview" && (
             !mockGroups.length
@@ -1873,7 +1876,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const visualProjectAssets = useMemo(() => partitionDarkroomAudio(projectAssets).visual, [projectAssets]);
 
   return (
-    <main className={mockSkin ? "dr-root dr-mock-root" : "dr-root"}>
+    <main className={mockSkin ? "dr-root dr-mock-root" : "dr-root"} data-owns-escape={stageOpen && inMockFrame ? "" : undefined}>
       {!stageOpen && !inMockFrame && (mockSkin
         ? <header className="dr-header mock-ramp dr-mock-ramp">
             <h1 className="mock-px">Darkroom: {name}</h1>
@@ -2082,7 +2085,7 @@ export function DarkroomHost({ project, needsYou, onNeedsYou, onJump }: {
     { projectId: target.projectId, selectedAgentId },
   );
   return <DarkroomView key={target.projectId} projectId={target.projectId} name={project?.team.name ?? target.name}
-    onClose={closeDarkroom} needsYou={needsYou} onNeedsYou={onNeedsYou} artAgent={targets.artAgents[0]} batchAgent={batchTarget(targets)} painters={targets.painters}
+    onClose={closeDarkroom} needsYou={needsYou} onNeedsYou={onNeedsYou} artAgent={targets.artAgents[0]} batchAgent={batchTarget(targets)} painters={onlyPainters(targets.artAgents)}
     inspector={(asset, annotationCount, controls, buildExport) => buildExport &&
       <DispatchFooter key={asset && assetKey(asset)} targets={targets} controls={controls} annotationCount={annotationCount} buildExport={buildExport} onJump={onJump} />} />;
 }
@@ -2097,7 +2100,7 @@ export function DarkroomStationView({ projectId, view }: { projectId: string; vi
     view?.members.map(({ agent, team }) => ({ ...agent, teamId: team.id })) ?? [],
     { projectId: view?.team.id ?? projectId, selectedAgentId },
   );
-  return <DarkroomView projectId={projectId} name={name} onClose={() => {}} artAgent={targets.artAgents[0]} batchAgent={batchTarget(targets)} painters={targets.painters}
+  return <DarkroomView projectId={projectId} name={name} onClose={() => {}} artAgent={targets.artAgents[0]} batchAgent={batchTarget(targets)} painters={onlyPainters(targets.artAgents)}
     inspector={(asset, annotationCount, controls, buildExport) => buildExport &&
       <DispatchFooter key={asset && assetKey(asset)} targets={targets} controls={controls} annotationCount={annotationCount} buildExport={buildExport} onJump={selectAgent} />} />;
 }

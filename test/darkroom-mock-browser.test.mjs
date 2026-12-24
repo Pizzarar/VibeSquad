@@ -227,7 +227,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     // Verify "Say what's off" opens Stage view and "← Board" returns.
     await page.getByRole("button", { name: "Say what’s off", exact: true }).click();
     await page.getByTestId("darkroom-stage").waitFor();
-    await page.getByRole("button", { name: "← Board", exact: true }).click();
+    await page.keyboard.press("Escape"); // Back to the board, not out of the Darkroom.
     await page.locator(".dr-mock-groups").waitFor();
 
     // Verify unit Beta shows honest style anchor fallback (no fake swatches/prose).

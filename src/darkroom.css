@@ -1332,6 +1332,8 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-take-waiting {
   text-align: center;
 }
 
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-main:focus { outline: none; }
+
 /* Compare bigger: every take of one piece, large, with the pick under each */
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-compare { padding: 18px 20px; }
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-compare-grid {
