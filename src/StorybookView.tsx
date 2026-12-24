@@ -865,8 +865,8 @@ function findingTitle(f: SbSnapshot["findings"][number], ent: SbEntity | null | 
   return ent ? `${checkLabel(f.check)}: ${cleanTodo(ent.display)}` : checkLabel(f.check);
 }
 
-/** Plain name for a finding with no scene, person or item attached. */
-const LOOSE_FINDING_TITLE: Record<string, string> = { "#3": "Voice guide is out of date" };
+/** The design notes (quest audit, voice guide) disagree with the game: the notes need fixing, not the story. */
+const STALE_NOTES_CHECK = "#3";
 /** Errors and warnings are breaks; info rows are only counted. */
 function findingBreaks(snap: SbSnapshot, idx: EntityIndex, cast: ReadonlyMap<string, string>, nodeOf: (key: string) => string | null): { breaks: StoryMapBreak[]; noteCount: number } {
   const breaks: StoryMapBreak[] = [];
@@ -876,7 +876,7 @@ function findingBreaks(snap: SbSnapshot, idx: EntityIndex, cast: ReadonlyMap<str
     const ent = f.entityRef ? idx.get(f.entityRef.kind, f.entityRef.id) : null;
     breaks.push({
       id: `f:${i}`,
-      title: !ent && LOOSE_FINDING_TITLE[f.check] ? LOOSE_FINDING_TITLE[f.check] : findingTitle(f, ent, cast),
+      title: f.check === STALE_NOTES_CHECK ? `Design notes are out of date${ent ? `: ${cleanTodo(ent.display)}` : ""}` : findingTitle(f, ent, cast),
       desc: f.msg,
       nodeId: f.entityRef ? nodeOf(entityKey(f.entityRef.kind, f.entityRef.id)) : null,
       entity: ent ?? null,
@@ -885,8 +885,9 @@ function findingBreaks(snap: SbSnapshot, idx: EntityIndex, cast: ReadonlyMap<str
     });
   });
   const rank = { error: 0, warn: 1, info: 2 };
-  // Breaks that belong to a scene come first inside each level: those are the ones the map can show.
-  breaks.sort((a, b) => rank[a.severity] - rank[b.severity] || Number(!a.nodeId) - Number(!b.nodeId));
+  // Inside each level: breaks in the game before stale notes, then those the map can show.
+  const stale = (b: StoryMapBreak) => Number(b.check === STALE_NOTES_CHECK);
+  breaks.sort((a, b) => rank[a.severity] - rank[b.severity] || stale(a) - stale(b) || Number(!a.nodeId) - Number(!b.nodeId));
   return { breaks, noteCount };
 }
 
@@ -1500,7 +1501,7 @@ function FinalMockStorybookMap({
   const followPrev = followIds.filter(id => map.order.indexOf(id) < here).pop();
   const followNext = followIds.find(id => map.order.indexOf(id) > here);
   const unit = map.mode === "scenes" ? "scene" : "quest";
-  const shownBreaks = allBreaks ? map.breaks : map.breaks.slice(0, 8);
+  const shownBreaks = allBreaks ? map.breaks : map.breaks.slice(0, 3);
   const canEdit = selected.lines.some(l => entityTarget(l.entity, marks.lines)) || Boolean(entityTarget(selected.titleLine, marks.lines));
   const pickByNumber = (e: React.KeyboardEvent) => {
     if (e.ctrlKey || e.metaKey || e.altKey || !/^[1-9]$/.test(e.key) || (e.target as HTMLElement).closest("input, textarea, select, .sb-mark")) return;
@@ -1568,7 +1569,7 @@ function FinalMockStorybookMap({
               const from = nodeById.get(edge.from);
               const to = nodeById.get(edge.to);
               if (!from || !to) return null;
-              const isPlayed = path.some((id, i) => id === edge.from && path[i + 1] === edge.to);
+              const isPlayed = map.mode === "quests" ? pathSet.has(edge.from) && pathSet.has(edge.to) : path.some((id, i) => id === edge.from && path[i + 1] === edge.to);
               const bothMatch = nodeMatchesFollow(from) && nodeMatchesFollow(to);
               const tone = !bothMatch ? "dim"
                 : edge.broken ? "broken"
@@ -1790,7 +1791,7 @@ function FinalMockStorybookMap({
                     </button>
                   </div>
                 ))}
-                {map.breaks.length > 8 && (
+                {map.breaks.length > 3 && (
                   <button type="button" className="mock-t sb-mock-more" data-testid="sb-mock-more-breaks" aria-expanded={allBreaks} onClick={() => setAllBreaks(v => !v)}>
                     {allBreaks ? "Show fewer" : `Show all ${map.breaks.length}`}
                   </button>
