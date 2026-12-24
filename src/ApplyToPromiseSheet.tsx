@@ -4,6 +4,7 @@ import type { ViewProposal } from "./proposalsViewLogic";
 import { showPinToast } from "./PinIdeas";
 import { formatObjectRef } from "./objectRef";
 import { runnerFetchTimeline } from "./runnerBridge";
+import { describePromiseError } from "./applyToPromiseErrors";
 import type { Entry } from "./Timeline";
 import "./applyToPromise.css";
 
@@ -34,10 +35,25 @@ export function ApplyToPromiseSheet() {
   return source && <CaptureForm key={source.sourceRef} source={source} close={() => setSource(null)} />;
 }
 
+class PromiseApiError extends Error {
+  code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
 async function request(path: string, init: RequestInit) {
   const response = await fetch("/__vibesquad/proposals" + path, init);
-  const body = await response.json();
-  if (!response.ok || !body.ok) throw new Error(body.error ?? "Could not access promises.");
+  let body: { ok?: boolean; error?: string; code?: string; proposals?: ViewProposal[] } = {};
+  try {
+    body = await response.json();
+  } catch {
+    throw new PromiseApiError(`HTTP ${response.status} ${response.statusText}`.trim());
+  }
+  if (!response.ok || !body.ok) {
+    throw new PromiseApiError(body.error ?? (`HTTP ${response.status} ${response.statusText}`.trim() || "Could not access promises."), body.code);
+  }
   return body;
 }
 
@@ -55,7 +71,7 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
   const [proposalId, setProposalId] = useState("");
   const [kind, setKind] = useState<"explore" | "deliver">("explore");
   const [title, setTitle] = useState(source.text.split(/\r?\n/, 1)[0].slice(0, 100));
-  const [error, setError] = useState("");
+  const [error, setError] = useState<{ summary: string; detail: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const existing = choices?.find(p => p.id === proposalId);
   const selectedSha = existing ? source.targetSha ?? existing.targetSha : targetSha.trim() || undefined;
@@ -94,8 +110,12 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
   useEffect(() => {
     const controller = new AbortController();
     request("?" + new URLSearchParams({ teamId, laneId }), { signal: controller.signal })
-      .then(body => { if (!controller.signal.aborted) setChoices(body.proposals); })
-      .catch(err => { if (!controller.signal.aborted) setError(err.message); });
+      .then(body => { if (!controller.signal.aborted) setChoices(body.proposals ?? []); })
+      .catch(err => {
+        if (!controller.signal.aborted) {
+          setError(describePromiseError((err as Error).message, { code: (err as PromiseApiError).code, action: "load" }));
+        }
+      });
     return () => controller.abort();
   }, [teamId, laneId]);
 
@@ -103,7 +123,7 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
     event.preventDefault();
     if (!choices || saving || loadingSource || !excerpt.text.trim()) return;
     setSaving(true);
-    setError("");
+    setError(null);
     try {
       await request("/apply", {
         method: "POST",
@@ -118,7 +138,7 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
       showPinToast(`${correction ? "Correction saved in" : "Captured in"} ${existing?.title ?? title.trim()}`);
       close();
     } catch (err) {
-      setError((err as Error).message);
+      setError(describePromiseError((err as Error).message, { code: (err as PromiseApiError).code, action: "save" }));
       setSaving(false);
     }
   }
@@ -142,7 +162,7 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
           <label htmlFor="promise-capture-lane"><span>Lane</span>
             <select id="promise-capture-lane" aria-label="Lane" value={laneId} disabled={saving} onChange={event => {
               setChoices(undefined);
-              setError("");
+              setError(null);
               setProposalId("");
               setCorrection(false);
               setLaneId(event.target.value);
@@ -183,7 +203,17 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
           </>}
         </>}
         <span>{correction ? "Stops work until the new revision is authorized." : existing ? "Adds a note. Authorization stays unchanged." : "Captures the idea without authorizing work."}</span>
-        {error && <span role="alert">{error}</span>}
+        {error && (
+          <div className="promise-error" role="alert" data-testid="promise-error">
+            <span>{error.summary}</span>
+            {error.detail && (
+              <details>
+                <summary>Details</summary>
+                <code>{error.detail}</code>
+              </details>
+            )}
+          </div>
+        )}
         <footer>
           <button type="button" disabled={saving} onClick={close}>Cancel</button>
           <button type="submit" disabled={!choices || saving || loadingSource || !excerpt.text.trim() || (!existing && !title.trim())}>

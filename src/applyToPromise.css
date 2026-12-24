@@ -23,6 +23,18 @@
   border-left: 3px solid var(--accent, var(--cyan));
 }
 .promise-sheet form > span { color: var(--muted); }
+.promise-sheet .promise-error {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  color: var(--st-err, var(--text));
+  background: var(--st-err-bg, transparent);
+  border: 1px solid var(--st-err, var(--line));
+}
+.promise-sheet .promise-error details { font-size: 12px; color: var(--text-2, var(--muted)); }
+.promise-sheet .promise-error summary { cursor: pointer; }
+.promise-sheet .promise-error code { display: block; margin-top: 4px; overflow-wrap: anywhere; }
 .promise-sheet fieldset, .promise-sheet footer { display: flex; flex-wrap: wrap; gap: 12px; margin: 0; padding: 0; border: 0; }
 .promise-sheet fieldset label { display: flex; align-items: center; gap: 5px; min-height: 32px; cursor: pointer; }
 .promise-sheet input[type=radio] { accent-color: var(--accent, var(--cyan)); }
