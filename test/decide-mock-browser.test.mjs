@@ -349,7 +349,8 @@ async function openDecideSession(t, { theme = "dark", skin = true, plain = false
         ["**/__vibesquad/decisions/answer", async (route) => {
           const payload = route.request().postDataJSON();
           postedAnswers.push(payload);
-          const results = (payload?.answers ?? []).map((a) => ({ id: a.id, choice: a.choice, status: "delivered", summary: a.choice }));
+          const results = fx.answerWith?.(payload?.answers ?? []) ?? (payload?.answers ?? []).map((a) => ({ id: a.id, choice: a.choice, status: a.choice === "dismiss" ? "dismissed" : "delivered", summary: a.choice, ...(a.choice === "dismiss" ? {} : { target: "ag-overlord", via: "asker" }) }));
+          if (fx.closeAnswered) fx.decisions = fx.decisions.filter((d) => !results.some((x) => x.id === d.id && x.status !== "failed"));
           await route.fulfill({ json: { ok: true, results } });
         }],
         ["**/__vibesquad/proposals/find*", (route) => {
@@ -974,3 +975,98 @@ for (const theme of ["dark", "light"]) {
     });
   });
 }
+
+const shotsDir = () => { fs.mkdirSync(SHOTS_DIR, { recursive: true }); return SHOTS_DIR; };
+
+test("Decide final-mock: one tap answers, says who got it, and moves to the next question", { skip, timeout: 120_000 }, async (t) => {
+  await openDecideSession(t, {
+    width: 1440, height: 900,
+    mutate: (fx, now) => {
+      fx.closeAnswered = true;
+      fx.decisions[0].alts = ["A: Enable 120ms buffer - tonight's session gets the more forgiving parry", "B: Keep 80ms strict window - the build stays as it is"];
+      fx.decisions[0].lean = "A";
+      fx.decisions[0].ts = now - 45 * 60_000;
+    },
+  }, async ({ page, postedAnswers }) => {
+    const card = page.getByTestId("boring-decision-card-ny-att-1");
+    await card.waitFor();
+    assert.match(await card.innerText(), /Enable 120ms buffer\n+tonight's session gets the more forgiving parry/i);
+    assert.match(await card.innerText(), /Keep 80ms strict window\n+the build stays as it is/i);
+    await page.screenshot({ path: path.join(shotsDir(), "one-tap-1440x900.png") });
+    await page.getByTestId("boring-decision-alt-ny-att-1-1").click();
+    const going = page.getByTestId("decide-mock-going-ny-att-1");
+    await going.waitFor();
+    assert.match(await going.innerText(), /Your answer: Keep 80ms strict window/);
+    assert.equal(postedAnswers.length, 0, "nothing goes out inside the undo window");
+    await page.screenshot({ path: path.join(shotsDir(), "one-tap-undo-1440x900.png") });
+    const receipt = page.getByTestId("decide-mock-receipt");
+    await receipt.waitFor({ timeout: 9_000 });
+    assert.deepEqual(postedAnswers, [{ answers: [{ id: "ny-att-1", choice: "alt:1" }] }]);
+    assert.match(await receipt.innerText(), /Sent to Overlord: Keep 80ms strict window/);
+    await page.getByTestId("boring-decision-card-ny-plain-2").waitFor();
+    assert.equal(await page.getByTestId("decide-mock-q-ny-att-1").count(), 0);
+    await page.screenshot({ path: path.join(shotsDir(), "one-tap-sent-1440x900.png") });
+  });
+});
+
+test("Decide final-mock: Undo sends nothing; two quick answers go out once each and one can be taken back", { skip, timeout: 120_000 }, async (t) => {
+  await openDecideSession(t, { mutate: (fx) => { fx.closeAnswered = true; } }, async ({ page, postedAnswers }) => {
+    await page.getByTestId("boring-decision-alt-ny-att-1-1").dblclick({ delay: 5 }).catch(() => {});
+    await page.getByTestId("decide-mock-undo-ny-att-1").click();
+    assert.match(await page.getByTestId("decide-mock-receipt").innerText(), /Nothing was sent/);
+    await page.waitForTimeout(5_500);
+    assert.equal(postedAnswers.length, 0);
+    assert.equal(await page.getByTestId("decide-mock-q-ny-att-1").locator(".bdd-mock-q-staged").count(), 0, "an undone pick is not left half chosen");
+
+    await page.getByTestId("boring-decision-alt-ny-att-1-0").click();
+    await page.getByTestId("decide-mock-q-ny-plain-2").click();
+    await page.getByTestId("boring-decision-input-ny-plain-2").fill("Try both");
+    await page.getByTestId("decide-mock-reply-send-ny-plain-2").click();
+    await page.getByTestId("decide-mock-undo-ny-plain-2").click();
+    assert.equal(await page.getByTestId("boring-decision-input-ny-plain-2").inputValue(), "Try both", "typed words survive Undo");
+    await page.getByTestId("boring-decision-input-ny-plain-2").press("Enter");
+    await page.getByTestId("decide-mock-undo-ny-plain-2").waitFor();
+    await page.getByTestId("decide-mock-receipt").waitFor({ timeout: 9_000 });
+    assert.deepEqual(postedAnswers, [{ answers: [{ id: "ny-att-1", choice: "alt:0" }, { id: "ny-plain-2", choice: "reply", text: "Try both" }] }]);
+  });
+});
+
+test("Decide final-mock: an answer nobody could take stays open and says why", { skip, timeout: 120_000 }, async (t) => {
+  await openDecideSession(t, {
+    mutate: (fx) => { fx.answerWith = (answers) => answers.map((a) => ({ id: a.id, choice: a.choice, status: "failed", error: "no live asker, lead or Buddy in that lane" })); },
+  }, async ({ page, postedAnswers }) => {
+    await page.getByTestId("boring-decision-alt-ny-att-1-0").click();
+    await page.getByTestId("boring-decision-send-now-btn").click();
+    const err = page.getByTestId("boring-decision-card-ny-att-1").getByRole("alert");
+    await err.waitFor();
+    assert.match(await err.innerText(), /Not sent: the agent that asked has finished/);
+    assert.equal(postedAnswers.length, 1);
+    assert.equal((await page.getByTestId("boring-decision-alt-ny-att-1-0").innerText()).trim(), "Send again");
+    assert.equal(await page.getByTestId("decide-mock-receipt").count(), 0, "no success message");
+  });
+});
+
+test("Decide final-mock: questions that are probably settled are folded, uncounted and dismissed in one tap", { skip, timeout: 120_000 }, async (t) => {
+  const HOUR = 3_600_000;
+  await openDecideSession(t, {
+    mutate: (fx, now) => {
+      fx.closeAnswered = true;
+      const old = (id, hours, live) => ({ ...plainAsk(id, "proj-a", "ui", `Old ask ${id}?`, now - hours * HOUR), ageMs: hours * HOUR, asker: { id: "ag-x", title: "Gone", live } });
+      fx.decisions.push(old("ny-old-gone", 30, false), old("ny-old-live", 90, true), old("ny-new-live", 30, true));
+    },
+  }, async ({ page, postedAnswers }) => {
+    const fold = page.getByTestId("decide-mock-older");
+    await fold.waitFor();
+    assert.match(await fold.locator("summary").innerText(), /probably settled 2/);
+    assert.equal(await page.getByTestId("decide-mock-q-ny-old-gone").isVisible(), false);
+    assert.equal(await page.getByTestId("decide-mock-q-ny-new-live").isVisible(), true);
+    assert.match(await page.getByTestId("decide-mock-questions").locator("h2").innerText(), /Questions\s+7/);
+    assert.equal((await page.getByTestId("decide-mock-go-all-picks").innerText()).trim(), "Go with all 3 picks", "old picks are never swept along");
+    await fold.locator("summary").click();
+    await page.getByTestId("decide-mock-dismiss-older").click();
+    await page.getByTestId("boring-decision-send-now-btn").click();
+    await page.getByTestId("decide-mock-receipt").waitFor();
+    assert.deepEqual(postedAnswers[0].answers.map((a) => [a.id, a.choice]).sort(), [["ny-old-gone", "dismiss"], ["ny-old-live", "dismiss"]]);
+    assert.equal(await fold.count(), 0);
+  });
+});

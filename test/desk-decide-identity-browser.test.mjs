@@ -191,7 +191,7 @@ test("integrated browser: identical asks in two projects, one mirrored & answere
     const projectCounts = await page.getByTestId("decide-mock-project-filter").locator("option").allInnerTexts();
     assert.deepEqual(projectCounts, ["All projects (3)", "Alpha (2)", "Beta (1)"]);
     assert.equal(await questions.filter({ hasText: "Alpha, main" }).count(), 2);
-    assert.equal(await questions.filter({ hasText: "Beta, @build" }).count(), 1);
+    assert.equal(await questions.filter({ hasText: "Beta, build, asked in chat" }).count(), 1);
 
     // H11: unrelated ask from rn-worker-alpha MUST NOT hide held work w-held-alpha or its Resume control.
     const heldRow = page.getByTestId("decide-held-held:w-held-alpha");
@@ -201,7 +201,6 @@ test("integrated browser: identical asks in two projects, one mirrored & answere
     // H6: Answering alpha's mirrored ask goes through POST /__vibesquad/decisions/answer (claim/close checks apply).
     await questionRow("ny-alpha-mirror").click();
     await page.getByTestId("boring-decision-alt-ny-alpha-mirror-0").click();
-    await page.getByTestId("boring-decision-send-btn").click();
     await page.getByTestId("boring-decision-send-now-btn").click();
     await questionRow("ny-alpha-mirror").waitFor({ state: "detached", timeout: 10_000 });
     assert.equal(await page.locator('[data-ask-id="ny-alpha-mirror"]').count(), 0, "its card closes too");

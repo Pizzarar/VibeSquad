@@ -22,7 +22,7 @@ export type DecideCountInput = {
 };
 
 export type DecideCounts = {
-  /** Total open asks + waiting proposals in awake projects (deduped), or null when unknown. */
+  /** Total open asks + waiting proposals in awake projects (deduped, without `older` asks), or null when unknown. */
   total: number | null;
   /** Per-project count for awake projects (lowercase projectId -> count, includes waiting proposals). */
   byProject: ReadonlyMap<string, number>;
@@ -144,6 +144,7 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
       asleepDecisions.push(item);
     } else {
       awakeDecisions.push(item);
+      if (item.older) continue; // folded under "Older questions" on Decide, so no badge asks for it
       byProject.set(projectId, (byProject.get(projectId) ?? 0) + 1);
     }
   }
@@ -199,7 +200,7 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
     }
   }
 
-  const total = input.decisionsKnown ? awakeDecisions.length + awakeOfferCount + awakeProposalCount : null;
+  const total = input.decisionsKnown ? awakeDecisions.filter((item) => !item.older).length + awakeOfferCount + awakeProposalCount : null;
   const asleepCount = asleepDecisions.length + asleepOfferCount + asleepProposalCount;
 
   return {

@@ -138,7 +138,35 @@ export type DecisionItem = {
   ts: number;
   at?: string;
   ageMs?: number;
+  /** Set when the feed loads (isOlderDecision): probably settled, so Decide folds it and no badge counts it. */
+  older?: boolean;
 };
+
+const HOUR_MS = 60 * 60_000;
+/** A question whose asker has finished is probably settled after a day; any question after three. */
+export const OLDER_ASKER_GONE_MS = 24 * HOUR_MS;
+export const OLDER_ANY_MS = 72 * HOUR_MS;
+/** Uses the server's own age, so a wrong clock on this device folds nothing. `agentsKnown` false = liveness was not checked. */
+export function isOlderDecision(item: Pick<DecisionItem, "ageMs" | "asker">, agentsKnown = true): boolean {
+  const age = item.ageMs;
+  if (typeof age !== "number" || !Number.isFinite(age)) return false;
+  return age >= OLDER_ANY_MS || (agentsKnown && item.asker?.live === false && age >= OLDER_ASKER_GONE_MS);
+}
+
+/** Split an option into its name and the explanation its asker wrote after it ("A: Ship it - players get it tonight"). Never adds words. */
+export function splitOptionText(raw: string): { label: string; detail: string } {
+  const text = raw.trim().replace(/^\(?[A-H1-9][):.]\s+/, "");
+  const m = /^(.{3,80}?)(?:\s+[\u2014\u2013-]\s+|:\s+|;\s+)(\S[\s\S]*)$/.exec(text) ?? /^(.{3,80}?)\s+\(([^()]{12,})\)$/.exec(text);
+  return m ? { label: m[1].trim(), detail: m[2].trim() } : { label: text, detail: "" };
+}
+
+/** Plain words for a refused answer; anything unknown is shown as the server said it. */
+export function plainAnswerError(error: string): string {
+  if (/no live asker, lead or buddy/i.test(error)) return "Not sent: the agent that asked has finished and nobody on that feature is running to take the answer. The question stays open. Dismiss closes it.";
+  if (/being sent/i.test(error)) return "This answer is already on its way.";
+  if (/delivery failed|failed before delivery/i.test(error)) return "Not sent: the agent could not be reached. The question stays open, so you can send it again.";
+  return error;
+}
 
 export type DecisionRowType = "yesno" | "answer" | "offscreen" | "action";
 
@@ -168,6 +196,11 @@ export type SentAnswerSummary = {
   lane: string;
   ask: string;
   summary: string;
+  /** Name of the agent that got it, when the server named one. */
+  to?: string;
+  /** The asker was gone, so its lead or Buddy got it. */
+  rerouted?: boolean;
+  dismissed?: boolean;
 };
 
 export type StatusLaneLine = {
@@ -891,10 +924,11 @@ export async function refreshDecisions(): Promise<void> {
         setStore({ loaded: true, loading: false, error: got.body?.error || `Could not load decisions (${got.status})` });
         return;
       }
-      const data = got.data as { items?: unknown } | null;
+      const data = got.data as { items?: unknown; agentsOk?: unknown } | null;
       // A 200 without a list is not "nothing open": it reads as unknown.
       if (!Array.isArray(data?.items)) throw new Error("The decisions feed answered without a list");
-      const items = data.items as DecisionItem[];
+      const agentsKnown = data.agentsOk !== false;
+      const items = (data.items as DecisionItem[]).map((i) => (isOlderDecision(i, agentsKnown) ? { ...i, older: true } : i));
       const before = new Map(storeState.items.map((i) => [i.id, i]));
       setStore({ items, loaded: true, everOk: true, updatedAt: Date.now(), loading: false, error: null, demoFallback: false });
       // H1: a draft whose ask left the feed is never dropped silently (typed text stays, with a notice).
@@ -2308,7 +2342,10 @@ function OneDecideChatAskCard({
   offer,
   targeted,
   revealed = false,
+  mock,
 }: {
+  /** The mock page's look, with the same undo window as every other answer there. */
+  mock?: { mascotSrc: string; place: string; age: string; undoMs: number };
   projectId: string;
   projectName: string;
   laneLabel?: string;
@@ -2368,8 +2405,31 @@ function OneDecideChatAskCard({
     }
   };
 
+  // Mock page: a tapped answer waits out the undo window. Leaving the card sends it, like the other answers on the page.
+  const [held, setHeld] = useState<{ label: string; text: string } | null>(null);
+  const heldRef = useRef<string | null>(null);
+  const sendRef = useRef(send);
+  sendRef.current = send;
+  const release = useCallback(() => {
+    const text = heldRef.current;
+    heldRef.current = null;
+    if (text !== null) void sendRef.current(text);
+  }, []);
+  useEffect(() => release, [release]);
+  const undoWindow = mock?.undoMs ?? 0;
+  useEffect(() => {
+    if (!held) return;
+    const timer = setTimeout(() => { setHeld(null); release(); }, undoWindow);
+    return () => clearTimeout(timer);
+  }, [held, undoWindow, release]);
+  const hold = (label: string, text: string) => {
+    if (!canAnswer || inputsLocked || heldRef.current !== null) return;
+    heldRef.current = text;
+    setHeld({ label, text });
+  };
+
   const dismiss = () => {
-    if (!canAnswer || sending || delivered) return;
+    if (!canAnswer || sending || delivered || heldRef.current !== null) return;
     clearChatAskDraft(offer.id);
     forgetRememberedChatAsk(offer.id, offer.sourceRef);
     dismissDecision(dismissKey);
@@ -2378,6 +2438,106 @@ function OneDecideChatAskCard({
 
   const errDetail = err || (failed && sendState?.error ? sendState.error : "");
   const shownErr = err || (failed && sendState?.error ? `Could not send: ${sendState.error}` : "");
+
+  if (mock) {
+    const lean = splitOptionText(offer.action ?? "");
+    return (
+      <article
+        tabIndex={-1}
+        className="bdd-mock-focus-card"
+        data-ask-id={offer.id}
+        data-targeted={targeted || undefined}
+        data-revealed={revealed || undefined}
+        data-testid={`decide-chat-ask-${offer.id}`}
+        data-project-id={projectId}
+      >
+        <div className="bdd-mock-focus-grid is-single">
+          <div className="bdd-mock-focus-main">
+            <div className="bdd-mock-focus-meta">
+              <span>{[mock.place, `asked in chat by ${agentTitle}`, mock.age ? `waiting ${mock.age}` : ""].filter(Boolean).join(", ")}</span>
+            </div>
+            <h2 className="bdd-mock-focus-title">{offer.summary}</h2>
+            {offer.decides && <p className="bdd-mock-decides"><strong>What it decides:</strong> {offer.decides}</p>}
+            <div className="mock-rule" aria-hidden="true" />
+            {held || sending || delivered ? (
+              <div className="bdd-mock-lean-box is-staged" role="status" data-testid={`decide-chat-sending-${offer.id}`}>
+                <div className="bdd-mock-lean-content">
+                  <span className="bdd-mock-lean-title">{held ? `Your answer: ${held.label}` : delivered ? `✓ Sent to ${agentTitle}` : "Sending…"}</span>
+                  {held && <p className="bdd-mock-lean-rationale">{`Goes to ${agentTitle} in ${Math.max(1, Math.round(undoWindow / 1000))}s, or as soon as you open another question.`}</p>}
+                  {held && (
+                    <div className="bdd-mock-lean-actions">
+                      <button type="button" className="mock-b2" data-testid={`decide-mock-undo-${offer.id}`} onClick={() => { heldRef.current = null; setHeld(null); }}>Undo</button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : canAnswer && (
+              <>
+                {offer.action && (
+                  <div className="bdd-mock-lean-box">
+                    <img className="bdd-mock-mascot" src={mock.mascotSrc} alt="" width={64} height={64} />
+                    <div className="bdd-mock-lean-content">
+                      <span className="bdd-mock-lean-kicker mock-px">I&apos;d pick this</span>
+                      <span className="bdd-mock-lean-title">{lean.label}</span>
+                      {lean.detail && <p className="bdd-mock-lean-rationale">{lean.detail}</p>}
+                      <div className="bdd-mock-lean-actions">
+                        <button type="button" className="mock-b1" data-testid={`decide-chat-lean-${offer.id}`} disabled={inputsLocked} onClick={() => hold(lean.label, approvalText(offer))}>Go with this</button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                {offer.alternatives.length > 0 && (
+                  <div className="bdd-mock-alts" role="group" aria-label={`Alternatives for ${offer.summary}`}>
+                    {offer.alternatives.map((alt, idx) => {
+                      const { label, detail } = splitOptionText(alt);
+                      return (
+                        <button key={`${offer.id}-alt-${idx}`} type="button" className="bdd-mock-alt-btn" data-testid={`decide-chat-alt-${offer.id}-${idx}`} disabled={inputsLocked} onClick={() => hold(label, alternativeText(alt))}>
+                          <span className="bdd-mock-alt-name">{label}</span>
+                          {detail && <span className="bdd-mock-q-sub">{detail}</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <div className="bdd-mock-reply-row">
+                  <input
+                    type="text"
+                    className="boring-decision-input"
+                    data-testid={`decide-chat-input-${offer.id}`}
+                    aria-label={`Reply to ${offer.summary}`}
+                    placeholder="Or type your own answer…"
+                    disabled={inputsLocked}
+                    value={reply}
+                    onChange={(e) => setReply(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key !== "Enter" || e.nativeEvent.isComposing || failed || !reply.trim()) return;
+                      e.preventDefault();
+                      hold(reply.trim(), encodedReply);
+                    }}
+                  />
+                  {failed ? (
+                    <button type="button" className="mock-b2" data-testid={`decide-chat-retry-${offer.id}`} onClick={() => void (editedAfterFail ? retry(encodedReply) : retry())}>{editedAfterFail ? "Send" : "Send again"}</button>
+                  ) : reply.trim() && (
+                    <button type="button" className="mock-b2" data-testid={`decide-chat-send-${offer.id}`} onClick={() => hold(reply.trim(), encodedReply)}>Send</button>
+                  )}
+                </div>
+                <div className="bdd-mock-links">
+                  <button type="button" className="mock-t" data-testid={`decide-chat-dismiss-${offer.id}`} onClick={dismiss}>Dismiss</button>
+                </div>
+                <p className="bdd-mock-hint">Dismiss closes the question without telling the agent.</p>
+                {uncertainFail && (
+                  <div className="boring-decision-row-err" role="alert" data-testid={`decide-chat-uncertain-${offer.id}`}>
+                    The server did not confirm this answer, so it may have arrived. Send again repeats the same words, or Dismiss closes it.{errDetail ? ` (${errDetail})` : ""}
+                  </div>
+                )}
+              </>
+            )}
+            {!(uncertainFail && canAnswer) && shownErr && <div className="boring-decision-row-err" role="alert">{shownErr}</div>}
+          </div>
+        </div>
+      </article>
+    );
+  }
 
   return (
     <article
@@ -2590,6 +2750,30 @@ function parseMockAnsweredDecision(entry: FeedEntry): { question: string; answer
   return { question: formatted.trim(), answer: "" };
 }
 
+const proposalAskId = (r: WaitingRow) => `proposal:${r.teamId.toLowerCase()}:${r.laneId}:${r.proposal.id}`;
+const DONE_OFFSCREEN_TEXT = "Done off-screen";
+
+type MockReceipt = { kind: "sent"; sent: SentAnswerSummary[] } | { kind: "undone"; count: number };
+
+/** The owner's answer in the option's own words, without option numbers. */
+function answerWords(item: DecisionItem | undefined, ans: Pick<AnswerPayloadItem, "choice" | "text"> | undefined): string {
+  if (!item || !ans) return "";
+  if (ans.choice === "reply" || ans.choice === "dismiss") return ans.text?.trim() ?? "";
+  const raw = ans.choice === "not" ? notChoiceLabel(item)
+    : ans.choice === "lean" ? item.lean ?? "" : item.alts?.[Number(ans.choice.slice(4))] ?? "";
+  const label = splitOptionText(raw).label;
+  return ans.text?.trim() ? `${label}, with your note` : label;
+}
+
+/** Where a question comes from, in names the owner gave: the project, then the feature area when it has its own name. */
+function mockPlace(views: TeamView[], item: Pick<DecisionItem, "squad" | "squadName" | "lane">): string {
+  const team = views.find((v) => v.team.id.toLowerCase() === item.squad.toLowerCase())?.team;
+  const laneId = item.lane.replace(/^@/, "").toLowerCase();
+  const lane = team?.lanes?.find((l) => String(l.id ?? "").toLowerCase() === laneId);
+  const area = !laneId || lane?.hub || laneId === "hub" || laneId === item.squad.toLowerCase() ? "" : lane?.name?.trim() || laneId.replace(/[-_]+/g, " ");
+  return [formatMockProjectLabel(views, item.squad, item.squadName), area].filter(Boolean).join(", ");
+}
+
 export function BoringDecisionDesk({
   views,
   folders = [],
@@ -2670,6 +2854,10 @@ export function BoringDecisionDesk({
   const handleMockProposalsChange = useCallback((info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }) => {
     setMockProposalInfo(info);
   }, []);
+  const [mockNextKeys, setMockNextKeys] = useState<string[]>([]);
+  const [mockProposalKey, setMockProposalKey] = useState<string | null>(null);
+  const [mockOlderOpen, setMockOlderOpen] = useState(false);
+  const [mockReceipt, setMockReceipt] = useState<MockReceipt | null>(null);
   const [permBusyId, setPermBusyId] = useState<string | null>(null);
   const [permErr, setPermErr] = useState<string | null>(null);
   const proposalsPaneRef = useRef<HTMLDivElement | null>(null);
@@ -3398,7 +3586,10 @@ export function BoringDecisionDesk({
   const statusGroups = useMemo(() => buildStatusStrip(visibleViews, logsByTeam, now, visibleItems), [visibleViews, logsByTeam, now, visibleItems]);
   const offscreenItems = useMemo(() => visibleItems.filter((i) => classifyDecisionRow(i) === "offscreen"), [visibleItems]);
   const feedItems = useMemo(() => visibleItems.filter((i) => classifyDecisionRow(i) !== "offscreen"), [visibleItems]);
-  const { prominent, deferred } = useMemo(() => splitCreativeQuestions(feedItems), [feedItems]);
+  const { prominent, deferred } = useMemo(() => {
+    const split = splitCreativeQuestions(feedItems.filter((i) => !i.older));
+    return { prominent: split.prominent, deferred: [...split.deferred, ...feedItems.filter((i) => i.older)] };
+  }, [feedItems]);
   const squadFeed = useMemo(() => groupFeedBySquad(prominent), [prominent]);
   const deferredFeed = useMemo(() => groupFeedBySquad(deferred), [deferred]);
   const stagedDeferred = deferred.some((item) => Boolean(staged[item.id]));
@@ -3408,7 +3599,8 @@ export function BoringDecisionDesk({
   const elsewhere = (id: string) => answerElsewhere(owners, surfaceToken, id);
   const ownedItems = useMemo(() => visibleItems.filter((i) => !answerElsewhere(owners, surfaceToken, i.id)), [visibleItems, owners, surfaceToken]);
   const ownedFeed = useMemo(() => feedItems.filter((i) => !answerElsewhere(owners, surfaceToken, i.id)), [feedItems, owners, surfaceToken]);
-  const busy = (id: string) => Boolean(pending) || sending || locked.has(id);
+  // The mock page answers in one tap, so another question stays answerable while one is in its undo window.
+  const busy = (id: string) => (Boolean(pending) && !useMockLayout) || sending || locked.has(id);
   useEffect(() => {
     const revealHash = () => {
       const hash = window.location?.hash ?? "";
@@ -3432,7 +3624,7 @@ export function BoringDecisionDesk({
   const hiddenStagedLabel = useMemo(() => formatHiddenStagedLabel(hiddenStaged), [hiddenStaged]);
   // L3 idea-1161: only sendable leans are batch-staged; bare letters no option defines are skipped (card button still works by hand).
   const unstagedLeanIds = useMemo(
-    () => ownedFeed.filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && !isUnresolvedBareLean(i) && !staged[i.id] && !locked.has(i.id)).map((i) => i.id),
+    () => ownedFeed.filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && !isUnresolvedBareLean(i) && !staged[i.id] && !i.older && !locked.has(i.id)).map((i) => i.id),
     [ownedFeed, staged, locked],
   );
   // "Go with all N picks": strictly lean questions that need no separate confirmation (never permissions, actions, or review overrides).
@@ -3441,6 +3633,7 @@ export function BoringDecisionDesk({
       classifyDecisionRow(i) === "yesno"
       && Boolean(i.lean?.trim())
       && !isUnresolvedBareLean(i)
+      && !i.older
       && !i.action
       && !i.reviewOverrideAsk
       && !staged[i.id]
@@ -3480,9 +3673,35 @@ export function BoringDecisionDesk({
     // that are going out: that would let another surface send them a second time (code review M2).
     if (!pendingSendRef.current) return;
     focusAfterRef.current = "undone";
+    const undone = pendingSendRef.current.batch.map((b) => b.id);
     clearPendingTimers();
     unlockDecisionAsks(heldRef.current, lockOwner);
     heldRef.current = [];
+    if (useMockLayout) dropPicks(undone);
+  };
+  /** One-tap page: an undone pick is gone (nothing waits half-chosen), but words the owner typed stay in the box. */
+  const dropPicks = (ids: readonly string[]) => {
+    setStaged((cur) => {
+      const next = { ...cur };
+      for (const id of ids) {
+        const text = draftTypedText(cur[id]);
+        if (text && text !== DONE_OFFSCREEN_TEXT) next[id] = { choice: "reply", text };
+        else delete next[id];
+      }
+      return next;
+    });
+    setMockReceipt({ kind: "undone", count: ids.length });
+  };
+  /** Take one answer back out of the undo window; the others keep going. */
+  const undoOne = (id: string) => {
+    const queued = pendingSendRef.current;
+    if (!queued?.batch.some((b) => b.id === id)) return;
+    const rest = queued.batch.filter((b) => b.id !== id);
+    if (rest.length === 0) { cancelPending(); return; }
+    clearPendingTimers();
+    unlockDecisionAsks([id], lockOwner);
+    openUndoWindow(rest, queued.note);
+    dropPicks([id]);
   };
 
   const toggleChoice = (id: string, next: StagedChoice) => {
@@ -3493,7 +3712,7 @@ export function BoringDecisionDesk({
   };
 
   const setReplyText = (id: string, text: string) => {
-    if (pending || sending || locked.has(id)) return;
+    if ((pending && !useMockLayout) || sending || locked.has(id)) return;
     setBanner(null);
     setBannerOpen(false);
     setStaged((cur) => applyReplyText(cur, id, text));
@@ -3607,6 +3826,9 @@ export function BoringDecisionDesk({
             lane: it?.lane ? `@${it.lane.replace(/^@/, "")}` : "Desk",
             ask: it?.ask ?? r.id,
             summary,
+            ...(r.status === "dismissed" ? { dismissed: true } : {}),
+            ...(r.target ? { to: cleanTitle(getPaseoState().agents?.get(r.target)?.title ?? "") || (r.target === it?.askerId ? cleanTitle(it?.asker?.title ?? "") : "") } : {}),
+            ...(r.via && r.via !== "asker" ? { rerouted: true } : {}),
           });
         }
       }
@@ -3662,7 +3884,8 @@ export function BoringDecisionDesk({
       } else if (failCount > 0) setBanner({ tone: "err", text: okCount > 0 ? `Sent ${okCount}; ${failCount} failed (kept open below).` : `Not sent: ${failCount} failed (kept open below).` });
       else {
         if (deliveredCount > 0 && noteToSend && getDecisionNote().trim() === noteToSend) setNote("");
-        setBanner({ tone: "ok", text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}${noteToSend && deliveredCount > 0 ? " + note" : ""}.` });
+        if (useMockLayout) setMockReceipt({ kind: "sent", sent: sentDetails.map((d) => ({ ...d, summary: answerWords(itemsById.get(d.id), payloadById.get(d.id)) || d.summary })) });
+        else setBanner({ tone: "ok", text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}${noteToSend && deliveredCount > 0 ? " + note" : ""}.` });
       }
       if (closedErrIds.size === 0) await refreshDecisions();
       setLogRev((n) => n + 1);
@@ -3688,7 +3911,7 @@ export function BoringDecisionDesk({
    * just before the lock (same tick, so nothing can take the asks in between): drafts of locked asks can't be changed.
    */
   const startBatchSend = (toSend: AnswerPayloadItem[], noteSnapshot = "", stage?: () => void) => {
-    if (toSend.length === 0 || sending || pending || sendingRef.current || timerRef.current) return;
+    if (toSend.length === 0 || sendingRef.current || timerRef.current) return;
     const ids = toSend.map((b) => b.id);
     const taken = ids.some((id) => getDecisionDrafts().locked.has(id));
     if (!taken) stage?.();
@@ -3696,8 +3919,14 @@ export function BoringDecisionDesk({
       setBanner({ tone: "err", text: NOT_SENT_ELSEWHERE_TEXT });
       return;
     }
-    heldRef.current = ids;
+    openUndoWindow(toSend, noteSnapshot);
+  };
+
+  /** Start the undo countdown for asks this surface already holds. */
+  const openUndoWindow = (toSend: AnswerPayloadItem[], noteSnapshot: string) => {
+    heldRef.current = toSend.map((b) => b.id);
     const deadline = Date.now() + undoMs;
+    setMockReceipt(null);
     setBanner(null);
     focusAfterRef.current = "undo";
     pendingSendRef.current = { batch: toSend, note: noteSnapshot };
@@ -3712,6 +3941,43 @@ export function BoringDecisionDesk({
   };
 
   const startSend = () => startBatchSend([...batch], trimmedNote);
+
+  /**
+   * One tap on the mock page: this answer goes out after the undo window. A second question answered meanwhile joins the
+   * same window (each card can still take its own answer back). Words typed in the box go along with a pick.
+   */
+  const answerNow = (item: DecisionItem, choice: StagedChoice) => {
+    if (!canAnswer || sendingRef.current || getDecisionDrafts().locked.has(item.id)) return;
+    const typed = choice.choice === "dismiss" || choice.choice === "reply" ? "" : draftTypedText(getDecisionDrafts().drafts[item.id]);
+    const draft: StagedChoice = typed ? { ...choice, text: typed } as StagedChoice : choice;
+    const add = buildAnswerBatch([item], { [item.id]: draft });
+    if (add.length === 0) return;
+    setBannerOpen(false);
+    setRowErrors((cur) => { const next = { ...cur }; delete next[item.id]; return next; });
+    const at = mockValidKeys.findIndex((k) => k === `decision:${item.id}` || k === `offscreen:${item.id}`);
+    setMockFocusKey(mockValidKeys[at] ?? null);
+    setMockNextKeys([...mockValidKeys.slice(at + 1), ...mockValidKeys.slice(0, Math.max(0, at))]);
+    const stage = () => setStaged((cur) => ({ ...cur, [item.id]: draft }));
+    const queued = pendingSendRef.current;
+    if (!queued) { startBatchSend(add, "", stage); return; }
+    if (queued.note) {
+      // A note to all belongs to the answers it was written for, so those go first.
+      void executeBatch(queued.batch, queued.note).then(() => { if (mountedRef.current) startBatchSend(add, "", stage); });
+      return;
+    }
+    stage();
+    if (!lockDecisionAsks([item.id], { undo: true, owner: lockOwner })) { setBanner({ tone: "err", text: NOT_SENT_ELSEWHERE_TEXT }); return; }
+    clearPendingTimers();
+    openUndoWindow([...queued.batch, ...add], "");
+  };
+
+  const olderItems = useMemo(() => ownedItems.filter((i) => i.older && !locked.has(i.id)), [ownedItems, locked]);
+  const dismissOlder = () => {
+    if (!canAnswer || pending || olderItems.length === 0) return;
+    const drafts: Record<string, StagedChoice> = {};
+    for (const i of olderItems) drafts[i.id] = { choice: "dismiss" };
+    startBatchSend(buildAnswerBatch(olderItems, drafts), "", () => setStaged((cur) => ({ ...cur, ...drafts })));
+  };
 
   const startGoWithAllLeans = () => {
     if (!canAnswer || pending || sending || sendingRef.current || timerRef.current || goWithAllLeanIds.length === 0) return;
@@ -4187,9 +4453,11 @@ export function BoringDecisionDesk({
       | { kind: "offscreen"; key: string; id: string; ts: number; item: DecisionItem }
     > = [];
     for (const c of visibleChatAsks) {
-      rows.push({ kind: "chat", key: `chat:${c.offer.id}`, id: c.offer.id, ts: 0, chat: c });
+      const asked = Date.parse(messageSource(c.offer.sourceRef)?.timestamp ?? "");
+      rows.push({ kind: "chat", key: `chat:${c.offer.id}`, id: c.offer.id, ts: Number.isFinite(asked) ? asked : 0, chat: c });
     }
     for (const item of [...prominent, ...deferred]) {
+      if (item.older) continue;
       rows.push({ kind: "decision", key: `decision:${item.id}`, id: item.id, ts: item.ts, item });
     }
     rows.sort((a, b) => (a.ts - b.ts) * dir);
@@ -4198,8 +4466,11 @@ export function BoringDecisionDesk({
 
   const mockSortedOffscreen = useMemo(() => {
     const dir = mockSort === "newest" ? -1 : 1;
-    return [...offscreenItems].sort((a, b) => (a.ts - b.ts) * dir);
+    return offscreenItems.filter((i) => !i.older).sort((a, b) => (a.ts - b.ts) * dir);
   }, [offscreenItems, mockSort]);
+  // Probably settled: kept answerable in a fold under the questions, uncounted.
+  const mockOlder = useMemo(() => visibleItems.filter((i) => i.older).sort((a, b) => b.ts - a.ts), [visibleItems]);
+  const mockOlderKey = (item: DecisionItem) => `${classifyDecisionRow(item) === "offscreen" ? "offscreen" : "decision"}:${item.id}`;
 
   const mockValidKeys = useMemo(() => {
     const list: string[] = [];
@@ -4208,8 +4479,9 @@ export function BoringDecisionDesk({
     for (const r of visibleWaitingInChat) list.push(`agent:${r.item.id}`);
     for (const r of visibleStoppedAgents) list.push(`stopped:${r.item.id}`);
     if (waitingProposals > 0 || hiddenProposals > 0 || proposalStatus === "error") list.push("proposals");
+    for (const o of mockOlder) list.push(mockOlderKey(o));
     return list;
-  }, [mockSortedQuestions, mockSortedOffscreen, visibleWaitingInChat, visibleStoppedAgents, waitingProposals, hiddenProposals, proposalStatus]);
+  }, [mockOlder, mockSortedQuestions, mockSortedOffscreen, visibleWaitingInChat, visibleStoppedAgents, waitingProposals, hiddenProposals, proposalStatus]);
 
   useEffect(() => {
     if (!useMockLayout || !decideTarget.askId) return;
@@ -4217,21 +4489,30 @@ export function BoringDecisionDesk({
     if (mockSortedQuestions.some((r) => r.kind === "decision" && r.id === target)) setMockFocusKey(`decision:${target}`);
     else if (mockSortedQuestions.some((r) => r.kind === "chat" && r.id === target)) setMockFocusKey(`chat:${target}`);
     else if (mockSortedOffscreen.some((o) => o.id === target)) setMockFocusKey(`offscreen:${target}`);
-    else if (target.startsWith("proposal:")) setMockFocusKey("proposals");
+    else if (mockOlder.some((o) => o.id === target)) {
+      setMockFocusKey(mockOlderKey(mockOlder.find((o) => o.id === target)!));
+      setMockOlderOpen(true);
+    }
+    else if (target.startsWith("proposal:")) {
+      setMockFocusKey("proposals");
+      setMockProposalKey(target);
+    }
     else if (target.startsWith("attention:")) {
       const aid = target.slice("attention:".length);
       if (visibleWaitingInChat.some((r) => r.item.id === aid)) setMockFocusKey(`agent:${aid}`);
       else if (visibleStoppedAgents.some((r) => r.item.id === aid)) setMockFocusKey(`stopped:${aid}`);
     }
-  }, [useMockLayout, decideTarget.askId, decideTarget.seq, mockSortedQuestions, mockSortedOffscreen, visibleWaitingInChat, visibleStoppedAgents]);
+  }, [useMockLayout, decideTarget.askId, decideTarget.seq, mockSortedQuestions, mockSortedOffscreen, mockOlder, visibleWaitingInChat, visibleStoppedAgents]);
 
   const resolvedMockKey = (mockFocusKey && mockValidKeys.includes(mockFocusKey))
     ? mockFocusKey
-    : (mockValidKeys[0] ?? null);
+    // The open question was just answered: go on to the one after it, not back to the top.
+    : (mockNextKeys.find((k) => mockValidKeys.includes(k)) ?? mockValidKeys.find((k) => !mockOlder.some((o) => mockOlderKey(o) === k)) ?? null);
 
   const selectedMockQuestion = resolvedMockKey?.startsWith("decision:")
     ? mockSortedQuestions.find((r): r is { kind: "decision"; key: string; id: string; ts: number; item: DecisionItem } => r.key === resolvedMockKey && r.kind === "decision") ?? null
     : null;
+  const selectedMockOlder = mockOlder.find((o) => mockOlderKey(o) === resolvedMockKey) ?? null;
   const selectedMockChat = resolvedMockKey?.startsWith("chat:")
     ? mockSortedQuestions.find((r): r is { kind: "chat"; key: string; id: string; ts: number; chat: (typeof visibleChatAsks)[number] } => r.key === resolvedMockKey && r.kind === "chat") ?? null
     : null;
@@ -4245,7 +4526,7 @@ export function BoringDecisionDesk({
     ? visibleStoppedAgents.find((r) => `stopped:${r.item.id}` === resolvedMockKey) ?? null
     : null;
 
-  const mockFeatureItem = useMockLayout ? selectedMockQuestion?.item ?? selectedMockOffscreen : null;
+  const mockFeatureItem = useMockLayout ? selectedMockQuestion?.item ?? selectedMockOffscreen ?? selectedMockOlder : null;
   const FeatureWatch = useDecideFeatureWatch(useMockLayout);
   const [mockFeature, setMockFeature] = useState<DecideFeatureResult | null>(null);
   // Only the open question's own answer counts; a result for the previous question is never shown.
@@ -4284,19 +4565,26 @@ export function BoringDecisionDesk({
     ? "/ui/shell-v2/mascot-coordinator-light.png"
     : "/ui/shell-v2/mascot-coordinator-dark.png";
 
+  const olderReason = (item: DecisionItem) => item.asker?.live === false
+    ? "The agent that asked has finished, so this is probably settled. You can still answer or dismiss it."
+    : "This has waited more than 3 days, so it may be settled. You can still answer or dismiss it.";
+
   const renderMockFocusItem = (item: DecisionItem, isOffscreen: boolean) => {
     const rowType = classifyDecisionRow(item);
     const hasOptions = hasDecisionOptions(item);
     const sel = staged[item.id];
     const age = formatMockAge(item.ts, now);
-    const projectLabel = formatMockProjectLabel(views, item.squad, item.squadName);
-    const laneLabel = item.lane ? item.lane.replace(/^@/, "") : "Desk";
+    const place = mockPlace(views, item);
+    const askerName = item.asker?.title ? cleanTitle(item.asker.title) : "";
+    const goingOut = Boolean(pending?.batch.some((b) => b.id === item.id));
     const leanAlt = resolveLeanAlt(item);
     const hasLean = Boolean(item.lean?.trim());
     const bareUnresolved = hasLean && isUnresolvedBareLean(item);
     const leanStaged = sel?.choice === "lean" || (leanAlt >= 0 && sel?.choice === `alt:${leanAlt}`);
-    const leanTitle = leanAlt >= 0 ? (item.alts?.[leanAlt] ?? item.lean ?? "") : (item.lean ?? "");
-    const replyValue = sel && sel.choice !== "dismiss" ? (sel.text ?? "") : "";
+    const leanText = splitOptionText(leanAlt >= 0 ? (item.alts?.[leanAlt] ?? item.lean ?? "") : (item.lean ?? ""));
+    const replyValue = sel && sel.choice !== "dismiss" && !(isOffscreen && sel.choice === "reply") ? (sel.text ?? "") : "";
+    const typedReply = replyValue.trim();
+    const pickFailed = Boolean(rowErrors[item.id]) && !goingOut;
     const where = elsewhere(item.id);
     const groupCount = item.groupSize && item.groupSize > 1 ? item.groupSize : Array.isArray(item.sourceIds) && item.sourceIds.length > 1 ? item.sourceIds.length : 0;
     const askedByChip = formatAskedByChip(item);
@@ -4324,10 +4612,8 @@ export function BoringDecisionDesk({
         <div className={`bdd-mock-focus-grid${showSide ? "" : " is-single"}`}>
           <div className="bdd-mock-focus-main">
             <div className="bdd-mock-focus-meta">
-              <span>{[projectLabel, laneLabel, age ? `waiting ${age}` : ""].filter(Boolean).join(", ")}</span>
-              {item.inferred && <span className="boring-decision-inferred" data-testid={`boring-decision-inferred-${item.id}`}>inferred</span>}
-              {askedByChip && <span className="boring-decision-asked-by" title={askedByChip.title}>{askedByChip.label}</span>}
-              {groupCount > 0 && <span className="boring-decision-grouped">{`×${groupCount} grouped`}</span>}
+              <span>{[place, askerName ? `asked by ${askerName}` : "", age ? `waiting ${age}` : ""].filter(Boolean).join(", ")}</span>
+              {groupCount > 0 && <span className="boring-decision-grouped" title={askedByChip?.title}>{`Answers ${groupCount} matching questions at once`}</span>}
             </div>
             <h2 className="bdd-mock-focus-title">
               {cardTypeLabel(item.cardType) && <span className="boring-decision-type-badge" data-testid="decision-type-badge">{cardTypeLabel(item.cardType)} </span>}
@@ -4339,8 +4625,22 @@ export function BoringDecisionDesk({
                 <strong>What it decides:</strong> {item.decides}
               </p>
             )}
+            {item.inferred && <p className="bdd-mock-hint" data-testid={`boring-decision-inferred-${item.id}`}>The choices below were read out of the agent&apos;s message. Show source has its own words.</p>}
+            {item.older && <p className="bdd-mock-hint" data-testid={`decide-mock-older-note-${item.id}`}>{olderReason(item)}</p>}
             <div className="mock-rule" aria-hidden="true" />
-            {where ? (
+            {goingOut && pending ? (
+              <div className="bdd-mock-lean-box is-staged" data-testid={`decide-mock-going-${item.id}`}>
+                <div className="bdd-mock-lean-content">
+                  <span className="bdd-mock-lean-title">{sel?.choice === "dismiss" ? "Dismissing this question" : `Your answer: ${answerWords(item, sel) || "sent as typed"}`}</span>
+                  <p className="bdd-mock-lean-rationale">
+                    {sel?.choice === "dismiss" ? `It closes in ${pending.remainingSec}s. The agent is not told.` : `Goes to ${askerName || "the agent that asked"} in ${pending.remainingSec}s.`}
+                  </p>
+                  <div className="bdd-mock-lean-actions">
+                    <button type="button" className="mock-b2" data-testid={`decide-mock-undo-${item.id}`} onClick={() => undoOne(item.id)}>Undo</button>
+                  </div>
+                </div>
+              </div>
+            ) : where ? (
               <AnswerJumpRow item={item} where={where} staged={Boolean(sel)} sendingNow={locked.has(item.id)} undoNow={undoable.has(item.id)} rowType={isOffscreen ? "offscreen" : rowType} />
             ) : rowType === "action" && !isOffscreen ? (
               canAnswer ? <OwnerActionCard views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
@@ -4367,18 +4667,18 @@ export function BoringDecisionDesk({
                       className="mock-b1"
                       data-testid={`boring-decision-done-${item.id}`}
                       disabled={busy(item.id)}
-                      onClick={() => toggleChoice(item.id, { choice: "reply", text: "Done off-screen" })}
+                      onClick={() => answerNow(item, { choice: "reply", text: DONE_OFFSCREEN_TEXT })}
                     >
-                      {sel?.choice === "reply" ? "✓ Done" : "Mark done"}
+                      Mark done
                     </button>
                     <button
                       type="button"
-                      className={`mock-t${sel?.choice === "dismiss" ? " is-staged" : ""}`}
+                      className="mock-t"
                       data-testid={`boring-decision-dismiss-${item.id}`}
                       disabled={busy(item.id)}
-                      onClick={() => toggleChoice(item.id, { choice: "dismiss" })}
+                      onClick={() => answerNow(item, { choice: "dismiss" })}
                     >
-                      {sel?.choice === "dismiss" ? "✓ Dismiss" : "Dismiss"}
+                      Dismiss
                     </button>
                   </div>
                 )}
@@ -4392,22 +4692,22 @@ export function BoringDecisionDesk({
             ) : (
               <>
                 {canAnswer && hasLean && !bareUnresolved && (
-                  <div className={`bdd-mock-lean-box${leanStaged ? " is-staged" : ""}`} data-testid={`decide-mock-lean-box-${item.id}`}>
+                  <div className="bdd-mock-lean-box" data-testid={`decide-mock-lean-box-${item.id}`}>
                     <img className="bdd-mock-mascot" src={mascotSrc} alt="" width={64} height={64} />
                     <div className="bdd-mock-lean-content">
                       <span className="bdd-mock-lean-kicker mock-px">I&apos;d pick this</span>
-                      <span className="bdd-mock-lean-title">{leanTitle}</span>
+                      <span className="bdd-mock-lean-title">{leanText.label}</span>
+                      {leanText.detail && <p className="bdd-mock-lean-rationale">{leanText.detail}</p>}
                       {rationale && <p className="bdd-mock-lean-rationale">{rationale}</p>}
                       <div className="bdd-mock-lean-actions">
                         <button
                           type="button"
                           className="mock-b1"
                           data-testid={leanAlt >= 0 ? `boring-decision-alt-${item.id}-${leanAlt}` : `boring-decision-lean-${item.id}`}
-                          aria-pressed={leanStaged}
                           disabled={busy(item.id)}
-                          onClick={() => toggleChoice(item.id, leanAlt >= 0 && sel?.choice === "lean" ? { choice: "lean" } : leanChoice)}
+                          onClick={() => answerNow(item, leanChoice)}
                         >
-                          {leanStaged ? "✓ Picked" : "Go with this"}
+                          {leanStaged && pickFailed ? "Send again" : typedReply ? "Go with this and your note" : "Go with this"}
                         </button>
                       </div>
                     </div>
@@ -4417,33 +4717,33 @@ export function BoringDecisionDesk({
                   <div className="bdd-mock-alts">
                     <button
                       type="button"
-                      className={`bdd-mock-alt-btn${leanStaged ? " is-staged" : ""}`}
+                      className="bdd-mock-alt-btn"
                       data-testid={`boring-decision-lean-${item.id}`}
-                      aria-pressed={leanStaged}
                       disabled={busy(item.id)}
-                      onClick={() => toggleChoice(item.id, { choice: "lean" })}
+                      onClick={() => answerNow(item, { choice: "lean" })}
                     >
-                      <span>{item.lean}</span>
-                      <span className="bdd-mock-q-sub">{hasSourceDisclosure(item) ? "(letter only; see Show source)" : "(letter only; option not defined)"}</span>
+                      <span className="bdd-mock-alt-name">{`The agent's pick: ${item.lean}`}</span>
+                      <span className="bdd-mock-q-sub">{`The agent did not say what this stands for.${hasSourceDisclosure(item) ? " Show source has its message." : ""}`}</span>
                     </button>
                   </div>
                 )}
+                {canAnswer && !hasLean && hasOptions && <p className="bdd-mock-hint">The agent did not recommend an option. Tap one to answer.</p>}
                 {canAnswer && nonLeanAlts.length > 0 && (
                   <div className="bdd-mock-alts" role="group" aria-label={`Alternatives for ${item.ask}`}>
                     {nonLeanAlts.map(({ alt, idx }) => {
                       const key = `alt:${idx}` as const;
-                      const on = sel?.choice === key;
+                      const { label, detail } = splitOptionText(alt);
                       return (
                         <button
                           key={key}
                           type="button"
-                          className={`bdd-mock-alt-btn${on ? " is-staged" : ""}`}
+                          className="bdd-mock-alt-btn"
                           data-testid={`boring-decision-alt-${item.id}-${idx}`}
-                          aria-pressed={on}
                           disabled={busy(item.id)}
-                          onClick={() => toggleChoice(item.id, { choice: key })}
+                          onClick={() => answerNow(item, { choice: key })}
                         >
-                          <span>{on ? `✓ ${alt}` : alt}</span>
+                          <span className="bdd-mock-alt-name">{label}</span>
+                          {detail && <span className="bdd-mock-q-sub">{detail}</span>}
                         </button>
                       );
                     })}
@@ -4460,31 +4760,40 @@ export function BoringDecisionDesk({
                       disabled={busy(item.id)}
                       value={replyValue}
                       onChange={(e) => setReplyText(item.id, e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter" || e.nativeEvent.isComposing || !typedReply) return;
+                        e.preventDefault();
+                        answerNow(item, { choice: "reply", text: typedReply });
+                      }}
                     />
+                    {typedReply && (
+                      <button type="button" className="mock-b2" data-testid={`decide-mock-reply-send-${item.id}`} disabled={busy(item.id)} onClick={() => answerNow(item, { choice: "reply", text: typedReply })}>
+                        {hasOptions ? "Send only this" : "Send"}
+                      </button>
+                    )}
                   </div>
                 )}
                 <div className="bdd-mock-links">
                   {canAnswer && rowType === "yesno" && (
                     <button
                       type="button"
-                      className={`mock-t${sel?.choice === "not" ? " is-staged" : ""}`}
+                      className="mock-t"
                       data-testid={`boring-decision-not-${item.id}`}
-                      aria-pressed={sel?.choice === "not"}
                       disabled={busy(item.id)}
-                      onClick={() => toggleChoice(item.id, { choice: "not" })}
+                      onClick={() => answerNow(item, { choice: "not" })}
                     >
-                      {sel?.choice === "not" ? `✓ ${notChoiceLabel(item)}` : notChoiceLabel(item)}
+                      {decisionOptionCount(item) >= 2 ? "None of these" : "Not that"}
                     </button>
                   )}
                   {canAnswer && (
                     <button
                       type="button"
-                      className={`mock-t${sel?.choice === "dismiss" ? " is-staged" : ""}`}
+                      className="mock-t"
                       data-testid={`boring-decision-dismiss-${item.id}`}
                       disabled={busy(item.id)}
-                      onClick={() => toggleChoice(item.id, { choice: "dismiss" })}
+                      onClick={() => answerNow(item, { choice: "dismiss" })}
                     >
-                      {sel?.choice === "dismiss" ? "✓ Dismiss" : "Dismiss"}
+                      Dismiss
                     </button>
                   )}
                   {item.kind === "answer" && item.asker?.live && onOpenAgent && (
@@ -4499,6 +4808,11 @@ export function BoringDecisionDesk({
                     onToggle={() => setSourceOpen((cur) => ({ ...cur, [item.id]: !cur[item.id] }))}
                   />
                 </div>
+                {canAnswer && (
+                  <p className="bdd-mock-hint">
+                    {rowType === "yesno" ? `${decisionOptionCount(item) >= 2 ? "None of these" : "Not that"} tells the agent no. ` : ""}Dismiss closes the question without telling the agent.
+                  </p>
+                )}
                 {ifWait && (
                   <p className="bdd-mock-if-wait">
                     <strong>If you wait:</strong> {ifWait}
@@ -4513,7 +4827,7 @@ export function BoringDecisionDesk({
             )}
             {rowErrors[item.id] && (
               <div className="boring-decision-row-err" role="alert">
-                {rowErrors[item.id]}
+                {plainAnswerError(rowErrors[item.id])}
               </div>
             )}
           </div>
@@ -5024,6 +5338,9 @@ export function BoringDecisionDesk({
   );
 
   // Held and blocked work sits below the mock's three groups, so a pinned line of counts keeps every group in view or one press away.
+  const queueMark = (id: string) => locked.has(id)
+    ? <span className="bdd-mock-q-staged">✓ Answered</span>
+    : staged[id] ? <span className="bdd-mock-q-staged">Draft</span> : null;
   const mockJumps = [
     { testId: "decide-mock-questions", label: "Questions", count: mockSortedQuestions.length + mockSortedOffscreen.length as number | string, show: true },
     { testId: "decide-mock-agents-waiting", label: "Agents", count: visibleWaitingInChat.length + visibleStoppedAgents.length, show: visibleWaitingInChat.length + visibleStoppedAgents.length > 0 },
@@ -5094,7 +5411,7 @@ export function BoringDecisionDesk({
                   disabled={sending || Boolean(pending)}
                   onClick={startGoWithAllLeans}
                 >
-                  {`Go with all ${goWithAllLeanIds.length} ${goWithAllLeanIds.length === 1 ? "pick" : "picks"}`}
+                  {goWithAllLeanIds.length === 1 ? "Go with the 1 pick" : `Go with all ${goWithAllLeanIds.length} picks`}
                 </button>
               )}
 
@@ -5105,7 +5422,7 @@ export function BoringDecisionDesk({
                 disabled={store.loading}
                 onClick={refreshMockProposals}
               >
-                {store.loading ? "Refreshing…" : "Refresh proposals"}
+                {store.loading ? "Refreshing…" : "Refresh"}
               </button>
             </div>
             <div className="bdd-mock-toolbar-right">
@@ -5178,7 +5495,7 @@ export function BoringDecisionDesk({
                   const selected = resolvedMockKey === row.key;
                   if (row.kind === "chat") {
                     const c = row.chat;
-                    const sub = [c.projectName, c.laneLabel ? `@${c.laneLabel.replace(/^@/, "")}` : "Desk"].filter(Boolean).join(", ");
+                    const sub = `${mockPlace(views, { squad: c.projectId, squadName: c.projectName, lane: c.laneLabel ?? "" })}, asked in chat`;
                     return (
                       <button
                         key={row.key}
@@ -5192,14 +5509,11 @@ export function BoringDecisionDesk({
                           <span className="bdd-mock-q-title">{c.offer.summary}</span>
                           <span className="bdd-mock-q-sub">{sub}</span>
                         </span>
-                        <span className="bdd-mock-q-age">chat</span>
+                        {row.ts > 0 && <span className="bdd-mock-q-age">{formatMockAge(row.ts, now)}</span>}
                       </button>
                     );
                   }
                   const item = row.item;
-                  const proj = formatMockProjectLabel(views, item.squad, item.squadName);
-                  const lane = item.lane ? item.lane.replace(/^@/, "") : "Desk";
-                  const isStaged = Boolean(staged[item.id]);
                   return (
                     <button
                       key={row.key}
@@ -5211,10 +5525,10 @@ export function BoringDecisionDesk({
                     >
                       <span className="bdd-mock-q-body">
                         <span className="bdd-mock-q-title">
-                          {isStaged && <span className="bdd-mock-q-staged" aria-label="Staged">✓</span>}
+                          {queueMark(item.id)}
                           {item.ask}
                         </span>
-                        <span className="bdd-mock-q-sub">{`${proj}, ${lane}`}</span>
+                        <span className="bdd-mock-q-sub">{mockPlace(views, item)}</span>
                       </span>
                       <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
                     </button>
@@ -5223,8 +5537,6 @@ export function BoringDecisionDesk({
                 {mockSortedOffscreen.map((item) => {
                   const key = `offscreen:${item.id}`;
                   const selected = resolvedMockKey === key;
-                  const proj = formatMockProjectLabel(views, item.squad, item.squadName);
-                  const lane = item.lane ? item.lane.replace(/^@/, "") : "Desk";
                   return (
                     <button
                       key={key}
@@ -5236,15 +5548,38 @@ export function BoringDecisionDesk({
                     >
                       <span className="bdd-mock-q-body">
                         <span className="bdd-mock-q-title">
-                          {staged[item.id] && <span className="bdd-mock-q-staged" aria-label="Staged">✓</span>}
+                          {queueMark(item.id)}
                           {item.ask}
                         </span>
-                        <span className="bdd-mock-q-sub">{`${proj}, ${lane}, off-screen`}</span>
+                        <span className="bdd-mock-q-sub">{`${mockPlace(views, item)}, something to do yourself`}</span>
                       </span>
                       <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
                     </button>
                   );
                 })}
+                {mockOlder.length > 0 && (
+                  <details className="bdd-mock-older" data-testid="decide-mock-older" open={mockOlderOpen} onToggle={(e) => setMockOlderOpen(e.currentTarget.open)}>
+                    <summary className="mock-t">{`Older questions, probably settled ${mockOlder.length}`}</summary>
+                    <p className="bdd-mock-q-note">Not counted above. The agent has finished, or the question has waited more than 3 days.</p>
+                    {canAnswer && olderItems.length > 0 && (
+                      <button type="button" className="mock-t bdd-mock-more-btn" data-testid="decide-mock-dismiss-older" disabled={sending || Boolean(pending)} onClick={dismissOlder}>
+                        {`Dismiss ${olderItems.length === 1 ? "it" : `all ${olderItems.length}`}`}
+                      </button>
+                    )}
+                    {mockOlder.map((item) => {
+                      const key = mockOlderKey(item);
+                      return (
+                        <button key={key} type="button" className={`mock-row bdd-mock-q-row${resolvedMockKey === key ? " is-selected" : ""}`} data-testid={`decide-mock-q-${item.id}`} aria-current={resolvedMockKey === key ? "true" : undefined} onClick={() => setMockFocusKey(key)}>
+                          <span className="bdd-mock-q-body">
+                            <span className="bdd-mock-q-title">{queueMark(item.id)}{item.ask}</span>
+                            <span className="bdd-mock-q-sub">{mockPlace(views, item)}</span>
+                          </span>
+                          <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
+                        </button>
+                      );
+                    })}
+                  </details>
+                )}
               </div>
 
               {(visibleWaitingInChat.length > 0 || visibleStoppedAgents.length > 0) && (
@@ -5294,15 +5629,17 @@ export function BoringDecisionDesk({
                         const shortLine = rawShort ? clip(rawShort, 96) : "";
                         const metaParts = [projName, ...caps].join(", ");
                         const subLine = shortLine ? `${metaParts}. ${shortLine}` : metaParts;
-                        const rowAskId = `proposal:${r.teamId.toLowerCase()}:${r.laneId}:${r.proposal.id}`;
+                        const rowAskId = proposalAskId(r);
+                        const on = resolvedMockKey === "proposals" && (mockProposalInfo.rows.some((x) => proposalAskId(x) === mockProposalKey) ? rowAskId === mockProposalKey : idx === 0);
                         return (
                           <button
                             key={waitingKey(r)}
                             type="button"
-                            className={`mock-row bdd-mock-q-row${resolvedMockKey === "proposals" ? " is-selected" : ""}`}
+                            className={`mock-row bdd-mock-q-row${on ? " is-selected" : ""}`}
                             data-testid={idx === 0 ? "decide-mock-proposals-btn" : `decide-mock-proposal-${r.proposal.id}`}
-                            aria-current={resolvedMockKey === "proposals" ? "true" : undefined}
+                            aria-current={on ? "true" : undefined}
                             onClick={() => {
+                              setMockProposalKey(rowAskId);
                               setMockFocusKey("proposals");
                               window.setTimeout(() => {
                                 document.getElementById(`${DECISION_CARD_ID_PREFIX}${rowAskId}`)?.scrollIntoView?.({ block: "nearest" });
@@ -5338,10 +5675,33 @@ export function BoringDecisionDesk({
               {sweepResult && <SweepResultCard result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
               {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}
 
+              {mockReceipt && (
+                <div className="bdd-mock-receipt" role="status" data-testid="decide-mock-receipt">
+                  <div>
+                    {mockReceipt.kind === "undone" ? (
+                      <span>{mockReceipt.count === 1 ? "Undone. Nothing was sent." : `Undone. None of the ${mockReceipt.count} answers were sent.`}</span>
+                    ) : mockReceipt.sent.map((d) => (
+                      <p key={d.id}>
+                        <strong>{d.dismissed ? "Dismissed" : `✓ Sent to ${d.to || "the agent"}${d.summary ? `: ${d.summary}` : ""}`}</strong>
+                        <span className="bdd-mock-q-sub">{d.ask}{d.rerouted ? " The agent that asked has finished, so the one now in charge of that work got your answer." : ""}</span>
+                      </p>
+                    ))}
+                  </div>
+                  <button type="button" className="mock-t" onClick={() => setMockReceipt(null)}>Close</button>
+                </div>
+              )}
+
               {selectedMockQuestion && renderMockFocusItem(selectedMockQuestion.item, false)}
               {selectedMockOffscreen && renderMockFocusItem(selectedMockOffscreen, true)}
+              {selectedMockOlder && renderMockFocusItem(selectedMockOlder, classifyDecisionRow(selectedMockOlder) === "offscreen")}
               {selectedMockChat && (
                 <OneDecideChatAskCard
+                  mock={{
+                    mascotSrc,
+                    place: mockPlace(views, { squad: selectedMockChat.chat.projectId, squadName: selectedMockChat.chat.projectName, lane: selectedMockChat.chat.laneLabel ?? "" }),
+                    age: selectedMockChat.ts > 0 ? formatMockAge(selectedMockChat.ts, now) : "",
+                    undoMs,
+                  }}
                   key={chatAskDismissKey(selectedMockChat.chat.offer.id, selectedMockChat.chat.offer.sourceRef)}
                   projectId={selectedMockChat.chat.projectId}
                   projectName={selectedMockChat.chat.projectName}
@@ -5422,7 +5782,7 @@ export function BoringDecisionDesk({
               )}
 
               <details className="bdd-mock-more-fold" data-testid="decide-more-fold" onToggle={handleMoreFoldToggle}>
-                <summary>More: {doneSlot && mockFinishedRows.length > 0 ? "Finished work · " : ""}Standing waivers · Live status · {totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</summary>
+                <summary>More: {doneSlot && mockFinishedRows.length > 0 ? "Finished work · " : ""}Review skips you allowed · Who is working now</summary>
                 <div className="boring-decision-more-content">
                   {doneSlot && mockFinishedRows.length > 0 && (
                     <section className="bdd-mock-finished" data-testid="decide-mock-finished">
@@ -5628,7 +5988,7 @@ export function BoringDecisionDesk({
               <span>
                 <span id="boring-decision-deferred-title" className="boring-decision-section-title">Deferred · {deferred.length}</span>
                 <span id="boring-decision-deferred-note" className="boring-decision-deferred-note">
-                  Held back: one creative question per project, 3 projects at a time. They move up as you answer.
+                  {`Held back: one creative question per project, 3 projects at a time${deferred.some((i) => i.older) ? ", and older questions that are probably settled" : ""}. They move up as you answer.`}
                 </span>
               </span>
             </summary>
@@ -5752,7 +6112,7 @@ export function BoringDecisionDesk({
 
       {!moreOnly && <AnswerNoticeList token={surfaceToken} />}
       {/* 4. Sticky batch Send bar with 5s Undo */}
-      {!moreOnly && canAnswer && (batch.length > 0 || hiddenStaged.total > 0 || pending || sending || banner || (lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar" ref={barRef}>
+      {!moreOnly && canAnswer && ((useMockLayout ? batch.some((b) => b.id !== mockFeatureItem?.id) : batch.length > 0) || hiddenStaged.total > 0 || pending || sending || banner || (!useMockLayout && lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar" ref={barRef}>
         <div className="boring-decision-bar-status" data-testid="boring-decision-bar-status" role="status" aria-live="polite" tabIndex={-1}>
           {pending ? (
             <span className="boring-decision-undo-msg" data-testid="boring-decision-undo-msg">
@@ -5779,8 +6139,8 @@ export function BoringDecisionDesk({
                 ) : (
                   <span className="boring-decision-bar-hint">
                     {batch.length > 0
-                      ? `${batch.length} ready to send${unstagedLeanIds.length > 0 ? ` · ${unstagedLeanIds.length} ${unstagedLeanIds.length === 1 ? "lean" : "leans"} not included` : ""}`
-                      : unstagedLeanIds.length > 0
+                      ? `${batch.length} ready to send${!useMockLayout && unstagedLeanIds.length > 0 ? ` · ${unstagedLeanIds.length} ${unstagedLeanIds.length === 1 ? "lean" : "leans"} not included` : ""}`
+                      : !useMockLayout && unstagedLeanIds.length > 0
                         ? `${unstagedLeanIds.length} ${unstagedLeanIds.length === 1 ? "lean" : "leans"} not included. Tap a lean, pick an option, or type an answer.`
                         : hiddenStaged.total > 0
                           ? `${hiddenStaged.total} queued ${hiddenStaged.total === 1 ? "answer" : "answers"} hidden by filter`
@@ -5831,7 +6191,7 @@ export function BoringDecisionDesk({
             </>
           ) : (
             <>
-              {needLookIds.length > 0 && (
+              {!useMockLayout && needLookIds.length > 0 && (
                 <button
                   type="button"
                   className="boring-decision-need-look"
@@ -5842,7 +6202,7 @@ export function BoringDecisionDesk({
                   {`${needLookIds.length} need a look`}
                 </button>
               )}
-              {unstagedLeanIds.length > 0 && (
+              {!useMockLayout && unstagedLeanIds.length > 0 && (
                 <button type="button" className="boring-decision-leans-btn" data-testid="boring-decision-stage-leans" disabled={sending} onClick={stageAllLeans}>
                   {`Use all leans (${unstagedLeanIds.length})`}
                 </button>

@@ -1284,3 +1284,68 @@ html[data-skin="final-mock"][data-plain="1"] .bdd-mock-section-title {
     margin-left: auto;
   }
 }
+
+/* One-tap answers: what happened to the last one, what each option means, and questions that are probably settled. */
+html[data-skin="final-mock"] .bdd-mock-receipt {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 10px 14px;
+  background: var(--panel-hi);
+  box-shadow: inset 3px 0 0 var(--emerald);
+  font-size: 14px;
+  color: var(--text);
+}
+
+html[data-skin="final-mock"] .bdd-mock-receipt > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+html[data-skin="final-mock"] .bdd-mock-receipt p {
+  display: flex;
+  flex-direction: column;
+  margin: 0 0 6px;
+}
+
+html[data-skin="final-mock"] .bdd-mock-hint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+html[data-skin="final-mock"] .bdd-mock-alt-name {
+  font-weight: 700;
+}
+
+html[data-skin="final-mock"] .bdd-mock-alt-btn .bdd-mock-q-sub {
+  font-size: 14px;
+  font-weight: 400;
+}
+
+html[data-skin="final-mock"] .bdd-mock-reply-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+html[data-skin="final-mock"] .bdd-mock-reply-row .mock-b2 {
+  flex: 0 0 auto;
+}
+
+html[data-skin="final-mock"] .bdd-mock-older > summary {
+  padding: 8px 14px;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+html[data-skin="final-mock"] .bdd-mock-lean-rationale::first-letter,
+html[data-skin="final-mock"] .bdd-mock-alt-btn .bdd-mock-q-sub::first-letter {
+  text-transform: uppercase;
+}
