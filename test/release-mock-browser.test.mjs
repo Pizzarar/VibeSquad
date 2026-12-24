@@ -225,6 +225,7 @@ async function openReleasePage(t, fixture, opts, body) {
     width = 1920,
     height = 1040,
     shot = "",
+    commits = "error",
   } = opts;
 
   let teamsState = structuredClone(fixture.teams);
@@ -264,6 +265,10 @@ async function openReleasePage(t, fixture, opts, body) {
           if (fs.existsSync(fpath)) return r.fulfill({ status: 200, contentType: "font/woff2", body: fs.readFileSync(fpath) });
           return r.continue();
         }],
+        [/\/__vibesquad\/brainstorm-summary\?/, r => r.fulfill({ json: { cwd: "/workspace/project" } })],
+        [/\/__vibesquad\/git\/commits\?/, r => commits === "error"
+          ? r.fulfill({ status: 500, json: { error: "down" } })
+          : r.fulfill({ json: { baseRef: null, commits } })],
         ["**/api/teams", r => r.fulfill({ json: { teams: teamsState, folders: [], revision: "rev-1" } })],
         [/\/__vibesquad\/teams\/[^/]+\/direction(?:\?|$)/, async r => {
           const method = r.request().method();
@@ -631,6 +636,28 @@ test("Release actions: Pick the channel opens Decide; Hold releases reuses freez
     await card.waitFor({ state: "visible", timeout: 10_000 });
     assert.match(await card.innerText(), /Which channel should release 0\.5\.0 go to\?/);
     assert.equal(mutatingRequests.length, beforePuts);
+  });
+
+  // The newest commit is filled in, with no commit field to type in.
+  const sha = "a1b2c3d4".repeat(5);
+  const commits = [{ sha, authorDate: "2026-12-24T15:30:00Z" }, { sha: "f".repeat(40), authorDate: "2026-12-23T15:30:00Z" }];
+  await openReleasePage(t, makeFixture({ frozen: false }), { commits }, async ({ page, directionPuts }) => {
+    await page.getByTestId("release-hold-btn").click();
+    const panel = page.getByTestId("release-freeze-panel");
+    await panel.getByText(/^Up to the newest saved work, .*Dec 24.*10:30.*AM ET$/).waitFor();
+    assert.equal(await panel.locator('input[name="commit"]').count(), 0);
+    await panel.screenshot({ path: path.join(SHOTS, "release-hold.png") });
+    await page.getByTestId("release-freeze-submit").click();
+    await panel.waitFor({ state: "detached" });
+    assert.equal(directionPuts.length, 1);
+    assert.equal(directionPuts[0].body.releaseFreeze.commit, sha);
+    assert.doesNotMatch(await page.getByTestId("release-station").innerText(), /a1b2c3d4/);
+  });
+
+  // A project with no commits yet asks by hand too.
+  await openReleasePage(t, makeFixture({ frozen: false }), { commits: [] }, async ({ page }) => {
+    await page.getByTestId("release-hold-btn").click();
+    await page.locator('input[name="commit"]').waitFor();
   });
 
   // Read-only mode: Hold releases is disabled and cannot PUT

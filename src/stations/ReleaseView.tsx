@@ -6,6 +6,9 @@ import { OWNER_ONLY_READ, readFailure } from "../ownerOnly.ts";
 import { useRef, useState, type KeyboardEvent } from "react";
 import type { ChannelAsk, FinishedItem, RequestChannel, PublishedReleaseRow, ReleaseCheckRow, ReleaseMeta, ReleaseRecord } from "./releaseLogic";
 
+/** Where a hold stops: the newest commit with its ET date, or whether it is still being read or could not be. */
+export type NewestWork = "reading" | "failed" | { commit: string; date: string | null };
+
 export interface ReleaseMockViewProps {
   name: string;
   meta: ReleaseMeta;
@@ -37,6 +40,7 @@ export interface ReleaseMockViewProps {
   theme: "dark" | "light";
   ownerCanEdit: boolean;
   freezeOpen: boolean;
+  newestWork: NewestWork;
   freezeBusy: boolean;
   freezeError: string | null;
   expandedReportKey: string | null;
@@ -116,6 +120,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
   const inMockFrame = useStationMockFrame();
   useStationFrameTitle(inMockFrame ? "Release: ship a version" : null);
   const isFrozen = Boolean(p.meta.commit);
+  const newest = typeof p.newestWork === "object" ? p.newestWork : null;
   const latest = p.published[0] ?? null;
   const reading = p.recordsLoading || Boolean(p.loading);
   // The records decide what is out; the log only fills in when it names a version.
@@ -198,8 +203,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
               <div className="sr-mock-freeze-info">
                 <strong>Release scope frozen{p.meta.release ? ` · ${p.meta.release}` : ""}</strong>
                 <span className="sr-mock-muted">
-                  Commit <code>{p.meta.commit}</code>
-                  {p.freezeEtLabel ? ` · ${p.freezeEtLabel}` : ""}
+                  {p.freezeEtLabel ? `Held since ${p.freezeEtLabel}` : "Held"}
                 </span>
                 {p.meta.items.length > 0 && <span className="sr-mock-muted">{p.meta.items.join(", ")}</span>}
               </div>
@@ -216,7 +220,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
               onSubmit={(e) => {
                 e.preventDefault();
                 const data = new FormData(e.currentTarget);
-                const commit = String(data.get("commit") ?? "").trim();
+                const commit = newest ? newest.commit : String(data.get("commit") ?? "").trim();
                 const release = String(data.get("release") ?? "").trim();
                 const items = String(data.get("items") ?? "").split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
                 p.onFreezeSubmit({ commit, ...(release ? { release } : {}), ...(items.length ? { items } : {}) });
@@ -224,14 +228,19 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
             >
               <strong className="sr-mock-freeze-heading">Freeze release scope</strong>
               <span className="sr-mock-muted">The next release stops at this point in the code. Anything added later waits for the one after.</span>
+              <span className="sr-mock-muted" role="status" data-testid="release-newest-work">
+                {newest ? `Up to the newest saved work${newest.date ? `, ${newest.date}` : ""}`
+                  : p.newestWork === "reading" ? "Finding the newest saved work…"
+                  : "Could not read the newest saved work. Enter it by hand."}
+              </span>
               <div className="sr-mock-freeze-fields">
-                <label className="sr-mock-field">
-                  <span>Commit</span>
-                  <input name="commit" required autoFocus placeholder="Commit hash" disabled={p.freezeBusy} />
-                </label>
+                {p.newestWork === "failed" && <label className="sr-mock-field">
+                  <span>Saved work to stop at</span>
+                  <input name="commit" required placeholder="Commit hash" disabled={p.freezeBusy} />
+                </label>}
                 <label className="sr-mock-field">
                   <span>Release version (optional)</span>
-                  <input name="release" placeholder="Version label" disabled={p.freezeBusy} />
+                  <input name="release" autoFocus placeholder="Version label" disabled={p.freezeBusy} />
                 </label>
                 <label className="sr-mock-field sr-mock-field-wide">
                   <span>Items (optional)</span>
@@ -239,7 +248,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
                 </label>
               </div>
               <div className="sr-mock-freeze-actions">
-                <button type="submit" className="mock-b1" disabled={p.freezeBusy} data-testid="release-freeze-submit">
+                <button type="submit" className="mock-b1" disabled={p.freezeBusy || p.newestWork === "reading"} data-testid="release-freeze-submit">
                   {p.freezeBusy ? "Saving…" : "Freeze release scope"}
                 </button>
                 <button type="button" className="mock-t" disabled={p.freezeBusy} onClick={p.onCloseFreeze}>Cancel</button>
@@ -260,8 +269,8 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
             </div>
             {p.meta.commit && (
               <div className="sr-mock-commit" data-testid="release-next-frozen">
-                {p.meta.release ? `Next: ${p.meta.release}, frozen at ` : "Next one frozen at "}<code>{p.meta.commit}</code>
-                {p.freezeEtLabel ? ` · ${p.freezeEtLabel}` : ""}
+                {p.meta.release ? `Next: ${p.meta.release}, frozen` : "Next one frozen"}
+                {p.freezeEtLabel ? ` ${p.freezeEtLabel}` : ""}
               </div>
             )}
           </div>

@@ -6,13 +6,14 @@ import { DEMO } from "../demoFlag";
 import { prefillOverlordChat } from "../prefillOverlordChat";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "../shellV2BugsHits";
 import { fetchLog } from "../TeamFeed";
-import { saveTeamDirection } from "../teams";
+import { isHubLane, saveTeamDirection, type TeamDef } from "../teams";
 import { getDeviceRole, useLocalReadOnly } from "../userName";
 import { useSkin } from "../useSkin";
 import { useStationProject, useStationProjects } from "./project";
-import { skyZonesFor } from "../skyZonesLogic";
+import { fetchHubCwd, skyZonesFor } from "../skyZonesLogic";
+import { vsGitCommits, type VsCommitMeta } from "../vsGit";
 import { useFinishedFeatures } from "./releaseFinished";
-import { ReleaseInfoView, ReleaseMockView, releaseRowKey } from "./ReleaseView";
+import { ReleaseInfoView, ReleaseMockView, releaseRowKey, type NewestWork } from "./ReleaseView";
 import {
   findChannelAsk, finishedSince, formatReleaseEtTime, nextReleaseRecord, parsePublishedReleases, recentReleaseLines, releaseCheckRows, releaseMeta, releaseRequestDraft,
   releasesOut, reportsSince, type ChannelAsk, type ReleaseRecord, type RequestChannel,
@@ -21,6 +22,32 @@ import { fetchReleaseRecords } from "./releaseRecords";
 import { isBuilderName } from "../builderNames";
 import type { FeedEntry } from "../demo";
 import type { StationDescriptor } from "./types";
+
+const NEWEST_WORK_TIMEOUT_MS = 10_000;
+
+/** The project's newest commit, read each time the hold box opens. "failed" makes the box ask for it by hand. */
+function useNewestWork(team: TeamDef | undefined, open: boolean): NewestWork {
+  const [newest, setNewest] = useState<NewestWork>("reading");
+  const lane = team && (team.lanes.find((l) => isHubLane(team, l)) ?? { id: team.id, name: team.name });
+  const teamId = team?.id;
+  const laneId = lane?.id;
+  useEffect(() => {
+    if (!open || !team || !lane) return;
+    let done = false;
+    const finish = (next: NewestWork) => { if (!done) { done = true; setNewest(next); } };
+    setNewest("reading");
+    const timer = setTimeout(() => finish("failed"), NEWEST_WORK_TIMEOUT_MS);
+    fetchHubCwd({ squad: team, lane })
+      .then(async (cwd) => {
+        const head = cwd ? (await vsGitCommits(cwd)).commits?.[0] as VsCommitMeta | undefined : undefined;
+        finish(head?.sha ? { commit: head.sha, date: formatReleaseEtTime(head.authorDate) } : "failed");
+      })
+      .catch(() => finish("failed"))
+      .finally(() => clearTimeout(timer));
+    return () => { done = true; clearTimeout(timer); };
+  }, [open, teamId, laneId]);
+  return newest;
+}
 
 function subscribeTheme(notify: () => void) {
   if (typeof document === "undefined" || typeof MutationObserver === "undefined") return () => {};
@@ -55,6 +82,7 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
   const finished = useFinishedFeatures(finalMock && !DEMO, team?.id, views);
   const [requestOpen, setRequestOpen] = useState(false);
   const [freezeOpen, setFreezeOpen] = useState(false);
+  const newestWork = useNewestWork(team, freezeOpen && ownerCanEdit && !team?.direction?.releaseFreeze?.commit);
   const [freezeBusy, setFreezeBusy] = useState(false);
   const [freezeError, setFreezeError] = useState<string | null>(null);
   const [expandedReportKey, setExpandedReportKey] = useState<string | null>(null);
@@ -161,7 +189,7 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
   async function runFreeze(payload?: { commit: string; release?: string; items?: string[] }) {
     if (!ownerCanEdit || freezeBusy) return;
     if (payload && !payload.commit.trim()) {
-      setFreezeError("Enter a commit to freeze.");
+      setFreezeError("Say which saved work to stop at.");
       return;
     }
     setFreezeBusy(true);
@@ -221,6 +249,7 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
       theme={theme}
       ownerCanEdit={ownerCanEdit}
       freezeOpen={freezeOpen}
+      newestWork={newestWork}
       freezeBusy={freezeBusy}
       freezeError={freezeError}
       expandedReportKey={expandedReportKey}
