@@ -73,7 +73,7 @@ export function groupCategory(group: Pick<FeatureGroup, "pieces">): FeatureGroup
 const URGENCY: PieceState[] = ["waiting", "frozen", "neverStarted", "building", "built", "idle", "notStarted", "live"];
 const moreUrgent = (a: PieceState, b: PieceState) => (URGENCY.indexOf(b) < URGENCY.indexOf(a) ? b : a);
 
-/** `summary`: the row stands for a whole feature or promise, so its recorded units replace it. */
+/** `summary`: the row only stands for a whole feature or promise, with no agent, unit, ask or stop of its own, so its recorded units replace it. */
 type Draft = FeaturePiece & { unit: string; promise: string; feature: string; featureTitle: string; summary: boolean };
 
 export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroupsExtra = {}): FeatureGroups {
@@ -204,10 +204,11 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const rowPromise = promiseKey(row?.promiseIds?.[0] ?? row?.promiseGroups?.[0] ?? keyPromise) || (promiseOfWork.get(keyUnit) ?? "");
     const draft = (k: string, title: string, st: PieceState, unit: string, ids: string[], mine: ActionableItem[]): Draft => {
       const l = linksOf(ids);
+      const ownUnit = !!unit && unit !== `promise:${keyPromise}`; // The card of a whole promise is not one of its units.
       return {
         key: k, title, state: st, rowKey: key, agentIds: ids, actionableItems: mine, unit, promise: (promiseOfWork.get(unit) ?? "") || rowPromise || l.promise,
         feature: l.feature || featureKey(own), featureTitle: l.feature ? l.featureTitle : featureName(own),
-        summary: !ids.length && (!!own || !!keyPromise),
+        summary: !ids.length && !ownUnit && !mine.length && st !== "waiting" && st !== "frozen" && (!!own || !!keyPromise),
       };
     };
     // The row's recorded units: its work items with the workers dispatched on them, then its other workers by unit.
