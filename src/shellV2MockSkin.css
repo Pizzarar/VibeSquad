@@ -134,6 +134,8 @@ html[data-vibe="boring"][data-theme="light"][data-skin="final-mock"] {
   --tb-2: #ef8fbd;
   --tb-3: #f6cdb2;
   --on-pastel: #2b1840;
+  --st-err: #8f1638;
+  --st-err-bg: #8f16381a;
   --bg-future: color-mix(in srgb, var(--panel-hi) 45%, var(--bg));
   --planned: var(--violet-t);
   --edge-dim: #886b86;

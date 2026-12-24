@@ -8,6 +8,7 @@ import { clearDraft, clearDraftTouched, draftEditGen, getDraft, isDraftTouched, 
 import { seedConferenceDraft } from "./conferenceDraftSeed";
 import { openDecideAt } from "./decideLink";
 import { prefillOverlordChat } from "./prefillOverlordChat";
+import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
 import { modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, readableMarkdown, replyPreview, roomTranscript, seatProblems, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
@@ -790,6 +791,8 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const [takingToDecide, setTakingToDecide] = useState(false);
   const [selectedSeat, setSelectedSeat] = useState<number | null>(null);
   const roomMenuRef = useRef<HTMLDetailsElement>(null);
+  const [asking, setAsking] = useState<"archive" | { interrupt: string } | null>(null);
+  const askedFrom = useRef<HTMLElement | null>(null);
   const slateId = useId();
   const slatePanel = useRef<HTMLElement>(null);
   const relay = useRef<HTMLElement>(null);
@@ -934,9 +937,14 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     if (unlocked) setImageError(text => text === ROUND_IMAGE_BLOCK ? "" : text);
   }, [unlocked]);
 
+  const locked = running || pitching || stopping || busy;
+  // A question whose subject is gone goes away for good; it must not come back later on its own.
+  const askArchive = asking === "archive" && !locked;
+  const askInterrupt = asking !== null && asking !== "archive" && running && room?.relayActive === false && latest?.roundId === asking.interrupt && !stopping
+    ? asking.interrupt : null;
+  useEffect(() => { if (asking && !askArchive && !askInterrupt) setAsking(null); }, [asking, askArchive, askInterrupt]);
   if (!room) return <p className="conf-empty" role={error ? "alert" : "status"}>{error || "Loading room…"}</p>;
   const { lineup, finalizer, finalizerPinned } = room;
-  const locked = running || pitching || stopping || busy;
   const problems = running ? [] : seatProblems(lineup, seats);
   const problemNames = problems.map(p => `${p.label} (${p.reason})`).join(", ");
 
@@ -1095,7 +1103,8 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   }
 
   async function markInterrupted(roundId: string) {
-    if (!window.confirm(MARK_INTERRUPTED_CONFIRM)) return;
+    if (stopping || lock.current) return;
+    lock.current = true;
     setStopping(true);
     setError("");
     try {
@@ -1103,7 +1112,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       roomGen.current += 1;
       setRoom(room);
     } catch (error) { setError(errorText(error)); }
-    finally { setStopping(false); }
+    finally { setStopping(false); lock.current = false; }
   }
 
   async function stop() {
@@ -1233,6 +1242,19 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     setActionNotice({ text: "Added to the Overlord chat draft. Nothing was sent." });
   }
 
+  const archiveAsk = askArchive && (
+    <InPageConfirm key="archive" title={`Archive “${room.title}”?`} yes="Archive" className="conf-ask" testId="conf-archive-confirm" trigger={askedFrom}
+      onConfirm={() => void edit({ archived: true })} onClose={() => setAsking(null)}>
+      {skinOn && mockNav ? "You can bring it back from New conference." : "It leaves the room list. Nothing is deleted."}
+    </InPageConfirm>
+  );
+  const interruptAsk = askInterrupt && (
+    <InPageConfirm title="Mark this round interrupted?" yes="Mark interrupted" className="conf-ask" testId="conf-interrupt-confirm" trigger={askedFrom}
+      onConfirm={() => void markInterrupted(askInterrupt)} onClose={() => setAsking(null)}>
+      {MARK_INTERRUPTED_CONFIRM}
+    </InPageConfirm>
+  );
+
   if (skinOn && mockNav) {
     const activeSeatIndex = selectedSeat !== null && selectedSeat < lineup.length
       ? selectedSeat
@@ -1278,7 +1300,8 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             <button type="button" className="mock-t" disabled={locked} onClick={() => { closeRoomMenu(); setRename(room.title); }}>Rename</button>
             <button type="button" className="mock-t" disabled={locked} onClick={() => {
               closeRoomMenu();
-              if (window.confirm(`Archive “${room.title}”? You can bring it back from New conference.`)) void edit({ archived: true });
+              askedFrom.current = roomMenuRef.current?.querySelector("summary") ?? null;
+              setAsking("archive");
             }}>Archive</button>
             <button type="button" className="mock-t" disabled={!room.rounds.length} onClick={() => { closeRoomMenu(); void copyTranscript(); }}>Copy the whole conference</button>
             <button type="button" className="mock-t" disabled={!room.rounds.length} onClick={() => { closeRoomMenu(); downloadTranscript(); }}>Download as Markdown</button>
@@ -1309,8 +1332,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
           ? <StationSubbar ownActions>{subbarItems}</StationSubbar>
           : <div className="conf-mock-subbar">{subbarItems}</div>}
 
-        {(rename !== null || pinning || pinnedTag || graduated || actionNotice || error || mockNav.roomError) && (
+        {(archiveAsk || rename !== null || pinning || pinnedTag || graduated || actionNotice || error || mockNav.roomError) && (
           <div className="conf-mock-banners">
+            {archiveAsk}
             {rename !== null && (
               <form className="conf-mock-inline-form" onSubmit={e => { e.preventDefault(); void edit({ title: rename.trim() }); }}>
                 <input autoFocus aria-label="Room name" maxLength={200} value={rename} onChange={e => setRename(e.target.value)} />
@@ -1478,9 +1502,10 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                 <h2>Relay Chat</h2>
                 <div className="conf-relay-actions">
                   {running && room.relayActive !== false && <button type="button" data-testid="conf-stop" disabled={stopping} onClick={() => void stop()}>Stop</button>}
-                  {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="VibeSquad restarted during this round" onClick={() => void markInterrupted(latest.roundId)}>Mark interrupted</button>}
+                  {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="VibeSquad restarted during this round" onClick={event => { askedFrom.current = event.currentTarget; setAsking({ interrupt: latest.roundId }); }}>Mark interrupted</button>}
                 </div>
               </div>
+              {interruptAsk}
               {running && room.relayActive === false && <p className="conf-warning" role="status" data-testid="conf-orphaned">VibeSquad restarted during this round, so nobody is answering it. Mark it interrupted to use the room again. The answers so far are kept.</p>}
               {room.rounds.length === 0 && (
                 <p className="conf-mock-empty-relay">No rounds yet. {lineup.length ? "Write your question below to start one." : "Click a model on the left to add it."}</p>
@@ -1550,10 +1575,11 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             <button disabled={locked || !rename.trim()}>Save name</button>
             <button type="button" onClick={() => setRename(null)}>Cancel</button>
           </form>}
-        <button disabled={locked} onClick={() => { if (window.confirm(`Archive “${room.title}”?`)) void edit({ archived: true }); }}>Archive room</button>
+        <button disabled={locked} onClick={event => { askedFrom.current = event.currentTarget; setAsking("archive"); }}>Archive room</button>
         <button type="button" data-testid="conf-graduate-btn" disabled={!canGraduate} onClick={graduate}>Graduate to RiffBot</button>
         {graduated && canGraduate && <span role="status" data-testid="conf-graduate-status">Sent to RiffBot</span>}
       </div>
+      {archiveAsk}
       {error && <p className="conf-warning" role="alert">{error}</p>}
       <div className="conf-layout">
         <aside className="conf-panel conf-tray">
@@ -1622,9 +1648,10 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               <h2>Relay Chat</h2>
               <div className="conf-relay-actions">
                 {running && <button type="button" data-testid="conf-stop" disabled={stopping} onClick={() => void stop()}>Stop</button>}
-                {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="VibeSquad restarted during this round" onClick={() => void markInterrupted(latest.roundId)}>Mark interrupted</button>}
+                {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="VibeSquad restarted during this round" onClick={event => { askedFrom.current = event.currentTarget; setAsking({ interrupt: latest.roundId }); }}>Mark interrupted</button>}
               </div>
             </div>
+            {interruptAsk}
             {room.rounds.map((round, index) => (
               <RoundCard key={round.roundId} roomId={id} round={round} number={index + 1} current={round === latest}
                 thinking={round === latest ? thinking : undefined}

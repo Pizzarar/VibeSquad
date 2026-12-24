@@ -340,6 +340,7 @@ html[data-theme="dark"] .conference, html[data-theme="dark"] .conf-composer {
 }
 .conf-round-status[data-status="interrupted"] { color: var(--st-attn, #b45309); font-weight: 600; }
 .conf-mark-interrupted { font-size: 12px; opacity: .85; }
+.conf-ask { width: 100%; box-sizing: border-box; margin: 0 0 8px; flex: none; }
 
 /* F2: Stop / Mark interrupted live in the Relay Chat header, beside the h2 */
 .conf-relay-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
@@ -926,7 +927,7 @@ html[data-skin="final-mock"] .conf-mock-relay {
 }
 html[data-skin="final-mock"] .conf-mock-relay > .conf-relay-head {
   position: relative;
-  min-height: 0;
+  flex: none; /* a squeezed row let its button sit on top of the line below */
 }
 html[data-skin="final-mock"] .conf-mock-relay > .conf-relay-head h2 {
   position: absolute;
@@ -1349,6 +1350,23 @@ html[data-skin="final-mock"] .conf-mock-relay > .conf-relay-head {
   z-index: 1;
   justify-content: flex-end;
   background: var(--panel);
+}
+/* Never let the sticky header slide over its own open confirmation question when the relay scrolls. */
+html[data-skin="final-mock"] .conf-mock-relay:has(.conf-ask) > .conf-relay-head {
+  position: static;
+}
+html[data-skin="final-mock"] .conf-mock-relay > .conf-ask {
+  scroll-margin-top: 14px;
+}
+/* Keep Jump to latest anchored inside the scrolling relay instead of overlapping the composer footer. */
+html[data-skin="final-mock"] .conf-mock-relay .conf-jump {
+  position: sticky;
+  bottom: 0;
+  right: auto;
+  align-self: flex-end;
+  flex: none;
+  margin-top: auto;
+  z-index: 2;
 }
 
 @media (max-width: 680px) {

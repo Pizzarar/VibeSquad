@@ -1226,30 +1226,59 @@ const openSettings = async (page, words, label) => {
   await page.getByTestId("settings-pane").waitFor();
 };
 
-for (const skin of ["final-mock", "off"]) {
-  test(`Settings (${skin}): Models & Providers stays up when the usage answer has missing parts`, { skip }, async t => {
+/** Lowest text contrast in each matching element, over the fill it really sits on. A picture behind the text fails: its colours are unknown. */
+const minContrast = locator => locator.evaluateAll(els => {
+  const rgba = css => { const c = document.createElement("canvas").getContext("2d", { willReadFrequently: true }); c.fillStyle = css; c.fillRect(0, 0, 1, 1); const [r, g, b, a] = c.getImageData(0, 0, 1, 1).data; return [r, g, b, a / 255]; };
+  const lum = c => { const [r, g, b] = c.map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  const ratios = els.flatMap(root => [root, ...root.querySelectorAll("*")]).filter(el => [...el.childNodes].some(n => n.nodeType === 3 && n.data.trim())).map(el => {
+    let bg = null;
+    for (let at = el; at && !bg; at = at.parentElement) {
+      const css = getComputedStyle(at);
+      if (css.backgroundImage !== "none" || css.borderImageSource.includes("url") && css.borderImageSlice.includes("fill")) return 0;
+      const c = rgba(css.backgroundColor);
+      if (c[3] === 1) bg = c.slice(0, 3); else if (c[3] > 0) return 0;
+    }
+    const a = lum(rgba(getComputedStyle(el).color).slice(0, 3)), b = lum(bg ?? [255, 255, 255]);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  });
+  return ratios.length ? Math.min(...ratios) : 0;
+});
+const shot = async (locator, name) => {
+  if (process.env.VS_TEST_WALK_SHOTS) await locator.screenshot({ path: `${process.env.VS_TEST_WALK_SHOTS}/${name}.png` });
+};
+
+for (const skin of ["final-mock", "off"]) for (const theme of ["dark", "light"]) {
+  test(`Settings (${skin}, ${theme}): Models & Providers stays up when the usage answer has missing parts`, { skip }, async t => {
     await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
       const { page } = await openPage({
         routeHandlers: [...makeRoutes(), [/\/__vibesquad\/providers(\/|\?|$)/, route => {
           const path = new URL(route.request().url()).pathname;
           if (path.endsWith("/providers")) return route.fulfill({ json: { providers: [{ provider: "claude", available: true }] } });
           if (path.endsWith("/settings")) return route.fulfill({ json: { ok: true, path: "settings.json", runner: { providers: {} } } });
-          if (path.endsWith("/offered-models")) return route.fulfill({ json: { ok: true, providers: { claude: { probed: true } } } });
+          if (path.endsWith("/offered-models")) return route.fulfill({ json: { ok: true, providers: { claude: { probed: true, models: [{ id: "model-a", label: "Model A" }, { id: "model-b", label: "model-b" }] } } } });
           if (path.endsWith("/usage")) return route.fulfill({ json: { files: 7, byModel: [{ model: "model-a", turns: 3 }] } });
           return route.fallback();
         }]],
         url: baseUrl + "/?view=home",
         contextOptions: { viewport: { width: 1440, height: 900 } },
-        initScript: skinInit("dark", `localStorage.setItem("vs.skin", "${skin}");`),
+        initScript: skinInit(theme, `localStorage.setItem("vs.skin", "${skin}");`),
         defaultTimeout: 10_000,
       });
       await openSettings(page, "models & providers", "Models & Providers");
       const usage = page.getByTestId("runner-usage");
       await usage.getByText("model-a").waitFor();
-      assert.equal(await page.getByTestId("runner-usage-totals").textContent(), "RUNNER USAGE (7 agent logs · turns not available · cost not available)");
+      assert.equal(await page.getByTestId("runner-usage-totals").textContent(), "Usage (7 chats · turns not available · cost not available)");
       assert.match(await usage.textContent(), /model-a 3 turns · cost not available/);
       await usage.getByText("Usage by lane isn't available.").waitFor();
       await page.getByTestId("runner-provider-claude").waitFor();
+      const pills = page.getByTestId("settings-pane").locator(".def-badge");
+      await pills.filter({ hasText: "Model A" }).waitFor();
+      assert.ok(await pills.count() >= 3, "two offered models and one used model");
+      const ratio = await minContrast(pills);
+      assert.ok(ratio >= 4.5, `model pill contrast ${ratio.toFixed(2)}`);
+      const state = await minContrast(page.getByTestId("runner-provider-claude").locator(".pill.diag"));
+      assert.ok(state >= 4.5, `provider state contrast ${state.toFixed(2)}`);
+      if (skin === "final-mock") await shot(page.getByTestId("runner-provider-claude"), `model-pills-${theme}`);
     });
   });
 }
@@ -1278,13 +1307,40 @@ test("Settings final-mock: Reset section and Reset all ask in the page and name 
     await ask.waitFor({ state: "detached" });
     assert.equal(await page.evaluate(() => document.activeElement?.dataset.testid), "settings-reset-chat", "Escape answers the question and Settings stays open");
     assert.ok(await reset.isEnabled(), "nothing was reset");
+
+    // Focus moved out of the question: Escape still answers it, and the reader keeps their place.
+    await reset.click();
+    await page.getByTestId("settings-search").focus();
+    await page.keyboard.press("Escape");
+    await ask.waitFor({ state: "detached" });
+    assert.ok(await page.getByTestId("settings-pane").isVisible(), "Settings stays open");
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset.testid), "settings-search");
+
+    // Putting the last change back by its own arrow answers the question; the next edit must not reopen it.
+    await reset.click();
+    await ask.waitFor();
+    await page.getByTestId("pref-reset-chat.sendKey").click();
+    await ask.waitFor({ state: "detached" });
+    assert.ok(await reset.isDisabled());
+    await page.getByTestId("pref-row-chat.sendKey").locator("select").selectOption("ctrl-enter");
+    await page.waitForFunction(() => !document.querySelector("[data-testid='settings-reset-chat']").disabled);
+    assert.equal(await ask.count(), 0, "a new edit does not ask by itself");
     await reset.click();
     await ask.getByRole("button", { name: "Reset", exact: true }).click();
     await page.getByTestId("settings-home-msg").getByText("Chat settings reset to defaults").waitFor();
     assert.ok(await reset.isDisabled());
 
     await page.getByTestId("settings-nav-keys").click();
-    await page.getByTestId("keybindings-reset-all").click();
+    const resetKeys = page.getByTestId("keybindings-reset-all");
+    await resetKeys.click();
+    await ask.waitFor();
+    await page.getByTestId("keybinding-reset-search").click();
+    await ask.waitFor({ state: "detached" });
+    await page.getByTestId("keybinding-change-search").click();
+    await page.keyboard.press("Control+Alt+s");
+    await page.waitForFunction(() => !document.querySelector("[data-testid='keybindings-reset-all']").disabled);
+    assert.equal(await ask.count(), 0, "a new shortcut does not ask by itself");
+    await resetKeys.click();
     assert.match(await ask.textContent(), /Reset all keybindings\? This goes back to the default: Search chats\./);
     await ask.getByRole("button", { name: "Reset", exact: true }).click();
     await ask.waitFor({ state: "detached" });
@@ -1326,5 +1382,80 @@ test("Search chats final-mock: says how many chats were searched and searches th
     await box.getByTestId("transcript-search-result").first().waitFor();
     assert.match(await scope.textContent(), /^Searched the latest messages in 15 of 15 chats\.\s*$/);
     assert.equal(await box.getByTestId("transcript-search-more").count(), 0);
+  });
+});
+
+test("Search chats final-mock: an error answer is not counted, and a reorder between presses neither repeats nor skips a chat", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const total = 27;
+    const roster = age => Array.from({ length: total }, (_, i) => ({ id: `rn-s${i}`, title: `Worker ${i}`, status: "idle", provider: "claude", cwd: "/tmp/alpha", createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW - age(i) * 1000).toISOString(), labels: { team: "alpha", lane: "core", role: "worker" } }));
+    const message = agents => JSON.stringify({ kind: "roster", agents });
+    for (const theme of ["dark", "light"]) {
+      let reads = [];
+      const { page } = await openPage({
+        routeHandlers: [...makeRoutes(), ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })], [/\/agents\/rn-s\d+\/timeline/, route => {
+          const id = route.request().url().match(/rn-s\d+/)[0];
+          reads.push(id);
+          if (id === "rn-s3") return route.fulfill({ json: { error: "log is locked" } });
+          return route.fulfill({ json: { entries: [{ item: { type: "assistant_message", text: id === "rn-s5" ? "the heron landed" : "nothing here" } }] } });
+        }]],
+        url: baseUrl + "/?view=home",
+        contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
+        initScript: skinInit(theme, `window.EventSource = class extends EventTarget {
+          constructor() { super(); (window.__streams ??= []).push(this); setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: ${JSON.stringify(message(roster(i => i)))} }); }, 0); }
+          close() {}
+        };`),
+        defaultTimeout: 10_000,
+      });
+      await page.waitForTimeout(500);
+      reads = [];
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:open-overlay", { detail: "search" })));
+      const box = page.getByRole("dialog", { name: "Search chats" });
+      const input = box.getByRole("textbox", { name: "Search chats" });
+      const scope = box.getByTestId("transcript-search-scope");
+      const words = async () => (await scope.textContent()).replace(/\s+/g, " ").trim();
+      const more = box.getByTestId("transcript-search-more");
+      await input.fill("heron");
+      await scope.waitFor();
+      assert.equal(await words(), "Searched the latest messages in 11 of 27 chats. 1 chat could not be read. Search 12 more");
+      let searched = [...reads];
+      assert.equal(searched.length, 12);
+      const result = box.getByTestId("transcript-search-result");
+      assert.equal(await result.count(), 1);
+      const ratio = await minContrast(result);
+      assert.ok(ratio >= 4.5, `${theme} result text ${ratio.toFixed(2)}`);
+      const button = await minContrast(more);
+      assert.ok(button >= 4.5, `${theme} button text ${button.toFixed(2)}`);
+      assert.notEqual(await more.evaluate(el => getComputedStyle(el).borderTopWidth), "0px", "Search more looks like a button");
+      await shot(box, `search-more-${theme}`);
+
+      // Everyone not searched yet moves to the front, and everyone searched to the back, in turn.
+      const reorder = async done => {
+        await page.evaluate(data => window.__streams.forEach(s => s.onmessage?.({ data })), message(roster(i => (done.includes(`rn-s${i}`) ? 100 : 0) + total - i)));
+        await page.waitForTimeout(400);
+        reads = []; // the app itself reads chats that changed; only the search's own reads count
+      };
+      await reorder(searched);
+      await more.click();
+      await box.getByRole("button", { name: "Search 3 more" }).waitFor();
+      assert.equal(reads.length, 12);
+      searched = [...searched, ...reads];
+      await reorder(searched);
+      await more.click();
+      await more.waitFor({ state: "detached" });
+      await scope.waitFor();
+      searched = [...searched, ...reads];
+      assert.equal(await words(), "Searched the latest messages in 26 of 27 chats. 1 chat could not be read.");
+      assert.equal(searched.length, total, "no chat was read twice");
+      assert.equal(new Set(searched).size, total, "no chat was skipped");
+      assert.equal(await result.count(), 1);
+
+      await input.fill("pelican");
+      await box.getByRole("button", { name: "Search 12 more" }).click();
+      await box.getByRole("button", { name: "Search 3 more" }).click();
+      await more.waitFor({ state: "detached" });
+      await scope.waitFor();
+      assert.equal(await words(), "Nothing found. Searched the latest messages in 26 of 27 chats. 1 chat could not be read.");
+    }
   });
 });

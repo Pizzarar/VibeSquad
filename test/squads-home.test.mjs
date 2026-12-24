@@ -70,7 +70,7 @@ test("H2 only the sidebar callbacks mutate collapsedTeams", () => {
 
 test("H2 centre navigation still moves the active squad and agent", () => {
   const app = src("App.tsx");
-  assert.match(app, /const onTeam = useCallback\(\(id: string\) => \{\s*setFullView\(false\);\s*setFocus\(false\);\s*exitSquadsHome\(\);\s*setTeamId\(id\);\s*setScreen\("teams"\);/);
+  assert.match(app, /const onTeam = useCallback\(\(id: string\) => \{\s*setFullView\(false\);\s*setFocus\(false\);\s*exitSquadsHome\(\);\s*setTeamId\(id\);\s*setRequestedTeam\(id\);\s*setDismissedMissingTeam\(null\);\s*setScreen\("teams"\);/);
 });
 
 // ── H3: a daemon disconnect shows a centered card over a scrim and never reflows the app ──

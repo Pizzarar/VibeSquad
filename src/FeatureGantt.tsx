@@ -39,7 +39,7 @@ const storage = () => localStorage;
 const READY_TO_TRY = /ready for you to try/i;
 
 const STATE_WORD: Record<PieceState, string> = {
-  built: "Built", building: "Building", idle: "Idle", notStarted: "Not started",
+  built: "Built", checking: "Checking", building: "Building", idle: "Idle", notStarted: "Not started",
   neverStarted: "Never started", frozen: "Frozen", waiting: "Waiting on you", live: "Live",
 };
 

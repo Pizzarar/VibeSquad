@@ -582,10 +582,13 @@ type Props = {
   banners?: ReactNode;
   /** App's URL routing generation: bumps on popstate so BoringAde re-derives mode + selection from the URL (B1). */
   navGen?: number;
+  /** Requested ?team= that no longer exists, shown as a plain notice with a Dismiss button. */
+  missingProject?: string | null;
+  onDismissMissingProject?: () => void;
 };
 
 
-export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanFlip = false, ownerCanLeave = false, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, overlordError = null, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
+export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanFlip = false, ownerCanLeave = false, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, overlordError = null, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0, missingProject = null, onDismissMissingProject }: Props) {
   // U1: a reload / shared link restores the screen its URL names: an empty Desk slot card (?slot=) or an Overview sub-tab (?tab=).
   const [url0] = useState(() => (typeof location === "undefined" ? null : parseUrlState(location.search)));
   // U1 r2 (Review-Gemini Major 1/2): the URL's ?slot= / ?tab= name a screen of the URL's team only. Mounting on another view (a cold
@@ -611,6 +614,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   usePlainAttribute();
   const skinOn = useSkin();
   const [wakeError, setWakeError] = useState<{ teamId: string; text: string } | null>(null);
+  const [waking, setWaking] = useState(false);
+  const wakingRef = useRef(false);
   const mockSingleBar = shellV2 && skinOn;
   // "Back to Classic" and "Use the old look" both remove the button that was pressed, so focus goes to the page instead.
   useLayoutEffect(() => {
@@ -755,6 +760,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   // ONE `now` for the project badges and the Needs-you list (R3 L1): both must cross the 600s stall boundary together.
   const now = useNowTick();
   const activeAsleep = view ? isViewAsleep(view, folders) : false;
+  useEffect(() => {
+    if (!activeAsleep && wakeError && wakeError.teamId === activeTeamId) setWakeError(null);
+  }, [activeAsleep, activeTeamId, wakeError]);
   const model = boringSidebarModel(view, now, activeAsleep);
   const laneRows = boringLaneTableRows(model, feedRows);
   const doneLaneRows = boringDoneLaneRows(model, feedRows);
@@ -985,13 +993,14 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   // R5-4: App's URL sync names the agent on screen: every way back to Overview or usage (project row, breadcrumb, drawer
   // close) drops ?agent=, and a lane's resolved Buddy/Lead or the hub fallback is named even when it is not the pane's tab.
   const backedOutTab = useBackedOutTab();
-  const stationAgent = shellV2 && resolveTabKind(activeAgentId) && activeAgentId !== backedOutTab ? activeAgentId : null;
-  const urlAgent = stationAgent ?? boringUrlAgent({
+  const isBackedOut = !!backedOutTab && activeAgentId === backedOutTab;
+  const stationAgent = shellV2 && resolveTabKind(activeAgentId) && !isBackedOut ? activeAgentId : null;
+  const urlAgent = isBackedOut ? null : (stationAgent ?? boringUrlAgent({
     rosterLoaded: !!rosterLoaded,
     landingPending: activeLandable && landedFor !== activeAgentId,
     activeAgentId,
     shownAgentId: mode === "chat" && agent ? agent.id : null,
-  });
+  }));
   useEffect(() => setBoringShownAgent(urlAgent), [urlAgent]);
   useEffect(() => () => setBoringShownAgent(undefined), []);
   // U1: the agent-less screen keys (App writes ?slot= / ?tab=; serializeUrlState drops them whenever an agent is named).
@@ -1369,10 +1378,21 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   };
   /** B13c: Overlord + RiffBot + Bugs as a 3-tile mascot grid in the always-visible Desk card, separate from the feature lanes. */
   const folderOp = async (op: FolderOp) => {
-    const r = await patchTeamsFolder(op);
-    if (skinOn) setWakeError(r.ok ? null : { teamId: view?.team.id ?? "", text: `Not woken: ${r.error ?? "unknown error"}` });
-    else if (!r.ok) window.alert(`Folder change failed: ${r.error ?? "unknown error"}`);
-    return r.ok;
+    if (wakingRef.current) return false;
+    const teamId = view?.team.id ?? "";
+    const teamName = view?.team.name ?? "the project";
+    wakingRef.current = true;
+    setWaking(true);
+    if (skinOn) setWakeError(null);
+    try {
+      const r = await patchTeamsFolder(op);
+      if (skinOn) setWakeError(r.ok ? null : { teamId, text: `Could not wake ${teamName}: ${r.error ?? "unknown error"}` });
+      else if (!r.ok) window.alert(`Folder change failed: ${r.error ?? "unknown error"}`);
+      return r.ok;
+    } finally {
+      wakingRef.current = false;
+      setWaking(false);
+    }
   };
   const bugsPin = core.bugs.pin;
   const openBugsMenu = view && bugsPin ? (event: MouseEvent<HTMLElement>) =>
@@ -1592,13 +1612,19 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const asleepBar = view && activeAsleep && !homeView && (
     <div className="boring-asleep-bar" data-testid="boring-asleep-bar" role="status">
       <span>Asleep · Automated wake-ups paused</span>
-      <button type="button" className="boring-asleep-wake" data-testid="boring-asleep-wake-btn" title={`Move ${view.team.name} out of ${view.team.folder ?? "its folder"} to Active (other projects in ${view.team.folder ?? "it"} stay asleep)`} onClick={() => { const prev = view.team.folder; void folderOp({ op: "setTeamFolder", teamId: view.team.id, folder: null }).then((ok) => { if (ok) setLastFolder(view.team.id, prev ?? null); }); }}>Wake project</button>
+      <button type="button" className="boring-asleep-wake" data-testid="boring-asleep-wake-btn" disabled={waking} title={`Move ${view.team.name} out of ${view.team.folder ?? "its folder"} to Active (other projects in ${view.team.folder ?? "it"} stay asleep)`} onClick={() => { const prev = view.team.folder; void folderOp({ op: "setTeamFolder", teamId: view.team.id, folder: null }).then((ok) => { if (ok) setLastFolder(view.team.id, prev ?? null); }); }}>Wake project</button>
       {wakeError?.teamId === view.team.id && <span role="alert">{wakeError.text}</span>}
     </div>
   );
   // App provides its health banners as siblings in a fragment.
   const bannerItems = Children.toArray(isValidElement<{ children: ReactNode }>(banners) && banners.type === Fragment
     ? banners.props.children : banners);
+  const missingProjectNotice = missingProject && view ? (
+    <div className="shell-v2-missing-notice" role="status" data-testid="project-missing-notice">
+      <span>{`Couldn't find the project "${missingProject}". Showing ${view.team.name || view.team.id} instead.`}</span>
+      {onDismissMissingProject && <button type="button" className="mock-t" onClick={onDismissMissingProject}>Dismiss</button>}
+    </div>
+  ) : null;
   const exposure = bannerItems.find(banner => isValidElement<{ className?: string }>(banner)
     && banner.props.className === "exposed-network-banner");
   const squadState: "idle" | "busy" = view && !activeAsleep && (view.running ?? 0) > 0 ? "busy" : "idle";
@@ -1864,6 +1890,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings} onSuccessor={onSuccessor}
         onHome={owner ? () => setMode("home") : undefined}
         onNeedsProject={mockSingleBar && mode === "home" && view ? () => openProjectOverview(view.team.id) : undefined}
+        onStationOpen={mockSingleBar ? () => { if (mode === "home" || mode === "decisions" || mode === "return") setMode("project"); } : undefined}
         onSearch={() => openOverlay("palette")}
         onSearchChats={() => openOverlay("search")}
         onShortcuts={() => openOverlay("shortcuts")}
@@ -1881,7 +1908,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         decideMode={mode === "decisions"}
         setSelected={setShellCardId}
         cockpit={cockpit ? {
-          mainRef, banners: <>{!mockSingleBar && bannerItems.filter(banner => banner !== exposure)}{!mockSingleBar && asleepBar}</>,
+          mainRef, banners: <>{missingProjectNotice}{!mockSingleBar && bannerItems.filter(banner => banner !== exposure)}{!mockSingleBar && asleepBar}</>,
           exposure,
           overview: overviewOpen ? projectView : undefined,
           lanes: selView?.team.lanes?.map(lane => ({ id: lane.id, name: lane.name || lane.id })) ?? [],

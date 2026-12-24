@@ -373,9 +373,9 @@ export function resetPref(key: PrefKey): void {
   setPref(key, PREF_DEFAULTS[key]);
 }
 
-/** Resets every writable pref in the section. Read-only ones (push) are owned elsewhere. */
+/** Resets the section's settings as shown in Settings. Read-only ones (push) and hidden ones are owned elsewhere. */
 export function resetSection(section: PrefSection): PrefKey[] {
-  const keys = PREF_DEFS.filter((d) => d.section === section && !d.readonly).map((d) => d.key);
+  const keys = PREF_DEFS.filter((d) => d.section === section && !d.readonly && !d.hidden).map((d) => d.key);
   for (const k of keys) resetPref(k);
   return keys;
 }

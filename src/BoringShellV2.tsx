@@ -680,7 +680,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, onNeedsProject, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview, overviewRequest }: {
+export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview, overviewRequest }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -691,6 +691,8 @@ export function BoringShellV2({ project, onNeedsProject, projectViews, projectFo
   onHome?: () => void;
   /** Home, new look: opens the last used project. */
   onNeedsProject?: () => void;
+  /** New look: called when a station tab is opened so Home/Decide/Return exit and the URL follows. */
+  onStationOpen?: (stationId: string) => void;
   onSearch?: () => void;
   onSearchChats?: () => void;
   onShortcuts?: () => void;
@@ -1020,7 +1022,7 @@ export function BoringShellV2({ project, onNeedsProject, projectViews, projectFo
     && !!activeRoute.featureKey
     && !(stationSelectionState[0] && stationSelectionState[0].routeId === activeRouteId);
   if (cockpit && project) return <><ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} mockBar={mockBar} renderCockpit={(tabs, station, stationId, stationHidden) => <>
+    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} mockBar={mockBar} onStationOpen={onStationOpen} renderCockpit={(tabs, station, stationId, stationHidden) => <>
     {attention.observers}
     {skinOn ? tabs : frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
@@ -1053,7 +1055,7 @@ export function BoringShellV2({ project, onNeedsProject, projectViews, projectFo
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant={skinOn ? "cockpit" : undefined} /></div>}
     {skinOn
       ? <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} mockBar={mockBar} onNeedsProject={onNeedsProject} />
+          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} mockBar={mockBar} onNeedsProject={onNeedsProject} onStationOpen={onStationOpen} />
       : frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
           onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} />)}{right}{skinOn && <ShellV2PageChatSplitter />}{!skinOn && navigate}</>{oneChat}</>;
 }

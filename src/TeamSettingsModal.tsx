@@ -5,8 +5,9 @@ import { DEFAULT_TIER_LADDER, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS } from 
 // @ts-expect-error The shared JS module has no declarations.
 import { roleRungs } from "../server/headroom-spill.mjs";
 import { coordinatorChoices } from "./coordinatorChoices";
-import { useEffect, useState } from "react";
-import type { ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode, RefObject } from "react";
+import "./teamSettings.css";
 import { getUserName, loadDesktopStatus, loadUpdaterStatus, loadUserName, saveLanEnabled, saveRemoteEnabled, saveUpdateChannel, saveUserName, useConfigWarnings, useDesktopStatus, useExposedIpsStore, useLanEnabled, useRemoteEnabled, useUpdaterStatus } from "./userName";
 import { isRemote } from "./remoteSession";
 import { ModelModesSection } from "./ModelModesSection";
@@ -27,10 +28,10 @@ import {
   saveTeams,
   snapshotTeams,
   type AgentType,
+  type SaveTeamsResult,
   type TeamDef,
 } from "./teams";
 import { Avatar } from "./pixel";
-import { useDraft } from "./drafts";
 import { Field, Modal } from "./TeamActions";
 import {
   SHARED_NOTE_PREFIX,
@@ -259,17 +260,52 @@ function StudioSetting({ projectId, name, enabled, onChange, "data-setting-id": 
   );
 }
 
+export type TeamEditorHandle = {
+  isDirty: () => boolean;
+  save: () => Promise<boolean>;
+  discard: () => void;
+  scrollToError: () => void;
+};
+
+function describeTeamSaveShortError(r: SaveTeamsResult): string {
+  if (r.status === 409) return "Not saved — changed elsewhere";
+  if (r.status === 401 || r.status === 403) return "Not saved — not allowed";
+  if (r.status === 400 || r.status === 422) return "Not saved — check settings";
+  if (r.status && r.status >= 500) return "Not saved — server problem";
+  return "Not saved — can't reach VibeSquad";
+}
+
+function describeTeamSaveError(r: SaveTeamsResult): string {
+  const detail = r.error?.trim();
+  const suffix = detail ? ` (${detail})` : "";
+  if (r.status === 409) {
+    return `Could not save: these settings changed somewhere else while you were editing${suffix}. Your edits are still on screen. Click Go back to saved settings to load the latest version, or try Save again.`;
+  }
+  if (r.status === 401 || r.status === 403) {
+    return `Could not save: VibeSquad did not allow this change${suffix}. Your edits are still on screen. Make sure you are signed in as the owner and try again.`;
+  }
+  if (r.status === 400 || r.status === 422) {
+    return `Could not save: VibeSquad rejected these settings${suffix}. Your edits are still on screen. Check the fields above and try again.`;
+  }
+  if (r.status && r.status >= 500) {
+    return `Could not save: VibeSquad ran into a problem${suffix}. Your edits are still on screen. Try again in a moment, or check Diagnostics & Logs.`;
+  }
+  return `Could not save: ${detail || "VibeSquad could not be reached"}. Your edits are still on screen. Make sure VibeSquad is running and try again.`;
+}
+
 export function TeamSettingsModal({
   onClose,
   embedded = false,
   parts,
   onJumpToProfiles,
+  editorRef,
 }: {
   onClose: () => void;
   /** Render inline (inside the Settings home) instead of as its own modal. */
   embedded?: boolean;
   parts?: TeamSettingsPart[];
   onJumpToProfiles?: () => void;
+  editorRef?: RefObject<TeamEditorHandle | null>;
 }) {
   const plain = useSkin();
   const show = (p: TeamSettingsPart) => !parts || parts.includes(p);
@@ -277,9 +313,14 @@ export function TeamSettingsModal({
   // CLI added while the modal was open isn't mistaken for one the user deleted.
   const [base, setBase] = useState(snapshotTeams);
   const [teams, setTeams] = useState<TeamDef[]>(() => JSON.parse(JSON.stringify(base.teams)));
+  const [removedUndo, setRemovedUndo] = useState<{ team: TeamDef; index: number } | null>(null);
+  const [saveError, setSaveError] = useState<{ short: string; full: string; seq: number } | null>(null);
+  const saveErrorRef = useRef<HTMLDivElement>(null);
+  const saveErrorSeqRef = useRef(0);
+  const teamDirty = useMemo(() => JSON.stringify(teams) !== JSON.stringify(base.teams), [teams, base.teams]);
   // Settings search "Crunch mode" lands on the current Squad's checkbox (first Squad when the current one is not listed).
   const crunchTargetId = (teams.some((x) => x.id === getCurrentSquadId()) ? getCurrentSquadId() : teams[0]?.id) ?? null;
-  const [msg, setMsg] = useDraft("settings:msg");
+  const [msg, setMsg] = useState("");
   const profileState = useProfiles();
   const { profiles, providers, installedProviders, schemaVersion } = profileState;
   // P5d C2: once profiles.json is v2 (a role was saved), the legacy editor is read-only: the server 409s role-changing writes.
@@ -336,8 +377,8 @@ export function TeamSettingsModal({
       setProfileSaveError(null);
     } catch (e) {
       const text = String((e as Error)?.message ?? e);
+      setMsg("");
       setProfileSaveError(text);
-      setMsg(`Seed default pack error: ${text}`);
     }
   };
 
@@ -363,8 +404,19 @@ export function TeamSettingsModal({
 
   const onSaveProfile = async () => {
     if (!draftProfile) return;
+    let parsedFv: Record<string, unknown> | undefined;
+    if (featuresJson.trim()) {
+      try {
+        const val = JSON.parse(featuresJson);
+        if (!val || typeof val !== "object" || Array.isArray(val)) throw new Error("must be an object");
+        parsedFv = val as Record<string, unknown>;
+      } catch {
+        setMsg("");
+        setProfileSaveError("Extra values (JSON) is not valid JSON. Use an object such as {} and try again.");
+        return;
+      }
+    }
     try {
-      const parsedFv = featuresJson.trim() ? JSON.parse(featuresJson) : undefined;
       const cleanFv = parsedFv && Object.keys(parsedFv).length > 0 ? parsedFv : undefined;
       await saveProfile({
         ...draftProfile,
@@ -373,12 +425,12 @@ export function TeamSettingsModal({
       setSelectedProfileName(draftProfile.name);
       setProfileDirty(false);
       setProfileSaveError(null);
-      setMsg(`Saved profile "${draftProfile.name}" to ~/.vibesquad/profiles.json`);
+      setMsg(`Saved profile "${draftProfile.name}"`);
     } catch (e) {
       // P5d C2: a 409 (profiles.json migrated by a role save, maybe in another tab) says which role and where to edit it.
       const text = String((e as Error)?.message ?? e);
+      setMsg("");
       setProfileSaveError(text);
-      setMsg(`Profile save error: ${text}`);
     }
   };
 
@@ -402,12 +454,25 @@ export function TeamSettingsModal({
   const chatScale = useChatScale();
   const chatLinked = useChatScaleLinked();
   const chatScalePct = Math.round(chatScale * 100);
-  const patch = (i: number, p: Partial<TeamDef>) => setTeams((ts) => ts.map((t, j) => (j === i ? { ...t, ...p } : t)));
+  const editTeams = (updater: TeamDef[] | ((ts: TeamDef[]) => TeamDef[])) => {
+    setTeams(updater);
+    setMsg("");
+    setSaveError(null);
+  };
+  const patch = (i: number, p: Partial<TeamDef>) => editTeams((ts) => ts.map((t, j) => (j === i ? { ...t, ...p } : t)));
   const patchLane = (i: number, k: number, p: Partial<TeamDef["lanes"][number]>) =>
     patch(i, { lanes: teams[i].lanes.map((x, j) => (j === k ? { ...x, ...p } : x)) });
 
-  const save = async () => {
+  const discardTeamEdits = () => {
+    setTeams(JSON.parse(JSON.stringify(base.teams)));
+    setRemovedUndo(null);
+    setSaveError(null);
+    setMsg("");
+  };
+
+  const save = async (): Promise<boolean> => {
     setMsg("Saving…"); // a repeat save must not leave the previous Saved notice standing while in flight
+    setSaveError(null);
     const clean = teams.filter((t) => t.id.trim()).map((t) => ({
       ...t,
       id: slug(t.id),
@@ -417,24 +482,75 @@ export function TeamSettingsModal({
       leadAutoHandoffTokens: Number(t.leadAutoHandoffTokens) || LEAD_AUTO_HANDOFF_DEFAULT,
       leadHardCapTokens: Number(t.leadHardCapTokens) || LEAD_HARD_CAP_DEFAULT,
     }));
-    const r = await saveTeams(clean, { base });
+    const r = await saveTeams(clean, { base, optimistic: false });
+    if (!r.disk) {
+      saveErrorSeqRef.current += 1;
+      setMsg("");
+      setSaveError({
+        short: describeTeamSaveShortError(r),
+        full: describeTeamSaveError(r),
+        seq: saveErrorSeqRef.current,
+      });
+      return false;
+    }
     // Keep editing from what was saved (including anything merged in), not the old snapshot.
     const saved = snapshotTeams();
     setBase(saved);
     setTeams(JSON.parse(JSON.stringify(saved.teams)));
-    setMsg(plain ? (r.disk ? "Saved" : "Saved in this browser only. VibeSquad itself could not save it.")
-      : r.disk ? "Saved to browser and teams.json" : "Saved to browser only (no dev server to write teams.json)");
+    setRemovedUndo(null);
+    setSaveError(null);
+    setMsg(plain ? "Saved" : "Saved to browser and teams.json");
+    return true;
   };
+
+  const scrollToError = () => {
+    saveErrorRef.current?.scrollIntoView({ block: "nearest" });
+  };
+
+  useEffect(() => {
+    if (!saveError) return;
+    scrollToError();
+  }, [saveError?.seq]);
+
+  const dirtyRef = useRef(teamDirty);
+  const saveRef = useRef(save);
+  const discardRef = useRef(discardTeamEdits);
+  const scrollToErrorRef = useRef(scrollToError);
+  dirtyRef.current = teamDirty;
+  saveRef.current = save;
+  discardRef.current = discardTeamEdits;
+  scrollToErrorRef.current = scrollToError;
+  useEffect(() => {
+    if (!editorRef || !show("teams")) return;
+    const handle: TeamEditorHandle = {
+      isDirty: () => dirtyRef.current,
+      save: () => saveRef.current(),
+      discard: () => discardRef.current(),
+      scrollToError: () => scrollToErrorRef.current(),
+    };
+    editorRef.current = handle;
+    return () => {
+      if (editorRef.current === handle) editorRef.current = null;
+    };
+  }, [editorRef]);
 
   const footer = (
         <>
-          <span className="muted small">{msg}</span>
+          <span
+            className={saveError && !msg ? "team-save-footer-error small" : "muted small"}
+            role={saveError && !msg ? "alert" : undefined}
+            data-testid="team-save-msg"
+          >
+            {msg || (saveError ? saveError.short : teamDirty ? "Unsaved changes" : "")}
+          </span>
           <button
             className="btn ghost"
             onClick={() => {
               resetTeamsToDisk();
               setBase(snapshotTeams());
               setTeams(getDiskTeams());
+              setRemovedUndo(null);
+              setSaveError(null);
               setMsg(plain ? "Back to the last saved settings" : "Reset to teams.json");
             }}
           >
@@ -446,7 +562,7 @@ export function TeamSettingsModal({
           >
             {plain ? "Copy settings as text" : "Copy JSON"}
           </button>
-          <button className="btn ok" onClick={save}>
+          <button className="btn ok" data-testid="team-save-btn" onClick={() => void save()}>
             Save
           </button>
         </>
@@ -466,7 +582,7 @@ export function TeamSettingsModal({
       )}
       {show("account") && <section className="ts-team" data-testid="user-name-section" data-setting-id="user-name">
         <div className="field-label">YOUR NAME</div>
-        <div className="muted small">Shown on NEEDS badges, the owner feed entries and push notifications.</div>
+        <div className="muted small">{plain ? "Shown on items that need you, in the feed, and in alerts." : "Shown on NEEDS badges, the owner feed entries and push notifications."}</div>
         <input
           data-testid="settings-user-name-input"
           value={nameDraft}
@@ -483,7 +599,7 @@ export function TeamSettingsModal({
           <div>
             <div className="field-label">ALLOW OTHER DEVICES (HOME LAN / MESHNET)</div>
             <div className="muted small">
-              Saved in <code>~/.vibesquad/settings.json</code> so restarts keep your choice. Pairing with a 6-digit code is still required.
+              {plain ? "Saved so restarts keep your choice. Pairing with a 6-digit code is still required." : <>Saved in <code>~/.vibesquad/settings.json</code> so restarts keep your choice. Pairing with a 6-digit code is still required.</>}
               {lanEnabled && exposedIps.length > 0 ? ` Active on: ${exposedIps.join(", ")}.` : ""}
             </div>
           </div>
@@ -497,7 +613,7 @@ export function TeamSettingsModal({
                   void saveLanEnabled(e.target.checked);
                 }}
               />
-              <span>{lanEnabled ? "Enabled" : "Off (loopback only)"}</span>
+              <span>{lanEnabled ? "Enabled" : plain ? "Off (this computer only)" : "Off (loopback only)"}</span>
             </label>
             <button
               type="button"
@@ -516,7 +632,9 @@ export function TeamSettingsModal({
               <div>
                 <div className="field-label">REMOTE CONTROL &amp; REMOTE ACCESS</div>
                 <div className="muted small">
-                  Allow paired phones, tablets, and laptops to open VibeSquad over Home LAN or NordVPN Meshnet (<code>~/.vibesquad/settings.json</code> → <code>remote.enabled</code>). Fixes &quot;VibeSquad remote access is off on the PC&quot;.
+                  {plain
+                    ? "Allow paired phones, tablets, and laptops to open VibeSquad over your home network or NordVPN Meshnet."
+                    : <>Allow paired phones, tablets, and laptops to open VibeSquad over Home LAN or NordVPN Meshnet (<code>~/.vibesquad/settings.json</code> → <code>remote.enabled</code>). Fixes &quot;VibeSquad remote access is off on the PC&quot;.</>}
                 </div>
               </div>
               <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontWeight: 700 }}>
@@ -550,7 +668,7 @@ export function TeamSettingsModal({
                     void saveLanEnabled(e.target.checked);
                   }}
                 />
-                <span>{lanEnabled ? "Enabled" : "Off (loopback only)"}</span>
+                <span>{lanEnabled ? "Enabled" : plain ? "Off (this computer only)" : "Off (loopback only)"}</span>
               </label>
             </div>
           </section>
@@ -699,7 +817,7 @@ export function TeamSettingsModal({
         <LegacyWrap readOnly={legacyReadOnly} count={pickableProfiles(profiles, selectedProfileName).length}>
         {!legacyReadOnly && <div className="ts-scale-head" style={{ marginBottom: 8 }}>
           <div>
-            <div className="field-label">LEGACY AGENT PROFILES (~/.vibesquad/profiles.json · {pickableProfiles(profiles, selectedProfileName).length} profiles)</div>
+            <div className="field-label">{plain ? `Older agent profiles (${pickableProfiles(profiles, selectedProfileName).length})` : `LEGACY AGENT PROFILES (~/.vibesquad/profiles.json · ${pickableProfiles(profiles, selectedProfileName).length} profiles)`}</div>
             <div className="muted small" data-testid="legacy-profiles-subtitle">
               Spawns that ask for an old profile name (like &quot;Implement - Sonnet&quot;) use these. Until you save a role above,
               the Roles editor shows roles built from these profiles; the first role save makes this list read-only.
@@ -712,7 +830,7 @@ export function TeamSettingsModal({
               data-testid="settings-seed-default-pack-btn"
               onClick={() => void onSeedDefaultPackInSettings()}
             >
-              Seed Default Pack ({DEFAULT_PROFILES.length})
+              {plain ? `Add default profiles (${DEFAULT_PROFILES.length})` : <>Seed Default Pack ({DEFAULT_PROFILES.length})</>}
             </button>
             <button
               type="button"
@@ -864,7 +982,7 @@ export function TeamSettingsModal({
               </Field>
             </div>
             <div className="row2">
-              <Field label="MODE ID">
+              <Field label={plain ? "Mode" : "MODE ID"}>
                 <input
                   value={draftProfile.modeId ?? ""}
                   placeholder="auto / accept-edits / build / plan / default"
@@ -886,7 +1004,7 @@ export function TeamSettingsModal({
                   }}
                 />
               </Field>
-              <Field label="FEATURE VALUES (JSON)">
+              <Field label={plain ? "Extra values (JSON)" : "FEATURE VALUES (JSON)"}>
                 <input
                   value={featuresJson}
                   data-testid="settings-profile-features"
@@ -930,6 +1048,11 @@ export function TeamSettingsModal({
         </LegacyWrap>
       </section>}
       {show("teams") && <>
+      {saveError && (
+        <div ref={saveErrorRef} className="team-save-error small" role="alert" data-testid="team-save-error">
+          {saveError.full}
+        </div>
+      )}
       {teams.map((t, i) => (
         // Settings-home jump anchors go on the first team only, so each id stays unique.
         <section key={i} className="ts-team" style={{ borderLeftColor: t.color }} data-setting-id={i === 0 ? "teams" : undefined}>
@@ -946,7 +1069,13 @@ export function TeamSettingsModal({
                 <input value={t.color} onChange={(e) => patch(i, { color: e.target.value })} />
               </span>
             </Field>
-            <button className="btn ghost small bad-btn" onClick={() => setTeams(teams.filter((_, j) => j !== i))}>
+            <button
+              className="btn ghost small bad-btn"
+              onClick={() => {
+                setRemovedUndo({ team: teams[i], index: i });
+                editTeams((ts) => ts.filter((_, j) => j !== i));
+              }}
+            >
               {plain ? "Remove project" : "Delete team"}
             </button>
           </div>
@@ -1048,7 +1177,7 @@ export function TeamSettingsModal({
       <button
         className="btn"
         onClick={() =>
-          setTeams([
+          editTeams([
             ...teams,
             {
               id: `team-${teams.length + 1}`,
@@ -1067,6 +1196,29 @@ export function TeamSettingsModal({
       >
         {plain ? "Add a project" : "+ Add team"}
       </button>
+      {removedUndo && (
+        <div className="team-removed-undo small" role="status" data-testid="team-removed-undo">
+          <span>
+            Removed <b>{removedUndo.team.name || removedUndo.team.id}</b>. Not saved yet.
+          </span>
+          <button
+            type="button"
+            className="btn ghost small"
+            data-testid="team-removed-undo-btn"
+            onClick={() => {
+              const { team, index } = removedUndo;
+              setRemovedUndo(null);
+              editTeams((ts) => {
+                const next = [...ts];
+                next.splice(Math.min(index, next.length), 0, team);
+                return next;
+              });
+            }}
+          >
+            Undo
+          </button>
+        </div>
+      )}
       <details className="cast-panel">
         <summary className="cast-toggle">Cast reference (10 classes)</summary>
         <div className="cast-grid">

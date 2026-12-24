@@ -8,8 +8,9 @@ import { useSkin, useSkinChoice } from "./useSkin";
 import { getCurrentSquadId } from "./currentSquad";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams } from "./teams";
 import { Modal } from "./TeamActions";
-import { ResetConfirm } from "./ResetConfirm";
-import { TeamSettingsModal, type TeamSettingsPart } from "./TeamSettingsModal";
+import { InPageConfirm, ResetConfirm } from "./ResetConfirm";
+import { TeamSettingsModal, type TeamEditorHandle, type TeamSettingsPart } from "./TeamSettingsModal";
+import "./teamSettings.css";
 import { PushNotificationControls, playAlertChime } from "./notifications";
 import { checkForUpdates, updateLabel, type UpdateCheck } from "./DiagnosticsModal";
 import { rolePickRows, useProfiles } from "./profiles";
@@ -66,21 +67,71 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
   const [visited, setVisited] = useState<Set<HomeSection>>(() => new Set([initialSection]));
   const [q, setQ] = useState("");
   const [msg, setMsg] = useState("");
+  const [askClose, setAskClose] = useState(false);
+  const [savingClose, setSavingClose] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const paneRef = useRef<HTMLDivElement>(null);
+  const doneRef = useRef<HTMLButtonElement>(null);
+  const teamEditorRef = useRef<TeamEditorHandle | null>(null);
+  const jumpingRef = useRef(false);
 
   const go = (s: HomeSection) => {
     setSection(s);
     setVisited((v) => (v.has(s) ? v : new Set(v).add(s)));
+    if (!jumpingRef.current && paneRef.current) paneRef.current.scrollTop = 0;
+  };
+
+  useEffect(() => {
+    if (!jumpingRef.current && paneRef.current) paneRef.current.scrollTop = 0;
+  }, [section]);
+
+  const requestClose = () => {
+    if (savingClose) return;
+    if (teamEditorRef.current?.isDirty()) {
+      setAskClose(true);
+      return;
+    }
+    props.onClose();
+  };
+
+  const discardAndClose = () => {
+    teamEditorRef.current?.discard();
+    setAskClose(false);
+    props.onClose();
+  };
+
+  const saveAndClose = async () => {
+    const editor = teamEditorRef.current;
+    if (!editor) {
+      setAskClose(false);
+      props.onClose();
+      return;
+    }
+    setSavingClose(true);
+    try {
+      const ok = await editor.save();
+      setAskClose(false);
+      if (ok) props.onClose();
+      else {
+        go("team");
+        requestAnimationFrame(() => editor.scrollToError());
+      }
+    } finally {
+      setSavingClose(false);
+    }
   };
 
   const jumpTo = (id: string) => {
     const hit = allSettings().find((s) => s.id === id);
     if (!hit) return;
+    jumpingRef.current = true;
     setQ("");
     go(hit.section);
     // After the section renders: scroll to the setting's own row (rehoused ones too) and flash it.
-    setTimeout(() => paneRef.current && flashSettingTarget(paneRef.current, id), 30);
+    setTimeout(() => {
+      if (paneRef.current) flashSettingTarget(paneRef.current, id);
+      jumpingRef.current = false;
+    }, 30);
   };
 
   useEffect(() => {
@@ -117,11 +168,33 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
   return (
     <Modal
       title="Settings"
-      onClose={props.onClose}
+      onClose={requestClose}
       wide
       className="settings-home"
       footer={
         <>
+          {askClose && (
+            <InPageConfirm
+              title="You have unsaved Team changes."
+              yes={savingClose ? "Saving…" : "Save and close"}
+              trigger={doneRef}
+              className="settings-unsaved-confirm"
+              testId="settings-unsaved-confirm"
+              onConfirm={() => void saveAndClose()}
+              onClose={() => setAskClose(false)}
+            >
+              Choose Cancel to keep editing, or{" "}
+              <button
+                type="button"
+                className="btn ghost small settings-unsaved-discard"
+                data-testid="settings-unsaved-discard"
+                disabled={savingClose}
+                onClick={discardAndClose}
+              >
+                Discard changes
+              </button>
+            </InPageConfirm>
+          )}
           <span className="muted small" data-testid="settings-home-msg">
             {msg}
           </span>
@@ -132,7 +205,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
             Import…
           </button>
           <input ref={fileRef} type="file" accept=".json,application/json" hidden onChange={(e) => void doImport(e.target.files?.[0])} />
-          <button className="btn ok" onClick={props.onClose}>
+          <button ref={doneRef} className="btn ok" onClick={requestClose}>
             Done
           </button>
         </>
@@ -158,7 +231,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
         {searching && <SearchResults hits={hits} q={q} onOpen={jumpTo} />}
         {NAV.filter((n) => visited.has(n.id)).map((n) => (
           <div key={n.id} hidden={searching || section !== n.id} data-testid={`settings-section-${n.id}`}>
-            {PREF_SECTIONS.has(n.id) ? <ResettableHeading section={n.id as PrefSection} onDone={setMsg} /> : <h2>{n.label}</h2>}
+            {PREF_SECTIONS.has(n.id) ? <ResettableHeading section={n.id as PrefSection} active={!searching && section === n.id} onDone={setMsg} /> : <h2>{n.label}</h2>}
             {n.id === "app" && (
               <p className="settings-note" data-testid="settings-agents-keep-running">
                 Agents keep running when you close this window — they live in the VibeSquad runner.
@@ -178,7 +251,13 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
               </>
             )}
             {REHOUSED[n.id] && (
-              <TeamSettingsModal embedded parts={REHOUSED[n.id]} onClose={props.onClose} onJumpToProfiles={() => go("profiles")} />
+              <TeamSettingsModal
+                embedded
+                parts={REHOUSED[n.id]}
+                onClose={requestClose}
+                onJumpToProfiles={() => go("profiles")}
+                editorRef={n.id === "team" ? teamEditorRef : undefined}
+              />
             )}
             {n.id === "keys" && (
               <div data-setting-id="keybindings">
@@ -216,13 +295,16 @@ function SearchResults({ hits, q, onOpen }: { hits: SettingHit[]; q: string; onO
   );
 }
 
-function ResettableHeading({ section, onDone }: { section: PrefSection; onDone: (m: string) => void }) {
+function ResettableHeading({ section, active, onDone }: { section: PrefSection; active: boolean; onDone: (m: string) => void }) {
   usePrefsVersion();
   const inPage = useSkin();
   const [asking, setAsking] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const label = navLabel(section as HomeSection);
   const changed = PREF_DEFS.filter((d) => d.section === section && !d.readonly && !d.hidden && JSON.stringify(PREF_DEFAULTS[d.key]) !== JSON.stringify(getPref(d.key)));
+  // Putting the last change back by its own arrow answers the question; leaving the section closes it too.
+  const dirty = changed.length > 0;
+  useEffect(() => { if (!dirty || !active) setAsking(false); }, [dirty, active]);
   const reset = () => {
     resetSection(section);
     onDone(`${label} settings reset to defaults`);
@@ -234,7 +316,7 @@ function ResettableHeading({ section, onDone }: { section: PrefSection; onDone: 
       ref={trigger}
       className="btn ghost small"
       data-testid={`settings-reset-${section}`}
-      disabled={!changed.length}
+      disabled={!dirty}
       aria-expanded={inPage ? asking : undefined}
       onClick={() => {
         if (inPage) return setAsking((v) => !v);
@@ -244,7 +326,7 @@ function ResettableHeading({ section, onDone }: { section: PrefSection; onDone: 
       Reset section
     </button>
     </h2>
-    {inPage && asking && changed.length > 0 && (
+    {inPage && asking && dirty && (
       <ResetConfirm title={`Reset the ${label} settings?`} names={changed.map((d) => d.label)} trigger={trigger} onConfirm={reset} onClose={() => setAsking(false)} />
     )}
   </>);

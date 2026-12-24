@@ -1565,6 +1565,8 @@ export function App() {
   }, []);
   const [successor, setSuccessor] = useState<{ id: string; profileName?: string; draft?: HandoffDraft } | null>(null);
   const [teamId, setTeamId] = useState(() => parseUrlState(location.search).team ?? (getRestoreLastView() ? localStorage.getItem("vs.team") : null) ?? views[0]?.team.id ?? "efi");
+  const [requestedTeam, setRequestedTeam] = useState<string | null>(() => parseUrlState(location.search).team);
+  const [dismissedMissingTeam, setDismissedMissingTeam] = useState<string | null>(null);
   const { needsSetup: profilesNeedSetup, setupDismissed: profilesSetupDismissed } = useProfiles();
   const [collapsedTeams, setCollapsedTeams] = useState<Set<string>>(() => readCollapsedTeams());
   const [sidebarPref, setSidebarPref] = useState<boolean>(() => localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1");
@@ -1738,6 +1740,12 @@ export function App() {
   }, []);
 
   const view = sidebarViews.find((v) => v.team.id === teamId) ?? sidebarViews[0] ?? views[0];
+  const teamsReady = DEMO || teamsSettledNow();
+  const missingProject = teamsReady && sidebarViews.length > 0 && requestedTeam
+    && !sidebarViews.some((v) => v.team.id === requestedTeam)
+    && dismissedMissingTeam !== requestedTeam
+    ? requestedTeam
+    : null;
   setCurrentSquadId(resolveCurrentSquad(view?.team.id, blueprintTarget?.projectId ?? sbTarget?.projectId, deviceRole));
   const activeTeamId = view?.team.id ?? teamId;
 
@@ -1787,7 +1795,7 @@ export function App() {
       const u = parseUrlState(location.search);
       setConferenceTarget(u.view === "conference" ? { squad: u.team, roomId: u.room ?? null } : null);
       if (u.view === "conference") return;
-      if (u.team) setTeamId(u.team);
+      if (u.team) { setTeamId(u.team); setRequestedTeam(u.team); setDismissedMissingTeam(null); }
       const act = popAction(location.search);
       if (act === "agent" && u.agent) openAgent(u.agent);
       else if (act === "squads-home") enterSquadsHome();
@@ -1805,6 +1813,8 @@ export function App() {
     setFocus(false);
     exitSquadsHome();
     setTeamId(id);
+    setRequestedTeam(id);
+    setDismissedMissingTeam(null);
     setScreen("teams");
     perfStart("switch-team", id);
     closeBlueprint("replace");
@@ -2433,6 +2443,8 @@ export function App() {
         onConference={() => openConference()}
         banners={topBanners}
         navGen={navGen}
+        missingProject={missingProject}
+        onDismissMissingProject={() => setDismissedMissingTeam(requestedTeam)}
       >
         {overlays}
       </BoringApp>

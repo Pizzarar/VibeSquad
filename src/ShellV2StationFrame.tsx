@@ -136,7 +136,7 @@ export function MockWindowFrame({ title, testId, className, heading, headingTest
   );
 }
 
-export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner, hideTitle, hidden }: {
+export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner, hideTitle, hidden, notice }: {
   tab: StationTab;
   station?: StationDescriptor;
   project: string;
@@ -148,6 +148,8 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   hideTitle?: boolean;
   /** Keep the station mounted (preserving unsaved state such as Wireframe drafts) while Decide is shown. */
   hidden?: boolean;
+  /** Optional plain status notice shown above the station body (e.g. missing route fallback). */
+  notice?: ReactNode;
 }) {
   const view = useStationProject(project);
   const skinOn = useSkin();
@@ -326,6 +328,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
       </div>}
       {!ownMockFrame && !displayOnly && pin && <div className="shell-v2-station-for">Click what looks wrong, then Ask Overlord.</div>}
       {!ownMockFrame && !mockFrame && Body && forLine && <p className="shell-v2-station-for">{forLine}</p>}
+      {notice}
       <div className="shell-v2-station-body" data-pinning={pin || undefined} onClickCapture={event => {
         if (!pin || !(event.target instanceof Element)) return;
         event.preventDefault();

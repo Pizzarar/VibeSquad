@@ -40,27 +40,37 @@ function ModePill({ label, mode, ceiling = "active", constrained = false, onChan
 export function ModelModesSection({ showHeading = true }: { showHeading?: boolean }) {
   const [server, setServer] = useState<ProviderRoutingModes | null>(null);
   const [pending, setPending] = useState<RoutingModeUpdate[]>([]);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<{ summary: string; detail: string } | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
 
   useEffect(() => {
     let live = true;
     void writeQueue.current.then(fetchProviderModes).then(
       (payload) => { if (live) setServer(payload); },
-      (err) => { if (live) setError(String(err.message ?? err)); },
+      (err) => {
+        if (live) {
+          setError({
+            summary: "Could not load model settings. Check that VibeSquad is running, then try again.",
+            detail: String(err?.message ?? err),
+          });
+        }
+      },
     );
     return () => { live = false; };
   }, [loadAttempt]);
 
   const change = (update: RoutingModeUpdate) => {
-    setError("");
+    setError(null);
     setPending((changes) => [...changes, update]);
     const removePending = () => setPending((changes) => changes.filter((change) => change !== update));
     writeQueue.current = writeQueue.current.then(async () => {
       try {
         setServer(await updateProviderMode(update));
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError({
+          summary: "Could not save that change. Wait a moment and try again.",
+          detail: err instanceof Error ? err.message : String(err),
+        });
         removePending();
         // A lost response may follow a successful write. Read back before
         // applying the next edit, and keep the last confirmed view if offline.
@@ -77,14 +87,20 @@ export function ModelModesSection({ showHeading = true }: { showHeading?: boolea
   return (
     <section className="model-modes" data-testid="model-modes-section" data-setting-id="runner-providers" aria-label="Models & Providers">
       {showHeading && <h3>Models &amp; Providers</h3>}
-      <p className="model-mode-hint">Active allows automatic routing. Manual allows explicit picks. Off disables routing.</p>
+      <p className="model-mode-hint">Active lets VibeSquad pick it automatically. Manual lets you choose it yourself. Off turns it off.</p>
       {error && (
         <div className="stat-alert" role="alert">
-          {error}
-          {!server && <button type="button" className="btn" onClick={() => { setError(""); setLoadAttempt((n) => n + 1); }}>Retry</button>}
+          <span>{error.summary}</span>
+          {error.detail && (
+            <details className="small">
+              <summary>Details</summary>
+              <code>{error.detail}</code>
+            </details>
+          )}
+          {!server && <button type="button" className="btn" onClick={() => { setError(null); setLoadAttempt((n) => n + 1); }}>Retry</button>}
         </div>
       )}
-      {!server && !error && <p role="status">Loading routing modes…</p>}
+      {!server && !error && <p role="status">Loading models…</p>}
       {server?.providers.length === 0 && <p>No providers are registered.</p>}
       {server?.providers.map((provider) => {
         const saving = optimistic.provider.has(provider.id) || provider.models.some((model) => optimistic.model.has(model.id));
@@ -98,7 +114,7 @@ export function ModelModesSection({ showHeading = true }: { showHeading?: boolea
                 </div>
                 {saving && <div className="model-mode-hint">Saving…</div>}
                 {provider.effectiveMode !== provider.mode && (
-                  <div className="model-mode-constraint">Effective: {LABELS[provider.effectiveMode]}</div>
+                  <div className="model-mode-constraint">Using: {LABELS[provider.effectiveMode]}</div>
                 )}
               </div>
               <ModePill label={`${provider.label} routing mode`} mode={optimistic.provider.get(provider.id) ?? provider.mode}
@@ -113,19 +129,19 @@ export function ModelModesSection({ showHeading = true }: { showHeading?: boolea
                   const effective = MODES.indexOf(model.effectiveMode);
                   const routingLimited = effective > Math.max(MODES.indexOf(model.configuredMode), MODES.indexOf(model.registryCeiling));
                   const constraint = routingLimited
-                    ? (provider.effectiveMode === model.effectiveMode ? "provider" : "routing constraint")
-                    : "registry";
+                    ? (provider.effectiveMode === model.effectiveMode ? "from provider" : "from rules")
+                    : "from model list";
                   return (
                     <div key={model.id} className="model-mode-row model-mode-model">
                       <div>
                         <strong>{model.label}</strong>
                         {model.guestCapable && <span className="model-mode-badge">Conference</span>}
                         <div className="model-mode-hint">
-                          {[model.tiers.join(", "), roles.join(", ")].filter(Boolean).join(" · ") || "No automatic tier or role"}
+                          {[model.tiers.join(", "), roles.join(", ")].filter(Boolean).join(" · ") || "No automatic use set"}
                         </div>
-                        {registryLimited && <div className="model-mode-constraint">Registry: {model.registryStatus}</div>}
+                        {registryLimited && <div className="model-mode-constraint">Model list: {model.registryStatus}</div>}
                         {model.effectiveMode !== model.configuredMode && (
-                          <div className="model-mode-constraint">Effective: {LABELS[model.effectiveMode]} ({constraint})</div>
+                          <div className="model-mode-constraint">Using: {LABELS[model.effectiveMode]} ({constraint})</div>
                         )}
                       </div>
                       <ModePill label={`${model.label} routing mode`} mode={optimistic.model.get(model.id) ?? model.configuredMode}

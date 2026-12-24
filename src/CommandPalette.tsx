@@ -708,8 +708,8 @@ async function textsFor(agentId: string): Promise<string[] | null> {
       new Promise<null>((r) => setTimeout(() => r(null), 600)),
     ]);
     const t = (await p) as any;
-    if (!t) return null;
-    return ((t.entries ?? []) as any[])
+    if (!t || t.error || !Array.isArray(t.entries)) return null;
+    return (t.entries as any[])
       .map((e) => e?.item)
       .filter((it) => it && (it.type === "user_message" || it.type === "assistant_message") && typeof it.text === "string")
       .map((it) => it.text as string);
@@ -720,43 +720,42 @@ async function textsFor(agentId: string): Promise<string[] | null> {
 
 const SEARCH_BATCH = 12;
 
-/** Searches one batch of chats, starting at `from`. `searched` counts the chats that could be read. */
-export async function searchTranscripts(members: Member[], q: string, from = 0): Promise<{ hits: SearchHit[]; searched: number }> {
+type SearchBatch = { hits: SearchHit[]; read: string[]; unread: string[] };
+
+/** Searches the next batch of chats, leaving out the ids in `done`. `read` and `unread` name the chats that could and could not be read. */
+export async function searchTranscripts(members: Member[], q: string, done: readonly string[] = []): Promise<SearchBatch> {
   const query = q.trim();
-  if (!query) return { hits: [], searched: 0 };
-  let searched = 0;
+  const out: SearchBatch = { hits: [], read: [], unread: [] };
+  if (!query) return out;
+  const skip = new Set(done);
   const per = await Promise.all(
-    members.slice(from, from + SEARCH_BATCH).map(async (m) => {
-      const title = cleanTitle(m.agent.title) || m.agent.id.slice(0, 8);
+    members.filter((m) => !skip.has(m.agent.id)).slice(0, SEARCH_BATCH).map(async (m) => {
+      const id = m.agent.id;
+      const title = cleanTitle(m.agent.title) || id.slice(0, 8);
       const own = snippetAround(title, query);
-      if (own) {
-        searched++;
-        return { agentId: m.agent.id, title, team: m.team.name, snippet: own };
-      }
-      const texts = await textsFor(m.agent.id);
-      if (texts) searched++;
-      for (const text of texts ?? []) {
-        const snippet = snippetAround(text, query);
-        if (snippet) return { agentId: m.agent.id, title, team: m.team.name, snippet };
-      }
-      return null;
+      const texts = own ? [] : await textsFor(id);
+      (texts ? out.read : out.unread).push(id);
+      const snippet = own ?? texts?.map((text) => snippetAround(text, query)).find(Boolean);
+      return snippet ? { agentId: id, title, team: m.team.name, snippet } : null;
     }),
   );
-  return { hits: per.filter((h): h is SearchHit => !!h), searched };
+  out.hits = per.filter((h): h is SearchHit => !!h);
+  return out;
 }
-
-type SearchState = { hits: SearchHit[]; searched: number; next: number };
 
 function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onPick: (m: Member) => void; onClose: () => void }) {
   const plain = useSkin();
   const [q, setQ] = useState("");
-  const [found, setFound] = useState<SearchState | null>(null);
+  const [found, setFound] = useState<SearchBatch | null>(null);
   const [busy, setBusy] = useState(false);
+  const [sel, setSel] = useState(0);
   const run = useRef(0); // a newer search makes older answers stale
   const input = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   // New look: a routine roster refresh must not throw away the extra chats already searched.
   const roster = plain ? members.length : members;
   useEffect(() => {
+    setSel(0);
     const id = ++run.current;
     if (!q.trim()) {
       setFound(null);
@@ -767,7 +766,7 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
     const h = setTimeout(() => {
       void searchTranscripts(members, q).then((r) => {
         if (run.current !== id) return;
-        setFound({ ...r, next: SEARCH_BATCH });
+        setFound(r);
         setBusy(false);
       });
     }, 250);
@@ -777,24 +776,48 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
     };
   }, [q, roster]);
   const hits = found?.hits;
-  const left = found ? Math.max(0, members.length - found.next) : 0;
+  const activeSel = hits?.length ? Math.min(sel, hits.length - 1) : 0;
+  useEffect(() => {
+    const active = listRef.current?.querySelector<HTMLElement>(".cmd-item.on");
+    active?.scrollIntoView?.({ block: "nearest" });
+  }, [activeSel, hits?.length]);
+  // Counted by chat id, because the list reorders while people work.
+  const searched = members.filter((m) => found?.read.includes(m.agent.id)).length;
+  const unread = members.filter((m) => found?.unread.includes(m.agent.id)).length;
+  const left = members.length - searched - unread;
   const searchMore = () => {
     if (!found || busy) return;
     const id = run.current;
     setBusy(true);
     input.current?.focus(); // the button goes away while searching
-    void searchTranscripts(members, q, found.next).then((r) => {
+    void searchTranscripts(members, q, [...found.read, ...found.unread]).then((r) => {
       if (run.current !== id) return;
-      setFound({ hits: [...found.hits, ...r.hits.filter((h) => !found.hits.some((x) => x.agentId === h.agentId))], searched: found.searched + r.searched, next: found.next + SEARCH_BATCH });
+      setFound({ hits: [...found.hits, ...r.hits], read: [...found.read, ...r.read], unread: [...found.unread, ...r.unread] });
       setBusy(false);
     });
   };
-  const box = <input ref={input} autoFocus data-testid="transcript-search-input" value={q} placeholder={plain ? "Search chats…" : "Search all transcripts…"} aria-label={plain ? "Search chats" : undefined} onChange={(e) => setQ(e.target.value)} />;
+  const openHit = (h: SearchHit) => {
+    const m = members.find((x) => x.agent.id === h.agentId);
+    if (m) onPick(m);
+  };
+  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (hits?.length) setSel((s) => Math.min(hits.length - 1, s + 1));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setSel((s) => Math.max(0, s - 1));
+    } else if (e.key === "Enter" && hits?.[activeSel]) {
+      e.preventDefault();
+      openHit(hits[activeSel]);
+    }
+  };
+  const box = <input ref={input} autoFocus data-testid="transcript-search-input" value={q} placeholder={plain ? "Search chats…" : "Search all transcripts…"} aria-label={plain ? "Search chats" : undefined} onChange={(e) => setQ(e.target.value)} onKeyDown={onKeyDown} />;
   return (
     <div className="modal-back" onMouseDown={onClose}>
-      <div className="cmd-palette" data-testid="transcript-search" role={plain ? "dialog" : undefined} aria-label={plain ? "Search chats" : undefined} onMouseDown={(e) => e.stopPropagation()}>
+      <div className="cmd-palette cmd-chat-search" data-testid="transcript-search" role={plain ? "dialog" : undefined} aria-label={plain ? "Search chats" : undefined} onMouseDown={(e) => e.stopPropagation()}>
         {plain ? <div className="boring-palette-input">{box}</div> : box}
-        <div className="cmd-list">
+        <div className="cmd-list" ref={listRef}>
           {busy && <div className="cmd-empty muted">Searching…</div>}
           {!plain && !busy && hits && hits.length === 0 && (
             <div className="cmd-empty" data-testid="transcript-search-empty">
@@ -802,15 +825,13 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
             </div>
           )}
           {(!busy || plain) &&
-            hits?.map((h) => (
+            hits?.map((h, i) => (
               <button
                 key={h.agentId}
-                className="cmd-item"
+                className={`cmd-item${i === activeSel ? " on" : ""}`}
                 data-testid="transcript-search-result"
-                onClick={() => {
-                  const m = members.find((x) => x.agent.id === h.agentId);
-                  if (m) onPick(m);
-                }}
+                onMouseEnter={() => setSel(i)}
+                onClick={() => openHit(h)}
               >
                 <b>{h.title}</b> <span className="muted small">{h.team}</span>
                 <div className="small muted">{h.snippet}</div>
@@ -818,10 +839,11 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
             ))}
           {plain && !busy && found && (
             <div className="cmd-empty small" role="status" data-testid="transcript-search-scope">
-              {found.hits.length === 0 && "Nothing found so far. "}
-              Searched the latest messages in {found.searched} of {members.length} {members.length === 1 ? "chat" : "chats"}.{" "}
+              {found.hits.length === 0 && (left > 0 ? "Nothing found so far. " : "Nothing found. ")}
+              Searched the latest messages in {searched} of {members.length} {members.length === 1 ? "chat" : "chats"}.{" "}
+              {unread > 0 && `${unread} ${unread === 1 ? "chat" : "chats"} could not be read. `}
               {left > 0 && (
-                <button type="button" className="btn ghost small" data-testid="transcript-search-more" onClick={searchMore}>
+                <button type="button" className="btn small" data-testid="transcript-search-more" onClick={searchMore}>
                   Search {Math.min(left, SEARCH_BATCH)} more
                 </button>
               )}

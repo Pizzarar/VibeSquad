@@ -2,6 +2,7 @@
 // Strictly reuses featureTimelineLogic + featureTimelineTiming + SchedulerStatus — no new server fields.
 // Sections without real data (e.g. diagram, cost split) are omitted. The full plan text is loaded by featurePageActions.ts.
 import { buildFeatureTimeline, ownerText, type ComingRow, type FeatureRow } from "./featureTimelineLogic.ts";
+import { COMING_STATE_META, comingStateOf, isCheckingWorkState } from "./featureGroups.ts";
 import {
   buildFeatureTimelineTiming,
   formatEtDateTimeShort,
@@ -402,15 +403,16 @@ export function featureStageFor({ activeRow, comingRow, finishedRow, timing, lin
       ? `${finishedRow.liveWord} ${formatEtTime(finishedRow.endedAt)} ET.`
       : finishedRow.liveWord === "Live since" ? "Live." : "Finished.";
   } else if (comingRow) {
-    stageIndex = comingRow.source === "proposal" ? 0 : 1;
-    stageTone = comingRow.awaitingOwnerOk ? "warn" : "planned";
-    subtitle = comingRow.awaitingOwnerOk
-      ? "Planned. Needs your OK to start."
-      : "Planned. Not started yet.";
+    const meta = COMING_STATE_META[comingStateOf(comingRow)];
+    stageIndex = comingRow.source === "proposal" && meta.stageId === "plan"
+      ? 0
+      : Math.max(0, FEATURE_STAGES.findIndex(s => s.id === meta.stageId));
+    stageTone = meta.stageTone;
+    subtitle = meta.featureSubtitle;
   } else if (activeRow) {
     const ready = isReadyToTryRow(activeRow);
-    const hasStarted = (timing?.startedAt != null) || linkedWork.some(w => ["running", "active", "in-progress", "review", "in-review", "evidence-ready"].includes(w.state));
-    const checking = !!timing?.isChecking || linkedWork.some(w => ["review", "in-review", "evidence-ready"].includes(w.state));
+    const hasStarted = (timing?.startedAt != null) || linkedWork.some(w => ["running", "active", "in-progress"].includes(w.state) || isCheckingWorkState(w.state));
+    const checking = !!timing?.isChecking || linkedWork.some(w => isCheckingWorkState(w.state));
     const prefix = live ? "" : "Last known: ";
 
     const isBlockedOrFrozen = activeRow.state === "errored"

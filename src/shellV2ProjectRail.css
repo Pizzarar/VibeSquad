@@ -341,6 +341,12 @@ html[data-vibe="boring"] .shell-v2-rail-projects button.shell-v2-rail-action:foc
   font: inherit;
 }
 .shell-v2-rail-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; margin-top: 14px; }
+.shell-v2-rail-dialog-actions button[data-danger="true"] {
+  background: var(--st-err-bg, var(--rail-hover));
+  border-color: var(--st-err, var(--rail-line));
+  color: var(--st-err, var(--rail-text));
+  font-weight: 600;
+}
 
 /* Outside the cockpit (Home, chat, Decide) on desktop the rail keeps a fixed left column. */
 html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-home-rail) { padding-inline-start: 66px; }

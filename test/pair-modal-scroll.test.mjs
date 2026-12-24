@@ -36,7 +36,7 @@ describe("PairDeviceModal scroll", () => {
     };
     const apk = at('data-testid="android-apk-card"');
     const qr = at("SCAN QR TO PAIR");
-    const ca = at("INSTALL ROOT CA");
+    const ca = at("TRUST THIS COMPUTER FIRST");
     const hero = at('data-testid="desktop-pair-hero"');
     assert.ok(apk < qr && qr < ca && ca < hero);
   });

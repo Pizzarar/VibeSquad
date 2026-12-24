@@ -129,6 +129,8 @@ test("prefs: keys.bindings stores overrides, validates JSON, resets, exports", (
   assert.equal(P.setPref("keys.bindings", "{oops"), false, "bad JSON rejected");
   assert.ok(JSON.parse(P.exportPrefs()).prefs["keys.bindings"].includes("Ctrl+O"));
   P.resetSection("keys");
+  assert.deepEqual(P.getKeyOverrides(), { quickOpen: ["Ctrl+O"] }, "a hidden setting is not reset with its section");
+  P.resetPref("keys.bindings");
   assert.deepEqual(P.getKeyOverrides(), {});
   assert.equal(P.prefDef("keys.bindings").hidden, true, "own UI, no generic row");
   assert.ok(P.EXTRA_SETTINGS.some((s) => s.id === "keybindings" && s.section === "keys"));

@@ -213,7 +213,7 @@ export function SquadStationBody({ project }: { project: string }) {
           )}
         </div>
       </div>
-      <StationConceptCard description="Manage pinned teams, wake lanes, merge teams, and mark goals shipped here." />
+      <StationConceptCard description="Manage pinned projects, wake sleeping ones, merge teams, and mark goals done here." />
     </div>
   );
 }

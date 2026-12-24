@@ -247,8 +247,8 @@ for (const phone of [false, true]) {
       await screen.getByRole("button", { name: "Save name" }).click();
       await screen.getByRole("button", { name: "Rename room" }).waitFor();
       assert.equal(await screen.getByRole("combobox", { name: "Room", exact: true }).locator("option:checked").textContent(), "New title");
-      page.once("dialog", dialog => dialog.accept());
       await screen.getByRole("button", { name: "Archive room" }).click();
+      await screen.getByTestId("conf-archive-confirm-yes").click();
       await screen.getByText("Create a room to assemble your lineup.").waitFor();
       await fixture.service.create({ squad: "vibesquad", title: "First room" });
       const target = await fixture.service.create({ squad: "vibesquad", title: "Linked room", slate });

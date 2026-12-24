@@ -594,3 +594,79 @@ test("Conference page: no rooms opens the start form; a failed load can retry; a
     await page.screenshot({ path: join(shotsDir, "finish-orphaned-1440.png") });
   });
 });
+
+test("Conference page: Archive and Mark interrupted ask in the page, and Escape closes only the question", { skip }, async t => {
+  await ensureDist();
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const state = { room: makeRoomFixture(), decisions: [], vsLogPosts: [], roomPatches: [], pitches: [] };
+    Object.assign(state.room, { relayActive: false });
+    state.room.rounds[0] = { ...state.room.rounds[0], status: "running", replies: state.room.rounds[0].replies.slice(0, 1) };
+    const interrupts = [];
+    let boxes = 0;
+    const { page } = await openPage({
+      routeHandlers: [...makeRoutes(state), ["**/conference/rooms/room-1/interrupt", route => {
+        interrupts.push(route.request().postDataJSON());
+        state.room = { ...state.room, rounds: [{ ...state.room.rounds[0], status: "interrupted" }, ...state.room.rounds.slice(1)] };
+        return route.fulfill({ json: { ok: true, room: state.room, changed: true } });
+      }]],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: mockInit("dark"),
+      defaultTimeout: 10_000,
+    });
+    page.on("dialog", d => { boxes++; void d.dismiss(); });
+    await openConference(page);
+    const station = page.getByTestId("shell-v2-station-panel");
+    const focused = () => page.evaluate(() => document.activeElement?.textContent?.trim());
+    /** Escape from inside the question, from another control, and with nothing focused: each closes the question and nothing else. */
+    const escapes = async (ask, open, trigger) => {
+      for (const from of ["question", "outside", "nothing"]) {
+        await open();
+        await ask.waitFor();
+        assert.equal(await focused(), "Cancel");
+        if (from === "outside") await page.getByTestId("conf-context-toggle").focus();
+        if (from === "nothing") await page.evaluate(() => document.activeElement.blur());
+        await page.keyboard.press("Escape");
+        await ask.waitFor({ state: "detached" });
+        assert.equal(await station.isVisible(), true, `Escape from ${from}: the conference stays open`);
+        assert.match(await focused(), from === "outside" ? /^Context/ : trigger, `Escape from ${from}: focus`);
+      }
+    };
+
+    const mark = page.getByRole("button", { name: "Mark interrupted" }).first();
+    const interruptAsk = page.getByTestId("conf-interrupt-confirm");
+    await escapes(interruptAsk, () => mark.click(), /^Mark interrupted$/);
+    assert.deepEqual(interrupts, []);
+    await mark.click();
+    const bottom = await mark.evaluate(el => el.getBoundingClientRect().bottom);
+    assert.ok(bottom <= await interruptAsk.evaluate(el => el.getBoundingClientRect().top), "the button that asked does not cover the question");
+    if (process.env.VS_TEST_WALK_SHOTS) await page.screenshot({ path: join(process.env.VS_TEST_WALK_SHOTS, "conf-question-dark.png"), clip: { x: 0, y: 40, width: 1440, height: 420 } });
+    assert.match(await interruptAsk.textContent(), /Mark this round interrupted\?.*The answers so far are kept/);
+    await page.getByTestId("conf-interrupt-confirm-yes").click();
+    await page.getByTestId("conf-orphaned").waitFor({ state: "detached" });
+    assert.deepEqual(interrupts, [{ roundId: state.room.rounds[0].roundId }]);
+    assert.equal(await interruptAsk.count(), 0);
+
+    const menu = page.locator("summary").filter({ hasText: /^Room/ });
+    const archiveAsk = page.getByTestId("conf-archive-confirm");
+    const openArchive = async () => { await menu.click(); await page.getByRole("button", { name: "Archive", exact: true }).click(); };
+    await escapes(archiveAsk, openArchive, /^Room/);
+    // An open menu holding the focus closes first, then the question.
+    await openArchive();
+    await menu.click();
+    await page.keyboard.press("Escape");
+    assert.equal(await archiveAsk.isVisible(), true, "the menu closed, the question is still there");
+    await page.keyboard.press("Escape");
+    await archiveAsk.waitFor({ state: "detached" });
+    assert.equal(await station.isVisible(), true);
+    assert.deepEqual(state.roomPatches, []);
+
+    await openArchive();
+    assert.match(await archiveAsk.textContent(), /Archive “.+”\? You can bring it back from New conference\./);
+    await page.getByTestId("conf-archive-confirm-yes").click();
+    await archiveAsk.waitFor({ state: "detached" });
+    await page.waitForTimeout(200);
+    assert.deepEqual(state.roomPatches, [{ archived: true }]);
+    assert.equal(boxes, 0, "no browser box");
+  });
+});

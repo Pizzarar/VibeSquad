@@ -4,6 +4,14 @@ import { listAvailableProviders, loadOfferedModels, type OfferedModels, loadRunn
 import { sortProviders, providerState, type CatalogProvider } from "./paseoProvidersLogic";
 
 /** Runner & Providers: edits the `runner` block of ~/.vibesquad/settings.json (merged server-side, other keys untouched) and shows usage rollups. */
+const PROVIDER_NAMES: Record<string, string> = {
+  claude: "Claude",
+  "antigravity-cli": "Antigravity",
+  codex: "Codex",
+  gemini: "Gemini",
+  opencode: "OpenCode",
+};
+const providerName = (id: string) => PROVIDER_NAMES[id] ?? id;
 const csv = (v?: string[]) => (v ?? []).join(", ");
 const splitCsv = (v: string) => v.split(",").map((x) => x.trim()).filter(Boolean);
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
@@ -80,17 +88,17 @@ export function RunnerSettingsSection() {
         return (
           <div key={p.provider} className="ts-team" data-testid={`runner-provider-${p.provider}`} style={{ padding: "8px 10px" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <b>{p.provider}</b>
+              <b>{providerName(p.provider)}</b>
               <span className={`pill diag ${st.tone}`} title={p.error ?? ""}>{st.label}</span>
               {p.version && <span className="muted small">{p.version}</span>}
               <label style={{ display: "flex", alignItems: "center", gap: 4, marginLeft: "auto" }}>
                 <input type="checkbox" data-testid={`runner-enabled-${p.provider}`} checked={d.enabled !== false} onChange={(e) => patch(p.provider, { enabled: e.target.checked })} />
-                <span className="small">CLI enabled</span>
+                <span className="small">Enabled</span>
               </label>
             </div>
             <div data-testid={`runner-offered-${p.provider}`} style={{ marginTop: 6 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <span className="field-label">OFFERED MODELS ({offered[p.provider]?.models?.length ?? 0})</span>
+                <span className="field-label">Available models ({offered[p.provider]?.models?.length ?? 0})</span>
                 {offered[p.provider]?.probed && (
                   <>
                     <span className="muted small" data-testid={`runner-offered-source-${p.provider}`} title={offered[p.provider]?.error ?? ""}>
@@ -111,13 +119,13 @@ export function RunnerSettingsSection() {
               </div>
             </div>
             <div className="row2" style={{ marginTop: 6 }}>
-              <Field label="EXTRA MODELS (comma-separated)">
+              <Field label="Extra models (separated by commas)">
                 <input data-testid={`runner-models-${p.provider}`} value={csv(d.models)} onChange={(e) => patch(p.provider, { models: splitCsv(e.target.value) })} />
               </Field>
-              <Field label="EXTRA MODES (comma-separated)">
+              <Field label="Extra modes (separated by commas)">
                 <input data-testid={`runner-modes-${p.provider}`} value={csv(d.modes)} onChange={(e) => patch(p.provider, { modes: splitCsv(e.target.value) })} />
               </Field>
-              <Field label="DEFAULT MODEL">
+              <Field label="Default model">
                 <input data-testid={`runner-default-model-${p.provider}`} value={d.defaultModel ?? ""} onChange={(e) => patch(p.provider, { defaultModel: e.target.value })} />
               </Field>
             </div>
@@ -131,7 +139,7 @@ export function RunnerSettingsSection() {
         <button type="button" className="btn ghost small" onClick={() => void load(true)}>Reload</button>
       </div>
       <div className="ts-team" data-testid="runner-usage" style={{ padding: "8px 10px" }}>
-        <div className="field-label" data-testid="runner-usage-totals">RUNNER USAGE{usage ? ` (${count(usage.files, "agent logs")} · ${count(usage.totals?.turns, "turns")} · ${cost(usage.totals?.costUsd)})` : ""}</div>
+        <div className="field-label" data-testid="runner-usage-totals">Usage{usage ? ` (${count(usage.files, "chats")} · ${count(usage.totals?.turns, "turns")} · ${cost(usage.totals?.costUsd)})` : ""}</div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
           {list(usage?.byModel).map((m) => (
             <span key={m.model} className="def-badge"><b>{m.model}</b> {count(m.turns, "turns")} · {cost(m.costUsd)}</span>
