@@ -18,7 +18,7 @@ async function loadShellTimeline() {
     react: import.meta.resolve("react"),
     "react/jsx-runtime": import.meta.resolve("react/jsx-runtime"),
     "./boringBusts": moduleUrl("export const bustUrl = role => `/ui/busts/${role}.png`;"),
-    "./prefillOverlordChat": moduleUrl("export const prefillOverlordChat = () => {};"),
+    "./prefillOverlordChat": moduleUrl("export const focusOneChat = () => {}; export const prefillOverlordChat = () => {};"),
     "./panes": moduleUrl('export const openAgent = () => {}, featureTabId = (key) => `feature:${key}`;'),
     "./ShellV2PromiseTrack": moduleUrl("export const ApprovalDialog = () => null, usePendingPromises = () => ({ rows: [] });"),
     "./shellV2BugsHits": moduleUrl("export const fetchBugsHits = async () => ({ hits: [], more: 0 }), subscribeBugsHits = () => () => {};"),

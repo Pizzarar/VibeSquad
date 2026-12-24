@@ -18,7 +18,8 @@ const src = readFileSync(new URL("../src/ConferenceRoom.tsx", import.meta.url), 
 test("Stop and Mark interrupted sit in the Relay Chat header, not the pitch form", () => {
   const head = src.match(/<div className="conf-relay-head">[\s\S]*?<\/div>\s*<\/div>/)?.[0] ?? "";
   assert.match(head, /<h2>Relay Chat<\/h2>/);
-  assert.match(head, /\{running && <button[^>]*data-testid="conf-stop"[\s\S]*?>Stop<\/button>\}/);
+  // Stop shows for every running round except one a restart orphaned (relayActive exactly false), which gets Mark interrupted instead.
+  assert.match(head, /\{running && room\.relayActive !== false && <button[^>]*data-testid="conf-stop"[\s\S]*?>Stop<\/button>\}/);
   assert.match(head, /\{running && latest && room\.relayActive === false && <button[\s\S]*?Mark interrupted<\/button>\}/);
   const composer = src.slice(src.indexOf("export function ConferencePitchComposer"), src.indexOf("function RoomWorkspace"));
   assert.doesNotMatch(composer, />Stop<|Mark interrupted/);

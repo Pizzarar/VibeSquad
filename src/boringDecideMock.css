@@ -553,6 +553,26 @@ html[data-skin="final-mock"] .bdd-mock-q-sub {
   overflow-wrap: anywhere;
 }
 
+html[data-skin="final-mock"] .bdd-full-text {
+  min-width: 0;
+  max-width: 100%;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+html[data-skin="final-mock"] .bdd-full-text > summary {
+  width: fit-content;
+  padding: 4px 0;
+  cursor: pointer;
+}
+
+html[data-skin="final-mock"] .bdd-full-text > p {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* Undo the skin-off stopped row's wrapping: here the reason is a line under the name. */
 html[data-vibe="boring"][data-skin="final-mock"] .bdd-mock-q-row.boring-decision-stopped-link {
   flex-wrap: nowrap;

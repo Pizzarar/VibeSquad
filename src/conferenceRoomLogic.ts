@@ -1,3 +1,5 @@
+// @ts-expect-error The shared JS module has no declarations.
+import { MODEL_FAMILIES } from "../server/provider-registry.mjs";
 import type { Room, Seat, TraySeat } from "./conferenceRoomClient.ts";
 
 /** A seat's unavailable reason in the owner's words. The server's own text stays available as a tooltip. */
@@ -50,7 +52,11 @@ export function replyPreview(text: string): string {
   return out.trim();
 }
 
-const NAME_PARTS: Record<string, string> = { gpt: "GPT", glm: "GLM", deepseek: "DeepSeek", minimax: "MiniMax" };
+/** "deepseek" -> "DeepSeek": the registry's own spelling, used only where it is the same word. */
+const familySpelling = (part: string): string | undefined => {
+  const label: string | undefined = Object.hasOwn(MODEL_FAMILIES, part) ? MODEL_FAMILIES[part].label : undefined;
+  return label?.toLowerCase() === part ? label : undefined;
+};
 
 /** A model's name for people: "opencode-go/deepseek-v4.1-flash" reads "DeepSeek V4.1 Flash". A label that is already a name stays. */
 export function modelName(seat: Pick<Seat, "label">): string {
@@ -59,7 +65,7 @@ export function modelName(seat: Pick<Seat, "label">): string {
   const name = label.slice(label.lastIndexOf("/") + 1)
     .replace(/(^|-)(\d+)-(\d+)(?=-|$)/g, "$1$2.$3")
     .split(/[-:]/).filter(Boolean)
-    .map(part => NAME_PARTS[part] ?? (/^\d+b$/.test(part) ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
+    .map(part => (part === "gpt" ? "GPT" : familySpelling(part)) ?? (/^\d+b$/.test(part) ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
     .join(" ");
   return name || label;
 }
