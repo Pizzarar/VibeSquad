@@ -24,7 +24,7 @@ import { usePendingPromises } from "./ShellV2PromiseTrack";
 import type { WaitingRow } from "./proposalsWaiting";
 import { isThrowawayLane } from "../server/lane-pure.mjs";
 import { UtilityIcon } from "./utilityIcons";
-import { formatUsd, type SchedulerStatus } from "./shellV2Logic";
+import { formatUsd, workStoppedText, type SchedulerStatus } from "./shellV2Logic";
 import { useSkin } from "./useSkin";
 import type { SchedulerFeed } from "./BoringShellV2";
 import { useUsage } from "./UsageDashboard";
@@ -262,6 +262,10 @@ function HomeMockView({
   const waitingOk = usePendingPromises(okProjectIds);
   const statuses = useHomeProjectStatuses(okProjectIds);
   const statusFailed = [...statuses.byProject.values()].some(entry => entry.error);
+  const stoppedNotes = [...statuses.byProject].flatMap(([id, entry]) => {
+    const text = workStoppedText(entry.status?.workStopped, now);
+    return text ? [{ id, text }] : [];
+  });
   const runnerLink = useRunnerLink();
   const [projectsMenuOpen, setProjectsMenuOpen] = useState(false);
   const [newFolderSignal, setNewFolderSignal] = useState(0);
@@ -462,6 +466,9 @@ function HomeMockView({
             <button type="button" className="mock-t" aria-label="Retry loading plans waiting for your OK" onClick={waitingOk.refresh}>Retry</button>
           </p>
         )}
+        {stoppedNotes.map(note => (
+          <p key={note.id} className="home-mock-feed-note" role="status" data-testid="home-work-stopped"><span>{note.text}</span></p>
+        ))}
         {statusFailed && (
           <p className="home-mock-feed-note" role="status" data-testid="home-status-feed-error">
             <span>Some projects could not refresh. Their features may be out of date.</span>

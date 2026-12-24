@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { assertAuthorizedPromise, currentLanding, isTargetSha, readLaneProposals } from "./proposals.mjs";
 import { readOpenUnitsSync, nextUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { getTimelineHistory } from "./timeline-history.mjs";
+import { workStoppedOf } from "./work-stopped.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { storePath } from "./playable-store.mjs";
@@ -409,6 +410,7 @@ export function schedulerStatus(opts = {}) {
     work: Object.values(work).filter(w => !opts.project || same(w.project, opts.project)),
     promises: safely(() => listPromises(cfg, Object.values(work), opts), []),
     laneNext: safely(() => listLaneNext(cfg, opts), {}),
+    ...(opts.project && workStoppedOf(opts.project) && { workStopped: workStoppedOf(opts.project) }),
     history: safely(() => resolveHistoryWorkKinds(getTimelineHistory({ ...opts, teamsConfig: cfg }), Object.values(work), opts.project), null),
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,
     // Effects that need the owner (e.g. a legacy release with no frozen scope): one card each on status/Desk.

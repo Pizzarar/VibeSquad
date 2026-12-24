@@ -149,6 +149,8 @@ export type SchedulerStatus = {
   laneBlocked?: Record<string, SchedulerLaneBlockedUnit[]>;
   laneBlockedTotal?: Record<string, number>;
   history?: TimelineHistory | null;
+  /** The Overlord ignored two nudges with recorded work open: when work stopped (ISO) and what is left. */
+  workStopped?: { since: string; left: string[] };
 };
 /** Client-only id prefix for an authorized Promise that has no scheduler row yet. Never sent to hold/unhold. */
 export const AUTHORIZED_WORK_PREFIX = "promise:";
@@ -194,6 +196,7 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   const work = (b.work as SchedulerWork[]).filter(w => w && typeof w.workId === "string" && typeof w.project === "string"
     && typeof w.lane === "string" && typeof w.state === "string");
   const promises = parsePromises((body as { promises?: unknown }).promises);
+  const stopped = (body as { workStopped?: { since?: unknown; left?: unknown } | null }).workStopped;
   const rawNext = (body as { laneNext?: unknown }).laneNext;
   const laneNext: Record<string, SchedulerLaneNextUnit[]> = {};
   if (rawNext && typeof rawNext === "object" && !Array.isArray(rawNext)) {
@@ -233,7 +236,17 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
     ...(Object.keys(laneBlocked).length ? { laneBlocked } : {}),
     ...(Object.keys(laneBlockedTotal).length ? { laneBlockedTotal } : {}),
     ...(history !== undefined ? { history } : {}),
+    ...(typeof stopped?.since === "string" && Array.isArray(stopped.left)
+      ? { workStopped: { since: stopped.since, left: stopped.left.filter((x): x is string => typeof x === "string" && !!x) } } : {}),
   };
+}
+
+/** "Work stopped at 11:46 PM: Usage page (+2 more)", or null. A stop more than 20 hours old names its day too. */
+export function workStoppedText(note: SchedulerStatus["workStopped"], now: number): string | null {
+  const at = Date.parse(note?.since ?? "");
+  if (!note?.left.length || !Number.isFinite(at)) return null;
+  const when = new Date(at).toLocaleString("en-US", { ...(now - at > 20 * 3_600_000 ? { weekday: "short" } : {}), hour: "numeric", minute: "2-digit" });
+  return `Work stopped at ${when}: ${note.left[0]}${note.left.length > 1 ? ` (+${note.left.length - 1} more)` : ""}`;
 }
 
 const finiteOrNull = (x: unknown): number | null => (typeof x === "number" && Number.isFinite(x) ? x : null);
