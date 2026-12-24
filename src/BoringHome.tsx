@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent, type ReactNode } from "react";
 import { AskText, type DecisionItem } from "./BoringDecisionDesk";
 import { NEEDS_YOU_VISIBLE, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import { openDecideAt } from "./decideLink";
@@ -12,6 +12,7 @@ import {
 import { fetchReturnDigest, type ReturnDigest } from "./returnDigest";
 import { refreshTeams, saveTeams, SLEEP_FOLDER_NAME, UNASSIGNED, type FolderDef, type TeamDef, type TeamView } from "./teams";
 import { getLastFolder, migrateLastFolder, partitionViews, patchTeamsFolder, setLastFolder } from "./boringFolders";
+import { FolderDialog, FolderNameField } from "./FolderDialog";
 import { openContextMenu, teamCtxItems } from "./CommandPalette";
 import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
 import { Modal } from "./TeamActions";
@@ -674,6 +675,8 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
   const activeViews = showAllProjects ? allActive : allActive.slice(0, Math.max(0, HOME_PROJECTS_VISIBLE - mainCount));
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  const [folderDialog, setFolderDialog] = useState<{ folder?: FolderDef } | null>(null);
+  const folderDialogRef = useRef<HTMLDialogElement>(null);
   const [removing, setRemoving] = useState<{ team: TeamDef; returnTo: unknown } | null>(null);
 
   const knownFolders = knownFolderNames(folders);
@@ -750,10 +753,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     const result = await patchTeamsFolder(op);
     if (!result.ok) throw new Error(result.error || "Could not update project folders.");
   };
-  const createFolder = () => {
-    const name = window.prompt("New folder name")?.trim();
-    if (name) void update(() => changeFolder({ op: "createFolder", name }));
-  };
+  const createFolder = () => { setError(""); setFolderDialog({}); };
   const lastFolderSignal = useRef(0);
   useEffect(() => {
     if (newFolderSignal && newFolderSignal !== lastFolderSignal.current) {
@@ -761,14 +761,31 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
       createFolder();
     }
   }, [newFolderSignal]);
-  const renameFolder = (folder: FolderDef) => {
-    const name = window.prompt("Rename folder", folder.name)?.trim();
-    if (name && name !== folder.name) void update(async () => {
-      await changeFolder({ op: "renameFolder", name: folder.name, newName: name });
-      migrateLastFolder(folder.name, name);
-      migrateOpenFolder(folder.name, name);
+  const renameFolder = (folder: FolderDef) => { setError(""); setFolderDialog({ folder }); };
+  const submitFolder = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const name = String(new FormData(event.currentTarget).get("name") ?? "").trim();
+    const folder = folderDialog?.folder;
+    if (!folderDialog || !name || pending) return;
+    if (name === folder?.name) {
+      folderDialogRef.current?.close();
+      return;
+    }
+    void update(async () => {
+      if (folder) {
+        await changeFolder({ op: "renameFolder", name: folder.name, newName: name });
+        migrateLastFolder(folder.name, name);
+        migrateOpenFolder(folder.name, name);
+      } else await changeFolder({ op: "createFolder", name });
+      folderDialogRef.current?.close();
     });
   };
+  const folderBox = folderDialog && createPortal(
+    <FolderDialog dialogRef={folderDialogRef} pending={pending} error={error} onSubmit={submitFolder}
+      title={folderDialog.folder ? "Rename folder" : "New folder"} submitLabel={folderDialog.folder ? "Rename" : "Create"}
+      onClosed={() => { setFolderDialog(null); setError(""); }}>
+      <FolderNameField defaultValue={folderDialog.folder?.name} />
+    </FolderDialog>, document.body);
   const deleteFolder = (folder: FolderDef) => {
     if (window.confirm(`Delete folder "${folder.name}"? Its projects move back to Active.`)) void update(async () => {
       await changeFolder({ op: "deleteFolder", name: folder.name });
@@ -1086,7 +1103,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
   if (mockLayout) {
     return (
       <section aria-label="Projects" className="home-mock-projects-section">
-        {error && !removing && <p className="home-mock-error" role="alert">{error}</p>}
+        {error && !removing && !folderDialog && <p className="home-mock-error" role="alert">{error}</p>}
         {(main || allActive.length > 0) && (
           <div className="home-mock-projects-grid">
             {main && card(main, folders.find(folder => folder.name === main.team.folder))}
@@ -1133,6 +1150,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
           </section>
         ))}
         {!main && allActive.length === 0 && folderGroups.length === 0 && <p className="home-mock-empty">No projects</p>}
+        {folderBox}
         {removing && createPortal(
           <Modal title={`Remove ${removing.team.name}?`} onClose={pending ? () => {} : dismiss} footer={<>
             <button type="button" className="btn ghost small" disabled={pending} onClick={dismiss}>Cancel</button>
@@ -1153,7 +1171,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
         <button type="button" className="home-action" disabled={pending} onClick={createFolder}>+ New folder</button>
         {onNewProject && <button type="button" id="home-new-project" className="home-action" aria-label="New project" onClick={onNewProject}><UtilityIcon kind="new-project" /><span>New project</span></button>}
       </div>
-      {error && !removing && <p className="home-message" role="alert">{error}</p>}
+      {error && !removing && !folderDialog && <p className="home-message" role="alert">{error}</p>}
       {(main || allActive.length > 0) && <div className="home-columns">
         {main && card(main, folders.find(folder => folder.name === main.team.folder))}
         {activeViews.map(view => card(view))}
@@ -1189,6 +1207,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
         </section>
       ))}
       {!main && allActive.length === 0 && folderGroups.length === 0 && <p className="home-message">No projects</p>}
+      {folderBox}
       {removing && createPortal(
         <Modal title={`Remove ${removing.team.name}?`} onClose={pending ? () => {} : dismiss} footer={<>
           <button type="button" className="btn ghost small" disabled={pending} onClick={dismiss}>Cancel</button>

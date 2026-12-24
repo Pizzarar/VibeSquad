@@ -1,4 +1,4 @@
-html[data-vibe="boring"] .shell-v2-project-rail {
+html[data-vibe="boring"] :is(.shell-v2-project-rail, .shell-v2-rail-dialog) {
   --rail-hover: #1e2239;
   --rail-selected: #2a2f4e;
   --rail-line: #2e3454;
@@ -12,6 +12,8 @@ html[data-vibe="boring"] .shell-v2-project-rail {
   --rail-amber: #fbbf24;
   --rail-canvas: #0e0f1d;
   --rail-on-amber: #211500;
+}
+html[data-vibe="boring"] .shell-v2-project-rail {
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -23,7 +25,7 @@ html[data-vibe="boring"] .shell-v2-project-rail {
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
 }
-html[data-vibe="boring"][data-theme="light"] .shell-v2-project-rail {
+html[data-vibe="boring"][data-theme="light"] :is(.shell-v2-project-rail, .shell-v2-rail-dialog) {
   --rail-hover: #fff;
   --rail-selected: #e3dff4;
   --rail-line: #bdb8d6;
@@ -323,6 +325,7 @@ html[data-vibe="boring"] .shell-v2-rail-projects button.shell-v2-rail-action:foc
   border-radius: 9px;
   background: var(--rail-canvas);
   color: var(--rail-text);
+  font: 13px/1.35 Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
 }
 
 .shell-v2-rail-dialog::backdrop { background: #0e0f1da6; }
