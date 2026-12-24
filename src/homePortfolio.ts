@@ -1,6 +1,7 @@
 import type { DecisionItem } from "./BoringDecisionDesk";
 import { featureName, type FeatureRow } from "./featureTimelineLogic.ts";
 import { buildFeatureTimelineTiming, type FeatureRowTiming } from "./featureTimelineTiming.ts";
+import { COMING_STATE_META, comingStateOf, pieceStateOf } from "./featureGroups.ts";
 import type { ReturnDigest, ReturnPlayable } from "./returnDigest";
 import type { SchedulerStatus, TimelineHistoryUnit } from "./shellV2Logic";
 import type { WaitingRow } from "./proposalsWaiting";
@@ -405,18 +406,19 @@ function normalizeFeatureName(raw: string): string {
 }
 
 /**
- * One Timeline row's state in Home's words, or null when it is finished. Follows categoryOfFeature in FeatureGantt.tsx,
- * so a feature is frozen or finished here exactly when it is there.
+ * One Timeline row's state in Home's words, or null when it is finished. Uses pieceStateOf from featureGroups.ts,
+ * so a feature is frozen, checking, built or finished here exactly when it is on the Timeline.
  */
 function homeStateOf(row: FeatureRow, t: FeatureRowTiming | undefined): HomeFeatureState | null {
   if (row.state === "done") return null;
-  if (row.state === "needs-owner") return /ready for you to try/i.test(row.ask?.text ?? row.reason ?? "") ? "try it" : "needs you";
-  const stalled = t?.frozenMs !== null && t?.frozenMs !== undefined;
-  if (stalled && !t?.neverStarted) return "frozen";
-  if (stalled || row.state === "errored" || row.stopped) return "blocked";
-  if (row.built) return "built, not live yet";
-  if (t?.isChecking) return "checking";
-  return row.state === "running" ? "building" : "idle";
+  const piece = pieceStateOf(row, t);
+  if (piece === "waiting") return /ready for you to try/i.test(row.ask?.text ?? row.reason ?? "") ? "try it" : "needs you";
+  if (piece === "neverStarted") return "blocked";
+  if (piece === "frozen") return t?.frozenMs !== null && t?.frozenMs !== undefined ? "frozen" : "blocked";
+  if (piece === "built" || piece === "live") return "built, not live yet";
+  if (piece === "checking") return "checking";
+  if (piece === "building") return "building";
+  return "idle";
 }
 
 /**
@@ -513,13 +515,7 @@ export function buildProjectFeatureRows({
       const pidMatch = item.key.match(/^work:promise:([^@]+)/i);
       if (pidMatch && landedPromiseIds.has(pidMatch[1].toLowerCase())) continue;
     }
-    const rawState = (item.state ?? "").trim().toLowerCase();
-    let state: HomeFeatureState = "ready to start";
-    if (rawState === "blocked") state = "blocked";
-    else if (item.awaitingOwnerOk) state = "needs your ok";
-    else if (rawState === "held") state = "needs you";
-    else if (rawState === "review" || rawState === "in-review" || rawState === "evidence-ready") state = "checking";
-    else if (rawState === "in-progress" || rawState === "started") state = "building";
+    const state: HomeFeatureState = COMING_STATE_META[comingStateOf(item)].homeState;
     push({ key: `coming:${item.key}`, featureKey: item.key, name: item.name, state, ...(state === "needs your ok" && { decideId: item.key }) });
   }
 

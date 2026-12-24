@@ -11,14 +11,16 @@
 // reviewer and a replacement on one unit, are one piece. Two feature labels on one unit are two pieces, unless the plan names its feature.
 // Every planned unit with a feature is a piece, worker or not: todo is not started, running with nobody on it is idle, blocked is frozen, done is
 // built, or live when history has its landing. Finished units, and units of a hidden lane, join a feature on the page and never add one.
-import { featureName, managedWorktree, OPEN_ROW_MS, workerWrites, type ActionableItem, type FeatureRow, type FeatureTimelineInput } from "./featureTimelineLogic.ts";
+import { featureName, managedWorktree, OPEN_ROW_MS, workerWrites, type ActionableItem, type ComingRow, type FeatureRow, type FeatureTimelineInput } from "./featureTimelineLogic.ts";
 import type { FeatureRowTiming, FeatureTimelineTiming } from "./featureTimelineTiming.ts";
 import type { SchedulerWork } from "./shellV2Logic.ts";
 import { isHiddenLane, type Member } from "./teams.ts";
 
-export type PieceState = "built" | "building" | "idle" | "notStarted" | "neverStarted" | "frozen" | "waiting" | "live";
+export type PieceState = "built" | "checking" | "building" | "idle" | "notStarted" | "neverStarted" | "frozen" | "waiting" | "live";
 /** `actionableItems`: what this piece itself needs from the owner. Its row's list can also name its sisters'. */
 export type FeaturePiece = { key: string; title: string; state: PieceState; rowKey: string | null; agentIds: string[]; actionableItems: ActionableItem[] };
+export type ComingState = "blocked" | "needsOwnerOk" | "needsYou" | "checking" | "building" | "notStarted";
+export type FeatureHomeState = "blocked" | "needs your ok" | "needs you" | "checking" | "building" | "ready to start";
 export type FeatureGroup = {
   key: string; title: string; pieces: FeaturePiece[]; builtCount: number; statusLine: string; live: boolean;
   groupedBy: "promise" | "feature" | "plan" | "single";
@@ -40,17 +42,51 @@ const uniq = (ids: readonly string[]): string[] => [...new Set(ids)];
 export const uniqItems = (items: readonly ActionableItem[]): ActionableItem[] =>
   items.filter((a, i) => items.findIndex(b => b.kind === a.kind && b.id === a.id) === i);
 
-const pieceStateOf = (row: FeatureRow, t: FeatureRowTiming | undefined): PieceState => {
+export const isCheckingWorkState = (raw: string | null | undefined): boolean => {
+  const s = low(raw);
+  return s === "review" || s === "in-review" || s === "evidence-ready";
+};
+
+/** One rule for a coming row's state across Timeline, Home and the Feature page. */
+export function comingStateOf(item: Pick<ComingRow, "state" | "awaitingOwnerOk">): ComingState {
+  const raw = low(item.state);
+  if (raw === "blocked") return "blocked";
+  if (item.awaitingOwnerOk) return "needsOwnerOk";
+  if (raw === "held") return "needsYou";
+  if (isCheckingWorkState(raw)) return "checking";
+  if (raw === "in-progress" || raw === "started") return "building";
+  return "notStarted";
+}
+
+/** Shared state mapping and owner-facing words for Timeline, Home and the Feature page. */
+export const COMING_STATE_META: Record<ComingState, {
+  pieceState: PieceState;
+  homeState: FeatureHomeState;
+  stageId: "plan" | "building" | "checking";
+  stageTone: "ok" | "warn" | "bad" | "planned";
+  featureSubtitle: string;
+}> = {
+  blocked: { pieceState: "frozen", homeState: "blocked", stageId: "plan", stageTone: "bad", featureSubtitle: "Stopped or stalled." },
+  needsOwnerOk: { pieceState: "waiting", homeState: "needs your ok", stageId: "plan", stageTone: "warn", featureSubtitle: "Planned. Needs your OK to start." },
+  needsYou: { pieceState: "waiting", homeState: "needs you", stageId: "plan", stageTone: "warn", featureSubtitle: "Waiting on your answer." },
+  checking: { pieceState: "checking", homeState: "checking", stageId: "checking", stageTone: "ok", featureSubtitle: "Being checked. Nothing needed from you." },
+  building: { pieceState: "building", homeState: "building", stageId: "building", stageTone: "ok", featureSubtitle: "Being built. Nothing needed from you." },
+  notStarted: { pieceState: "notStarted", homeState: "ready to start", stageId: "plan", stageTone: "planned", featureSubtitle: "Planned. Not started yet." },
+};
+
+export const pieceStateOf = (row: FeatureRow, t: FeatureRowTiming | undefined): PieceState => {
   if (row.state === "done") return "built";
   if (row.state === "needs-owner") return "waiting";
   if (t?.neverStarted) return "neverStarted";
   if (row.state === "errored" || row.stopped || typeof t?.frozenMs === "number") return "frozen";
+  if (row.built) return "built";
+  if (t?.isChecking) return "checking";
   if (row.state === "running") return "building";
-  return row.built ? "built" : "idle";
+  return "idle";
 };
 
 const WORDS: [PieceState, string][] = [
-  ["waiting", "waiting on you"], ["frozen", "frozen"], ["building", "building"], ["idle", "idle"],
+  ["waiting", "waiting on you"], ["frozen", "frozen"], ["checking", "checking"], ["building", "building"], ["idle", "idle"],
   ["neverStarted", "never started"], ["notStarted", "not started"], ["built", "built"], ["live", "live"],
 ];
 export function groupStatusLine(pieces: readonly FeaturePiece[]): string {
@@ -65,12 +101,12 @@ export function groupCategory(group: Pick<FeatureGroup, "pieces">): FeatureGroup
   const has = (...s: PieceState[]) => group.pieces.some(p => s.includes(p.state));
   if (has("waiting")) return "waiting";
   if (has("frozen", "neverStarted")) return "frozen";
-  if (has("building")) return "moving";
+  if (has("building", "checking")) return "moving";
   return group.pieces.length > 0 && group.pieces.every(p => p.state === "built" || p.state === "live") ? "builtNotLive" : "planned";
 }
 
 /** Two records of one piece: the more urgent state is the piece's state. */
-const URGENCY: PieceState[] = ["waiting", "frozen", "neverStarted", "building", "built", "idle", "notStarted", "live"];
+const URGENCY: PieceState[] = ["waiting", "frozen", "neverStarted", "checking", "building", "built", "idle", "notStarted", "live"];
 const moreUrgent = (a: PieceState, b: PieceState) => (URGENCY.indexOf(b) < URGENCY.indexOf(a) ? b : a);
 
 /** `summary`: the row only stands for a whole feature or promise, with no agent, unit, ask or stop of its own, so its recorded units replace it. */
@@ -237,7 +273,11 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     // With no agent to go by, the work item's own record speaks. A landing only history knows is added below.
     const recordedState = (w: SchedulerWork | undefined): PieceState => {
       if (w?.publish?.state === "published" || w?.retired?.outcome === "merged") return "live";
-      return low(w?.state) === "done" ? "built" : low(w?.state) === "queued" ? "notStarted" : "idle";
+      const st = low(w?.state);
+      if (st === "done") return "built";
+      if (st === "queued") return "notStarted";
+      if (isCheckingWorkState(st)) return "checking";
+      return "idle";
     };
     const split = [...units].map(([unit, ids]) => {
       const w = works.get(unit);
@@ -257,7 +297,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (leftState) put(draft(key, name, leftState, "", left, unclaimed));
   };
   for (const r of [...timeline.shown, ...timeline.quiet]) addRow(r.key, r.name, pieceStateOf(r, rows[r.key]), r);
-  for (const c of [...timeline.approved, ...timeline.coming]) addRow(c.key, c.name, "notStarted");
+  for (const c of [...timeline.approved, ...timeline.coming]) addRow(c.key, c.name, COMING_STATE_META[comingStateOf(c)].pieceState);
   const landed = new Map((timeline.landed ?? []).map(l => [l.row.key, l.row]));
   for (const f of [...timing.finishedRows, ...timing.landedTodayRows]) {
     const r = landed.get(f.key);
@@ -385,7 +425,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
   // Moving, then frozen or waiting, then begun, then built, then not started. Names order the first four so a refresh moves nothing;
   // work not started keeps the plan's own order, and live features keep the newest-first order of the finished rows.
   const tier = (g: FeatureGroup): number => {
-    if (g.pieces.some(p => p.state === "building")) return 0;
+    if (g.pieces.some(p => p.state === "building" || p.state === "checking")) return 0;
     const c = groupCategory(g);
     if (c === "waiting" || c === "frozen") return 1;
     if (c === "builtNotLive") return 3;

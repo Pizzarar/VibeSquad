@@ -2,7 +2,9 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
-import { groupCategory, groupFeatures } from "../src/featureGroups.ts";
+import { COMING_STATE_META, comingStateOf, groupCategory, groupFeatures } from "../src/featureGroups.ts";
+import { buildFeatureDetailModel, featureStageFor } from "../src/featureDetailLogic.ts";
+import { buildProjectFeatureRows } from "../src/homePortfolio.ts";
 
 const P = "site";
 const now = Date.parse("2026-12-24T20:00:00Z");
@@ -231,7 +233,7 @@ test("a check on a planned branch belongs to that unit; a parked worker does not
   const parked = worker("p", { feature: "Old name" }, { cwd: wt("br-c"), status: "idle", updatedAt: iso(ago(1)) });
   const { out } = build({ members: [check, parked], laneNext: lane(plan("a", "running", { branch: "br-a" })),
     laneFeatureUnits: lane(plan("c", "done", { branch: "br-c" })), history: [unit("br-c", { landedAt: ago(20), landedSha: "c".repeat(40) })] });
-  assert.deepEqual(stateOf(only(out)), { "Goal a": "building", "Goal c": "live" });
+  assert.deepEqual(stateOf(only(out)), { "Goal a": "checking", "Goal c": "live" });
 });
 
 test("a plan feature joins a matching worker label and a matching promise title", () => {
@@ -318,7 +320,7 @@ test("a work item of a shared row with no agent reads as its record says: finish
   const out = groupFeatures(timing, { projectId: P, status: { projects: {}, work: items }, history: { generatedAt: now, units: history },
     views: [{ team: { id: P, lanes: defs }, lanes: [{ lane: defs[0], members }] }] });
   const states = Object.fromEntries([...out.groups, ...out.live].flatMap((g) => g.pieces).filter((p) => p.key.startsWith(`${row.key}#`)).map((p) => [p.key.split("#")[1], p.state]));
-  assert.deepEqual(states, { "w-run": "building", "w-done": "built", "w-queued": "notStarted", "w-live": "live", "w-landed": "live", "w-review": "idle" });
+  assert.deepEqual(states, { "w-run": "building", "w-done": "built", "w-queued": "notStarted", "w-live": "live", "w-landed": "live", "w-review": "checking" });
 });
 
 test("one promise's finished work keeps each item's own state; the old rows keep their one row and its wording", () => {
@@ -395,4 +397,47 @@ test("an ask or a unit with no agent stays beside its sisters; only a bare place
   const { timing } = build({ members: card, promises });
   timing.timeline.quiet.push({ ...timing.timeline.shown[0], key: "work:promise:prop-1", state: "idle", agentIds: [], actionableItems: [], workIds: ["promise:prop-1"] });
   assert.deepEqual(brief(only(regroup(timing, card, { promises }))).states, ["building", "building"]);
+});
+
+test("Home, Feature page and Timeline agree for every coming state (including evidence-ready)", () => {
+  const cases = [
+    { label: "blocked", state: "blocked", awaitingOwnerOk: false, piece: "frozen", home: "blocked", stageId: "plan", stageTone: "bad", subtitle: "Stopped or stalled." },
+    { label: "needsOwnerOk", state: "queued", awaitingOwnerOk: true, piece: "waiting", home: "needs your ok", stageId: "plan", stageTone: "warn", subtitle: "Planned. Needs your OK to start." },
+    { label: "held", state: "held", awaitingOwnerOk: false, piece: "waiting", home: "needs you", stageId: "plan", stageTone: "warn", subtitle: "Waiting on your answer." },
+    { label: "review", state: "review", awaitingOwnerOk: false, piece: "checking", home: "checking", stageId: "checking", stageTone: "ok", subtitle: "Being checked. Nothing needed from you." },
+    { label: "in-review", state: "in-review", awaitingOwnerOk: false, piece: "checking", home: "checking", stageId: "checking", stageTone: "ok", subtitle: "Being checked. Nothing needed from you." },
+    { label: "evidence-ready", state: "evidence-ready", awaitingOwnerOk: false, piece: "checking", home: "checking", stageId: "checking", stageTone: "ok", subtitle: "Being checked. Nothing needed from you." },
+    { label: "in-progress", state: "in-progress", awaitingOwnerOk: false, piece: "building", home: "building", stageId: "building", stageTone: "ok", subtitle: "Being built. Nothing needed from you." },
+    { label: "started", state: "started", awaitingOwnerOk: false, piece: "building", home: "building", stageId: "building", stageTone: "ok", subtitle: "Being built. Nothing needed from you." },
+    { label: "queued", state: "queued", awaitingOwnerOk: false, piece: "notStarted", home: "ready to start", stageId: "plan", stageTone: "planned", subtitle: "Planned. Not started yet." },
+    { label: "empty", state: "", awaitingOwnerOk: false, piece: "notStarted", home: "ready to start", stageId: "plan", stageTone: "planned", subtitle: "Planned. Not started yet." },
+  ];
+  for (const c of cases) {
+    const coming = { key: `work:w-${c.label}`, name: `Feat ${c.label}`, source: "work", state: c.state, awaitingOwnerOk: c.awaitingOwnerOk, laneId: "core" };
+    const meta = COMING_STATE_META[comingStateOf(coming)];
+    assert.equal(meta.pieceState, c.piece, `${c.label} pieceState`);
+    assert.equal(meta.homeState, c.home, `${c.label} homeState`);
+    const stage = featureStageFor({ activeRow: null, comingRow: coming, finishedRow: null, timing: undefined, linkedWork: [], live: true });
+    assert.equal(stage.stageId, c.stageId, `${c.label} stageId`);
+    assert.equal(stage.stageTone, c.stageTone, `${c.label} stageTone`);
+    assert.equal(stage.subtitle, c.subtitle, `${c.label} subtitle`);
+  }
+
+  // End-to-end check for evidence-ready work item with no active worker.
+  const evWork = work("w-ev", "evidence-ready", { nextAction: "Verify drawer focus" });
+  const view = { team: { id: P, name: "Site", lanes: [{ id: "core", name: "Core" }] }, lanes: [], members: [] };
+  const status = { projects: { [P]: { project: P, held: false } }, work: [evWork] };
+  const homeRows = buildProjectFeatureRows({ projectId: P, scheduler: status, view, now });
+  assert.deepEqual(homeRows.map(r => [r.name, r.state]), [["Verify drawer focus", "checking"]]);
+  const homeRow = homeRows[0];
+  const detail = buildFeatureDetailModel({ featureKey: homeRow.featureKey, projectId: P, status, pending: [], view, now, live: true });
+  assert.equal(detail.found, true);
+  assert.equal(detail.stageId, "checking");
+  assert.equal(detail.subtitle, "Being checked. Nothing needed from you.");
+  const { out } = build({ work: [evWork] });
+  const group = out.groups.find(g => g.title === "Verify drawer focus");
+  assert.ok(group, "Timeline shows the evidence-ready feature");
+  assert.equal(group.pieces[0].state, "checking");
+  assert.equal(group.statusLine, "1 checking");
+  assert.equal(groupCategory(group), "moving");
 });
