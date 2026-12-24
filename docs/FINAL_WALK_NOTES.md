@@ -10,7 +10,6 @@ Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light:
 - Feature page (only opened from Home and Timeline, its own buttons not clicked)
 - Try with a new build waiting, and Try comparing two builds
 - Decide (only opened from other pages)
-- Wireframe steps Riff, Make, Implement and Diff
 - Top bar, More menu, left project rail, Settings and the chat column
 
 ## Fixed on this branch
@@ -20,6 +19,9 @@ Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light:
 - Storybook > Views > Home: commit ids and "EFI" removed from the text. src/storybookLogic.ts firstSessionCopy, src/StorybookHome.tsx:28
 - Decide: "N lanes" is now "N areas". src/BoringDecisionDesk.tsx:4439,6167
 
+Branch hub-final-words, 12-24: Darkroom take states, Storybook Play from the start, Blueprint Details, the Wireframe agent brief.
+Wireframe Riff, Make, Implement and Diff were walked in dark and light: the Blueprint button now opens the Blueprint tab, and a missing mock gets a plain message.
+
 ## Left: page | click | what happens | where | suggestion
 - Home | New project | script's click timed out in both themes, cause not found | src/BoringHome.tsx:341 | click it by hand first; may be the script
 - Home | New folder, Rename folder | opens a plain browser prompt, not a new-look box | src/BoringHome.tsx:755,766 | small in-page form (file has another owner now)
@@ -28,10 +30,6 @@ Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light:
 - Usage and Wireframe | Send to | greyed out in test data with no reason shown | src/ShellV2StationFrame.tsx:177 | add a reason, or hide it
 - Release | Hold releases | form asks for a "Commit hash" | src/stations/ReleaseView.tsx:227 | fill in the current version by itself (Release has another owner)
 - Release | Freeze release scope with empty boxes | only the browser's own "fill this in" hint | src/stations/ReleaseView.tsx:227 | same
-- Darkroom | Filter > Needs Review or Good | tiles say NEEDS_REVIEW / PASS | from takeVerdict, src/darkroomBoard.ts:121; exact tile line not found | show "To review" / "Good"
-- Blueprint | Details | shows "Adapter", "Kind" and a source file path | src/BlueprintView.tsx | plain words, or drop
-- Storybook | Play from the start, when already there | nothing visible | src/StorybookView.tsx | grey it out at the start
-- Wireframe | Agent brief | "Spec JSON", "Import JSON" | src/stations/WireframeBody.tsx | plain words
 - Decide | the page | shows @lane codes; 4.07 to 1 in light | .boring-decision-code | project or feature name instead
 - Decide | the page | "No recent done/decision" is cut off | src/BoringDecisionDesk.tsx | let it wrap
 
