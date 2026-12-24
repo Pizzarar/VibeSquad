@@ -1,3 +1,26 @@
+/** Formats raw vs:decision fenced blocks as plain readable lines for the Apply to Promise excerpt. */
+export function plainExcerptText(text: string): string {
+  return text.replace(/```vs:decision[ \t]*\r?\n([\s\S]*?)```/gi, (_match, body: string) => {
+    const out: string[] = [];
+    for (const rawLine of body.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const m = /^([a-z:]+)\s*:\s*(.*)$/i.exec(line);
+      if (!m) { out.push(line); continue; }
+      const key = m[1].toLowerCase();
+      const val = m[2].trim();
+      if (!val) continue;
+      if (key === "kind" || key === "vs:riff" || key === "riff") continue;
+      if (key === "summary") out.push(val);
+      else if (key === "decides") out.push(`Decides: ${val}`);
+      else if (key === "do" || key === "action" || key === "recommend") out.push(`Suggested: ${val}`);
+      else if (key === "alt" || key === "alternative" || key === "option") out.push(`Option: ${val}`);
+      else out.push(line);
+    }
+    return out.join("\n");
+  });
+}
+
 /** Turns raw server/network errors from Apply to Promise into plain words (what went wrong and what to do). */
 export function describePromiseError(
   raw: string,

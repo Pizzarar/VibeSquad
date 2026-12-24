@@ -422,7 +422,7 @@ function HomeMockView({
           title={busiest ? `Open ${busiest.team.name}, where most agents are working` : runnerLink === "up" ? "No agents are working" : "Can't tell what is running right now"}
           onClick={() => busiest && onOpenProject(busiest.team.id)}>
           <span className="home-mock-kpi-num">{runnerLink === "up" ? agentsWorking : "—"}</span>
-          <span className="home-mock-kpi-label">agents working</span>
+          <span className="home-mock-kpi-label">{runnerLink === "up" && agentsWorking === 1 ? "agent working" : "agents working"}</span>
         </button>
         <div
           className="home-mock-kpi"
@@ -793,7 +793,13 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     }
     const name = String(new FormData(event.currentTarget).get("name") ?? "").trim();
     const { folder, moveIn, created } = folderDialog ?? {};
-    if (!folderDialog || !name || saving.current) return;
+    if (!folderDialog || saving.current) return;
+    if (!name) {
+      setError("Enter a folder name.");
+      event.currentTarget.querySelector<HTMLInputElement>('input[name="name"]')?.focus();
+      return;
+    }
+    setError("");
     if (name === folder?.name) {
       folderDialogRef.current?.close();
       return;
@@ -818,7 +824,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
       submitLabel={folderDialog.remove ? "Delete folder" : folderDialog.folder ? "Rename" : "Create"}
       onClosed={() => { setFolderDialog(null); setError(""); }}>
       {folderDialog.remove && folderDialog.folder ? <FolderDeleteNote folder={folderDialog.folder} /> : <>
-        <FolderNameField defaultValue={folderDialog.folder?.name} />
+        <FolderNameField defaultValue={folderDialog.folder?.name} onChange={() => { if (error === "Enter a folder name.") setError(""); }} />
         {folderDialog.moveIn && <p>{folderDialog.moveIn.name} moves into it.</p>}
       </>}
     </FolderDialog>, document.body);
@@ -984,10 +990,10 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
                     <button
                       type="button"
                       className="home-mock-need-btn"
-                      aria-label={`${statusLine.needCount} need you in ${team.name}`}
+                      aria-label={`${statusLine.needCount} ${statusLine.needCount === 1 ? "needs" : "need"} you in ${team.name}`}
                       onClick={onOpenAttention}
                     >
-                      {statusLine.needCount} need you
+                      {statusLine.needCount} {statusLine.needCount === 1 ? "needs" : "need"} you
                     </button>
                   </>
                 )}
@@ -1104,8 +1110,8 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
           {(cardView.running > 0 || status?.running) && <span className="home-badge" data-status="running">Running</span>}
           {status?.held && !heldByDirection && <span className="home-badge" data-status="held">Held</span>}
           {projectDecideCount > 0 && <button type="button" className="home-badge home-attention"
-            data-status={projectErr ? "error" : "needs you"} aria-label={`${projectDecideCount} need you in ${team.name}`}
-            onClick={onOpenAttention}>{projectDecideCount} need you</button>}
+            data-status={projectErr ? "error" : "needs you"} aria-label={`${projectDecideCount} ${projectDecideCount === 1 ? "needs" : "need"} you in ${team.name}`}
+            onClick={onOpenAttention}>{projectDecideCount} {projectDecideCount === 1 ? "needs" : "need"} you</button>}
         </div>
         <ul className="home-list" aria-label={`${team.name} lanes`}>
           {(expanded ? sortedLanes : sortedLanes.slice(0, laneLimit)).map(lane => {
@@ -1171,7 +1177,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
               <summary>
                 {folder.name} <span className="home-mock-count-pill">{projects.length}</span>
                 {folder.asleep && <span className="home-mock-count-pill">Asleep</span>}
-                {needsYou > 0 && <span className="home-mock-count-pill" data-status={err ? "error" : "needs you"}>{needsYou} need you</span>}
+                {needsYou > 0 && <span className="home-mock-count-pill" data-status={err ? "error" : "needs you"}>{needsYou} {needsYou === 1 ? "needs" : "need"} you</span>}
               </summary>
               {projects.length > 0 ? <div className="home-mock-projects-grid">{projects.map(view => card(view, folder))}</div>
                 : <p className="home-mock-empty">No projects</p>}
@@ -1228,7 +1234,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
           }}>
             <summary>{folder.name} <span className="home-badge">{projects.length}</span>
               {folder.asleep && <span className="home-badge">Asleep</span>}
-              {needsYou > 0 && <span className="home-badge" data-status={err ? "error" : "needs you"}>{needsYou} need you</span>}
+              {needsYou > 0 && <span className="home-badge" data-status={err ? "error" : "needs you"}>{needsYou} {needsYou === 1 ? "needs" : "need"} you</span>}
             </summary>
             {projects.length > 0 ? <div className="home-columns">{projects.map(view => card(view, folder))}</div>
               : <p className="home-message">No projects</p>}

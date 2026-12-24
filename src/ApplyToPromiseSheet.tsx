@@ -4,7 +4,8 @@ import type { ViewProposal } from "./proposalsViewLogic";
 import { showPinToast } from "./PinIdeas";
 import { formatObjectRef } from "./objectRef";
 import { runnerFetchTimeline } from "./runnerBridge";
-import { describePromiseError } from "./applyToPromiseErrors";
+import { describePromiseError, plainExcerptText } from "./applyToPromiseErrors";
+import { useSkin } from "./useSkin";
 import type { Entry } from "./Timeline";
 import "./applyToPromise.css";
 
@@ -58,6 +59,7 @@ async function request(path: string, init: RequestInit) {
 }
 
 function CaptureForm({ source, close }: { source: CaptureSource; close: () => void }) {
+  const plain = useSkin();
   const { teamId, conversation, lanes } = source;
   const [laneId, setLaneId] = useState(source.laneId);
   const [excerpt, setExcerpt] = useState({ text: source.text, sourceRef: source.sourceRef });
@@ -151,7 +153,7 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
         <div><ContextChip teamId={teamId} laneId={laneId} /> <SourceChatChip sourceRef={excerpt.sourceRef} /></div>
         {sourceError && <span role="alert">Could not load the conversation. You can enter a note below.</span>}
         {loadingSource ? <span role="status">Loading conversation…</span> : excerpt.sourceRef.startsWith("message:") || !conversation ? (
-          <blockquote tabIndex={0} aria-label="Source excerpt">{excerpt.text}</blockquote>
+          <blockquote tabIndex={0} aria-label="Source excerpt">{plain ? plainExcerptText(excerpt.text) : excerpt.text}</blockquote>
         ) : (
           <label>{conversation.agentId ? `Note from ${conversation.label}` : "Note"}
             <textarea ref={note} required maxLength={4000} value={excerpt.text} disabled={saving}
@@ -173,13 +175,13 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
         )}
         {!choices && !error && <span role="status">Loading promises…</span>}
         {choices && <>
-          <label>Destination
+          <label>{plain ? "Save to" : "Destination"}
             <select value={proposalId} disabled={saving} onChange={e => { setProposalId(e.target.value); setCorrection(false); }}>
               <option value="">New promise</option>
-              {choices.map(p => <option key={p.id} value={p.id}>{p.title} · {p.id}</option>)}
+              {choices.map(p => <option key={p.id} value={p.id}>{plain ? p.title : `${p.title} · ${p.id}`}</option>)}
             </select>
           </label>
-          {existing && <span>rev {existing.revision} {selectedSha && <code>{selectedSha}</code>}</span>}
+          {existing && !plain && <span>rev {existing.revision} {selectedSha && <code>{selectedSha}</code>}</span>}
           {existing?.authorizationState === "authorized" && <label>
             <input type="checkbox" checked={correction} disabled={saving} onChange={e => setCorrection(e.target.checked)} />
             Apply as a correction
@@ -188,9 +190,11 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
             <label>Title
               <input required maxLength={200} value={title} disabled={saving} onChange={e => setTitle(e.target.value)} />
             </label>
-            <label>Target SHA (optional)
-              <input value={targetSha} maxLength={64} disabled={saving} onChange={e => setTargetSha(e.target.value)} />
-            </label>
+            {!plain && (
+              <label>Target SHA (optional)
+                <input value={targetSha} maxLength={64} disabled={saving} onChange={e => setTargetSha(e.target.value)} />
+              </label>
+            )}
             <fieldset disabled={saving}>
               <legend>Promise type</legend>
               {(["explore", "deliver"] as const).map(value => (
@@ -202,7 +206,9 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
             </fieldset>
           </>}
         </>}
-        <span>{correction ? "Stops work until the new revision is authorized." : existing ? "Adds a note. Authorization stays unchanged." : "Captures the idea without authorizing work."}</span>
+        <span>{plain
+          ? (correction ? "Work pauses until you approve the update." : existing ? "Adds a note without changing approval." : "Saves the idea for later. No work starts yet.")
+          : (correction ? "Stops work until the new revision is authorized." : existing ? "Adds a note. Authorization stays unchanged." : "Captures the idea without authorizing work.")}</span>
         {error && (
           <div className="promise-error" role="alert" data-testid="promise-error">
             <span>{error.summary}</span>

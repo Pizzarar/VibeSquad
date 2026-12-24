@@ -89,9 +89,9 @@ test("remote Phone Cockpit reaches registry modes in two taps, with serialized o
       assert.equal(await card.getAttribute("aria-busy"), "false");
       assert.equal(await section.getByText("Conference").isVisible(), true);
       assert.match(await section.innerText(), /mid · review/);
-      assert.match(await section.innerText(), /Registry: trial/);
-      assert.match(await section.innerText(), /Effective: Manual \(registry\)/);
-      assert.match(await section.innerText(), /Registry: off/);
+      assert.match(await section.innerText(), /Model list: trial/);
+      assert.match(await section.innerText(), /Using: Manual \(from model list\)/);
+      assert.match(await section.innerText(), /Model list: off/);
       assert.equal(await button(model, "Active").isDisabled(), true);
       assert.equal(await button(model, "Manual").isEnabled(), true);
       assert.equal(await button(retired, "Active").isDisabled(), true);
@@ -140,7 +140,8 @@ test("remote Phone Cockpit reaches registry modes in two taps, with serialized o
       gates[2].resolve();
       const alert = section.getByRole("alert");
       await alert.waitFor();
-      assert.equal(await alert.textContent(), barrier);
+      assert.match(await alert.textContent(), /Could not save that change/);
+      assert.equal(await alert.locator("code").textContent(), barrier);
       await pressed(model, "Manual").waitFor();
       assert.equal(await card.getAttribute("aria-busy"), "false");
       assert.equal(await card.getByText("Saving…").count(), 0);
@@ -159,7 +160,7 @@ test("remote Phone Cockpit reaches registry modes in two taps, with serialized o
         assert.equal(sticky, true, `Refusal is boxed and visible at ${width}px while scrolled`);
       }
       assert.equal(await pressed(pool, "Off").isVisible(), true);
-      assert.match(await section.innerText(), /Effective: Off \(provider\)/);
+      assert.match(await section.innerText(), /Using: Off \(from provider\)/);
 
       await button(pool, "Active").click();
       await received[3].promise;

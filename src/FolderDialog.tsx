@@ -28,7 +28,7 @@ export function FolderDialog({ dialogRef, saving, title, submitLabel, pending, e
   return <dialog ref={dialogRef} className="shell-v2-rail-dialog"
     aria-labelledby="shell-v2-rail-dialog-title" onCancel={event => { if (saving.current) event.preventDefault(); }}
     onClose={onClosed}>
-    <form onSubmit={onSubmit}>
+    <form onSubmit={onSubmit} noValidate>
       <h2 id="shell-v2-rail-dialog-title">{title}</h2>
       {children}
       {error && <p role="alert">{error}</p>}
@@ -56,8 +56,8 @@ export function FolderDeleteNote({ folder }: { folder: FolderDef }) {
     {names.length > 0 && folder.asleep && ` ${one ? "It wakes up, so its" : "They wake up, so their"} agents can start work again.`}</p>;
 }
 
-export function FolderNameField({ defaultValue = "" }: { defaultValue?: string }) {
+export function FolderNameField({ defaultValue = "", onChange }: { defaultValue?: string; onChange?: () => void }) {
   return <label>Folder name
-    <input name="name" defaultValue={defaultValue} maxLength={64} required autoFocus />
+    <input name="name" defaultValue={defaultValue} maxLength={64} required autoFocus onChange={onChange} />
   </label>;
 }

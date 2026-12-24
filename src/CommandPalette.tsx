@@ -748,11 +748,14 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
   const [q, setQ] = useState("");
   const [found, setFound] = useState<SearchBatch | null>(null);
   const [busy, setBusy] = useState(false);
+  const [sel, setSel] = useState(0);
   const run = useRef(0); // a newer search makes older answers stale
   const input = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   // New look: a routine roster refresh must not throw away the extra chats already searched.
   const roster = plain ? members.length : members;
   useEffect(() => {
+    setSel(0);
     const id = ++run.current;
     if (!q.trim()) {
       setFound(null);
@@ -773,6 +776,11 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
     };
   }, [q, roster]);
   const hits = found?.hits;
+  const activeSel = hits?.length ? Math.min(sel, hits.length - 1) : 0;
+  useEffect(() => {
+    const active = listRef.current?.querySelector<HTMLElement>(".cmd-item.on");
+    active?.scrollIntoView?.({ block: "nearest" });
+  }, [activeSel, hits?.length]);
   // Counted by chat id, because the list reorders while people work.
   const searched = members.filter((m) => found?.read.includes(m.agent.id)).length;
   const unread = members.filter((m) => found?.unread.includes(m.agent.id)).length;
@@ -788,12 +796,28 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
       setBusy(false);
     });
   };
-  const box = <input ref={input} autoFocus data-testid="transcript-search-input" value={q} placeholder={plain ? "Search chats…" : "Search all transcripts…"} aria-label={plain ? "Search chats" : undefined} onChange={(e) => setQ(e.target.value)} />;
+  const openHit = (h: SearchHit) => {
+    const m = members.find((x) => x.agent.id === h.agentId);
+    if (m) onPick(m);
+  };
+  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (hits?.length) setSel((s) => Math.min(hits.length - 1, s + 1));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setSel((s) => Math.max(0, s - 1));
+    } else if (e.key === "Enter" && hits?.[activeSel]) {
+      e.preventDefault();
+      openHit(hits[activeSel]);
+    }
+  };
+  const box = <input ref={input} autoFocus data-testid="transcript-search-input" value={q} placeholder={plain ? "Search chats…" : "Search all transcripts…"} aria-label={plain ? "Search chats" : undefined} onChange={(e) => setQ(e.target.value)} onKeyDown={onKeyDown} />;
   return (
     <div className="modal-back" onMouseDown={onClose}>
       <div className="cmd-palette cmd-chat-search" data-testid="transcript-search" role={plain ? "dialog" : undefined} aria-label={plain ? "Search chats" : undefined} onMouseDown={(e) => e.stopPropagation()}>
         {plain ? <div className="boring-palette-input">{box}</div> : box}
-        <div className="cmd-list">
+        <div className="cmd-list" ref={listRef}>
           {busy && <div className="cmd-empty muted">Searching…</div>}
           {!plain && !busy && hits && hits.length === 0 && (
             <div className="cmd-empty" data-testid="transcript-search-empty">
@@ -801,15 +825,13 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
             </div>
           )}
           {(!busy || plain) &&
-            hits?.map((h) => (
+            hits?.map((h, i) => (
               <button
                 key={h.agentId}
-                className="cmd-item"
+                className={`cmd-item${i === activeSel ? " on" : ""}`}
                 data-testid="transcript-search-result"
-                onClick={() => {
-                  const m = members.find((x) => x.agent.id === h.agentId);
-                  if (m) onPick(m);
-                }}
+                onMouseEnter={() => setSel(i)}
+                onClick={() => openHit(h)}
               >
                 <b>{h.title}</b> <span className="muted small">{h.team}</span>
                 <div className="small muted">{h.snippet}</div>

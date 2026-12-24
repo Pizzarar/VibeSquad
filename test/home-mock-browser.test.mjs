@@ -1267,7 +1267,7 @@ for (const skin of ["final-mock", "off"]) for (const theme of ["dark", "light"])
       await openSettings(page, "models & providers", "Models & Providers");
       const usage = page.getByTestId("runner-usage");
       await usage.getByText("model-a").waitFor();
-      assert.equal(await page.getByTestId("runner-usage-totals").textContent(), "RUNNER USAGE (7 agent logs · turns not available · cost not available)");
+      assert.equal(await page.getByTestId("runner-usage-totals").textContent(), "Usage (7 chats · turns not available · cost not available)");
       assert.match(await usage.textContent(), /model-a 3 turns · cost not available/);
       await usage.getByText("Usage by lane isn't available.").waitFor();
       await page.getByTestId("runner-provider-claude").waitFor();
