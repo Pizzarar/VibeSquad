@@ -327,7 +327,7 @@ function checkedOwners(owners) {
 }
 
 /** Reads every registry Squad's log and returns the open items. */
-export async function collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds, maxItems = DECISIONS_MAX_ITEMS, ownerNames = ownerNamesOf(loadUserSettings(homeDir).userName) }) {
+export async function collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds = undefined, maxItems = DECISIONS_MAX_ITEMS, ownerNames = ownerNamesOf(loadUserSettings(homeDir).userName), strict = false }) {
   const cutoff = now - DECISIONS_LOOKBACK_MS;
   const squads = [];
   for (const t of selectedTeams ?? []) {
@@ -340,7 +340,10 @@ export async function collectOpenDecisions({ teams, selectedTeams = teams, agent
     try {
       owners = checkedOwners(JSON.parse(await readFile(join(dir, "decision-owners.json"), "utf8")));
     } catch (e) {
-      if (e.code !== "ENOENT") console.warn(`[vibesquad] decisions: ignoring unreadable decision-owners.json for ${id}: ${e.message}`);
+      if (e.code !== "ENOENT") {
+        if (strict) throw e;
+        console.warn(`[vibesquad] decisions: ignoring unreadable decision-owners.json for ${id}: ${e.message}`);
+      }
     }
     squads.push({ id, name: String(t.name ?? id), entries, owners });
   }

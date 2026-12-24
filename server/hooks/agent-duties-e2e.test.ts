@@ -188,6 +188,11 @@ function harness(
     unitBranchState?: (cwd: string | undefined) => Promise<{ unit: string; merged: boolean }>;
     /** Test hook for flushWake's snap(): null -> null snapshot, a string -> the agent with that status. */
     snapStatusOverride?: (id: string) => string | null | undefined;
+    sweepArchiveBatchSize?: number;
+    sweepArchiveBatchPauseMs?: number;
+    onSetLabels?: (id: string, labels: Record<string, string>) => void;
+    onArchive?: (id: string) => void;
+    watchSets?: false | Record<string, any>;
   },
 ) {
   const before = new Map<string, (input: any) => any>();
@@ -221,7 +226,11 @@ function harness(
     ...(opts.unitBranchState ? { unitBranchState: opts.unitBranchState } : {}),
     ...(opts.cappedProviders !== undefined ? { cappedProviders: opts.cappedProviders } : {}),
     ...(opts.usageProviders !== undefined ? { usageProviders: opts.usageProviders } : {}),
+    ...(opts.sweepArchiveBatchSize !== undefined ? { sweepArchiveBatchSize: opts.sweepArchiveBatchSize } : {}),
+    ...(opts.sweepArchiveBatchPauseMs !== undefined ? { sweepArchiveBatchPauseMs: opts.sweepArchiveBatchPauseMs } : {}),
+    ...(opts.watchSets !== undefined ? { watchSets: opts.watchSets } : {}),
     setLabels: async (agentId: string, labels: Record<string, string>, name?: string) => {
+      opts.onSetLabels?.(agentId, labels);
       setLabelsCalls.push({ agentId, labels, name });
       const a = agents.get(agentId);
       if (a) {
@@ -230,6 +239,7 @@ function harness(
       }
     },
     archiveAgent: async (agentId: string) => {
+      opts.onArchive?.(agentId);
       archivedIds.push(agentId);
       const a = agents.get(agentId);
       if (a) a.archivedAt = new Date().toISOString();
@@ -2567,7 +2577,8 @@ test(
       assert.deepEqual(ids("unknown-branch"), ["w-unknown"]);
       assert.deepEqual(ids("in-grace"), ["w-grace"]);
       assert.deepEqual(ids("not-idle"), ["w-running"]);
-      assert.deepEqual(ids("not-worker").sort(), ["fb-1", "fl-1", "lead-1"], "retired roles are managers, never swept");
+      assert.deepEqual(ids("not-worker"), ["lead-1"], "active lead is never swept");
+      assert.deepEqual(ids("recent-turn").sort(), ["fb-1", "fl-1"], "retired roles without a 24h-old clock are kept as recent-turn");
       assert.deepEqual(ids("no-squad"), ["w-nosquad"]);
       assert.equal(dry.truncated, undefined);
       assert.equal(dry.busy, undefined);
@@ -2607,7 +2618,8 @@ test(
       for (let i = 0; i < 200; i++) agents.set(`pad-${i}`, mk(`pad-${i}`, { role: "lead" }));
       const full = await h.sweepDoneWorkersReport({ now });
       assert.equal(full.truncated, undefined);
-      assert.equal(full.kept["not-worker"].length, 202);
+      assert.equal(full.kept["not-worker"].length, 201, "lead-1 + 200 pad leads; fl-1 (retired role, no clock) is kept in recent-turn");
+      assert.deepEqual(full.kept["recent-turn"].map((i: any) => i.id), ["fl-1"]);
     } finally {
       h.stop?.();
     }
@@ -2661,11 +2673,12 @@ test(
       writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
         line("failed", "FAIL: red") + line("old-pass-new-turn", "PASS") + line("new-report", "FAIL", recent) +
         line("new-prompt", "PASS", new Date(now - 3600_000).toISOString()));
-      const expected = ["failed", "stuck", "wedged", "relabelled", "stranded"];
+      const expected = ["failed", "missing-report", "missing-dir", "orphan", "relabelled", "stranded"];
       const dry = await h.sweepDoneWorkersReport({ now });
       assert.deepEqual(dry.archive.map((a: any) => a.id), [...expected, "racing"]);
       assert.deepEqual(dry.kept["unverified-snapshot"].map((a: any) => a.id), ["missing-snapshot"]);
-      assert.deepEqual(dry.kept["unknown-branch"].map((a: any) => a.id), ["missing-report", "missing-dir", "orphan"]);
+      assert.deepEqual(dry.kept["not-idle"].map((a: any) => a.id), ["stuck", "wedged"], "active statuses are never archived even when aged");
+      assert.deepEqual(dry.kept["unknown-branch"], [], "aged workers archive regardless of folder/branch state");
       assert.deepEqual(h.archivedIds, []);
       assert.equal(h.setLabelsCalls.length, 0);
       assert.deepEqual(await h.sweepDoneWorkers(now), expected);
@@ -2681,42 +2694,180 @@ test(
 );
 
 test(
-  "idea-2687: age-out requires clean work and origin/master ancestry even after a local merge",
+  "old-agents rule 1: aged workers archive whatever the git state without modifying folders, branches or files",
   withEnv(async ({ vsHome, briefRoot }) => {
-    const cwd = join(briefRoot, "repo");
-    mkdirSync(cwd);
-    const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, stdio: "pipe" });
+    const dirtyCwd = join(briefRoot, "dirty-repo");
+    mkdirSync(dirtyCwd);
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: dirtyCwd, stdio: "pipe" });
     git("init", "-q", "-b", "master");
     git("commit", "--allow-empty", "-m", "base");
     git("update-ref", "refs/remotes/origin/master", "HEAD");
-    git("checkout", "-qb", "unit");
+    git("checkout", "-qb", "unit-unmerged");
     git("commit", "--allow-empty", "-m", "local only");
-    git("branch", "-f", "master", "HEAD");
-    const updatedAt = new Date(Date.now() - 8 * 86400_000).toISOString();
-    const agents = new Map<string, any>();
-    for (const role of ["lead", "worker"]) {
-      agents.set(role, { id: role, title: role, cwd, updatedAt, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role } });
-    }
+    writeFileSync(join(dirtyCwd, "pending.txt"), "keep me intact");
+    const detachedCwd = join(briefRoot, "detached-repo");
+    mkdirSync(detachedCwd);
+    const dgit = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: detachedCwd, stdio: "pipe" });
+    dgit("init", "-q", "-b", "master");
+    dgit("commit", "--allow-empty", "-m", "base");
+    dgit("checkout", "-q", "--detach");
+    const missingCwd = join(briefRoot, "gone");
+    const old = new Date(Date.now() - 8 * 86400_000).toISOString();
+    const mk = (id: string, cwd: string, role = "worker") => ({
+      id, title: id, cwd, updatedAt: old, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role },
+    });
+    const agents = new Map<string, any>([
+      ["lead", mk("lead", dirtyCwd, "lead")],
+      ["buddy", mk("buddy", dirtyCwd, "brainstorm")],
+      ["overlord", mk("overlord", dirtyCwd, "overlord")],
+      ["w-dirty", mk("w-dirty", dirtyCwd)],
+      ["w-detached", mk("w-detached", detachedCwd)],
+      ["w-missing", mk("w-missing", missingCwd)],
+    ]);
     const h = harness(agents, { briefRoot });
     try {
       await h.onTurnEnded(agents.get("lead"));
       mkdirSync(join(vsHome, "teams", "vibesquad"), { recursive: true });
       writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
-        JSON.stringify({ agent: "worker", ts: updatedAt, type: "done", text: "PASS" }) + "\n");
-      assert.equal((await h.sweepDoneWorkersReport()).kept.unmerged.length, 1);
-      git("checkout", "-q", "--detach");
-      assert.deepEqual(await h.sweepDoneWorkers(), []);
-      git("checkout", "-q", "unit");
-      git("update-ref", "refs/remotes/origin/master", "HEAD");
-      assert.equal((await h.sweepDoneWorkersReport()).count, 1);
-      writeFileSync(join(cwd, "pending"), "local changes");
-      assert.equal((await h.sweepDoneWorkersReport({ apply: true })).kept.dirty.length, 1);
-      git("add", "pending");
-      assert.deepEqual(await h.sweepDoneWorkers(), []);
-      git("commit", "-qm", "pending");
-      git("update-ref", "refs/remotes/origin/master", "HEAD");
-      assert.deepEqual(await h.sweepDoneWorkers(), ["worker"]);
+        JSON.stringify({ agent: "w-dirty", ts: old, type: "done", text: "PASS" }) + "\n");
+      const dry = await h.sweepDoneWorkersReport();
+      assert.deepEqual(dry.archive.map((a: any) => a.id).sort(), ["w-detached", "w-dirty", "w-missing"]);
+      assert.deepEqual(dry.kept["not-worker"].map((a: any) => a.id).sort(), ["buddy", "lead", "overlord"], "active lead/brainstorm/overlord are never archived");
+      assert.deepEqual((await h.sweepDoneWorkers()).sort(), ["w-detached", "w-dirty", "w-missing"]);
+      assert.equal(readFileSync(join(dirtyCwd, "pending.txt"), "utf8"), "keep me intact", "untracked file untouched");
+      assert.equal(String(git("rev-parse", "--abbrev-ref", "HEAD")).trim(), "unit-unmerged", "branch untouched");
+      assert.ok(String(dgit("status", "--porcelain=v2", "--branch")).includes("detached"), "detached repo untouched");
+      const bulk = readLogEntries(vsHome).filter((e) => e.type === "metric" && String(e.text).includes("worker-auto-archive-bulk"));
+      assert.equal(bulk.length, 1, "one summary metric line per team per pass for bulk age-outs");
+      assert.ok(String(bulk[0].text).includes("workers=3 retired=0"));
       assert.deepEqual(h.sent, []);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "old-agents rules 2, 3, 4: retired roles archive after 24h only when idle/closed without pending permission; watched/active/protected stay",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.now();
+    const h25 = new Date(now - 25 * 3600_000).toISOString();
+    const h23 = new Date(now - 23 * 3600_000).toISOString();
+    const d30 = new Date(now - 30 * 86400_000).toISOString();
+    const mk = (id: string, role: string, extra: Record<string, any> = {}) => ({
+      id, title: id, cwd: briefRoot, status: "idle", updatedAt: h25,
+      labels: { team: "vibesquad", lane: "vibesquad", role }, ...extra,
+    });
+    const agents = new Map<string, any>([
+      ["lead-old", mk("lead-old", "lead", { updatedAt: d30 })],
+      ["buddy-old", mk("buddy-old", "brainstorm", { updatedAt: d30 })],
+      ["overlord-old", mk("overlord-old", "overlord", { updatedAt: d30 })],
+      ["fl-idle", mk("fl-idle", "former-lead", { status: "idle" })],
+      ["fl-closed", mk("fl-closed", "former-lead", { status: "closed" })],
+      ["fb-old", mk("fb-old", "former-brainstorm", { status: "idle" })],
+      ["fl-recent", mk("fl-recent", "former-lead", { updatedAt: h23 })],
+      ["fl-relabelled", mk("fl-relabelled", "former-lead", { createdAt: h25, updatedAt: h23 })],
+      ["fl-running", mk("fl-running", "former-lead", { status: "running" })],
+      ["fl-queued", mk("fl-queued", "former-lead", { status: "queued" })],
+      ["fl-starting", mk("fl-starting", "former-lead", { status: "starting" })],
+      ["fl-perm", mk("fl-perm", "former-lead", { pendingPermissions: [{ id: "p1" }] })],
+      ["fl-watched", mk("fl-watched", "former-lead")],
+      ["w-queued", mk("w-queued", "worker", { updatedAt: d30, status: "queued" })],
+      ["w-starting", mk("w-starting", "worker", { updatedAt: d30, status: "starting" })],
+      ["w-perm", mk("w-perm", "worker", { updatedAt: d30, pendingPermissions: [{ id: "p2" }] })],
+      ["w-watched", mk("w-watched", "worker", { updatedAt: d30 })],
+      ["w-old-ok", mk("w-old-ok", "worker", { updatedAt: d30 })],
+    ]);
+    writeFileSync(join(vsHome, "watches.json"), JSON.stringify({
+      version: 1,
+      sets: [
+        { id: "ws-open", owner: "lead-old", team: "vibesquad", lane: "vibesquad", createdAt: h23, stallMin: 15, items: [{ kind: "agent", ref: "fl-watched", state: "waiting", since: h23 }, { kind: "agent", ref: "w-watched", state: "waiting", since: h23 }], pings: [] },
+        { id: "ws-fired", owner: "lead-old", team: "vibesquad", lane: "vibesquad", createdAt: h25, firedAt: h23, stallMin: 15, items: [{ kind: "agent", ref: "w-old-ok", state: "done", since: h25 }], pings: [] },
+      ],
+    }));
+    const h = harness(agents, {
+      briefRoot,
+      snapStatusOverride: (id) => {
+        if (id === "fl-relabelled") agents.get(id).lastProgressAt = h25;
+        return undefined;
+      },
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-old"));
+      const dry = await h.sweepDoneWorkersReport({ now });
+      assert.deepEqual(dry.archive.map((a: any) => a.id).sort(), ["fb-old", "fl-closed", "fl-idle", "fl-relabelled", "w-old-ok"]);
+      assert.deepEqual(dry.kept["not-worker"].map((a: any) => a.id).sort(), ["buddy-old", "lead-old", "overlord-old"]);
+      assert.deepEqual(dry.kept.watched.map((a: any) => a.id).sort(), ["fl-watched", "w-watched"]);
+      assert.deepEqual(dry.kept["not-idle"].map((a: any) => a.id).sort(), ["fl-queued", "fl-running", "fl-starting", "w-queued", "w-starting"]);
+      assert.deepEqual(dry.kept["needs-attention"].map((a: any) => a.id).sort(), ["fl-perm", "w-perm"]);
+      assert.deepEqual(dry.kept["recent-turn"].map((a: any) => a.id), ["fl-recent"]);
+      const applied = await h.sweepDoneWorkers(now);
+      assert.deepEqual(applied.sort(), ["fb-old", "fl-closed", "fl-idle", "fl-relabelled", "w-old-ok"]);
+      for (const id of applied) assert.equal(agents.get(id).labels["vs.auto-archived"], "1");
+      const bulk = readLogEntries(vsHome).filter((e) => e.type === "metric" && String(e.text).includes("worker-auto-archive-bulk"));
+      assert.equal(bulk.length, 1);
+      assert.ok(String(bulk[0].text).includes("workers=1 retired=4"));
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "old-agents rule 6: bulk apply archives in yielding batches and re-checks newly armed watches between batches",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.now();
+    const old = new Date(now - 10 * 86400_000).toISOString();
+    const agents = new Map<string, any>();
+    for (let i = 0; i < 6; i++) {
+      agents.set(`w-${i}`, { id: `w-${i}`, title: `w-${i}`, cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } });
+    }
+    agents.set("lead", { id: "lead", title: "lead", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } });
+    let archivedCount = 0;
+    const h = harness(agents, {
+      briefRoot,
+      sweepArchiveBatchSize: 2,
+      sweepArchiveBatchPauseMs: 5,
+      onArchive: () => {
+        archivedCount++;
+        if (archivedCount === 2) {
+          // Arm a watch on w-5 during batch 1 -> batch 3 must see it and skip w-5.
+          writeFileSync(join(vsHome, "watches.json"), JSON.stringify({
+            version: 1,
+            sets: [{ id: "ws-mid", owner: "lead", team: "vibesquad", lane: "vibesquad", createdAt: new Date(now).toISOString(), stallMin: 15, items: [{ kind: "agent", ref: "w-5", state: "waiting", since: new Date(now).toISOString() }], pings: [] }],
+          }));
+        }
+      },
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(rep.archive.map((a: any) => a.id), ["w-0", "w-1", "w-2", "w-3", "w-4"]);
+      assert.deepEqual(rep.kept.watched.map((a: any) => a.id), ["w-5"]);
+      const bulk = readLogEntries(vsHome).filter((e) => e.type === "metric" && String(e.text).includes("worker-auto-archive-bulk"));
+      assert.equal(bulk.length, 1);
+      assert.ok(String(bulk[0].text).includes("count=5 workers=5 retired=0 batches=3"));
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "old-agents rule 4: corrupt watches.json fails closed (no agent archived)",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const old = new Date(Date.now() - 10 * 86400_000).toISOString();
+    const agents = new Map<string, any>([
+      ["lead", { id: "lead", title: "lead", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-old", { id: "w-old", title: "w-old", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } }],
+    ]);
+    writeFileSync(join(vsHome, "watches.json"), "{not-json");
+    const h = harness(agents, { briefRoot });
+    try {
+      await h.onTurnEnded(agents.get("lead"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true });
+      assert.deepEqual(rep.archive, []);
+      assert.deepEqual(h.archivedIds, []);
     } finally {
       h.stop?.();
     }
@@ -3102,4 +3253,334 @@ test("E4 worker prefix labels and prompt survive re-entry and roster rework", (t
       h.stop?.();
     }
   })(),
+);
+
+test(
+  "H1/M4: live watch engine with corrupt watches.json skips the sweep pass (even after a valid cache)",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const old = new Date(Date.now() - 10 * 86400_000).toISOString();
+    const agents = new Map<string, any>([
+      ["lead", { id: "lead", title: "lead", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-old", { id: "w-old", title: "w-old", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } }],
+    ]);
+    const file = join(vsHome, "watches.json");
+    writeFileSync(file, JSON.stringify({ version: 1, sets: [] }));
+    const h = harness(agents, { briefRoot, watchSets: {} });
+    try {
+      await h.onTurnEnded(agents.get("lead"));
+      // Prime the engine's cache with a valid empty registry.
+      const dry = await h.sweepDoneWorkersReport({ apply: false });
+      assert.deepEqual(dry.archive.map((a: any) => a.id), ["w-old"]);
+      // Now corrupt watches.json; live watch engine must fail closed and skip.
+      writeFileSync(file, "{corrupt-live");
+      const rep = await h.sweepDoneWorkersReport({ apply: true });
+      assert.deepEqual(rep.archive, []);
+      assert.deepEqual(h.archivedIds, []);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "M1/M2/L1/L3: watch refresh before batch 0, duet re-read before archive, abort between archives, and unknown status kept",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.now();
+    const old = new Date(now - 10 * 86400_000).toISOString();
+    const agents = new Map<string, any>([
+      ["lead", { id: "lead", title: "lead", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-unk", { id: "w-unk", title: "w-unk", cwd: briefRoot, status: "unknown", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } }],
+      ["w-err", { id: "w-err", title: "w-err", cwd: briefRoot, status: "error", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } }],
+      ["w-relabel", { id: "w-relabel", title: "w-relabel", cwd: briefRoot, status: "idle", createdAt: old, updatedAt: new Date(now).toISOString(), labels: { team: "vibesquad", lane: "feat", role: "worker" } }],
+      ["dir", { id: "dir", title: "dir", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "feat", role: "worker", profile: "Art Director", job: "hero" } }],
+      ["w-watch0", { id: "w-watch0", title: "w-watch0", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "feat", role: "worker" } }],
+      ["w-ok1", { id: "w-ok1", title: "w-ok1", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "feat", role: "worker" } }],
+      ["w-ok2", { id: "w-ok2", title: "w-ok2", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "feat", role: "worker" } }],
+    ]);
+    let armedBeforeBatch0 = false;
+    let spawnedMidSweep = false;
+    let stopRef: (() => void) | undefined;
+    const h = harness(agents, {
+      briefRoot,
+      sweepArchiveBatchSize: 10,
+      sweepArchiveBatchPauseMs: 0,
+      snapStatusOverride: (id) => {
+        if (!armedBeforeBatch0 && id === "w-relabel") {
+          armedBeforeBatch0 = true;
+          // M1: arm a watch on w-watch0 during candidate scan, BEFORE batch 0 begins.
+          writeFileSync(join(vsHome, "watches.json"), JSON.stringify({
+            version: 1,
+            sets: [{ id: "ws-b0", owner: "lead", team: "vibesquad", lane: "vibesquad", createdAt: new Date(now).toISOString(), stallMin: 15, items: [{ kind: "agent", ref: "w-watch0", state: "waiting", since: new Date(now).toISOString() }], pings: [] }],
+          }));
+        }
+        if (!spawnedMidSweep && id === "dir") {
+          spawnedMidSweep = true;
+          // M2: spawn a live Art Painter for dir mid-sweep (right before dir would be archived).
+          agents.set("painter", { id: "painter", title: "painter", cwd: briefRoot, status: "running", updatedAt: new Date(now).toISOString(), labels: { team: "vibesquad", lane: "feat", role: "worker", profile: "Art Painter", job: "hero" } });
+        }
+        return undefined;
+      },
+      onArchive: (id) => {
+        // L1: abort immediately after w-ok1 archives, before w-ok2.
+        if (id === "w-ok1") stopRef?.();
+      },
+    });
+    stopRef = h.stop;
+    try {
+      await h.onTurnEnded(agents.get("lead"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(h.archivedIds, ["w-ok1"], "only w-ok1 archived before abort; dir kept (M2), w-watch0 kept (M1), w-ok2 skipped (L1)");
+      assert.deepEqual(rep.kept["not-idle"].map((x: any) => x.id).sort(), ["w-err", "w-unk"], "L3: unknown/error statuses are not archived");
+      assert.deepEqual(rep.kept["duet-partner"].map((x: any) => x.id), ["dir"], "M2: duet check re-reads roster before archive");
+      assert.deepEqual(rep.kept.watched.map((x: any) => x.id), ["w-watch0"], "M1: watches refreshed before batch 0");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "H2 & C: auto-archived former-lead revives when no live lead exists, redirects when one does; losing auto-archived lead redirects to winner",
+  withEnv(async ({ briefRoot }) => {
+    const old = new Date(Date.now() - 20 * 86400_000).toISOString();
+    const agents = new Map<string, any>([
+      ["fl-lone", { id: "fl-lone", title: "Old1", cwd: briefRoot, status: "idle", archivedAt: old, labels: { team: "vibesquad", lane: "solo", role: "former-lead", "vs.auto-archived": "1" } }],
+      ["fl-with-live", { id: "fl-with-live", title: "Old2", cwd: briefRoot, status: "idle", archivedAt: old, labels: { team: "vibesquad", lane: "busy", role: "former-lead", "vs.auto-archived": "1" } }],
+      ["live-lead", { id: "live-lead", title: "★ Live", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "busy", role: "lead", ord: "2" } }],
+      ["worker", { id: "worker", title: "W", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "busy", role: "worker" } }],
+      ["dup-old", { id: "dup-old", title: "Old3", cwd: briefRoot, status: "idle", archivedAt: old, labels: { team: "vibesquad", lane: "dup", role: "lead", ord: "1", "vs.auto-archived": "1" } }],
+      ["dup-win", { id: "dup-win", title: "★ New", cwd: briefRoot, status: "idle", archivedAt: old, labels: { team: "vibesquad", lane: "dup", role: "lead", ord: "2", "vs.auto-archived": "1" } }],
+    ]);
+    const h = harness(agents, { briefRoot });
+    try {
+      await h.onTurnEnded(agents.get("worker"));
+      // No live lead in solo -> auto-archived former-lead is NOT rejected, returns undefined so backend revives it.
+      const r1 = await h.beforeSend({ agentId: "fl-lone", senderAgentId: "worker", prompt: "question" });
+      assert.equal(r1, undefined);
+      // Live lead exists in busy -> auto-archived former-lead redirects to live-lead.
+      const r2 = await h.beforeSend({ agentId: "fl-with-live", senderAgentId: "worker", prompt: "question" });
+      assert.equal(r2?.redirected, true);
+      assert.equal(r2?.targetAgentId, "live-lead");
+      // Two auto-archived role=lead agents in dup -> send to loser redirects to winner.
+      const r3 = await h.beforeSend({ agentId: "dup-old", senderAgentId: "worker", prompt: "question" });
+      assert.equal(r3?.redirected, true);
+      assert.equal(r3?.targetAgentId, "dup-win");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "ADD A: leads and Buddies archive after 14d outside hub, Release Desk, active lanes, and armed watches",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.now();
+    const d15 = new Date(now - 15 * 86400_000).toISOString();
+    const d13 = new Date(now - 13 * 86400_000).toISOString();
+    writeFileSync(join(vsHome, "teams.json"), JSON.stringify({
+      teams: [
+        {
+          id: "alpha",
+          name: "Alpha",
+          lanes: [
+            { id: "hub-lane", hub: true },
+            { id: "release-desk" },
+            { id: "stale-lane" },
+            { id: "recent-lane" },
+            { id: "active-lane" },
+            { id: "watched-lane" },
+            { id: "owner-watch-lane" },
+          ],
+        },
+      ],
+    }));
+    const mk = (id: string, lane: string, role: string, extra: Record<string, any> = {}) => ({
+      id, title: id, cwd: briefRoot, status: "idle", updatedAt: d15,
+      labels: { team: "alpha", lane, role }, ...extra,
+    });
+    const agents = new Map<string, any>([
+      ["hub-lead", mk("hub-lead", "hub-lane", "lead")],
+      ["hub-buddy", mk("hub-buddy", "hub-lane", "brainstorm")],
+      ["rel-lead", mk("rel-lead", "release-desk", "lead")],
+      ["rel-buddy", mk("rel-buddy", "release-desk", "brainstorm")],
+      ["stale-lead", mk("stale-lead", "stale-lane", "lead")],
+      ["stale-buddy", mk("stale-buddy", "stale-lane", "brainstorm")],
+      ["recent-lead", mk("recent-lead", "recent-lane", "lead", { updatedAt: d13 })],
+      ["active-lead", mk("active-lead", "active-lane", "lead")],
+      ["active-w", mk("active-w", "active-lane", "worker", { status: "running", updatedAt: d13 })],
+      ["watched-lead", mk("watched-lead", "watched-lane", "lead")],
+      ["owner-watch-buddy", mk("owner-watch-buddy", "owner-watch-lane", "brainstorm")],
+    ]);
+    writeFileSync(join(vsHome, "watches.json"), JSON.stringify({
+      version: 1,
+      sets: [
+        { id: "ws-lane", owner: "other", team: "alpha", lane: "watched-lane", createdAt: d13, stallMin: 15, items: [{ kind: "suite", ref: "s1", state: "waiting", since: d13 }], pings: [] },
+        { id: "ws-owner", owner: "owner-watch-buddy", team: "alpha", lane: "somewhere-else", createdAt: d13, stallMin: 15, items: [{ kind: "restart", ref: "r1", state: "waiting", since: d13 }], pings: [] },
+      ],
+    }));
+    const h = harness(agents, { briefRoot });
+    try {
+      await h.onTurnEnded(agents.get("hub-lead"));
+      const dry = await h.sweepDoneWorkersReport({ now });
+      assert.deepEqual(dry.archive.map((a: any) => a.id).sort(), ["stale-buddy", "stale-lead"]);
+      assert.deepEqual(dry.kept["not-worker"].map((a: any) => a.id).sort(), ["hub-buddy", "hub-lead", "rel-buddy", "rel-lead"]);
+      assert.deepEqual(dry.kept["recent-turn"].map((a: any) => a.id), ["recent-lead"]);
+      assert.deepEqual(dry.kept["not-idle"].map((a: any) => a.id).sort(), ["active-lead", "active-w"]);
+      assert.deepEqual(dry.kept.watched.map((a: any) => a.id).sort(), ["owner-watch-buddy", "watched-lead"]);
+      const applied = await h.sweepDoneWorkers(now);
+      assert.deepEqual(applied.sort(), ["stale-buddy", "stale-lead"]);
+      for (const id of applied) assert.equal(agents.get(id).labels["vs.auto-archived"], "1");
+      const bulk = readFileSync(join(vsHome, "teams", "alpha", "log.jsonl"), "utf8")
+        .trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l))
+        .filter((e) => e.type === "metric" && String(e.text).includes("worker-auto-archive-bulk"));
+      assert.equal(bulk.length, 1);
+      assert.ok(String(bulk[0].text).includes("count=2 workers=0 retired=0 leads=2"));
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "Hub463 M1: sweep keeps leads, Buddies, and workers with an open owner ask (label or log) and fails closed if asks are unreadable",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.now();
+    const d15 = new Date(now - 15 * 86400_000).toISOString();
+    const d10 = new Date(now - 10 * 86400_000).toISOString();
+    const d9 = new Date(now - 9 * 86400_000).toISOString();
+    const d8 = new Date(now - 8 * 86400_000).toISOString();
+    writeFileSync(join(vsHome, "teams.json"), JSON.stringify({
+      teams: [
+        {
+          id: "alpha",
+          name: "Alpha",
+          lanes: [
+            { id: "hub", hub: true },
+            { id: "l-label" },
+            { id: "l-log" },
+            { id: "l-answered" },
+            { id: "l-worker" },
+          ],
+        },
+        {
+          id: "broken",
+          name: "Broken",
+          lanes: [{ id: "hub", hub: true }, { id: "feat" }],
+        },
+      ],
+    }));
+    mkdirSync(join(vsHome, "teams", "alpha"), { recursive: true });
+    writeFileSync(join(vsHome, "teams", "alpha", "log.jsonl"), [
+      JSON.stringify({ ts: d10, agent: "lead-log", lane: "l-log", type: "needs-you", text: "Ship option A or B?" }),
+      JSON.stringify({ ts: d10, agent: "worker-log", lane: "l-worker", type: "needs-you", text: "Need key?" }),
+      JSON.stringify({ ts: d10, agent: "lead-answered", lane: "l-answered", type: "needs-you", text: "Old ask" }),
+      JSON.stringify({ ts: d9, agent: "you", lane: "l-answered", type: "you", text: "Go with A" }),
+    ].join("\n") + "\n");
+    // Unreadable open asks for squad "broken": corrupt decision-owners.json (fail closed).
+    mkdirSync(join(vsHome, "teams", "broken"), { recursive: true });
+    writeFileSync(join(vsHome, "teams", "broken", "decision-owners.json"), "{corrupt");
+
+    const mk = (id: string, team: string, lane: string, role: string, extra: Record<string, any> = {}) => ({
+      id, title: id, cwd: briefRoot, status: "idle", updatedAt: d15,
+      labels: { team, lane, role, ...(extra.labels ?? {}) },
+      ...extra,
+    });
+    const agents = new Map<string, any>([
+      ["hub-lead", mk("hub-lead", "alpha", "hub", "lead")],
+      ["lead-label", mk("lead-label", "alpha", "l-label", "lead", { labels: { team: "alpha", lane: "l-label", role: "lead", "needs-you": "Approve?" } })],
+      ["buddy-label", mk("buddy-label", "alpha", "l-label", "brainstorm", { labels: { team: "alpha", lane: "l-label", role: "brainstorm", "needs-you": "Pick one" } })],
+      ["worker-label", mk("worker-label", "alpha", "l-worker", "worker", { updatedAt: d8, labels: { team: "alpha", lane: "l-worker", role: "worker", "needs-you": "Confirm?" } })],
+      ["lead-log", mk("lead-log", "alpha", "l-log", "lead")],
+      ["worker-log", mk("worker-log", "alpha", "l-worker", "worker", { updatedAt: d8 })],
+      ["lead-answered", mk("lead-answered", "alpha", "l-answered", "lead")],
+      ["broken-lead", mk("broken-lead", "broken", "feat", "lead")],
+      ["broken-worker", mk("broken-worker", "broken", "feat", "worker", { updatedAt: d8 })],
+    ]);
+    const h = harness(agents, { briefRoot });
+    try {
+      await h.onTurnEnded(agents.get("hub-lead"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(rep.archive.map((a: any) => a.id), ["lead-answered"], "only the answered-ask lead archives");
+      assert.deepEqual(
+        rep.kept["needs-attention"].map((a: any) => a.id).sort(),
+        ["buddy-label", "lead-label", "lead-log", "worker-label", "worker-log"],
+        "all agents with open label or logged owner asks are kept",
+      );
+      assert.deepEqual(
+        rep.kept["unverified-snapshot"].map((a: any) => a.id).sort(),
+        ["broken-lead", "broken-worker"],
+        "unreadable open asks fail closed",
+      );
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "Hub463 M2 & L2: skip archive if marker write fails, and clear marker if archive fails or sweep aborts",
+  withEnv(async ({ briefRoot }) => {
+    const now = Date.now();
+    const old = new Date(now - 10 * 86400_000).toISOString();
+    const agents = new Map<string, any>([
+      ["lead", { id: "lead", title: "lead", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-mark-fail", { id: "w-mark-fail", title: "w-mark-fail", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "feat", role: "worker" } }],
+      ["w-arch-fail", { id: "w-arch-fail", title: "w-arch-fail", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "feat", role: "worker" } }],
+      ["w-abort", { id: "w-abort", title: "w-abort", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "feat", role: "worker" } }],
+      ["w-after-abort", { id: "w-after-abort", title: "w-after-abort", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "feat", role: "worker" } }],
+    ]);
+    let stopRef: (() => void) | undefined;
+    const h = harness(agents, {
+      briefRoot,
+      onSetLabels: (id, labels) => {
+        if (id === "w-mark-fail" && labels["vs.auto-archived"] === "1") {
+          throw new Error("runner label write failed");
+        }
+        if (id === "w-abort" && labels["vs.auto-archived"] === "1") {
+          // Simulate shutdown/abort right after marker write, before archiveAgent runs.
+          stopRef?.();
+        }
+      },
+      onArchive: (id) => {
+        if (id === "w-arch-fail") throw new Error("runner archive failed");
+      },
+    });
+    stopRef = h.stop;
+    try {
+      await h.onTurnEnded(agents.get("lead"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(rep.archive, [], "none of the failing/aborted workers archived");
+      assert.deepEqual(h.archivedIds, [], "archiveAgent never succeeded; w-mark-fail and w-abort never called archiveAgent");
+      assert.equal(agents.get("w-mark-fail").labels["vs.auto-archived"], undefined, "M2: failed marker leaves agent unarchived");
+      assert.equal(agents.get("w-arch-fail").labels["vs.auto-archived"], "", "L2: failed archive clears auto-archived marker");
+      assert.equal(agents.get("w-abort").labels["vs.auto-archived"], "", "L2: abort after marker write clears auto-archived marker");
+      assert.equal(agents.get("w-after-abort").labels["vs.auto-archived"], undefined, "aborted sweep stops before next agent");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "Hub463 L3: sweep skips aged idle workers with bgHeld and keeps their lane lead",
+  withEnv(async ({ briefRoot }) => {
+    const now = Date.now();
+    const d15 = new Date(now - 15 * 86400_000).toISOString();
+    const agents = new Map<string, any>([
+      ["hub-lead", { id: "hub-lead", title: "hub-lead", cwd: briefRoot, status: "idle", updatedAt: d15, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-held", { id: "w-held", title: "w-held", cwd: briefRoot, status: "idle", bgHeld: true, updatedAt: d15, labels: { team: "vibesquad", lane: "feat-alpha", role: "worker" } }],
+      ["lead-held-lane", { id: "lead-held-lane", title: "lead-held-lane", cwd: briefRoot, status: "idle", updatedAt: d15, labels: { team: "vibesquad", lane: "feat-alpha", role: "lead" } }],
+      ["w-idle", { id: "w-idle", title: "w-idle", cwd: briefRoot, status: "idle", updatedAt: d15, labels: { team: "vibesquad", lane: "feat-beta", role: "worker" } }],
+    ]);
+    const h = harness(agents, { briefRoot });
+    try {
+      await h.onTurnEnded(agents.get("hub-lead"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(rep.archive.map((a: any) => a.id), ["w-idle"], "only non-bgHeld aged worker archives");
+      assert.deepEqual(rep.kept["not-idle"].map((a: any) => a.id).sort(), ["lead-held-lane", "w-held"], "bgHeld worker and its lane lead are kept");
+      assert.equal(agents.get("w-held").archivedAt, undefined);
+    } finally {
+      h.stop?.();
+    }
+  }),
 );

@@ -27,7 +27,7 @@ import { AGY_CLAUDE_FAMILY, GROK_SUB_POOL, OPENCODE_GO_POOL, PROVIDERS, quotaMat
 import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
 import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
-import { effectiveAgentRole } from "../identity.mjs";
+import { effectiveAgentRole, isLiveAgent, isRetiredRole, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner } from "../identity.mjs";
 import { tokenFlagClearOps } from "../token-flag.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
@@ -86,6 +86,13 @@ const bounded =(p, ms = ROSTER_FETCH_MS) => {
 
 export const isAutoArchivedWorker = (agent) =>
   Boolean(agent?.archivedAt && agent.labels?.role === "worker" && agent.labels?.["vs.auto-archived"] === "1");
+
+/** Workers, retired roles (e.g. former-lead), and auto-archived leads/Buddies carry vs.auto-archived=1 and revive on send. */
+export const isAutoArchivedAgent = (agent) => {
+  if (!agent?.archivedAt || agent.labels?.["vs.auto-archived"] !== "1") return false;
+  const role = String(agent.labels?.role ?? "").trim().toLowerCase();
+  return role === "worker" || role === "lead" || role === "brainstorm" || role === "buddy" || isRetiredRole(role);
+};
 
 // The runner returns this specific 409 before mutating the agent log. Retrying other failures could duplicate a spawn.
 // idea-3525 (Bug176 M1): a busy 409 still standing when the budget runs out is tagged code WORKTREE_CLEANUP_BUSY, so no
@@ -1710,23 +1717,96 @@ export class RunnerBackend {
     }
     // idea-3484b: a wake while the worktree sweep holds the run lock gets 409 WORKTREE_CLEANUP_BUSY before any write: retried.
     const post = () => retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, body, as));
-    // A worker closed by the done-report path (role=worker + vs.auto-archived) is archived but resumable: a follow-up brings it back
-    // first, because the runner refuses to resume an archived agent. Retired leads / Buddies and manually archived agents are never revived.
-    // The unarchive is the gated step (an agent caller needs unarchive rights on the worker: its lead, its parent, the Overlord);
-    // clearing the auto-archived marker afterwards is this backend's own bookkeeping (vs.auto-archived is admin-only meta).
+    // An agent closed by the server auto-archive path (vs.auto-archived=1 on role=worker, a retired role like former-lead,
+    // or an aged lead/Buddy) is archived but resumable: a follow-up brings it back first, because the runner refuses to resume
+    // an archived agent. Overlords and manually archived (unmarked) agents are never revived.
+    // H3: try post() FIRST so the runner's `scoped('input')` check gates the send before any server-level unarchive runs.
+    // Only when the send itself was already allowed (it reached runner.send and threw `not running`) and the target carries
+    // the admin-only vs.auto-archived=1 marker does this backend perform that one unarchive as the server.
+    const withReviveLock = async (key, fn) => {
+      const locks = (this._reviveLocks ??= new Map());
+      const prev = locks.get(key) ?? Promise.resolve();
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      const chain = prev.then(() => gate);
+      locks.set(key, chain);
+      await prev;
+      try {
+        return await fn();
+      } finally {
+        release();
+        if (locks.get(key) === chain) locks.delete(key);
+      }
+    };
+    const reviveLeadGuard = async (target) => {
+      const teams = loadTeamsRegistry();
+      const laneOf = (agent) => {
+        const idn = resolveAgentIdentity(agent?.labels ?? {}, { cwd: agent?.cwd, teams });
+        const team = String((idn.isOrphan ? "" : idn.teamId) || agent?.labels?.team || "").trim().toLowerCase();
+        const lane = String(idn.laneId || agent?.labels?.lane || agent?.labels?.lead || "").trim().toLowerCase();
+        return { team, lane };
+      };
+      const mine = laneOf(target);
+      const lockKey = `${mine.team}\0${mine.lane}\0lead`;
+      return await withReviveLock(lockKey, async () => {
+        const fresh = (await this.fetchAgent(id)).agent;
+        if (!isAutoArchivedAgent(fresh)) return false;
+        const all = await this.listAgents({ filter: { includeArchived: true } });
+        const isSameLaneLead = (x) => {
+          if (!x || String(x.labels?.role ?? "").trim().toLowerCase() !== "lead") return false;
+          if (/^\s*\(old\)/i.test(String(x.title ?? ""))) return false;
+          const k = laneOf(x);
+          return k.team === mine.team && k.lane === mine.lane;
+        };
+        const liveSame = all.filter((x) => x.id !== id && isLiveAgent(x) && isSameLaneLead(x));
+        const liveWinner = resolveLeadWinner(liveSame).winner;
+        if (liveWinner) {
+          const err = new Error(`cannot revive ${id}: ${liveWinner.id} is already the live lead for ${mine.team}/${mine.lane}`);
+          err.code = "LEAD_ALREADY_LIVE";
+          err.winnerId = liveWinner.id;
+          throw err;
+        }
+        const archivedLeads = all
+          .filter((x) => isAutoArchivedAgent(x) && isSameLaneLead(x))
+          .map((x) => ({ ...x, archivedAt: null, archived: false, status: "idle", lost: false }));
+        const autoWinner = resolveLeadWinner(archivedLeads).winner;
+        if (autoWinner && autoWinner.id !== id) {
+          const err = new Error(`cannot revive ${id}: ${autoWinner.id} is the winning lead for ${mine.team}/${mine.lane}`);
+          err.code = "LEAD_REVIVE_LOSER";
+          err.winnerId = autoWinner.id;
+          throw err;
+        }
+        await this.unarchiveAgent(id, { caller: null });
+        await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
+        return true;
+      });
+    };
     const revive = async () => {
       const a = (await this.fetchAgent(id)).agent;
-      if (!isAutoArchivedWorker(a)) return false;
-      await this.unarchiveAgent(id, as);
+      if (!isAutoArchivedAgent(a)) return false;
+      if (String(a.labels?.role ?? "").trim().toLowerCase() === "lead") {
+        return await reviveLeadGuard(a);
+      }
+      await this.unarchiveAgent(id, { caller: null });
       await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
       return true;
     };
-    if (this.live.archived.has(id)) await revive();
     // The runner's answer ({ ok, queued, ahead? }) goes back: the compact step (K2a) must know whether its /compact is waiting in the queue.
     try {
       return await post();
     } catch (err) {
-      if (!/not running/.test(String(err?.message ?? err)) || !(await revive())) throw err;
+      if (!/not running/.test(String(err?.message ?? err))) throw err;
+      let revived;
+      try {
+        revived = await revive();
+      } catch (revErr) {
+        if (revErr?.code === "LEAD_ALREADY_LIVE" && revErr.winnerId && !opts.senderId && !opts.caller && !opts.skipRedirect) {
+          const delivered = await this.sendAgentPrompt(revErr.winnerId, text, { ...opts, skipRedirect: true });
+          return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo: revErr.winnerId };
+        }
+        throw revErr;
+      }
+      if (!revived) throw err;
       return await post();
     }
   }

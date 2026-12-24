@@ -129,28 +129,144 @@ test('create and revive retry the worktree lock, then a follow-up reaches the au
   }
 });
 
-test('send revives only an auto-archived worker: a retired lead stays archived and the send fails', async () => {
+test('send revives auto-archived workers, former-leads, leads and brainstorms: unmarked archives and overlords stay archived and fail', async () => {
   const runner = new Runner({ dir: tmp(), adapters: { claude: parkableAdapter() } });
   const server = createServer(runner, { token: 't' });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const home = tmp();
   writeDiscovery(home, { port: server.address().port, token: 't' });
   const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }), buildPrefix: async () => '' });
-  const mk = (role) => backend.createAgent({ config: { provider: 'claude', model: 'm', cwd: process.cwd(), title: role }, initialPrompt: 'x', labels: { team: 'vibesquad', lane: 'bug', role }, env: {} });
+  const mk = (role, lane = 'bug') => backend.createAgent({ config: { provider: 'claude', model: 'm', cwd: process.cwd(), title: role }, initialPrompt: 'x', labels: { team: 'vibesquad', lane, role }, env: {} });
   try {
-    const lead = await mk('lead');
-    const worker = await mk('worker');
-    for (const a of [lead, worker]) { await backend.waitForFinish(a.id, 2000); await new Promise((r) => setTimeout(r, 20)); runner.park(a.id); }
-    // Unmarked archives (a retired lead, a manual archive) are never revived, even for a worker.
-    await backend.archiveAgent(lead.id);
-    await assert.rejects(() => backend.sendAgentPrompt(lead.id, 'hi'), /not running/);
-    await backend.archiveAgent(worker.id);
-    await assert.rejects(() => backend.sendAgentPrompt(worker.id, 'hi'), /not running/, 'unmarked worker archive is not revived');
-    assert.equal((await backend.fetchAgent(lead.id)).agent.archivedAt !== null, true);
+    const overlord = await mk('overlord', 'vibesquad');
+    const lead = await mk('lead', 'feat-a');
+    const buddy = await mk('brainstorm', 'feat-a');
+    const formerLead = await mk('former-lead', 'bug');
+    const worker = await mk('worker', 'bug');
+    for (const a of [overlord, lead, buddy, formerLead, worker]) { await backend.waitForFinish(a.id, 2000); await new Promise((r) => setTimeout(r, 20)); runner.park(a.id); }
+    // Unmarked archives (manual archive of any role) are never revived.
+    for (const a of [overlord, lead, buddy, formerLead, worker]) {
+      await backend.archiveAgent(a.id);
+      await assert.rejects(() => backend.sendAgentPrompt(a.id, 'hi'), /not running/, `unmarked ${a.labels.role} archive is not revived`);
+    }
+    // Marked overlord is still never revived.
+    await backend.updateAgent(overlord.id, { labels: { 'vs.auto-archived': '1' } });
+    await assert.rejects(() => backend.sendAgentPrompt(overlord.id, 'hi'), /not running/, 'overlord is never revived even if marked');
+    // Marked worker, former-lead, lead and brainstorm all revive on a later message.
     await backend.updateAgent(worker.id, { labels: { 'vs.auto-archived': '1' } });
     await backend.sendAgentPrompt(worker.id, 'hi');
     assert.equal((await backend.getAgentTimeline(worker.id)).at(-1).item.text, 'echo:hi');
+    await backend.updateAgent(formerLead.id, { labels: { 'vs.auto-archived': '1' } });
+    await backend.sendAgentPrompt(formerLead.id, 'handoff-q');
+    assert.equal((await backend.getAgentTimeline(formerLead.id)).at(-1).item.text, 'echo:handoff-q');
+    assert.equal((await backend.fetchAgent(formerLead.id)).agent.archivedAt, null);
+    await backend.updateAgent(lead.id, { labels: { 'vs.auto-archived': '1' } });
+    await backend.sendAgentPrompt(lead.id, 'lead-wake');
+    assert.equal((await backend.getAgentTimeline(lead.id)).at(-1).item.text, 'echo:lead-wake');
+    assert.equal((await backend.fetchAgent(lead.id)).agent.archivedAt, null);
+    await backend.updateAgent(buddy.id, { labels: { 'vs.auto-archived': '1' } });
+    await backend.sendAgentPrompt(buddy.id, 'buddy-wake');
+    assert.equal((await backend.getAgentTimeline(buddy.id)).at(-1).item.text, 'echo:buddy-wake');
+    assert.equal((await backend.fetchAgent(buddy.id)).agent.archivedAt, null);
   } finally {
+    runner.shutdown();
+    server.close(); server.closeAllConnections?.();
+  }
+});
+
+test('H3: agent-sent revive unarchives auto-archived retired/lead/buddy as server only when send is allowed; direct unarchive stays 403', async () => {
+  const runner = new Runner({ dir: tmp(), adapters: { claude: parkableAdapter() } });
+  const server = createServer(runner, { token: 't' });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const home = tmp();
+  writeDiscovery(home, { port: server.address().port, token: 't' });
+  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }), buildPrefix: async () => '' });
+  const mk = (team, lane, role) => backend.createAgent({ config: { provider: 'claude', model: 'm', cwd: process.cwd(), title: `${team}-${lane}-${role}` }, initialPrompt: 'x', labels: { team, lane, role }, env: {} });
+  try {
+    const sender = await mk('vibesquad', 'feat', 'worker');
+    const foreign = await mk('other', 'other', 'lead');
+    const formerLead = await mk('vibesquad', 'feat', 'former-lead');
+    const lead = await mk('vibesquad', 'feat2', 'lead');
+    const buddy = await mk('vibesquad', 'feat2', 'brainstorm');
+    for (const a of [sender, foreign, formerLead, lead, buddy]) { await backend.waitForFinish(a.id, 2000); await new Promise((r) => setTimeout(r, 20)); runner.park(a.id); }
+    for (const a of [formerLead, lead, buddy]) {
+      await backend.updateAgent(a.id, { labels: { 'vs.auto-archived': '1' } });
+      await backend.archiveAgent(a.id);
+    }
+    const senderCaller = { id: sender.id, token: runner.tokensById.get(sender.id) };
+    const foreignCaller = { id: foreign.id, token: runner.tokensById.get(foreign.id) };
+
+    // Direct unarchive by the agent caller stays 403 (permissions not widened).
+    for (const a of [formerLead, lead, buddy]) {
+      await assert.rejects(() => backend.unarchiveAgent(a.id, { caller: senderCaller }), (e) => e.status === 403, `direct unarchive of ${a.labels.role} stays 403`);
+    }
+    // Foreign-Squad send gets 403 and MUST NOT unarchive the target.
+    await assert.rejects(() => backend.sendAgentPrompt(formerLead.id, 'intrude', { caller: foreignCaller }), (e) => e.status === 403);
+    assert.ok((await backend.fetchAgent(formerLead.id)).agent.archivedAt, 'foreign 403 must leave former-lead archived');
+    await assert.rejects(() => backend.sendAgentPrompt(lead.id, 'intrude', { caller: foreignCaller }), (e) => e.status === 403);
+    assert.ok((await backend.fetchAgent(lead.id)).agent.archivedAt, 'foreign 403 must leave lead archived');
+
+    // Allowed same-Squad agent send revives auto-archived former-lead, lead, and brainstorm via server-side unarchive.
+    await backend.sendAgentPrompt(formerLead.id, 'from-worker', { caller: senderCaller });
+    assert.equal((await backend.fetchAgent(formerLead.id)).agent.archivedAt, null);
+    assert.equal((await backend.getAgentTimeline(formerLead.id)).at(-1).item.text, 'echo:from-worker');
+    assert.equal(runner.status(formerLead.id).meta.labels['vs.auto-archived'], '');
+    await backend.sendAgentPrompt(lead.id, 'wake-lead', { caller: senderCaller });
+    assert.equal((await backend.fetchAgent(lead.id)).agent.archivedAt, null);
+    await backend.sendAgentPrompt(buddy.id, 'wake-buddy', { caller: senderCaller });
+    assert.equal((await backend.fetchAgent(buddy.id)).agent.archivedAt, null);
+  } finally {
+    runner.shutdown();
+    server.close(); server.closeAllConnections?.();
+  }
+});
+
+test('C: reviving auto-archived leads in one lane reuses resolveLeadWinner and never creates two live leads', async () => {
+  const runner = new Runner({ dir: tmp(), adapters: { claude: parkableAdapter() } });
+  const server = createServer(runner, { token: 't' });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const home = tmp();
+  writeDiscovery(home, { port: server.address().port, token: 't' });
+  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }), buildPrefix: async () => '' });
+  const mk = (title, ord) => backend.createAgent({ config: { provider: 'claude', model: 'm', cwd: process.cwd(), title }, initialPrompt: 'x', labels: { team: 'vibesquad', lane: 'dup', role: 'lead', ord }, env: {} });
+  try {
+    const oldLead = await mk('Feat1 · old', '1');
+    const winLead = await mk('★ Feat2 · new', '2');
+    for (const a of [oldLead, winLead]) {
+      await backend.waitForFinish(a.id, 2000);
+      await new Promise((r) => setTimeout(r, 20));
+      runner.park(a.id);
+      await backend.updateAgent(a.id, { labels: { 'vs.auto-archived': '1' } });
+      await backend.archiveAgent(a.id);
+    }
+    // Sending concurrently to both auto-archived leads only revives the winner.
+    const results = await Promise.allSettled([
+      backend.sendAgentPrompt(oldLead.id, 'hi-old'),
+      backend.sendAgentPrompt(winLead.id, 'hi-win'),
+    ]);
+    assert.equal(results[1].status, 'fulfilled');
+    if (results[0].status === 'rejected') {
+      assert.match(String(results[0].reason?.message), /LEAD_ALREADY_LIVE|winning lead|already the live lead/);
+    } else {
+      assert.equal(results[0].value?.redirectedTo, winLead.id, 'L4: if winner revived first, owner send redirects to live winner');
+    }
+    assert.ok((await backend.fetchAgent(oldLead.id)).agent.archivedAt, 'losing lead stays archived');
+    assert.equal((await backend.fetchAgent(winLead.id)).agent.archivedAt, null, 'winning lead revived');
+    // L4: owner send (no senderId) to an auto-archived old lead while a newer live lead exists delivers once to the live lead.
+    const redirected = await backend.sendAgentPrompt(oldLead.id, 'owner-followup', { owner: true });
+    assert.equal(redirected?.redirectedTo, winLead.id, 'returns redirectedTo live lead');
+    assert.ok((await backend.fetchAgent(oldLead.id)).agent.archivedAt, 'old lead stays archived');
+    const winOutputs = (await backend.getAgentTimeline(winLead.id))
+      .filter((e) => e.item?.type === 'assistant_message' && e.item?.text === 'echo:owner-followup');
+    assert.equal(winOutputs.length, 1, 'owner message delivered exactly once to the live lead');
+    const oldOutputs = (await backend.getAgentTimeline(oldLead.id))
+      .filter((e) => e.item?.type === 'assistant_message' && e.item?.text === 'echo:owner-followup');
+    assert.equal(oldOutputs.length, 0, 'old lead never received the redirected message');
+    // Non-redirecting send (skipRedirect: true) still refuses with LEAD_ALREADY_LIVE.
+    await assert.rejects(() => backend.sendAgentPrompt(oldLead.id, 'again', { skipRedirect: true }), (e) => e.code === 'LEAD_ALREADY_LIVE');
+    assert.ok((await backend.fetchAgent(oldLead.id)).agent.archivedAt);
+  } finally {
+    runner.shutdown();
     server.close(); server.closeAllConnections?.();
   }
 });
