@@ -48,6 +48,15 @@ import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
 import { resolveTeam as resolveRegistryTeam } from "../server/registry-resolve.mjs";
 import {
+  addTimelinePromisePiece,
+  importTimelinePromise,
+  isValidTeamId,
+  listTimelinePromises,
+  parsePromiseRef,
+  setTimelinePromisePiece,
+  timelinePromisesHome,
+} from "../server/timeline-promises.mjs";
+import {
   UNASSIGNED_TEAM_ID,
   effectiveAgentRole as resolveEffectiveAgentRole,
   findBugLane,
@@ -409,6 +418,7 @@ export function parseArgs(argv) {
   ]);
   const booleans = new Set([
     "part",
+    "done",
     "clearBrief",
     "protected", "allowDomainMismatch", "dualExperiential", "dualHighReversal",
     "sinceMe",
@@ -452,6 +462,7 @@ export function parseArgs(argv) {
     "catchUp",
     "open",
     "closed",
+    "replace",
   ]);
 
   for (let i = 0; i < argv.length; i++) {
@@ -787,6 +798,11 @@ Usage:
   vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
     --feature: the feature this unit is a piece of. Units with the same title share one Timeline row. --feature "" clears it.
     vs task @<lane> list|add|set ... is short for --lane <lane>.
+  vs promise list [--team <team>] [--json]
+  vs promise import <file.json> [--replace] [--team <team>] [--json]
+  vs promise piece <promiseId>/<partId>/<pieceId> --done|--open [--team <team>] [--json]
+  vs promise piece-add <promiseId>/<partId> "<text>" [--team <team>] [--json]
+    Lead/Overlord/owner only. Stores Timeline promises separately from proposal promises (vs proposal promise).
   vs pref list [--team <team>] [--scope effective|studio|project] [--json]
   vs pref show <key> [--team <team>] [--json]
   vs pref set <key> --category <cat> --value <val> [--mode auto|ask-first|require-owner] [--scope project|studio] [--team <team>] [--json]
@@ -3427,6 +3443,159 @@ function commandTask(flags) {
   throw new Error(`unknown task subcommand "${sub}". Use: vs task list | add | set`);
 }
 
+const PROMISE_USAGE = [
+  "usage: vs promise list [--team <team>] [--json]",
+  "       vs promise import <file.json> [--replace] [--team <team>] [--json]",
+  "       vs promise piece <promiseId>/<partId>/<pieceId> --done|--open [--team <team>] [--json]",
+  '       vs promise piece-add <promiseId>/<partId> "<text>" [--team <team>] [--json]',
+].join("\n");
+
+/**
+ * Caller check for `vs promise`: lead, Overlord (hub lead) of the target Squad, or owner shell (owner proof, no agent env).
+ * Uses the same verified-token pattern as assertPinAdminCaller / assertRestartCaller (never trusts VS_ROLE/VS_LANE/VS_TEAM).
+ */
+export async function assertPromiseCaller(sub, teamId, teams = TEAM_DEFS, env = process.env, { identity = null, hasOwnerProof = ownerProofFromEnv, verify = (c) => verifyAgentForRestart(c, env) } = {}) {
+  const id = String(env.VS_AGENT_ID ?? "").trim() || String(env.PASEO_AGENT_ID ?? "").trim();
+  const hasToken = Boolean(String(env.VS_AGENT_TOKEN ?? "").trim());
+  if (!id || !isRunnerId(id)) {
+    if (id || hasToken) {
+      throw new Error(`vs promise ${sub}: 403: unverified agent shell (${id || "token set"}); refusing.`);
+    }
+    if (!hasOwnerProof(env)) {
+      throw new Error(`vs promise ${sub}: no owner proof (no agent id and no readable local token under the VibeSquad home); only the owner's shell, a Squad lead or the Overlord may run vs promise.`);
+    }
+    return { owner: true, id: "owner", team: teamId || "" };
+  }
+  let who = identity;
+  if (!who) {
+    const token = String(env.VS_AGENT_TOKEN ?? "").trim();
+    if (!token) throw new Error(`vs promise ${sub}: 403: ${id} has no VS_AGENT_TOKEN, so it cannot be verified; refusing.`);
+    let rec;
+    try {
+      rec = await verify({ id, token });
+    } catch (e) {
+      if (e?.status === 403) throw new Error(`vs promise ${sub}: 403: ${id}'s token does not match the runner's (or the agent is gone/retired); refusing.`);
+      throw new Error(`vs promise ${sub}: could not verify ${id} with the runner: ${e?.message ?? e}`);
+    }
+    rec = rec?.agent ?? rec;
+    if (!rec || String(rec.id ?? "") !== id) throw new Error(`vs promise ${sub}: 403: the runner does not know ${id}; refusing.`);
+    who = { role: String(rec.role ?? "").trim().toLowerCase(), team: { id: rec.team ?? "" }, lane: rec.lane ?? "" };
+  }
+  const role = String(who.role ?? "").trim().toLowerCase();
+  const callerTeam = String(who.team?.id ?? "").trim();
+  if (role !== "lead") {
+    throw new Error(`vs promise ${sub}: ${id} is a ${role || "worker"}; only a lead, the Overlord or the owner may run vs promise.`);
+  }
+  const wantTeam = String(teamId ?? "").trim();
+  if (wantTeam) {
+    const wantHit = resolveRegistryTeam(teams, wantTeam);
+    const callerHit = resolveRegistryTeam(teams, callerTeam);
+    const wantCanon = wantHit.kind === "found" ? wantHit.team.id : wantTeam;
+    const callerCanon = callerHit.kind === "found" ? callerHit.team.id : callerTeam;
+    if (!callerCanon || callerCanon.toLowerCase() !== wantCanon.toLowerCase()) {
+      throw new Error(`vs promise ${sub}: ${id} is a lead of Squad "${callerTeam || "?"}", not "${wantTeam}"; refusing cross-Squad promise access.`);
+    }
+  }
+  return { owner: false, id, role, team: callerTeam, lane: who.lane ?? "" };
+}
+
+function formatPromiseList(promises) {
+  if (!promises.length) return "(no promises)\n";
+  const lines = [];
+  for (const p of promises) {
+    const readyCount = p.parts.filter((part) => part.ready).length;
+    lines.push(`${p.id} — ${p.title} (${readyCount} of ${p.parts.length} parts ready)`);
+    for (const part of p.parts) {
+      const doneCount = part.pieces.filter((pc) => pc.done).length;
+      const badge = part.ready ? "[ready]" : `[open ${doneCount}/${part.pieces.length}]`;
+      lines.push(`  - ${part.id} ${badge} ${part.title}`);
+      for (const pc of part.pieces) {
+        lines.push(`      ${pc.done ? "[x]" : "[ ]"} ${pc.id}: ${pc.text}`);
+      }
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+export async function commandPromise(flags, { env = process.env, teams = TEAM_DEFS, homeDir, out = (s) => process.stdout.write(s), ...gateOpts } = {}) {
+  const sub = String(flags._[0] ?? "list").toLowerCase();
+  if (!["list", "ls", "import", "piece", "piece-add"].includes(sub)) {
+    throw new Error(`unknown promise subcommand "${sub}".\n${PROMISE_USAGE}`);
+  }
+  if (flags.team !== undefined && !String(flags.team).trim()) {
+    throw new Error(`vs promise ${sub}: --team needs a value`);
+  }
+  const explicitTeam = flags.team !== undefined ? String(flags.team).trim() : "";
+  const caller = await assertPromiseCaller(sub, explicitTeam, teams, env, gateOpts);
+  let rawTeam = explicitTeam || (caller.owner ? resolveIdentity(flags).team.id : caller.team);
+  const teamHit = resolveRegistryTeam(teams, rawTeam);
+  const teamId = teamHit.kind === "found" ? teamHit.team.id : String(rawTeam ?? "").trim();
+  if (!teamId || !isValidTeamId(teamId)) {
+    throw new Error(`vs promise ${sub}: valid --team <id> is required (got "${rawTeam}")`);
+  }
+  const storeOpts = { homeDir: homeDir ?? timelinePromisesHome({ env }) };
+
+  if (sub === "list" || sub === "ls") {
+    const promises = listTimelinePromises(teamId, storeOpts);
+    if (flags.json) {
+      out(JSON.stringify({ promises }, null, 2) + "\n");
+      return 0;
+    }
+    out(formatPromiseList(promises));
+    return 0;
+  }
+
+  if (sub === "import") {
+    const fileArg = String(flags._[1] ?? "").trim();
+    if (!fileArg || flags._.length > 2) throw new Error(`usage: vs promise import <file.json> [--replace] [--team <team>] [--json]`);
+    const fullPath = path.resolve(fileArg);
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(fullPath, "utf8").replace(/^\uFEFF/, ""));
+    } catch (e) {
+      throw new Error(`failed to read promise JSON "${fileArg}": ${e?.message ?? e}`);
+    }
+    const res = importTimelinePromise(teamId, parsed, { ...storeOpts, replace: Boolean(flags.replace) });
+    if (flags.json) {
+      out(JSON.stringify(res, null, 2) + "\n");
+      return 0;
+    }
+    const verb = res.merged ? "merged" : res.replaced ? "replaced" : "imported";
+    const kept = res.merged || res.replaced ? `, ${res.keptPieces} pieces kept` : "";
+    out(`${verb} ${res.promise.id} (${res.promise.parts.length} parts${kept}) in ${res.file}\n`);
+    return 0;
+  }
+
+  if (sub === "piece") {
+    const ref = String(flags._[1] ?? "").trim();
+    if (!ref || flags._.length > 2) throw new Error(`usage: vs promise piece <promiseId>/<partId>/<pieceId> --done|--open [--team <team>] [--json]`);
+    const wantDone = Boolean(flags.done);
+    const wantOpen = Boolean(flags.open);
+    if (wantDone === wantOpen) throw new Error("vs promise piece requires exactly one of --done or --open");
+    const [promiseId, partId, pieceId] = parsePromiseRef(ref, 3);
+    const res = setTimelinePromisePiece(teamId, promiseId, partId, pieceId, wantDone, storeOpts);
+    if (flags.json) {
+      out(JSON.stringify(res, null, 2) + "\n");
+      return 0;
+    }
+    out(`${promiseId}/${partId}/${pieceId} -> ${wantDone ? "done" : "open"}\n`);
+    return 0;
+  }
+
+  // piece-add
+  const ref = String(flags._[1] ?? "").trim();
+  const text = flags._.slice(2).join(" ").trim();
+  if (!ref || !text) throw new Error('usage: vs promise piece-add <promiseId>/<partId> "<text>" [--team <team>] [--json]');
+  const [promiseId, partId] = parsePromiseRef(ref, 2);
+  const res = addTimelinePromisePiece(teamId, promiseId, partId, text, storeOpts);
+  if (flags.json) {
+    out(JSON.stringify(res, null, 2) + "\n");
+    return 0;
+  }
+  out(`added ${promiseId}/${partId}/${res.piece.id}: ${res.piece.text}\n`);
+  return 0;
+}
+
 async function commandPref(flags) {
   const [sub, key, ...extra] = flags._;
   const fields = { list: ["scope"], show: [], set: ["category", "value", "mode", "scope"], promote: ["force"] };
@@ -5299,6 +5468,7 @@ export const KNOWN_VERBS = [
   "pin",
   "spec",
   "task",
+  "promise",
   "pref",
   "proposal",
   "cap",
@@ -5716,6 +5886,7 @@ export function main(argv) {
     }
     if (command === "spec") return commandSpec(flags);
     if (command === "task") return commandTask(flags);
+    if (command === "promise") return commandPromise(flags);
     if (command === "pref") return commandPref(flags);
     if (command === "proposal") return commandProposal(flags);
     if (command === "provider") return commandProvider(flags);
