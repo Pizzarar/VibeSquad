@@ -81,7 +81,7 @@ export type FeatureTimeline = {
   /** titleKey names of features that landed a part today but are not finished: another of their units has not landed. Never a finished row. */
   partlyLanded?: string[];
 };
-export type LandedRow = { row: FeatureRow; landedAt: number; shas: string[]; units: string[] };
+export type LandedRow = { row: FeatureRow; landedAt: number; shas: string[]; units: string[]; /** A unit landed through a join branch and has no SHA of its own, so `shas` is not the whole row. */ shasPartial?: boolean };
 export type FeatureTimelineInput = {
   status: SchedulerStatus | null;
   projectId: string;
@@ -1077,7 +1077,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     const landedAt = Math.max(...landings.map(l => l.at));
     if (!loose.every(t => t < landedAt)) return null;
     return {
-      row: r, landedAt, shas: landings.map(l => l.sha).filter(Boolean),
+      row: r, landedAt, shas: landings.map(l => l.sha).filter(Boolean), ...(landings.some(l => !l.sha) ? { shasPartial: true } : {}),
       units: [...rowUnits, ...rowWorkIds],
     };
   };

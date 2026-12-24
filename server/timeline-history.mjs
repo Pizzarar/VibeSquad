@@ -1,5 +1,5 @@
 // Read-only timeline history feed: derives per-unit start, last-event, and merge-landing timestamps
-// from agent JSONL logs and the merges of the last 14 days. Never writes, never blocks status polls,
+// from agent JSONL logs, the merges of the last 14 days and the branches master already contains. Never writes, never blocks status polls,
 // and never exposes prompts, message text, paths, or unrelated labels.
 import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
@@ -7,6 +7,7 @@ import { lstat, open, readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { resolveProjectPath } from "./brief-path.mjs";
+import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { resolveTeam } from "./registry-resolve.mjs";
 import { isWriterRole } from "./role-route.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
@@ -57,7 +58,7 @@ function readWorkKind(raw) {
 }
 
 function defaultCache() {
-  return { filesByDir: new Map(), dirs: new Map(), projects: new Map() };
+  return { filesByDir: new Map(), dirs: new Map(), projects: new Map(), landings: new Map() };
 }
 
 let sharedCache = defaultCache();
@@ -275,24 +276,24 @@ function isMissingRefError(err) {
 async function loadMergesByUnit(repoDir, gitLogFn, sinceMs, allowEmptyOnMissingRefs = false) {
   const run = gitLogFn ?? defaultGitLogMerges;
   let stdout = "";
-  let loaded = false;
+  let loadedRef = null;
   let allMissingRef = true;
   for (const ref of ["origin/master", "master"]) {
     try {
       stdout = await run(repoDir, ref, sinceMs);
-      loaded = true;
+      loadedRef = ref;
       break;
     } catch (err) {
       if (!isMissingRefError(err)) allMissingRef = false;
       // Try fallback ref.
     }
   }
-  if (!loaded) {
-    if (allowEmptyOnMissingRefs && allMissingRef) return { byUnit: new Map(), mergesLoaded: false };
+  if (!loadedRef) {
+    if (allowEmptyOnMissingRefs && allMissingRef) return { byUnit: new Map(), mergesLoaded: false, ref: null };
     return null;
   }
   const byUnit = new Map();
-  if (typeof stdout !== "string" || !stdout) return { byUnit, mergesLoaded: true };
+  if (typeof stdout !== "string" || !stdout) return { byUnit, mergesLoaded: true, ref: loadedRef };
   for (const rawLine of stdout.split("\n")) {
     if (!rawLine) continue;
     const parts = rawLine.split("\0");
@@ -308,7 +309,112 @@ async function loadMergesByUnit(repoDir, gitLogFn, sinceMs, allowEmptyOnMissingR
     if (!list) { list = []; byUnit.set(unit, list); }
     list.push({ sha, ts });
   }
-  return { byUnit, mergesLoaded: true };
+  return { byUnit, mergesLoaded: true, ref: loadedRef };
+}
+
+async function defaultGit(repoDir, args) {
+  const { stdout } = await execFileAsync("git", args, { cwd: repoDir, timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER, windowsHide: true });
+  return stdout;
+}
+
+/** Commit sha -> { ts, sha } of the first-parent master commit that brought it in, for the commits `git log --since` lists. */
+export function parseArrivals(stdout) {
+  const commits = new Map();
+  for (const line of stdout.split("\n")) {
+    const [sha, ct, parents = ""] = line.split("\0");
+    if (SHA_RE.test(sha) && Number(ct) > 0) commits.set(sha, { ts: Number(ct) * 1000, parents: parents.split(" ").filter(Boolean) });
+  }
+  const chain = [];
+  for (let sha = commits.keys().next().value; commits.has(sha); sha = commits.get(sha).parents[0]) chain.push(sha);
+  const arrivals = new Map();
+  for (const sha of chain.reverse()) {
+    const by = { ts: commits.get(sha).ts, sha };
+    const todo = [sha];
+    while (todo.length) {
+      const c = todo.pop();
+      if (arrivals.has(c) || !commits.has(c)) continue;
+      arrivals.set(c, by);
+      todo.push(...commits.get(c).parents);
+    }
+  }
+  return arrivals;
+}
+
+/** Commits made on each branch itself, from its reflog. Where a branch was cut or fast-forwarded to is not its own work. */
+async function readOwnCommits(git, repoDir, units) {
+  const own = new Map(units.map(u => [u, []]));
+  const stdout = await git(repoDir, ["log", "-g", "--ignore-missing", "--format=%gD%x00%H%x00%ct%x00%gs", ...units.map(u => `refs/heads/${u}`), "--"]);
+  for (const line of stdout.split("\n")) {
+    const [selector, sha, ct, ...rest] = line.split("\0");
+    const list = own.get(selector.replace(/^refs\/heads\//, "").replace(/@\{[^}]*\}$/, ""));
+    if (!list || !SHA_RE.test(sha ?? "")) continue;
+    const msg = rest.join("\0");
+    const onto = /^rebase.*\(finish\): .* onto ([0-9a-f]+)$/.exec(msg);
+    if (onto ? !sha.startsWith(onto[1]) : reflogHasOwnCommit(`\t${msg}`)) list.push({ sha, ts: Number(ct) * 1000 });
+  }
+  return own;
+}
+
+/**
+ * Units whose branch is wholly in master, with the time master received their own commits. This finds work merged through a join
+ * branch, which leaves no "Merge <unit>" of its own on master. A branch without commits of its own, or with one master lacks, has no
+ * landing here. Quiet scans cost one ref listing: the walk of master reruns when master moves, a reflog read when a branch moves.
+ */
+async function loadBranchLandings({ repoDir, projectKey }, ref, units, sinceMs, windowMs, cache, git = defaultGit) {
+  cache.landings ??= new Map();
+  const key = `${projectKey}\0${repoDir}`;
+  let entry = cache.landings.get(key);
+  if (!entry) {
+    entry = { masterSha: null, arrivals: new Map(), own: new Map(), landed: new Map() };
+    cache.landings.set(key, entry);
+  }
+  try {
+    const masterRef = ref === "master" ? "refs/heads/master" : `refs/remotes/${ref}`;
+    const refs = new Map((await git(repoDir, ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads", masterRef]))
+      .split("\n").filter(Boolean).map(l => l.split("\0")));
+    const masterSha = refs.get(masterRef);
+    if (!masterSha) return new Map();
+    if (entry.masterSha !== masterSha) {
+      // Twice the window: a unit that landed inside it may have older commits.
+      entry.arrivals = parseArrivals(await git(repoDir, ["log", "--topo-order", `--since=@${Math.floor((sinceMs - windowMs) / 1000)}`, "--format=%H%x00%ct%x00%P", masterSha]));
+      entry.masterSha = masterSha;
+    }
+    const tipOf = u => refs.get(`refs/heads/${u}`);
+    const inMaster = units.filter(u => u !== "master" && entry.arrivals.has(tipOf(u)));
+    const unread = inMaster.filter(u => entry.own.get(u)?.tip !== tipOf(u));
+    if (unread.length) {
+      for (const [u, commits] of await readOwnCommits(git, repoDir, unread)) entry.own.set(u, { tip: tipOf(u), commits });
+    }
+    const landed = new Map();
+    for (const u of inMaster) {
+      const byArrival = new Map();
+      for (const c of entry.own.get(u).commits) {
+        const by = entry.arrivals.get(c.sha);
+        if (by) byArrival.set(by.sha, { ...by, workedAt: Math.max(c.ts, byArrival.get(by.sha)?.workedAt ?? 0) });
+      }
+      if (byArrival.size) landed.set(u, [...byArrival.values()]);
+    }
+    // A branch deleted after we saw it landed is still landed.
+    for (const u of units) if (!tipOf(u) && entry.landed.has(u)) landed.set(u, entry.landed.get(u));
+    for (const u of entry.own.keys()) if (!tipOf(u)) entry.own.delete(u);
+    entry.landed = landed;
+  } catch {
+    // Keep what the last good read found.
+  }
+  return entry.landed;
+}
+
+/** Adds the branch landings to the recorded merges. The sha is the unit's own merge when that covers the work, else null: the merge
+ *  that brought a join in belongs to every unit in it, and the page takes one sha to be one landing. */
+function addBranchLandings(byUnit, branchLandings, sinceMs) {
+  for (const [unit, landings] of branchLandings) {
+    const merges = byUnit.get(unit) ?? [];
+    const extra = landings.filter(l => l.ts >= sinceMs && !merges.some(m => m.sha === l.sha)).map(l => ({
+      ts: l.ts,
+      sha: merges.filter(m => m.ts >= l.workedAt && m.ts <= l.ts).sort((a, b) => b.ts - a.ts)[0]?.sha ?? null,
+    }));
+    if (extra.length) byUnit.set(unit, [...merges, ...extra]);
+  }
 }
 
 function resolveScope(opts) {
@@ -708,6 +814,11 @@ async function scanTimelineHistoryInternal(opts = {}) {
   const records = await getDirRecords(scope.agentsDir, cache, now, maxAgeMs, opts);
   const mergesResult = await mergesPromise;
   if (mergesResult === null) return null;
+  if (mergesResult.ref) {
+    const wanted = [...new Set(records.filter(r => inScope(r, scope)).map(r => r.unit))];
+    const branchLandings = await loadBranchLandings(scope, mergesResult.ref, wanted, now - maxAgeMs, maxAgeMs, cache, opts.gitFn);
+    addBranchLandings(mergesResult.byUnit, branchLandings, now - maxAgeMs);
+  }
   const units = aggregateUnits(records, scope, mergesResult.byUnit);
   const labelOnly = labelOnlyAgents(records, scope, mergesResult.byUnit);
   const generatedAt = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();

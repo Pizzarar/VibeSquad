@@ -1181,8 +1181,8 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     for (const l of landedRows) {
       const lShas = new Set(l.shas);
       const bySha = lShas.size > 0 && c.shas.size > 0;
-      const cCovers = bySha ? l.shas.every(sha => shaSetHas(c.shas, sha)) : l.units.every(u => cUnits.includes(u));
-      const lCovers = c.key === l.row.key || (bySha ? [...c.shas].every(sha => shaSetHas(lShas, sha)) : cUnits.length > 0 && cUnits.every(u => l.units.includes(u)));
+      const cCovers = bySha && !l.shasPartial ? l.shas.every(sha => shaSetHas(c.shas, sha)) : l.units.every(u => cUnits.includes(u));
+      const lCovers = c.key === l.row.key || (bySha && [...c.shas].every(sha => shaSetHas(lShas, sha))) || ((!bySha || l.shasPartial) && cUnits.length > 0 && cUnits.every(u => l.units.includes(u)));
       if (c.key !== l.row.key && cCovers) nameFromLanded.set(c, [...(nameFromLanded.get(c) ?? []), l]);
       else if (lCovers) absorbedBy.set(l, [...(absorbedBy.get(l) ?? []), c]);
     }

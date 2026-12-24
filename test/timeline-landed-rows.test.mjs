@@ -177,3 +177,13 @@ test("a crashed reviewer of a landed promise does not keep it open", () => {
   assert.deepEqual(run([unit()], {}, { updatedAt: iso(LANDED + HOUR_MS) }), open, "it crashed after the merge, before the late stamp");
   assert.deepEqual(run([unit(), unit({ unit: "pilot-b", promiseId: "p-1", landedAt: null, landedSha: null })]), open, "another unit of the promise is open");
 });
+
+// A unit that landed through a join branch has a landing time and no sha of its own.
+test("a feature whose units landed through a join is finished once, and a narrower promise does not replace it", () => {
+  const join = { landedAt: LANDED + 1000, landedSha: null };
+  const agents = [crashed({ labels: FEAT })];
+  const units = [unit({ feature: "Pilot" }), unit({ unit: "pilot-b", feature: "Pilot", ...join })];
+  assert.deepEqual(doneOf(build(agents, units)), ["feat:pilot"]);
+  assert.deepEqual(doneOf(build(agents, units, { promises: [promise()] })), ["feat:pilot"], "the promise covers one unit of two");
+  assert.deepEqual(doneOf(build(agents, [units[0], unit({ unit: "pilot-b", feature: "Pilot", landedAt: null, landedSha: null })])), []);
+});
