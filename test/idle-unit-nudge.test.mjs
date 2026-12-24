@@ -385,3 +385,51 @@ test("units added after a card kick are nudged on the normal gaps; the card is k
   await s.run(60);
   assert.equal(s.sent.filter((x) => /idea-7/.test(x.text)).length, 1);
 });
+
+const noLead = () => setup({ lane: "bug", agents: [ag("B", "brainstorm", "bug"), ag("OV", "lead", "vs", { status: "running" })] });
+const savedTold = (s) => JSON.parse(fs.readFileSync(path.join(s.home, "runner", "idle-nudges.json"), "utf8")).noLeadTold;
+
+test("a lane that got a lead and lost it again is reported again, after a full interval", async () => {
+  const s = noLead();
+  await s.run(20);
+  assert.deepEqual(s.ats(), [10]);
+  s.agents.push(ag("L", "lead", "bug", { status: "running" }));
+  await s.run(20); // to 40
+  assert.deepEqual(savedTold(s), {});
+  const lead = s.agents.pop();
+  await s.run(5); // a short gap: nothing
+  s.agents.push(lead);
+  await s.run(5);
+  assert.deepEqual(s.ats(), [10]);
+  s.agents.pop(); // gone for good at 50
+  await s.run(100);
+  assert.deepEqual(s.ats(), [10, 60]);
+});
+
+test("the no-lead report is forgotten when the units finish, also with nobody left in the lane", async () => {
+  for (const empty of [false, true]) {
+    const s = noLead();
+    await s.run(15);
+    assert.deepEqual(Object.keys(savedTold(s)), ["vs/bug"]);
+    if (empty) s.agents.shift();
+    await s.run(20);
+    assert.deepEqual(Object.keys(savedTold(s)), ["vs/bug"], "still open: kept, so it is not repeated");
+    s.write([unit("pages", "done"), unit("walk", "done")]);
+    await s.run(10);
+    assert.deepEqual(savedTold(s), {});
+    assert.deepEqual(s.ats(), [10]);
+  }
+});
+
+test("a removed lane leaves the saved state; an unreadable registry drops nothing", async () => {
+  const s = noLead();
+  await s.run(15);
+  s.agents.shift();
+  const all = s.cfg.teams;
+  s.cfg.teams = [];
+  await s.run(1);
+  assert.deepEqual(Object.keys(savedTold(s)), ["vs/bug"]);
+  s.cfg.teams = [{ ...all[0], lanes: [all[0].lanes[0], { id: "bug", state: "removed" }] }];
+  await s.run(1);
+  assert.deepEqual(savedTold(s), {});
+});

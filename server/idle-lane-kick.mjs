@@ -3,7 +3,7 @@
 // A second idle episode on the same item within escalateMs goes to the Squad Overlord instead; at most 1 kick + 1 escalation per item. Reuses the watch-sets
 // Recorded TASKS.json units are different (12-24): they are promised work, so an idle lead is nudged again after 10, 20, 40, then every
 // 60 min until each unit is done or blocked, or the lead really works again. A lane with units but no live lead is told to the Overlord once
-// per unit list; its Buddy is never nudged about them. This is the ONLY kick the hub's own lead (the Overlord) gets:
+// per unit list and loss of a lead; its Buddy is never nudged about them. This is the ONLY kick the hub's own lead (the Overlord) gets:
 // never for inbox cards or plan blocks. Two ignored unit nudges: other lanes escalate once, the hub puts a "Work stopped" note on Home.
 // plumbing: listWatches (armed check), findOpenWorkersForLead's worker rule, readLaneLogEntries. All I/O is injected so tests use fake clocks.
 import { open, readFile } from "node:fs/promises";
@@ -460,6 +460,36 @@ export function createIdleLaneKick({
     return units.filter((i) => checkStudioSpawnGate({ team: lane.teamId, lane: lane.laneId, role: "kick", kickItem: i.unit, ...storage }).allowed);
   }
 
+  /** The lane's open work, read again once the cached read is older than workTtlMs. */
+  async function cachedWork(k, teamId, laneId, t0, opts) {
+    let wc = workCache.get(k);
+    if (!wc || t0 - wc.at > workTtlMs) workCache.set(k, (wc = { at: t0, items: await openWork(teamId, laneId, opts) }));
+    return wc;
+  }
+
+  /** Forget a no-lead report once a lead is back, the units are finished or the lane is gone, so the next loss is reported again.
+   * The wait in reportNoLead starts over each time, so a short gap between two leads is never reported. */
+  async function forgetNoLead(byLane, reg, t0) {
+    const hasLead = (k) => byLane.get(k)?.agents.some((x) => x.role === "lead");
+    for (const k of [...noLeadTold.keys()]) {
+      let lane = byLane.get(k);
+      if (hasLead(k)) {
+        noLeadTold.delete(k);
+        continue;
+      }
+      if (!lane) {
+        if (!reg?.length) continue; // registry unreadable: nothing is known to be gone
+        for (const t of reg) for (const l of t.lanes ?? []) {
+          if (keyOf(t.id, l.id) === k && !["done", "removed"].includes(l.state)) lane = { teamId: t.id, laneId: l.id };
+        }
+      }
+      if (lane && (await cachedWork(k, lane.teamId, lane.laneId, t0, {})).items.some((i) => i.unit)) continue;
+      noLeadTold.delete(k);
+      if (noLeadSince.has(k)) noLeadSince.set(k, t0);
+    }
+    for (const k of [...noLeadSince.keys()]) if (hasLead(k) || (!byLane.has(k) && !noLeadTold.has(k))) noLeadSince.delete(k);
+  }
+
   /** Open units in a lane with no live lead: nobody there can own them, so the Overlord hears it, once per unit list. */
   async function reportNoLead({ k, lane, team, reg, agents, items, t0, results }) {
     const listOf = (list) => list.filter((i) => i.unit).map(idOf).sort().join("|");
@@ -623,6 +653,7 @@ export function createIdleLaneKick({
     // Just after a start the roster can still be filling: a restored run is not dropped for a missing lead until it has settled.
     const settled = t0 - startedAt >= idleMs;
     if (settled) for (const k of [...unitRuns.keys()]) if (!byLane.get(k)?.agents.some((x) => x.role === "lead")) endRun(k);
+    await forgetNoLead(byLane, reg, t0);
     const results = [];
     const asleep = asleepTeams() ?? new Set();
     for (const [k, lane] of byLane) {
@@ -637,8 +668,7 @@ export function createIdleLaneKick({
       const team = (reg ?? []).find((t) => sameId(t.id, lane.teamId));
       const laneDef = (team?.lanes ?? []).find((l) => sameId(l.id, lane.laneId));
       const lead = lane.agents.find((x) => x.role === "lead");
-      if (lead) noLeadSince.delete(k);
-      else if (!noLeadSince.has(k)) noLeadSince.set(k, t0);
+      if (!lead && !noLeadSince.has(k)) noLeadSince.set(k, t0);
       const resume = lead && resumeClassic.has(k);
       const hub = team && laneDef && isHubLane(team, laneDef);
       if (hub && !lead) continue; // only the Overlord itself, never a hub Buddy
@@ -721,8 +751,7 @@ export function createIdleLaneKick({
         if (!active.length) resumeClassic.delete(k);
         if (busyWorkers || t0 - idleSince.get(target.id) < idleMs) continue;
       }
-      let wc = workCache.get(k);
-      if (!wc || t0 - wc.at > workTtlMs) workCache.set(k, (wc = { at: t0, items: await openWork(lane.teamId, lane.laneId, { unitsOnly: hub }) }));
+      let wc = await cachedWork(k, lane.teamId, lane.laneId, t0, { unitsOnly: hub });
       if (!lead) await reportNoLead({ k, lane, team, reg, agents, items: wc.items, t0, results });
       else if (await nudgeUnits({ k, lane, target, team, reg, hub, agents, items: wc.items, t0, results })) continue;
       if (hub || ep.acted) continue;
