@@ -46,7 +46,7 @@ Decide, all in the new look only (`useMockLayout`; keep the old look and the pho
 - More > review skips | "Standing waivers", "New waiver", and a form asking for lane, branch and promise reference | src/BoringDecisionDesk.tsx:1773-1890, 1996-2060 | plain words; the form is too technical for this page
 - Proposals | "open · Not authorized · lane ui", "prop-1 r1", "Kind explore", "Curiosity", "Apply · prop-1 r1" | src/ProposalApplyCard.tsx:80-150, terms in src/proposalApplyLogic.ts:316 | plain words under useSkin(); the chat shows the same card, and test/desk-apply-a2-card.test.mjs and the a3/a4 e2e tests pin the old words
 - Proposals, light | the main button is white on teal, 3.00 to 1 | .btn.ok in the proposal card | use the new look's button colours
-- One pick left | button says "Go with the 1 pick" | src/BoringDecisionDesk.tsx:5510 | "Go with this pick"
+- One pick left | button says "Go with the 1 pick" | src/BoringDecisionDesk.tsx:5510 | settled: it stays "Go with the 1 pick", because the button sends that one pick whatever question is open
 - See it > Open | nothing happened in the test, where the picture is a data: address; browsers may block opening those in a tab | src/BoringDecisionDesk.tsx:4940 | check with a real picture address
 - Sweep question > Review sweep | asked the server for a preview, then nothing visible | src/BoringDecisionDesk.tsx:1508 | the test data has no answer for it; check by hand
 

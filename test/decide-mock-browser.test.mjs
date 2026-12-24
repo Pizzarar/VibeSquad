@@ -1197,14 +1197,14 @@ for (const theme of ["dark", "light"]) {
     });
   });
 
-  test(`Decide final-mock: "Go with this pick" fits and reads clearly (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+  test(`Decide final-mock: "Go with the 1 pick" fits and reads clearly (${theme})`, { skip, timeout: 120_000 }, async (t) => {
     await openDecideSession(t, { theme, mutate: (fx) => { fx.decisions = fx.decisions.filter((d) => d.id !== "ny-plain-2"); } }, async ({ page }) => {
       const go = page.getByTestId("decide-mock-go-all-picks");
       await go.waitFor();
-      assert.equal((await go.innerText()).trim(), "Go with this pick");
+      assert.equal((await go.innerText()).trim(), "Go with the 1 pick");
       assert.ok(await go.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1), "label fits its button");
-      const row = (await textContrast(page, ".bdd-mock-frame")).find((r) => r.what.endsWith("Go with this pick"));
-      t.diagnostic(`Go with this pick ${row.ratio.toFixed(2)}:1 image=${row.image}`);
+      const row = (await textContrast(page, ".bdd-mock-frame")).find((r) => r.what.endsWith("Go with the 1 pick"));
+      t.diagnostic(`Go with the 1 pick ${row.ratio.toFixed(2)}:1 image=${row.image}`);
       assert.ok(row.ratio >= 4.5, row.colours);
       await go.scrollIntoViewIfNeeded();
       await page.screenshot({ path: path.join(shotsDir(), `decide-one-pick-${theme}.png`) });
@@ -1353,6 +1353,19 @@ test("Decide final-mock: See it > Open opens a real web picture in a new tab", {
     assert.equal(await tab.locator("img").evaluate((img) => img.naturalWidth), 160, "the picture itself is showing");
   });
 });
+
+for (const phone of [false, true]) {
+  test(`Decide final-mock: proposal rows give their limits in ${phone ? "the phone's own" : "plain"} words`, { skip, timeout: 120_000 }, async (t) => {
+    const mutate = (fx) => { fx.proposals.items[0].proposal.promise.spendingLimit = { maxUnits: 11, maxTokens: 2e6, maxMinutes: 30 }; };
+    await openDecideSession(t, { mutate, ...(phone ? { width: 390, height: 800, phone } : {}) }, async ({ page }) => {
+      const row = page.getByTestId("decide-mock-proposals-group").getByTestId("decide-mock-proposals-btn");
+      await row.getByText(/Smaller feature cards/).waitFor();
+      const words = await row.innerText();
+      assert.match(words, phone ? /11 units, 2M tok, 30 min\b/ : /11 pieces of work, 2M tokens, 30 minutes/);
+      if (!phone) assert.doesNotMatch(words, /\bunits\b|\btok\b/);
+    });
+  });
+}
 
 test("Decide final-mock: a phone with the new look on keeps its own words and the skip form", { skip, timeout: 120_000 }, async (t) => {
   await openDecideSession(t, { width: 390, height: 800, phone: true, mutate: (fx, now) => { fx.grants = grantsFixture(now); } }, async ({ page }) => {
