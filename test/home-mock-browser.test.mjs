@@ -65,6 +65,22 @@ test("computePromisedProgress counts a promise whose recorded work went live, no
   assert.deepEqual(computePromisedProgress(status, units), { pct: 50, done: 2, total: 4 });
 });
 
+test("computePromisedProgress never counts a part-built promise as built", () => {
+  const doneOf = (promise, units, work = []) => computePromisedProgress(
+    { projects: {}, work, promises: [{ project: "Alpha", lane: "a", proposalId: "prop-1", state: "awaiting-start", ...promise }] },
+    new Map([["alpha", units]]),
+  ).done;
+  const live = { unit: "u1", feature: "Usage page", landedAt: 1, promiseId: "prop-1" };
+  assert.equal(doneOf({ title: "Usage page" }, [live]), 1);
+  assert.equal(doneOf({ title: "Usage page" }, [live, { unit: "u2", feature: "Usage page polish", landedAt: null, promiseId: "prop-1" }]), 0, "open work under the same promise, other title");
+  assert.equal(doneOf({ title: "Usage page" }, [{ ...live, feature: "Other" }, { unit: "u2", feature: "Usage page", landedAt: null }]), 0, "open work under the title, no promise id");
+  const work = (state) => [{ workId: "w1", project: "alpha", lane: "a", state: "done" }, { workId: "w2", project: "alpha", lane: "a", state }];
+  assert.equal(doneOf({ title: "Usage page", workIds: ["w1", "w2"] }, [live], work("in-progress")), 0, "linked work unfinished");
+  assert.equal(doneOf({ title: "Usage page", workIds: ["w1", "w2"] }, [live], work("done")), 1);
+  assert.equal(doneOf({ title: "?!" }, [{ unit: "u3", feature: null, landedAt: 1 }]), 0, "a title of only punctuation matches nothing");
+  assert.equal(doneOf({ title: "?!" }, [live, { unit: "u3", feature: null, landedAt: null }]), 1, "nor does it match open unnamed work");
+});
+
 test("computePortfolioSpend sums recorded work spend and falls back to agentSpend or null", () => {
   assert.equal(computePortfolioSpend(null), null);
   assert.equal(computePortfolioSpend({ projects: {}, work: [{ workId: "w1", project: "a", lane: "a", state: "active" }] }), null);

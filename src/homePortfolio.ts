@@ -166,6 +166,7 @@ export function computePromisedProgress(scheduler: SchedulerStatus | null, units
   }
   const landedIds = new Set<string>();
   const landedNames = new Set<string>();
+  const openIds = new Set<string>();
   const openNames = new Set<string>();
   for (const [projectId, list] of units) {
     const pid = projectId.toLowerCase();
@@ -176,7 +177,7 @@ export function computePromisedProgress(scheduler: SchedulerStatus | null, units
         if (unit.promiseId) landedIds.add(`${pid}/${unit.promiseId.toLowerCase()}`);
       } else if (!unit.nothingToLand) {
         openNames.add(name);
-        if (unit.promiseId) openNames.add(`${pid}/${unit.promiseId.toLowerCase()}`);
+        if (unit.promiseId) openIds.add(`${pid}/${unit.promiseId.toLowerCase()}`);
       }
     }
   }
@@ -186,12 +187,14 @@ export function computePromisedProgress(scheduler: SchedulerStatus | null, units
   for (const p of promises) {
     const landing = typeof p.landing === "string" ? p.landing.toLowerCase() : "";
     const state = typeof p.state === "string" ? p.state.toLowerCase() : "";
-    const linkedDone = Array.isArray(p.workIds) && p.workIds.length > 0
-      && p.workIds.every(id => DONE_STATES.has(workState.get(id) ?? ""));
+    const linked = Array.isArray(p.workIds) && p.workIds.length > 0;
+    const linkedDone = linked && p.workIds!.every(id => DONE_STATES.has(workState.get(id) ?? ""));
     const id = `${p.project.toLowerCase()}/${p.proposalId.toLowerCase()}`;
-    const name = `${p.project.toLowerCase()}/${normalizeFeatureName(p.title ?? "")}`;
+    const title = normalizeFeatureName(p.title ?? "");
+    const name = `${p.project.toLowerCase()}/${title}`;
     // Part of it live with more still open is not built.
-    const wentLive = (landedIds.has(id) && !openNames.has(id)) || (Boolean(p.title) && landedNames.has(name) && !openNames.has(name));
+    const stillOpen = openIds.has(id) || (title !== "" && openNames.has(name)) || (linked && !linkedDone);
+    const wentLive = !stillOpen && (landedIds.has(id) || (title !== "" && landedNames.has(name)));
     if (landing === "landed" || DONE_STATES.has(state) || linkedDone || (landing !== "part-landed" && wentLive)) done += 1;
   }
   return { pct: Math.round((done / promises.length) * 100), done, total: promises.length };
