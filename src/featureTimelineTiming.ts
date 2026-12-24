@@ -1200,12 +1200,14 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   const isLiveWork = (w: SchedulerWork): boolean => {
     if (w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
     if (linkedPromisesFor([w], []).some(p => p.state === "landed")) return true;
-    const id = low(clean(w.workId)), sha = low(clean(w.publish?.sha)), runs = new Set(workRunIds(w));
+    const extraW = w as { landedSha?: string; landing?: { sha?: string } };
+    const shas = [w.publish?.sha, extraW.landedSha, extraW.landing?.sha].map(v => low(clean(v))).filter(Boolean);
+    const id = low(clean(w.workId)), runs = new Set(workRunIds(w));
     const recs = historyUnits.filter(u => {
       const uWork = low(clean(u?.workId));
       if (uWork) return uWork === id;
       return low(clean(u?.unit)) === id || [u?.runId, u?.attemptId].some(v => runs.has(low(clean(v))))
-        || (!!sha && shaSetHas(new Set([sha]), low(clean(u?.landedSha))));
+        || (shas.length > 0 && shas.some(sha => shaSetHas(new Set([sha]), low(clean(u?.landedSha)))));
     });
     const landedAt = Math.max(0, ...recs.map(u => validEpochMs(u.landedAt) ?? 0));
     return landedAt > 0 && landedAt >= Math.max(0, ...recs.map(u => validEpochMs(u.builtAt) ?? 0));

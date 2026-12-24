@@ -31,6 +31,7 @@ import { isManagedScratchCheckout, gitCheckoutKind } from "../git-refs-fs.mjs";
 import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnReason, spawnShownLine } from "../spawn-reason.mjs";
 import { ART_DUET, ART_PAINTERS, isLiveDuetMember, normalizeDuetJob } from "../art-duet.mjs";
 import { MAX_ART_SPRITES, renderArtGallery } from "../art-gallery.mjs";
+import { resolveCanonicalFeature } from "../feature-aliases.mjs";
 import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields } from "../needs-you-fields.mjs";
 
 export const MAX_LAST_MESSAGE = 2000;
@@ -590,6 +591,11 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   } else {
     if (team || labels.team) labels.team = team || labels.team;
     if (lane || labels.lane) labels.lane = lane || labels.lane;
+    // Store the canonical feature name when known so new spawns do not create duplicate rows; unknown names pass through.
+    if (typeof labels.feature === "string" && labels.feature.trim()) {
+      const canonFeature = resolveCanonicalFeature(clean(labels.team), labels.feature);
+      if (canonFeature) labels.feature = canonFeature;
+    }
   }
   let spawn = {};
   let profile = null;

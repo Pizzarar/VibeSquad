@@ -503,6 +503,17 @@ export function confirmedBuiltNotLivePieces(
 
   const unlandedUnits = new Set<string>();
   const landedUnits = new Set<string>();
+  const landedWorkIds = new Set<string>();
+  const landedShas = new Set<string>();
+  const unknownUnits = new Set<string>();
+  const unknownWorkIds = new Set<string>();
+  const unknownShas = new Set<string>();
+  const setHasSha = (set: ReadonlySet<string>, sha: string) => {
+    if (!sha) return false;
+    if (set.has(sha)) return true;
+    for (const s of set) if (s.startsWith(sha) || sha.startsWith(s)) return true;
+    return false;
+  };
   const byUnit = new Map<string, typeof historyUnits>();
   for (const u of historyUnits) {
     const k = canonicalUnit(u.unit);
@@ -518,19 +529,41 @@ export function confirmedBuiltNotLivePieces(
       || (landingRecs.length > 0 && landingRecs.every(u => u.inRunningVersion === "unknown"));
     if (builtAt > 0 && builtAt > landedAt) unlandedUnits.add(unit);
     else if (pendingRestart) unlandedUnits.add(unit);
-    else if (landedAt > 0 && landedAt >= builtAt && !runningUnknown && (inRunning || history?.runningVersionState !== "checked")) landedUnits.add(unit);
+    else if (landedAt > 0 && landedAt >= builtAt) {
+      if (runningUnknown) {
+        unknownUnits.add(unit);
+        for (const r of landingRecs) {
+          if (typeof r.workId === "string" && r.workId.trim()) unknownWorkIds.add(canonicalUnit(r.workId));
+          if (typeof r.landedSha === "string" && r.landedSha.trim()) unknownShas.add(r.landedSha.trim().toLowerCase());
+        }
+      } else if (inRunning || history?.runningVersionState !== "checked") {
+        landedUnits.add(unit);
+        for (const r of landingRecs) {
+          if (typeof r.workId === "string" && r.workId.trim()) landedWorkIds.add(canonicalUnit(r.workId));
+          if (typeof r.landedSha === "string" && r.landedSha.trim()) landedShas.add(r.landedSha.trim().toLowerCase());
+        }
+      }
+    }
   }
 
   const unlandedWorkKeys = new Set<string>();
   const unlandedWorkIds = new Set<string>();
   for (const w of status?.work ?? []) {
     if (project && typeof w.project === "string" && w.project.trim().toLowerCase() !== project) continue;
-    const id = canonicalUnit(w.workId);
-    const pendingRestartWork = history?.workRunning?.[w.workId.trim().toLowerCase()] === false;
+    const rawId = w.workId.trim().toLowerCase();
+    const id = canonicalUnit(rawId);
+    const pendingRestartWork = history?.workRunning?.[rawId] === false;
+    const wShas = [
+      w.publish?.sha,
+      (w as { landedSha?: string }).landedSha,
+      (w as { landing?: { sha?: string } }).landing?.sha,
+    ].map(v => (typeof v === "string" ? v.trim().toLowerCase() : "")).filter(Boolean);
+    const matchedLanding = landedUnits.has(id) || landedWorkIds.has(id) || wShas.some(s => setHasSha(landedShas, s));
+    const matchedUnknown = unknownUnits.has(id) || unknownWorkIds.has(id) || wShas.some(s => setHasSha(unknownShas, s));
     if (w.state === "done" && (pendingRestartWork || (w.publish?.state !== "published" && w.retired?.outcome !== "merged"))) {
-      if (!landedUnits.has(id)) {
+      if (!matchedLanding && (pendingRestartWork || !matchedUnknown)) {
         unlandedWorkIds.add(id);
-        unlandedWorkKeys.add(`work:${w.workId.trim().toLowerCase()}`);
+        unlandedWorkKeys.add(`work:${rawId}`);
       }
     }
   }

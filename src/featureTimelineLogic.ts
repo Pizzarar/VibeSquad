@@ -20,6 +20,7 @@ import { cockpitTrack, type SchedulerStatus, type SchedulerWork } from "./shellV
 import type { WaitingRow } from "./proposalsWaiting.ts";
 import { countsAsNeedsYou, isHiddenLane, type Member, type TeamView } from "./teams.ts";
 import { legacyProfileRole } from "../server/legacy-profile-roles.mjs";
+import { normalizeFeatureText, resolveCanonicalFeature } from "../server/feature-aliases.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { ROLE_KEYS } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
@@ -651,7 +652,11 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     if (kind === "error" && !routesToOwner({ hasLiveLead: errorRoutedToLead(m, roster), escalated: false })) return { state: "errored" };
     return { state: m.agent.status === "running" ? "running" : "idle" };
   };
-  const featureOf = (m: Member) => low(clean(labelsOf(m.agent).feature).replace(/\s+/g, " "));
+  const featureKeyOf = (raw: unknown): string => {
+    const canon = resolveCanonicalFeature(projectId, raw);
+    return canon ? normalizeFeatureText(canon) : low(clean(raw).replace(/\s+/g, " "));
+  };
+  const featureOf = (m: Member) => featureKeyOf(labelsOf(m.agent).feature);
   const isWriter = (m: Member) => m.kind === "worker" && workerWrites(clean(labelsOf(m.agent).profile), m.agentType);
   const wtOf = (m: Member) => { const wt = managedWorktree(m.agent.cwd); return wt && sameStr(wt.project, projectId) ? wt : null; };
   /** True when a worker's labels.feature is empty, the promise is untitled, or the feature matches the promise title (or its leading phrase). */
@@ -660,7 +665,9 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     const pt = norm(clean(p.title));
     if (!pt) return true;
     const fn = norm(feat);
-    return !fn || fn === pt || pt.startsWith(`${fn} `);
+    if (!fn || fn === pt || pt.startsWith(`${fn} `)) return true;
+    const pCanon = resolveCanonicalFeature(projectId, p.title);
+    return !!pCanon && normalizeFeatureText(pCanon) === fn;
   };
   const promiseKeyOf = (proposalId: string, revision?: number | string | null): string => {
     const id = low(clean(proposalId));
@@ -810,7 +817,8 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     if (u) { a.ids.add(low(unit)); if (featureName(u.goal)) a.cands.push({ rank: "unit", text: featureName(u.goal) }); }
     // A reviewer or helper never names a row while the worktree or a writer can: its own feature/job ranks last.
     const writer = isWriter(m);
-    const feat = featureName(labelsOf(m.agent).feature);
+    const rawFeat = labelsOf(m.agent).feature;
+    const feat = resolveCanonicalFeature(projectId, rawFeat) ?? featureName(rawFeat);
     if (feat) a.cands.push({ rank: writer ? "feature" : "helper", text: feat });
     const wt = managedWorktree(m.agent.cwd);
     if (wt && sameStr(wt.project, projectId)) {
@@ -1033,7 +1041,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   const everyone = [...new Map([...(view?.lanes ?? []).flatMap(l => l.members), ...(view?.members ?? [])].map(m => [m.agent.id, m])).values()];
   type Landing = { at: number; sha: string };
   const unitOf = (u: (typeof historyUnits)[number]) => low(clean(u.unit));
-  const featureOfUnit = (u: (typeof historyUnits)[number]) => low(clean(u.feature).replace(/\s+/g, " "));
+  const featureOfUnit = (u: (typeof historyUnits)[number]) => featureKeyOf(u.feature);
   /** The unit's newest landing, or null when there is none or anything happened in the unit after it. With `workIds`, records and agents
    *  of other work in a reused worktree are left out: their merge and their activity say nothing about this work. */
   const landingOfUnit = (unit: string, workIds?: ReadonlySet<string>, sameInstantOk = false): Landing | null => {

@@ -25,7 +25,9 @@ const GIT_TIMEOUT_MS = 15 * 1000;
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 
 const WORKTREE_RE = /\/worktrees\/([^/]+)\/([^/]+)$/;
+const MERGE_BRANCH_RE = /^Merge\s+branch\s+['"]([A-Za-z0-9._-]+)['"](?=$|[\s:(])/;
 const MERGE_SUBJECT_RE = /^Merge\s+([A-Za-z0-9._-]+)(?=$|[\s:(])/;
+const NON_UNIT_MERGE_WORDS = new Set(["branch", "commit", "origin", "remote-tracking"]);
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
 
 const OPEN_FLAGS =
@@ -94,8 +96,12 @@ export function parseWorktreeFromCwd(cwd) {
 
 export function parseMergeSubjectUnit(subject) {
   if (typeof subject !== "string") return null;
-  const m = MERGE_SUBJECT_RE.exec(subject.trim());
-  return m ? m[1] : null;
+  const trimmed = subject.trim();
+  const branchMatch = MERGE_BRANCH_RE.exec(trimmed);
+  if (branchMatch) return branchMatch[1];
+  const m = MERGE_SUBJECT_RE.exec(trimmed);
+  if (!m || NON_UNIT_MERGE_WORDS.has(m[1].toLowerCase())) return null;
+  return m[1];
 }
 
 async function mapLimit(items, limit, fn) {
