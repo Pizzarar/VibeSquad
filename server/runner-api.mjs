@@ -11,7 +11,7 @@ import { defangPromptFences } from "./write-guards.mjs";
 import { hasPilotLanes, isPilotLead, sendPilotChat } from "./lead-handoff.mjs";
 import { ownerReviewWaiver } from "./review-waiver.mjs";
 import { SEAT_OWNER_READ, isSeatTranscript, redactSeatStreamEvent, redactSeatTimeline, seatOfStreamEvent } from "../runner/seat-transcript.mjs";
-import { addCommitment, formatAutoIntakeTitle, onCommitmentChange } from "./commitments.mjs";
+import { addCommitment, clientCollisionSourceId, formatAutoIntakeTitle, onCommitmentChange } from "./commitments.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
 import { chatGrantPostSink, handleChatGrantOwnerInput, hasPendingChatGrantFor } from "./chat-grant.mjs";
 
@@ -190,10 +190,13 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           const trimmedInput = inputText.trim();
           if (caller?.kind === "owner" && pilot && r?.ok && r.scope && trimmedInput && !trimmedInput.startsWith("/")) {
             try {
-              const fallbackSourceMsgId = r.replySourceMsgId || `r:${r.seq}`;
+              const replyFallback = r.replySourceMsgId || `r:${r.seq}`;
               const rawClientMsgId = typeof body?.clientMsgId === "string" ? body.clientMsgId.trim() : "";
               const sourceMsgId = r.sourceMsgId
-                || (rawClientMsgId && rawClientMsgId.length <= 198 ? `c:${rawClientMsgId}` : fallbackSourceMsgId);
+                || (rawClientMsgId && rawClientMsgId.length <= 198 ? `c:${rawClientMsgId}` : replyFallback);
+              const fallbackSourceMsgId = sourceMsgId.startsWith("c:")
+                ? clientCollisionSourceId(sourceMsgId, trimmedInput)
+                : undefined;
               await addCommitment(
                 r.scope,
                 {

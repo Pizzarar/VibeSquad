@@ -22,10 +22,13 @@ export function usesContextChips(teamId, laneId, teamsConfig) {
   return laneControllerOf(teamId, laneId, teamsConfig) === "one-chat";
 }
 
+const isOwnerIntake = (c) => Boolean(
+  c && typeof c === "object"
+  && (c.origin === "owner-intake" || (!c.origin && String(c.kind ?? "") === "ask")),
+);
+
 function latestOwnerCommitment(commitments) {
-  const ownerIntakes = commitments.filter(
-    (c) => c && typeof c === "object" && c.origin === "owner-intake",
-  );
+  const ownerIntakes = commitments.filter(isOwnerIntake);
   if (!ownerIntakes.length) return null;
   let newest = ownerIntakes[0];
   for (let i = 1; i < ownerIntakes.length; i++) {
@@ -51,7 +54,7 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
 
   const newestOwner = latestOwnerCommitment(commitments);
   const isNewestAsk = (c) => {
-    if (!newestOwner || c.origin !== "owner-intake") return false;
+    if (!newestOwner || !isOwnerIntake(c)) return false;
     if (newestOwner.sourceMsgId && c.sourceMsgId) {
       return c.sourceMsgId === newestOwner.sourceMsgId;
     }
