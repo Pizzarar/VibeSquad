@@ -451,3 +451,90 @@ test("m2: popstate does not steal focus from the composer while typing", { skip,
     await page.close();
   });
 });
+
+// Two squads: the worker chat is in VibeSquad, Other is the one switched to.
+const TWO_TEAMS = {
+  folders: [],
+  teams: [
+    ...TEAMS_REGISTRY.teams,
+    { id: "other", name: "Other", color: "#55aaff", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true, state: "pinned" }] },
+  ],
+};
+const TWO_TEAM_AGENTS = [...AGENTS, { ...base, id: "rn-other-lead", title: "Overlord", status: "idle", labels: { team: "other", lane: "hub", role: "lead" } }];
+const openTwoTeams = (openPage, baseUrl, search) => openPage({
+  routeHandlers: baseRoutes((r) => r.fulfill({ json: TWO_TEAMS })),
+  url: baseUrl + search,
+  contextOptions: { viewport: { width: 390, height: 844 } },
+  initScript: initScript(TWO_TEAM_AGENTS),
+});
+const openWorkerFromDecide = async (page) => {
+  await page.getByRole("tab", { name: /Needs you/i }).click();
+  await page.getByTestId("decide-waiting-in-chat-rn-w1").getByRole("button", { name: /Open chat/ }).click();
+  await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
+  await page.waitForTimeout(200);
+};
+
+test("phone: switching squad with a worker chat open goes to that squad and stays there", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openTwoTeams(openPage, baseUrl, "/?team=vibesquad");
+    await openWorkerFromDecide(page);
+    const before = await page.evaluate(() => history.length);
+    const pill = page.getByTestId("phone-squad-pill");
+    const pickSquad = async (name) => {
+      await pill.click();
+      await page.getByTestId("phone-squad-menu").getByRole("option", { name }).click();
+      await page.waitForTimeout(400);
+    };
+    // The squad already on screen: the chat stays.
+    await pickSquad(/VibeSquad/);
+    assert.equal(await page.getByTestId("phone-worker-head").count(), 1);
+    await pickSquad(/Other/);
+    assert.match(await pill.innerText(), /Other/);
+    assert.equal(await page.getByTestId("phone-worker-head").count(), 0);
+    assert.equal(new URL(page.url()).search, "?team=other");
+    assert.equal(await page.evaluate(() => history.length), before + 1, "one history entry for the switch");
+    // Back returns to the worker chat and its squad.
+    await page.goBack();
+    await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
+    assert.match(await pill.innerText(), /VibeSquad/);
+  });
+});
+
+test("phone: closing a worker chat takes its history entry with it, so the next Back is not dead", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openTwoTeams(openPage, baseUrl, "/?team=vibesquad");
+    await page.getByTestId("phone-cockpit").waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(300);
+    await openWorkerFromDecide(page);
+    // Two taps in one go close it once.
+    await page.getByTestId("phone-back-decide").evaluate((b) => { b.click(); b.click(); });
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(300);
+    assert.equal(await page.getByTestId("phone-worker-head").count(), 0);
+    assert.equal(new URL(page.url()).searchParams.get("agent"), null);
+    // The chat is one step ahead, not left behind as a duplicate of Decide.
+    await page.goForward();
+    await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
+    await page.getByTestId("phone-back-decide").click();
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    await page.close();
+
+    // A cold link has nothing of ours behind it: closing stays on the page.
+    const { page: cold } = await openTwoTeams(openPage, baseUrl, "/?team=vibesquad&agent=rn-w1");
+    await cold.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
+    await cold.getByTestId("phone-back-decide").click();
+    await cold.waitForTimeout(300);
+    assert.equal(await cold.getByTestId("phone-worker-head").count(), 0);
+    assert.equal(new URL(cold.url()).search, "?team=vibesquad");
+  });
+});
+
+test("phone: a cold link to the Overlord opens the Overlord tab", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openTwoTeams(openPage, baseUrl, "/?team=vibesquad&agent=rn-overlord");
+    await page.locator(".drawer-shell").waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(300);
+    assert.equal(await page.getByTestId("phone-worker-head").count(), 0);
+    assert.equal(await page.getByTestId("phone-tab-overlord").getAttribute("aria-selected"), "true");
+  });
+});
