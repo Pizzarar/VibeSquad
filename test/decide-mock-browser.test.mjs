@@ -697,7 +697,7 @@ test("Decide final-mock: empty Already answered shows plain line while Finished 
       await answeredSection.waitFor();
       const emptyLine = answeredSection.getByTestId("decide-mock-answered-empty");
       await emptyLine.waitFor();
-      assert.equal((await emptyLine.innerText()).trim(), "No questions answered yet.");
+      assert.equal((await emptyLine.innerText()).trim(), "No recent answers.");
       assert.equal(await answeredSection.getByTestId("boring-recent-done-item").count(), 0, "no empty list or release rows under Already answered");
 
       const moreFold = page.getByTestId("decide-more-fold");
@@ -805,6 +805,29 @@ test("Decide final-mock: every group is reachable at 1920x1040 and no question i
     await checkOnce("oldest first");
     await page.getByTestId("decide-mock-sort").selectOption("newest");
     await checkOnce("newest first");
+  });
+});
+
+test("Decide final-mock: blocked rows name the project once, in plain words, and none is dropped", { skip, timeout: 120_000 }, async (t) => {
+  await openDecideSession(t, {
+    mutate: (fx) => {
+      fx.teams.teams[0].lanes.push({ id: "alpha-main", name: "Alpha App" });
+      const stuck = (workId, lane, extra) => ({ workId, project: "proj-a", lane, state: "blocked", ...extra });
+      fx.schedulerStatus.work.push(
+        stuck("wrk_1", "alpha-main", { nextAction: "docs/PLAN_FEATURE_WAVES_1222.md" }),
+        stuck("wrk_2", "ui", { nextAction: "Smaller cards: src/Cards.tsx, src/cards.css", blockReason: "DIRTY_CHECKOUT", promiseRef: "proposal:p-2" }),
+        stuck("wrk_3", "ui", {}),
+      );
+    },
+  }, async ({ page }) => {
+    const section = page.getByTestId("decide-blocked-work");
+    await section.waitFor();
+    assert.equal(await section.locator('[data-row-type="blocked"]').count(), 3);
+    const lines = async (id) => (await page.getByTestId(`decide-blocked-blocked:${id}`).innerText()).split("\n").map((x) => x.trim()).filter(Boolean);
+    assert.deepEqual(await lines("wrk_1"), ["Alpha App", "Feature waves", "Stuck, and no reason was recorded. Open it to ask what it needs.", "Open"]);
+    assert.deepEqual(await lines("wrk_2"), ["Alpha App, Interface", "Smaller cards", "Stuck: There are unsaved changes in its folder. Open it to ask what it needs.", "Open"]);
+    assert.equal((await lines("wrk_3"))[1], "Work with no name");
+    assert.doesNotMatch(await section.innerText(), /owner action|promise|\blane\b|\.tsx|\.md|proposal:/i);
   });
 });
 

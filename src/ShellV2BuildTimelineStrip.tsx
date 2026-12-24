@@ -8,6 +8,7 @@ import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
 import { holdReason, workWaitsOnOwner } from "./timelineBoardLogic";
 import { derived, subscribeTree } from "./ui";
 import { openDecideAt } from "./decideLink";
+import { plainOwnerReason } from "./featureTimelineTiming";
 import { runningCopy, liveRunning, liveClaim, lastKnownCopy, type RunnerLink } from "./workingSignalLogic";
 import { UnknownNote, useRunnerLink } from "./WorkingSignal";
 
@@ -30,6 +31,8 @@ export type BuildNeed = {
   laneName: string;
   title: string;
   reason: string;
+  /** Blocked work only: the recorded reason in plain words, absent when none was recorded. */
+  blockReason?: string;
   workId?: string;
   since?: number;
   agentIds?: string[];
@@ -147,6 +150,7 @@ export function blockedWorkNeeds(
       laneName: node.laneName,
       title: node.title,
       reason: text(item.promiseRef) || "Promise blocked — owner action required",
+      ...(text(item.blockReason) ? { blockReason: plainOwnerReason(item.blockReason) } : {}),
     });
   }
   return out;
