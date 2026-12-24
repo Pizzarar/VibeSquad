@@ -12,7 +12,7 @@ import {
 import { fetchReturnDigest, type ReturnDigest } from "./returnDigest";
 import { refreshTeams, saveTeams, SLEEP_FOLDER_NAME, UNASSIGNED, type FolderDef, type TeamDef, type TeamView } from "./teams";
 import { getLastFolder, migrateLastFolder, partitionViews, patchTeamsFolder, setLastFolder } from "./boringFolders";
-import { FolderDialog, FolderNameField } from "./FolderDialog";
+import { FolderDeleteNote, FolderDialog, FolderNameField } from "./FolderDialog";
 import { openContextMenu, teamCtxItems } from "./CommandPalette";
 import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
 import { Modal } from "./TeamActions";
@@ -638,6 +638,9 @@ function HomeMockView({
   );
 }
 
+/** New folder (`moveIn`: also put this project in it; `created`: the folder already made by a try whose move failed), rename, or delete (`remove`). */
+type HomeFolderDialog = { folder?: FolderDef; remove?: boolean; moveIn?: TeamDef; created?: string };
+
 type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "attention" | "onOpenAttentionRow" | "decideCount"> & {
   decideCountsByProject: ReadonlyMap<string, number>;
   watch: ReturnType<typeof buildHomePortfolio>["watch"];
@@ -676,7 +679,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
   const [pending, setPending] = useState(false);
   const saving = useRef(false);
   const [error, setError] = useState("");
-  const [folderDialog, setFolderDialog] = useState<{ folder?: FolderDef } | null>(null);
+  const [folderDialog, setFolderDialog] = useState<HomeFolderDialog | null>(null);
   const folderDialogRef = useRef<HTMLDialogElement>(null);
   const [removing, setRemoving] = useState<{ team: TeamDef; returnTo: unknown } | null>(null);
 
@@ -766,10 +769,22 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     }
   }, [newFolderSignal]);
   const renameFolder = (folder: FolderDef) => { setError(""); setFolderDialog({ folder }); };
+  const newFolderFor = (moveIn: TeamDef) => { setError(""); setFolderDialog({ moveIn }); };
+  const deleteFolder = (folder: FolderDef) => { setError(""); setFolderDialog({ folder, remove: true }); };
   const submitFolder = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (folderDialog?.remove && folderDialog.folder) {
+      const { name } = folderDialog.folder;
+      void update(async () => {
+        await changeFolder({ op: "deleteFolder", name });
+        migrateLastFolder(name);
+        migrateOpenFolder(name);
+        folderDialogRef.current?.close();
+      });
+      return;
+    }
     const name = String(new FormData(event.currentTarget).get("name") ?? "").trim();
-    const folder = folderDialog?.folder;
+    const { folder, moveIn, created } = folderDialog ?? {};
     if (!folderDialog || !name || saving.current) return;
     if (name === folder?.name) {
       folderDialogRef.current?.close();
@@ -780,23 +795,25 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
         await changeFolder({ op: "renameFolder", name: folder.name, newName: name });
         migrateLastFolder(folder.name, name);
         migrateOpenFolder(folder.name, name);
-      } else await changeFolder({ op: "createFolder", name });
+      } else if (created !== name) await changeFolder({ op: "createFolder", name });
+      if (moveIn) {
+        setFolderDialog({ moveIn, created: name }); // if the move fails, a second try must not make the folder again
+        await changeFolder({ op: "setTeamFolder", teamId: moveIn.id, folder: name });
+        setLastFolder(moveIn.id, null);
+      }
       folderDialogRef.current?.close();
     });
   };
   const folderBox = folderDialog && createPortal(
     <FolderDialog dialogRef={folderDialogRef} saving={saving} pending={pending} error={error} onSubmit={submitFolder}
-      title={folderDialog.folder ? "Rename folder" : "New folder"} submitLabel={folderDialog.folder ? "Rename" : "Create"}
+      title={folderDialog.remove ? `Delete the folder ${folderDialog.folder?.name}?` : folderDialog.folder ? "Rename folder" : "New folder"}
+      submitLabel={folderDialog.remove ? "Delete folder" : folderDialog.folder ? "Rename" : "Create"}
       onClosed={() => { setFolderDialog(null); setError(""); }}>
-      <FolderNameField defaultValue={folderDialog.folder?.name} />
+      {folderDialog.remove && folderDialog.folder ? <FolderDeleteNote folder={folderDialog.folder} /> : <>
+        <FolderNameField defaultValue={folderDialog.folder?.name} />
+        {folderDialog.moveIn && <p>{folderDialog.moveIn.name} moves into it.</p>}
+      </>}
     </FolderDialog>, document.body);
-  const deleteFolder = (folder: FolderDef) => {
-    if (window.confirm(`Delete folder "${folder.name}"? Its projects move back to Active.`)) void update(async () => {
-      await changeFolder({ op: "deleteFolder", name: folder.name });
-      migrateLastFolder(folder.name);
-      migrateOpenFolder(folder.name);
-    });
-  };
   const toggleProjectSleep = (team: TeamDef, folder?: FolderDef) => update(async () => {
     if (folder?.asleep) {
       await changeFolder({ op: "setTeamFolder", teamId: team.id, folder: null });
@@ -938,7 +955,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
                     disabled={pending}
                     onClick={event => {
                       const trigger = event.currentTarget;
-                      openContextMenu(event, [...teamCtxItems(view, { folders }), {
+                      openContextMenu(event, [...teamCtxItems(view, { folders, onNewFolder: newFolderFor }), {
                         label: "Remove project…", danger: true, separatorBefore: true,
                         run: () => { setError(""); setRemoving({ team, returnTo: captureFocusReturn(trigger) }); },
                       }]);
@@ -1068,7 +1085,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
           <button type="button" className="home-action" aria-label={`${team.name} actions`} aria-haspopup="menu"
             disabled={pending} onClick={event => {
               const trigger = event.currentTarget;
-              openContextMenu(event, [...teamCtxItems(view, { folders }), {
+              openContextMenu(event, [...teamCtxItems(view, { folders, onNewFolder: newFolderFor }), {
                 label: "Remove project…", danger: true, separatorBefore: true,
                 run: () => { setError(""); setRemoving({ team, returnTo: captureFocusReturn(trigger) }); },
               }]);
@@ -1127,7 +1144,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
                 <button type="button" className="mock-t" disabled={pending} aria-label={`${folder.name} folder actions`} aria-haspopup="menu"
                   onClick={event => openContextMenu(event, [
                     { label: "Rename folder…", run: () => renameFolder(folder) },
-                    { label: "Delete folder", danger: true, run: () => deleteFolder(folder) },
+                    { label: "Delete folder…", danger: true, run: () => deleteFolder(folder) },
                   ])}>⋯</button>
                 <button type="button" className="mock-t" disabled={pending}
                   aria-label={`${folder.asleep ? "Wake" : "Sleep"} folder ${folder.name}`}
@@ -1188,7 +1205,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
             <button type="button" className="home-action" disabled={pending} aria-label={`${folder.name} folder actions`} aria-haspopup="menu"
               onClick={event => openContextMenu(event, [
                 { label: "Rename folder…", run: () => renameFolder(folder) },
-                { label: "Delete folder", danger: true, run: () => deleteFolder(folder) },
+                { label: "Delete folder…", danger: true, run: () => deleteFolder(folder) },
               ])}>⋯</button>
             <button type="button" className="home-action home-folder-action" disabled={pending}
               aria-label={`${folder.asleep ? "Wake" : "Sleep"} folder ${folder.name}`} onClick={() => void update(() =>
