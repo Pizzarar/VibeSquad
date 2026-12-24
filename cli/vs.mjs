@@ -409,6 +409,7 @@ export function parseArgs(argv) {
   ]);
   const booleans = new Set([
     "part",
+    "clearBrief",
     "protected", "allowDomainMismatch", "dualExperiential", "dualHighReversal",
     "sinceMe",
     "quiet",
@@ -759,7 +760,7 @@ Usage:
     One-chat only. Run Implement and Review, then gate the exact branch pair without moving refs. Repeat to recheck.
   vs scheduler work reset-dispatch <id> --attempt <last-attempt-id>  Owner abandons a stalled attempt. Redispatch from a clean base.
     Find the attempt with work show <id>. Reset preserves the retry cap. Exhaustion requires a new authorized revision.
-  vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | ok <project> <unit> --quote <text> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>
+  vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | add-unit <project> [<unit>] [--file <unit.json>] [--goal <text> --branch <branch>] [--brief <docs/...>] | edit-unit <project> <unit> [--brief <docs/...>|--clear-brief] [--goal <text>] | ok <project> <unit> --quote <text> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>
     Owner: feature-wave loop (F1). Units run one at a time on integration/<wave>, ff-only, never master; ok/unok/reset are owner-only; reset moves the unit to a new branch.
   vs scheduler work block|unblock <id> [--reason <text>] [--next-action <text>]
   vs scheduler work evidence-ready <id> [--summary <text>] [--evidence-refs <ref,ref>]
@@ -4975,15 +4976,36 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
 // pure HTTP client over `/__vibesquad/scheduler/waves/...` (M2: CLI never imports studio-scheduler or wave-loop).
 async function commandSchedulerWave(flags, ctx, out) {
   const [, sub = "status", project, unit, extra] = flags._;
-  const usage = () => { throw new Error("usage: vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | ok <project> <unit> --quote <owner words> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>"); };
-  const withUnit = ["ok", "unok", "reset"].includes(sub);
-  if (!project || extra || Boolean(unit) !== withUnit) usage();
+  const usage = () => { throw new Error("usage: vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | add-unit <project> [<unit>] [--file <unit.json>] [--goal <text> --branch <branch>] [--brief <docs/...>] | edit-unit <project> <unit> [--brief <docs/...>|--clear-brief] [--goal <text>] | ok <project> <unit> --quote <owner words> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>"); };
+  const withUnit = ["ok", "unok", "reset", "edit-unit"].includes(sub);
+  const optionalUnit = sub === "add-unit";
+  if (!project || extra || (!optionalUnit && Boolean(unit) !== withUnit)) usage();
   const waveBase = "/__vibesquad/scheduler/waves/" + encodeURIComponent(project);
   let result;
   if (sub === "status") result = await getFromVsServer(ctx, waveBase);
   else if (sub === "create") {
     if (!flags.file) usage();
     result = await postToVsServer(ctx, waveBase + "/create", { ...JSON.parse(fs.readFileSync(flags.file, "utf8")), project });
+  } else if (sub === "add-unit") {
+    const base = flags.file ? JSON.parse(fs.readFileSync(flags.file, "utf8")) : {};
+    const body = {
+      ...base,
+      ...(unit ? { id: unit } : {}),
+      ...(flags.goal !== undefined ? { goal: flags.goal } : {}),
+      ...(flags.branch !== undefined ? { branch: flags.branch } : {}),
+      ...(flags.brief !== undefined ? { brief: flags.brief } : {}),
+      ...(flags.doneCheck !== undefined ? { doneCheck: flags.doneCheck } : {}),
+      ...(flags.files !== undefined ? { files: String(flags.files).split(",").map(s => s.trim()).filter(Boolean) } : {}),
+    };
+    if (!body.id || !body.goal || !body.branch) usage();
+    result = await postToVsServer(ctx, waveBase + "/units/add", body);
+  } else if (sub === "edit-unit") {
+    const patch = {
+      ...(flags.clearBrief ? { brief: null } : flags.brief !== undefined ? { brief: flags.brief } : {}),
+      ...(flags.goal !== undefined ? { goal: flags.goal } : {}),
+    };
+    if (!Object.keys(patch).length) usage();
+    result = await postToVsServer(ctx, waveBase + "/units/" + encodeURIComponent(unit) + "/edit", patch);
   } else if (sub === "start") result = await postToVsServer(ctx, waveBase + "/start", {});
   else if (sub === "remove") result = await postToVsServer(ctx, waveBase + "/remove", {});
   else if (sub === "ok") {
@@ -5000,7 +5022,7 @@ async function commandSchedulerWave(flags, ctx, out) {
   else if (result?.units) {
     out([`${result.wave} ${result.project} -> ${result.integrationBranch} run ${result.runId ?? "none"}`,
       ...result.units.map(u => `  ${u.id} ${u.status}${u.waiting ? " " + u.waiting : ""}${u.reason ? " " + u.reason : ""}` +
-        `${u.ownerOk ? " ok:" + u.ownerOk.by : ""} ${u.branch}`),
+        `${u.ownerOk ? " ok:" + u.ownerOk.by : ""}${u.brief ? " brief:" + u.brief : ""} ${u.branch}`),
       ...(result.lastStop ? [`  stopped ${result.lastStop.code}${result.lastStop.hint ? ": " + result.lastStop.hint : ""}`] : [])].join("\n") + "\n");
   } else out(JSON.stringify(result) + "\n");
   return 0;

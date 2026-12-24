@@ -2577,7 +2577,13 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
       const backend = opts.backend ?? sharedRunnerBackend();
       const deps = { ...storage, manageSlots: true, authorizePromiseFn: opts.authorizePromiseFn, backend, releaseWorkersFn: opts.releaseWorkersFn,
         appendLog: opts.appendLog ?? appendVsLogEntry };
-      const waveUnitMatch = route.match(/^\/waves\/([^/]+)\/units\/([^/]+)\/(ok|unok|reset)$/);
+      const waveUnitAddMatch = route.match(/^\/waves\/([^/]+)\/units\/add$/);
+      if (waveUnitAddMatch) {
+        const project = decodeURIComponent(waveUnitAddMatch[1]);
+        const r = await waveLoop.addWaveUnit(project, body, waveOpts);
+        return sendFor(req, res, 200, r, rootDir);
+      }
+      const waveUnitMatch = route.match(/^\/waves\/([^/]+)\/units\/([^/]+)\/(ok|unok|reset|edit)$/);
       if (waveUnitMatch) {
         const project = decodeURIComponent(waveUnitMatch[1]);
         const unit = decodeURIComponent(waveUnitMatch[2]);
@@ -2592,6 +2598,10 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
         }
         if (action === "reset") {
           const r = await waveLoop.resetWaveUnit(project, unit, { ...waveOpts, branch: body.branch });
+          return sendFor(req, res, 200, r, rootDir);
+        }
+        if (action === "edit") {
+          const r = await waveLoop.editWaveUnit(project, unit, body, waveOpts);
           return sendFor(req, res, 200, r, rootDir);
         }
       }
