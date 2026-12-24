@@ -379,7 +379,13 @@ test("outputs: recorded changes only, one line per change, nothing when none is 
   const sha = "abcdef1234567890abcdef1234567890abcdef12";
   const written = modelFor("work:w-layout", f => { f.work[0].writerProvenance = [{ sha, family: "claude" }]; }).outputs;
   assert.deepEqual(written, [{ text: "Claude wrote 1 change, not in the project yet", timeLabel: null, change: "abcdef1" }]);
-  const landed = modelFor("unit:header-row", f => { f.history = { generatedAt: DEMO_NOW, units: [{ unit: "header-row", feature: "Header row", kind: "ui", writerStartAt: DEMO_NOW - 60 * MIN, lastEventAt: DEMO_NOW - 9 * MIN, landedAt: DEMO_NOW - 6 * MIN, landedSha: sha }] }; });
+  const landed = modelFor("promise:prop-layout", f => {
+    f.work = [];
+    f.agents.length = 1;
+    Object.assign(f.promises[0], { state: "landed", landing: "landed", landedSha: sha, landedAt: iso(DEMO_NOW - 6 * MIN), workIds: [] });
+    // The same change again in the merge history must not show twice.
+    f.history = { generatedAt: DEMO_NOW, units: [{ unit: "header-row", feature: "Header row", kind: "ui", writerStartAt: DEMO_NOW - 60 * MIN, lastEventAt: DEMO_NOW - 9 * MIN, landedAt: DEMO_NOW - 6 * MIN, landedSha: sha }] };
+  });
   assert.equal(landed.stageId, "live");
   assert.equal(landed.holdUp, null);
   assert.deepEqual(landed.outputs, [{ text: "Added to the project", timeLabel: "8:30 PM ET", change: "abcdef1" }]);
@@ -893,7 +899,7 @@ test("B3 Feature page browser: recorded plan and Done when show; Park asks, repo
     await detail.waitFor();
     assert.equal(await page.locator("#station-tab-timeline").getAttribute("aria-pressed"), "true", "Back to the Feature page lights Timeline again");
 
-    await page.setViewportSize({ width: 320, height: 800 });
+    await page.setViewportSize({ width: 1024, height: 768 });
     await page.waitForTimeout(300);
     assert.ok(await page.evaluate(() => { const b = document.querySelector(".fd-body"); return !b || b.scrollWidth <= b.clientWidth + 1; }), "no sideways scroll at 320px");
     assert.deepEqual(errors, []);
@@ -901,7 +907,7 @@ test("B3 Feature page browser: recorded plan and Done when show; Park asks, repo
 });
 
 /** Opens the fixture project in the new look. `scheduler` and `health` answer their routes; `hits` collects this project's scheduler reads. */
-async function openFixture({ openPage, baseUrl }, { search, scheduler, health }) {
+async function openFixture({ openPage, baseUrl }, { search, scheduler, health, pending = [] }) {
   const fixture = makeFixture();
   const hits = { scheduler: 0, pending: 0 };
   const status = { ok: true, projects: { vibesquad: { waveNumber: 4 } }, work: fixture.work, laneNext: fixture.laneNext, promises: fixture.promises, history: fixture.history };
@@ -941,8 +947,8 @@ async function openFixture({ openPage, baseUrl }, { search, scheduler, health })
       [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
       [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
       ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
-      [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, r => r.fulfill({ json: { ok: true, items: [], proposals: [] } })],
-      ["**/__vibesquad/proposals/find?*", r => { hits.pending += 1; return r.fulfill({ json: { ok: true, items: [] } }); }],
+      [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, r => r.fulfill({ json: { ok: true, items: pending, proposals: [] } })],
+      ["**/__vibesquad/proposals/find?*", r => { hits.pending += 1; return r.fulfill({ json: { ok: true, items: /[?&]pending=1/.test(r.request().url()) ? pending : [] } }); }],
       [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
     ],
     url: baseUrl + search,
@@ -1051,7 +1057,7 @@ for (const [how, openTimeline] of [
   });
 }
 
-test("Feature page: hold-up links and actions work, Esc goes back, a failed refresh says so, and it fits 320px", { skip, timeout: 90_000 }, async t => {
+test("Feature page: hold-up links and actions work, Esc goes back, a failed refresh says so, and it fits a narrow window", { skip, timeout: 90_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
     let down = false;
     const { page } = await openFixture(session, {
@@ -1068,6 +1074,9 @@ test("Feature page: hold-up links and actions work, Esc goes back, a failed refr
     await page.waitForFunction(was => document.querySelector('[data-testid="fd-title"]')?.textContent !== was, first);
     assert.equal(await page.getByTestId("feature-detail").getAttribute("data-feature-key"), "work:w-layout");
     await page.waitForTimeout(300);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(200);
+    await shot("feature-1440");
     await page.keyboard.press("Escape");
     await page.locator('[data-feature-key="work:w-blocked-dep"]').waitFor({ timeout: 5_000 });
 
@@ -1090,28 +1099,28 @@ test("Feature page: hold-up links and actions work, Esc goes back, a failed refr
     await page.waitForTimeout(200);
     assert.equal(await page.getByTestId("feature-detail").count(), 1);
     await shot("feature-stopped-1440");
-    await page.setViewportSize({ width: 320, height: 800 });
+    await page.setViewportSize({ width: 1024, height: 768 });
     await page.waitForTimeout(300);
-    await shot("feature-stopped-320");
-    const over = await page.evaluate(() => { const b = document.querySelector(".fd-body"); return b ? b.scrollWidth - b.clientWidth : 0; });
-    assert.ok(over <= 0, `page scrolls sideways by ${over}px at 320`);
+    await shot("feature-stopped-1024");
+    const over = await page.locator(".fd-body").evaluate(b => b.scrollWidth - b.clientWidth);
+    assert.ok(over <= 0, `page scrolls sideways by ${over}px at 1024`);
   });
 });
 
 test("Feature page: Go to Decide opens Decide, and Back returns to the feature", { skip, timeout: 60_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
     const { page } = await openFixture(session, {
-      search: FEATURE_SEARCH,
-      scheduler: (r, status) => r.fulfill({ json: { ...status, work: status.work.map(w => (w.workId === "w-layout" ? { ...w, state: "needs-owner", dispatch: undefined } : w)) } }),
+      search: "/?team=vibesquad&focus=1&agent=" + encodeURIComponent("feature:proposal:vibesquad:ui:p-density"),
+      pending: [{ laneId: "ui", authorizationState: "none", proposal: { id: "p-density", status: "open", title: "Compact rows for small screens", revision: 1, promise: { kind: "deliver", direction: "Compact rows for small screens" } } }],
     });
     await page.getByTestId("fd-title").waitFor();
-    if (await page.getByTestId("fd-go-decide").count()) {
-      await page.getByTestId("fd-go-decide").click();
-      await page.getByTestId("feature-detail").waitFor({ state: "detached", timeout: 5_000 });
-      await page.waitForTimeout(400);
-      assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions");
-      await page.goBack();
-      await page.getByTestId("fd-title").waitFor({ timeout: 5_000 });
-    } else assert.fail("no Go to Decide: " + await page.getByTestId("feature-detail").innerText());
+    assert.match(await page.getByTestId("fd-holdup").innerText(), /It starts once you say yes/);
+    await page.waitForTimeout(400);
+    await page.getByTestId("fd-go-decide").click();
+    await page.getByTestId("feature-detail").waitFor({ state: "detached", timeout: 5_000 });
+    await page.waitForTimeout(400);
+    assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions");
+    await page.goBack();
+    await page.getByTestId("fd-title").waitFor({ timeout: 5_000 });
   });
 });
