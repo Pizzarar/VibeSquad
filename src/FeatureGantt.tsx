@@ -17,7 +17,7 @@ import {
 import { ownerText, type ActionableItem, type FeatureRow } from "./featureTimelineLogic";
 import { groupCategory, groupFeatures, uniqItems, type FeatureGroup, type FeatureGroupCategory, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups";
 import {
-  buildCalmMissing, buildCalmTimeline, CALM_MAX_ROWS, calmBottomPanels, calmCategory, calmOpenFeatureLabel, calmSingleStateWord, calmStatusLine, selectCalmRows, type CalmFilter, type CalmGroup,
+  buildCalmMissing, buildCalmTimeline, CALM_MAX_ROWS, calmBottomPanels, calmCategory, calmOpenFeatureLabel, calmSingleStateWord, calmSplitPieces, calmStatusLine, confirmedBuiltNotLivePieces, selectCalmRows, type CalmFilter, type CalmGroup,
 } from "./featureTimelineCalm";
 import { useCalmTimeline, writeCalmTimeline } from "./timelineCalmSwitch";
 // @ts-expect-error The shared JS module has no declarations.
@@ -241,6 +241,7 @@ export function FeatureGantt({
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [pieceKey, setPieceKey] = useState<string | null>(null);
   const [allPieces, setAllPieces] = useState(false);
+  const [showFinishedPieces, setShowFinishedPieces] = useState(false);
   const [ideaNote, setIdeaNote] = useState<string | null>(null);
   const [busyIdeaId, setBusyIdeaId] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(() => readFold(storage, MORE_FOLD_KEY));
@@ -300,7 +301,7 @@ export function FeatureGantt({
   const pickedPiece = picked?.piece ?? null;
   const selected: FeatureGroup | null = picked?.group ?? allGroups.find(g => g.key === openKey) ?? null;
   const selectedLive = !!selected && (calm ? calmModel.live.some(g => g.key === selected.key) : liveGroups.includes(selected));
-  useEffect(() => { setAllPieces(false); }, [selected?.key]);
+  useEffect(() => { setAllPieces(false); setShowFinishedPieces(false); }, [selected?.key]);
   useEffect(() => {
     if (!calm && (filter === "unmatched" || filter === "live")) setFilter(null);
   }, [calm, filter]);
@@ -356,7 +357,7 @@ export function FeatureGantt({
     const ro = new ResizeObserver(measure);
     for (const el of [scroll, list, ...(bottom ? [bottom] : [])]) ro.observe(el);
     return () => ro.disconnect();
-  }, [calm, listedCount, hasLiveLine, filter, selected?.key, allPieces]);
+  }, [calm, listedCount, hasLiveLine, filter, selected?.key, allPieces, showFinishedPieces]);
 
   // Bring a feature picked elsewhere into view; a refresh does not move the list.
   useLayoutEffect(() => {
@@ -456,10 +457,11 @@ export function FeatureGantt({
   };
 
   const renderPrimaryAction = (piece: FeaturePiece, row: RowInfo): ReactNode => {
+    const btnClass = calm ? "mock-t" : "mock-b1";
     if (piece.state === "waiting") {
       if (row.isIdle) return null;
       if (readyToTry(piece, row) && onOpenTry) {
-        return <button type="button" className="mock-b1" onClick={onOpenTry}>Try it</button>;
+        return <button type="button" className={btnClass} onClick={onOpenTry}>Try it</button>;
       }
       if (onOpenDecide) {
         const items = itemsFor(piece, row);
@@ -470,7 +472,7 @@ export function FeatureGantt({
                 <button
                   key={`${item.kind}:${item.id}`}
                   type="button"
-                  className="mock-b1"
+                  className={btnClass}
                   data-actionable-kind={item.kind}
                   data-actionable-id={item.id}
                   title={item.text}
@@ -484,17 +486,17 @@ export function FeatureGantt({
         }
         if (items.length === 1) {
           return (
-            <button type="button" className="mock-b1" onClick={() => onOpenDecide(targetForActionable(row, items[0]))}>
+            <button type="button" className={btnClass} onClick={() => onOpenDecide(targetForActionable(row, items[0]))}>
               Go to Decide
             </button>
           );
         }
         // The row's own ask may be a sister's: open the page without pointing at one.
-        if (!ownRow(piece)) return <button type="button" className="mock-b1" onClick={() => onOpenDecide()}>Go to Decide</button>;
+        if (!ownRow(piece)) return <button type="button" className={btnClass} onClick={() => onOpenDecide()}>Go to Decide</button>;
         return (
           <button
             type="button"
-            className="mock-b1"
+            className={btnClass}
             onClick={() => onOpenDecide({
               askId: row.ask?.id ?? null,
               workId: row.actionableWorkId,
@@ -509,10 +511,10 @@ export function FeatureGantt({
     }
     if (piece.state === "frozen" || piece.state === "neverStarted") {
       const why = ownRow(piece)?.reason ?? "";
-      return <button type="button" className="mock-b1" onClick={() => onAskOverlord(`What happened with "${piece.title}"? ${why}`.trim())}>Ask what happened</button>;
+      return <button type="button" className={btnClass} onClick={() => onAskOverlord(`What happened with "${piece.title}"? ${why}`.trim())}>Ask what happened</button>;
     }
     if (row.category === "planned" && row.awaitingOwnerOk && onOpenDecide && panelRows.includes(row)) {
-      return <button type="button" className="mock-b1" onClick={() => onOpenDecide({ kind: "proposal", askId: row.key, key: row.key })}>Go to Decide</button>;
+      return <button type="button" className={btnClass} onClick={() => onOpenDecide({ kind: "proposal", askId: row.key, key: row.key })}>Go to Decide</button>;
     }
     return null;
   };
@@ -575,7 +577,7 @@ export function FeatureGantt({
 
   const missing = useMemo<MissingItem[]>(() => {
     if (calm) {
-      const built = groups.flatMap(g => g.pieces.filter(p => p.state === "built"));
+      const built = confirmedBuiltNotLivePieces(calmModel.features, timing, groupsExtra);
       return buildCalmMissing({ gaps: timing.gaps, model: calmModel, known, builtPieces: built });
     }
     const gapItem = (gap: TimelineGap): MissingItem => {
@@ -598,7 +600,7 @@ export function FeatureGantt({
       });
     }
     return items.slice(0, 3);
-  }, [calm, timing.gaps, calmModel, groups, known]);
+  }, [calm, timing, calmModel, groups, groupsExtra, known]);
 
   const filterLabel = (f: CalmFilter): string => {
     if (f === "unmatched") return "other jobs";
@@ -616,8 +618,13 @@ export function FeatureGantt({
     const statusLine = calm ? calmStatusLine(group, showFrozenBadge) : group.statusLine;
     const title = calm ? displayTitleOf(group) : group.title;
     const piecesId = piecesDomId(group.key);
-    const listedPieces = allPieces ? barPieces(group.pieces) : shownPieces(group.pieces, MAX_PIECES, pickedPiece?.key);
-    const hiddenPieces = group.pieces.length - listedPieces.length;
+    const finishedPicked = !!pickedPiece && (pickedPiece.state === "built" || pickedPiece.state === "live") && group.pieces.some(p => p.key === pickedPiece.key);
+    const showFinished = showFinishedPieces || finishedPicked;
+    const calmPieces = calm ? calmSplitPieces(group.pieces, showFinished) : null;
+    const listedPieces = calmPieces
+      ? (showFinished || allPieces || calmPieces.shown.length <= MAX_PIECES ? calmPieces.shown : shownPieces(calmPieces.shown, MAX_PIECES, pickedPiece?.key))
+      : (allPieces ? barPieces(group.pieces) : shownPieces(group.pieces, MAX_PIECES, pickedPiece?.key));
+    const hiddenPieces = calmPieces ? calmPieces.shown.length - listedPieces.length : group.pieces.length - listedPieces.length;
     const soloPiece = group.pieces[0];
     return [
       <button
@@ -657,7 +664,7 @@ export function FeatureGantt({
         )}
       </button>,
       several && isSelected && (
-        <div key={`${group.key}:pieces`} className="fg-pieces" id={piecesId} role="group" aria-label={`Pieces of ${title}`} data-testid="fg-pieces">
+        <div key={`${group.key}:pieces`} className="fg-pieces" id={piecesId} role="group" aria-label={`Pieces of ${title}`} data-testid="fg-pieces" data-piece-count={calm ? listedPieces.length : undefined}>
           {listedPieces.map(p => (
             <button key={p.key} type="button" className="fg-piece" data-testid="fg-piece" data-piece={p.key} data-state={p.state}
               aria-pressed={p.key === pickedPiece?.key} disabled={!p.rowKey} onClick={() => pressPiece(group, p)}>
@@ -666,7 +673,33 @@ export function FeatureGantt({
               <span className="fg-piece-state">{STATE_WORD[p.state]}</span>
             </button>
           ))}
-          {group.pieces.length > MAX_PIECES && (
+          {calm && calmPieces ? (
+            <>
+              {!showFinished && calmPieces.shown.length > MAX_PIECES && (
+                <button type="button" className="mock-t fg-all-pieces" aria-expanded={allPieces} onClick={() => setAllPieces(v => !v)}>
+                  {allPieces ? "Show fewer pieces" : `Show ${plural(hiddenPieces, "more piece")}`}
+                </button>
+              )}
+              {calmPieces.finishedCount > 0 && (
+                <button
+                  type="button"
+                  className="mock-t fg-all-pieces"
+                  data-testid="fg-toggle-finished-pieces"
+                  aria-expanded={showFinished}
+                  onClick={() => {
+                    if (showFinished) {
+                      if (finishedPicked) setPieceKey(null);
+                      setShowFinishedPieces(false);
+                    } else {
+                      setShowFinishedPieces(true);
+                    }
+                  }}
+                >
+                  {showFinished ? `Hide ${calmPieces.finishedCount} finished` : `Show ${calmPieces.finishedCount} finished`}
+                </button>
+              )}
+            </>
+          ) : group.pieces.length > MAX_PIECES && (
             <button type="button" className="mock-t fg-all-pieces" aria-expanded={allPieces} onClick={() => setAllPieces(v => !v)}>
               {allPieces ? "Show fewer pieces" : `Show ${plural(hiddenPieces, "more piece")}`}
             </button>

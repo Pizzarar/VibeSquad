@@ -604,6 +604,10 @@ html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-kpis {
   padding: 6px 14px;
 }
 
+html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-pieces[data-piece-count="1"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-rows {
   padding: 8px 14px 4px;
 }

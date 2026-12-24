@@ -6,8 +6,9 @@
 //   - A feature with both moving and frozen pieces stays in moving, reporting its frozen piece count.
 //   - A one-piece feature renders its name and a state word (no full-width bar, no "0 of 1 built").
 import { ownerText } from "./featureTimelineLogic.ts";
-import { plainOwnerReason, type TimelineGap } from "./featureTimelineTiming.ts";
-import { groupStatusLine, type FeatureGroup, type FeatureGroupCategory, type FeatureGroups, type PieceState } from "./featureGroups.ts";
+import { plainOwnerReason, type FeatureTimelineTiming, type TimelineGap } from "./featureTimelineTiming.ts";
+import { groupStatusLine, type FeatureGroup, type FeatureGroupCategory, type FeatureGroups, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups.ts";
+import { barPieces, plural } from "./featureGanttOrder.ts";
 
 export const CALM_MAX_ROWS = 5;
 
@@ -256,8 +257,7 @@ function calmStoppedAskLine(gap: TimelineGap): string {
 
 /**
  * Calm "What looks missing" list (at most 3 findings):
- * - All stopped unnamed jobs fold into one finding with no job code names in title/subtitle.
- * - Stopped named features fold into one finding when there is more than one.
+ * - All stopped unnamed jobs and stopped named features fold into at most ONE stopped finding (no job code names in title/subtitle).
  * - Every action prompt lists every item folded into its finding.
  */
 export function buildCalmMissing(opts: {
@@ -283,8 +283,9 @@ export function buildCalmMissing(opts: {
   }
 
   const items: CalmMissingItem[] = [];
+  const allStopped = [...stoppedNamed, ...stoppedUnnamed];
 
-  if (stoppedNamed.length === 1) {
+  if (stoppedNamed.length === 1 && stoppedUnnamed.length === 0) {
     const g = stoppedNamed[0];
     const desc = plainOwnerReason(g.description, undefined, { askOpen: false });
     items.push({
@@ -294,30 +295,31 @@ export function buildCalmMissing(opts: {
       actionLabel: "Ask what happened",
       ask: `What happened here? ${g.title}\n${desc}`,
     });
-  } else if (stoppedNamed.length > 1) {
-    const allNotStarted = stoppedNamed.every(g => / not started$/i.test(g.title));
-    items.push({
-      key: "calm:stopped-features",
-      title: allNotStarted ? `${stoppedNamed.length} features haven't started` : `${stoppedNamed.length} features stopped`,
-      description: calmStoppedDesc(stoppedNamed, true),
-      actionLabel: "Ask what happened",
-      ask: `What happened to these ${stoppedNamed.length} features?\n${stoppedNamed.map(calmStoppedAskLine).join("\n")}`,
-    });
-  }
-
-  if (stoppedUnnamed.length > 0) {
-    const many = stoppedUnnamed.length > 1;
-    const allNotStarted = stoppedUnnamed.every(g => / not started$/i.test(g.title));
-    items.push({
-      key: "calm:stopped-old-jobs",
-      title: many
+  } else if (allStopped.length > 0) {
+    const allNotStarted = allStopped.every(g => / not started$/i.test(g.title));
+    const many = allStopped.length > 1;
+    let title: string;
+    let askHeader: string;
+    if (stoppedNamed.length > 0 && stoppedUnnamed.length > 0) {
+      title = `${plural(stoppedNamed.length, "feature")} and ${plural(stoppedUnnamed.length, "old job")} ${allNotStarted ? "haven't started" : "stopped"}`;
+      askHeader = `What happened to these ${plural(stoppedNamed.length, "feature")} and ${plural(stoppedUnnamed.length, "old job")}?`;
+    } else if (stoppedNamed.length > 1) {
+      title = allNotStarted ? `${stoppedNamed.length} features haven't started` : `${stoppedNamed.length} features stopped`;
+      askHeader = `What happened to these ${stoppedNamed.length} features?`;
+    } else {
+      title = stoppedUnnamed.length > 1
         ? (allNotStarted ? `${stoppedUnnamed.length} old jobs haven't started` : `${stoppedUnnamed.length} old jobs stopped`)
-        : (allNotStarted ? "1 old job hasn't started" : "1 old job stopped"),
-      description: calmStoppedDesc(stoppedUnnamed, many),
+        : (allNotStarted ? "1 old job hasn't started" : "1 old job stopped");
+      askHeader = stoppedUnnamed.length > 1
+        ? `What happened to these ${stoppedUnnamed.length} old jobs?`
+        : "What happened to this old job?";
+    }
+    items.push({
+      key: "calm:stopped-all",
+      title,
+      description: calmStoppedDesc(allStopped, many),
       actionLabel: "Ask what happened",
-      ask: many
-        ? `What happened to these ${stoppedUnnamed.length} old jobs?\n${stoppedUnnamed.map(calmStoppedAskLine).join("\n")}`
-        : `What happened to this old job?\n${calmStoppedAskLine(stoppedUnnamed[0])}`,
+      ask: `${askHeader}\n${allStopped.map(calmStoppedAskLine).join("\n")}`,
     });
   }
 
@@ -346,6 +348,117 @@ export function buildCalmMissing(opts: {
   }
 
   return items.slice(0, 3);
+}
+
+const isFinishedPiece = (p: Pick<FeaturePiece, "state">) => p.state === "built" || p.state === "live";
+
+/** Calm open-feature piece split: only unfinished pieces show by default; finished pieces sit behind a toggle. */
+export function calmSplitPieces<T extends Pick<FeaturePiece, "state">>(
+  pieces: readonly T[],
+  showFinished: boolean,
+): { shown: T[]; openCount: number; finishedCount: number } {
+  const ordered = barPieces(pieces);
+  const open = ordered.filter(p => !isFinishedPiece(p));
+  const finished = ordered.filter(isFinishedPiece);
+  return {
+    shown: showFinished ? [...open, ...finished] : open,
+    openCount: open.length,
+    finishedCount: finished.length,
+  };
+}
+
+/**
+ * Return only `state === "built"` pieces whose data explicitly confirms they are built and NOT live.
+ * A TASKS.json `status: "done"` unit with no history/work record has unknown live state, so it is omitted.
+ */
+export function confirmedBuiltNotLivePieces(
+  groups: readonly FeatureGroup[],
+  timing: Pick<FeatureTimelineTiming, "finishedRows">,
+  extra?: Pick<FeatureGroupsExtra, "status" | "history" | "projectId">,
+): FeaturePiece[] {
+  const status = extra?.status ?? null;
+  const project = typeof extra?.projectId === "string" ? extra.projectId.trim().toLowerCase() : "";
+  const history = extra?.history === undefined ? status?.history : extra?.history;
+  const historyUnits = (Array.isArray(history?.units) ? history.units : [])
+    .filter(u => u && typeof u.unit === "string" && u.unit.trim() && u.nothingToLand !== true);
+
+  const unitByBranch = new Map<string, Set<string>>();
+  for (const src of [status?.laneNext, status?.laneFeatureUnits]) {
+    for (const [k, units] of Object.entries(src ?? {})) {
+      if (project && !k.trim().toLowerCase().startsWith(`${project}/`)) continue;
+      for (const u of units ?? []) {
+        const id = typeof u?.id === "string" ? u.id.trim().toLowerCase() : "";
+        const branch = typeof u?.branch === "string" ? u.branch.trim().toLowerCase() : "";
+        if (id && branch) unitByBranch.set(branch, (unitByBranch.get(branch) ?? new Set()).add(id));
+      }
+    }
+  }
+  const canonicalUnit = (raw: string) => {
+    const k = raw.trim().toLowerCase();
+    const mapped = unitByBranch.get(k);
+    return mapped?.size === 1 ? [...mapped][0] : k;
+  };
+
+  const unlandedUnits = new Set<string>();
+  const landedUnits = new Set<string>();
+  const byUnit = new Map<string, typeof historyUnits>();
+  for (const u of historyUnits) {
+    const k = canonicalUnit(u.unit);
+    byUnit.set(k, [...(byUnit.get(k) ?? []), u]);
+  }
+  for (const [unit, recs] of byUnit) {
+    const builtAt = Math.max(0, ...recs.map(u => (typeof u.builtAt === "number" && Number.isFinite(u.builtAt) ? u.builtAt : 0)));
+    const landedAt = Math.max(0, ...recs.map(u => (typeof u.landedAt === "number" && Number.isFinite(u.landedAt) ? u.landedAt : 0)));
+    if (builtAt > 0 && builtAt > landedAt) unlandedUnits.add(unit);
+    else if (landedAt > 0 && landedAt >= builtAt) landedUnits.add(unit);
+  }
+
+  const unlandedWorkKeys = new Set<string>();
+  const unlandedWorkIds = new Set<string>();
+  for (const w of status?.work ?? []) {
+    if (project && typeof w.project === "string" && w.project.trim().toLowerCase() !== project) continue;
+    if (w.state === "done" && w.publish?.state !== "published" && w.retired?.outcome !== "merged") {
+      const id = canonicalUnit(w.workId);
+      if (!landedUnits.has(id)) {
+        unlandedWorkIds.add(id);
+        unlandedWorkKeys.add(`work:${w.workId.trim().toLowerCase()}`);
+      }
+    }
+  }
+
+  const unlandedRowKeys = new Set<string>();
+  const unlandedPartKeys = new Set<string>();
+  for (const f of timing.finishedRows) {
+    if (f.parts) {
+      for (const part of f.parts) {
+        if (!part.live) unlandedPartKeys.add(`${f.key}#${canonicalUnit(part.workId)}`.toLowerCase());
+      }
+    } else if (f.liveWord === "Finished") {
+      unlandedRowKeys.add(f.key);
+    }
+  }
+
+  const out: FeaturePiece[] = [];
+  for (const g of groups) {
+    for (const p of g.pieces) {
+      if (p.state !== "built") continue;
+      const keyLow = p.key.trim().toLowerCase();
+      const rawUnit = /^(?:unit|work):(.+)$/.exec(keyLow)?.[1]
+        ?? /^next:[^:]*:(.+)$/.exec(keyLow)?.[1]
+        ?? (p.rowKey && p.key.startsWith(`${p.rowKey}#`) ? p.key.slice(p.rowKey.length + 1) : "");
+      const unit = rawUnit ? canonicalUnit(rawUnit) : "";
+      const rowKey = p.rowKey ?? "";
+      const rowKeyLow = rowKey.trim().toLowerCase();
+      const confirmed =
+        (!!unit && unlandedUnits.has(unit))
+        || (!!unit && unlandedWorkIds.has(unit))
+        || unlandedWorkKeys.has(rowKeyLow)
+        || unlandedRowKeys.has(rowKey)
+        || unlandedPartKeys.has(keyLow);
+      if (confirmed) out.push(p);
+    }
+  }
+  return out;
 }
 
 /** Button label for opening the selected feature/piece in calm mode: uses "Open feature" when the piece name does not fit. */
