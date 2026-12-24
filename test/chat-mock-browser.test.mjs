@@ -64,7 +64,7 @@ const FAKE_SPEECH = `
   };`;
 const NO_SPEECH = "delete window.webkitSpeechRecognition; delete window.SpeechRecognition;";
 
-const options = ({ skin = true, theme = "dark", speech = FAKE_SPEECH, viewport = { width: 1920, height: 1040 }, timeline = () => ({ entries: toTimeline(events), hasOlder: false }) } = {}) => ({
+const options = ({ skin = true, theme = "dark", speech = FAKE_SPEECH, viewport = { width: 1920, height: 1040 }, timeline = () => ({ entries: toTimeline(events), hasOlder: false }), find = () => ({ json: { ok: true, items: [] } }) } = {}) => ({
   url: null,
   contextOptions: { viewport, colorScheme: theme },
   initScript: `
@@ -91,7 +91,8 @@ const options = ({ skin = true, theme = "dark", speech = FAKE_SPEECH, viewport =
       if (pathname.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true } });
       if (pathname.endsWith("/first-run/status")) return route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } });
       if (pathname.endsWith("/log")) return route.fulfill({ json: [] });
-      if (pathname.endsWith("/decisions") || pathname.endsWith("/proposals/find")) return route.fulfill({ json: { ok: true, items: [] } });
+      if (pathname.endsWith("/proposals/find")) return Promise.resolve(find(new URL(route.request().url()).searchParams)).then(reply => route.fulfill(reply));
+      if (pathname.endsWith("/decisions")) return route.fulfill({ json: { ok: true, items: [] } });
       if (pathname.endsWith("/proposals/stages")) return route.fulfill({ json: { ok: true, stages: {} } });
       if (pathname.includes("/scheduler/")) return route.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
       if (pathname.endsWith("/leave")) return route.fulfill({ json: { ok: true, projects: [] } });
@@ -135,6 +136,83 @@ test("mock chat: one tool line, teal refs, no answer buttons, screenshots in dar
     await page.evaluate(() => { document.documentElement.setAttribute("data-theme", "dark"); document.documentElement.setAttribute("data-plain", "1"); });
     await page.waitForTimeout(150);
     await page.screenshot({ path: join(shotsDir, "chat-plain-1920.png") });
+  });
+});
+
+test("mock chat: proposals are named by title, never by id, and untitled ones are numbered", { skip }, async t => {
+  const TITLED = "prop-0000000a", UNTITLED = "prop-0000000b", FAILED = "prop-0000000c";
+  const finds = [];
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const find = async query => {
+    const id = query.get("proposalId");
+    if (!id) return { json: { ok: true, items: [] } };
+    finds.push(`${query.get("teamId")} ${id}`);
+    await held;
+    if (id === FAILED) return { status: 500, json: { ok: false } };
+    return { json: { ok: true, proposal: { id, title: id === TITLED ? "Ship the shared window frame, with the narrow layout and the chat bar" : "" } } };
+  };
+  const timeline = () => ({ hasOlder: false, entries: toTimeline(stamp([
+    { type: "input", owner: true, text: "What is waiting?" },
+    { type: "output", text: `Waiting on ${TITLED}, ${UNTITLED} and ${FAILED}.` },
+    { type: "turn_done" },
+    { type: "input", owner: true, text: "Which one first?" },
+    { type: "output", text: `Start here.\n\n\`\`\`vs:promise\nproposal: ${TITLED}\nlane: feature\n\`\`\`` },
+    { type: "turn_done" },
+  ])) });
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page, chat } = await openChat(openPage, baseUrl, { timeline, find });
+    const links = chat.getByTestId("tl-proposal-decide");
+    await links.first().waitFor();
+    for (const text of await links.allInnerTexts()) assert.match(text, /^Open this proposal( \(\d\))? in Decide ↗$/, "while loading");
+    release();
+    const titled = "Open Ship the shared window frame, with the narrow layout and the chat bar in Decide ↗";
+    await links.filter({ hasText: "Ship the shared" }).first().waitFor();
+    await page.waitForLoadState("networkidle");
+    const texts = await links.allInnerTexts();
+    assert.equal(new Set(texts).size, 3, `three proposals, three names: ${texts}`);
+    assert.deepEqual([...new Set(texts)].sort(), [titled, "Open this proposal (1) in Decide ↗", "Open this proposal (2) in Decide ↗"]);
+    assert.ok(texts.filter(text => text === titled).length >= 1);
+    assert.deepEqual([...finds].sort(), [TITLED, UNTITLED, FAILED].map(id => `vibesquad ${id}`), "each is read once, however often it is shown");
+    assert.ok(await links.evaluateAll(els => els.every(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= el.closest(".timeline").getBoundingClientRect().right)), "long titles stay inside the chat");
+    await page.screenshot({ path: join(shotsDir, "chat-proposal-names.png") });
+  });
+});
+
+test("new look: View and Apply name the proposal by title on desktop; the phone keeps the id and reads nothing extra", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    for (const [viewport, wanted] of [
+      [{ width: 1920, height: 1040 }, ["Apply Fixture 2", "View Fixture 5"]],
+      [{ width: 390, height: 844 }, ["Apply prop-a3000002", "View prop-a3000005"]],
+    ]) {
+      const read = new Set();
+      const { page } = await openPage({
+        url: `${baseUrl}/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs&a3fixture=1`,
+        routes: null,
+        contextOptions: { viewport },
+        initScript: 'localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.vibePicked", "1");',
+        routeHandlers: [[/\/(api|__vibesquad)\//, route => {
+          const url = new URL(route.request().url());
+          const id = url.searchParams.get("proposalId");
+          if (url.pathname.endsWith("/health")) return route.fulfill({ json: { localAccess: "owner" } });
+          if (!url.pathname.endsWith("/proposals/find") || !id) return route.fulfill({ status: 404, json: {} });
+          read.add(id);
+          return route.fulfill({ json: { ok: true, laneId: "studio-scheduler", authorizationState: "none", proposal: {
+            id, title: `Fixture ${id.at(-1)}`, summary: "Fixture", status: "open", revision: 2, promise: { kind: "deliver", direction: "Ship", spendingLimit: { maxUnits: 1 } } } } });
+        }]],
+      });
+      const chips = page.locator(".tl-proposal-chip");
+      for (const name of wanted) await chips.filter({ hasText: name }).first().waitFor();
+      const texts = await chips.allInnerTexts();
+      const phone = viewport.width < 600;
+      assert.ok(texts.every(text => /prop-/.test(text) === phone), `${viewport.width}: ${texts}`);
+      assert.equal(read.has("prop-a3000002"), !phone, "only the new look on desktop looks a title up");
+      if (phone) continue;
+      const chip = chips.filter({ hasText: "Apply Fixture 2" }).first();
+      await chip.click();
+      await page.locator('[data-testid="proposal-apply-card"][data-proposal-id="prop-a3000002"]').waitFor();
+      assert.equal(await chip.getAttribute("aria-expanded"), "true", "the request still goes by id");
+    }
   });
 });
 
