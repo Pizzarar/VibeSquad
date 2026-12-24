@@ -16,10 +16,46 @@ export const plainArtError = (message: string, fallback: string) => isViewOnly(m
   ? "This window can only look, so it cannot open or change this project’s art. Open VibeSquad on your own computer to do that."
   : message === "owner-only" ? "Only your own device can change art." : message || fallback;
 
+/** Folders that say how far along a picture is, not what it shows. */
+const STAGE_FOLDER = /^(?:ai_generated|generated|wip|drafts?|concepts?|takes?|redraws?|canon(?:ical)?|approved|final|pipeline_src|delivery(?:_.*)?|x\d+|v\d+(?:_.*)?)$/;
+const ROUND_FOLDER = /^r\d+$/;
+const ART_ROOT = /^(?:art|assets?|images?|img|media|pipeline)$/;
+/** "AI_gemini_2026-11-20_enemy.scav.png" names its piece in full, wherever it is saved. */
+const FULL_NAME = /^AI_.+?_\d{4}-\d{2}-\d{2}_[a-z][a-z_]*\.(?=.*\.)/i;
+
+/**
+ * Splits files that share a name into the pieces they really are. Finished pictures in different folders are different
+ * pieces. A draft joins the finished piece whose folder it matches, or the only one when its own folder says nothing.
+ */
+function splitByFolder(takes: readonly BoardAsset[]): BoardAsset[][] {
+  const placed = takes.map((asset) => {
+    const made = asset.manifest?.source === "generated";
+    // Generated files are saved as lane/job/..., and the job is already part of the subject.
+    const folders = asset.path.toLowerCase().split("/").slice(made ? 2 : 0, -1);
+    const kept = folders.filter((part) => !STAGE_FOLDER.test(part) && !(made && ROUND_FOLDER.test(part)));
+    const named = FULL_NAME.test(asset.name);
+    return { asset, draft: made || named || kept.length < folders.length, home: kept.join("/"),
+      topic: named ? "" : kept.filter((part) => !ART_ROOT.test(part)).join("/") };
+  });
+  const finished = new Map<string, { topic: string; items: BoardAsset[] }>();
+  for (const { draft, home, topic } of placed) if (!draft) finished.set(home, { topic, items: [] });
+  const drafts = new Map<string, BoardAsset[]>();
+  for (const { asset, draft, home, topic } of placed) {
+    const group = !draft ? finished.get(home)
+      : topic ? [...finished.values()].find((entry) => entry.topic === topic)
+      : finished.size === 1 ? [...finished.values()][0] : undefined;
+    if (group) group.items.push(asset);
+    else drafts.set(topic, [...drafts.get(topic) ?? [], asset]);
+  }
+  return [...[...finished.values()].map(({ items }) => items), ...drafts.values()];
+}
+
 /** Real pictures of the project, one entry per subject. Old, rejected and test pictures stay out. */
 export function projectPieces(assets: readonly BoardAsset[], verdicts: Readonly<Record<string, string>> = {}): Piece[] {
   const art = withoutDoubles(assets).filter((asset) => asset.kind === "image" && !asset.manifest?.pruned && isBoardArt(asset, verdicts));
-  return buildSubjects(art, verdicts).flatMap((card): Piece[] => {
+  const cards = buildSubjects(art, verdicts).flatMap((card) => card.takes.length < 2 ? [card]
+    : splitByFolder(card.takes).flatMap((takes) => buildSubjects(takes, verdicts)));
+  return cards.flatMap((card): Piece[] => {
     const good = card.buckets.Good?.[0];
     const asset = card.buckets["Needs Review"]?.[0] ?? good;
     if (!asset) return [];
