@@ -433,6 +433,11 @@ export function featureStageFor({ activeRow, comingRow, finishedRow, timing, lin
       const why = parked ? "Parked. Nothing runs on it until you resume."
         : timing?.plainReason || (activeRow.ask?.text ? plainOwnerReason(activeRow.ask.text) : plainOwnerReason(activeRow.reason, activeRow.reasonCode, { askOpen: true }));
       subtitle = why ? `${prefix}${why}` : `${prefix}Waiting on your answer.`;
+    } else if (activeRow.built) {
+      // The building step is finished, so it is drawn done; nothing after it has started.
+      stageIndex = 2;
+      stageTone = "done";
+      subtitle = `${prefix}Built, not live yet. Nothing needed from you.`;
     } else if (checking) {
       stageIndex = 3;
       stageTone = "ok";

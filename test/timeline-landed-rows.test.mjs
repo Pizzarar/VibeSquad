@@ -1,8 +1,10 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { buildFeatureDetailModel, featureStageFor } from "../src/featureDetailLogic.ts";
 import { buildFeatureTimeline, OPEN_ROW_MS } from "../src/featureTimelineLogic.ts";
 import { buildFeatureTimelineTiming, HOUR_MS } from "../src/featureTimelineTiming.ts";
+import { buildProjectFeatureRows } from "../src/homePortfolio.ts";
 import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
 
 // Dec 23: "Onechat pilot dryrun" showed "Frozen 122h" though its branch had merged. One crashed reviewer (server status "error") was
@@ -205,6 +207,25 @@ test("built work that is not live keeps its row after its agents are archived, w
   assert.deepEqual(quietOf(build([], [waiting({ feature: null })])), [], "no recorded feature name");
   const live = build([], [waiting({ builtAt: undefined, landedAt: NOW - HOUR_MS })]);
   assert.deepEqual([quietOf(live), doneOf(live)], [[], ["unit:page-a"]], "live: it moves to the finished rows");
+});
+
+test("Home and the Feature page say built, not live yet, not idle or being built", () => {
+  const status = units => ({ projects: {}, work: [], history: { generatedAt: NOW, units } });
+  const view = { team: { id: P, lanes: [] }, lanes: [], members: [] };
+  const home = units => buildProjectFeatureRows({ projectId: P, scheduler: status(units), view, now: NOW }).map(r => [r.name, r.state, r.dotTone, r.rank]);
+  assert.deepEqual(home([waiting()]), [["Page A", "built, not live yet", "hollow", 5.5]]);
+  assert.deepEqual(home([waiting({ builtAt: null })]), [], "nothing committed: not called built");
+  const page = live => buildFeatureDetailModel({ featureKey: "feat:page a", projectId: P, status: status([waiting()]), pending: [], view, now: NOW, live });
+  const model = page(true);
+  assert.deepEqual([model.found, model.stageId, model.stageTone, model.subtitle, model.holdUp],
+    [true, "building", "done", "Built, not live yet. Nothing needed from you.", null]);
+  assert.equal(page(false).subtitle, "Last known: Built, not live yet. Nothing needed from you.");
+
+  const row = build([], [waiting()]).t.timeline.quiet[0];
+  const stage = (over, timing) => featureStageFor({ activeRow: { ...row, ...over }, comingRow: null, finishedRow: null, timing, linkedWork: [], live: true }).subtitle;
+  assert.match(stage({}, { isChecking: true }), /^Built, not live yet/, "built wins over a leftover check");
+  assert.match(stage({ built: undefined }, { isChecking: true }), /^Being checked/);
+  assert.doesNotMatch(stage({ state: "errored" }), /^Built, not live yet\. Nothing needed/, "a stopped row still reads as stopped");
 });
 
 test("built work stays past midnight and leaves three days after its last activity", () => {
