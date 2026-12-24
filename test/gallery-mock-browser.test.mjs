@@ -40,6 +40,10 @@ async function checkContrast(root) {
       ".sg-mock-tiny-name",
       ".sg-mock-new-copy > *",
       ".sg-mock-new-actions button",
+      ".sg-mock-note",
+      ".sg-mock-note button",
+      ".sg-mock-step > *",
+      ".sg-mock-kept-grid .sg-mock-open > span:last-child",
     ].join(", ");
     for (const target of el.querySelectorAll(selectors)) {
       const style = getComputedStyle(target);
@@ -67,6 +71,7 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
   const pageErrors = [];
   let artItems = [];
   let failStatus = true;
+  let failArt = false;
   const statusPosts = [];
   const inputPosts = [];
   const art = (name, modifiedAt, verdict = "NEEDS_REVIEW") => ({ source: "generated", path: `art/yard/${name}.png`, name: `${name}.png`, ext: "png", size: 900, modifiedAt, unit: "The yard", kind: "sprite", verdict });
@@ -106,6 +111,7 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
         if (url.pathname === "/__vibesquad/leave") return route.fulfill({ json: { ok: true, projects: [{ id: "vibesquad", keepBuilding: false }] } });
         if (url.pathname === "/__vibesquad/files") return route.fulfill({ json: { cwd: "/workspace/VibeSquad", files: [], truncated: false } });
         if (url.pathname === "/__vibesquad/darkroom/generated") {
+          if (failArt) return route.fulfill({ status: 500, json: { error: "no" } });
           return route.fulfill({ json: { items: artItems, counts: { generated: artItems.length, scratch: 0, repoScratch: 0 }, truncated: false } });
         }
         if (url.pathname === "/__vibesquad/darkroom/asset") {
@@ -181,8 +187,8 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
         ["Overlord", "Runs the squad"],
         ["RiffBot", "Riffs on ideas"],
         ["Bugs", "Catches what’s broken"],
-        ["Buddy", "Helps plan the lane"],
-        ["Lead", "Runs a feature lane"],
+        ["Buddy", "Helps plan the work"],
+        ["Lead", "Runs one feature"],
         ["Worker", "Does one job and leaves"],
         ["Claude guest", "Sits in Conference"],
         ["Other guest", "Sits in Conference"],
@@ -193,20 +199,12 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
       assert.equal(entry.weight, "400");
     }
 
-    // Verify local role default toggle still works
-    const firstDefaultBtn = body.locator(".sg-mock-cast-item").first().locator(".sg-mock-default-btn");
-    assert.equal(await firstDefaultBtn.getAttribute("aria-pressed"), "false");
-    await body.locator(".sg-mock-cast-item").first().hover(); // The control shows on hover or keyboard focus.
-    await firstDefaultBtn.click();
-    assert.equal(await firstDefaultBtn.getAttribute("aria-pressed"), "true");
-    assert.equal(await firstDefaultBtn.textContent(), "Default (local)");
-    await firstDefaultBtn.click();
-    assert.equal(await firstDefaultBtn.getAttribute("aria-pressed"), "false");
-
-    const others = body.locator(".sg-mock-cast-item").nth(1).locator(".sg-mock-default-btn");
-    await others.focus();
-    assert.equal(await others.evaluate((el) => getComputedStyle(el).clipPath), "none", "keyboard focus shows the control");
-    await others.blur();
+    // Nothing in the app reads a role default yet, so the control is visibly off instead of pretending to save.
+    const roleBtn = body.locator(".sg-mock-cast-item").first().locator(".sg-mock-default-btn");
+    assert.equal(await roleBtn.isDisabled(), true);
+    assert.match(await roleBtn.textContent(), /Coming soon/);
+    const projectArt = body.getByTestId("gallery-project-art");
+    await projectArt.getByText("No art made for this project yet. New pieces show up here first.", { exact: true }).waitFor();
 
     // Toolbar asks fill the chat draft and never send. Each keeps what was already typed.
     const draft = page.locator("#shell-v2-overlord-chat .composer textarea");
@@ -223,8 +221,21 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
     await strip.getByRole("button", { name: "Gallery", exact: true }).click();
     const fresh = body.getByTestId("gallery-new-art");
     await fresh.locator("img").waitFor();
-    assert.match(await fresh.innerText(), /Roach Walk\s+Made for The yard\. Not looked at yet\.\s+1 more waiting in Darkroom\./);
+    assert.match(await fresh.innerText(), /Roach Walk\s+Made for The yard\. Not looked at yet\./);
+    assert.match(await fresh.innerText(), /1 of 2/);
     assert.doesNotMatch(await panel.innerText(), /Reads fine|Hard to tell|Mixed up|breaks a rule/);
+    // Kept art is on the page; any piece opens large, and Esc there closes only the picture.
+    await projectArt.getByText("Old Crate", { exact: true }).waitFor();
+    await fresh.getByRole("button", { name: "Next piece" }).click();
+    await fresh.getByText("Dock Lamp", { exact: true }).waitFor();
+    await fresh.getByRole("button", { name: "Previous piece" }).click();
+    await fresh.getByRole("button", { name: "Look closer at Roach Walk" }).click();
+    const look = page.getByRole("dialog", { name: "Roach Walk" });
+    await look.locator("img").waitFor();
+    if (SHOTS_DIR) await page.screenshot({ path: join(SHOTS_DIR, "gallery-look-1920x1040.png") });
+    await page.keyboard.press("Escape");
+    await look.waitFor({ state: "detached" });
+    assert.equal(await body.count(), 1, "Esc in the picture must not close Gallery");
     await panel.getByRole("button", { name: "Check new art against this", exact: true }).click();
     await page.waitForFunction(() => /- Roach Walk \(art\/yard\/roach_walk\.png\)\n- Dock Lamp/.test(document.querySelector("#shell-v2-overlord-chat .composer textarea").value));
     await draft.fill("");
@@ -267,15 +278,38 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
     // "Keep it": a failed save says so and keeps the piece; a double click saves once and moves on.
     const keep = fresh.getByRole("button", { name: "Keep it", exact: true });
     await keep.click();
-    await fresh.getByRole("alert").getByText("Disk is full", { exact: true }).waitFor();
+    await projectArt.getByRole("alert").getByText("Disk is full", { exact: true }).waitFor();
     assert.match(await fresh.innerText(), /Roach Walk/);
     failStatus = false;
     await keep.evaluate((button) => { button.click(); button.click(); });
     await fresh.getByText("Dock Lamp", { exact: true }).waitFor();
     assert.equal(statusPosts.length, 2);
     assert.deepEqual([statusPosts[1].path, statusPosts[1].source, statusPosts[1].verdict], ["art/yard/roach_walk.png", "generated", "PASS"]);
+    await projectArt.getByText("Kept Roach Walk.").waitFor();
+    // Reject saves the mark Darkroom reads; Undo puts the piece back in line.
+    await fresh.getByRole("button", { name: "Reject", exact: true }).click();
+    await projectArt.getByText("Rejected Dock Lamp.").waitFor();
+    await fresh.waitFor({ state: "detached" });
+    await projectArt.getByText("Nothing new to look at.", { exact: true }).waitFor();
+    await projectArt.getByRole("button", { name: "Undo", exact: true }).click();
+    await fresh.getByText("Dock Lamp", { exact: true }).waitFor();
+    assert.deepEqual(statusPosts.slice(2).map(({ path, verdict }) => [path, verdict]), [["art/yard/dock_lamp.png", "REJECTED"], ["art/yard/dock_lamp.png", "NEEDS_REVIEW"]]);
     await keep.click();
     await fresh.waitFor({ state: "detached" });
+
+    // A list that cannot load says so and offers another try. Then Esc with nothing open leaves the station.
+    failArt = true;
+    await strip.getByRole("button", { name: "Darkroom", exact: true }).click();
+    await strip.getByRole("button", { name: "Gallery", exact: true }).click();
+    await projectArt.getByRole("alert").getByText("Could not load this project’s art.").waitFor();
+    failArt = false;
+    await projectArt.getByRole("button", { name: "Try again", exact: true }).click();
+    await projectArt.getByText("Old Crate", { exact: true }).waitFor();
+    await page.waitForTimeout(100);
+    await page.keyboard.press("Escape");
+    await body.waitFor({ state: "detached" });
+    await strip.getByRole("button", { name: "Gallery", exact: true }).click();
+    await body.locator(".sg-mock-cast-item").first().waitFor();
     assert.deepEqual(inputPosts, [], "Gallery never sends to an agent by itself");
 
     // Skin OFF restores original Gallery layout cleanly

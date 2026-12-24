@@ -7,13 +7,14 @@ import { scanReact } from "./adapters/react.mjs";
 export const MAX_FILES = 2000;
 export const MAX_VISITS = 20_000;
 export const MAX_DEPTH = 24;
-export const MAX_FILE_BYTES = 256 * 1024;
-const MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+export const MAX_FILE_BYTES = 1024 * 1024;
+const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 const defaults = { maxFiles: MAX_FILES, maxVisits: MAX_VISITS, maxDepth: MAX_DEPTH,
   maxFileBytes: MAX_FILE_BYTES, maxTotalBytes: MAX_TOTAL_BYTES };
 const TTL = 30_000;
 const cache = new Map();
-const skip = new Set(["node_modules", "dist", "build", "target", "coverage", "vendor"]);
+const skip = new Set(["node_modules", "dist", "build", "target", "coverage", "vendor", "test", "tests", "__tests__"]);
+const testFile = /\.(?:test|spec)\.[cm]?[jt]sx?$/; // Tests mount pretend screens; they are not part of the app.
 const sources = /(?:\.[cm]?[jt]sx?$|\.(?:tscn|gd)$|^project\.godot$)/;
 const reactSource = /\.[cm]?[jt]sx?$/;
 const godotSource = /(?:\.(?:tscn|gd)$|(?:^|\/)project\.godot$)/;
@@ -78,7 +79,7 @@ function collect(root, rootStat, limits) {
         if (stat.isDirectory()) {
           if (depth >= limits.maxDepth) truncationReasons.add(`Depth cap hit (limit: ${limits.maxDepth}).`);
           else if (!stopped) walk(file, depth + 1);
-        } else if (stat.isFile() && sources.test(name)) {
+        } else if (stat.isFile() && sources.test(name) && !testFile.test(name)) {
           if (files.size >= limits.maxFiles) {
             truncationReasons.add(`File cap hit (limit: ${limits.maxFiles}).`);
             stopped = true;

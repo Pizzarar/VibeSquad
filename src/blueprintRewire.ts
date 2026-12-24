@@ -5,7 +5,17 @@ export const rewireActions = {
   redirect: "Redirect",
   "remove-dead": "Remove dead",
   "merge-duplicate": "Merge duplicate",
+  change: "Describe a change",
 } as const;
+
+/** The same choices in the owner's words (new look). */
+export const plainRewireActions: Record<keyof typeof rewireActions, string> = {
+  wire: "Connect it to a screen",
+  redirect: "Point it somewhere else",
+  "remove-dead": "Remove it",
+  "merge-duplicate": "Merge the copies into one",
+  change: "Describe a change",
+};
 
 export type RewireAction = keyof typeof rewireActions;
 type Location = Pick<BlueprintNode, "id" | "label" | "file" | "line">;
@@ -59,7 +69,8 @@ export function transitionRewire(state: RewireState, event: RewireEvent): Rewire
       return { ...state, step: "compose", target: { ...target, kind: target.kind } };
     }
     case "change-action":
-      if (state.step !== "compose") return state;
+      // While picking a target, only a choice that needs none can take over.
+      if (state.step !== "compose" && !(state.step === "target" && !needsRewireTarget(event.action))) return state;
       return { ...state, action: event.action, step: needsRewireTarget(event.action) && !state.target ? "target" : "compose" };
   }
 }
@@ -80,6 +91,7 @@ export function buildRewireIntent({ action, source, target, related }: Draft, {
   if (!Object.hasOwn(rewireActions, action) || !projectName.trim() || !projectRoot.trim() || !source.kind) {
     throw new Error("Rewire requires an action, source kind, and project.");
   }
+  if (action === "change" && !note?.trim()) throw new Error("Say what should change.");
   const intent: RewireIntent = {
     action, source: { ...checkedLocation(source), kind: source.kind }, projectName, projectRoot,
     ...(note?.trim() && { note: note.trim() }),

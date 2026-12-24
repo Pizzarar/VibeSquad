@@ -92,6 +92,7 @@ export function adapterGraph(adapter, truncated) {
   const issues = new Map();
   const entries = new Set();
   const incoming = new Set();
+  const pairs = new Set();
   function node(kind, label, file, line, details = {}, key = [file, label]) {
     const id = JSON.stringify([adapter, kind, ...key]);
     if (!nodes.has(id)) nodes.set(id, { id, kind, label, adapter, file, line, ...details, status: "ok" });
@@ -102,6 +103,7 @@ export function adapterGraph(adapter, truncated) {
     const id = JSON.stringify([from.id, to.id, kind, file, line, label ?? ""]);
     edges.set(id, { id, from: from.id, to: to.id, kind, file, line, ...(label && { label }) });
     incoming.add(to.id);
+    pairs.add(from.id + "\n" + to.id);
   }
   function issue(item, kind, related = [], messageOverride) {
     if (truncated && kind === "dead-screen") return;
@@ -133,6 +135,7 @@ export function adapterGraph(adapter, truncated) {
   return {
     node, edge, issue, duplicates,
     entry: (item) => entries.add(item.id),
+    linked: (from, to) => pairs.has(from.id + "\n" + to.id),
     finish() {
       for (const item of nodes.values()) {
         if (item.kind === "screen" && !entries.has(item.id) && !incoming.has(item.id)) issue(item, "dead-screen");

@@ -7,9 +7,10 @@ import {
 } from "./blueprintLogic";
 import { dispatchBlueprintRewire, resolveBlueprintTargets } from "./blueprintDispatch";
 import {
-  buildRewireIntent, needsRewireTarget, rewireActions, rewireLocation, transitionRewire,
+  buildRewireIntent, needsRewireTarget, plainRewireActions, rewireActions, rewireLocation, transitionRewire,
   type RewireAction, type RewireSource, type RewireState,
 } from "./blueprintRewire";
+import { nameList, readableLabel, screenLinks, type ScreenLink } from "./blueprintScreens";
 import { DEMO } from "./demoFlag";
 import { ProjectTabs } from "./ProjectTabs";
 import { useSkin } from "./useSkin";
@@ -82,6 +83,9 @@ function orthogonalEdgePath(
 
 const emptyGraph: BlueprintGraph = { nodes: [], edges: [], issues: [], truncated: false };
 const layers = { control: "Controls", screen: "Screens", system: "Systems" };
+const plainHealth: Record<HealthFilter, string> = {
+  all: "Everything", dead: "Dead ends", unwired: "Buttons to check", duplicate: "Duplicates",
+};
 const filters = Object.keys(healthLabels) as HealthFilter[];
 
 function locationLabel(source: { file: string; line: number }) {
@@ -90,7 +94,7 @@ function locationLabel(source: { file: string; line: number }) {
 
 type Selection = { kind: "node" | "edge"; id: string };
 
-function BlueprintInspector({ node, edge, index, select, close, actions, composer, wireControl, mockMode, summaryText, showDetails, onToggleDetails, onChangeThis, canChange }: {
+function BlueprintInspector({ node, edge, index, select, close, actions, composer, wireControl, mockMode, summaryText, showDetails, onToggleDetails, onChangeThis, canChange, onWire, links = [], partial, note }: {
   node?: BlueprintNode;
   edge?: BlueprintEdge;
   index: ReturnType<typeof indexBlueprint>;
@@ -105,6 +109,12 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
   onToggleDetails?: () => void;
   onChangeThis?: () => void;
   canChange?: boolean;
+  onWire?: (control: BlueprintNode) => void;
+  links?: readonly ScreenLink[];
+  /** The scan stopped early, so a screen without a problem has not been cleared. */
+  partial?: boolean;
+  /** Shown instead of the "pick something" line while there is no map. */
+  note?: string;
 }) {
   const controls = (node ? index.controls.get(node.id) ?? [] : []).map((control) => {
     const issues = index.issues.get(control.id) ?? [];
@@ -128,34 +138,54 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
       : badges.includes(healthLabels.dead) || badges.includes(healthLabels.duplicate) ? "dead"
       : badges.includes(healthLabels.unwired) || problemControls.length > 0 ? "warn"
       : "ok";
-    const statusText = edge
-      ? `${edge.kind}${edge.label ? ` · ${edge.label}` : ""}`
+    const named = (id: string) => readableLabel(index.nodes.get(id)?.label ?? id);
+    const link = edge && links.find(({ id }) => id === edge.id);
+    const linked = (end: "from" | "to") => {
+      if (!node) return "";
+      const other = end === "from" ? "to" : "from";
+      const from = node.kind === "screen" ? links.filter((item) => item[other] === node.id)
+        : (end === "from" ? index.incoming : index.outgoing).get(node.id) ?? [];
+      return nameList(from.map((item) => named(item[end])));
+    };
+    const [openedFrom, leadsTo] = [linked("from"), linked("to")];
+    const statusText = edge ? "Connection"
       : !node ? ""
       : badges.includes(healthLabels.dead) ? "Dead end"
-      : [
-          ...badges,
-          ...(problemControls.length ? [`${problemControls.length} ${problemControls.length === 1 ? "control with issues" : "controls with issues"}`] : []),
-        ].join(" · ") || "Working";
+      : badges.includes(healthLabels.duplicate) ? "Looks like a copy"
+      : badges.includes(healthLabels.unwired) ? "Button to check"
+      : problemControls.length ? `${problemControls.length} ${problemControls.length === 1 ? "button" : "buttons"} to check`
+      : partial || (!openedFrom && !leadsTo) ? "No problem found" : "Working";
     const description = edge
-      ? `${index.nodes.get(edge.from)?.label ?? edge.from} to ${index.nodes.get(edge.to)?.label ?? edge.to}`
+      ? `${named(edge.from)} leads to ${named(edge.to)}${link?.via ? `, through ${nameList(link.via.map(readableLabel))}` : ""}.`
       : node
-        ? (badges.includes(healthLabels.dead) ? "Nothing in the app leads to this screen." : issues[0]?.message ?? problemControls[0]?.issues[0]?.message ?? node.route ?? locationLabel(node))
-        : "Select a screen or connection to inspect it.";
+        ? badges.includes(healthLabels.dead) ? "Nothing in the app leads to this screen."
+          : [openedFrom && `Opened from ${openedFrom}.`, leadsTo && `Leads to ${leadsTo}.`].filter(Boolean).join(" ")
+            || (node.kind === "control" ? "The scan found nothing this button does." : "The scan found no link to or from this.")
+        : note ?? "Pick a screen or a line on the map.";
 
     return (
       <aside className="bp-inspector bp-mock-inspector" id="bp-inspector" aria-label="Inspector" tabIndex={-1}>
         <div className="bp-mock-inspector-main">
           <header className="bp-mock-inspector-head">
-            <h2>{node?.label ?? (edge ? "Connection" : "Blueprint")}</h2>
-            {(node || edge) && <button type="button" className="mock-t bp-mock-close" aria-label="Close inspector" onClick={close}>×</button>}
+            <h2>{node ? readableLabel(node.label) : edge ? "Connection" : "Blueprint"}</h2>
+            {(node || edge) && <button type="button" className="mock-t bp-mock-close" aria-label="Clear selection" title="Clear selection" onClick={close}>×</button>}
           </header>
           <p className="bp-mock-desc">{description}</p>
           {statusText && <p className="bp-mock-status" data-kind={statusKind}>{statusText}</p>}
+          {!composer && !!problemControls.length && onWire && <div className="bp-mock-checks">
+            <span>The scan found nothing these do:</span>
+            <ul>{problemControls.slice(0, 6).map(({ control }) => <li key={control.id}>
+              <span>{control.label}</span>
+              <button type="button" className="mock-t" aria-label={`Connect ${control.label}`} onClick={() => onWire(control)}>Connect it</button>
+            </li>)}</ul>
+            {problemControls.length > 6 && <span>{problemControls.length - 6} more in Details.</span>}
+          </div>}
           {composer ? composer : (node || edge) && (
             <div className="bp-mock-actions">
               {canChange && onChangeThis && (
                 <button type="button" className="mock-b1" onClick={onChangeThis}>Change this</button>
               )}
+              {node?.kind === "screen" && <button type="button" className="mock-t" disabled title="Coming soon">Open screen <small>Coming soon</small></button>}
               <button type="button" className="mock-t" aria-expanded={Boolean(showDetails)} onClick={onToggleDetails}>
                 {showDetails ? "Hide details" : "Details"}
               </button>
@@ -286,7 +316,7 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
 type RewireTargets = ReturnType<typeof resolveBlueprintTargets>;
 type RewireDraft = Extract<RewireState, { source: RewireSource }>;
 
-function RewireComposer({ draft, actions, targets, note, onNote, onAction, onPickTarget, onCancel, send, refresh, busy }: {
+function RewireComposer({ draft, actions, targets, note, onNote, onAction, onPickTarget, onCancel, send, refresh, busy, plain }: {
   draft: RewireDraft;
   actions: RewireAction[];
   targets: RewireTargets;
@@ -298,6 +328,7 @@ function RewireComposer({ draft, actions, targets, note, onNote, onAction, onPic
   send: (agentId: string) => Promise<void>;
   refresh: () => void;
   busy: boolean;
+  plain?: boolean;
 }) {
   const [choice, setChoice] = useState<string>();
   const [sending, setSending] = useState(false);
@@ -308,12 +339,15 @@ function RewireComposer({ draft, actions, targets, note, onNote, onAction, onPic
   const { eligible, defaultTarget } = targets;
   const target = choice ? eligible.find(({ id }) => id === choice) : defaultTarget;
   const showTarget = needsRewireTarget(draft.action);
+  const words = plain ? plainRewireActions : rewireActions;
+  const label = (text: string) => plain ? readableLabel(text) : text;
+  const needsNote = draft.action === "change" && !note.trim();
   useLayoutEffect(() => { actionRef.current?.focus(); }, []);
   useLayoutEffect(() => { if (sent) refreshRef.current?.focus(); }, [sent]);
 
   return <form className="bp-rewire-composer" aria-label="Rewire composer" onSubmit={async (event) => {
     event.preventDefault();
-    if (!target || sending || sent || DEMO) return;
+    if (!target || needsNote || sending || sent || DEMO) return;
     setChoice(target.id);
     setSending(true);
     setError("");
@@ -326,42 +360,43 @@ function RewireComposer({ draft, actions, targets, note, onNote, onAction, onPic
       setSending(false);
     }
   }}>
-    <label>Action
+    <label>{plain ? "What to do" : "Action"}
       <select ref={actionRef} value={draft.action} disabled={sending || !!sent}
         onChange={(event) => { setError(""); onAction(event.target.value as RewireAction); }}>
-        {Object.entries(rewireActions).map(([id, label]) => (
-          <option key={id} value={id} disabled={!actions.includes(id as RewireAction)}>{label}</option>
+        {(Object.keys(words) as RewireAction[]).filter((id) => actions.includes(id) || (!plain && id !== "change")).map((id) => (
+          <option key={id} value={id} disabled={!actions.includes(id)}>{words[id]}</option>
         ))}
       </select>
     </label>
-    <div>Source <strong>{draft.source.label}</strong> <code>{rewireLocation(draft.source)}</code></div>
+    <div>{plain ? "On" : "Source"} <strong>{plain && draft.source.label.includes(" → ") ? draft.source.label : label(draft.source.label)}</strong>{!plain && <> <code>{rewireLocation(draft.source)}</code></>}</div>
     {showTarget && draft.target && <div>
-      Target <strong>{draft.target.label}</strong> <code>{rewireLocation(draft.target)}</code>
-      {!sent && <>{" "}<button type="button" disabled={sending} onClick={onPickTarget}>Change target</button></>}
+      {plain ? "To" : "Target"} <strong>{label(draft.target.label)}</strong>{!plain && <> <code>{rewireLocation(draft.target)}</code></>}
+      {!sent && <>{" "}<button type="button" disabled={sending} onClick={onPickTarget}>{plain ? "Pick another" : "Change target"}</button></>}
     </div>}
     {draft.action === "merge-duplicate" && draft.related?.map((node) => (
       <div key={node.id}>Related <code>{rewireLocation(node)}</code></div>
     ))}
-    <label>Owner note (optional)
-      <input value={note} maxLength={2000} disabled={sending || !!sent} onChange={(event) => onNote(event.target.value)} />
+    <label>{plain ? draft.action === "change" ? "What should change?" : "Anything to add? (optional)" : "Owner note (optional)"}
+      {plain ? <textarea rows={3} value={note} maxLength={2000} disabled={sending || !!sent} onChange={(event) => onNote(event.target.value)} />
+        : <input value={note} maxLength={2000} disabled={sending || !!sent} onChange={(event) => onNote(event.target.value)} />}
     </label>
     <label>Send to
       <select value={target?.id ?? ""} disabled={!defaultTarget || sending || !!sent || DEMO}
         onChange={(event) => { setChoice(event.target.value); setError(""); }}>
-        {!target && <option value="" disabled>{defaultTarget ? "Choose another agent" : "No live agents"}</option>}
+        {!target && <option value="" disabled>{defaultTarget ? "Choose another agent" : plain ? "Nobody is running right now" : "No live agents"}</option>}
         {eligible.map(({ id, title, labels }) => (
-          <option key={id} value={id}>{[title || id, labels.role, labels.lane].filter(Boolean).join(" · ")}</option>
+          <option key={id} value={id}>{plain ? title || "Untitled agent" : [title || id, labels.role, labels.lane].filter(Boolean).join(" · ")}</option>
         ))}
       </select>
     </label>
     <div className="bp-tools">
-      {sent ? <button ref={refreshRef} type="button" disabled={busy} onClick={refresh}>Refresh map</button>
-        : <button type="submit" disabled={!target || sending || DEMO}>{sending ? "Sending…" : "Send"}</button>}
+      {sent ? <button ref={refreshRef} type="button" disabled={busy} onClick={refresh}>{plain ? "Rebuild map" : "Refresh map"}</button>
+        : <button type="submit" className={plain ? "mock-b1" : undefined} disabled={!target || needsNote || sending || DEMO}>{sending ? "Sending…" : "Send"}</button>}
       <button type="button" onClick={onCancel}>{sent ? "Done" : "Cancel"}</button>
     </div>
     {DEMO && <p>Sending is unavailable in demo mode.</p>}
     {error && <p role="alert">Send failed. {error}</p>}
-    {sent && <p role="status">Sent to {sent}.</p>}
+    {sent && <p role="status">Sent to {sent}.{plain && " The map shows it once the change is made and you rebuild the map."}</p>}
   </form>;
 }
 
@@ -384,6 +419,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const [health, setHealth] = useState<HealthFilter>("all");
   const [search, setSearch] = useState("");
   const [showControls, setShowControls] = useState(false);
+  const [showParts, setShowParts] = useState(false);
   const [selected, setSelected] = useState<Selection>();
   const [hovered, setHovered] = useState<Selection>();
   const [center, setCenter] = useState<string>();
@@ -508,16 +544,21 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     [data, targetSourceId]);
   // Dead ends light up in place, so you still see where they sit.
   const highlightDead = skinOn && health === "dead" && !pickingTarget && !chosenTarget;
-  const map = useMemo(
-    () => pickingTarget
-      ? blueprintMap(eligibleNodes, index, "all", "", false)
-      : blueprintMap(data.nodes, index, chosenTarget || highlightDead ? "all" : health, chosenTarget ? "" : search, showControls),
-    [data, eligibleNodes, index, health, search, showControls, pickingTarget, chosenTarget, highlightDead],
-  );
+  const simple = useMemo(() => screenLinks(data), [data]);
+  // The new look opens on screens alone. Code files join when asked for, searched for, or when they are all there is.
+  const hasParts = simple.screens.length > 1 && data.nodes.some((node) => node.kind === "system");
+  const screensOnly = skinOn && hasParts && !showParts && !showControls && (pickingTarget || ((chosenTarget || !search.trim()) && (health === "all" || health === "dead")));
+  const mapEdges: readonly ScreenLink[] = screensOnly ? simple.links : data.edges;
+  const map = useMemo(() => {
+    const only = (nodes: readonly BlueprintNode[]) => screensOnly ? nodes.filter((node) => node.kind === "screen") : nodes;
+    return pickingTarget
+      ? blueprintMap(only(eligibleNodes), index, "all", "", false)
+      : blueprintMap(only(data.nodes), index, chosenTarget || highlightDead ? "all" : health, chosenTarget ? "" : search, showControls);
+  }, [data, eligibleNodes, index, health, search, showControls, pickingTarget, chosenTarget, highlightDead, screensOnly]);
   const flow = useMemo(() => {
     if (!skinOn) return layoutBlueprint(map.nodes);
     const mappedEdges: { from: string; to: string }[] = [];
-    for (const edge of data.edges) {
+    for (const edge of mapEdges) {
       const from = map.endpoints.get(edge.from);
       const to = map.endpoints.get(edge.to);
       if (from && to) mappedEdges.push({ from, to });
@@ -529,19 +570,19 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       }
     }
     return layoutBlueprintFlow(map.nodes, mappedEdges, deadIds);
-  }, [data.edges, index.issues, map, skinOn]);
+  }, [mapEdges, index.issues, map, skinOn]);
   const layout = useMemo(() => skinOn ? spreadBlueprintFlow(flow, stage) : { ...flow, colStep: undefined }, [flow, skinOn, stage]);
   const edges = useMemo(() => {
     if (pickingTarget) return [];
     const allPlacements = skinOn ? [...layout.placements.values()] : undefined;
-    return data.edges.flatMap((edge, ordinal) => {
+    return mapEdges.flatMap((edge, ordinal) => {
       const from = layout.placements.get(map.endpoints.get(edge.from) ?? "");
       const to = layout.placements.get(map.endpoints.get(edge.to) ?? "");
       if (!from || !to || (from === to && (edge.from !== from.node.id || edge.to !== to.node.id))) return [];
       const path = skinOn ? orthogonalEdgePath(from, to, ordinal, allPlacements, layout.colStep) : edgePath(from, to, ordinal);
       return [{ edge, from: from.node.id, to: to.node.id, path }];
     });
-  }, [data, layout, map, pickingTarget, skinOn]);
+  }, [mapEdges, layout, map, pickingTarget, skinOn]);
   const screenSummary = useMemo(() => {
     const screens = data.nodes.filter((node) => node.kind === "screen");
     let deadEnds = 0;
@@ -551,17 +592,22 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       if (badges.includes(healthLabels.dead)) deadEnds++;
       else if (badges.length > 0) toCheck++;
     }
+    if (!graph) return undefined;
+    if (!screens.length) return "No screens found";
+    // The scanner does not look for dead ends on a partial map, so neither count would be true.
+    if (graph.truncated) return `${screens.length} ${screens.length === 1 ? "screen" : "screens"} found${toCheck ? `, ${toCheck} to check` : ""}. Dead ends not checked: part of the project was skipped.`;
     const working = screens.length - deadEnds - toCheck;
     return [
       `${deadEnds} ${deadEnds === 1 ? "dead end" : "dead ends"}`,
       ...(toCheck ? [`${toCheck} to check`] : []),
       `${working} working ${working === 1 ? "screen" : "screens"}`,
     ].join(", ");
-  }, [data.nodes, index]);
+  }, [data.nodes, graph, index]);
   useLayoutEffect(() => {
     if (!skinOn || !graph || pickingTarget || autoSelectedFor.current === projectId) return;
     const screens = [...layout.placements.values()].map((p) => p.node);
     const firstIssue = screens.find((node) => nodeBadges(node, index.issues.get(node.id) ?? []).length > 0)
+      ?? screens.find((node) => index.controls.get(node.id)?.some((control) => nodeBadges(control, index.issues.get(control.id) ?? []).length > 0))
       ?? screens[0];
     if (firstIssue) {
       autoSelectedFor.current = projectId;
@@ -625,6 +671,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       if (!filterBlueprint([node], index.issues, health, "").length) setHealth("all");
       if (!filterBlueprint([node], index.issues, "all", search).length) setSearch("");
       if (node.kind === "control") setShowControls(true);
+      else if (node.kind === "system") setShowParts(true);
     }
     setCamera(view);
     setCenter(id);
@@ -633,20 +680,24 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const selectedNode = selected?.kind === "node" ? index.nodes.get(selected.id) : undefined;
   const selectedEdge = selected?.kind === "edge" ? edges.find(({ edge }) => edge.id === selected.id)?.edge : undefined;
   function actionsFor(node?: BlueprintNode, edge?: BlueprintEdge): RewireAction[] {
-    if (edge) return ["redirect"];
+    if (edge) return skinOn ? ["redirect", "change"] : ["redirect"];
     if (!node) return [];
     const badges = nodeBadges(node, index.issues.get(node.id) ?? []);
     const actions: RewireAction[] = [];
     if (badges.includes(healthLabels.unwired) || badges.includes(healthLabels.dead)) actions.push("wire");
     if (badges.includes(healthLabels.dead)) actions.push("remove-dead");
     if (badges.includes(healthLabels.duplicate)) actions.push("merge-duplicate");
+    if (skinOn) actions.push("change");
     return actions;
   }
   const draft = rewire.step === "compose" || rewire.step === "target" ? rewire : undefined;
   const sourceId = draft?.source.id;
   function startRewire(action: RewireAction, node?: BlueprintNode, edge?: BlueprintEdge) {
     const source = node ?? (edge && {
-      ...edge, label: [index.nodes.get(edge.from)?.label, index.nodes.get(edge.to)?.label].join(" → "),
+      ...edge, label: [edge.from, edge.to].map((id) => {
+        const name = index.nodes.get(id)?.label ?? id;
+        return skinOn ? readableLabel(name) : name;
+      }).join(" → "),
     });
     if (!source) return;
     const related = [...new Set((index.issues.get(source.id) ?? []).flatMap((issue) => issue.relatedNodeIds ?? []))]
@@ -669,7 +720,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     if (keyboard) focusInspector.current = true;
     select(selection);
     if (rewire.step === "source") {
-      const rolledUpUnwired = !showControls && node?.kind === "screen" &&
+      const rolledUpUnwired = !skinOn && !showControls && node?.kind === "screen" &&
         index.controls.get(node.id)?.some((control) => actionsFor(control).includes("wire"));
       if (rolledUpUnwired) {
         setSourceFeedback("Choose an unwired control in the inspector.");
@@ -702,6 +753,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       startRewire("wire", selectedUnwiredControl);
     }
   }
+  const deadCount = counts.dead;
   const active = hovered ?? (selectionVisible ? selected : undefined);
   const activeHasEdge = active && edges.some(({ edge, from, to }) => active.id === edge.id || [from, to, edge.from, edge.to].includes(active.id));
   const edgeState = (edge: BlueprintEdge, from: string, to: string) => {
@@ -730,7 +782,8 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   // The station frame moves this toolbar outside .bp-root, so it needs its own Esc marker.
   const mockToolbar = skinOn ? (
     <div className="bp-toolbar bp-mock-toolbar" data-owns-escape={ownsEscape}>
-      <button type="button" className="mock-t" disabled={pickingTarget} aria-pressed={health === "dead"}
+      <button type="button" className="mock-t" disabled={pickingTarget || (graph?.truncated && health !== "dead")} aria-pressed={health === "dead"}
+        title={graph?.truncated ? "Dead ends are only checked when the whole project can be read." : undefined}
         onClick={() => { setHealth(health === "dead" ? "all" : "dead"); setHovered(undefined); moveCamera(); }}>
         {health === "dead" ? "Show everything" : "Show dead ends"}
       </button>
@@ -745,15 +798,17 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
                 setHealth(filter);
                 setHovered(undefined);
                 moveCamera();
-              }}>{healthLabels[filter]} <span>{counts[filter]}</span></button>
+              }}>{plainHealth[filter]}{filter !== "all" && !(filter === "dead" && graph?.truncated) && <span>{counts[filter]}</span>}</button>
             ))}
           </div>
-          <input ref={searchRef} disabled={pickingTarget} type="search" aria-label="Search Blueprint" placeholder="Search nodes" value={search}
+          <input ref={searchRef} disabled={pickingTarget} type="search" aria-label="Search Blueprint" placeholder="Search screens, buttons and code" value={search}
             onChange={(event) => { setSearch(event.target.value); setHovered(undefined); moveCamera(); }} />
           <div className="bp-tools">
+            {hasParts && <button type="button" aria-pressed={showParts} disabled={pickingTarget}
+              onClick={() => { setShowParts(!showParts); setHovered(undefined); moveCamera(); }}>Show code files</button>}
             <button className="bp-controls" type="button" aria-pressed={showControls} disabled={pickingTarget || !controlCount}
               onClick={() => { setShowControls(!showControls); setHovered(undefined); moveCamera(); }}>
-              {showControls ? `Controls (${controlCount})` : "Show controls"}
+              Show buttons
             </button>
             <div className="bp-tools bp-zoom" role="group" aria-label="Canvas zoom">
               <button type="button" aria-label="Zoom out" onClick={() => zoom(1 / 1.25)}>−</button>
@@ -771,13 +826,11 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
                   changeRewire({ type: "toggle" });
                 } else cancelRewire();
               }}>Rewire</button>
-            <button type="button" aria-expanded={inspector} aria-controls={inspector ? "bp-inspector" : undefined}
-              onClick={() => { setToolsOpen(false); if (inspector) closeInspector(); else setInspector(true); }}>Inspector</button>
           </div>
         </div>
       </details>
       <span className="bp-mock-map-note">
-        {busy ? (graph ? "Refreshing map…" : "Loading map…") : graph?.truncated ? `Partial map of ${name}` : `Live map of ${name}`}
+        {busy ? (graph ? "Refreshing map…" : "Loading map…") : !graph ? "No map" : graph.truncated ? `Partial map of ${name}` : `Live map of ${name}`}
       </span>
     </div>
   ) : null;
@@ -831,22 +884,36 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
             onClick={() => inspector ? closeInspector() : setInspector(true)}>Inspector</button>
         </div>
       )}
-      {error && <p className="bp-notice" role="alert">Couldn’t load Blueprint. {error}</p>}
-      {graph?.truncated && <p className="bp-notice" role="status">Scan limit reached. This map shows partial results.
+      {error && <p className="bp-notice" role="alert">{skinOn && graph ? "Couldn’t rebuild the map, so this is the last one." : "Couldn’t load Blueprint."} {error}
+        {skinOn && <>{" "}<button type="button" disabled={busy} onClick={refresh}>Try again</button></>}
+      </p>}
+      {skinOn && graph?.truncated && <p className="bp-notice" role="status" title={graph.truncationReasons?.join(" ")}>
+        This project is too big to read in full, so some screens and links may be missing and dead ends are not checked.
+      </p>}
+      {highlightDead && graph && !graph.truncated && !deadCount && <p className="bp-notice" role="status">No dead ends found.</p>}
+      {!skinOn && graph?.truncated && <p className="bp-notice" role="status">Scan limit reached. This map shows partial results.
         {!!graph.truncationReasons?.length && ` ${graph.truncationReasons.join(" · ")}`}
       </p>}
       {busy && <p className="bp-notice" role="status">{graph ? "Refreshing Blueprint…" : "Loading Blueprint…"}</p>}
       {rewire.step === "source" && <p className="bp-notice" role="status">
-        {sourceFeedback || "Click an unwired control, dead screen, duplicate, or connection."}
+        {sourceFeedback || (skinOn ? "Click the screen or line you want to change." : "Click an unwired control, dead screen, duplicate, or connection.")}
       </p>}
       {rewire.step === "target" && <section className="bp-notice bp-rewire-notice" aria-label="Rewire target picker">
-        <p role="status"><strong>{rewire.source.label}</strong> selected. Click a target screen or system…</p>
+        <p role="status">{skinOn ? <>Where should <strong>{readableLabel(rewire.source.label)}</strong> lead? Click a screen on the map or pick one here.</>
+          : <><strong>{rewire.source.label}</strong> selected. Click a target screen or system…</>}</p>
+        {skinOn && <div className="bp-tools">
+          {actionsFor(index.nodes.get(rewire.source.id), mapEdges.find(({ id }) => id === rewire.source.id)).filter((action) => !needsRewireTarget(action)).map((action) => (
+            <button key={action} type="button" onClick={() => changeRewire({ type: "change-action", action })}>{plainRewireActions[action]}</button>
+          ))}
+          <button type="button" onClick={cancelRewire}>Cancel</button>
+        </div>}
         <input ref={targetSearchRef} type="search" aria-label="Search targets" placeholder="Search targets" value={targetSearch}
           onChange={(event) => setTargetSearch(event.target.value)} />
         <ul aria-label="Eligible targets">
-          {filterBlueprint(eligibleNodes, index.issues, "all", targetSearch).map((node) => <li key={node.id}>
+          {filterBlueprint(screensOnly && !targetSearch.trim() ? eligibleNodes.filter(({ kind }) => kind === "screen") : eligibleNodes, index.issues, "all", targetSearch).map((node) => <li key={node.id}>
             <button type="button" onClick={() => chooseTarget(node)}>
-              {node.label} <span>· {node.kind} · {node.route ?? locationLabel(node)}</span>
+              {skinOn ? <>{readableLabel(node.label)}{node.kind === "system" && <span> · code file</span>}</>
+                : <>{node.label} <span>· {node.kind} · {node.route ?? locationLabel(node)}</span></>}
             </button>
           </li>)}
         </ul>
@@ -866,9 +933,9 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
             moveCamera(clampViewport({ ...view, x: view.x + delta[0], y: view.y + delta[1] }, stage, layout));
           }}>
           {graph && !layout.placements.size && <p className="bp-empty">
-            {!data.nodes.length ? "No screens, controls, or systems found."
+            {!data.nodes.length ? skinOn ? "No screens found in this project yet." : "No screens, controls, or systems found."
               : health === "all" && !search && !showControls ? "Show controls to see the nodes in this scan."
-              : "No nodes match these filters."}
+              : skinOn ? "Nothing matches. Clear the search or pick Everything in Filters." : "No nodes match these filters."}
           </p>}
           <div className="bp-map" style={{
             width: layout.width, height: layout.height,
@@ -915,7 +982,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
                       setCenter(node.id);
                     }
                   }}>
-                  <strong title={node.label}>{node.label}</strong>
+                  <strong title={node.label}>{skinOn ? readableLabel(node.label) : node.label}</strong>
                   <span className="bp-badges">
                     <span>{node.adapter}</span>
                     {nodeBadges(node, index.issues.get(node.id) ?? []).map((label) => <span className="bp-badge" key={label}>{label}</span>)}
@@ -931,7 +998,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
               </marker></defs>
               {edges.map(({ edge, from, to, path }) => (
                 <g key={edge.id} className="bp-edge-target" role="button" tabIndex={composing ? -1 : 0}
-                  aria-label={`${edge.kind}: ${index.nodes.get(edge.from)?.label} to ${index.nodes.get(edge.to)?.label}`}
+                  aria-label={skinOn ? `${readableLabel(index.nodes.get(edge.from)?.label ?? "")} leads to ${readableLabel(index.nodes.get(edge.to)?.label ?? "")}` : `${edge.kind}: ${index.nodes.get(edge.from)?.label} to ${index.nodes.get(edge.to)?.label}`}
                   aria-pressed={selected?.kind === "edge" && selected.id === edge.id}
                   aria-disabled={composing || undefined}
                   data-state={edgeState(edge, from, to)}
@@ -969,15 +1036,20 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
           onToggleDetails={() => setShowDetails((prev) => !prev)}
           onChangeThis={handleChangeThis}
           canChange={canChangeSelected}
+          onWire={(control) => startRewire("wire", control)}
+          links={simple.links}
+          partial={graph?.truncated}
+          note={graph ? undefined : busy ? "Reading the project…" : "The map could not be loaded."}
           wireControl={rewire.step === "source" ? (control) => startRewire("wire", control) : undefined}
           close={() => { if (draft) cancelRewire(); else closeInspector(); }}
           actions={<div className="bp-tools bp-inspector-actions">{actionsFor(selectedNode, selectedEdge).map((action) => (
             <button key={action} type="button" onClick={() => startRewire(action, selectedNode, selectedEdge)}>
-              {rewireActions[action]}{needsRewireTarget(action) ? "…" : ""}
+              {(skinOn ? plainRewireActions : rewireActions)[action]}{needsRewireTarget(action) ? "…" : ""}
             </button>
           ))}</div>}
           composer={draft?.step === "compose" && <RewireComposer draft={draft} targets={targets} note={note}
-            actions={actionsFor(index.nodes.get(draft.source.id), data.edges.find(({ id }) => id === draft.source.id))}
+            actions={actionsFor(index.nodes.get(draft.source.id), [...mapEdges, ...data.edges].find(({ id }) => id === draft.source.id))}
+            plain={skinOn}
             onNote={setNote} onAction={(action) => changeRewire({ type: "change-action", action })}
             onPickTarget={() => { moveCamera(); changeRewire({ type: "pick-target" }); }}
             onCancel={cancelRewire} refresh={() => { refresh(); rewireToggle.current?.focus(); }} busy={busy}

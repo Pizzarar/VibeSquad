@@ -247,6 +247,7 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     cwd, createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false,
   }];
   const pageErrors = [];
+  let failGraph = false;
 
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
@@ -277,7 +278,7 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
         if (url.pathname === "/__vibesquad/leave") return route.fulfill({ json: { ok: true, projects: [{ id: project.id, keepBuilding: false }] } });
         if (url.pathname.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
         if (url.pathname === "/__vibesquad/files") return route.fulfill({ json: { cwd, files: [], truncated: false } });
-        if (url.pathname === "/__vibesquad/blueprint/graph") return route.fulfill({ json: graph });
+        if (url.pathname === "/__vibesquad/blueprint/graph") return failGraph ? route.fulfill({ status: 500, json: { error: "Disk is busy" } }) : route.fulfill({ json: graph });
         if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
         if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
         return route.continue();
@@ -384,6 +385,24 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     assert.equal(new URL(rescan.url()).searchParams.get("refresh"), "1");
     await toolbar.getByText("Live map of VibeSquad").waitFor();
 
+    // A partial scan never claims a dead-end or working count; a failed rebuild keeps the map and offers another try.
+    graph.truncated = true;
+    graph.truncationReasons = ["File cap hit (limit: 2000)."];
+    await toolbar.getByRole("button", { name: "Rebuild map" }).click();
+    await toolbar.getByText("Partial map of VibeSquad").waitFor();
+    assert.match(await root.getByTestId("bp-mock-summary").textContent(), /^10 screens found\. Dead ends not checked/);
+    assert.equal(await toolbar.getByRole("button", { name: "Show dead ends" }).isDisabled(), true);
+    graph.truncated = false;
+    delete graph.truncationReasons;
+    failGraph = true;
+    await toolbar.getByRole("button", { name: "Rebuild map" }).click();
+    await root.getByRole("alert").getByText(/this is the last one.*Disk is busy/).waitFor();
+    assert.equal(await root.locator(".bp-node").count(), 10);
+    failGraph = false;
+    await root.getByRole("button", { name: "Try again" }).click();
+    await toolbar.getByText("Live map of VibeSquad").waitFor();
+    assert.equal(await root.getByRole("alert").count(), 0);
+
     // Force dark theme right before contrast check & shot (in case app init reset dataset.theme)
     await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
     await page.waitForTimeout(100);
@@ -401,8 +420,31 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     await page.keyboard.press("Escape");
     await inspector.getByRole("form", { name: "Rewire composer" }).waitFor({ state: "hidden" });
 
-    // Verify Details expands real metadata honestly (no fake "Open screen" button)
-    assert.equal(await inspector.getByRole("button", { name: "Open screen" }).count(), 0);
+    // Every screen takes a change request: a dead end can skip the target, and an empty request cannot be sent.
+    await inspector.getByRole("button", { name: "Change this" }).click();
+    await targetPicker.getByRole("button", { name: "Describe a change" }).click();
+    const composer = inspector.getByRole("form", { name: "Rewire composer" });
+    assert.deepEqual(await composer.getByLabel("What to do").locator("option").allTextContents(), ["Connect it to a screen", "Remove it", "Describe a change"]);
+    assert.equal(await composer.getByRole("button", { name: "Send", exact: true }).isDisabled(), true);
+    await composer.getByLabel("What should change?").fill("Open this from Home.");
+    assert.equal(await composer.getByRole("button", { name: "Send", exact: true }).isDisabled(), false);
+    const [sent] = await Promise.all([
+      page.waitForRequest((request) => request.method() === "POST" && /rn-bp-lead/.test(request.url() + request.postData())),
+      composer.getByRole("button", { name: "Send", exact: true }).click(),
+    ]);
+    assert.match(sent.postData(), /Requested action: change[\s\S]*Open this from Home\./);
+    await composer.getByText(/Sent to Blueprint Lead/).waitFor();
+    await composer.getByRole("button", { name: "Done", exact: true }).click();
+    await root.locator(".bp-node").filter({ hasText: "Feature" }).click();
+    await inspector.getByText("Opened from Timeline. Leads to Darkroom and Try.", { exact: true }).waitFor();
+    await inspector.getByRole("button", { name: "Change this" }).click();
+    await composer.waitFor();
+    await page.keyboard.press("Escape");
+    await root.locator(".bp-node").filter({ hasText: "Playtest" }).click();
+
+    // Verify Details expands real metadata honestly ("Open screen" says it is not built yet and cannot be pressed)
+    const openScreen = inspector.getByRole("button", { name: "Open screen Coming soon" });
+    assert.equal(await openScreen.isDisabled(), true);
     await inspector.getByRole("button", { name: "Details" }).click();
     await inspector.getByText("src/Playtest.tsx:14", { exact: true }).first().waitFor();
     await inspector.getByRole("button", { name: "Hide details" }).click();

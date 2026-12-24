@@ -467,13 +467,13 @@ html[data-skin="final-mock"] .bp-root .bp-node {
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding: 6px 10px;
+  padding: 2px 8px;
 }
 
 html[data-skin="final-mock"] .bp-root .bp-node strong {
   font-size: 14px;
   font-weight: 700;
-  line-height: 1.2;
+  line-height: 1.3;
   color: inherit;
 }
 
@@ -716,6 +716,59 @@ html[data-skin="final-mock"] .bp-root .bp-rewire-composer {
 html[data-skin="final-mock"] .bp-root .bp-rewire-composer :is(button, input, select) {
   border-radius: 0;
   box-shadow: none;
+}
+
+html[data-skin="final-mock"] .bp-root .bp-rewire-composer textarea {
+  box-sizing: border-box;
+  width: 100%;
+  resize: vertical;
+  padding: 5px 9px;
+  border: 1px solid var(--bp-line);
+  font: inherit;
+  color: var(--bp-ink);
+  background: var(--bp-panel);
+}
+
+html[data-skin="final-mock"] .bp-root .bp-notice button {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+html[data-skin="final-mock"] .bp-root .bp-mock-actions button.mock-t:disabled {
+  background: transparent;
+  color: var(--bp-muted);
+}
+html[data-skin="final-mock"] .bp-root .bp-mock-actions button small {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+/* Buttons the scan could not follow, each with its own fix */
+html[data-skin="final-mock"] .bp-root .bp-mock-checks {
+  font-size: 13px;
+  color: var(--bp-muted);
+}
+html[data-skin="final-mock"] .bp-root .bp-mock-checks ul {
+  list-style: none;
+  margin: 4px 0;
+  padding: 0;
+}
+html[data-skin="final-mock"] .bp-root .bp-mock-checks li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--bp-body);
+}
+html[data-skin="final-mock"] .bp-root .bp-mock-checks li button {
+  flex: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  color: var(--bp-active);
+  font-weight: 600;
 }
 
 /* Light theme plain fallback */
