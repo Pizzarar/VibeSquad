@@ -795,6 +795,37 @@ for (const [width, height] of [[1440, 900], [1920, 1040]]) test(`Home final-mock
   });
 });
 
+test("Home final-mock: with nothing to decide, Start here offers the first result; a failed project feed says so and Retry recovers", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    let failing = true;
+    const { page } = await openPage({
+      routeHandlers: [
+        ...makeRoutes(),
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { ok: true, items: [], agentsOk: true } })],
+        ["**/__vibesquad/scheduler/status?project=*", route => failing ? route.fulfill({ status: 500, json: {} }) : route.fallback()],
+      ],
+      url: baseUrl + "/?view=home",
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: skinInit("dark"),
+      defaultTimeout: 10_000,
+    });
+    const start = page.getByTestId("home-start-here");
+    await start.getByText("Try Preview build A").waitFor();
+    assert.equal(await start.getByRole("link", { name: "Try it" }).getAttribute("href"), "about:blank");
+    const note = page.getByTestId("home-status-feed-error");
+    await note.waitFor();
+    await page.getByTestId("home-project-gamma").getByText("Features could not load.").waitFor();
+    await page.screenshot({ path: join(shotsDir, "home-feed-failed.png"), animations: "disabled" });
+    failing = false;
+    await note.getByRole("button", { name: /^Retry/ }).click();
+    await note.waitFor({ state: "detached" });
+    await page.getByTestId("home-project-alpha").getByText("Background indexing gate").waitFor();
+    await page.getByRole("button", { name: "Settings", exact: true }).first().click();
+    await page.waitForTimeout(800);
+    await page.screenshot({ path: join(shotsDir, "settings-1440.png"), animations: "disabled" });
+  });
+});
+
 test("Home final-mock shows honest fallbacks when feeds are empty", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
