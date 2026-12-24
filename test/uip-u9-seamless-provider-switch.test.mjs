@@ -320,7 +320,7 @@ test("useTimeline stitches the predecessor's tail ahead of the current entries",
   assert.match(timelineSrc, /direction: "tail", limit: 40, projection: "projected"/);
   assert.match(timelineSrc, /data-testid="tl-provider-switch-row"/);
   assert.match(timelineSrc, /Switched to \{it\.label \|\| "new provider"\}/);
-  assert.match(timelineSrc, /return \{ entries: combinedEntries, error, hasMore, loadingMore, loadMore, loaded \};/);
+  assert.match(timelineSrc, /return \{ entries: combinedEntries, error, hasMore: totalHasMore, loadingMore, loadMore, loaded, fillGap, fillingGap, gapError \};/);
 });
 
 test("the provider_switch divider stays visible in the text filter", () => {
