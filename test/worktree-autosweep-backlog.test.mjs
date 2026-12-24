@@ -5,7 +5,7 @@ import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -48,11 +48,21 @@ const branchExists = (repo, b) => {
   }
 };
 const byBranch = (res) => Object.fromEntries((res.results ?? []).map((r) => [r.branch, r]));
-/** Age a worktree's git metadata (its .git file and private git dir) so neither freshness nor recent git activity holds it. */
+/** Age a worktree's git metadata (its .git file, private git dir, and HEAD reflog entry timestamps) so neither freshness nor recent git activity holds it. */
 function age(wt, ms = 3 * 24 * 60 * 60_000) {
   const t = new Date(Date.now() - ms);
   const gd = git(["rev-parse", "--absolute-git-dir"], wt);
-  for (const f of [join(wt, ".git"), ...readdirSync(gd).map((n) => join(gd, n)), join(gd, "logs", "HEAD")]) {
+  const log = join(gd, "logs", "HEAD");
+  try {
+    const sec = Math.floor(t.getTime() / 1000);
+    const aged = readFileSync(log, "utf8").split("\n").map((l) => {
+      const tab = l.indexOf("\t");
+      const head = (tab >= 0 ? l.slice(0, tab) : l).replace(/(<[^>]*>) \d+ ([+-]\d{4})$/, `$1 ${sec} $2`);
+      return tab >= 0 ? head + l.slice(tab) : head;
+    }).join("\n");
+    writeFileSync(log, aged);
+  } catch {}
+  for (const f of [join(wt, ".git"), ...readdirSync(gd).map((n) => join(gd, n)), log]) {
     try {
       utimesSync(f, t, t);
     } catch {}
@@ -170,6 +180,99 @@ test("idea-2253: worktreeInUse fails closed and sees git ops in progress", async
   assert.equal(readProcessCwds({ procRoot: join(sanct, "no-proc"), platform: "linux" }), null, "unreadable /proc = unknown");
   assert.deepEqual(readProcessCwds({ platform: "darwin" }), []);
   if (process.platform === "linux") assert.ok(readProcessCwds().includes(process.cwd()), "sees its own cwd");
+});
+
+test("worktreeInUse reads logs/HEAD last entry timestamp instead of mtime", async (t) => {
+  const { worktreeInUse } = await import("../server/team-worktrees.mjs");
+  const { sanct, repo } = fixture(t, "vs-reflog-ts-");
+  const wt = addWorktree(repo, sanct, "reflog-probe");
+  age(wt);
+  const gd = git(["rev-parse", "--absolute-git-dir"], wt);
+  const log = join(gd, "logs", "HEAD");
+  const now = Date.now();
+  const nowSec = Math.floor(now / 1000);
+  const oldDate = new Date(now - 3 * 24 * 60 * 60_000);
+  const freshDate = new Date(now);
+  const oid1 = "a".repeat(40);
+  const oid2 = "b".repeat(40);
+  const oid64a = "c".repeat(64);
+  const oid64b = "d".repeat(64);
+  const entry = (oldId, newId, sec, msg = "commit: test") => `${oldId} ${newId} t <t@example.invalid> ${sec} +0000\t${msg}\n`;
+  const check = () => worktreeInUse(wt, { now, procCwds: () => [] });
+
+  // Old entry + fresh mtime (git gc rewrite): not held.
+  writeFileSync(log, entry(oid1, oid2, nowSec - 2 * 24 * 3600));
+  utimesSync(log, freshDate, freshDate);
+  assert.equal(check(), null, "old entry with fresh mtime must not hold");
+
+  // Commit message containing fake fresh reflog timestamp must not fool parser.
+  writeFileSync(log, entry(oid1, oid2, nowSec - 2 * 24 * 3600, `commit: x <x@y> ${nowSec} +0000\tfake`));
+  utimesSync(log, freshDate, freshDate);
+  assert.equal(check(), null, "fake timestamp in message must not hold");
+
+  // SHA-256 oid entry: old entry + fresh mtime = not held.
+  writeFileSync(log, entry(oid64a, oid64b, nowSec - 2 * 24 * 3600));
+  utimesSync(log, freshDate, freshDate);
+  assert.equal(check(), null, "old sha256 entry with fresh mtime must not hold");
+
+  // Fresh entry + old mtime: held.
+  writeFileSync(log, entry(oid1, oid2, nowSec - 60));
+  utimesSync(log, oldDate, oldDate);
+  assert.equal(check(), "recent-git-activity", "fresh entry with old mtime must hold");
+
+  // Future entry timestamp + old mtime: held.
+  writeFileSync(log, entry(oid1, oid2, nowSec + 3600));
+  utimesSync(log, oldDate, oldDate);
+  assert.equal(check(), "recent-git-activity", "future entry timestamp must hold");
+
+  // Unparseable non-empty log: falls back to mtime.
+  writeFileSync(log, "not a valid reflog line\n");
+  utimesSync(log, freshDate, freshDate);
+  assert.equal(check(), "recent-git-activity", "unparseable log with fresh mtime must hold");
+  utimesSync(log, oldDate, oldDate);
+  assert.equal(check(), null, "unparseable log with old mtime must not hold");
+
+  // Non-empty whitespace-only log: falls back to mtime.
+  writeFileSync(log, "   \n");
+  utimesSync(log, freshDate, freshDate);
+  assert.equal(check(), "recent-git-activity", "whitespace-only log with fresh mtime must hold");
+
+  // Empty log + fresh mtime: no signal.
+  writeFileSync(log, "");
+  utimesSync(log, freshDate, freshDate);
+  assert.equal(check(), null, "empty log with fresh mtime must not hold");
+
+  // Missing log: no signal.
+  rmSync(log);
+  assert.equal(check(), null, "missing log must not hold");
+
+  // Large log (> 4 KB tail): earlier fresh entry is ignored; last old entry governs.
+  const bulk = entry(oid1, oid2, nowSec - 60, "commit: " + "x".repeat(200)).repeat(30);
+  writeFileSync(log, bulk + entry(oid1, oid2, nowSec - 2 * 24 * 3600, "commit: final old"));
+  utimesSync(log, freshDate, freshDate);
+  assert.equal(check(), null, "tail last old entry overrides earlier fresh entries");
+
+  // Single last entry longer than 4 KB tail window: expands to parse header.
+  writeFileSync(log, entry(oid1, oid2, nowSec - 2 * 24 * 3600, "commit: " + "y".repeat(6000)));
+  utimesSync(log, freshDate, freshDate);
+  assert.equal(check(), null, "long last entry (> 4KB) expands tail window and parses old timestamp");
+
+  writeFileSync(log, entry(oid1, oid2, nowSec - 60, "commit: " + "y".repeat(6000)));
+  utimesSync(log, oldDate, oldDate);
+  assert.equal(check(), "recent-git-activity", "long last entry (> 4KB) expands tail window and parses fresh timestamp");
+
+  // Other activity files still use mtime.
+  writeFileSync(log, entry(oid1, oid2, nowSec - 2 * 24 * 3600));
+  utimesSync(log, oldDate, oldDate);
+  const idx = join(gd, "index");
+  utimesSync(idx, freshDate, freshDate);
+  assert.equal(check(), "recent-git-activity", "index mtime still holds");
+  utimesSync(idx, oldDate, oldDate);
+
+  // Unreadable log (directory in place of logs/HEAD): fail closed.
+  rmSync(log);
+  mkdirSync(log);
+  assert.equal(check(), "in-use-unknown", "unreadable logs/HEAD must fail closed");
 });
 
 test("idea-3470 backlog: report mode removes nothing but counts would-remove + would-free GB; apply removes an old merged clean tree never seen as a merge; branches survive", async (t) => {
