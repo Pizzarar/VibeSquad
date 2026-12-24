@@ -197,7 +197,7 @@ test("scope takes strictest changed path including reverted files, plus writer a
   f.unit(4, { stakes: "tierA-invariant" });
   f.unit(5, {}, { stakes: "tierA-security" });
   f.unit(6, { stakes: "mechanical" }, { stakes: "mechanical" });
-  f.unit(7, { range: f.change("src/cards/limits.ts") });
+  f.unit(7, { range: f.change("server/limits.ts") });
   f.unit(8, { range: f.reverted("src/cards/remote.ts") });
   f.unit(9, { labels: { "vs.route": "stakes=tierA-invariant" } });
   f.unit(10, { labels: { "vs.risk": JSON.stringify([{ floor: "tierA-security" }]) } });
@@ -206,6 +206,16 @@ test("scope takes strictest changed path including reverted files, plus writer a
     "tierA-invariant", "tierA-security", "mechanical", "tierA-invariant", "tierA-security", "tierA-invariant", "tierA-security"]);
   assert.ok(s.records.every(r => !r.clean && !r.eligible));
   assert.ok(s.groups.every(g => !g.eligible && !g.qualified));
+});
+
+test("narrowed src/ non-credential filename stays normal in earned trust", async t => {
+  const f = fixture(t);
+  f.unit(1, { range: f.change("src/cards/limits.ts") });
+  const [record] = (await f.read()).records;
+  assert.equal(record.area, "src/cards");
+  assert.equal(record.stakes, "normal");
+  assert.equal(record.eligible, true);
+  assert.equal(record.clean, true);
 });
 
 test("mixed model lines and multiple areas freeze every plausible group", async t => {
