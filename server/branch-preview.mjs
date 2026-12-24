@@ -160,6 +160,12 @@ export function previewBadge({ project, ref, repoRoot, pinnedSha, home }) {
   return { ref, pinnedSha, tipSha: tip, behind, resolved: resolvedSince(project, ref, pinnedSha, { home, repoRoot, tip }) };
 }
 
+/** What a build is called on screen: its last commit's subject without the type prefix and lane tag. */
+export function plainSubject(subject) {
+  const text = String(subject ?? "").replace(/^(?:WIP[:\s]+)?(?:[a-z]+(?:\([^)]*\))?!?:|Merge \S+:)\s*/i, "").replace(/\s*\(@[^)]*\)\s*$/, "").trim();
+  return text ? (text[0].toUpperCase() + text.slice(1)).slice(0, 120) : null;
+}
+
 /** Current state of a preview (pinned sha, running, badge) or null when none was started. */
 export function previewStatus({ project, ref, repoRoot, home }) {
   const rec = readPreview(project, ref, { home });
@@ -302,6 +308,7 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     // Badge generation reads the hit store and can fail. Validate it before publishing the stamp or
     // registering a playable version, so a malformed store cannot strand a ready build in the queue.
     const badge = previewBadge({ project, ref, repoRoot, pinnedSha: sha, home });
+    const title = plainSubject(git(repoRoot, "log", "-1", "--format=%s", sha));
     // Publish the new stamp before the first ledger sweep so an old-SHA hit cannot promote in an
     // already-swept lane. The catch restores the old pin if any sweep fails.
     writeFileSync(pinPath, JSON.stringify({
@@ -328,14 +335,14 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
       const updatedVer = await updateVersionLaunch(
         project,
         reuseVersion,
-        { runnablePath: sc.path, launchScript: url, meta: { preview: true, pinned: true, port, url } },
+        { runnablePath: sc.path, launchScript: url, meta: { preview: true, pinned: true, port, url, ...(title && { title }) } },
         registerOpts,
       );
       if (updatedVer) versionId = updatedVer.versionId;
     }
     if (!versionId) {
       versionId = (await registerVersion({ project, commit: sha, kind: "worktree", branch: ref, label: `preview ${ref}@${sha.slice(0, 8)}`,
-        runnablePath: sc.path, launchScript: url, createdBy, meta: { preview: true, pinned: true, port, url } }, registerOpts)).versionId;
+        runnablePath: sc.path, launchScript: url, createdBy, meta: { preview: true, pinned: true, port, url, ...(title && { title }) } }, registerOpts)).versionId;
       registeredNewVersion = true;
     }
     const previewId = randomBytes(8).toString("hex");

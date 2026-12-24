@@ -714,3 +714,36 @@ test("recent action telemetry keeps the newest ten valid records and strips ever
   assert.equal(tel.lastFocusedNode.length, 300);
   assert.deepEqual(api.sanitizeTesterTelemetry({ recentActions: "raw", lastFocusedNode: {} }, { keepUnknown: true }), {});
 });
+
+test("a mark on a branch build names the branch, reaches the agent still building it, and keeps its hit after the build is replaced", async (t) => {
+  const { listHits } = await import("../server/preview-hits.mjs");
+  const projectDir = join(HOME, "playable-versions", "efi");
+  mkdirSync(projectDir, { recursive: true });
+  const commit = "d".repeat(40), version = { versionId: "pv_test_dddddd", commit, branch: "slower-roach", status: "ready", createdAt: "2026-12-15T00:00:00Z" };
+  const save = (row) => writeFileSync(join(projectDir, "versions.json"), JSON.stringify({ schemaVersion: 1, versions: [row] }));
+  const builder = { ...agent("rn-builder", "efi", "efi", "worker"), cwd: join(HOME, "worktrees", "efi", "slower-roach") };
+  AGENTS.push(builder, { ...builder, id: "rn-old", archivedAt: "2026-12-14T00:00:00Z" }, { ...builder, id: "rn-other", labels: { team: "oth", lane: "oth", role: "worker" } });
+  t.after(() => { AGENTS.splice(-3); rmSync(join(projectDir, "versions.json")); });
+  const send = async (text, intent) => {
+    prompts.length = 0;
+    const r = await ownerReport({ teamId: "EFI", text, intent, telemetry: { versionId: version.versionId, buildHash: commit, scene: "/level-2#boss" } });
+    assert.equal(r.status, 200, r.body);
+    return r.json();
+  };
+  save(version);
+  const first = await send("wind-up too fast", "apply");
+  assert.equal(first.toldBuilder, true);
+  assert.match(cardById(first.cardId).text, /- Seen on: branch slower-roach at dddddddddd\n- When fixed on that branch: vs version preview slower-roach --fixed/);
+  assert.deepEqual(prompts.map((p) => p.id), ["rn-efibuddy", "rn-builder"]);
+  assert.ok(prompts[1].text.includes("wind-up too fast") && prompts[1].text.includes(`--fixed ${first.cardId}`));
+
+  const note = await send("love this", "note");
+  assert.equal(note.toldBuilder, undefined);
+  assert.deepEqual(prompts, [], "a note asks nobody for work");
+
+  save({ ...version, status: "pruned" });
+  const late = await send("seen on the old one", "apply");
+  assert.equal(late.toldBuilder, true);
+  const hits = listHits("efi", { home: HOME }).filter((h) => [first.cardId, late.cardId].includes(h.meta?.reportId));
+  assert.deepEqual(hits.map((h) => [h.ref, h.sha, h.meta.bookmark.scene]), Array(2).fill(["slower-roach", commit, "/level-2#boss"]));
+});

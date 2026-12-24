@@ -9,7 +9,8 @@ import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
 import { appendTesterThreadLine, isOwnerPlaytestCard, isTesterCard, OWNER_PLAYTEST_SOURCE, readTesterThread, testerThreadLines } from "./tester-thread.mjs";
 import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
-import { fileRiffHit, sanitizeBucket, sanitizeBuildId } from "./riff-hit.mjs";
+import { fileRiffHit, sanitizeBucket, sanitizeBuildId, versionCommit } from "./riff-hit.mjs";
+import { listTryOptions, startTryBuild } from "./try-builds.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { linesFromEnd, tailLines } from "./log-tail.mjs";
 import { handleSchedulesApi } from "./schedules.mjs";
@@ -2530,6 +2531,27 @@ async function handleEvidence(req, res, path, caller, rootDir, opts) {
   }
 }
 
+/** GET ?project= -> what the owner can try. POST { project, ref, refresh? } -> build it on its own port. Owner only: it runs branch code. */
+async function handleTryBuilds(req, res, caller, rootDir, opts) {
+  if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "owner-only" });
+  const read = req.method === "GET";
+  if (!read && req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  try {
+    const body = read ? { project: new URL(req.url, "http://x").searchParams.get("project") } : await readCleanBody(req);
+    const project = typeof body.project === "string" ? body.project.toLowerCase() : null;
+    if (!playable.isValidProjectSlug(project)) return sendJson(res, 400, { ok: false, error: "Invalid project slug" });
+    const repoRoot = opts.repoRoot ?? laneWorkingDir(project, project, rootDir);
+    if (!repoRoot) return sendJson(res, 404, { ok: false, error: "This project has no folder on this computer." });
+    const scope = { project, repoRoot, home: opts.homeDir };
+    if (read) return sendJson(res, 200, { ok: true, options: await listTryOptions(scope) });
+    const { state } = await startTryBuild({ ...scope, ref: body.ref, refresh: body.refresh === true, createdBy: "owner", ...opts.tryPreview });
+    return sendJson(res, 202, { ok: true, state });
+  } catch (e) {
+    const status = e?.code === "BAD_REF" ? 400 : [400, 404, 413, 429].includes(e?.status) ? e.status : null;
+    return status ? sendJson(res, status, { ok: false, error: e.message }) : sendServerError(res, e, "try builds");
+  }
+}
+
 async function handleJudgments(req, res, path, caller, rootDir, opts, principal = null) {
   const create = req.method === "POST" && path === JUDGMENTS_PATH;
   const playtest = create && caller.kind === "playtest" && Boolean(principal);
@@ -4080,9 +4102,29 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
   }
 }
 
+/** The agent still working in the branch's own folder hears about the mark too. Bugs keeps the card, so nobody fixes it twice. */
+async function tellBuilder(backend, team, branch, card, text, alreadyTold) {
+  try {
+    const agents = await backend.listAgents();
+    const builder = agents.filter(a => !a.archivedAt && a.id !== alreadyTold && a.labels?.role !== "review" && !["closed", "error"].includes(a.status)
+      && sameId(a.labels?.team, team.id) && typeof a.cwd === "string" && basename(a.cwd) === branch)
+      .sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")))[0];
+    if (!builder) return false;
+    await backend.sendAgentPrompt(builder.id, `The owner tried your build of ${branch} and marked it (card:${card.id}, with the Bugs agent):\n${sanitizeTesterInput(text)}\n`
+      + `If you are still working on this branch, agree with the Bugs agent who fixes it. Once the fix is committed: vs version preview ${branch} --fixed ${card.id}`, { serverPing: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Park, attach and deliver one validated tester report; resolves to the POST /tester/report answer body. */
 async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient = null, clientReportId = null, submittedVersionId = null }) {
-  const card = await parkTesterCard(caller, team, laneId, testerReportMarkdown(caller, text, telemetry), rootDir, telemetry, clientReportId);
+  const build = await versionCommit(process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"), String(team.id).toLowerCase(), telemetry.versionId ?? submittedVersionId, { anyStatus: true });
+  // Whoever picks this up needs the branch it was seen on, and how to tell the Try page that it is fixed.
+  const buildFacts = build?.branch && isOwnerPlaytest(caller) && telemetry.intent === "apply"
+    ? `\n- Seen on: branch ${build.branch} at ${build.commit.slice(0, 10)}\n- When fixed on that branch: vs version preview ${build.branch} --fixed <this card's id>` : "";
+  const card = await parkTesterCard(caller, team, laneId, testerReportMarkdown(caller, text, telemetry) + buildFacts, rootDir, telemetry, clientReportId);
   const out = { ok: true, cardId: card.id, laneId, intent: card.intent };
   if (shot) {
     try {
@@ -4104,6 +4146,7 @@ async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, r
   out.delivered = d.delivered;
   if (d.deliveryError) out.deliveryError = d.deliveryError;
   if (d.reason) out.reason = d.reason;
+  if (build?.branch && isOwnerPlaytest(caller)) out.toldBuilder = await tellBuilder(backend, team, build.branch, card, text, d.agentId);
   out.threadAgentId = d.agentId ?? (await testerIntakeAgentFor(backend, team))?.id ?? null;
   return out;
 }
@@ -4359,6 +4402,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === JUDGMENTS_PATH || path.startsWith(JUDGMENTS_PATH + "/")) {
       const principal = path === JUDGMENTS_PATH && req.method === "POST" ? ownerPlaytestPrincipal(req, caller) : null;
       return handleJudgments(req, res, path, caller, rootDir, { homeDir: opts.homeDir }, principal);
+    }
+    if (path === "/__vibesquad/try-builds") {
+      return handleTryBuilds(req, res, caller, rootDir, { homeDir: opts.homeDir, repoRoot: opts.repoRoot, tryPreview: opts.tryPreview });
     }
     if (path === VERSIONS_PATH || path.startsWith(VERSIONS_PATH + "/")) {
       return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });

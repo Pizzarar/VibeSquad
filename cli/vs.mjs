@@ -19,7 +19,7 @@ import { BUILTIN_SKILLS_PATH, confinedSkillFiles } from "../server/vs-skills.mjs
 import { createHash } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 
 if (process.platform === "win32") {
   process.stdout.setDefaultEncoding?.("utf8");
@@ -395,6 +395,7 @@ export function parseArgs(argv) {
     "stepTimeout",
     "hit",
     "reproJson",
+    "fixed",
     "buildRevision",
   ]);
   const schedulerFields = new Set(["targetBranch", "retries", "attempt", "workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
@@ -4154,7 +4155,7 @@ async function commandVersion(flags) {
       break;
     case "preview": {
       // TS2: build + serve a branch on its own port; local (no server route): the live runtime is never touched.
-      if (!id || positionalRef) usage("preview <branch> [--stop|--refresh|--status|--hit <text> [--repro-json <argv-json>]|--verify]");
+      if (!id || positionalRef) usage("preview <branch> [--stop|--refresh|--status|--hit <text> [--repro-json <argv-json>]|--verify|--fixed <card-id>]");
       const bp = await import("../server/branch-preview.mjs");
       const ph = await import("../server/preview-hits.mjs");
       const repoRoot = resolveMainCheckout(ctx.cwd);
@@ -4169,6 +4170,16 @@ async function commandVersion(flags) {
         if (!pv) throw new Error("no preview for that branch: start it first (vs version preview <branch>)");
         result = await ph.addHit({ project, ref: id, sha: pv.pinnedSha, text: flags.hit, repro, ...(previewLane ? { lane: previewLane } : {}) });
         line = `hit ${result.id} at ${result.sha.slice(0, 8)} (${result.status})`;
+      } else if (flags.fixed !== undefined) {
+        // The fix is the branch tip. The Try page then says which mark the next build fixes.
+        const card = String(flags.fixed).replace(/^(?:card:|#)/, "");
+        const hits = ph.listHits(project, { ref: id }).filter((h) => h.status === "open" && h.meta?.reportId === card);
+        if (!hits.length) throw new Error(`no open mark for card ${card} on ${id}`);
+        const tip = execFileSync("git", ["rev-parse", "--verify", `refs/heads/${bp.checkRef(id)}^{commit}`], { cwd: repoRoot, encoding: "utf8" }).trim();
+        if (hits.some((h) => h.sha === tip)) throw new Error("the branch has no commit newer than the build the mark was made on: commit the fix first");
+        result = [];
+        for (const h of hits) result.push(await ph.resolveHit({ project, id: h.id, resolvedSha: tip, ...(previewLane ? { lane: previewLane } : {}) }));
+        line = `card ${card} fixed at ${tip.slice(0, 8)}: the owner's Try page now offers the newer build`;
       } else if (flags.verify) {
         const buildRevision = flags.buildRevision !== undefined ? parseNonNegInt(flags.buildRevision, "--build-revision") : undefined;
         result = await ph.verifyOpenHits({

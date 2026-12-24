@@ -3,6 +3,10 @@
 import { createServer } from "node:http";
 import { createReadStream, fstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { extname, join, normalize, resolve, sep } from "node:path";
+import { withTryPlace } from "./try-place.mjs";
+
+/** Only a cockpit on this computer may show a build in a frame. */
+const FRAME_RULE = "frame-ancestors http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*";
 
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg",
@@ -34,7 +38,12 @@ export function createPreviewServer(distDir, cfg = null) {
     if (!file) { res.statusCode = 404; return res.end("not found"); }
     res.setHeader("content-type", MIME[extname(file).toLowerCase()] ?? "application/octet-stream");
     res.setHeader("cache-control", "no-store");
-    res.setHeader("x-frame-options", "DENY");
+    res.setHeader("content-security-policy", FRAME_RULE);
+    // The Try page frames a build with no origin of its own, so the build's own module scripts and fonts arrive as origin "null".
+    if (req.headers.origin === "null") res.setHeader("access-control-allow-origin", "null");
+    if (req.method === "GET" && extname(file).toLowerCase() === ".html" && req.headers["sec-fetch-dest"] === "iframe") {
+      try { return res.end(withTryPlace(readFileSync(file, "utf8"))); } catch { return res.destroy(); }
+    }
     createReadStream(file).on("error", () => res.destroy()).pipe(res);
   });
 }

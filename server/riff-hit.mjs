@@ -69,7 +69,8 @@ export async function fileRiffHit({ home, project, text, tel, card, shot, submit
     if (found && hasHash && !agree(found.commit)) return { skipped: "sha-mismatch" };
     const sha = found?.commit ?? (hasHash ? tel.buildHash : null);
     if (!sha) return { skipped: "no-sha" };
-    let ref = found?.branch ?? "master";
+    // A build replaced while the owner still had it open is no longer ready, but it was still that branch.
+    let ref = found?.branch ?? (hasHash ? submitted?.branch : null) ?? "master";
     try { checkRef(ref); } catch { ref = "master"; }
     const meta = buildHitMeta({ reportId: card.id, tel, screenshotRef: shot ? `inbox:${card.id}` : null });
     const hit = await addHitImpl({ project, ref, sha, text: String(text).slice(0, 4000), repro: null, home, meta });
