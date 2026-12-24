@@ -77,7 +77,7 @@ test("the hub, All projects and an unknown project keep their chat", () => {
 test("the right stack posts only to the resolved target and offers a start action when nobody is live", () => {
   const src = readFileSync(new URL("../src/ShellV2RightStack.tsx", import.meta.url), "utf8");
   assert.match(src, /const overlord = target\.agent \?\? undefined;/);
-  assert.match(src, /<AgentDrawer key=\{overlord\.id\} agent=\{overlord\}/);
+  assert.match(src, /<AgentDrawer key=\{handoffMountKey\(overlord\)\} agent=\{overlord\}/);
   assert.match(src, /data-target-id=\{overlord\.id\}/);
   assert.match(src, /Start Overlord/);
 });
