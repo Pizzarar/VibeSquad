@@ -1003,10 +1003,14 @@ function logLinesStep(file, maxBytes) {
   return !c || c.size !== -1;
 }
 
+/** Folds the appended bytes into a copy: a rollup paused between steps keeps the entries it already read, so its totals and
+ * per-agent numbers stay in agreement when a spawn's budget check (outside usageQueue) folds a new turn meanwhile.
+ * structuredClone keeps the identities shared inside one entry (pendingMeter.bucket is a buckets value). */
 function refreshFile(file, stat) {
   let st = usageFiles.get(file);
   if (st && st.size === stat.size && st.mtimeMs === stat.mtimeMs) return st;
   if (!st || stat.size < st.offset) st = { offset: 0, provider: "unknown", model: "unknown", lane: "", role: "", prevCost: 0, buckets: new Map(), turns: 0, firstLine: "", firstLineDone: false, lastLine: "", curLine: "", msgVerdict: null, priorPass: false, roleOnly: false, pass: false, handoff: false, handedOff: false, catchupDone: false, catchupCapped: false, curTurnDispatched: false, curTrigger: "none", hasTurnTrigger: false, title: "", profile: undefined, cwd: undefined, createdAt: undefined, firstTs: undefined, lastTs: undefined, workingMs: 0, runningSince: undefined, exited: false, exitError: false, exitTs: undefined, errors: 0, lastError: "", lastErrorTs: undefined };
+  else st = structuredClone(st);
   const buf = readTail(file, st.offset, stat.size);
   const lastNl = buf.lastIndexOf(10);
   if (lastNl >= 0) {
@@ -4985,10 +4989,12 @@ function agentLogSources(dir, liveNames, arch) {
   return out;
 }
 
-/** Brings usageFiles (agent logs) and logLineFiles (vs logs) up to date without holding the loop; returns the agent files folded. */
+/** Brings usageFiles (agent logs) and logLineFiles (vs logs) up to date without holding the loop; returns the agent files folded (path -> entry).
+ * A budget check may run beside a warm-up: each file is folded in one synchronous step, so whichever gets there first reads it
+ * and the other only stats it. No log is read twice. */
 async function warmUsageCaches(home, { forBudget = false, retryMove = true } = {}) {
   const homeDir = home || vibesquadHome();
-  const warmed = new Set();
+  const warmed = new Map();
   if (isForbiddenRealHome(homeDir)) return warmed;
   const dir = join(homeDir, "runner", "agents");
   let names = [];
@@ -5001,7 +5007,7 @@ async function warmUsageCaches(home, { forBudget = false, retryMove = true } = {
   let toStat = sources;
   if (arch.folded) {
     toStat = [];
-    for (const x of sources) { if (x.archived && usageFiles.has(x.file) && !usageFiles.get(x.file).pendingMeter) warmed.add(x.file); else toStat.push(x); }
+    for (const x of sources) { const st = x.archived ? usageFiles.get(x.file) : null; if (st && !st.pendingMeter) warmed.set(x.file, st); else toStat.push(x); }
   }
   if (!arch.folded && arch.names.length) archiveFolds += 1;
   for (let i = 0; i < toStat.length; i += USAGE_STAT_BATCH) {
@@ -5013,8 +5019,8 @@ async function warmUsageCaches(home, { forBudget = false, retryMove = true } = {
       if (!s) continue;
       const cur = usageFiles.get(files[k]);
       // A concurrent warm already folded a newer state: an older stat must not read as a truncation (refreshFile would refold from 0).
-      if (cur && s.mtimeMs < cur.mtimeMs) { warmed.add(files[k]); continue; }
-      try { refreshFile(files[k], s); warmed.add(files[k]); } catch { /* unreadable now: getUsage retries it */ }
+      if (cur && s.mtimeMs < cur.mtimeMs) { warmed.set(files[k], cur); continue; }
+      try { warmed.set(files[k], refreshFile(files[k], s)); } catch { /* unreadable now: getUsage retries it */ }
       if (performance.now() - sliceStart > USAGE_SLICE_MS) { await yieldLoop(); sliceStart = performance.now(); }
     }
   }
@@ -5027,7 +5033,7 @@ async function warmUsageCaches(home, { forBudget = false, retryMove = true } = {
       if (!retryMove) throw new Error("Incomplete runner usage");
       archiveIndex.delete(homeDir);
       const retry = await warmUsageCaches(homeDir, { forBudget, retryMove: false });
-      const found = new Set([...retry].map(file => basename(file)));
+      const found = new Set([...retry.keys()].map(file => basename(file)));
       if (sources.some(x => !found.has(x.n))) throw new Error("Missing runner usage");
       return retry;
     }
@@ -5061,8 +5067,8 @@ async function poolTotals(home, pool, now, session) {
     totals.set(day, combine(totals.get(day) ?? 0, row.costUsd));
     counts.set(day, combine(counts.get(day) ?? 0, count));
   }
-  for (const file of await warmUsageCaches(home, { forBudget: true })) {
-    const st = usageFiles.get(file);
+  for (const [file, folded] of await warmUsageCaches(home, { forBudget: true })) {
+    const st = usageFiles.get(file) ?? folded; // a rollup beside this check may just have dropped a file newer than its listing
     if (session?.id && session.sessionId && basename(file) === session.id + ".jsonl" && session.sessionId === st.meterSession)
       baseline = st.prevCost;
     for (const b of st.buckets.values()) if ((b.costUsd !== 0 || b.unpricedTurns) && matches(b)) add(b.day, b);
