@@ -58,6 +58,7 @@ import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
 import { ThinkingSpacePill } from "./ThinkingSpacePill";
 import { applyFromConversation } from "./ApplyToPromiseSheet";
+import { focusOneChat } from "./prefillOverlordChat";
 import { BoringHome } from "./BoringHome";
 import * as DecisionDesk from "./BoringDecisionDesk";
 import { applyAllPreset } from "./decisionFilter";
@@ -749,6 +750,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     coldHome.current = null;
     if (land.sel && land.view) {
       if (land.view.team.id !== view?.team.id) onSelectSquad(land.view.team.id);
+      if (mockSingleBar && land.sel.laneId === "_overlord") {
+        if (coldUsage.current) coldUsage.current = false;
+        else { setProjectOverview(false); setMode("project"); focusOneChat(activeAgentId); }
+        return;
+      }
       setSelectedLaneId(land.sel.laneId);
       if (land.sel.role === "worker") setSelectedWorkerId(activeAgentId);
       else { setSelectedRole(land.sel.role); setSelectedWorkerId(null); }
@@ -818,6 +824,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const openAgentIn = (v: TeamView, agentId: string) => {
     if (v.team.id !== view?.team.id) onSelectSquad(v.team.id);
     const sel = boringSelectionForAgent(v, agentId);
+    if (mockSingleBar && sel?.laneId === "_overlord") {
+      setProjectOverview(false);
+      setMode("project");
+      focusOneChat(agentId);
+      return;
+    }
     setSelectedLaneId(sel?.laneId ?? null);
     if (sel && sel.role !== "worker") setSelectedRole(sel.role);
     setSelectedWorkerId(sel?.role === "worker" ? agentId : null);
@@ -898,6 +910,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     }
     setProjectOverview(false);
     if (land.mode === "chat") {
+      if (mockSingleBar && land.sel?.laneId === "_overlord") {
+        setProjectOverview(false);
+        setMode("project");
+        focusOneChat(land.agentId ?? undefined);
+        return;
+      }
       if (land.sel) {
         setSelectedLaneId(land.sel.laneId);
         if (land.sel.role === "worker") setSelectedWorkerId(land.agentId);
@@ -943,6 +961,13 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     setMode("chat");
   };
   const pickCore = (laneId: "_overlord" | "_riffbot", agentId: string | null, teamId?: string) => {
+    if (mockSingleBar && laneId === "_overlord" && agentId) {
+      if (teamId && teamId !== view?.team.id) onSelectSquad(teamId);
+      setProjectOverview(false);
+      setMode("project");
+      focusOneChat(agentId);
+      return;
+    }
     if (!agentId && (!teamId || teamId === view?.team.id) && panes.split && shiftHeld()) return openRightSlotCard(laneId);
     if (teamId && teamId !== view?.team.id) onSelectSquad(teamId);
     enterSlotLane(laneId);
