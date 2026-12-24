@@ -1378,3 +1378,36 @@ html[data-skin="final-mock"] .bdd-mock-win .ask-code {
   font-size: 0.9em;
   overflow-wrap: anywhere;
 }
+
+/* More > Who is working now: name, state and age on one line, the last finished thing on its own row and never cut. */
+html[data-vibe="boring"][data-skin="final-mock"] .boring-decision-strip.is-plain .boring-decision-strip-line {
+  grid-template-columns: 10px minmax(0, 1fr) auto auto;
+  align-items: baseline;
+  gap: 2px 8px;
+  padding: 6px 8px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .boring-decision-strip.is-plain .boring-decision-strip-lane-name {
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .boring-decision-strip.is-plain .boring-decision-strip-state {
+  font: 600 12px/18px var(--sans);
+  color: var(--text-1);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .boring-decision-strip.is-plain .boring-decision-age {
+  grid-row: 1;
+  grid-column: 4;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .boring-decision-strip.is-plain :is(.boring-decision-strip-event, .boring-decision-strip-event > span:last-child) {
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .boring-decision-strip.is-plain .boring-decision-strip-event {
+  grid-row: 2;
+  grid-column: 2 / -1;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .boring-decision-strip.is-plain :is(.boring-decision-strip-event, .boring-decision-muted, .boring-decision-age) {
+  color: var(--text-2);
+}
