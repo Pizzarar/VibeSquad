@@ -258,7 +258,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     onDirectionOpened();
   }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit]);
   const [host, setHost] = useState<Element | null>(null);
-  const selected = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
+  const chosen = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
+  // The new look has no Build page: a project with no page open shows its Timeline. The selection itself stays closed, so Back and Forward still work.
+  const selected = timelineInUrl && (!chosen || chosen === "__closed__") ? "timeline" : chosen;
   const matchedTab = selected ? orderedTabs.find(item => item.id === selected) : undefined;
   const tab = matchedTab ?? stationTabs[0];
   // Final mock: a Feature page is opened from the Timeline, so that tab stays lit. Home and Decide are not the cockpit, so it never lights there.
@@ -521,8 +523,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         setDropTarget(null);
       }}>
       <button type="button" id={`station-tab-${item.id}`} aria-pressed={!panelHidden && activeTabIdForUi === item.id}
-        aria-label={mockNotReadyInMore ? `${item.label} (not ready) — ${item.forLine}` : next ? (isMock ? `${item.label} (not ready)` : `${item.label}, Next`) : undefined}
-        title={item.forLine} draggable
+        aria-label={mockNotReadyInMore ? `${item.label} (coming soon) — ${item.forLine}` : next ? (isMock ? `${item.label} (coming soon)` : `${item.label}, Next`) : undefined}
+        title={mockNotReadyInMore ? `Coming soon: ${item.forLine}` : item.forLine} draggable={!mockNotReadyInMore} disabled={mockNotReadyInMore}
         onDragStart={event => {
           event.dataTransfer.effectAllowed = "move";
           event.dataTransfer.setData("application/x-vibesquad-station", item.id);
@@ -544,14 +546,14 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
           <span className="shell-v2-mock-tab-copy">
             <span className="shell-v2-mock-tab-head">
               <span className="shell-v2-mock-tab-label">{item.label}</span>
-              <span className="shell-v2-mock-not-ready">Not ready</span>
+              <span className="shell-v2-mock-not-ready">Coming soon</span>
             </span>
             <span className="shell-v2-mock-tab-for">{item.forLine}</span>
           </span>
         ) : (
           <>
             <span>{item.label}</span>
-            {next && (isMock && inMore ? <span className="shell-v2-mock-not-ready">Not ready</span> : <i aria-hidden="true" />)}
+            {next && (isMock && inMore ? <span className="shell-v2-mock-not-ready">Coming soon</span> : <i aria-hidden="true" />)}
           </>
         )}
       </button>

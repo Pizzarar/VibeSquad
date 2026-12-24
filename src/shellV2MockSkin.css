@@ -453,7 +453,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"] > 
 }
 @media (min-width: 1091px) {
   html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]) {
-    --shell-v2-right-width: clamp(350px, 25vw, 480px);
+    /* The width the owner dragged on any page; +6px is the gutter the project pages give the chat. */
+    --shell-v2-right-width: calc(var(--cockpit-chat-width, clamp(350px, 25vw, 480px)) + 6px);
     column-gap: 6px;
     padding-inline-end: 8px;
   }
@@ -470,6 +471,33 @@ html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"] > 
   html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]):has(> .shell-v2-right-stack) > .boring-main {
     height: auto;
     margin-block-end: 8px;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app > .shell-v2-splitter {
+    display: block;
+    grid-area: 3 / 2;
+    position: relative;
+    z-index: 10;
+    width: 12px;
+    margin-inline-start: -9px;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app > .shell-v2-splitter::after {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 5px;
+    width: 2px;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app > .shell-v2-splitter:is(:hover, :focus-visible, [data-dragging])::after {
+    background: var(--cyan);
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app > .shell-v2-splitter:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -3px;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .boring-app:has(> .shell-v2-right-stack[data-chat-full="true"]) > .shell-v2-splitter {
+    display: none;
   }
   /* Full size chat on non-cockpit views (Home, Decide, etc.). */
   html[data-vibe="boring"][data-skin="final-mock"] .boring-app[data-shell="v2"]:not([data-cockpit]):has(> .shell-v2-right-stack[data-chat-full="true"]) > .boring-main {
