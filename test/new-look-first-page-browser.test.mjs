@@ -144,3 +144,21 @@ test("Project overview stays in More, and the old look keeps its tabs", { skip }
     assert.match(at.search(), /tab=inbox/);
   });
 });
+
+test("the drawn window icons show no pointer and do not react to the mouse", { skip }, async t => {
+  await visit(t, { path: "/?team=vibesquad", viewport: { width: 1920, height: 1000 } }, async (page, at) => {
+    await at.timeline();
+    const icons = page.locator(".mock-win-btns:visible");
+    assert.ok(await icons.count() >= 2, "the page's and the chat's");
+    for (const icon of await icons.all()) {
+      const look = () => icon.evaluate(el => [...el.children].map(child => { const c = getComputedStyle(child); return [c.backgroundColor, c.backgroundImage, c.filter, c.transform, c.opacity, c.boxShadow].join(); }));
+      await page.mouse.move(2, 998);
+      const before = await look();
+      const box = await icon.boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.waitForTimeout(200);
+      assert.deepEqual(await look(), before);
+      assert.match(await page.evaluate(([x, y]) => getComputedStyle(document.elementFromPoint(x, y)).cursor, [box.x + box.width / 2, box.y + box.height / 2]), /^(auto|default)$/);
+    }
+  });
+});

@@ -429,9 +429,11 @@ test("Try mock: fits the narrowest desktop shell (601px; phones get PhoneCockpit
     await page.locator(".try-mock").waitFor({ state: "detached" });
     await page.getByRole("heading", { name: "Build flow" }).waitFor();
     // On the project's other tabs the old look keeps the plain monitor in the panel.
-    await openTry("&tab=inbox");
-    await page.locator(".try-mock").waitFor();
-    await skinOff();
+    await page.evaluate(() => {
+      history.pushState(null, "", `${location.pathname}?team=${new URLSearchParams(location.search).get("team")}&tab=inbox`);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    // Try is the open station, so it stays on screen over the tab.
     await monitor.getByRole("button", { name: "Tag a spot" }).waitFor();
     assert.equal(await page.locator(".try-mock").count(), 0);
     await monitor.getByRole("button", { name: "Refresh" }).waitFor();
