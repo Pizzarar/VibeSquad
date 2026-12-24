@@ -251,17 +251,23 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const landedAt = Math.max(0, ...recs.map(u => u.landedAt ?? 0));
     const builtAt = Math.max(0, ...recs.map(u => u.builtAt ?? 0));
     if (builtAt > landedAt) return false;
+    // The unit's own running-version verdict wins over branch-keyed history.
+    if (planFallback?.inRunningVersion === false || planFallback?.inRunningVersion === "unknown") return false;
+    if (runningUnknown) return false;
+    if (planFallback?.inRunningVersion === true) return true;
     if (landedAt > 0) {
       const landingRecs = recs.filter(u => (u.landedAt ?? 0) === landedAt);
       if (runningChecked) {
-        if (landingRecs.some(u => u.inRunningVersion === true)) return true;
-        return landingRecs.every(u => u.inRunningVersion === "unknown" || u.inRunningVersion === undefined) && planFallback?.inRunningVersion === true;
+        return landingRecs.some(u => u.inRunningVersion === true);
       }
-      if (runningUnknown) return false;
       return !landingRecs.some(u => u.inRunningVersion === false || u.inRunningVersion === "unknown");
     }
-    if (planFallback?.inRunningVersion === true && !runningUnknown) return true;
     return false;
+  };
+  const planForUnit = (id: string): Planned | undefined => {
+    if (!id) return undefined;
+    const matches = plan.filter(p => p.id === id);
+    return matches.length === 1 ? matches[0] : undefined;
   };
   const workShasOf = (w: SchedulerWork | undefined): string[] => {
     if (!w) return [];
@@ -281,7 +287,8 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       return true;
     });
   };
-  const landedUnit = (id: string, planFallback?: Planned) => landedInRecs(recsForUnit(byUnit.get(id) ?? [], id), planFallback);
+  const landedUnit = (id: string, planFallback?: Planned) =>
+    landedInRecs(recsForUnit(byUnit.get(id) ?? [], id), planFallback ?? planForUnit(id));
   const workHasRecordedCode = (w: SchedulerWork | undefined): boolean => {
     if (!w) return false;
     if (w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
@@ -308,7 +315,10 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (runningUnknown) return false;
     const flagged = workRunning[wid];
     if (flagged === false || flagged === "unknown") return false;
+    const planFallback = planForUnit(canonical(wid));
+    if (planFallback?.inRunningVersion === false || planFallback?.inRunningVersion === "unknown") return false;
     if (flagged === true) return true;
+    if (planFallback?.inRunningVersion === true) return true;
     if (!runningChecked) return true;
     // Checked repo with no direct workRunning verdict: require a matching history unit verified in the running version.
     const w = works.get(wid);
@@ -504,14 +514,17 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     return { promise: recs.map(u => promiseKey(u.promiseId) || (promiseOfWork.get(low(u.workId)) ?? "")).find(Boolean) ?? "", feature: featKey(label), featureTitle: featTitle(label) };
   };
   for (const d of drafts) {
-    if (d.state === "built" && landedUnit(d.unit)) d.state = "live"; // The landing may be recorded only under the unit's branch.
+    const planFallback = planByKey.get(d.key) ?? planForUnit(d.unit);
+    if (d.state === "built" && landedUnit(d.unit, planFallback)) d.state = "live"; // The landing may be recorded only under the unit's branch.
     const l = linkOfUnit(byUnit.get(d.unit) ?? []);
     d.promise ||= l.promise;
     d.openPromise ||= !!d.promise && openPromises.has(d.promise);
     if (!d.feature) { d.feature = l.feature; d.featureTitle = l.featureTitle; }
   }
   const putPlanned = (p: Planned) => {
-    const isLive = landedUnit(p.id, p) || (p.branch ? landedUnit(canonical(p.branch), p) : false);
+    const isLive = p.inRunningVersion !== undefined
+      ? (p.inRunningVersion === true && landedUnit(p.id, p))
+      : (landedUnit(p.id, p) || (p.branch ? landedUnit(canonical(p.branch), p) : false));
     const noCode = !isLive && p.codeState === "missing" && !unitHasRecordedCode(p.id, p.branch);
     const done: PieceState = isLive ? "live" : noCode ? "doneNoCode" : "built";
     const state: PieceState = p.status === "done" ? done : p.status === "blocked" ? "frozen" : p.status === "running" ? "idle" : "notStarted";
@@ -604,8 +617,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     });
     const landedAt = Math.max(0, ...recs.map(u => u.landedAt ?? 0));
     const builtAt = Math.max(0, ...recs.map(u => u.builtAt ?? 0));
-    const planMatches = d.unit ? plan.filter(p => p.id === d.unit) : [];
-    const planFallback = planByKey.get(d.key) ?? (planMatches.length === 1 ? planMatches[0] : undefined);
+    const planFallback = planByKey.get(d.key) ?? planForUnit(d.unit);
     if (d.state === "idle") {
       const writerWorkedAfter = (cutoff: number) => d.agentIds.some(id => {
         const m = workers.get(id);

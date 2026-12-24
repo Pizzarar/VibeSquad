@@ -546,3 +546,112 @@ test("true states: live requires running version, pending restart and unknown fa
   }).out;
   assert.deepEqual(otherSquad.live.map((g) => g.title), ["Other Feat"]);
 });
+
+test("H1: a done unit's own inRunningVersion verdict beats branch-keyed history (false)", () => {
+  const buildChecked = (historyUnits, laneUnits, extraWork = []) => {
+    const defs = [{ id: "core", name: "Core" }];
+    const historyObj = { generatedAt: now, runningVersionState: "checked", units: historyUnits };
+    const feed = {
+      projectId: P, pending: [], now,
+      status: {
+        projects: {}, work: extraWork,
+        laneNext: lane(plan("open", "todo", { feature: "Verdict" })),
+        laneFeatureUnits: lane(...laneUnits),
+        history: historyObj,
+      },
+      history: historyObj,
+      views: [{ team: { id: P, lanes: defs }, lanes: defs.map((laneDef) => ({ lane: laneDef, members: [] })) }],
+    };
+    const timing = buildFeatureTimelineTiming(feed);
+    return groupFeatures(timing, feed);
+  };
+  const stateOfVerdict = (out, goal) => {
+    const feat = out.groups.find((g) => g.title === "Verdict");
+    assert.ok(feat, "Verdict feature must be present");
+    return feat.pieces.find((p) => p.title === goal)?.state;
+  };
+
+  assert.equal(stateOfVerdict(buildChecked(
+    [unit("br", { landedAt: ago(30), landedSha: "a".repeat(40), inRunningVersion: true })],
+    [plan("u-new", "done", { feature: "Verdict", branch: "br", codeState: "found", inRunningVersion: false })],
+  ), "Goal u-new"), "built");
+
+  // Also blocks reconcile / liveAllowedForWork when a published work item shares the unit id.
+  assert.equal(stateOfVerdict(buildChecked(
+    [unit("br", { landedAt: ago(30), landedSha: "a".repeat(40), inRunningVersion: true })],
+    [plan("w-false", "done", { feature: "Verdict", branch: "br", codeState: "found", inRunningVersion: false })],
+    [work("w-false", "done", { nextAction: "Goal w-false", publish: { state: "published", sha: "b".repeat(40) } })],
+  ), "Goal w-false"), "built");
+});
+
+test("H1: a done unit's own inRunningVersion verdict beats branch-keyed history (unknown)", () => {
+  const buildChecked = (historyUnits, laneUnits, extraWork = []) => {
+    const defs = [{ id: "core", name: "Core" }];
+    const historyObj = { generatedAt: now, runningVersionState: "checked", units: historyUnits };
+    const feed = {
+      projectId: P, pending: [], now,
+      status: {
+        projects: {}, work: extraWork,
+        laneNext: lane(plan("open", "todo", { feature: "Verdict" })),
+        laneFeatureUnits: lane(...laneUnits),
+        history: historyObj,
+      },
+      history: historyObj,
+      views: [{ team: { id: P, lanes: defs }, lanes: defs.map((laneDef) => ({ lane: laneDef, members: [] })) }],
+    };
+    const timing = buildFeatureTimelineTiming(feed);
+    return groupFeatures(timing, feed);
+  };
+  const stateOfVerdict = (out, goal) => {
+    const feat = out.groups.find((g) => g.title === "Verdict");
+    assert.ok(feat, "Verdict feature must be present");
+    return feat.pieces.find((p) => p.title === goal)?.state;
+  };
+
+  assert.equal(stateOfVerdict(buildChecked(
+    [unit("br", { landedAt: ago(30), landedSha: "a".repeat(40), inRunningVersion: true })],
+    [plan("u-unk", "done", { feature: "Verdict", branch: "br", codeState: "found", inRunningVersion: "unknown" })],
+  ), "Goal u-unk"), "built");
+
+  // Also blocks reconcile / liveAllowedForWork when a published work item shares the unit id.
+  assert.equal(stateOfVerdict(buildChecked(
+    [unit("br", { landedAt: ago(30), landedSha: "a".repeat(40), inRunningVersion: true })],
+    [plan("w-unk", "done", { feature: "Verdict", branch: "br", codeState: "found", inRunningVersion: "unknown" })],
+    [work("w-unk", "done", { nextAction: "Goal w-unk", publish: { state: "published", sha: "c".repeat(40) } })],
+  ), "Goal w-unk"), "built");
+});
+
+test("H1: a done unit's own inRunningVersion verdict of true still gives live", () => {
+  const buildChecked = (historyUnits, laneUnits) => {
+    const defs = [{ id: "core", name: "Core" }];
+    const historyObj = { generatedAt: now, runningVersionState: "checked", units: historyUnits };
+    const feed = {
+      projectId: P, pending: [], now,
+      status: {
+        projects: {}, work: [],
+        laneNext: lane(plan("open", "todo", { feature: "Verdict" })),
+        laneFeatureUnits: lane(...laneUnits),
+        history: historyObj,
+      },
+      history: historyObj,
+      views: [{ team: { id: P, lanes: defs }, lanes: defs.map((laneDef) => ({ lane: laneDef, members: [] })) }],
+    };
+    const timing = buildFeatureTimelineTiming(feed);
+    return groupFeatures(timing, feed);
+  };
+  const stateOfVerdict = (out, goal) => {
+    const feat = out.groups.find((g) => g.title === "Verdict");
+    assert.ok(feat, "Verdict feature must be present");
+    return feat.pieces.find((p) => p.title === goal)?.state;
+  };
+
+  assert.equal(stateOfVerdict(buildChecked(
+    [unit("br", { landedAt: ago(30), landedSha: "a".repeat(40), inRunningVersion: true })],
+    [plan("u-ok", "done", { feature: "Verdict", branch: "br", codeState: "found", inRunningVersion: true })],
+  ), "Goal u-ok"), "live");
+
+  assert.equal(stateOfVerdict(buildChecked(
+    [unit("br", { landedAt: ago(30), landedSha: "a".repeat(40), inRunningVersion: false })],
+    [plan("u-true-wins", "done", { feature: "Verdict", branch: "br", codeState: "found", inRunningVersion: true })],
+  ), "Goal u-true-wins"), "live");
+});

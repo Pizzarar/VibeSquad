@@ -263,9 +263,9 @@ export function calmRowsThatFit(opts: {
 }
 
 /** Calm state word for a single-piece feature row (never "0 of 1 built"). */
-export function calmSingleStateWord(state: PieceState): string {
+export function calmSingleStateWord(state: PieceState, liveUnknown = false): string {
   switch (state) {
-    case "built": return "Built, not live";
+    case "built": return liveUnknown ? "Built, live unknown" : "Built, not live";
     case "checking": return "Checking";
     case "building": return "Building";
     case "idle": return "Idle";
@@ -617,8 +617,27 @@ export function calmOpenFeatureLabel(opts: {
   return `Open “${opts.opensName}”`;
 }
 
-/** Status line for calm mode: omits frozen/never-started counts when the inline frozen badge already shows them. */
-export function calmStatusLine(group: Pick<FeatureGroup, "pieces" | "statusLine">, showFrozenBadge: boolean): string {
-  if (!showFrozenBadge) return group.statusLine;
-  return groupStatusLine(group.pieces.filter(p => p.state !== "frozen" && p.state !== "neverStarted"));
+/** Status line for calm mode: omits frozen/never-started counts when the inline frozen badge already shows them, and marks built pieces whose live state is unknown. */
+export function calmStatusLine(
+  group: Pick<FeatureGroup, "pieces" | "statusLine">,
+  showFrozenBadge: boolean,
+  liveUnknownKeys?: ReadonlySet<string>,
+): string {
+  const shown = showFrozenBadge
+    ? group.pieces.filter(p => p.state !== "frozen" && p.state !== "neverStarted")
+    : group.pieces;
+  const builtPieces = shown.filter(p => p.state === "built");
+  const unknownCount = liveUnknownKeys ? builtPieces.filter(p => liveUnknownKeys.has(p.key)).length : 0;
+  if (unknownCount === 0) return showFrozenBadge ? groupStatusLine(shown) : group.statusLine;
+  const knownBuiltCount = builtPieces.length - unknownCount;
+  if (shown.length > 0 && shown.every(p => p.state === "built" || p.state === "live")) {
+    if (knownBuiltCount === 0) return unknownCount === 1 ? "Built, live unknown" : "All built, live unknown";
+    return `${knownBuiltCount} built (not live), ${unknownCount} built (live unknown)`;
+  }
+  return groupStatusLine(shown).replace(/\b\d+ built\b/, () => {
+    const parts: string[] = [];
+    if (knownBuiltCount > 0) parts.push(`${knownBuiltCount} built`);
+    parts.push(`${unknownCount} built (live unknown)`);
+    return parts.join(", ");
+  });
 }

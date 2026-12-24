@@ -620,3 +620,33 @@ test("L1: schedulerStatus prefers the project's main checkout over a lane's link
     f.cleanup();
   }
 });
+
+test("L2: when no main checkout resolves, schedulerStatus does not pick a sweepable directory and reports unknown", async () => {
+  const f = buildTestRepo();
+  const fakeDir = join(f.root, "no-git-checkout");
+  try {
+    mkdirSync(join(fakeDir, "docs", "lanes", "core"), { recursive: true });
+    writeFileSync(join(fakeDir, "docs", "lanes", "core", "TASKS.json"), JSON.stringify({
+      units: [{ id: "u-1", goal: "No main checkout", status: "done", feature: "Feat", commit: f.liveCommitSha }],
+    }));
+    const teamsConfig = {
+      teams: [{ id: "vibesquad", paths: [fakeDir], lanes: [{ id: "core", paths: [fakeDir] }] }],
+    };
+    const cache = createCodeTruthCache();
+    const st = scheduler.schedulerStatus({
+      homeDir: f.root,
+      rootDir: f.root,
+      teamsConfig,
+      project: "vibesquad",
+      readProposalsFn: () => ({ proposals: [] }),
+      runningStamp: { commit: f.runningSha, repo: gitCommonDirOf(f.repo) },
+      codeTruthCache: cache,
+    });
+    assert.equal(cache.projects.size, 0, "must not key code truth on a non-main directory");
+    const unit = st.laneFeatureUnits["vibesquad/core"].find(u => u.id === "u-1");
+    assert.equal(unit.codeState, "unknown");
+    assert.equal(unit.inRunningVersion, "unknown");
+  } finally {
+    f.cleanup();
+  }
+});

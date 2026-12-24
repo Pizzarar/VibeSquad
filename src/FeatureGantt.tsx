@@ -217,13 +217,21 @@ function rowNote(row: RowInfo): string {
 /** A picked piece that is only part of its timeline row: its own unit ("" when none is recorded) and name. */
 export type PickedPart = { unit: string; title: string };
 
-function ProgressBar({ pieces, rowOf }: { pieces: readonly FeaturePiece[]; rowOf: (key: string | null) => RowInfo | undefined }) {
+function ProgressBar({
+  pieces,
+  rowOf,
+  liveUnknownKeys,
+}: {
+  pieces: readonly FeaturePiece[];
+  rowOf: (key: string | null) => RowInfo | undefined;
+  liveUnknownKeys?: ReadonlySet<string>;
+}) {
   const ordered = barPieces(pieces);
   const lastBuilding = ordered.map(p => p.state).lastIndexOf("building");
   return (
     <span className="fg-bar" data-many={pieces.length > 20 || undefined} aria-hidden="true">
       {ordered.map((p, i) => (
-        <span key={p.key} className="fg-seg" data-state={p.state} title={`${p.title}: ${STATE_WORD[p.state]}`}>
+        <span key={p.key} className="fg-seg" data-state={p.state} title={`${p.title}: ${p.state === "built" && liveUnknownKeys?.has(p.key) ? "Built, live unknown" : STATE_WORD[p.state]}`}>
           {p.state === "building" && (
             <img className="fg-scarab" data-last={i === lastBuilding || undefined} src={mascotSrcFor(rowOf(p.rowKey)?.agentBadges.find(b => p.agentIds.includes(b.id))?.role ?? "worker")} alt="" width={26} height={26} />
           )}
@@ -639,10 +647,23 @@ export function FeatureGantt({
     { id: "planned", label: "planned", title: "Show only features that are idle or not started" },
   ];
 
+  const confirmedBuilt = useMemo(
+    () => (calm ? confirmedBuiltNotLivePieces(calmModel.features, timing, groupsExtra) : []),
+    [calm, calmModel.features, timing, groupsExtra],
+  );
+  const liveUnknownKeys = useMemo(() => {
+    if (!calm) return new Set<string>();
+    const confirmedKeys = new Set(confirmedBuilt.map(p => p.key));
+    return new Set(
+      calmModel.features.flatMap(g => g.pieces)
+        .filter(p => p.state === "built" && !confirmedKeys.has(p.key))
+        .map(p => p.key),
+    );
+  }, [calm, calmModel.features, confirmedBuilt]);
+
   const missing = useMemo<MissingItem[]>(() => {
     if (calm) {
-      const built = confirmedBuiltNotLivePieces(calmModel.features, timing, groupsExtra);
-      return buildCalmMissing({ gaps: timing.gaps, model: calmModel, known, builtPieces: built });
+      return buildCalmMissing({ gaps: timing.gaps, model: calmModel, known, builtPieces: confirmedBuilt });
     }
     const gapItem = (gap: TimelineGap): MissingItem => {
       const verb = gap.actionLabel === "Plan it" ? "Plan this:" : gap.actionLabel === "Ask what happened" ? "What happened here?" : "Suggest the next feature:";
@@ -664,7 +685,7 @@ export function FeatureGantt({
       });
     }
     return items.slice(0, 3);
-  }, [calm, timing, calmModel, groups, groupsExtra, known]);
+  }, [calm, timing, calmModel, groups, confirmedBuilt, known]);
 
   const filterLabel = (f: CalmFilter): string => {
     if (f === "unmatched") return "other jobs";
@@ -679,7 +700,7 @@ export function FeatureGantt({
     const cat = calm ? calmCategory(group) : groupCategory(group);
     const frozenCount = calm && "frozenCount" in group ? (group as CalmGroup).frozenCount : 0;
     const showFrozenBadge = calm && cat === "moving" && frozenCount > 0;
-    const statusLine = calm ? calmStatusLine(group, showFrozenBadge) : group.statusLine;
+    const statusLine = calm ? calmStatusLine(group, showFrozenBadge, liveUnknownKeys) : group.statusLine;
     const title = calm ? displayTitleOf(group) : group.title;
     const piecesId = piecesDomId(group.key);
     const finishedPicked = !!pickedPiece && (pickedPiece.state === "built" || pickedPiece.state === "live") && group.pieces.some(p => p.key === pickedPiece.key);
@@ -718,11 +739,11 @@ export function FeatureGantt({
         </span>
         {calmSingle ? (
           <span className="fg-row-state" data-testid="fg-row-state" data-state={soloPiece.state}>
-            {calmSingleStateWord(soloPiece.state)}
+            {calmSingleStateWord(soloPiece.state, liveUnknownKeys.has(soloPiece.key))}
           </span>
         ) : (
           <>
-            <ProgressBar pieces={group.pieces} rowOf={rowOf} />
+            <ProgressBar pieces={group.pieces} rowOf={rowOf} liveUnknownKeys={calm ? liveUnknownKeys : undefined} />
             <span className="fg-row-count">{group.live ? "Live" : `${group.builtCount} of ${group.pieces.length} built`}</span>
           </>
         )}
@@ -734,7 +755,7 @@ export function FeatureGantt({
               aria-pressed={p.key === pickedPiece?.key} disabled={!p.rowKey} onClick={() => pressPiece(group, p)}>
               <span className="fg-mark" aria-hidden="true" />
               <span className="fg-piece-title" title={p.title}>{p.title}</span>
-              <span className="fg-piece-state">{STATE_WORD[p.state]}</span>
+              <span className="fg-piece-state">{calm && p.state === "built" && liveUnknownKeys.has(p.key) ? "Built, live unknown" : STATE_WORD[p.state]}</span>
             </button>
           ))}
           {calm && calmPieces ? (

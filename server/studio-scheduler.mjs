@@ -787,16 +787,11 @@ function listLaneUnits(cfg, opts) {
   for (const { team: t, lane: l, base } of resolveScoped(cfg, opts)) {
     try {
       const pk = String(t.id ?? "").trim().toLowerCase();
-      if (pk && base) {
-        const cur = repoByProject[pk];
-        if (!cur || !isMainCheckoutDir(cur)) {
-          const teamMain = projectMainCheckout(t, opts);
-          repoByProject[pk] = (teamMain && isMainCheckoutDir(teamMain) ? teamMain : null)
-            ?? mainCheckoutFromBase(base)
-            ?? teamMain
-            ?? cur
-            ?? base;
-        }
+      if (pk && base && !repoByProject[pk]) {
+        const teamMain = projectMainCheckout(t, opts);
+        const resolved = (teamMain && isMainCheckoutDir(teamMain) ? teamMain : null)
+          ?? mainCheckoutFromBase(base);
+        if (resolved) repoByProject[pk] = resolved;
       }
       const dir = String(l.id || "vibesquad").trim().replace(/[^A-Za-z0-9_-]+/g, "-") || "vibesquad";
       const all = readOpenUnitsSync(join(base, "docs", "lanes", dir, "TASKS.json"), base, doc => (Array.isArray(doc?.units) ? doc.units : []));
@@ -825,6 +820,17 @@ function applyCodeTruthToLaneUnits(laneUnitsMap, truth) {
         codeState: info.codeState,
         ...(info.inRunningVersion !== undefined ? { inRunningVersion: info.inRunningVersion } : {}),
       };
+    });
+  }
+  return out;
+}
+function markLaneUnitsUnknown(laneUnitsMap) {
+  if (!laneUnitsMap) return laneUnitsMap;
+  const out = {};
+  for (const [key, rowsList] of Object.entries(laneUnitsMap)) {
+    out[key] = rowsList.map(u => {
+      if (!u || String(u.status ?? "").toLowerCase() !== "done") return u;
+      return { ...u, codeState: "unknown", inRunningVersion: "unknown" };
     });
   }
   return out;
@@ -983,10 +989,18 @@ export function schedulerStatus(opts = {}) {
         refreshIntervalMs: opts.codeTruthRefreshIntervalMs,
       }), null)
     : null;
-  const laneNext = applyCodeTruthToLaneUnits(laneData.laneNext, codeTruth);
-  const laneFeatureUnits = laneData.laneFeatureUnits ? applyCodeTruthToLaneUnits(laneData.laneFeatureUnits, codeTruth) : undefined;
-  const history = opts.project && truthRepo
-    ? safely(() => applyCodeTruthToHistory(rawHistory, codeTruth, { appliesFallback: truthScope.applies }), rawHistory)
+  const laneNext = truthRepo
+    ? applyCodeTruthToLaneUnits(laneData.laneNext, codeTruth)
+    : (opts.project ? markLaneUnitsUnknown(laneData.laneNext) : laneData.laneNext);
+  const laneFeatureUnits = laneData.laneFeatureUnits
+    ? (truthRepo
+        ? applyCodeTruthToLaneUnits(laneData.laneFeatureUnits, codeTruth)
+        : (opts.project ? markLaneUnitsUnknown(laneData.laneFeatureUnits) : laneData.laneFeatureUnits))
+    : undefined;
+  const history = opts.project
+    ? (truthRepo
+        ? safely(() => applyCodeTruthToHistory(rawHistory, codeTruth, { appliesFallback: truthScope.applies }), rawHistory)
+        : safely(() => applyCodeTruthToHistory(rawHistory, null, { appliesFallback: true }), rawHistory))
     : rawHistory;
   return {
     ...(controller === "one-chat" && { controller, classicDeskReadOnly: true }),

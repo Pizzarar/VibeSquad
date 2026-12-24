@@ -664,6 +664,25 @@ test("true states: confirmedBuiltNotLivePieces includes pending restart and excl
   assert.ok(!keys.some((k) => k.includes("u-unk")), `did not expect u-unk in ${JSON.stringify(keys)}`);
   assert.ok(!keys.some((k) => k.includes("w-unk")), `did not expect w-unk in ${JSON.stringify(keys)}`);
   assert.ok(!keys.some((k) => k.includes("u-nocode")), `did not expect u-nocode in ${JSON.stringify(keys)}`);
+
+  // L1: unknown live-state built pieces carry a plain-words hint instead of reading plain "Built" or "Built, not live".
+  assert.equal(calmSingleStateWord("built", true), "Built, live unknown");
+  assert.equal(calmSingleStateWord("built", false), "Built, not live");
+  const confirmedKeys = new Set(confirmed.map((p) => p.key));
+  const ship = grouped.groups.find((g) => g.title === "Ship");
+  const liveUnknownKeys = new Set(ship.pieces.filter((p) => p.state === "built" && !confirmedKeys.has(p.key)).map((p) => p.key));
+  assert.match(calmStatusLine(ship, false, liveUnknownKeys), /1 built, 1 built \(live unknown\)/);
+  assert.equal(
+    calmStatusLine({ pieces: [{ key: "u-unk", title: "U", state: "built", rowKey: null, agentIds: [], actionableItems: [] }], statusLine: "All built, not live yet" }, false, new Set(["u-unk"])),
+    "Built, live unknown",
+  );
+  assert.equal(
+    calmStatusLine({ pieces: [
+      { key: "u-1", title: "U1", state: "built", rowKey: null, agentIds: [], actionableItems: [] },
+      { key: "u-2", title: "U2", state: "built", rowKey: null, agentIds: [], actionableItems: [] },
+    ], statusLine: "All built, not live yet" }, false, new Set(["u-1", "u-2"])),
+    "All built, live unknown",
+  );
 });
 
 test("follow-up 5: calmSplitPieces keeps every non-finished state visible", () => {
