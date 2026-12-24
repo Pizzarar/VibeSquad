@@ -1,0 +1,53 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createServer } from "vite";
+
+const vite = await createServer({ configFile: false, server: { middlewareMode: true, hmr: false, ws: false }, appType: "custom", logLevel: "silent" });
+const look = await vite.ssrLoadModule("/src/stations/galleryLook.ts");
+await vite.close();
+const image = (path, manifest) => ({ path, name: path.split("/").pop(), kind: "image", ...(manifest && { manifest }) });
+
+test("a project's own picture files count, without doubles, test shots or rejected art", () => {
+  const pieces = look.projectPieces([
+    image("art/trader/fence.png"), image("art/trader/fence@2x.png"), image("docs/shot.png"), image("art/AI_bob.png"),
+    image("art/bad.png", { source: "generated", path: "art/bad.png", verdict: "REJECTED" }),
+    { path: "art/a.wav", name: "a.wav", kind: "audio" },
+  ]);
+  assert.deepEqual(pieces.map(({ path, state }) => [path, state]).sort(), [["art/AI_bob.png", "new"], ["art/trader/fence.png", "good"]]);
+  assert.deepEqual(look.projectPieces([]), []);
+});
+
+test("shelves put faces first and gather small kinds at the end", () => {
+  const of = (kind, n) => Array.from({ length: n }, (_, i) => ({ kind, title: kind + i, path: kind + i }));
+  const shelves = look.pieceShelves([...of("item", 9), ...of("trader", 5), ...of("fx", 2), ...of("image", 1)]);
+  assert.deepEqual(shelves.map(({ name, pieces }) => [name, pieces.length]), [["Trader", 5], ["Item", 9], ["Other pictures", 3]]);
+  assert.deepEqual(look.pieceShelves([]), []);
+});
+
+test("palettes are read from GIMP, hex and JSON files", () => {
+  assert.deepEqual(look.parsePalette("GIMP Palette\nName: x\nColumns: 8\n#\n 17  13  11\toutline\n 42  37  30\tworld_00\n"),
+    [{ name: "outline", hex: "#110d0b" }, { name: "world 00", hex: "#2a251e" }]);
+  assert.deepEqual(look.parsePalette('["#110d0b","#2A251E","#110d0b"]').map(({ hex }) => hex), ["#110d0b", "#2a251e"]);
+  assert.deepEqual(look.parsePalette("ff8800\n"), [{ name: "#ff8800", hex: "#ff8800" }]);
+  assert.deepEqual(look.parsePalette("nothing here"), []);
+});
+
+test("art rules come from a rules section, as a table or a list, in plain text", () => {
+  assert.deepEqual(look.parseArtRules("# Art\n## Ground rules\n| Rule | Detail |\n|---|---|\n| Format | PNG |\n| Lighting | One light: `top-left` (DQ-ART-1). |\n## Next\n- no"),
+    [{ name: "Format", text: "PNG" }, { name: "Lighting", text: "One light: top-left." }]);
+  assert.deepEqual(look.parseArtRules("## Rules\n1. **Faces:** read small\n2. No outlines"), [{ name: "Faces", text: "read small" }, { name: "", text: "No outlines" }]);
+  assert.deepEqual(look.parseArtRules("# Art\nwords"), []);
+  assert.deepEqual(look.looksFirst([{ name: "Format", text: "" }, { name: "Style", text: "" }]).map(({ name }) => name), ["Style", "Format"]);
+});
+
+test("the art spec and newest palette are picked, not plans that mention art", () => {
+  assert.deepEqual(look.ruleFiles(["docs/PLAN_ART_SPEC.md", "docs/START.md", "docs/ART_PRODUCTION_GUIDE.md", "docs/ART_SPEC.md", "docs/lanes/x/ART_SPEC.md"]), ["docs/ART_SPEC.md", "docs/ART_PRODUCTION_GUIDE.md"]);
+  assert.deepEqual(look.paletteFiles(["a/s_v2.palette.json", "a/s_v1.gpl", "b/s_v10.gpl", "a/make_palette.py"]), ["b/s_v10.gpl", "a/s_v1.gpl", "a/s_v2.palette.json"]);
+});
+
+test("a view-only window gets a plain sentence", () => {
+  assert.match(look.plainArtError("read-only: this loopback request has no VibeSquad local token", ""), /^This window can only look/);
+  assert.equal(look.plainArtError("", "Try again."), "Try again.");
+  assert.equal(look.plainArtError("Disk is full", "x"), "Disk is full");
+});

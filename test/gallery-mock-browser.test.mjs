@@ -31,7 +31,7 @@ async function checkContrast(root) {
       ".sg-mock-toolbar-right",
       ".sg-mock-cast-name",
       ".sg-mock-cast-note",
-      ".sg-mock-default-btn",
+      ".sg-mock-shelves button",
       ".sg-mock-heading .mock-px",
       ".sg-mock-tiny-meta",
       ".sg-mock-swatch-label",
@@ -199,12 +199,11 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
       assert.equal(entry.weight, "400");
     }
 
-    // Nothing in the app reads a role default yet, so the control is visibly off instead of pretending to save.
-    const roleBtn = body.locator(".sg-mock-cast-item").first().locator(".sg-mock-default-btn");
-    assert.equal(await roleBtn.isDisabled(), true);
-    assert.match(await roleBtn.textContent(), /Coming soon/);
+    // Nothing in the app reads a role default yet, so the page says so once instead of on all 8 roles.
+    assert.equal(await body.getByRole("button", { name: /Use for this role/ }).count(), 0);
+    assert.equal(await body.getByText("Coming soon").count(), 1);
     const projectArt = body.getByTestId("gallery-project-art");
-    await projectArt.getByText("No art made for this project yet. New pieces show up here first.", { exact: true }).waitFor();
+    await projectArt.getByText("No art in this project yet. New pieces show up here first.", { exact: true }).waitFor();
 
     // Toolbar asks fill the chat draft and never send. Each keeps what was already typed.
     const draft = page.locator("#shell-v2-overlord-chat .composer textarea");

@@ -42,9 +42,10 @@ export function useProjectArt(project: string, enabled: boolean) {
   }, [project, enabled, attempt]);
   const current = enabled && loaded?.project === project ? loaded : undefined;
   const pieces = useMemo(() => current ? projectPieces(current.assets, current.verdicts) : [], [current]);
-  // Art made here comes first; the project's older picture files follow.
-  const waiting = useMemo(() => pieces.filter((piece) => piece.state === "new")
-    .sort((a, b) => Number(b.asset.manifest?.source === "generated") - Number(a.asset.manifest?.source === "generated")), [pieces]);
+  // Art made here comes first, newest first; the project's older picture files follow shelf by shelf.
+  const waiting = useMemo(() => pieceShelves(pieces.filter((piece) => piece.state === "new")).flatMap((shelf) => shelf.pieces)
+    .sort((a, b) => Number(b.asset.manifest?.source === "generated") - Number(a.asset.manifest?.source === "generated")
+      || (a.asset.manifest?.source === "generated" ? pieces.indexOf(a) - pieces.indexOf(b) : 0)), [pieces]);
   const kept = useMemo(() => pieces.filter((piece) => piece.state === "good"), [pieces]);
   const mark = async (item: Piece, verdict: Verdict) => {
     if (!current) return;
@@ -102,10 +103,12 @@ export function ArtProblem({ art }: { art: ProjectArt }) {
 }
 
 const PAGE = 12;
+const SHELF_LIMIT = 8;
 /** The project's pictures, one shelf at a time and a page at a time: a real project has a thousand of them. */
 export function PieceBrowser({ cwd, pieces }: { cwd: string; pieces: readonly Piece[] }) {
   const shelves = useMemo(() => pieceShelves(pieces), [pieces]);
   const [picked, setPicked] = useState("");
+  const [allShelves, setAllShelves] = useState(false);
   const [shown, setShown] = useState(PAGE);
   const [look, setLook] = useState<Piece>();
   const shelf = shelves.find(({ name }) => name === picked) ?? shelves[0];
@@ -113,8 +116,10 @@ export function PieceBrowser({ cwd, pieces }: { cwd: string; pieces: readonly Pi
   const left = shelf.pieces.length - shown;
   return <>
     {shelves.length > 1 && <div className="sg-mock-shelves" role="group" aria-label="Kinds of pictures">
-      {shelves.map(({ name, pieces: items }) => <button key={name} type="button" className="mock-t" aria-pressed={name === shelf.name}
+      {shelves.filter((entry, index) => allShelves || index < SHELF_LIMIT || entry === shelf).map(({ name, pieces: items }) => <button key={name} type="button" className="mock-t" aria-pressed={name === shelf.name}
         onClick={() => { setPicked(name); setShown(PAGE); }}>{name} <span>{items.length.toLocaleString()}</span></button>)}
+      {shelves.length > SHELF_LIMIT && <button type="button" className="mock-t" aria-expanded={allShelves} onClick={() => setAllShelves(!allShelves)}>
+        {allShelves ? "Fewer kinds" : `All ${shelves.length} kinds`}</button>}
     </div>}
     <ul className="sg-mock-kept-grid">{shelf.pieces.slice(0, shown).map((piece) => <li key={assetKey(piece.asset)}>
       <button type="button" className="sg-mock-open" aria-label={`Look closer at ${piece.title}`} title={piece.title} onClick={() => setLook(piece)}>
@@ -185,7 +190,7 @@ export function GalleryNewArt({ art, ownCast, onRedraw }: { art: ProjectArt; own
           onClick={() => void save(item, "REJECTED")}>Reject</button>
       </div>
     </section>}
-    <section className="sg-mock-section sg-mock-kept" hidden={!ownCast && !last && !error} aria-label="Project art" data-testid="gallery-project-art">
+    {(ownCast || last || error) && <section className="sg-mock-section sg-mock-kept" aria-label="Project art" data-testid="gallery-project-art">
       <h2 className="sg-mock-heading">
         <span className="mock-px">{ownCast ? "Project art" : "Your last pick"}</span>
         <span className="mock-rule" aria-hidden="true" />
@@ -203,7 +208,7 @@ export function GalleryNewArt({ art, ownCast, onRedraw }: { art: ProjectArt; own
         {partial && <p className="sg-mock-note">There is more art than this page can list.</p>}
         <PieceBrowser cwd={cwd} pieces={kept} />
       </>}
-    </section>
+    </section>}
     {cwd && look && <CloserLook cwd={cwd} piece={look} onClose={() => setLook(undefined)} />}
   </>;
 }

@@ -851,7 +851,7 @@ html[data-skin="final-mock"] .sg-mock-open:is(:hover, :focus-visible) {
 html[data-skin="final-mock"] .sg-mock-soon { margin-top: 16px; text-align: center; }
 html[data-skin="final-mock"] .sg-mock-own { padding: 18px 28px; display: flex; flex-direction: column; gap: 14px; }
 html[data-skin="final-mock"] .sg-mock-shelves { display: flex; flex-wrap: wrap; gap: 4px; }
-html[data-skin="final-mock"] .sg-mock-shelves button span { color: var(--muted, #b5a5d8); font-weight: 400; }
+html[data-skin="final-mock"] .sg-mock-shelves button span { margin-left: 5px; color: var(--muted, #b5a5d8); font-weight: 400; }
 html[data-skin="final-mock"] .sg-mock-root .sg-mock-shelves button.mock-t[aria-pressed="true"] { background: var(--panel-hi, #33255c); }
 html[data-skin="final-mock"] .sg-mock-own[data-preview-theme="dark"] .dr-board-thumb { background: #140c26; }
 html[data-skin="final-mock"] .sg-mock-own[data-preview-theme="light"] .dr-board-thumb { background: #e0d1dc; }

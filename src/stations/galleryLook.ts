@@ -79,7 +79,7 @@ function plainRule(markdown: string): string {
     if (kept.length + part.length > RULE_MAX) break;
     kept += (kept ? " " : "") + part;
   }
-  return kept || `${text.slice(0, RULE_MAX).replace(/\s+\S*$/, "")}…`;
+  return kept || `${text.slice(0, RULE_MAX).replace(/[\s,;:]+\S*$/, "").replace(/[,;:]$/, "")}…`;
 }
 
 /** The first "rules" section of an art document: its table rows or list items. */

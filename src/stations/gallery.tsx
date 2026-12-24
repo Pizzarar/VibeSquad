@@ -243,7 +243,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
     "Check new art against the Gallery. For each piece, say which rule it breaks, if any.",
     rulesText(),
     newArt.waiting.length
-      ? `Art to check:\n${newArt.waiting.slice(0, 10).map(({ title, path }) => `- ${title} (${path})`).join("\n")}\n`
+      ? `Art to check${newArt.waiting.length > 10 ? ` (the first 10 of ${newArt.waiting.length})` : ""}:\n${newArt.waiting.slice(0, 10).map(({ title, path }) => `- ${title} (${path})`).join("\n")}\n`
       : "Art to check: ",
   ].join("\n"));
   const askRedraw = ({ title, path }: NewArt) => draftForOverlord(`Ask for a redraw of ${title} (${path}).\n${rulesText()}\nWhat is off: `);
