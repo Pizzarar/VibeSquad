@@ -18,6 +18,7 @@ import {
   releasesOut, reportsSince, type ChannelAsk, type ReleaseRecord, type RequestChannel,
 } from "./releaseLogic";
 import { fetchReleaseRecords } from "./releaseRecords";
+import { isBuilderName } from "../builderNames";
 import type { FeedEntry } from "../demo";
 import type { StationDescriptor } from "./types";
 
@@ -138,7 +139,8 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
   const checks = useMemo(() => releaseCheckRows(meta, channelAsk, nextRecord), [meta, channelAsk, nextRecord]);
   const freezeEtLabel = useMemo(() => formatReleaseEtTime(meta.at), [meta.at]);
   const latestTs = published[0]?.ts;
-  const finishedItems = useMemo(() => finishedSince(finished.items, latestTs), [finished.items, latestTs]);
+  const allFinished = useMemo(() => finishedSince(finished.items, latestTs), [finished.items, latestTs]);
+  const finishedItems = useMemo(() => allFinished.filter((i) => !isBuilderName(i.name)), [allFinished]);
   const sinceHits = useMemo<BugsHits | null>(() => {
     if (!bugsHits) return null;
     const hits = reportsSince(bugsHits.hits, latestTs);
@@ -199,6 +201,7 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
       published={published}
       checks={checks}
       finished={finishedItems}
+      finishedBehind={allFinished.length - finishedItems.length}
       finishedLoading={finished.loading}
       finishedError={finished.error}
       canChat={Boolean(chatTarget())}

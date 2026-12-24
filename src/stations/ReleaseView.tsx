@@ -13,6 +13,8 @@ export interface ReleaseMockViewProps {
   checks: ReleaseCheckRow[];
   /** Features finished since the newest version went out. */
   finished: FinishedItem[];
+  /** How many more were finished behind the scenes; counted, not listed. */
+  finishedBehind?: number;
   finishedLoading: boolean;
   finishedError: string | null;
   /** The Overlord chat can take a draft. */
@@ -309,6 +311,11 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
                       ))}
                     </ul>
                   )}
+                  {(p.finishedBehind ?? 0) > 0 && (
+                    <p className="sr-mock-empty" data-testid="release-finished-behind">
+                      {p.finished.length > 0 ? "Plus" : "Finished:"} {p.finishedBehind!.toLocaleString("en-US")} behind-the-scenes {p.finishedBehind === 1 ? "change" : "changes"}.
+                    </p>
+                  )}
                   {p.finished.length > FINISHED_ROWS && (
                     <button type="button" className="mock-t sr-mock-more" data-testid="release-finished-toggle" aria-expanded={allFinished} onClick={() => setAllFinished((v) => !v)}>
                       {allFinished ? "Show fewer" : `Show ${p.finished.length - FINISHED_ROWS} more`}
@@ -360,10 +367,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
                           <div className="sr-mock-out-expand">
                             <p>{row.etLabel ? `Went out ${row.etLabel}.` : "No date on record."}</p>
                             {row.notes?.length ? row.notes.map((block, i) => (
-                              <div key={i}>
-                                {block.title && <p><strong>{block.title}</strong></p>}
-                                {block.lines.map((line, n) => <p key={n}>{line}</p>)}
-                              </div>
+                              <p key={i}><strong>{block.title ?? "Other changes"}</strong>{block.lines.length ? `: ${block.lines.length} ${block.lines.length === 1 ? "change" : "changes"}` : ""}</p>
                             )) : row.rawText && <p>{row.rawText}</p>}
                             {row.pageUrl && <p><a href={row.pageUrl} target="_blank" rel="noreferrer">Open the release page</a></p>}
                             {row.recordPath && <p>Full report: <code>{row.recordPath}</code></p>}

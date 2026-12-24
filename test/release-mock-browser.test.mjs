@@ -619,6 +619,7 @@ test("releaseLogic: checks come from the record, finished work is dated, the req
 
 test("Release 1440x900 with nothing frozen: finished work, asking for a release only drafts in the chat, Escape closes panels", { skip, timeout: 120_000 }, async (t) => {
   const promises = Array.from({ length: 8 }, (_, i) => ({ project: "vibesquad", lane: "ui", proposalId: `p-${i}`, title: `Finished feature number ${i + 1}`, landing: "landed", landedAt: iso(DEMO_NOW - i * 60_000), state: "landed" }));
+  promises.push({ ...promises[0], proposalId: "p-behind", title: "Verdict gate rung fix" });
   promises.push({ ...promises[0], proposalId: "p-old", title: "Shipped last time", landedAt: "2026-12-20T00:00:00Z" });
   const shot = path.join(SHOTS, "release-open-1440.png");
   await openReleasePage(t, makeFixture({ frozen: false, decisions: [], promises }), { width: 1440, height: 900, shot }, async ({ page, mutatingRequests }) => {
@@ -627,7 +628,8 @@ test("Release 1440x900 with nothing frozen: finished work, asking for a release 
     assert.equal(await list.locator("li").count(), 6);
     await page.getByTestId("release-finished-toggle").click();
     assert.equal(await list.locator("li").count(), 8);
-    assert.doesNotMatch(await page.getByTestId("release-station").innerText(), /Shipped last time/);
+    assert.doesNotMatch(await page.getByTestId("release-station").innerText(), /Shipped last time|Verdict gate/);
+    assert.equal(await page.getByTestId("release-finished-behind").innerText(), "Plus 1 behind-the-scenes change.");
     assert.match(await page.getByTestId("release-open-count").innerText(), /^5 still open$/);
     await checkContrast(page, "open 1440");
 
@@ -653,7 +655,7 @@ test("Release 1440x900 with nothing frozen: finished work, asking for a release 
 
     await page.locator(".sr-mock-out-btn").filter({ hasText: "Report" }).first().click();
     const report = page.locator(".sr-mock-out-expand");
-    assert.match(await report.innerText(), /Idle terminals stay open\./);
+    assert.match(await report.innerText(), /Idle terminals: 1 change/);
     assert.equal(await report.getByRole("link", { name: "Open the release page" }).getAttribute("href"), "https://github.com/x/y/releases/tag/beta");
   });
 });
