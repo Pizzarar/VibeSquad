@@ -89,3 +89,36 @@ test("a feature that landed today shows once", () => {
   assert.equal(t.finishedRows.length + t.landedTodayRows.length, 1);
   assert.equal(t.finishedToday, 1);
 });
+
+// Finished means everything known to belong to the row has landed, including units whose agents were archived (their only trace is history).
+const FEAT = { role: "worker", profile: "Review", feature: "Pilot" };
+const rowsOf = r => [...r.t.timeline.shown, ...r.t.timeline.quiet].map(x => `${x.key} ${x.state}`);
+const doneOf = r => [...r.t.finishedRows, ...r.t.landedTodayRows].map(x => x.key);
+test("a feature stays open while a unit with archived agents has not landed", () => {
+  const agents = [crashed({ labels: FEAT })];
+  const sib = over => unit({ unit: "pilot-b", feature: "pilot ", landedSha: "def5678", ...over });
+  const mixed = build(agents, [unit({ feature: "Pilot" }), sib({ landedAt: null, landedSha: null })]);
+  assert.deepEqual([rowsOf(mixed), doneOf(mixed)], [["feat:pilot errored"], []]);
+  const later = build(agents, [unit({ feature: "Pilot" }), sib({ lastEventAt: LANDED + HOUR_MS })]);
+  assert.deepEqual([rowsOf(later), doneOf(later)], [["feat:pilot errored"], []], "activity after the sibling landed");
+  const both = build(agents, [unit({ feature: "Pilot" }), sib({ landedAt: LANDED + 5000 })]);
+  assert.deepEqual([rowsOf(both), doneOf(both)], [[], ["feat:pilot"]]);
+  assert.equal(both.t.finishedRows[0].endedAt, LANDED + 5000);
+  const other = build(agents, [unit({ feature: "Pilot" }), sib({ feature: "Other", landedAt: null, landedSha: null })]);
+  assert.deepEqual(doneOf(other), ["feat:pilot"], "another feature's unit does not hold it");
+});
+
+const parked = (over = {}) => ({ workId: "w-1", project: P, lane: "core", state: "parked", nextAction: "Ship the pilot", updatedAt: iso(LANDED - HOUR_MS), retired: { outcome: "failed", reason: "crashed", ts: iso(LANDED - HOUR_MS) }, ...over });
+test("a work item stays open until every one of its units has landed", () => {
+  const b = over => unit({ unit: "pilot-b", workId: "w-1", landedSha: "def5678", ...over });
+  const run = (units, w = {}) => doneOf(build([], units, { work: [parked(w)] }));
+  assert.deepEqual(run([unit({ workId: "w-1" }), b({ landedAt: null, landedSha: null, lastEventAt: LANDED - HOUR_MS })]), []);
+  assert.deepEqual(run([unit({ workId: "w-1" }), b({ landedAt: LANDED + 5000 })]), ["work:w-1"]);
+  assert.deepEqual(run([unit({ workId: "w-1" }), b({ landedAt: LANDED + 5000 })], { updatedAt: iso(LANDED + 1000) }), ["work:w-1"], "the record changed before the last landing");
+  assert.deepEqual(run([unit({ workId: "w-1" })], { updatedAt: iso(LANDED + 1000) }), []);
+  // A unit known only through the attempt that ran it.
+  const viaAttempt = { dispatch: { attempts: [{ agentId: "rn-b", ts: iso(LANDED - HOUR_MS) }] } };
+  assert.deepEqual(run([unit({ workId: "w-1" }), unit({ unit: "pilot-b", agentId: "rn-b", landedAt: null, landedSha: null })], viaAttempt), []);
+  // The merge of a worktree reused by other work says nothing about this one.
+  assert.deepEqual(run([unit({ workId: "w-1", landedAt: null, landedSha: null }), unit({ workId: "w-2" })]), []);
+});
