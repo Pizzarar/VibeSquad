@@ -24,7 +24,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, relative, resolve, sep } from "node:path";
 import { pidAlive as defaultPidAlive, readLock, tryCreateLock } from "../runner/lock.mjs";
 import { ANDROID_TARGETS, resolveAndroidEnv } from "./build-android.mjs";
-import { isLockStale, processStart as defaultProcessStart, reapStaleLock } from "./file-lock.mjs";
+import { isLockStale, processStart as defaultProcessStart, reapStaleLock, withFileLock } from "./file-lock.mjs";
 import { assertManagedScratchPath, createLocalScratch, removeLocalScratch, resolveManagedScratchRoot } from "./managed-scratch.mjs";
 import { previewSlug, readJson, safeNameOf } from "./preview-read.mjs";
 import { PreviewError, checkRef, scrubbedEnv } from "./preview-safe.mjs";
@@ -416,6 +416,7 @@ export function createDeviceDeployManager({
   scratchRoot = undefined,
   env = process.env,
   buildTimeoutMs = DEFAULT_BUILD_TIMEOUT_MS,
+  deviceLockStaleMs = undefined,
   maxCachedApks = DEFAULT_MAX_CACHED_APKS,
   maxRetainedJobs = DEFAULT_MAX_RETAINED_JOBS,
   cancelWaitMs = DEFAULT_CANCEL_WAIT_MS,
@@ -424,6 +425,7 @@ export function createDeviceDeployManager({
   errorTailLines = DEFAULT_ERROR_TAIL_LINES,
   checkToolchain = checkAndroidToolchain,
   builder = null, // optional test seam: async ({ cwd, outDir, target, ref, sha, env, signal, onSpawn }) => apkPath
+  onBeforePruneUnlink = null, // optional test seam for L1 cache prune/pin race
   fakeStepDelayMs = 25,
   now = Date.now,
   pidAlive = defaultPidAlive,
@@ -434,6 +436,8 @@ export function createDeviceDeployManager({
   const nowIso = () => new Date(now()).toISOString();
   const ownProcessStart = getProcessStart(process.pid) ?? null;
   const procCheckOpts = { alive: pidAlive, getProcessStart };
+  const resolvedDeviceLockStaleMs = deviceLockStaleMs ?? Math.max(buildTimeoutMs + 6 * 60_000, 60_000);
+  const deviceLockStaleOpts = { staleMs: resolvedDeviceLockStaleMs, alive: pidAlive, checkProcessStart: true, getProcessStart, keepProvenLive: true };
 
   const activeByDevice = new Map(); // deviceId -> live job control (also reserved synchronously before listDevices, and kept while an unabortable install settles)
   const latestByDevice = new Map(); // deviceId -> latest persisted rec
@@ -518,11 +522,96 @@ export function createDeviceDeployManager({
         latestByDevice.set(rec.deviceId, { ...rec });
       }
     }
+    const lockFiles = readdirSync(dir).filter((f) => f.startsWith("device-") && f.endsWith(".lock"));
+    for (const f of lockFiles) {
+      const lockPath = join(dir, f);
+      const info = readLock(lockPath);
+      let mtime = null;
+      try { mtime = statSync(lockPath).mtimeMs; } catch {}
+      if (mtime !== null && isLockStale(info, mtime, deviceLockStaleOpts)) {
+        reapStaleLock(lockPath, info, mtime, deviceLockStaleOpts);
+      }
+    }
     pruneRetainedJobs();
     return { recovered };
   }
 
   reconcileOnStart();
+
+  function deviceSlotLockFile(deviceId) {
+    let safeId;
+    try {
+      safeId = safeNameOf(deviceId, "deviceId");
+    } catch {
+      throw new DeployError("UNKNOWN_DEVICE", "no such device online", { status: 404 });
+    }
+    return join(deployStateDir(projectName, home), `device-${safeId}.lock`);
+  }
+
+  function readBusyJobFromLock(info) {
+    if (!info || typeof info.jobId !== "string" || !info.jobId) return null;
+    try {
+      const rec = readJson(deployStateFile(projectName, info.jobId, home));
+      return rec && rec.deviceId ? rec : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Atomically acquire the cross-process per-device occupancy lock (O_EXCL via tryCreateLock).
+   * No check-then-act gap: creates first, only inspects/reaps on contention.
+   * Proven live owners (live PID with matching processStart) never expire by age;
+   * provably dead owners (dead PID or mismatched processStart) are reaped immediately;
+   * unsure owners (live PID with missing or unreadable processStart) expire after resolvedDeviceLockStaleMs.
+   */
+  function acquireDeviceSlotLock(deviceId, jobId) {
+    const lockFile = deviceSlotLockFile(deviceId);
+    mkdirSync(dirname(lockFile), { recursive: true });
+    const token = randomBytes(8).toString("hex");
+    const body = { token, processStart: ownProcessStart, jobId, deviceId };
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      let created = false;
+      try {
+        created = tryCreateLock(lockFile, process.pid, { body, budgetMs: 0 });
+      } catch {
+        created = false;
+      }
+      if (created) {
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          const cur = readLock(lockFile);
+          if (cur?.pid === process.pid && cur?.token === token) {
+            try { rmSync(lockFile, { force: true }); } catch {}
+          }
+        };
+      }
+      const info = readLock(lockFile);
+      let mtime = null;
+      try { mtime = statSync(lockFile).mtimeMs; } catch {}
+      if (mtime === null) continue;
+      if (isLockStale(info, mtime, deviceLockStaleOpts)) {
+        if (reapStaleLock(lockFile, info, mtime, deviceLockStaleOpts)) continue;
+      }
+      const running = readBusyJobFromLock(info);
+      const msg = running?.code === "CANCELLED_INSTALL_IN_FLIGHT"
+        ? "a previous install for this device is still in progress"
+        : "a deploy is already running for this device";
+      throw new DeployError("DEPLOY_BUSY", msg, {
+        status: 409,
+        job: running ? publicView(running) : null,
+      });
+    }
+    const info = readLock(lockFile);
+    const running = readBusyJobFromLock(info);
+    throw new DeployError("DEPLOY_BUSY", "a deploy is already running for this device", {
+      status: 409,
+      job: running ? publicView(running) : null,
+    });
+  }
 
   function cacheFileFor(sha, target) {
     if (!SHA_RE.test(sha) || !VALID_TARGETS.includes(target)) return null;
@@ -567,22 +656,28 @@ export function createDeviceDeployManager({
     };
   }
 
-  /** Acquire and pin a verified cached APK. Closes TOCTOU by pinning BEFORE verifying existence + sha256. */
-  function acquireCachedApk(sha, target) {
+  const apkCacheLockTarget = () => join(apkCacheDir(projectName, home), ".cache");
+  const withApkCacheLock = (fn) => withFileLock(apkCacheLockTarget(), fn, { checkProcessStart: true, keepProvenLive: true, alive: pidAlive, getProcessStart });
+
+  /** Acquire and pin a verified cached APK under the cross-process cache lock (closes prune vs pin TOCTOU). */
+  async function acquireCachedApk(sha, target) {
     const p = cacheFileFor(sha, target);
-    if (!p || !existsSync(p)) return null;
-    const releasePin = pinApk(p);
-    if (!verifyCachedApk(p)) {
-      releasePin();
-      return null;
-    }
-    const t = now() / 1000;
-    try { utimesSync(p, t, t); } catch {}
-    return { apkPath: p, releasePin };
+    if (!p || !existsSync(apkCacheDir(projectName, home))) return null;
+    return withApkCacheLock(() => {
+      if (!existsSync(p)) return null;
+      const releasePin = pinApk(p);
+      if (!verifyCachedApk(p)) {
+        releasePin();
+        return null;
+      }
+      const t = now() / 1000;
+      try { utimesSync(p, t, t); } catch {}
+      return { apkPath: p, releasePin };
+    });
   }
 
-  /** Store built APK + sha256 sidecar atomically, pin it BEFORE pruning, and return { apkPath, releasePin }. */
-  function storeCachedApk(sha, target, builtApkPath) {
+  /** Store built APK + sha256 sidecar atomically, pin it and prune under the cross-process cache lock. */
+  async function storeCachedApk(sha, target, builtApkPath) {
     const dest = cacheFileFor(sha, target);
     if (!dest) return { apkPath: builtApkPath, releasePin: () => {} };
     const dir = dirname(dest);
@@ -592,18 +687,26 @@ export function createDeviceDeployManager({
     let digest;
     try {
       digest = sha256File(tmp);
-      renameSync(tmp, dest);
     } catch (e) {
       try { rmSync(tmp, { force: true }); } catch {}
       throw e;
     }
-    writeTextAtomic(apkShaFile(dest), `${digest}\n`);
-    const releasePin = pinApk(dest);
-    pruneApkCache();
-    return { apkPath: dest, releasePin };
+    return withApkCacheLock(async (lock) => {
+      try {
+        lock.assertOwned();
+        renameSync(tmp, dest);
+      } catch (e) {
+        try { rmSync(tmp, { force: true }); } catch {}
+        throw e;
+      }
+      writeTextAtomic(apkShaFile(dest), `${digest}\n`);
+      const releasePin = pinApk(dest);
+      await pruneApkCacheLocked(lock);
+      return { apkPath: dest, releasePin };
+    });
   }
 
-  function pruneApkCache() {
+  function pruneApkCacheLocked(lock = null) {
     const dir = apkCacheDir(projectName, home);
     if (!existsSync(dir)) return;
     const pinned = new Set();
@@ -634,8 +737,21 @@ export function createDeviceDeployManager({
       } catch {}
     }
     entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (const old of entries.slice(Math.max(0, maxCachedApks))) {
+    const victims = entries.slice(Math.max(0, maxCachedApks));
+    if (onBeforePruneUnlink) {
+      return (async () => {
+        for (const old of victims) {
+          if (pinned.has(old.name)) continue;
+          await onBeforePruneUnlink(old.name);
+          lock?.assertOwned();
+          try { rmSync(old.p, { force: true }); } catch {}
+          try { rmSync(apkShaFile(old.p), { force: true }); } catch {}
+        }
+      })();
+    }
+    for (const old of victims) {
       if (pinned.has(old.name)) continue;
+      lock?.assertOwned();
       try { rmSync(old.p, { force: true }); } catch {}
       try { rmSync(apkShaFile(old.p), { force: true }); } catch {}
     }
@@ -665,7 +781,7 @@ export function createDeviceDeployManager({
     const token = randomBytes(8).toString("hex");
     const body = { token, processStart: ownProcessStart };
     const staleMs = Math.max(buildTimeoutMs + 60_000, 60_000);
-    const staleOpts = { staleMs, alive: pidAlive, checkProcessStart: true, getProcessStart };
+    const staleOpts = { staleMs, alive: pidAlive, checkProcessStart: true, getProcessStart, keepProvenLive: true };
 
     while (true) {
       if (signal?.aborted) return null;
@@ -812,7 +928,9 @@ export function createDeviceDeployManager({
       });
     }
 
-    // Reserve per-device slot synchronously BEFORE any await (H1).
+    // Reserve per-device slot synchronously (both in-process and cross-process) BEFORE any await (H1, M1).
+    const jobId = `dep_${randomBytes(8).toString("base64url")}`;
+    const releaseDeviceLock = acquireDeviceSlotLock(deviceId, jobId);
     const ac = new AbortController();
     const live = {
       reserving: true,
@@ -823,6 +941,7 @@ export function createDeviceDeployManager({
       terminal: false,
       installStillRunning: false,
       scratchPath: null,
+      releaseDeviceLock,
       done: null,
     };
     activeByDevice.set(deviceId, live);
@@ -858,7 +977,7 @@ export function createDeviceDeployManager({
       slug = previewSlug(ref);
 
       // Check verified APK cache before preflight: if we already have a verified cached APK for this exact sha+target,
-      // we don't need the build SDK.
+      // we don't need the build SDK. (Also re-checked on the actual build path in case the cache misses after queue wait.)
       isFakeFailRef = isFake && FAKE_FAIL_RE.test(ref);
       const hasValidCache = !isFakeFailRef && verifyCachedApk(cacheFileFor(sha, resolvedTarget));
       if (!hasValidCache && !isFake && !builder) {
@@ -866,7 +985,6 @@ export function createDeviceDeployManager({
       }
 
       const startedAt = nowIso();
-      const jobId = `dep_${randomBytes(8).toString("base64url")}`;
       rec = {
         jobId,
         deviceId,
@@ -894,6 +1012,7 @@ export function createDeviceDeployManager({
       saveRec(rec);
     } catch (e) {
       if (activeByDevice.get(deviceId) === live) activeByDevice.delete(deviceId);
+      try { releaseDeviceLock(); } catch {}
       throw e;
     }
 
@@ -932,12 +1051,17 @@ export function createDeviceDeployManager({
           }
 
           // Re-check and pin verified cache once we hold the host build slot (an earlier queued job may have just built this sha).
-          const cached = isFakeFailRef ? null : acquireCachedApk(sha, resolvedTarget);
+          const cached = isFakeFailRef ? null : await acquireCachedApk(sha, resolvedTarget);
           if (cached) {
             rec.reusedApk = true;
             apkToInstall = cached.apkPath;
             releaseApkPin = cached.releasePin;
             return;
+          }
+
+          // Re-check Android toolchain on the path that actually builds (cache may have missed after queue wait).
+          if (!isFake && !builder) {
+            checkToolchain({ target: resolvedTarget, env });
           }
 
           const sRoot = getScratchRoot();
@@ -1003,7 +1127,7 @@ export function createDeviceDeployManager({
             throw new DeployError("BUILD_FAILED", "builder did not produce an APK file");
           }
           // Copy to bounded cache + sha256 sidecar and pin BEFORE scratch cleanup removes scratchPath.
-          const stored = storeCachedApk(sha, resolvedTarget, builtApk);
+          const stored = await storeCachedApk(sha, resolvedTarget, builtApk);
           apkToInstall = stored.apkPath;
           releaseApkPin = stored.releasePin;
         });
@@ -1097,6 +1221,7 @@ export function createDeviceDeployManager({
         }
         live.installStillRunning = false;
         if (activeByDevice.get(deviceId) === live) activeByDevice.delete(deviceId);
+        try { releaseDeviceLock(); } catch {}
       }
     })();
 

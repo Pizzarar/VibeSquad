@@ -79,16 +79,27 @@ export function processStart(pid) {
 const sameLock = (a, b) => (!a || !b ? !a && !b :
   a.pid === b.pid && a.startedAt === b.startedAt && a.token === b.token && a.processStart === b.processStart && a.bootId === b.bootId);
 
-/** Stale = holder pid dead, or held longer than staleMs; an unreadable lock is stale only once its mtime is old. */
-export function isLockStale(info, mtime, { staleMs, alive = pidAlive, checkProcessStart, getProcessStart = processStart }) {
+/**
+ * Stale = holder pid dead, or held longer than staleMs; an unreadable lock is stale only once its mtime is old.
+ * With `keepProvenLive: true` (opt-in, requires `checkProcessStart: true`): a live holder whose recorded `processStart`
+ * matches its current OS identity never expires by age; dead/reused holders are still reaped at once and unsure holders
+ * (missing or unreadable `processStart`) still expire after `staleMs`.
+ */
+export function isLockStale(info, mtime, { staleMs, alive = pidAlive, checkProcessStart, getProcessStart = processStart, keepProvenLive = false }) {
   if (!info) return Date.now() - mtime > UNREADABLE_GRACE_MS;
+  let provenSameProcess = false;
   if (checkProcessStart && typeof info.processStart === "string" && info.processStart) {
     const current = getProcessStart(info.pid);
-    if (current && current !== info.processStart) return true;
+    if (current) {
+      if (current !== info.processStart) return true;
+      provenSameProcess = true;
+    }
   }
   if (info.pid === process.pid) return false; // re-entry or another task here
+  if (!alive(info.pid)) return true;
+  if (keepProvenLive && provenSameProcess) return false;
   const startedAt = Number.isFinite(info.startedAt) ? info.startedAt : mtime;
-  return !alive(info.pid) || Date.now() - startedAt > staleMs;
+  return Date.now() - startedAt > staleMs;
 }
 
 /**
@@ -98,7 +109,7 @@ export function isLockStale(info, mtime, { staleMs, alive = pidAlive, checkProce
  * fresh pid liveness check. Returns true when the lock is gone (retry the create now), false to keep waiting.
  * Exported for tests.
  */
-export function reapStaleLock(lockFile, seen, seenMtime, { staleMs = FILE_LOCK_STALE_MS, alive = pidAlive, checkProcessStart, getProcessStart = processStart } = {}) {
+export function reapStaleLock(lockFile, seen, seenMtime, { staleMs = FILE_LOCK_STALE_MS, alive = pidAlive, checkProcessStart, getProcessStart = processStart, keepProvenLive = false } = {}) {
   const reap = `${lockFile}.reap`;
   let guarded = false;
   try {
@@ -117,7 +128,7 @@ export function reapStaleLock(lockFile, seen, seenMtime, { staleMs = FILE_LOCK_S
     if (mtime !== seenMtime) return false; // rewritten or re-created since we judged it
     const now = readLock(lockFile);
     if (!sameLock(now, seen)) return false; // a different holder, or it became readable: judge it afresh
-    if (!isLockStale(now, mtime, { staleMs, alive, checkProcessStart, getProcessStart })) return false; // e.g. the holder pid answers again
+    if (!isLockStale(now, mtime, { staleMs, alive, checkProcessStart, getProcessStart, keepProvenLive })) return false; // e.g. the holder pid answers again
     rmSync(lockFile, { force: true });
     return true;
   } finally {
@@ -130,13 +141,13 @@ export function reapStaleLock(lockFile, seen, seenMtime, { staleMs = FILE_LOCK_S
  * poll() returns "owned" | "wait" (poll again after POLL_MS) | "retry" (try again at once); it throws on timeout.
  * The timeout detects a stuck holder, not total queue time: a different holder than last poll restarts the clock.
  */
-function lockAttempt(targetPath, { timeoutMs, staleMs, alive, checkProcessStart, nonBlockingCreate }) {
+function lockAttempt(targetPath, { timeoutMs, staleMs, alive, checkProcessStart, getProcessStart, keepProvenLive, nonBlockingCreate }) {
   const lockFile = `${targetPath}.lock`;
   mkdirSync(dirname(lockFile), { recursive: true });
   const token = randomBytes(8).toString("hex");
   const body = { token };
-  if (checkProcessStart) body.processStart = processStart(process.pid);
-  const staleOptions = { staleMs, alive, checkProcessStart };
+  if (checkProcessStart) body.processStart = getProcessStart(process.pid);
+  const staleOptions = { staleMs, alive, checkProcessStart, getProcessStart, keepProvenLive };
   let deadline = Date.now() + timeoutMs;
   let holderKey = null;
   const timedOut = (info) =>
@@ -192,8 +203,8 @@ function lockAttempt(targetPath, { timeoutMs, staleMs, alive, checkProcessStart,
   return { poll, handle, release };
 }
 
-const lockOptions = ({ timeoutMs = FILE_LOCK_TIMEOUT_MS, staleMs = FILE_LOCK_STALE_MS, alive = pidAlive, checkProcessStart = false } = {}) =>
-  ({ timeoutMs, staleMs, alive, checkProcessStart });
+const lockOptions = ({ timeoutMs = FILE_LOCK_TIMEOUT_MS, staleMs = FILE_LOCK_STALE_MS, alive = pidAlive, checkProcessStart = false, getProcessStart = processStart, keepProvenLive = false } = {}) =>
+  ({ timeoutMs, staleMs, alive, checkProcessStart, getProcessStart, keepProvenLive });
 
 /**
  * Run fn(lock) while holding <targetPath>.lock. Waits (sync, blocking the thread) up to timeoutMs without the holder

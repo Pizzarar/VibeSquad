@@ -1210,3 +1210,54 @@ test("P1b/r6-M3c: a getprop call that times out (inner ETIMEDOUT) is remapped to
     await h.stopEmulator(err.ownedEmulatorId);
   } finally { console.error = orig; resetDeviceHostRegistry(); }
 });
+
+test("P5a2 L2: ssh install passes AbortSignal to scp, kills scp on abort, cleans remote stage dir, and leaves signal-less callers unchanged", async () => {
+  resetDeviceHostRegistry();
+  const log = join(tmp, "ssh-l2-abort.log");
+  const scpPidFile = join(tmp, "scp-l2-abort.pid");
+  const bin = join(tmp, "fakessh-l2-abort");
+  const slowScp = join(tmp, "fakescp-l2-slow");
+  const fastScp = join(tmp, "fakescp-l2-fast");
+  script(bin, `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ process.stdout.write("127.0.0.1\\n"); process.exit(0); } _fs.appendFileSync(${JSON.stringify(log)}, _c+"\\n"); process.stdout.write("List of devices attached\\nR1\\tdevice\\n");`);
+  script(slowScp, `require("fs").writeFileSync(${JSON.stringify(scpPidFile)}, String(process.pid)); setInterval(()=>{}, 10000);`);
+  script(fastScp, `process.exit(0);`);
+
+  const apk = join(tmp, "l2-abort.apk");
+  writeFileSync(apk, "x");
+  const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", remoteStage: "C:\\VsStage", sshBin: bin, scpBin: slowScp, env: { PATH: process.env.PATH } });
+  const [d] = await h.listDevices();
+
+  const ac = new AbortController();
+  const installP = h.install(d.id, apk, { signal: ac.signal });
+
+  // Wait until scp has started
+  const deadline = Date.now() + 5000;
+  while (!existsSync(scpPidFile) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(existsSync(scpPidFile), true, "scp must have started");
+  const scpPid = Number(readFileSync(scpPidFile, "utf8").trim());
+
+  const t0 = Date.now();
+  ac.abort();
+  await assert.rejects(installP, (e) => e instanceof DeviceHostError && e.code === "ABORTED" && e.stageCleanup === "ok");
+  assert.ok(Date.now() - t0 < 5000, "abort during scp must settle promptly");
+
+  // Verify scp process was killed
+  const killDeadline = Date.now() + 3000;
+  let alive = true;
+  while (Date.now() < killDeadline) {
+    try { process.kill(scpPid, 0); await new Promise((r) => setTimeout(r, 20)); } catch { alive = false; break; }
+  }
+  assert.equal(alive, false, "scp process must be killed on abort");
+
+  // Verify remote staging dir was created and then cleaned up via rmdir
+  const dec = (c) => { const sc = Buffer.from(c.split(" ").pop(), "base64").toString("utf16le"); return JSON.parse(Buffer.from(sc.match(/FromBase64String\('([^']+)'\)/)[1], "base64").toString()); };
+  const cmds = readFileSync(log, "utf8").trim().split("\n").map(dec);
+  const mk = cmds.find((c) => c.args.includes("mkdir"));
+  const rm = cmds.find((c) => c.args.includes("rmdir"));
+  assert.ok(mk && rm && mk.args.at(-1) === rm.args.at(-1), "aborted scp must remove its remote stage dir");
+
+  // Callers without a signal behave exactly as before
+  const h2 = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", remoteStage: "C:\\VsStage", sshBin: bin, scpBin: fastScp, env: { PATH: process.env.PATH } });
+  const [d2] = await h2.listDevices();
+  assert.deepEqual(await h2.install(d2.id, apk), { ok: true, stageCleanup: "ok" });
+});

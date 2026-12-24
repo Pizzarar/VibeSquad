@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { updateJsonFileSync, withFileLockSync } from "../server/file-lock.mjs";
+import { isLockStale, reapStaleLock, updateJsonFileSync, withFileLockSync } from "../server/file-lock.mjs";
 import { budget } from "./helpers/load-budget.mjs";
 
 const modUrl = pathToFileURL(fileURLToPath(new URL("../server/file-lock.mjs", import.meta.url))).href;
@@ -136,4 +136,44 @@ test("lock.assertOwned(): fn sees its own lock; a stolen lock throws and updateJ
   );
   assert.deepEqual(JSON.parse(readFileSync(f, "utf8")), { n: 1 }, "the stale holder's mutate never reached the file");
   rmSync(`${f}.lock`, { force: true });
+});
+
+test("keepProvenLive (opt-in): never expires a proven live owner by age, reaps dead/reused immediately, expires unsure after staleMs; default unchanged", (t) => {
+  const f = path.join(tmp(t), "slot");
+  const lockFile = `${f}.lock`;
+  const oldStartedAt = Date.now() - 60_000;
+  const peerPid = process.ppid;
+  const info = { pid: peerPid, startedAt: oldStartedAt, token: "tok1", processStart: "boot-a/123" };
+  writeFileSync(lockFile, JSON.stringify(info));
+  const mtime = Date.now() - 60_000;
+
+  // Default (keepProvenLive omitted/false): live peer past staleMs is still stale (existing callers unchanged).
+  assert.equal(
+    isLockStale(info, mtime, { staleMs: 100, alive: () => true, checkProcessStart: true, getProcessStart: () => "boot-a/123" }),
+    true,
+  );
+
+  // keepProvenLive: true — proven live owner (alive + matching processStart) never expires by age.
+  const keepOpts = { staleMs: 100, alive: () => true, checkProcessStart: true, getProcessStart: () => "boot-a/123", keepProvenLive: true };
+  assert.equal(isLockStale(info, mtime, keepOpts), false);
+  assert.equal(reapStaleLock(lockFile, info, mtime, keepOpts), false);
+  assert.equal(existsSync(lockFile), true);
+
+  // Dead PID -> stale and reaped immediately even when startedAt is fresh.
+  const freshDead = { pid: 2147483000, startedAt: Date.now(), token: "tok2", processStart: "boot-a/999" };
+  assert.equal(isLockStale(freshDead, Date.now(), { ...keepOpts, alive: () => false, getProcessStart: () => "boot-a/999" }), true);
+
+  // Mismatched processStart (PID reuse) -> stale immediately even when alive and fresh.
+  const freshReused = { pid: peerPid, startedAt: Date.now(), token: "tok3", processStart: "boot-a/123" };
+  assert.equal(isLockStale(freshReused, Date.now(), { ...keepOpts, getProcessStart: () => "boot-a/456" }), true);
+
+  // Unsure owner (missing processStart or unreadable getProcessStart) -> fresh is not stale, aged is stale.
+  const unsureMissing = { pid: peerPid, startedAt: Date.now(), token: "tok4", processStart: null };
+  assert.equal(isLockStale(unsureMissing, Date.now(), keepOpts), false);
+  assert.equal(isLockStale({ ...unsureMissing, startedAt: oldStartedAt }, mtime, keepOpts), true);
+
+  const unsureUnreadable = { pid: peerPid, startedAt: Date.now(), token: "tok5", processStart: "boot-a/123" };
+  const unreadableOpts = { ...keepOpts, getProcessStart: () => undefined };
+  assert.equal(isLockStale(unsureUnreadable, Date.now(), unreadableOpts), false);
+  assert.equal(isLockStale({ ...unsureUnreadable, startedAt: oldStartedAt }, mtime, unreadableOpts), true);
 });
