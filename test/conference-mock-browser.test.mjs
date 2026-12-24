@@ -638,7 +638,9 @@ test("Conference page: Archive and Mark interrupted ask in the page, and Escape 
     await escapes(interruptAsk, () => mark.click(), /^Mark interrupted$/);
     assert.deepEqual(interrupts, []);
     await mark.click();
-    if (process.env.VS_TEST_WALK_SHOTS) await interruptAsk.screenshot({ path: join(process.env.VS_TEST_WALK_SHOTS, "conf-question-dark.png") });
+    const bottom = await mark.evaluate(el => el.getBoundingClientRect().bottom);
+    assert.ok(bottom <= await interruptAsk.evaluate(el => el.getBoundingClientRect().top), "the button that asked does not cover the question");
+    if (process.env.VS_TEST_WALK_SHOTS) await page.screenshot({ path: join(process.env.VS_TEST_WALK_SHOTS, "conf-question-dark.png"), clip: { x: 0, y: 40, width: 1440, height: 420 } });
     assert.match(await interruptAsk.textContent(), /Mark this round interrupted\?.*The answers so far are kept/);
     await page.getByTestId("conf-interrupt-confirm-yes").click();
     await page.getByTestId("conf-orphaned").waitFor({ state: "detached" });

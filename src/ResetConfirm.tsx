@@ -11,7 +11,8 @@ export function resetNames(names: string[]): string {
 }
 
 const QUESTION = "[data-page-question]";
-const ESCAPE_OWNERS = "dialog, [role='dialog'], details[open], [data-owns-escape]";
+// A closed menu owns nothing, even while its attribute is still catching up with the toggle.
+const ESCAPE_OWNERS = "dialog, [role='dialog'], details[open], [data-owns-escape]:not(details)";
 
 /** A question is on screen, so Escape is its answer and not a way out of the page behind it. */
 export const pageQuestionOpen = () =>
