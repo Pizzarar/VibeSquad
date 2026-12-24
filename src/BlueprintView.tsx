@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useReducer, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { closeBlueprint, useBlueprintTarget } from "./blueprintNavigation";
 import {
   blueprintMap, centerViewport, clampViewport, edgePath, filterBlueprint, fitViewport, healthLabels, indexBlueprint, issueLabel, nodeBadges,
@@ -418,6 +418,8 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const [camera, setCamera] = useState<Viewport>();
   const [stage, setStage] = useState({ width: 1, height: 1 });
   const stageRef = useRef<HTMLDivElement>(null);
+  /** While Rewire is on, focus must stay in this view, or the station frame takes Esc and closes Blueprint. */
+  const focusStage = () => stageRef.current?.focus({ preventScroll: true });
   const pointerFocus = useRef(false);
   const drag = useRef<{ id: number; x: number; y: number; view: Viewport } | undefined>(undefined);
 
@@ -447,40 +449,44 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     return () => abort.abort();
   }, [projectId, attempt]);
 
-  useEffect(() => {
-    function escape(event: KeyboardEvent) {
-      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
-          document.querySelector(".modal-back, [role='dialog']")) return;
-      if (pickingTarget && (targetSearch || document.activeElement === targetSearchRef.current)) {
-        event.preventDefault();
-        setTargetSearch("");
-        targetSearchRef.current?.blur();
-      } else if (toolsOpen) {
-        event.preventDefault();
-        setToolsOpen(false);
-      } else if (rewire.step !== "off") {
-        event.preventDefault();
-        cancelRewire();
-      } else if (search || document.activeElement === searchRef.current) {
-        event.preventDefault();
-        if (search) {
-          setSearch("");
-          setCenter(undefined);
-          setCamera(undefined);
-        }
-        searchRef.current?.blur();
-      } else if (!skinOn && (inspector || selected)) {
-        event.preventDefault();
-        setSelected(undefined);
-        setInspector(false);
-      } else if (!skinOn) {
-        event.preventDefault();
-        onClose();
+  // An effect event keeps one listener attached: another Esc handler can re-render this view mid-event, and a re-added listener misses that key.
+  const onEscape = useEffectEvent((event: KeyboardEvent) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
+        document.querySelector(".modal-back, [role='dialog']")) return;
+    if (pickingTarget && (targetSearch || document.activeElement === targetSearchRef.current)) {
+      event.preventDefault();
+      setTargetSearch("");
+      targetSearchRef.current?.blur();
+      if (skinOn) focusStage();
+    } else if (toolsOpen) {
+      event.preventDefault();
+      setToolsOpen(false);
+      if (rewire.step !== "off") focusStage();
+    } else if (rewire.step !== "off") {
+      event.preventDefault();
+      cancelRewire();
+    } else if (search || document.activeElement === searchRef.current) {
+      event.preventDefault();
+      if (search) {
+        setSearch("");
+        setCenter(undefined);
+        setCamera(undefined);
       }
+      searchRef.current?.blur();
+    } else if (!skinOn && (inspector || selected)) {
+      event.preventDefault();
+      setSelected(undefined);
+      setInspector(false);
+    } else if (!skinOn) {
+      event.preventDefault();
+      onClose();
     }
+  });
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => onEscape(event);
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [inspector, onClose, pickingTarget, rewire.step, search, selected, skinOn, targetSearch, toolsOpen]);
+  }, []);
 
   useLayoutEffect(() => {
     const element = stageRef.current;
@@ -719,8 +725,10 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     }, stage, layout));
   }
 
+  const ownsEscape = (rewire.step !== "off" || toolsOpen || Boolean(search)) || undefined;
+  // The station frame moves this toolbar outside .bp-root, so it needs its own Esc marker.
   const mockToolbar = skinOn ? (
-    <div className="bp-toolbar bp-mock-toolbar">
+    <div className="bp-toolbar bp-mock-toolbar" data-owns-escape={ownsEscape}>
       <button type="button" className="mock-t" disabled={pickingTarget} aria-pressed={health === "dead"}
         onClick={() => { setHealth(health === "dead" ? "all" : "dead"); setHovered(undefined); moveCamera(); }}>
         {health === "dead" ? "Show everything" : "Show dead ends"}
@@ -729,7 +737,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       <button type="button" className="mock-t" aria-busy={busy} disabled={busy} onClick={refresh}>Rebuild map</button>
       <details className="bp-mock-tools" open={toolsOpen} onToggle={(event) => setToolsOpen(event.currentTarget.open)}>
         <summary className="mock-t">Filters ▾</summary>
-        <div className="bp-mock-tools-menu" role="group" aria-label="Blueprint filters and tools">
+        <div className="bp-mock-tools-menu" tabIndex={-1} role="group" aria-label="Blueprint filters and tools">
           <div className="bp-tools" role="group" aria-label="Health filters">
             {filters.map((filter) => (
               <button key={filter} type="button" disabled={pickingTarget} aria-pressed={health === filter} onClick={() => {
@@ -755,6 +763,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
               onClick={() => {
                 setToolsOpen(false);
                 if (rewire.step === "off") {
+                  focusStage();
                   setSourceFeedback("");
                   setHovered(undefined);
                   moveCamera();
@@ -774,7 +783,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
 
   return (
     <main className="bp-root" data-testid="blueprint-view"
-      data-owns-escape={(rewire.step !== "off" || toolsOpen || Boolean(search)) || undefined}>
+      data-owns-escape={ownsEscape}>
       {!(skinOn && inMockFrame) && (
         <header className="bp-header">
           <button type="button" onClick={onClose}>← Back</button>
