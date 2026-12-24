@@ -1047,7 +1047,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
           onWire={(control) => startRewire("wire", control)}
           links={simple.links}
           partial={graph?.truncated}
-          note={graph ? undefined : busy ? "Reading the project…" : "The map could not be loaded."}
+          note={graph ? data.nodes.length ? undefined : "There is nothing to pick here yet." : busy ? "Reading the project…" : "The map could not be loaded."}
           wireControl={rewire.step === "source" ? (control) => startRewire("wire", control) : undefined}
           close={() => { if (draft) cancelRewire(); else closeInspector(); }}
           actions={<div className="bp-tools bp-inspector-actions">{actionsFor(selectedNode, selectedEdge).map((action) => (
