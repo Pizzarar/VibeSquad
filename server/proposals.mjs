@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { updateJsonFileSync } from "./file-lock.mjs";
 import { isValidObjectRef } from "./playable-store.mjs";
 import { laneArtifactDir } from "./lane-spec.mjs";
+import { detectDefaultBranch } from "./team-worktrees.mjs";
 
 export const PROPOSAL_SCHEMA_VERSION = 1;
 export const PROPOSAL_STATUSES = Object.freeze(["draft", "open", "accepted", "rejected", "superseded"]);
@@ -701,7 +702,7 @@ export function draftWavePromise(teamId, laneId, input, actor, rootDir, baseDir)
 
 /**
  * idea-3479: the landing lead (or the Overlord, or the owner) stamps an authorized Promise "landed" or "part-landed" with
- * the merge commit. The SHA must already be on the project's local origin/master (no fetch). Never inferred from merge
+ * the merge commit. The SHA must already be on the project's local origin default branch (no fetch). Never inferred from merge
  * subjects or done work rows. The stamp binds the authorized revision and is cleared on authorize or revoke so a redo at
  * the same revision never inherits an old stamp. Every stamp and undo is kept in landingLog (who, when, sha, kind).
  */
@@ -716,17 +717,29 @@ function assertLandingActor(actor) {
   return who;
 }
 
-/** Resolves sha to a full commit id when it is an ancestor of (or equal to) the local origin/master ref; null otherwise. */
+/**
+ * Resolves sha to a full commit id when it is an ancestor of (or equal to) the project's local origin default branch
+ * (origin/HEAD target, main or master via team-worktrees.detectDefaultBranch, no fetch); null otherwise.
+ * Only checks refs/remotes/origin/<name>, never local refs or sweepBases, and fails closed if unresolvable.
+ */
 export function shaOnOriginMaster(repoDir, sha) {
   let real;
   try { real = realpathSync(repoDir); } catch { return null; }
   const ceiling = dirname(real);
   const env = ceiling !== real ? { ...process.env, GIT_CEILING_DIRECTORIES: ceiling } : process.env;
   const git = (...args) => spawnSync("git", ["-C", real, ...args], { encoding: "utf8", windowsHide: true, timeout: 10000, env });
+  const runGit = (args) => {
+    const r = git(...args);
+    if (r.status !== 0) throw new Error(r.stderr || `git ${args[0]} failed`);
+    return r.stdout;
+  };
+  const def = detectDefaultBranch(real, { git: runGit, fetch: false });
+  const originRef = def.name ? `refs/remotes/origin/${def.name}` : null;
+  if (!originRef || !def.refs.includes(originRef)) return null;
   const full = git("rev-parse", "--verify", "--quiet", `${sha}^{commit}`);
   if (full.status !== 0) return null;
   const commit = full.stdout.trim();
-  return git("merge-base", "--is-ancestor", commit, "refs/remotes/origin/master").status === 0 ? commit : null;
+  return git("merge-base", "--is-ancestor", commit, originRef).status === 0 ? commit : null;
 }
 
 function pushLandingLog(proposal, entry) {
