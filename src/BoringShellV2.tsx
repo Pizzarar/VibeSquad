@@ -6,7 +6,7 @@ import type { NeedsYouRow } from "./BoringInbox";
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
 // transport header beside the workspace (the Promise track column was removed 12-22; its list is Timeline's Coming).
 // Flipping it reads and writes one localStorage key.
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
 import { initialStationSelection, openShellStation, ShellV2StationStrip, type MockBarChrome } from "./ShellV2StationStrip";
 import { MockWindowFrame } from "./ShellV2StationFrame";
 import { ExposureChip, NoticesChip } from "./ShellV2Notices";
@@ -35,6 +35,8 @@ import { ChromeStrip, PlainToggle } from "./ShellV2Weird";
 import type { OpenSuccessor } from "./handoffDraft";
 import { ShellV2ProjectRail } from "./ShellV2ProjectRail";
 import { projectRailItems } from "./shellV2ProjectRailLogic";
+import { ShellV2ChatDock, ShellV2PageChatSplitter, useChatHost } from "./ShellV2ChatDock";
+import { CockpitNeedsContext, usePublishedExtras } from "./shellV2CockpitNeeds";
 import { ShellV2RightStack } from "./ShellV2RightStack";
 import { CrunchToggle } from "./CrunchToggle";
 
@@ -833,7 +835,17 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
   const mode = trackMode(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
   const laneRowGone = !!exploring && mode.showSlots && !mode.hasScheduledWork;
   useEffect(() => { if (laneRowGone) setSelected(null); }, [laneRowGone, setSelected]);
-  const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} laneChat={!!laneId} onOpenLane={onOpenLane} onSuccessor={onSuccessor} onDecide={onDecide} onStartOverlord={onStartOverlord} overlordBusy={overlordBusy} overlordError={overlordError} />;
+  // New look: one chat for every page, moved into place by the dock. Old looks render it inside each layout.
+  const chatHost = useChatHost();
+  const publishedExtras = usePublishedExtras();
+  const chatNeeds = useMemo(() => ({
+    extra: cockpit && publishedExtras?.projectId === project?.id ? publishedExtras?.extra ?? [] : [], onOpen: (id?: string) => openDecideAt(id), cockpit: !!cockpit,
+  }), [!!cockpit, publishedExtras, project?.id]);
+  const chatProps = { projectId: project?.id ?? null, laneChat: !!laneId, onOpenLane, onSuccessor, onDecide, onStartOverlord, overlordBusy, overlordError };
+  const right = skinOn ? <ShellV2ChatDock host={chatHost} /> : <ShellV2RightStack key={`right:${project?.id ?? ""}`} {...chatProps} />;
+  const oneChat = skinOn && <CockpitNeedsContext.Provider key="one-chat" value={chatNeeds}>
+    <ShellV2RightStack {...chatProps} host={chatHost} pageKey={[project?.id, laneId, decideOnScreen, overview, !!cockpit, activeRouteId, stationSelectionState[0]?.id].join("|")} />
+  </CockpitNeedsContext.Provider>;
   // Cockpit: the header number is the rail's Needs you number (this project), because that is where the link goes; other projects' rows are linked separately.
   const railNeeds = usePublishedRailNeeds();
   const decideCount: number | null = attention.total;
@@ -997,7 +1009,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
     && activeRoute?.kind === "feature"
     && !!activeRoute.featureKey
     && !(stationSelectionState[0] && stationSelectionState[0].routeId === activeRouteId);
-  if (cockpit && project) return <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
+  if (cockpit && project) return <><ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
     onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} mockBar={mockBar} renderCockpit={(tabs, station, stationId) => <>
     {attention.observers}
     {skinOn ? tabs : frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
@@ -1022,13 +1034,13 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
       {/* idea-3424: answer notices with no answer surface mounted; in flow under the grid, so they cover nothing */}
       <AnswerNoticeDock />
     </main>
-  </>} />;
+  </>} />{oneChat}</>;
 
-  return <>{attention.observers}
+  return <><>{attention.observers}
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant={skinOn ? "cockpit" : undefined} /></div>}
     {skinOn
       ? <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
           onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} mockBar={mockBar} />
       : frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} />)}{right}{!skinOn && navigate}</>;
+          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} />)}{right}{skinOn && <ShellV2PageChatSplitter />}{!skinOn && navigate}</>{oneChat}</>;
 }

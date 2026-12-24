@@ -1,4 +1,5 @@
 import { type MouseEvent, type ReactNode, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
 import { needsYouReason, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
@@ -17,6 +18,7 @@ import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { getDraft, setDraft } from "./drafts";
 import type { OpenSuccessor } from "./handoffDraft";
+import { SHELL_NAV_SELECTOR, useChatHostSpot } from "./ShellV2ChatDock";
 import { startOneChatSwap } from "./oneChatSwap";
 import { etClock, etDateTime } from "./etTime";
 import { quickBugsPinForSquad } from "./pins";
@@ -388,8 +390,12 @@ export function StartOverlordRecovery({ error, busy, onStart }: { error?: string
   </>;
 }
 
-export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor, onDecide, onStartOverlord, overlordBusy, overlordError }: {
+export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor, onDecide, onStartOverlord, overlordBusy, overlordError, host, pageKey }: {
   projectId: string | null;
+  /** New look: the element the chat lives in. It is moved from page to page, so the chat is never rebuilt. */
+  host?: HTMLElement;
+  /** Which page is on screen. A full-size chat steps back to the side when it changes. */
+  pageKey?: string;
   /** Start the hub Overlord (for the selected project when there is one); the visible way out of the no-agent state. */
   onStartOverlord?: (view: TeamView) => void | Promise<unknown>;
   overlordBusy?: boolean;
@@ -420,11 +426,27 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
     if (!chatFull) setChatClosed(false);
     setChatFull(!chatFull);
   }
+  // Before the effect below: the reader's place is measured in the new width.
+  useLayoutEffect(() => { if (host) { if (chatFull) host.dataset.chatFull = "true"; else delete host.dataset.chatFull; } }, [host, chatFull]);
   useLayoutEffect(() => {
     const list = chatList();
     restoreChatSpot(list, chatSpot.current);
     settledAt.current = list?.scrollTop ?? null;
   }, [chatFull]);
+  useChatHostSpot(host);
+  // Asking for a page while the chat covers it has to show the page, also when it is the page already open underneath.
+  const shownPage = useRef(pageKey);
+  useEffect(() => {
+    if (shownPage.current === pageKey) return;
+    shownPage.current = pageKey;
+    if (chatFull) toggleChatFull();
+  }, [pageKey]);
+  useEffect(() => {
+    if (!host || !chatFull) return;
+    const back = (event: Event) => { if ((event.target as Element | null)?.closest?.(SHELL_NAV_SELECTOR)) toggleChatFull(); };
+    document.addEventListener("click", back);
+    return () => document.removeEventListener("click", back);
+  }, [host, chatFull]);
   const [ready, setReady] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
@@ -453,7 +475,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const listBody = useRef<HTMLDivElement>(null);
   const needsId = useId();
   const toggleCountId = useId();
-  const stack = useRef<HTMLElement>(null);
+  const stack = useRef<HTMLElement | null>(host ?? null);
   const [wide, setWide] = useState(false);
   const showPanels = wide || expanded;
   // Collapsed drawer outside a lane: the composer alone stays visible (a lane has its own composer).
@@ -461,6 +483,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const centreComposer = useComposer(".shell-v2-center footer.composer textarea");
   const chatReady = useComposer(ONE_CHAT_COMPOSER);
   const compact = !showPanels && !centreComposer;
+  useLayoutEffect(() => { if (host) { if (compact) host.dataset.compact = "true"; else delete host.dataset.compact; } }, [host, compact]);
   // Narrow screens stack the page above a lane's chat: bring its composer into view when the chat arrives (the owner can scroll away afterwards).
   useEffect(() => {
     if (!centreComposer || !window.matchMedia("(max-width: 1090px)").matches) return;
@@ -638,8 +661,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
     return () => { active = false; };
   }, []);
 
-  return (
-    <aside ref={stack} className="shell-v2-right-stack" data-compact={compact || undefined} data-chat-full={skinOn && chatFull ? "true" : undefined} aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
+  const content = <>
       <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded} data-chat-label={chatLabel}
         aria-describedby={canDecide && decisionCount > 0 ? toggleCountId : undefined}
         onClick={() => setExpanded(value => !value)}>
@@ -715,6 +737,10 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
         </section>
       </div></OpenRowsContext.Provider>}
       {approving && proposal && canDecide && <ApprovalDialog slot={proposal} close={() => setApproving(false)} refresh={() => onRefresh?.()} />}
+  </>;
+  return host ? createPortal(content, host) : (
+    <aside ref={stack} className="shell-v2-right-stack" data-compact={compact || undefined} data-chat-full={skinOn && chatFull ? "true" : undefined} aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
+      {content}
     </aside>
   );
 }
