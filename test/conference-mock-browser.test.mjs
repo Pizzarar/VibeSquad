@@ -414,3 +414,177 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     assert.deepEqual(errors, [], `unexpected page errors: ${errors.join("; ")}`);
   });
 });
+
+const mockInit = theme => `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}));`;
+const noOverflow = page => page.getByTestId("shell-v2-station-panel").evaluate(el => el.scrollWidth <= el.clientWidth + 1);
+
+test("Conference page: start on a topic, an unavailable seat never sticks the room, agree/disagree, pin to Inbox, archived rooms", { skip }, async t => {
+  mkdirSync(shotsDir, { recursive: true });
+  await ensureDist();
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const state = { room: makeRoomFixture(), decisions: [], vsLogPosts: [], roomPatches: [], pitches: [] };
+    state.room.slate = "Harbor Loop\nShort direction.\n\n## Where the seats agree\n- Alpha and Delta: keep one repair pass per turn\n\n## Where the seats disagree\n- Gamma wants **cross-sections**; Delta calls them noise";
+    const seats = SEATS_FIXTURE.map(s => ({ ...s }));
+    const creates = [], parked = [];
+    let archived = [{ id: "old-1", title: "Old talk", archived: true }];
+    let refuseStart = true;
+    const { page } = await openPage({
+      routeHandlers: [...makeRoutes(state),
+        ["**/__vibesquad/council/seats*", route => route.fulfill({ json: { ok: true, seats } })],
+        ["**/__vibesquad/inbox", async route => {
+          if (route.request().method() !== "POST") return route.fulfill({ json: { ok: true, cards: [] } });
+          parked.push(route.request().postDataJSON());
+          return route.fulfill({ json: { ok: true, added: [{ id: "idea-1" }], cards: [] } });
+        }],
+        ["**/__vibesquad/conference/rooms/old-1", async route => {
+          const old = { ...makeRoomFixture(), id: "old-1", title: "Old talk", archived: false };
+          if (route.request().method() === "PATCH") archived = [];
+          return route.fulfill({ json: { ok: true, room: old } });
+        }],
+        ["**/__vibesquad/conference/rooms/room-2**", async route => {
+          if (route.request().url().endsWith("/round") && refuseStart) return route.fulfill({ status: 403, json: { ok: false, error: "seat unavailable (capped)" } });
+          return route.fulfill({ json: { ok: true, room: state.room2 } });
+        }],
+        ["**/__vibesquad/conference/rooms?**", route => route.fulfill({ json: { ok: true, rooms: [
+          { id: state.room.id, title: state.room.title, lineup: state.room.lineup, archived: false },
+          ...(route.request().url().includes("includeArchived=1") ? archived : [])] } })],
+        ["**/__vibesquad/conference/rooms", async route => {
+          const body = route.request().postDataJSON();
+          creates.push(body);
+          state.room2 = { ...makeRoomFixture(), id: "room-2", title: body.title, lineup: body.lineup, finalizer: body.lineup.length - 1, finalizerPinned: false, slate: "", docs: [], rounds: [], draftPitch: body.draftPitch };
+          return route.fulfill({ json: { ok: true, room: state.room2 } });
+        }],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: mockInit("dark"),
+      defaultTimeout: 10_000,
+    });
+    await openConference(page);
+    const points = page.getByTestId("conf-points");
+    await points.waitFor();
+    assert.match(await points.innerText(), /agree\s+Alpha and Delta: keep one repair pass per turn[\s\S]*disagree\s+Gamma wants cross-sections; Delta calls them noise/i);
+    await page.screenshot({ path: join(shotsDir, "finish-room-1440.png") });
+    await points.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(shotsDir, "finish-points-1440.png") });
+
+    // Pin a reply, then keep it in the Inbox with the quote.
+    await page.getByTestId("conf-pin-hit").click();
+    await page.keyboard.press("Escape");
+    assert.equal(await page.getByTestId("conf-pin-banner").count(), 0, "Esc leaves pinning");
+    await page.getByTestId("conf-pin-hit").click();
+    await page.getByTestId("conf-reply").nth(1).locator("button").click();
+    await page.getByTestId("conf-pin-save").click();
+    await page.getByText("Saved to the Inbox.").waitFor();
+    assert.equal(parked.length, 1);
+    assert.equal(parked[0].ideas.length, 1);
+    assert.match(parked[0].ideas[0], /Model Gamma, round 1 reply[\s\S]*Premise Review[\s\S]*> Make later phases physically cut open/);
+
+    // The Slate reads as text and is edited only on purpose.
+    await page.locator(".conf-mock-slate-head").click();
+    await page.getByRole("button", { name: "Edit the Slate" }).waitFor();
+    await page.screenshot({ path: join(shotsDir, "finish-slate-1440.png") });
+    await page.getByRole("button", { name: "Edit the Slate" }).click();
+    assert.equal(await page.getByRole("textbox", { name: "Room Slate" }).inputValue(), state.room.slate);
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.locator(".conf-mock-slate-head").click();
+
+    // A seated model hits its limit while the page is open: named before starting, one press takes it out.
+    Object.assign(seats[2], { available: false, reason: "capped" });
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    const problem = page.getByTestId("conf-seat-problem");
+    await problem.waitFor();
+    assert.match(await problem.innerText(), /Model Gamma \(usage limit reached\) can’t answer right now/);
+    await page.getByLabel("Pitch").fill("Next");
+    assert.equal(await page.getByRole("button", { name: "Pitch to Conference", exact: true }).isDisabled(), true);
+    await page.screenshot({ path: join(shotsDir, "finish-unavailable-1440.png") });
+    await assertContrast(page, "problem", [".conf-mock-problem > span", ".conf-mock-seat-role[data-problem]", ".conf-points h3", ".conf-points li"], "rgb(33, 22, 61)");
+    const patches = state.roomPatches.length;
+    await page.getByRole("button", { name: "Move seat 3 earlier" }).click();
+    await page.getByText("Take Model Gamma out first").waitFor();
+    assert.equal(state.roomPatches.length, patches, "an edit the server would refuse is not sent");
+    await page.getByRole("button", { name: "Take it out" }).click();
+    await problem.waitFor({ state: "detached" });
+    assert.deepEqual(state.room.lineup.map(s => s.label), ["Model Alpha", "Model Delta"]);
+    assert.equal(await page.getByRole("button", { name: "Pitch to Conference", exact: true }).isDisabled(), false);
+
+    // New conference: a topic plus models. Unavailable ones are named with the reason and can't be picked.
+    await page.getByTestId("conf-room-menu-btn").click();
+    await page.keyboard.press("Escape");
+    assert.equal(await page.getByRole("button", { name: "New conference…" }).isVisible(), false, "Esc closes the Room menu");
+    await page.getByTestId("conf-room-menu-btn").click();
+    await page.getByRole("button", { name: "New conference…" }).click();
+    const start = page.getByTestId("conf-start");
+    const go = start.getByRole("button", { name: "Start conference" });
+    await start.getByTestId("conf-start-unavailable").waitFor();
+    assert.match(await start.getByTestId("conf-start-unavailable").innerText(), /Model Gamma: usage limit reached/);
+    assert.equal(await go.isDisabled(), true, "no topic yet");
+    await start.getByRole("textbox").fill("Should rivals exist?\nThink about pace.");
+    // The last room's models are preselected, without the one that can't answer now.
+    assert.deepEqual(await start.locator("[aria-pressed=true]").evaluateAll(els => els.map(el => el.textContent)), ["1Model Alpha"]);
+    await start.getByRole("button", { name: /Model Beta/ }).click();
+    await page.screenshot({ path: join(shotsDir, "finish-start-1440.png") });
+    await assertContrast(page, "start", [".conf-start-label", ".conf-start-seat", ".conf-start-unavail", ".conf-start-hint"], "rgb(33, 22, 61)");
+    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+    await page.waitForTimeout(200);
+    await assertContrast(page, "start light", [".conf-start-label", ".conf-start-seat", ".conf-start-unavail", ".conf-start-hint"], "rgb(235, 224, 232)");
+    await page.screenshot({ path: join(shotsDir, "finish-start-light-1440.png") });
+    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+    // Refused at the start: one room, opened with its topic kept and the reason shown.
+    await go.dblclick();
+    await page.getByText("The first round did not start: seat unavailable (capped)").waitFor();
+    assert.equal(creates.length, 1, "a double press makes one room");
+    assert.equal(creates[0].title, "Should rivals exist?");
+    assert.deepEqual(creates[0].lineup.map(s => s.label), ["Model Alpha", "Model Beta"]);
+    assert.equal(await page.getByLabel("Pitch").inputValue(), "Should rivals exist?\nThink about pace.");
+
+    // Archived rooms can come back.
+    await page.getByTestId("conf-room-menu-btn").click();
+    await page.getByRole("button", { name: "New conference…" }).click();
+    await page.getByTestId("conf-archived").locator("summary").click();
+    await page.getByRole("button", { name: "Bring back Old talk" }).click();
+    await page.getByTestId("shell-v2-station-ramp").getByText("Conference: Old talk").waitFor();
+
+    await page.setViewportSize({ width: 320, height: 700 });
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: join(shotsDir, "finish-room-320.png") });
+    if (await page.getByTestId("shell-v2-station-panel").isVisible()) assert.equal(await noOverflow(page), true, "no sideways scroll at 320");
+  });
+});
+
+test("Conference page: no rooms opens the start form; a failed load can retry; an orphaned round says so", { skip }, async t => {
+  await ensureDist();
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const state = { room: makeRoomFixture(), decisions: [], vsLogPosts: [], roomPatches: [], pitches: [] };
+    Object.assign(state.room, { relayActive: false });
+    state.room.rounds[0] = { ...state.room.rounds[0], status: "running", replies: state.room.rounds[0].replies.slice(0, 1) };
+    let mode = "fail";
+    const { page } = await openPage({
+      routeHandlers: [...makeRoutes(state),
+        ["**/__vibesquad/council/seats*", route => route.fulfill({ json: { ok: true, seats: SEATS_FIXTURE.map(s => ({ ...s, available: false, reason: "capped" })) } })],
+        ["**/__vibesquad/conference/rooms?**", route => mode === "fail" ? route.fulfill({ status: 500, json: { ok: false, error: "conference request failed" } })
+          : route.fulfill({ json: { ok: true, rooms: mode === "none" ? [] : [{ id: "room-1", title: "Premise Review" }] } })],
+      ],
+      url: baseUrl + "/?demo=1&riff=1",
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: mockInit("dark"),
+      defaultTimeout: 10_000,
+    });
+    await openConference(page);
+    await page.getByText("Could not load the rooms").waitFor();
+    mode = "none";
+    await page.getByRole("button", { name: "Try again" }).click();
+    await page.getByTestId("conf-start-none").waitFor();
+    await page.getByTestId("conf-start").getByRole("textbox").fill("Later");
+    assert.equal(await page.getByRole("button", { name: "Start conference" }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "Save for later" }).isDisabled(), false);
+    await page.screenshot({ path: join(shotsDir, "finish-none-1440.png") });
+    mode = "one";
+    await page.reload();
+    await openConference(page);
+    await page.getByTestId("conf-orphaned").waitFor();
+    assert.equal(await page.locator(".conf-thinking").count(), 0, "nobody is shown as thinking");
+    assert.equal(await page.getByRole("button", { name: "Mark interrupted" }).isVisible(), true);
+    await page.screenshot({ path: join(shotsDir, "finish-orphaned-1440.png") });
+  });
+});

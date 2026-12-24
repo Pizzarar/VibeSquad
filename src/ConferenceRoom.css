@@ -1222,3 +1222,125 @@ html[data-skin="final-mock"][data-plain="1"] .conf-mock-composer-btns button.con
     flex: 0 0 170px;
   }
 }
+
+/* Start a conference: topic, models in speaking order, start */
+html[data-skin="final-mock"] .conf-mock-empty-wrap { overflow: auto; }
+html[data-skin="final-mock"] .conf-start-wrap {
+  width: min(760px, 100%);
+  display: grid;
+  gap: 16px;
+  align-self: start;
+}
+html[data-skin="final-mock"] .conf-start { display: grid; gap: 10px; color: var(--text); }
+html[data-skin="final-mock"] .conf-start h2 { margin: 0 0 6px; }
+html[data-skin="final-mock"] .conf-start fieldset { border: 0; padding: 0; margin: 6px 0 0; min-width: 0; }
+html[data-skin="final-mock"] .conf-start-label { font-size: 14px; font-weight: 600; padding: 0; margin-bottom: 8px; }
+html[data-skin="final-mock"] .conf-start textarea {
+  width: 100%;
+  padding: 10px 12px;
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  resize: vertical;
+}
+html[data-skin="final-mock"] .conf-start-seats { display: flex; flex-wrap: wrap; gap: 8px; }
+html[data-skin="final-mock"] .conf-start button.conf-start-seat {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px 7px 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-future);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+html[data-skin="final-mock"] .conf-start button.conf-start-seat[aria-pressed="true"] {
+  background: var(--panel-hi);
+  border-color: var(--text);
+}
+html[data-skin="final-mock"] .conf-start button.conf-start-seat:disabled { cursor: default; opacity: .6; }
+html[data-skin="final-mock"] .conf-start-num { min-width: 14px; text-align: center; font-weight: 700; }
+html[data-skin="final-mock"] :is(.conf-start small, .conf-start-off, .conf-start-unavail, .conf-start-hint, .conf-mock-models-note) {
+  color: var(--mock-body);
+  font-size: 12.5px;
+}
+html[data-skin="final-mock"] .conf-start-unavail { margin-top: 12px; }
+html[data-skin="final-mock"] .conf-start-unavail ul {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  columns: 2 260px;
+}
+html[data-skin="final-mock"] .conf-start-unavail li { break-inside: avoid; padding: 2px 0; }
+html[data-skin="final-mock"] .conf-start-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 6px; }
+html[data-skin="final-mock"] .conf-start-actions .mock-b1:disabled {
+  border-image-source: none;
+  background: var(--panel-hi);
+  border: 1px solid var(--line);
+  color: var(--mock-body);
+  cursor: default;
+}
+html[data-skin="final-mock"] .conf-archived { color: var(--mock-body); font-size: 13.5px; }
+html[data-skin="final-mock"] .conf-archived summary { list-style: none; width: fit-content; }
+html[data-skin="final-mock"] .conf-archived ul { margin: 6px 0 0; padding: 0; list-style: none; max-height: 260px; overflow: auto; }
+html[data-skin="final-mock"] .conf-archived li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 3px 8px; }
+html[data-skin="final-mock"] .conf-archived li span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-skin="final-mock"] .conf-mock-models-note { margin: 0; padding: 6px 12px; }
+
+/* A seat that can't answer, and the way out */
+html[data-skin="final-mock"] .conf-mock-seat-role[data-problem] { max-width: 176px; text-align: center; }
+html[data-skin="final-mock"] .conf-mock-problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 8px 4px;
+  color: var(--text);
+  font-size: 13.5px;
+}
+html[data-skin="final-mock"] .conf-mock-problem > span { flex: 1 1 260px; }
+html[data-skin="final-mock"] .conf-mock-reply-excerpt[data-failed] { color: var(--amber); }
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-reply-excerpt[data-failed] { color: var(--amber-t); }
+
+/* Where the seats agree and disagree */
+html[data-skin="final-mock"] .conf-points {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 12px 32px;
+  padding: 12px 8px 4px;
+  border-top: 1px solid var(--line);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+}
+html[data-skin="final-mock"] .conf-points h3 { margin: 0 0 6px; }
+html[data-skin="final-mock"] .conf-points ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+html[data-skin="final-mock"] .conf-points p { margin: 0; }
+html[data-skin="final-mock"] .conf-points > p, html[data-skin="final-mock"] .conf-points div > p { color: var(--mock-body); }
+
+html[data-skin="final-mock"] .conf-mock-slate-drawer { max-height: 42vh; overflow: auto; }
+html[data-skin="final-mock"] .conf-mock-slate-form[hidden] { display: none; }
+html[data-skin="final-mock"] .conf-mock-slate-read { display: grid; gap: 10px; justify-items: start; max-width: 90ch; font-size: 14px; }
+html[data-skin="final-mock"] .conf-mock-slate-read .tl-guest-md { color: var(--text); }
+html[data-skin="final-mock"] .conf-mock-slate-save-row { gap: 8px; }
+/* Stop stays in reach while a long round scrolls. */
+html[data-skin="final-mock"] .conf-mock-relay > .conf-relay-head {
+  position: sticky;
+  top: -14px;
+  z-index: 1;
+  justify-content: flex-end;
+  background: var(--panel);
+}
+
+@media (max-width: 680px) {
+  html[data-skin="final-mock"] .conf-mock-body { flex-direction: column; overflow: auto; }
+  html[data-skin="final-mock"] .conf-mock-models { flex: none; max-height: 150px; }
+  html[data-skin="final-mock"] .conf-mock-main { flex: none; }
+  html[data-skin="final-mock"] .conf-mock-relay { flex: none; overflow: visible; padding: 14px 12px; }
+  html[data-skin="final-mock"] :is(.conf-mock-slate-bar, .conf-mock-composer-row) { flex-wrap: wrap; }
+  html[data-skin="final-mock"] .conf-composer[data-mock="true"] textarea { flex: 1 1 100%; }
+  html[data-skin="final-mock"] .conf-mock-reply-name { flex-basis: 96px; }
+  html[data-skin="final-mock"] .conf-mock-empty-wrap { padding: 14px; }
+}

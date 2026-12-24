@@ -80,6 +80,14 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
   return { title: title || "Conference", seats, docs, ...(pitch ? { pitch } : {}) };
 }
 
+/** The seat a requested name means: its label, its model id, or the last part of a model id like "grok-sub/grok-4.7". */
+function findNamedSeat<T extends { label: string; model: string }>(name: string, seats: readonly T[]): T | undefined {
+  const key = name.trim().toLowerCase();
+  return seats.find(s => s.label.toLowerCase() === key)
+    ?? seats.find(s => s.model.toLowerCase() === key)
+    ?? seats.find(s => s.model.includes("/") && s.model.toLowerCase().split("/").at(-1) === key);
+}
+
 /** Keep the original live seat objects and requested order, including repeats. A seat whose availability check is still
  * running (`pending`) is neither resolved nor unavailable: the caller holds the launch until it has a verdict. */
 export function resolveConferenceSeats<T extends { label: string; model: string; available?: boolean; pending?: boolean }>(
@@ -90,9 +98,7 @@ export function resolveConferenceSeats<T extends { label: string; model: string;
   const unavailable: string[] = [];
   const pending: string[] = [];
   for (const name of names) {
-    const key = name.trim().toLowerCase();
-    const seat = seats.find(s => s.label.toLowerCase() === key)
-      ?? seats.find(s => s.model.toLowerCase() === key);
+    const seat = findNamedSeat(name, seats);
     if (!seat) unknown.push(name);
     else if (seat.pending === true) pending.push(name);
     else if (seat.available === false) unavailable.push(name);
@@ -105,9 +111,7 @@ export function resolveConferenceSeats<T extends { label: string; model: string;
 export function formatUnavailableSeat<T extends { label: string; model: string; reason?: string }>(
   name: string, seats: readonly T[],
 ): string {
-  const key = name.trim().toLowerCase();
-  const seat = seats.find(s => s.label.toLowerCase() === key)
-    ?? seats.find(s => s.model.toLowerCase() === key);
+  const seat = findNamedSeat(name, seats);
   const reason = seat?.reason?.trim();
   return reason ? `${name} (${reason})` : name;
 }
