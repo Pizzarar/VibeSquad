@@ -244,3 +244,72 @@ test("Back/Forward, pasted addresses, and dead addresses open the right page wit
     assert.match((await projNotice.textContent()) ?? "", /no-such-project/i);
   });
 });
+
+test("Escape closes open stations and keeps the address, reload, Back and Forward in sync", { skip, timeout: 120_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: makeRoutes(),
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad",
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: SKIN_INIT,
+      defaultTimeout: 10_000,
+    });
+
+    const panel = page.getByTestId("shell-v2-station-panel");
+    await panel.waitFor({ state: "visible" });
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-timeline");
+
+    // 1. Usage -> Escape -> Timeline, address clears agent=, reload stays on Timeline.
+    await clickStationTab(page, "usage");
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "station:usage");
+    await assertStationOnScreen(page, "usage", "open Usage");
+
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !new URL(location.href).searchParams.has("agent"));
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-timeline", "Escape closes Usage to Timeline");
+    assert.equal(new URL(page.url()).searchParams.get("team"), "vibesquad", "team kept after Escape");
+
+    await page.reload();
+    await panel.waitFor({ state: "visible" });
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-timeline", "Reload stays on Timeline after Escape");
+    assert.equal(new URL(page.url()).searchParams.has("agent"), false, "Reload keeps agent= cleared");
+
+    // 2. Blueprint -> Escape -> Back reopens Blueprint -> Forward returns to Timeline.
+    await clickStationTab(page, "blueprint");
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "station:blueprint");
+    await assertStationOnScreen(page, "blueprint", "open Blueprint");
+
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !new URL(location.href).searchParams.has("agent"));
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-timeline", "Escape closes Blueprint to Timeline");
+
+    await page.goBack();
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "station:blueprint");
+    await assertStationOnScreen(page, "blueprint", "Back reopens Blueprint");
+
+    await page.goForward();
+    await page.waitForFunction(() => !new URL(location.href).searchParams.has("agent"));
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-timeline", "Forward returns to Timeline");
+
+    // 3. Reopening the same station via its tab works after Escape.
+    await clickStationTab(page, "blueprint");
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "station:blueprint");
+    await assertStationOnScreen(page, "blueprint", "reopen Blueprint after Escape");
+
+    // 4. Pasted Wireframe screen -> Escape closes to Timeline and clears agent=.
+    await page.goto(baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=wireframe:cockpit");
+    await panel.waitFor({ state: "visible" });
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-wireframe");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !new URL(location.href).searchParams.has("agent"));
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-timeline", "Escape closes Wireframe to Timeline");
+
+    // 5. Escape on Timeline itself is a no-op (keeps Timeline and its address).
+    await clickStationTab(page, "timeline");
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "station:timeline");
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+    assert.equal(new URL(page.url()).searchParams.get("agent"), "station:timeline", "Escape on Timeline keeps address");
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-timeline", "Escape on Timeline keeps Timeline open");
+  });
+});

@@ -69,6 +69,6 @@ test('UI wiring: paseoProviders.loadOfferedModels hits /offered-models (?refresh
   const ui = readFileSync(new URL('../src/RunnerSettingsSection.tsx', import.meta.url), 'utf8');
   assert.match(ui, /loadOfferedModels\(refresh\)/);
   assert.match(ui, /runner-offered-refresh-\$\{p\.provider\}[\s\S]*refreshOffered\(true\)/);
-  assert.match(ui, /OFFERED MODELS/);
+  assert.match(ui, /Available models \(\{offered\[p\.provider\]\?\.models\?\.length \?\? 0\}\)/);
   assert.match(ui, /offered\[p\.provider\]\?\.probed/);
 });

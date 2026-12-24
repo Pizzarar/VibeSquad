@@ -495,6 +495,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       if (event.target instanceof HTMLTextAreaElement && event.target.closest("#shell-v2-overlord-chat .composer")?.querySelector(".one-chat-armed")) return;
       const details = disclosure.current;
       if (!details?.open && (!open || panelHidden)) return;
+      if (!details?.open && timelineInUrl && selected === "timeline" && !unknownStationId) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       if (details?.open) {
@@ -508,8 +509,14 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
           pendingFocusTabRef.current = targetId;
         }
       } else {
+        const hasUrlStation = !!routeId && !!resolveTabKind(routeId);
         const targetId = tryOpensPanel ? tab.id : "try";
-        commitSelection(tryOpensPanel ? undefined : { id: "try", routeId });
+        if (hasUrlStation && tryOpensPanel) {
+          commitSelection({ id: "__closed__", routeId });
+          setBackedOutTab(routeId);
+        } else {
+          commitSelection(tryOpensPanel ? undefined : { id: "try", routeId });
+        }
         if (details) {
           if (readCompact()) {
             details.querySelector("summary")?.focus();
@@ -527,7 +534,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit, tryOpensPanel, activeTabIdForUi, tab.id, commitSelection]);
+  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit, tryOpensPanel, activeTabIdForUi, tab.id, selected, unknownStationId, timelineInUrl, commitSelection]);
 
   const commitOrder = (next: string[]) => {
     setOrder(next);

@@ -307,6 +307,7 @@ test("UI: MockArtifactPane renders empty state, picker cards, snapshot inert ban
     }
     code = code
       .replace(/from "\.\.\/ShellV2StationFrame"/g, 'from "data:text/javascript,export const useStationMockFrame=()=>false;export const useStationFrameTitle=()=>{};export const StationSubbar=()=>null"')
+      .replace(/from "\.\.\/panes"/g, 'from "data:text/javascript,export const openAgent=()=>{}"')
       .replace(/from "\.\/drafts"/g, 'from "data:text/javascript,export const getDraft=()=>String()"')
       .replace(/from "\.\/prefillOverlordChat"/g, 'from "data:text/javascript,export const focusOneChat=()=>{};export const prefillOverlordChat=()=>{}"')
       .replace(/from "\.\/openOneChat"/g, 'from "data:text/javascript,export const openOneChat=async()=>null"');
