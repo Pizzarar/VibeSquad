@@ -725,3 +725,103 @@ test("L2: symlink store file is rejected before read or write", (t) => {
   );
   assert.equal(readFileSync(target, "utf8"), JSON.stringify({ promises: [] }));
 });
+
+test("idea-3679: re-import carries done across parts by piece id and drops the old copy", (t) => {
+  const home = makeHome(t);
+  const initial = makePromise({
+    parts: [
+      {
+        id: "alpha",
+        title: "Alpha",
+        groupId: "g1",
+        image: null,
+        pieces: [
+          { id: "shared", text: "Shared in alpha", done: true },
+          { id: "moved-to-beta", text: "Old alpha text", done: true },
+          { id: "alpha-only", text: "Stays in alpha", done: false },
+        ],
+      },
+      {
+        id: "beta",
+        title: "Beta",
+        groupId: "g2",
+        image: null,
+        pieces: [
+          { id: "shared", text: "Shared in beta", done: false },
+          { id: "b1", text: "Beta piece", done: false },
+        ],
+      },
+      {
+        id: "stored-only",
+        title: "Stored only",
+        groupId: "g2",
+        image: null,
+        pieces: [
+          { id: "moved-to-gamma", text: "Old stored text", done: true },
+          { id: "still-stored", text: "Remains in stored part", done: true },
+        ],
+      },
+    ],
+  });
+  importTimelinePromise("vibesquad", initial, { homeDir: home, now: () => "2026-12-24T10:00:00.000Z" });
+
+  const reimport = makePromise({
+    parts: [
+      {
+        id: "alpha",
+        title: "Alpha",
+        groupId: "g1",
+        image: null,
+        pieces: [
+          { id: "shared", text: "Shared in alpha updated", done: false },
+        ],
+      },
+      {
+        id: "beta",
+        title: "Beta",
+        groupId: "g2",
+        image: null,
+        pieces: [
+          { id: "shared", text: "Shared in beta updated", done: false },
+          { id: "b1", text: "Beta piece", done: false },
+          { id: "moved-to-beta", text: "New beta text", done: false },
+        ],
+      },
+      {
+        id: "gamma",
+        title: "Gamma",
+        groupId: "g2",
+        image: null,
+        pieces: [
+          { id: "moved-to-gamma", text: "Moved to gamma", done: false },
+        ],
+      },
+    ],
+  });
+
+  const res = importTimelinePromise("vibesquad", reimport, { homeDir: home, now: () => "2026-12-24T11:00:00.000Z" });
+  assert.equal(res.merged, true);
+  assert.equal(res.keptPieces, 2); // alpha-only + still-stored (moved copies are dropped, not counted as kept)
+
+  const byPart = Object.fromEntries(res.promise.parts.map((pt) => [pt.id, pt]));
+  assert.deepEqual(byPart.alpha.pieces, [
+    { id: "shared", text: "Shared in alpha updated", done: true },
+    { id: "alpha-only", text: "Stays in alpha", done: false },
+  ]);
+  assert.deepEqual(byPart.beta.pieces, [
+    { id: "shared", text: "Shared in beta updated", done: false },
+    { id: "b1", text: "Beta piece", done: false },
+    { id: "moved-to-beta", text: "New beta text", done: true },
+  ]);
+  assert.deepEqual(byPart.gamma.pieces, [
+    { id: "moved-to-gamma", text: "Moved to gamma", done: true },
+  ]);
+  assert.deepEqual(byPart["stored-only"].pieces, [
+    { id: "still-stored", text: "Remains in stored part", done: true },
+  ]);
+
+  // Verify moved piece ids appear exactly once across the entire promise.
+  const occurrences = (id) => res.promise.parts.flatMap((pt) => pt.pieces.filter((pc) => pc.id === id));
+  assert.equal(occurrences("moved-to-beta").length, 1);
+  assert.equal(occurrences("moved-to-gamma").length, 1);
+});
