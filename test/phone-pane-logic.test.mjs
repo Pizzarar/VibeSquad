@@ -282,13 +282,19 @@ test("R-L1: decideVideoFrameDecode gates deltas on keyframes and drops deltas un
   });
   assert.deepEqual(resumedDelta, { action: "decode", chunkType: "delta", nextWaitingKey: false });
 
-  // 7. Extreme queue pressure drops even keyframes without clearing waitingForKey
-  const extremeKey = decideVideoFrameDecode({
+  // 7. Extreme queue pressure drops even keyframes and sets nextWaitingKey=true even when previously decoded (S-L2)
+  const extremeKeyWhileWaiting = decideVideoFrameDecode({
     keyframe: true,
     waitingForKey: true,
     decodeQueueSize: MAX_DECODE_QUEUE_SIZE * 2,
   });
-  assert.deepEqual(extremeKey, { action: "drop", nextWaitingKey: true });
+  assert.deepEqual(extremeKeyWhileWaiting, { action: "drop", nextWaitingKey: true });
+  const extremeKeyWhileStreaming = decideVideoFrameDecode({
+    keyframe: true,
+    waitingForKey: false,
+    decodeQueueSize: MAX_DECODE_QUEUE_SIZE * 2,
+  });
+  assert.deepEqual(extremeKeyWhileStreaming, { action: "drop", nextWaitingKey: true });
 });
 
 test("U-m1 & U-m5: plain no-device guidance and no raw error/ended codes in visible strings", () => {

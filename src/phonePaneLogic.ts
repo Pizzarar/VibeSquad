@@ -493,7 +493,7 @@ export function decideVideoFrameDecode(opts: {
       return { action: "drop", nextWaitingKey: true };
     }
     if (opts.decodeQueueSize >= maxQueue * 2) {
-      return { action: "drop", nextWaitingKey: opts.waitingForKey };
+      return { action: "drop", nextWaitingKey: true };
     }
   }
   return {

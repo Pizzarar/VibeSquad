@@ -160,6 +160,10 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
         await context.addCookies([
           { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
         ]);
+        const passiveWarnings = [];
+        page.on("console", (msg) => {
+          if (/passive event listener/i.test(msg.text())) passiveWarnings.push(msg.text());
+        });
 
         // Open Phone play station (in the More stations dropdown on Cockpit)
         await page.getByTestId("shell-v2-build-timeline").waitFor();
@@ -240,26 +244,67 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
         assert.equal(await pane.getByTestId("phone-disconnect-btn").isVisible(), true, "Disconnect must stay visible after Refresh failure");
         await page.unroute("**/__vibesquad/device/list", failListHandler);
 
-        // U-M2: First click on canvas must NOT resize or shift the canvas, and down+up must land at the same device point
+        // U-M2 & N1: First click near bottom edge of canvas must NOT resize/shift canvas, bar must NOT overlap canvas, and down+up land at same device point
         const canvas = pane.getByTestId("phone-canvas");
         const boxBefore = await canvas.boundingBox();
         assert.ok(boxBefore && boxBefore.width > 50 && boxBefore.height > 50);
         const logBeforeClick = srv.fakeHost.controlLog.length;
-        await page.mouse.click(boxBefore.x + boxBefore.width * 0.5, boxBefore.y + boxBefore.height * 0.5);
-        await pane.getByTestId("phone-focus-bar").waitFor();
+        await page.mouse.click(boxBefore.x + boxBefore.width * 0.5, boxBefore.y + boxBefore.height * 0.94);
+        const focusBar = pane.getByTestId("phone-focus-bar");
+        await focusBar.waitFor();
         const boxAfter = await canvas.boundingBox();
-        assert.ok(boxAfter);
+        const barBox1440 = await focusBar.boundingBox();
+        assert.ok(boxAfter && barBox1440);
         assert.ok(Math.abs(boxAfter.x - boxBefore.x) < 0.5, `canvas x shifted on focus: ${boxBefore.x} -> ${boxAfter.x}`);
         assert.ok(Math.abs(boxAfter.y - boxBefore.y) < 0.5, `canvas y shifted on focus: ${boxBefore.y} -> ${boxAfter.y}`);
         assert.ok(Math.abs(boxAfter.width - boxBefore.width) < 0.5, `canvas width changed on focus: ${boxBefore.width} -> ${boxAfter.width}`);
         assert.ok(Math.abs(boxAfter.height - boxBefore.height) < 0.5, `canvas height changed on focus: ${boxBefore.height} -> ${boxAfter.height}`);
+        assert.ok(
+          barBox1440.y >= boxAfter.y + boxAfter.height - 0.5 || barBox1440.y + barBox1440.height <= boxAfter.y + 0.5,
+          `N1: focus bar ${JSON.stringify(barBox1440)} overlaps canvas ${JSON.stringify(boxAfter)} at 1440x900`,
+        );
+        assert.ok(barBox1440.height <= 40, `N1: focus bar should be one line at 1440x900, got height ${barBox1440.height}`);
         await page.waitForTimeout(80);
         const clickTouches = srv.fakeHost.controlLog.slice(logBeforeClick).filter((m) => m.type === "touch");
         const clickDown = clickTouches.find((m) => m.action === 0);
         const clickUp = clickTouches.find((m) => m.action === 1);
-        assert.ok(clickDown && clickUp, "first click must produce touch down and up");
+        assert.ok(clickDown && clickUp, "first click near bottom edge must produce touch down and up");
         assert.equal(clickDown.x, clickUp.x, `first click down.x (${clickDown.x}) must equal up.x (${clickUp.x})`);
         assert.equal(clickDown.y, clickUp.y, `first click down.y (${clickDown.y}) must equal up.y (${clickUp.y})`);
+        assert.ok(clickDown.y >= 220, `bottom-edge click y=${clickDown.y} expected near bottom of 256px screen`);
+
+        // N3: wheel over canvas uses non-passive listener (no passive warning, sends scroll)
+        const logBeforeWheel = srv.fakeHost.controlLog.length;
+        await page.mouse.move(boxAfter.x + boxAfter.width * 0.5, boxAfter.y + boxAfter.height * 0.5);
+        await page.mouse.wheel(0, 120);
+        await page.waitForTimeout(80);
+        assert.equal(passiveWarnings.length, 0, `N3: unexpected passive wheel warnings: ${JSON.stringify(passiveWarnings)}`);
+        assert.ok(srv.fakeHost.controlLog.slice(logBeforeWheel).some((m) => m.type === "scroll"), "N3: wheel must send scroll");
+
+        // m5 rest: disabled Send button text must have >= 4.5:1 contrast in dark AND light themes
+        const measureSendContrast = () => pane.getByTestId("phone-text-send-btn").evaluate((btn) => {
+          const parseRgb = (s) => {
+            const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+            return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+          };
+          const relLum = ([r, g, b]) => {
+            const lin = [r, g, b].map((c) => {
+              const v = c / 255;
+              return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+            });
+            return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+          };
+          const st = getComputedStyle(btn);
+          const fg = relLum(parseRgb(st.color));
+          const bg = relLum(parseRgb(st.backgroundColor));
+          return { color: st.color, bg: st.backgroundColor, ratio: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05) };
+        });
+        const darkSendContrast = await measureSendContrast();
+        assert.ok(darkSendContrast.ratio >= 4.5, `dark disabled Send contrast ${darkSendContrast.ratio.toFixed(2)} < 4.5`);
+        await page.evaluate(() => document.documentElement.setAttribute("data-theme", "light"));
+        const lightSendContrast = await measureSendContrast();
+        assert.ok(lightSendContrast.ratio >= 4.5, `light disabled Send contrast ${lightSendContrast.ratio.toFixed(2)} < 4.5`);
+        await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark"));
 
         // Desktop live focused screenshot
         if (shotDir) {
@@ -355,7 +400,7 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
         assert.ok(srv.fakeHost.controlLog.some((m) => m.type === "key" && m.keycode === 4), "Back key reached device");
         assert.ok(srv.fakeHost.controlLog.some((m) => m.type === "rotate"), "Rotate reached device");
 
-        // Role release -> view_only -> R-L4 (click & key do not grow controlLog) -> claim -> live
+        // Role release -> view_only -> N4 (hide controller-only controls) + R-L4 (click & key do not grow controlLog) -> claim -> live
         await pane.getByTestId("phone-release-btn").click();
         await page.waitForFunction(
           () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "view_only",
@@ -363,6 +408,13 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
           { timeout: 5_000 },
         );
         assert.equal(await pane.getByTestId("phone-controller-label").innerText(), "No one has control");
+        assert.equal(await pane.getByTestId("phone-claim-btn").isVisible(), true, "N4: Claim control must stay visible for viewer");
+        assert.equal(await pane.getByTestId("phone-rotate-btn").count(), 0, "N4: Rotate must be hidden for viewer");
+        assert.equal(await pane.getByTestId("phone-key-back").count(), 0, "N4: hardware keys must be hidden for viewer");
+        assert.equal(await pane.getByTestId("phone-text-input").count(), 0, "N4: Type text must be hidden for viewer");
+        if (shotDir) {
+          await page.screenshot({ path: path.join(shotDir, "viewer-1440x900.png"), animations: "disabled" });
+        }
         await page.waitForTimeout(80);
         const logBeforeViewOnly = srv.fakeHost.controlLog.length;
         const voBox = await canvas.boundingBox();
@@ -398,6 +450,9 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
           "Disconnected.",
           "must not repeat Disconnected / Disconnected.",
         );
+        // N2: Stage column stays reserved so phone frame does not jump sideways between disconnected and live
+        const stageBeforeConnect = await pane.getByTestId("phone-stage").boundingBox();
+        assert.ok(stageBeforeConnect);
         await pane.getByTestId("phone-connect-btn").click();
         await page.waitForFunction(
           () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "stuck",
@@ -413,6 +468,58 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
           null,
           { timeout: 10_000 },
         );
+        const stageAfterConnect = await pane.getByTestId("phone-stage").boundingBox();
+        assert.ok(stageAfterConnect);
+        assert.ok(
+          Math.abs(stageAfterConnect.x - stageBeforeConnect.x) <= 1 && Math.abs(stageAfterConnect.width - stageBeforeConnect.width) <= 1,
+          `N2: stage shifted on connect: ${JSON.stringify(stageBeforeConnect)} -> ${JSON.stringify(stageAfterConnect)}`,
+        );
+
+        // S-L1: Refresh while POST /session is in flight must stay in connecting and keep Disconnect visible
+        // Also verify N2 portrait frame X is identical between disconnected and live.
+        await pane.getByTestId("phone-disconnect-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "ended",
+          null,
+          { timeout: 5_000 },
+        );
+        const frameBeforeConnect = await pane.getByTestId("phone-screen-frame").boundingBox();
+        assert.ok(frameBeforeConnect);
+        let releaseDelayedSession;
+        let sessionContinued;
+        const delayedSessionPromise = new Promise((r) => { releaseDelayedSession = r; });
+        const sessionContinuedPromise = new Promise((r) => { sessionContinued = r; });
+        const delaySessionHandler = async (route) => {
+          await delayedSessionPromise;
+          await route.continue();
+          sessionContinued();
+        };
+        await page.route("**/__vibesquad/device/*/session", delaySessionHandler);
+        await pane.getByTestId("phone-connect-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "connecting",
+          null,
+          { timeout: 5_000 },
+        );
+        assert.equal(await pane.getByTestId("phone-disconnect-btn").isVisible(), true);
+        await pane.getByTestId("phone-refresh-btn").click();
+        await page.waitForTimeout(120);
+        assert.equal(await pane.getAttribute("data-phase"), "connecting", "S-L1: Refresh during connecting must keep phase=connecting");
+        assert.equal(await pane.getByTestId("phone-disconnect-btn").isVisible(), true, "S-L1: Disconnect must stay visible during connecting Refresh");
+        releaseDelayedSession();
+        await sessionContinuedPromise;
+        await page.unroute("**/__vibesquad/device/*/session", delaySessionHandler);
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live",
+          null,
+          { timeout: 10_000 },
+        );
+        const frameAfterConnect = await pane.getByTestId("phone-screen-frame").boundingBox();
+        assert.ok(frameAfterConnect);
+        assert.ok(
+          Math.abs(frameAfterConnect.x - frameBeforeConnect.x) <= 1,
+          `N2: phone frame jumped sideways on connect: ${frameBeforeConnect.x} -> ${frameAfterConnect.x}`,
+        );
 
         // U-m5: At 1100px wide, device name must not be truncated
         await page.setViewportSize({ width: 1100, height: 800 });
@@ -427,8 +534,7 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
         assert.equal(truncCheck.truncated, false, `device name must not truncate at 1100px wide: ${JSON.stringify(truncCheck)}`);
         await page.setViewportSize({ width: 1440, height: 900 });
 
-        // 390px narrow layout check & screenshot (PhoneCockpit replaces desktop stations at <=600px viewport,
-        // so constrain the live PhonePane container to 390x844 to verify the 390px container layout directly).
+        // 390px narrow layout check & N1 focus-bar + bottom-edge tap check & screenshot
         await page.evaluate(() => {
           const el = document.querySelector('[data-testid="phone-pane"]');
           if (el) {
@@ -448,8 +554,34 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
         });
         assert.equal(mobileLayout.width, 390);
         assert.equal(mobileLayout.paneOverflow, false, "PhonePane must not overflow horizontally at 390px");
+
+        // N1 at 390: canvas box identical before/after focus, focus bar single-line and non-overlapping, bottom-edge tap hits same point
+        const box390Before = await canvas.boundingBox();
+        assert.ok(box390Before && box390Before.width > 50 && box390Before.height > 50);
+        const log390Before = srv.fakeHost.controlLog.length;
+        await page.mouse.click(box390Before.x + box390Before.width * 0.5, box390Before.y + box390Before.height * 0.92);
+        await focusBar.waitFor();
+        const box390After = await canvas.boundingBox();
+        const barBox390 = await focusBar.boundingBox();
+        assert.ok(box390After && barBox390);
+        assert.ok(Math.abs(box390After.x - box390Before.x) < 0.5, `390 canvas x shifted on focus: ${box390Before.x} -> ${box390After.x}`);
+        assert.ok(Math.abs(box390After.y - box390Before.y) < 0.5, `390 canvas y shifted on focus: ${box390Before.y} -> ${box390After.y}`);
+        assert.ok(Math.abs(box390After.width - box390Before.width) < 0.5, `390 canvas width changed on focus: ${box390Before.width} -> ${box390After.width}`);
+        assert.ok(Math.abs(box390After.height - box390Before.height) < 0.5, `390 canvas height changed on focus: ${box390Before.height} -> ${box390After.height}`);
+        assert.ok(
+          barBox390.y >= box390After.y + box390After.height - 0.5 || barBox390.y + barBox390.height <= box390After.y + 0.5,
+          `N1: focus bar ${JSON.stringify(barBox390)} overlaps canvas ${JSON.stringify(box390After)} at 390px`,
+        );
+        assert.ok(barBox390.height <= 40, `N1: focus bar must be one line at 390px, got height ${barBox390.height}`);
+        await page.waitForTimeout(80);
+        const touches390 = srv.fakeHost.controlLog.slice(log390Before).filter((m) => m.type === "touch");
+        const down390 = touches390.find((m) => m.action === 0);
+        const up390 = touches390.find((m) => m.action === 1);
+        assert.ok(down390 && up390, "390 bottom-edge tap must produce touch down and up");
+        assert.equal(down390.x, up390.x, `390 bottom-edge tap down.x (${down390.x}) !== up.x (${up390.x})`);
+        assert.equal(down390.y, up390.y, `390 bottom-edge tap down.y (${down390.y}) !== up.y (${up390.y})`);
         if (shotDir) {
-          await pane.screenshot({ path: path.join(shotDir, "live-390x844.png"), animations: "disabled" });
+          await pane.screenshot({ path: path.join(shotDir, "live-focused-390x844.png"), animations: "disabled" });
         }
 
         // Disconnect cleanly
@@ -521,6 +653,7 @@ test("U-M1 & U-M3: no Android SDK shows plain tools-missing state with Check aga
           );
 
           assert.equal(await pane.getAttribute("data-phase"), "tools_missing", `${theme}: expected tools_missing phase`);
+          assert.equal(await pane.getByTestId("phone-status-pill").innerText(), "Android SDK missing", `${theme}: N4 pill text mismatch`);
           assert.equal(await pane.getByTestId("phone-disconnect-btn").count(), 0, `${theme}: Disconnect must not appear without SDK`);
           assert.equal(await pane.locator(".pp-panel").count(), 0, `${theme}: side panels must be hidden without SDK`);
           const overlayMsg = (await pane.locator(".pp-overlay-msg").innerText()).trim();
@@ -560,5 +693,246 @@ test("U-M1 & U-M3: no Android SDK shows plain tools-missing state with Check aga
   } finally {
     await srv.close();
     fs.rmSync(emptySdkRoot, { recursive: true, force: true });
+  }
+});
+
+test("S-L3/L4: component coverage with stubbed VideoDecoder & WebSocket (delta decode, closed-socket pointer teardown, configure-throw decoder close)", { skip, timeout: 90_000 }, async (t) => {
+  const srv = await startPhoneServer({
+    fakeEnv: true,
+    hostFactory: () =>
+      createFakeDeviceHost({
+        width: 144,
+        height: 256,
+        fps: 10,
+        name: "VS Fake Phone",
+        leaseRetryMs: [5, 10],
+        devices: [
+          { id: "dev_fakeemulator01", serial: "dev_fakeemulator01", state: "device", kind: "emulator" },
+          { id: "dev_fakeemulator02", serial: "dev_fakeemulator02", state: "device", kind: "emulator" },
+        ],
+      }),
+  });
+
+  const STUB_INIT = `
+    ${SHELL_INIT}
+    window.__phoneTest = {
+      sockets: [],
+      decoders: [],
+      decodedChunks: [],
+      sentBySocket: [],
+      failNextConfigure: false,
+      dropRealBinary: true,
+    };
+    window.EncodedVideoChunk = class FakeEncodedVideoChunk {
+      constructor(init) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = init.data;
+      }
+    };
+    window.VideoDecoder = class FakeVideoDecoder {
+      constructor(init) {
+        this.init = init;
+        this.state = "unconfigured";
+        this.decodeQueueSize = 0;
+        this.closedCount = 0;
+        window.__phoneTest.decoders.push(this);
+      }
+      configure(cfg) {
+        if (window.__phoneTest.failNextConfigure) {
+          window.__phoneTest.failNextConfigure = false;
+          throw new Error("simulated unsupported codec");
+        }
+        this.config = cfg;
+        this.state = "configured";
+      }
+      decode(chunk) {
+        window.__phoneTest.decodedChunks.push({ type: chunk.type, timestamp: chunk.timestamp });
+      }
+      close() {
+        this.state = "closed";
+        this.closedCount++;
+      }
+    };
+    const OrigWS = window.WebSocket;
+    window.WebSocket = class WrappedWebSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      constructor(url, protocols) {
+        this._idx = window.__phoneTest.sockets.length;
+        this._sent = [];
+        this._forcedClosed = false;
+        window.__phoneTest.sentBySocket.push(this._sent);
+        this._inner = new OrigWS(url, protocols);
+        this._inner.binaryType = "arraybuffer";
+        this.onopen = null;
+        this.onmessage = null;
+        this.onerror = null;
+        this.onclose = null;
+        this._inner.onopen = (ev) => this.onopen && this.onopen(ev);
+        this._inner.onmessage = (ev) => {
+          if (ev.data instanceof ArrayBuffer && window.__phoneTest.dropRealBinary) return;
+          this.onmessage && this.onmessage(ev);
+        };
+        this._inner.onerror = (ev) => this.onerror && this.onerror(ev);
+        this._inner.onclose = (ev) => this.onclose && this.onclose(ev);
+        window.__phoneTest.sockets.push(this);
+      }
+      get readyState() {
+        return this._forcedClosed ? 3 : this._inner.readyState;
+      }
+      set binaryType(v) { this._inner.binaryType = v; }
+      get binaryType() { return this._inner.binaryType; }
+      send(data) {
+        this._sent.push({ data, readyStateAtSend: this.readyState });
+        if (!this._forcedClosed) this._inner.send(data);
+      }
+      close(code, reason) {
+        this._inner.close(code, reason);
+      }
+      _forceClosedWithoutEvent() {
+        this._forcedClosed = true;
+        this._inner.onclose = null;
+        this._inner.close(1000, "test-force-close");
+      }
+      _injectMessage(data) {
+        if (this.onmessage) this.onmessage({ data });
+      }
+    };
+  `;
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 80_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: STUB_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        await page.getByTestId("shell-v2-build-timeline").waitFor();
+        const phoneTab = page.locator("#station-tab-phone");
+        if (!(await phoneTab.isVisible())) {
+          const more = page.locator("summary.shell-v2-station-more-summary");
+          if (await more.isVisible()) await more.click();
+        }
+        await phoneTab.waitFor({ state: "visible" });
+        await phoneTab.click();
+
+        const pane = page.getByTestId("phone-pane");
+        await pane.waitFor();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live",
+          null,
+          { timeout: 10_000 },
+        );
+
+        // 1. S-L3: Delta before keyframe is dropped; keyframe decodes as "key"; subsequent delta decodes as "delta"
+        const decodeResult = await page.evaluate(() => {
+          const makeFrame = (keyframe, pts) => {
+            const buf = new Uint8Array(15);
+            buf[0] = 1; // VIDEO_FRAME_KIND
+            buf[1] = keyframe ? 1 : 0;
+            new DataView(buf.buffer).setBigUint64(2, BigInt(pts), false);
+            buf.set([0, 0, 0, 1, keyframe ? 0x65 : 0x41], 10);
+            return buf.buffer;
+          };
+          const ws = window.__phoneTest.sockets[window.__phoneTest.sockets.length - 1];
+          ws._injectMessage(makeFrame(false, 1000)); // delta before keyframe -> must drop
+          ws._injectMessage(makeFrame(true, 2000));  // keyframe -> must decode as "key"
+          ws._injectMessage(makeFrame(false, 3000)); // delta after keyframe -> must decode as "delta"
+          return [...window.__phoneTest.decodedChunks];
+        });
+        assert.deepEqual(
+          decodeResult,
+          [
+            { type: "key", timestamp: 2000 },
+            { type: "delta", timestamp: 3000 },
+          ],
+          `S-L3: expected key then delta chunk, got ${JSON.stringify(decodeResult)}`,
+        );
+
+        // 2. S-L3/L4: Teardown on a closed socket clears pointer slots and does not send touch-up on the closed socket
+        const canvas = pane.getByTestId("phone-canvas");
+        const box = await canvas.boundingBox();
+        assert.ok(box);
+        // Dispatch pointerdown directly on canvas (leaves pointer 101 held in slot 0)
+        await canvas.dispatchEvent("pointerdown", {
+          pointerId: 101,
+          pointerType: "mouse",
+          button: 0,
+          clientX: box.x + box.width * 0.5,
+          clientY: box.y + box.height * 0.5,
+          pressure: 1,
+        });
+        await page.waitForTimeout(40);
+        // Force socket 0 CLOSED without firing onclose, then switch device via select -> triggers connectToDevice teardown
+        await page.evaluate(() => {
+          window.__phoneTest.sockets[0]._forceClosedWithoutEvent();
+        });
+        await pane.getByTestId("phone-device-select").selectOption("dev_fakeemulator02");
+        await page.waitForFunction(
+          () => window.__phoneTest.sockets.length >= 2 && document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live",
+          null,
+          { timeout: 10_000 },
+        );
+        // Press pointer 202 down on device 2 — must get slot p:0 (proving slot 0 was cleared during closed-socket teardown)
+        await canvas.dispatchEvent("pointerdown", {
+          pointerId: 202,
+          pointerType: "mouse",
+          button: 0,
+          clientX: box.x + box.width * 0.5,
+          clientY: box.y + box.height * 0.5,
+          pressure: 1,
+        });
+        await page.waitForTimeout(40);
+        const pointerCheck = await page.evaluate(() => {
+          const parseSent = (idx) =>
+            (window.__phoneTest.sentBySocket[idx] || []).map((e) => ({
+              msg: JSON.parse(e.data),
+              readyStateAtSend: e.readyStateAtSend,
+            }));
+          const s0 = parseSent(0);
+          const s1 = parseSent(1);
+          return {
+            s0Ups: s0.filter((e) => e.msg.t === "touch" && e.msg.a === "up"),
+            s1FirstDown: s1.find((e) => e.msg.t === "touch" && e.msg.a === "down")?.msg ?? null,
+          };
+        });
+        assert.equal(pointerCheck.s0Ups.length, 0, "must not send touch-up on an already-closed socket");
+        assert.equal(pointerCheck.s1FirstDown?.p, 0, `pointer slot 0 must be cleared on closed-socket teardown, got ${JSON.stringify(pointerCheck.s1FirstDown)}`);
+
+        // 3. S-L3/L4: VideoDecoder is closed when configure() throws, and error notice is plain text
+        const throwCheck = await page.evaluate(() => {
+          const beforeCount = window.__phoneTest.decoders.length;
+          window.__phoneTest.failNextConfigure = true;
+          const ws = window.__phoneTest.sockets[window.__phoneTest.sockets.length - 1];
+          ws._injectMessage(JSON.stringify({ t: "config", codec: "avc1.42C01E", width: 144, height: 256, name: "VS Fake Phone" }));
+          const created = window.__phoneTest.decoders.slice(beforeCount);
+          return created.map((d) => ({ state: d.state, closedCount: d.closedCount }));
+        });
+        assert.equal(throwCheck.length, 1, "expected one VideoDecoder created for config");
+        assert.equal(throwCheck[0].state, "closed", "decoder must be closed when configure throws");
+        assert.equal(throwCheck[0].closedCount, 1, "decoder.close() must be called once when configure throws");
+        const errText = await pane.getByTestId("phone-error-banner").innerText();
+        assert.equal(errText.includes("Video decoder error:"), false, `error banner must be plain English, got: ${errText}`);
+      },
+    );
+  } finally {
+    await srv.close();
   }
 });

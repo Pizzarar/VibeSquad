@@ -10,7 +10,6 @@ import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent as ReactWheelEvent,
 } from "react";
 import {
   buildStreamWsUrl,
@@ -90,7 +89,7 @@ function statusPillInfo(phase: PanePhase): { text: string; tone: "live" | "warn"
     case "loading": return { text: "Loading…", tone: "idle" };
     case "stuck": return { text: "Reset needed", tone: "err" };
     case "auth_refused": return { text: "Access refused", tone: "err" };
-    case "tools_missing": return { text: "Tools missing", tone: "err" };
+    case "tools_missing": return { text: "Android SDK missing", tone: "err" };
     case "unsupported": return { text: "Unsupported", tone: "err" };
     case "no_device": return { text: "No device", tone: "idle" };
     case "ended": return { text: "Disconnected", tone: "idle" };
@@ -139,6 +138,8 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
   const videoSizeRef = useRef<{ width: number; height: number } | null>(null);
   const pointersRef = useRef<PointerSlotTracker>(new PointerSlotTracker());
   const roleRef = useRef<"controller" | "viewer" | null>(null);
+  const phaseRef = useRef<PanePhase>(codecsSupport.supported ? "loading" : "unsupported");
+  phaseRef.current = phase;
   const unmountedRef = useRef<boolean>(false);
   const userDisconnectedRef = useRef<boolean>(false);
   const connectSeqRef = useRef<number>(0);
@@ -191,6 +192,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
   }, []);
 
   const hasActiveStream = useCallback((): boolean => {
+    if (activeAbortRef.current !== null) return true;
     const ws = wsRef.current;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return true;
     if (reconnectTimerRef.current !== null) return true;
@@ -264,15 +266,15 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
             frame.close();
           }
         },
-        error: (err: DOMException) => {
+        error: () => {
           if (unmountedRef.current) return;
           waitingKeyRef.current = true;
-          setErrorNotice(`Video decoder error: ${sanitizePlainText(err?.message || "decode failed", 120)}`);
+          setErrorNotice("The phone video paused due to a playback error. Waiting for the next frame…");
         },
       });
       dec.configure({ codec, optimizeForLatency: true });
       decoderRef.current = dec;
-    } catch (err) {
+    } catch {
       if (dec && dec.state !== "closed") {
         try {
           dec.close();
@@ -280,8 +282,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
           // Ignore close errors
         }
       }
-      const msg = err instanceof Error ? err.message : "Could not configure video decoder";
-      setErrorNotice(sanitizePlainText(msg, 160));
+      setErrorNotice("Could not start phone video playback in this browser.");
     }
   }, [closeDecoder]);
 
@@ -304,10 +305,9 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
         data: parsed.data,
       });
       dec.decode(chunk);
-    } catch (err) {
+    } catch {
       waitingKeyRef.current = true;
-      const msg = err instanceof Error ? err.message : "decode error";
-      setErrorNotice(sanitizePlainText(msg, 140));
+      setErrorNotice("Could not decode a video frame. Waiting for the next keyframe…");
     }
   }, []);
 
@@ -375,9 +375,12 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
     try {
       sessionResp = await deviceFetch(`/${encodeURIComponent(deviceId)}/session`, { method: "POST", signal: ctl.signal });
     } catch {
+      if (activeAbortRef.current === ctl) activeAbortRef.current = null;
       if (unmountedRef.current || seq !== connectSeqRef.current || userDisconnectedRef.current) return;
       scheduleRetry({ message: "Could not reach the VibeSquad server." });
       return;
+    } finally {
+      if (activeAbortRef.current === ctl) activeAbortRef.current = null;
     }
 
     if (unmountedRef.current || seq !== connectSeqRef.current || userDisconnectedRef.current) return;
@@ -739,17 +742,29 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
     sendJson({ t: "touch", a: "up", p: slot.p, x: slot.x, y: slot.y, pressure: 0 });
   };
 
-  const onWheel = (ev: ReactWheelEvent<HTMLCanvasElement>) => {
-    if (!canControl) return;
-    const pt = mapPointer(ev);
-    if (!pt || !pt.inside) return;
-    ev.preventDefault();
-    const dx = Math.max(-1, Math.min(1, -ev.deltaX / 120));
-    const dy = Math.max(-1, Math.min(1, -ev.deltaY / 120));
-    if (dx !== 0 || dy !== 0) {
-      sendJson({ t: "scroll", x: pt.x, y: pt.y, dx, dy });
-    }
-  };
+  // Native non-passive wheel listener so preventDefault works without browser warnings or pane scrolling (N3).
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const handleWheel = (ev: WheelEvent) => {
+      const p = phaseRef.current;
+      if ((p !== "live" && p !== "view_only") || roleRef.current !== "controller") return;
+      const size = videoSizeRef.current;
+      if (!size) return;
+      const pt = mapClientPointToNormalized(ev.clientX, ev.clientY, canvas.getBoundingClientRect(), size.width, size.height);
+      if (!pt || !pt.inside) return;
+      ev.preventDefault();
+      const dx = Math.max(-1, Math.min(1, -ev.deltaX / 120));
+      const dy = Math.max(-1, Math.min(1, -ev.deltaY / 120));
+      if (dx !== 0 || dy !== 0) {
+        sendJson({ t: "scroll", x: pt.x, y: pt.y, dx, dy });
+      }
+    };
+    canvas.addEventListener("wheel", handleWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener("wheel", handleWheel);
+    };
+  }, [sendJson]);
 
   // ---- Keyboard capture on the screen (Tab never trapped; Escape exits cleanly) ---------------------------------
 
@@ -887,92 +902,95 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
         </div>
       )}
 
-      <div className={`pp-body${isStreaming ? "" : " is-solo"}`}>
+      <div className="pp-body">
         <div className="pp-stage" data-testid="phone-stage">
-          <div
-            ref={screenRef}
-            className={`pp-device-frame${screenFocused ? " is-focused" : ""}${isStreaming ? " is-live" : ""}${isLandscape ? " is-landscape" : ""}`}
-            data-testid="phone-screen-frame"
-            data-owns-escape={screenFocused ? "1" : undefined}
-            tabIndex={isStreaming ? 0 : -1}
-            role="application"
-            aria-label={isFake ? "Android test screen" : "Live Android screen"}
-            onFocus={() => setScreenFocused(true)}
-            onBlur={() => setScreenFocused(false)}
-            onKeyDown={onScreenKeyDown}
-            style={
-              videoSize
-                ? { aspectRatio: `${videoSize.width} / ${videoSize.height}` }
-                : undefined
-            }
-          >
-            <canvas
-              ref={canvasRef}
-              className="pp-canvas"
-              data-testid="phone-canvas"
-              width={videoSize?.width ?? 144}
-              height={videoSize?.height ?? 256}
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onPointerCancel={onPointerCancel}
-              onLostPointerCapture={onLostPointerCapture}
-              onWheel={onWheel}
-            />
+          <div className="pp-frame-wrap">
+            <div
+              ref={screenRef}
+              className={`pp-device-frame${screenFocused ? " is-focused" : ""}${isStreaming ? " is-live" : ""}${isLandscape ? " is-landscape" : ""}`}
+              data-testid="phone-screen-frame"
+              data-owns-escape={screenFocused ? "1" : undefined}
+              tabIndex={isStreaming ? 0 : -1}
+              role="application"
+              aria-label={isFake ? "Android test screen" : "Live Android screen"}
+              onFocus={() => setScreenFocused(true)}
+              onBlur={() => setScreenFocused(false)}
+              onKeyDown={onScreenKeyDown}
+              style={
+                videoSize
+                  ? { aspectRatio: `${videoSize.width} / ${videoSize.height}` }
+                  : undefined
+              }
+            >
+              <canvas
+                ref={canvasRef}
+                className="pp-canvas"
+                data-testid="phone-canvas"
+                width={videoSize?.width ?? 144}
+                height={videoSize?.height ?? 256}
+                onPointerDown={onPointerDown}
+                onPointerMove={onPointerMove}
+                onPointerUp={onPointerUp}
+                onPointerCancel={onPointerCancel}
+                onLostPointerCapture={onLostPointerCapture}
+              />
 
-            {!isStreaming && (
-              <div className="pp-overlay" data-testid="phone-state-overlay">
-                <p className="pp-overlay-title">{pill.text}</p>
-                <p className="pp-overlay-msg">{statusMessage}</p>
-                {phase === "stuck" && (
-                  <button
-                    type="button"
-                    className="pp-btn pp-btn-danger"
-                    data-testid="phone-reset-btn"
-                    disabled={resetting}
-                    onClick={() => void handleReset()}
-                  >
-                    {resetting ? "Resetting…" : "Reset stream"}
-                  </button>
-                )}
-                {(phase === "ended" || phase === "ready") && isValidDeviceId(selectedId) && (
-                  <button
-                    type="button"
-                    className="pp-btn pp-btn-primary"
-                    data-testid="phone-connect-btn"
-                    onClick={() => void connectToDevice(selectedId, 0)}
-                  >
-                    Connect
-                  </button>
-                )}
-                {(phase === "no_device" || phase === "tools_missing" || (phase === "ended" && !isValidDeviceId(selectedId))) && (
-                  <button
-                    type="button"
-                    className="pp-btn"
-                    onClick={() => void loadDevices({ autoConnect: true })}
-                  >
-                    Check again
-                  </button>
-                )}
+              {!isStreaming && (
+                <div className="pp-overlay" data-testid="phone-state-overlay">
+                  <p className="pp-overlay-title">{pill.text}</p>
+                  <p className="pp-overlay-msg">{statusMessage}</p>
+                  {phase === "stuck" && (
+                    <button
+                      type="button"
+                      className="pp-btn pp-btn-danger"
+                      data-testid="phone-reset-btn"
+                      disabled={resetting}
+                      onClick={() => void handleReset()}
+                    >
+                      {resetting ? "Resetting…" : "Reset stream"}
+                    </button>
+                  )}
+                  {(phase === "ended" || phase === "ready") && isValidDeviceId(selectedId) && (
+                    <button
+                      type="button"
+                      className="pp-btn pp-btn-primary"
+                      data-testid="phone-connect-btn"
+                      onClick={() => void connectToDevice(selectedId, 0)}
+                    >
+                      Connect
+                    </button>
+                  )}
+                  {(phase === "no_device" || phase === "tools_missing" || (phase === "ended" && !isValidDeviceId(selectedId))) && (
+                    <button
+                      type="button"
+                      className="pp-btn"
+                      onClick={() => void loadDevices({ autoConnect: true })}
+                    >
+                      Check again
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="pp-focus-slot" aria-live="polite">
+            {screenFocused && isStreaming && (
+              <div className="pp-focus-bar" data-testid="phone-focus-bar">
+                <span className="pp-focus-text">Typing to phone · Esc or Tab</span>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  className="pp-btn pp-btn-sm"
+                  data-testid="phone-leave-screen-btn"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={leaveScreenFocus}
+                >
+                  Leave
+                </button>
               </div>
             )}
           </div>
-
-          {screenFocused && isStreaming && (
-            <div className="pp-focus-bar" data-testid="phone-focus-bar">
-              <span>Typing goes to phone · Esc or Tab to leave</span>
-              <button
-                type="button"
-                tabIndex={-1}
-                className="pp-btn pp-btn-sm"
-                data-testid="phone-leave-screen-btn"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={leaveScreenFocus}
-              >
-                Leave screen
-              </button>
-            </div>
-          )}
         </div>
 
         {isStreaming && (
@@ -1007,64 +1025,68 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
                       Claim control
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="pp-btn"
-                    data-testid="phone-rotate-btn"
-                    disabled={!canControl}
-                    onClick={sendRotate}
-                  >
-                    Rotate
-                  </button>
+                  {canControl && (
+                    <button
+                      type="button"
+                      className="pp-btn"
+                      data-testid="phone-rotate-btn"
+                      onClick={sendRotate}
+                    >
+                      Rotate
+                    </button>
+                  )}
                 </div>
-                <div className="pp-hw-grid" role="group" aria-label="Device buttons">
-                  <button type="button" className="pp-btn" data-testid="phone-key-back" disabled={!canControl} onClick={() => sendKey("back")}>
-                    Back
-                  </button>
-                  <button type="button" className="pp-btn" data-testid="phone-key-home" disabled={!canControl} onClick={() => sendKey("home")}>
-                    Home
-                  </button>
-                  <button type="button" className="pp-btn" data-testid="phone-key-recents" disabled={!canControl} onClick={() => sendKey("recents")}>
-                    Recents
-                  </button>
-                  <button type="button" className="pp-btn" data-testid="phone-key-power" disabled={!canControl} onClick={() => sendKey("power")}>
-                    Power
-                  </button>
-                </div>
+                {canControl && (
+                  <div className="pp-hw-grid" role="group" aria-label="Device buttons">
+                    <button type="button" className="pp-btn" data-testid="phone-key-back" onClick={() => sendKey("back")}>
+                      Back
+                    </button>
+                    <button type="button" className="pp-btn" data-testid="phone-key-home" onClick={() => sendKey("home")}>
+                      Home
+                    </button>
+                    <button type="button" className="pp-btn" data-testid="phone-key-recents" onClick={() => sendKey("recents")}>
+                      Recents
+                    </button>
+                    <button type="button" className="pp-btn" data-testid="phone-key-power" onClick={() => sendKey("power")}>
+                      Power
+                    </button>
+                  </div>
+                )}
               </div>
             </section>
 
-            <section className="pp-card">
-              <header className="pp-card-head">
-                <span>Type text</span>
-              </header>
-              <div className="pp-card-body">
-                <form className="pp-text-form" onSubmit={onSubmitText}>
-                  <label className="pp-sr-only" htmlFor="pp-text-input">Type text to phone</label>
-                  <input
-                    id="pp-text-input"
-                    type="text"
-                    className="pp-input"
-                    data-testid="phone-text-input"
-                    placeholder={canControl ? "Type and press Send…" : "Claim control to type"}
-                    disabled={!canControl}
-                    value={textDraft}
-                    onChange={(e) => setTextDraft(e.target.value)}
-                  />
-                  <button
-                    type="submit"
-                    className="pp-btn pp-btn-primary"
-                    data-testid="phone-text-send-btn"
-                    disabled={!canControl || textDraft.length === 0}
-                  >
-                    Send
-                  </button>
-                </form>
-                <p className="pp-hint">
-                  Click the screen to type directly. Press Esc or Tab to leave screen focus.
-                </p>
-              </div>
-            </section>
+            {canControl && (
+              <section className="pp-card">
+                <header className="pp-card-head">
+                  <span>Type text</span>
+                </header>
+                <div className="pp-card-body">
+                  <form className="pp-text-form" onSubmit={onSubmitText}>
+                    <label className="pp-sr-only" htmlFor="pp-text-input">Type text to phone</label>
+                    <input
+                      id="pp-text-input"
+                      type="text"
+                      className="pp-input"
+                      data-testid="phone-text-input"
+                      placeholder="Type and press Send…"
+                      value={textDraft}
+                      onChange={(e) => setTextDraft(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="pp-btn pp-btn-primary"
+                      data-testid="phone-text-send-btn"
+                      disabled={textDraft.length === 0}
+                    >
+                      Send
+                    </button>
+                  </form>
+                  <p className="pp-hint">
+                    Click the screen to type directly. Press Esc or Tab to leave screen focus.
+                  </p>
+                </div>
+              </section>
+            )}
 
             <section className="pp-card">
               <header className="pp-card-head">
