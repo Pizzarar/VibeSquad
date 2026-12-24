@@ -358,6 +358,34 @@ test(
       });
       assert.equal(bad.status, 400);
       assert.match(await bad.text(), /bad leadTurnHandoff/);
+
+      // L2: invalid top-level leadTurnHandoff is rejected with 400 as well.
+      got = await get();
+      for (const badVal of [-1, 1.5, "80", true]) {
+        const badTop = await fetch(`${base}/api/teams`, {
+          method: "PUT",
+          headers: ownerHeaders({ "content-type": "application/json" }),
+          body: JSON.stringify({ leadTurnHandoff: badVal, teams: got.teams, revision: got.revision }),
+        });
+        assert.equal(badTop.status, 400, `expected 400 for top-level leadTurnHandoff=${JSON.stringify(badVal)}`);
+        assert.match(await badTop.text(), /bad leadTurnHandoff/);
+      }
+
+      // L2: null clears both top-level and team-level leadTurnHandoff.
+      got = await get();
+      const cleared = await fetch(`${base}/api/teams`, {
+        method: "PUT",
+        headers: ownerHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          leadTurnHandoff: null,
+          teams: [{ ...got.teams[0], leadTurnHandoff: null }],
+          revision: got.revision,
+        }),
+      });
+      assert.equal(cleared.status, 200, await cleared.clone().text());
+      const clearedDisk = readJson(homeFile);
+      assert.equal("leadTurnHandoff" in clearedDisk, false);
+      assert.equal("leadTurnHandoff" in clearedDisk.teams[0], false);
     });
   }),
 );

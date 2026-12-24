@@ -19,7 +19,10 @@ import {
 import { budget, until } from "./helpers/load-budget.mjs";
 import {
   buildPostCompactNote,
+  collectPostCompactRecords,
   COMPACT_NOTE_COUNT_LABEL,
+  COMPACT_NOTE_PENDING_LABEL,
+  compactMissMetric,
   createLeadHandoffCoordinator,
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_COMPACT_LIFE_CAP,
@@ -31,7 +34,7 @@ import {
   SOFT_FLAG_REASON,
   WRITE_HANDOFF_PROMPT,
 } from "../server/lead-handoff.mjs";
-import { openCommitmentLedger } from "../server/commitments.mjs";
+import { clientCollisionSourceId, openCommitmentLedger } from "../server/commitments.mjs";
 import { withReplyLane } from "../server/owner-replies.mjs";
 
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
@@ -845,7 +848,8 @@ test("N3: one-chat compaction logs one metric line naming lacked saved records (
   const missLines = laneLog().split("\n").filter((l) => l.includes("compact-miss-check"));
   assert.equal(missLines.length, 1);
   assert.match(missLines[0], /compact-miss-check lead agent=rn-oc provider=claude count=1 summary=ok missing=2 tasks=0\/1 decisions=1\/1 unanswered=1\/1/);
-  assert.match(missLines[0], /lacks=decision:.*unanswered/);
+  assert.equal(missLines[0].includes("Keep purple theme"), false, "M4: metric must never log decision text");
+  assert.equal(missLines[0].includes("midnight backup"), false, "M4: metric must never log owner message text");
   assert.equal(r.created.length, 0); // metric only: no automatic swap
   wWithSummary.stop();
 });
@@ -870,4 +874,325 @@ test("N3: when summary text is unavailable, logs summary=unavailable instead of 
   await step(classic.r, "rn-cl", FLAG + 100, () => classic.compactLogs() >= 1 && !compactPending.has("rn-cl"));
   assert.equal(classic.laneLog().includes("compact-miss-check"), false);
   classic.w.stop();
+});
+
+// ---- Repair Pass (H1, M1, M2, M3, M4, L1, L3) ----
+
+test("H1: 250k compaction ending at 200k flushes deferred recall note once idle", async () => {
+  const { r, w } = setupOneChat("ok");
+  r.agents.set("rn-oc", {
+    ...lead("rn-oc", { [COMPACT_COUNT_LABEL]: "2", [COMPACT_STAGE_LABEL]: String(AUTO) }),
+    status: "running",
+  });
+  // Busy at 200k (between 150k flag and 250k auto): deferred.
+  await step(r, "rn-oc", 200_000, 80);
+  assert.equal(recallNotes(r).length, 0);
+
+  // Idle at 200k (still >= flagTokens!): MUST flush because vs.compact-count (2) > vs.compact-note-count (0).
+  r.agents.get("rn-oc").status = "idle";
+  await step(r, "rn-oc", 200_000, () => recallNotes(r).length === 1);
+  assert.equal(recallNotes(r).length, 1);
+  assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "2");
+  assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
+  assert.equal(r.created.length, 0);
+  w.stop();
+});
+
+test("M1: failed send leaves pending mark and retries once idle, sent exactly once with same noteId/clientMsgId", async () => {
+  const { r, w } = setupOneChat("ok");
+  w.stop();
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const rootDir = process.env.VIBESQUAD_ROOT;
+  let noteAttempts = 0;
+  const sentNoteAttempts = [];
+  const coord = createLeadHandoffCoordinator({
+    rootDir,
+    baseHome,
+    usageProviders: () => [],
+    setLabels: (id, labels) => r.updateAgent(id, { labels }),
+    sendMessage: async (id, text, opts) => {
+      if (text.startsWith("[Post-compaction recall")) {
+        noteAttempts += 1;
+        sentNoteAttempts.push({ text, opts });
+        if (noteAttempts === 1) throw new Error("transient runner error");
+      }
+      return r.sendAgentPrompt(id, text, opts);
+    },
+    createAgent: (p) => r.createAgent(p),
+    listAgents: async () => [...r.agents.values()],
+    getAgent: async (id) => r.agents.get(id) ?? null,
+    deleteHeartbeat: async () => {},
+  });
+
+  r.agents.set("rn-oc", lead("rn-oc", { [COMPACT_COUNT_LABEL]: "1", [COMPACT_STAGE_LABEL]: String(AUTO) }));
+
+  // First attempt fails: vs.compact-note-pending set, vs.compact-note-count NOT stamped.
+  const first = await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+  assert.notEqual(first.stage, "compact-note");
+  const pending1 = r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL];
+  assert.match(pending1, /^1:c1-[a-f0-9]+:\d+$/);
+  assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], undefined);
+  assert.equal(noteAttempts, 1);
+
+  // Second attempt succeeds with the SAME noteId and clientMsgId; count stamped and pending cleared.
+  const second = await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+  assert.equal(second.stage, "compact-note");
+  assert.equal(second.triggered, true);
+  assert.equal(noteAttempts, 2);
+  assert.equal(sentNoteAttempts[0].opts.clientMsgId, sentNoteAttempts[1].opts.clientMsgId);
+  assert.match(sentNoteAttempts[0].opts.clientMsgId, /^cn-c1-[a-f0-9]+$/);
+  assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "1");
+  assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
+  assert.equal(recallNotes(r).length, 1);
+
+  // Third evaluation never double-sends.
+  await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+  assert.equal(noteAttempts, 2);
+  assert.equal(recallNotes(r).length, 1);
+});
+
+test("M1: restart between compact-count and note sends once; restart after logged delivery recovers without double send", async () => {
+  // Case A: restart after vs.compact-count=1 was persisted, before note was claimed/sent.
+  {
+    const { r, w } = setupOneChat("ok");
+    r.agents.set("rn-oc", lead("rn-oc", { [COMPACT_COUNT_LABEL]: "1", [COMPACT_STAGE_LABEL]: String(FLAG) }));
+    w.stop();
+    const w2 = startTokenWatcher({
+      runner: r,
+      rootDir: process.env.VIBESQUAD_ROOT,
+      baseHome: process.env.VIBESQUAD_HOME,
+      compactor: createCompactor({ runner: r, settleMs: 20 }),
+      restartBuddy: async () => {},
+    });
+    await step(r, "rn-oc", 100_000, () => recallNotes(r).length === 1);
+    assert.equal(recallNotes(r).length, 1);
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "1");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
+    w2.stop();
+  }
+
+  // Case B: restart after pending mark was written AND input event landed in <id>.jsonl, before compact-note-count was stamped.
+  {
+    const { r, w } = setupOneChat("ok");
+    w.stop();
+    const baseHome = process.env.VIBESQUAD_HOME;
+    const logDir = join(baseHome, "runner", "agents");
+    mkdirSync(logDir, { recursive: true });
+    const noteId = "c1-deadbeef1234";
+    writeFileSync(
+      join(logDir, "rn-oc.jsonl"),
+      JSON.stringify({ type: "input", text: `[Post-compaction recall (l, note=${noteId}, from saved records; system note)]` }) + "\n",
+    );
+    r.agents.set("rn-oc", lead("rn-oc", {
+      [COMPACT_COUNT_LABEL]: "1",
+      [COMPACT_NOTE_PENDING_LABEL]: `1:${noteId}:0`,
+      [COMPACT_STAGE_LABEL]: String(AUTO),
+    }));
+    const w2 = startTokenWatcher({
+      runner: r,
+      rootDir: process.env.VIBESQUAD_ROOT,
+      baseHome,
+      compactor: createCompactor({ runner: r, settleMs: 20 }),
+      restartBuddy: async () => {},
+    });
+    await step(r, "rn-oc", 200_000, () => r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL] === "1");
+    assert.equal(recallNotes(r).length, 0, "must NOT double-send when note is already in agent log");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
+    w2.stop();
+  }
+
+  // Case C: restart after pending mark was written, agent log exists, input event is NOT in it -> retries with same noteId.
+  {
+    const { r, w } = setupOneChat("ok");
+    w.stop();
+    const baseHome = process.env.VIBESQUAD_HOME;
+    const logDir = join(baseHome, "runner", "agents");
+    mkdirSync(logDir, { recursive: true });
+    const noteId = "c1-cafebabe5678";
+    writeFileSync(join(logDir, "rn-oc.jsonl"), JSON.stringify({ type: "turn_done" }) + "\n");
+    r.agents.set("rn-oc", lead("rn-oc", {
+      [COMPACT_COUNT_LABEL]: "1",
+      [COMPACT_NOTE_PENDING_LABEL]: `1:${noteId}:0`,
+      [COMPACT_STAGE_LABEL]: String(AUTO),
+    }));
+    const w2 = startTokenWatcher({
+      runner: r,
+      rootDir: process.env.VIBESQUAD_ROOT,
+      baseHome,
+      compactor: createCompactor({ runner: r, settleMs: 20 }),
+      restartBuddy: async () => {},
+    });
+    await step(r, "rn-oc", 200_000, () => recallNotes(r).length === 1);
+    assert.equal(recallNotes(r).length, 1);
+    assert.equal(recallNotes(r)[0].opts?.clientMsgId, `cn-${noteId}`);
+    assert.match(recallNotes(r)[0].text, new RegExp(`note=${noteId},`));
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "1");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
+    w2.stop();
+  }
+});
+
+test("M2 & L1: answered/unanswered/pending owner messages, variant ids, full sourceText, oldest-first, drop count, line-end cuts", async () => {
+  const { w } = setupOneChat("ok");
+  w.stop();
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const ledger = openCommitmentLedger({ teamId: "t", laneId: "l" }, { rootDir: baseHome });
+
+  // 1) Answered ask stored under bare id "ans-1" while receipt.reply carries "c:ans-1" -> must NOT reappear.
+  const ans = await ledger.add({ kind: "ask", title: "Already answered question", sourceMsgId: "ans-1", sourceIndex: 0, origin: "owner-intake" });
+  await ledger.answer(ans.commitment.id, { note: "done" });
+  await withReplyLane({ teamId: "t", laneId: "l", baseHome }, async (lane) => {
+    await lane.deliver({
+      agent: lead("rn-oc"),
+      kind: "chat",
+      chips: "# chips",
+      reply: null,
+      text: "Already answered question",
+      clientMsgId: "ans-1",
+      send: async () => ({ ok: true }),
+    });
+  });
+  let recs = collectPostCompactRecords({ teamId: "t", laneId: "l", baseHome });
+  assert.equal(recs.unansweredOwnerMessages.length, 0, "answered message with variant sourceMsgId must not reappear");
+
+  // 2) Collision key answered ask (c:#<hash>) must NOT reappear from receipt.reply either.
+  const colText = "Collision answered text payload";
+  const colId = clientCollisionSourceId("c:dup-1", colText);
+  const colAsk = await ledger.add({ kind: "ask", title: colText, sourceMsgId: colId, sourceText: colText, sourceIndex: 0, origin: "owner-intake" });
+  await ledger.answer(colAsk.commitment.id, { note: "yes" });
+  await withReplyLane({ teamId: "t", laneId: "l", baseHome }, async (lane) => {
+    await lane.deliver({
+      agent: lead("rn-oc"),
+      kind: "chat",
+      chips: "# chips",
+      reply: null,
+      text: colText,
+      clientMsgId: "dup-1",
+      send: async () => ({ ok: true }),
+    });
+  });
+  recs = collectPostCompactRecords({ teamId: "t", laneId: "l", baseHome });
+  assert.equal(recs.unansweredOwnerMessages.length, 0, "answered collision message must not reappear");
+
+  // 3) Older open ask (80-char title) + newer settled reply (full text > 80 chars) + pending owner chat -> ALL 3 oldest first.
+  await ledger.add({
+    kind: "ask",
+    title: "Older open ask title",
+    sourceMsgId: "c:older-1",
+    sourceIndex: 0,
+    origin: "owner-intake",
+  });
+  const longSettled = "Settled owner message that is deliberately well over eighty characters long so we prove full sourceText is preserved instead of an 80-char title.";
+  await ledger.add({
+    kind: "ask",
+    title: longSettled.slice(0, 79) + "…",
+    sourceMsgId: "c:newer-2",
+    sourceText: longSettled,
+    sourceIndex: 0,
+    origin: "owner-intake",
+  });
+  await withReplyLane({ teamId: "t", laneId: "l", baseHome }, async (lane) => {
+    await lane.deliver({
+      agent: lead("rn-oc"),
+      kind: "chat",
+      chips: "# chips",
+      reply: null,
+      text: longSettled,
+      clientMsgId: "newer-2",
+      send: async () => ({ ok: true }),
+    });
+  });
+
+  // Inject a pending owner chat directly into owner-replies store to simulate an in-flight delivery.
+  const repliesFile = join(baseHome, "owner-replies", "t.l.json");
+  const state = JSON.parse(readFileSync(repliesFile, "utf8"));
+  state.pending = {
+    id: "rn-oc",
+    nonce: "nonce-pending-3",
+    offset: 0,
+    target: { id: "rn-oc" },
+    reply: { seq: state.seq + 1, agentId: "rn-oc", text: "Pending owner question number three", clientMsgId: "pend-3" },
+  };
+  writeFileSync(repliesFile, JSON.stringify(state));
+
+  recs = collectPostCompactRecords({ teamId: "t", laneId: "l", baseHome });
+  assert.equal(recs.unansweredOwnerMessages.length, 3);
+  assert.equal(recs.unansweredOwnerMessages[0].text, "Older open ask title");
+  assert.equal(recs.unansweredOwnerMessages[1].text, longSettled);
+  assert.equal(recs.unansweredOwnerMessages[2].text, "Pending owner question number three");
+  assert.equal(recs.unansweredOwnerMessages[2].pending, true);
+
+  // 4) Size cap says how many more unanswered messages were dropped (never drops silently), and cuts only at line ends (L1).
+  const manyMsgs = Array.from({ length: 12 }, (_, i) => ({
+    text: `Unanswered message ${i} ` + "detail ".repeat(30),
+  }));
+  const capped = buildPostCompactNote({
+    laneId: "vibesquad",
+    unansweredOwnerMessages: manyMsgs,
+    maxChars: 600,
+  });
+  assert.ok(capped.length <= 600);
+  assert.match(capped, /…and \d+ more unanswered$/m);
+  assert.match(capped, /Unanswered message 0 /);
+  // L1: cut only at line ends (last line is a complete bullet, not a half-cut JSON string).
+  const lastLine = capped.split("\n").at(-1);
+  assert.match(lastLine, /^- …and \d+ more unanswered$/);
+});
+
+test("M3: one-chat lead with leadTurnHandoff unset, 0, or 80 at 250k compacts and never rotates for length", async () => {
+  for (const cfg of [{ label: "unset" }, { label: "0", value: 0 }, { label: "80", value: 80 }]) {
+    const { r, w, compactLogs } = setupOneChat("ok");
+    if (cfg.value !== undefined) {
+      const teamsPath = join(process.env.VIBESQUAD_ROOT, "teams.json");
+      const doc = JSON.parse(readFileSync(teamsPath, "utf8"));
+      doc.leadTurnHandoff = cfg.value;
+      doc.teams[0].leadTurnHandoff = cfg.value;
+      writeFileSync(teamsPath, JSON.stringify(doc));
+    }
+    r.agents.set("rn-oc", { ...lead("rn-oc"), turns: 120 });
+    await step(r, "rn-oc", AUTO + 100, () => compactLogs() >= 1 && !compactPending.has("rn-oc"));
+    assert.equal(compacts(r).length, 1, `leadTurnHandoff=${cfg.label} must still compact at 250k`);
+    assert.equal(r.created.length, 0, `leadTurnHandoff=${cfg.label} must never rotate one-chat lead`);
+    w.stop();
+  }
+});
+
+test("M4: compactMissMetric logs counts and record ids only (never decision/task/message text)", () => {
+  const line = compactMissMetric({
+    id: "rn-oc",
+    provider: "claude",
+    count: 3,
+    result: {
+      available: true,
+      totalChecked: 3,
+      totalTasks: 1,
+      totalDecisions: 1,
+      totalUnanswered: 1,
+      hasUnanswered: true,
+      missingCount: 3,
+      missingTasks: [{ id: "wrk-42", label: "SECRET TASK LABEL" }],
+      missingDecisions: [{ id: "dec-9", text: "SECRET DECISION TEXT" }],
+      missingUnansweredCount: 1,
+      missingUnansweredList: [{ id: "cmt_123", text: "SECRET OWNER MESSAGE" }],
+      missingUnanswered: true,
+    },
+  });
+  assert.match(line, /missing=3 tasks=1\/1 decisions=1\/1 unanswered=1\/1 lacks=task:wrk-42,decision:dec-9,unanswered:cmt_123/);
+  assert.equal(line.includes("SECRET"), false);
+});
+
+test("L3: five compactions in a row on the same one-chat agent deliver 5 recall notes and spawn 0 successors", async () => {
+  const { r, w, compactLogs } = setupOneChat("ok");
+  r.agents.set("rn-oc", lead("rn-oc"));
+  for (let i = 1; i <= 5; i++) {
+    await step(r, "rn-oc", i % 2 === 1 ? FLAG + 100 : AUTO + 100, () => compactLogs() >= i && !compactPending.has("rn-oc"));
+    await step(r, "rn-oc", 40_000, () => r.agents.get("rn-oc").labels[COMPACT_STAGE_LABEL] === "");
+  }
+  assert.equal(compacts(r).length, 5);
+  assert.equal(recallNotes(r).length, 5);
+  assert.equal(r.agents.get("rn-oc").labels[COMPACT_COUNT_LABEL], "5");
+  assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "5");
+  assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
+  assert.equal(r.created.length, 0);
+  w.stop();
 });

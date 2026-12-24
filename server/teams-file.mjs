@@ -272,6 +272,14 @@ function validateDirection(direction) {
   }
 }
 
+const isValidTurnHandoff = (v) => Number.isInteger(v) && v >= 0;
+
+export function validateLeadTurnHandoff(value, where = "") {
+  if (value !== undefined && value !== null && !isValidTurnHandoff(value)) {
+    throw new Error(where ? `${where}: bad leadTurnHandoff` : "bad leadTurnHandoff");
+  }
+}
+
 /** Throws on a teams array the registry can't safely hold (ids are slug-safe, paths are strings). */
 export function validateTeamsBody(teams) {
   if (!Array.isArray(teams)) throw new Error("teams must be an array");
@@ -297,9 +305,7 @@ export function validateTeamsBody(teams) {
     if (t.studioEnabled !== undefined && typeof t.studioEnabled !== "boolean") {
       throw new Error(`team ${t.id}: bad studioEnabled`);
     }
-    if (t.leadTurnHandoff !== undefined && t.leadTurnHandoff !== null && (!Number.isInteger(t.leadTurnHandoff) || t.leadTurnHandoff < 0)) {
-      throw new Error(`team ${t.id}: bad leadTurnHandoff`);
-    }
+    validateLeadTurnHandoff(t.leadTurnHandoff, `team ${t.id}`);
     if (t.quickLanes !== undefined) {
       if (!t.quickLanes || typeof t.quickLanes !== "object" || Array.isArray(t.quickLanes)) {
         throw new Error(`team ${t.id}: bad quickLanes`);
@@ -654,6 +660,7 @@ function readCurrentRegistry(rootDir, readPath = resolveTeamsFilePath(rootDir)) 
 function teamsRegistryWrite(parsed, rootDir) {
   const teams = Array.isArray(parsed) ? parsed : parsed?.teams;
   validateTeamsBody(teams);
+  if (!Array.isArray(parsed)) validateLeadTurnHandoff(parsed?.leadTurnHandoff);
   const folders = !Array.isArray(parsed) && parsed?.folders !== undefined ? parsed.folders : undefined;
   if (folders !== undefined) validateFoldersBody(folders);
   const file = resolveTeamsWritePath(rootDir);
@@ -724,7 +731,6 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders, raw 
       : typeof firstTeam?.leadAutoHandoffTokens === "number"
         ? firstTeam.leadAutoHandoffTokens
         : cur.leadAutoHandoffTokens ?? LEAD_AUTO_HANDOFF_DEFAULT;
-  const isValidTurnHandoff = (v) => Number.isInteger(v) && v >= 0;
   const leadHardCapTokens =
     typeof parsed.leadHardCapTokens === "number"
       ? parsed.leadHardCapTokens

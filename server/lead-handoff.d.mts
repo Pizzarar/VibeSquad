@@ -1,16 +1,20 @@
 export const LEAD_FLAG_DEFAULT: number;
 export const LEAD_COMPACT_LIFE_CAP: number;
 export const COMPACT_NOTE_COUNT_LABEL: string;
+export const COMPACT_NOTE_PENDING_LABEL: string;
 export const POST_COMPACT_NOTE_MAX_CHARS: number;
 export function collectPostCompactRecords(opts: { teamId: string; laneId: string; baseHome?: string }): {
   openTasks: Array<{ id: string; kind: string; state?: string; label: string; nextAction?: string }>;
-  recentDecisions: Array<{ ts: string; type: string; text: string }>;
-  unansweredOwnerMessage: { id: string | null; sourceMsgId: string | null; text: string } | null;
+  recentDecisions: Array<{ id?: string; ts: string; type: string; text: string }>;
+  unansweredOwnerMessages: Array<{ id: string | null; sourceMsgId: string | null; text: string; pending?: boolean }>;
+  unansweredOwnerMessage: { id: string | null; sourceMsgId: string | null; text: string; pending?: boolean } | null;
 };
 export function buildPostCompactNote(opts?: {
   laneId?: string;
+  noteId?: string;
   openTasks?: Array<{ id?: string; label?: string; nextAction?: string }>;
   recentDecisions?: Array<{ text?: string }>;
+  unansweredOwnerMessages?: Array<{ text?: string }>;
   unansweredOwnerMessage?: { text?: string } | null;
   maxChars?: number;
 }): string;
@@ -19,10 +23,13 @@ export function checkCompactSummaryMisses(opts?: { summary?: string | null; reco
   totalChecked: number;
   totalTasks: number;
   totalDecisions: number;
+  totalUnanswered: number;
   hasUnanswered: boolean;
   missingCount: number;
   missingTasks: any[];
   missingDecisions: any[];
+  missingUnansweredCount: number;
+  missingUnansweredList: any[];
   missingUnanswered: boolean;
 };
 export function compactMissMetric(opts: { id: string; provider?: string; count: number; result: any }): string;

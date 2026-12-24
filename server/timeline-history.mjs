@@ -36,7 +36,7 @@ const OPEN_FLAGS =
   (fsConstants.O_NONBLOCK ?? 0);
 const WORK_KINDS = new Set(["deliver", "explore"]);
 // Labels the server writes on parked agents by itself. A meta event with only these is bookkeeping; any other label may mean work went on.
-const BOOKKEEPING_LABELS = new Set(["vs.parent", "vs.auto-archived", "vs.compact-stage", "vs.compacted-at", "vs.compact-note-count", "vs.err-relayed"]);
+const BOOKKEEPING_LABELS = new Set(["vs.parent", "vs.auto-archived", "vs.compact-stage", "vs.compacted-at", "vs.compact-note-count", "vs.compact-note-pending", "vs.err-relayed"]);
 
 const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const nonEmpty = v => (typeof v === "string" && v.trim() ? v.trim() : null);
