@@ -5629,7 +5629,7 @@ export function BoringDecisionDesk({
                   disabled={sending || Boolean(pending)}
                   onClick={startGoWithAllLeans}
                 >
-                  {goWithAllLeanIds.length === 1 ? (plainWords ? "Go with this pick" : "Go with the 1 pick") : `Go with all ${goWithAllLeanIds.length} picks`}
+                  {goWithAllLeanIds.length === 1 ? "Go with the 1 pick" : `Go with all ${goWithAllLeanIds.length} picks`}
                 </button>
               )}
 
