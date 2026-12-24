@@ -437,6 +437,9 @@ html[data-vibe="boring"] .btn.ok, html[data-vibe="boring"] .btn.ok:disabled { ba
 html[data-vibe="boring"]:root:root .btn.ok:not(:disabled):hover,
 html[data-vibe="boring"]:root:root .btn.ok:not(:disabled):active,
 html[data-vibe="boring"]:root:root .btn.ok:not(:disabled):focus-visible { background: var(--cyan); color: var(--on-accent); }
+/* New look, light: white on its teal is 3.00:1, so the words are dark. :where() keeps the weight, so cards with their own button colour still win. */
+html[data-vibe="boring"]:where([data-skin="final-mock"][data-theme="light"]) .btn.ok, html[data-vibe="boring"]:where([data-skin="final-mock"][data-theme="light"]) .btn.ok:disabled,
+html[data-vibe="boring"]:where([data-skin="final-mock"][data-theme="light"]):root:root .btn.ok:not(:disabled):is(:hover, :active, :focus-visible) { color: var(--mock-ink); }
 html[data-vibe="boring"] .usage-crt,
 html[data-vibe="boring"] .inbox-card,
 html[data-vibe="boring"] .feed-entry,

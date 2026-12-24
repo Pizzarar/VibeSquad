@@ -5,7 +5,7 @@ import type { PaseoAgentTimelineEvent, TimelineInputProvenance } from "./agentTy
 import { messageCtxItems, openContextMenu, selectionWithin, type CtxItem } from "./CommandPalette";
 import { fileActionItems, usePaneGuard } from "./ChatFileActions";
 import { actionAttrs, parseHrefLiteral, parseLiteral, parseTokenLiteral } from "./literalPath";
-import { retrySend } from "./paseo";
+import { getPaseoState, retrySend, subscribePaseo } from "./paseo";
 import { DEMO } from "./demoFlag";
 import { isRunnerId, runnerFetchTimeline, runnerHandle } from "./runnerBridge";
 import { createRefreshScheduler } from "./timelineRefresh";
@@ -1079,9 +1079,10 @@ function agentTrafficSender({ item }: Entry): string | undefined {
 
 function ChatBubbleMeta({ speaker, timestamp }: { speaker: string; timestamp?: string }) {
   const mock = useContext(MockChatContext);
+  const name = useSyncExternalStore(subscribePaseo, () => getPaseoState().agents.get(speaker)?.title || (isRunnerId(speaker) ? "Another agent" : speaker));
   const clock = etClock(timestamp);
   // The zone stays in the tooltip, as in the mock.
-  if (mock) return <div className="shell-v2-chat-meta">{speaker}{clock && <> <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock.replace(/ ET$/, "")}</time></>}</div>;
+  if (mock) return <div className="shell-v2-chat-meta"><span title={name === speaker ? undefined : speaker}>{name}</span>{clock && <> <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock.replace(/ ET$/, "")}</time></>}</div>;
   return <div className="shell-v2-chat-meta">{speaker}{clock && <> · <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock}</time></>}</div>;
 }
 

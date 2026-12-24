@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useSkin } from "./useSkin";
 
 export type SecretInputResult = {
   path: string;
@@ -19,6 +20,7 @@ export type SecretInputPopoverProps = {
 };
 
 export function SecretInputPopover({ onInsert, onClose }: SecretInputPopoverProps) {
+  const plain = useSkin();
   const [label, setLabel] = useState("");
   const [value, setValue] = useState("");
   const [revealed, setRevealed] = useState(false);
@@ -114,7 +116,9 @@ export function SecretInputPopover({ onInsert, onClose }: SecretInputPopoverProp
         </button>
       </div>
       <div className="muted small">
-        Written to a 0600 local file in ~/.vibesquad/secrets/ (auto-deleted in 10m). Only the file path is inserted into your prompt.
+        {plain
+          ? "Saved in a private file on the computer that runs VibeSquad, and deleted after 10 minutes. Your message only says where the file is, never the secret itself."
+          : "Written to a 0600 local file in ~/.vibesquad/secrets/ (auto-deleted in 10m). Only the file path is inserted into your prompt."}
       </div>
       <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         <input

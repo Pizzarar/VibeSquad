@@ -32,7 +32,7 @@ test("all three surfaces use the Crunch all lanes label and the shared state", (
   assert.ok(ade.includes("<ProjectTabs projectId={view.team.id}"), "Code|Storybook tabs intact");
   assert.ok(app.includes('<CrunchToggle key={props.squadId} teamId={props.squadId} variant="psycho" />'), "Psycho chip, always rendered");
   assert.ok(!app.includes("vibe-mode-chip") && !/Vibe mode/.test(app), "old one-way chip is gone");
-  assert.match(modal, /aria-label="Crunch all lanes"/);
+  assert.match(modal, /aria-label=\{plain \? "Crunch mode" : "Crunch all lanes"\}/);
   assert.match(modal, /checked=\{t\.vibeMode === true\}/, "same field");
   assert.match(modal, /Crunch all lanes: lanes act on their leans/);
   assert.ok(!/Vibe mode/.test(modal), "no stale 'Vibe mode' label");
