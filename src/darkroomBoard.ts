@@ -159,7 +159,30 @@ export function buildSubjects(assets: readonly BoardAsset[], verdicts: Readonly<
   return [...subjects.values()];
 }
 
-export const boardKind = (asset: BoardAsset) => asset.manifest?.kind || asset.kind;
+const shortName = (name: string) => name.replace(/^AI_.+?_\d{4}-\d{2}-\d{2}_/i, "");
+/** "item.energy_drink.png" says it is an item. */
+const nameKind = (name: string) => /^([a-z][a-z_]*)\.(?=.*\.)/i.exec(shortName(name))?.[1];
+// Folders that say how or when a picture was made, not what it shows.
+const PLUMBING_FOLDER_RE = /^(?:[a-z]{0,2}\d+(?:_.*)?|x\d+|v\d.*|delivery.*|strips?|src|raw|out|output|assets?|images?|img|media|art|public|ui|static|pipeline(?:_src)?|ai_generated|wip|generated|canon(?:ical)?|approved|mock|redraws?|concept)$/i;
+
+/** What a picture is of: its recorded kind, else its file name, else its folder. */
+export function boardKind(asset: BoardAsset): string {
+  if (asset.manifest?.kind || asset.kind !== "image") return asset.manifest?.kind || asset.kind;
+  const folder = asset.path.split("/").slice(0, -1).reverse().find((part) => !PLUMBING_FOLDER_RE.test(part));
+  return (nameKind(asset.name) ?? folder ?? asset.kind).replace(/[_\s-]+/g, " ").toLowerCase();
+}
+
+/** The name to show for a subject title: "Item.Energy Drink" sits on the Items shelf, so it reads "Energy Drink". */
+export function pieceName(title: string): string {
+  const parts = title.split(".").filter(Boolean);
+  return parts.length > 1 && /^[a-z][a-z ]*$/i.test(parts[0]) ? parts.slice(1).join(", ") : title;
+}
+
+/** "lamp@2x.png" is the same picture as "lamp.png", only bigger. */
+export function withoutDoubles<T extends BoardAsset>(assets: readonly T[]): T[] {
+  const paths = new Set(assets.map((asset) => asset.path));
+  return assets.filter(({ path }) => !/@\dx(?=\.\w+$)/i.test(path) || !paths.has(path.replace(/@\dx(?=\.\w+$)/i, "")));
+}
 
 export function filterSubjects(subjects: readonly SubjectCard[], tab: AssetTab, {
   search = "", kind = "", sort = "Needs Review", verdicts = {},
@@ -273,7 +296,7 @@ export function clearAskedSlots(project: string, storage: SlotStorage, ids: read
 
 /** Remembers a "New take" request until the subject has more takes than it had when asked. */
 const takeAskPrefix = (card: SubjectCard) => "take:" + card.id + ":";
-export const takeAskId = (card: SubjectCard) => takeAskPrefix(card) + card.takes.length;
+export const takeAskId = (card: SubjectCard, takes = 1) => takeAskPrefix(card) + (card.takes.length + takes - 1);
 export function waitingTakeId(card: SubjectCard, asked: Readonly<Record<string, number>>): string | undefined {
   const prefix = takeAskPrefix(card);
   return Object.keys(asked).find((id) => id.startsWith(prefix) && Number(id.slice(prefix.length)) >= card.takes.length);
