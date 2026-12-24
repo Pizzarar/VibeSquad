@@ -34,12 +34,14 @@ function setup({ lane = "vs", units = [unit("pages", "running"), unit("walk")], 
   const s = { home, proj, cfg, tasks, write, sent: [], logs: [], results: [], agents: agents ?? [ag("OV", "lead", "vs")], now: () => t };
   const readUnits = () => JSON.parse(fs.readFileSync(tasks, "utf8")).units
     .filter((u) => ["todo", "running"].includes(u.status)).map((u) => ({ text: `${u.id}: ${u.goal}`, unit: u }));
-  s.kick = createIdleLaneKick({
+  s.start = (at = t) => { t = at; s.kick = createIdleLaneKick({
     rootDir: home, baseHome: home, env: {}, teams: () => cfg.teams, asleepTeams: () => new Set(),
     listAgents: async () => s.agents, now: () => t, openWork: async () => readUnits(), cappedFamilies: () => [],
     send: async (id, text) => { s.sent.push({ id, text, at: (t - START) / MIN }); },
-    log: (e) => s.logs.push(e.text), ...deps,
-  });
+    log: (e) => s.logs.push(e.text), stateFile: path.join(home, "runner", "idle-nudges.json"), ...deps,
+  }); };
+  s.start();
+  s.setClock = (at) => { t = at; };
   s.run = async (mins) => { for (let i = 0; i < mins; i++) { s.results.push(...await s.kick.tick()); t += MIN; } };
   s.logEntry = (e) => fs.appendFileSync(path.join(home, "logs", `vs--${lane}.jsonl`), JSON.stringify({ ts: new Date(t).toISOString(), ...e }) + "\n");
   s.ats = () => s.sent.map((x) => x.at);
@@ -158,6 +160,11 @@ for (const [name, over, extra] of [
   ["asleep project", { deps: { asleepTeams: () => new Set(["vs"]) } }],
   ["capped provider", { agents: [ag("OV", "lead", "vs", { provider: "claude" })], deps: { cappedFamilies: () => ["claude"] } }],
   ["mid-turn on a fresh read", { deps: { freshAgent: async () => ({ status: "running" }) } }],
+  ["archived on a fresh read", { deps: { freshAgent: async () => ag("OV", "lead", "vs", { archivedAt: "2026-12-24T04:50:00Z" }) } }],
+  ["retired on a fresh read", { deps: { freshAgent: async () => ag("OV", "former-lead", "vs") } }],
+  ["waiting on the owner on a fresh read", { deps: { freshAgent: async () => ag("OV", "lead", "vs", { requiresAttention: true }) } }],
+  ["capped kin: deepseek on a capped opencode", { agents: [ag("OV", "lead", "vs", { provider: "deepseek" })], deps: { cappedFamilies: () => ["opencode"] } }],
+  ["capped kin: grok on a capped grok-sub", { agents: [ag("OV", "lead", "vs", { provider: "grok" })], deps: { cappedFamilies: () => ["grok-sub"] } }],
   ["quiet hours", {}, (s) => fs.writeFileSync(path.join(s.home, "settings.json"),
     JSON.stringify({ runner: { quietHours: { enabled: true, start: "00:00", end: "23:59", exemptSquads: [], until: null } } }))],
   ["project hold", {}, (s) => {
@@ -215,6 +222,8 @@ test("a watch counts as armed only while something in it can still finish", asyn
   assert.equal(await armed(), true);
   set([{ kind: "suite", ref: "any", state: "stalled" }]);
   assert.equal(await armed(), false);
+  set([]);
+  assert.equal(await armed(), false, "nothing left to wait for");
   set([agent("W", "stalled")]);
   await s.run(11);
   assert.equal(s.sent.length, 1);
@@ -283,4 +292,78 @@ test("a short gap between two leads is not reported as a lane with no lead", asy
   s.agents.unshift(lead);
   await s.run(20);
   assert.deepEqual(s.sent, []);
+});
+
+/** A server restart: a new process has no notes and no nudge state in memory. */
+const restart = (s, downMin = 0) => { clearWorkStopped("vs/vs"); s.start(s.now() + downMin * MIN); };
+
+test("a server restart keeps the count, the gaps and the Work stopped line", async () => {
+  const s = setup();
+  await s.run(45); // 10, 30, note at 40
+  restart(s, 1);
+  const note = workStoppedOf("vs");
+  assert.equal(note?.since, new Date(START).toISOString());
+  await s.run(100);
+  assert.deepEqual(s.ats(), [10, 30, 70, 130]);
+  assert.equal(s.results.filter((r) => r.action === "work-stopped").length, 1);
+});
+
+test("a roster still filling after a restart does not lose the saved run", async () => {
+  const s = setup();
+  await s.run(35);
+  const agents = s.agents;
+  restart(s);
+  s.agents = [];
+  await s.run(2);
+  s.agents = agents;
+  s.agents[0].lastProgressAt = new Date(START).toISOString();
+  await s.run(60);
+  assert.deepEqual(s.ats(), [10, 30, 70]);
+});
+
+test("with nothing saved, an Overlord idle since long before the start waits one full interval", async () => {
+  for (const text of [null, "{broken", JSON.stringify({ runs: { "vs/vs": { count: "x" } } })]) {
+    const s = setup({ agents: [ag("OV", "lead", "vs", { lastProgressAt: new Date(START - 600 * MIN).toISOString() })] });
+    if (text) {
+      fs.mkdirSync(path.join(s.home, "runner"), { recursive: true });
+      fs.writeFileSync(path.join(s.home, "runner", "idle-nudges.json"), text);
+      s.start();
+    }
+    await s.run(31);
+    assert.deepEqual(s.ats(), [10, 30]);
+  }
+});
+
+test("a restart does not repeat the no-lead report", async () => {
+  const s = setup({ lane: "bug", agents: [ag("B", "brainstorm", "bug"), ag("OV", "lead", "vs", { status: "running" })] });
+  await s.run(15);
+  restart(s);
+  await s.run(60);
+  assert.deepEqual(s.ats(), [10]);
+});
+
+test("Work stopped goes when the Overlord does, with or without others left in the lane", async () => {
+  for (const left of [[], [ag("B", "brainstorm", "vs")], [ag("W", "worker", "vs")]]) {
+    const s = setup();
+    await s.run(42);
+    assert.ok(workStoppedOf("vs"));
+    s.agents = left;
+    await s.run(1);
+    assert.equal(workStoppedOf("vs"), null);
+  }
+});
+
+test("the clock stepping back neither stops the nudges nor turns real work into a reply", async () => {
+  const s = setup();
+  await s.run(31); // 10, 30
+  s.setClock(s.now() - 300 * MIN);
+  await s.run(102); // 70 and 130 on the old clock
+  assert.equal(s.sent.length, 4);
+  const w = setup();
+  await w.run(20); // nudge at 10
+  w.setClock(w.now() - 300 * MIN);
+  w.agents[0].status = "running"; await w.run(1); w.agents[0].status = "idle"; // 10 min after the nudge: not a reply
+  const from = w.now();
+  await w.run(11);
+  assert.deepEqual(w.ats(), [10, (from - START) / MIN + 10]);
 });

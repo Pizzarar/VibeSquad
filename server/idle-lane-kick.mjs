@@ -7,7 +7,8 @@
 // never for inbox cards or plan blocks. Two ignored unit nudges: other lanes escalate once, the hub puts a "Work stopped" note on Home.
 // plumbing: listWatches (armed check), findOpenWorkersForLead's worker rule, readLaneLogEntries. All I/O is injected so tests use fake clocks.
 import { open, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { openUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { checkStudioSpawnGate } from "./studio-allocator.mjs";
@@ -21,7 +22,8 @@ import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 import { watchesPath } from "./watch-sets.mjs";
 import { CAPPED_HANDOFF_LABEL, findOpenWorkersForLead, laneChipsContext } from "./lead-handoff.mjs";
 import { briefRootFor } from "./brief-path.mjs";
-import { normalizeProviderFamily, quotaWindowCaps, readCappedProviders } from "./provider-failover.mjs";
+import { writeFileAtomic } from "./brief-write.mjs";
+import { capKin, normalizeProviderFamily, quotaWindowCaps, readCappedProviders } from "./provider-failover.mjs";
 import { modelRows } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { getInboxPath, parkedByTriage } from "./inbox.mjs";
@@ -48,6 +50,9 @@ export const BUSY = new Set(["running", "queued", "initializing", "starting", "w
 
 export const kickText = (item) => `You are idle with open work: ${item}. Pick the next and go (R13); if blocked, log needs-you.`;
 export const escalateText = (lane, item, mins) => `Lane ${lane} went idle again on "${item}" within ${mins} min of an idle-kick and has not moved. Unblock it or re-route it.`;
+
+/** A freshly fetched agent may be nudged: still live (not archived or retired), idle, and not waiting on the owner. */
+const canTakeNudge = (a) => isLiveAgent(a) && String(a.status ?? "").toLowerCase() === "idle" && !a.pendingPermissions?.length && a.requiresAttention !== true;
 
 const oneLine = (x) => String(x ?? "").replace(/\s+/g, " ").trim();
 const unitList = (texts, lane) => `${texts.slice(0, 3).map(oneLine).join("; ")}${texts.length > 3 ? ` (+${texts.length - 3} more: vs task list --lane ${lane})` : ""}`;
@@ -220,7 +225,7 @@ export async function armedWatchOwners(baseHome, agents) {
   const doc = await readJsonAsync(watchesPath({ home: baseHome }), { sets: [] });
   const byId = agents && new Map(agents.map((a) => [a.id, a]));
   return new Set((doc.sets ?? []).filter((s) => !s.firedAt && !s.cancelledAt &&
-    (!s.items?.length || s.items.some((i) => stillWaiting(i, byId)))).map((s) => s.owner));
+    s.items?.some((i) => stillWaiting(i, byId))).map((s) => s.owner));
 }
 
 /** idea-569: true when the plan the brief names is done: lane log has `done` + pass for it, or the plan file's status says COMPLETE. */
@@ -366,6 +371,7 @@ export function createIdleLaneKick({
   log = ({ teamId, laneId, text }) => appendVsLogEntry({ teamId, laneId, agent: "vibesquad-server", type: "metric", text }),
   // B11a: lowercased ids of asleep Squads, read EVERY tick (mtime-cached).
   asleepTeams = () => asleepTeamIds(readTeamsConfig(rootDir)),
+  stateFile = null, // unit nudge state kept across server restarts; null = memory only
 } = {}) {
   const idleSince = new Map(); // agent id -> ms first seen idle (or its lastProgressAt)
   const episode = new Map(); // lane key -> { acted } (one action per idle episode)
@@ -377,6 +383,52 @@ export function createIdleLaneKick({
   const noLeadSince = new Map(); // lane key -> first tick without a live lead (a handoff or restart gap is not a lane without a lead)
   const resumeClassic = new Set();
   const storage = { rootDir, homeDir: baseHome };
+  let startedAt = now(), lastTick = startedAt;
+  let saved = "";
+  restoreState();
+
+  function restoreState() {
+    if (!stateFile) return;
+    try {
+      const doc = JSON.parse(readFileSync(stateFile, "utf8"));
+      const past = (x) => Number.isFinite(x) && x > 0;
+      for (const [k, run] of Object.entries(doc.runs ?? {})) {
+        if (!run || !past(run.since) || !past(run.lastAt) || !Number.isInteger(run.count) || run.count < 0 || typeof run.all !== "string") continue;
+        // A stamp from the future (the clock was set back meanwhile) would hold the nudges until then.
+        const at = (x) => Math.min(x, startedAt);
+        unitRuns.set(k, { ...run, since: at(run.since), lastAt: at(run.lastAt), busyAt: past(run.busyAt) ? at(run.busyAt) : null });
+        if (run.note) setWorkStopped(k, run.note);
+      }
+      for (const [k, list] of Object.entries(doc.noLeadTold ?? {})) if (typeof list === "string") noLeadTold.set(k, list);
+    } catch {} // no file yet, or unreadable: start empty
+  }
+
+  function saveState() {
+    if (!stateFile) return;
+    const text = JSON.stringify({ runs: Object.fromEntries(unitRuns), noLeadTold: Object.fromEntries(noLeadTold) });
+    if (text === saved) return;
+    try {
+      mkdirSync(dirname(stateFile), { recursive: true });
+      writeFileAtomic(stateFile, text);
+      saved = text;
+    } catch (e) {
+      console.warn(`[vibesquad] idle-lane-kick state not saved: ${e?.message ?? e}`);
+    }
+  }
+
+  /** The clock was set back: move every stored stamp back with it, so elapsed times stay what they were. */
+  function clockBack(by) {
+    startedAt -= by;
+    for (const m of [idleSince, laneWorkAt, noLeadSince]) for (const [key, at] of m) m.set(key, at - by);
+    for (const run of unitRuns.values()) {
+      run.since -= by;
+      run.lastAt -= by;
+      if (run.busyAt !== null) run.busyAt -= by;
+    }
+    for (const st of itemState.values()) st.at -= by;
+    workCache.clear();
+  }
+
   const keyOf = (t, l) => `${t}/${l}`.toLowerCase();
   const sameId = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 
@@ -446,13 +498,15 @@ export function createIdleLaneKick({
     const since = Math.max(idleSince.get(target.id), laneWorkAt.get(k) ?? 0);
     if (t0 - since < idleMs) return true;
     let run = unitRuns.get(k);
+    if (!run && t0 - startedAt < idleMs) return true; // nothing saved for this lane: a full interval after a start first
     if (moved(run, units)) return true;
     if (run) {
       const ignored = run.count >= UNIT_NUDGE_IGNORED && t0 - run.lastAt >= idleMs;
       if (ignored && !run.escalated) {
         run.escalated = true;
         if (hub) {
-          setWorkStopped(k, { project: lane.teamId, lane: lane.laneId, since: new Date(run.since).toISOString(), left: run.left });
+          run.note = { project: lane.teamId, lane: lane.laneId, since: new Date(run.since).toISOString(), left: run.left };
+          setWorkStopped(k, run.note);
           log({ teamId: lane.teamId, laneId: lane.laneId, text: `work-stopped lane=${lane.laneId} open=${run.left.length}` });
           results.push({ lane: lane.laneId, action: "work-stopped" });
         } else {
@@ -483,9 +537,10 @@ export function createIdleLaneKick({
     }
     // A nudge into a capped provider only hits its quota wall; the run waits for the cap to lift.
     const family = String(normalizeProviderFamily(target.provider) || target.provider || "").toLowerCase();
-    if (family && cappedFamilies().includes(family)) return true;
+    const capped = family ? cappedFamilies() : [];
+    if (capKin(family).some((f) => capped.includes(f))) return true;
     const current = await freshAgent(target.id);
-    if (current && (String(current.status ?? "").toLowerCase() !== "idle" || current.pendingPermissions?.length)) return true;
+    if (current && !canTakeNudge(current)) return true;
     if (paused(k, lane, teams()) || isWorkWakeBlocked({ project: lane.teamId, lane: lane.laneId, role: "kick" }, storage)) return true;
     if (!run) unitRuns.set(k, (run = { since, count: 0, escalated: false, busyAt: null, reply: false, all }));
     run.item = units[0].text;
@@ -531,7 +586,17 @@ export function createIdleLaneKick({
   }
 
   async function tick() {
+    try {
+      return await runTick();
+    } finally {
+      saveState();
+    }
+  }
+
+  async function runTick() {
     const t0 = now();
+    if (t0 < lastTick) clockBack(lastTick - t0);
+    lastTick = t0;
     const agents = ((await listAgents()) ?? []).filter((a) => a && isLiveAgent(a) && !isDigestAgent(a));
     // The registry is mtime-cached independently of the five-minute work cache.
     const reg = teams();
@@ -554,7 +619,9 @@ export function createIdleLaneKick({
         }
       } else idleSince.delete(a.id);
     }
-    for (const k of [...unitRuns.keys()]) if (!byLane.has(k)) endRun(k);
+    // Just after a start the roster can still be filling: a restored run is not dropped for a missing lead until it has settled.
+    const settled = t0 - startedAt >= idleMs;
+    if (settled) for (const k of [...unitRuns.keys()]) if (!byLane.get(k)?.agents.some((x) => x.role === "lead")) endRun(k);
     const results = [];
     const asleep = asleepTeams() ?? new Set();
     for (const [k, lane] of byLane) {
@@ -665,7 +732,7 @@ export function createIdleLaneKick({
       // Skip work excluded by direction without starving a later allowed item.
       // Re-read the registry at dispatch, independently of the lane/work cache.
       const fresh = await freshAgent(target.id);
-      if (fresh && String(fresh.status ?? "").toLowerCase() !== "idle") continue;
+      if (fresh && !canTakeNudge(fresh)) continue;
       let top, card, inbox;
       for (const candidate of work) {
         card = candidate.inboxCardId
@@ -718,6 +785,7 @@ export function startIdleLaneKick({ runner, rootDir, baseHome, tickMs = IDLE_KIC
   const kick = createIdleLaneKick({
     rootDir,
     baseHome,
+    stateFile: join(homeOf(baseHome), "runner", "idle-nudges.json"),
     listAgents: () => runner.listAgents(),
     freshAgent: async (id) => (await runner.fetchAgent(id).catch(() => null))?.agent ?? null,
     send: (id, text, opts) => runner.sendAgentPrompt(id, text, opts),
