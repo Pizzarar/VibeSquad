@@ -424,16 +424,30 @@ test("Wireframe final-mock: a mock from pasted HTML or a description is a screen
       await page.getByTestId("wfl-html-start").filter({ visible: true }).click();
     };
     await openWireframe(page, baseUrl);
+    const drawn = () => page.locator("[data-grid-slot]").filter({ visible: true }).getAttribute("data-grid-slot");
+    // Nothing open yet: Blank boxes and the Boxes tab are the Blank screen, not another screen's layout.
+    await page.getByTestId("wfl-start-boxes").click();
+    await at("blank", null);
+    assert.equal(await drawn(), "blank");
+    await page.locator("[data-box]").filter({ visible: true }).first().waitFor();
+    assert.equal(await page.locator("[data-box]").filter({ visible: true }).count(), 1, "only Blank's own starter box");
+    await page.evaluate(() => localStorage.removeItem("vibesquad.wireframe.last.v1:vibesquad"));
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openWireframe(page, baseUrl);
     await paste("Raid board");
     await at("new-screen", "ma_one");
     await page.getByTestId("wfl-riff").filter({ visible: true }).waitFor();
     assert.equal(await picked(), "New Screen");
     for (const view of ["boxes", "diff"]) {
       await page.getByTestId(`wf-view-${view}`).click();
-      assert.equal(await page.locator("[data-grid-slot]").filter({ visible: true }).getAttribute("data-grid-slot"), "new-screen", view);
+      assert.equal(await drawn(), "new-screen", view);
     }
 
     // A second one leaves the first alone.
+    await page.getByTestId("wf-step-mock").click();
+    await page.getByTestId("wfl-start-boxes").filter({ visible: true }).click();
+    assert.equal(await drawn(), "blank", "Blank boxes is not the open mock's boxes");
+    await page.getByTestId("wf-screen-picker").selectOption("new-screen");
     await page.getByTestId("wf-step-mock").click();
     await paste("Loot table");
     await at("new-screen-2", "ma_new2");

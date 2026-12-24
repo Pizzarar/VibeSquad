@@ -33,6 +33,9 @@ const BASE_SCREENS: readonly { id: string; label: string }[] = [
   { id: "blank", label: "Blank" },
 ];
 
+/** New look: with no screen open, Boxes and Diff show Blank, never somebody else's layout. */
+const BLANK_SCREEN = "blank";
+
 const UNLINKED_OPTION = "__unlinked__";
 
 type PendingCapture = { screenEntryId: string; name: string; theme: "dark" | "light" };
@@ -310,6 +313,11 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     ensureSlot(screenSlot(nextScreenId));
   };
 
+  const openView = (next: WireframeView, fresh = false) => {
+    if (inMockFrame && next !== "mock" && (fresh || activeSlotKey === "picker")) handleScreenChange(BLANK_SCREEN);
+    setView(next);
+  };
+
   const handlePin = (pinned: boolean) => {
     if (pinned && activeScreenId && activeArtifactId) {
       linkScreenMock(props.project, activeScreenId, activeArtifactId);
@@ -325,7 +333,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     if (nextIdx === null) return;
     e.preventDefault();
     const next = VIEWS[nextIdx].id;
-    setView(next);
+    openView(next);
     tabRefs.current[next]?.focus();
   };
 
@@ -367,14 +375,15 @@ export default function WireframeBody(props: { project: string; screenId?: strin
   const diffPanelId = `${baseId}-panel-diff`;
   const panelIdOf = (v: WireframeView) => (v === "mock" ? mockPanelId : v === "boxes" ? boxesPanelId : diffPanelId);
 
+  const activeGridScreenId = activeScreenId ?? (inMockFrame ? BLANK_SCREEN : DEFAULT_SCREEN);
   const visitedScreenIds = useMemo(() => {
     const ids: string[] = [];
     for (const slot of visitedSlots) {
       if (slot.kind === "screen" && !ids.includes(slot.screenId)) ids.push(slot.screenId);
     }
-    if (!ids.length && view !== "mock") ids.push(activeScreenId ?? DEFAULT_SCREEN);
+    if (view !== "mock" && (inMockFrame ? !ids.includes(activeGridScreenId) : !ids.length)) ids.push(activeGridScreenId);
     return ids;
-  }, [visitedSlots, activeScreenId, view]);
+  }, [visitedSlots, activeGridScreenId, inMockFrame, view]);
 
   const screenHistories = useMemo(() => {
     const map = new Map<string, string[]>();
@@ -386,7 +395,6 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     return map;
   }, [props.project, visitedSlots, historyVersion]);
 
-  const activeGridScreenId = activeScreenId ?? DEFAULT_SCREEN;
   const selectValue = activeScreenId ?? (unlinkedArtifactId ? UNLINKED_OPTION : "");
 
   const screenPicker = (
@@ -420,7 +428,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
             tabIndex={active ? 0 : -1}
             className={inMockFrame ? "mock-t" : `wf-viewtab${active ? " on" : ""}`}
             data-testid={`wf-view-${item.id}`}
-            onClick={() => setView(item.id)}
+            onClick={() => openView(item.id)}
             onKeyDown={(e) => onTabKeyDown(e, idx)}
           >
             {item.label}
@@ -533,7 +541,8 @@ export default function WireframeBody(props: { project: string; screenId?: strin
                     // Opened by its link, or left over from before mocks had screens.
                     if (on && isCurrent && slot.kind === "unlinked") openOwnScreen(slot.artifactId, steps[loopKey(slot.key)] ?? "riff");
                   },
-                  onOpenBoxes: () => setView("boxes"),
+                  // "Blank boxes" on the start page is a new drawing; "Draw a change" stays on the open mock.
+                  onOpenBoxes: () => openView("boxes", stepOf(slot.key) === "mock" && Boolean(loadedSlots[loopKey(slot.key)])),
                   onCompare: () => setView("diff"),
                   request: request?.slot === slot.key ? request : null,
                   onRequestTaken: () => { setRequest(null); if (loadedSlots[loopKey(slot.key)]) setStep(slot.key, "riff"); },
