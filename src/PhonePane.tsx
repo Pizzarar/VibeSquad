@@ -1105,19 +1105,24 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
           </div>
         </div>
 
-        {isStreaming ? (
+        {isValidDeviceId(selectedId) ? (
           <div className="pp-panel-wrap">
-            <aside ref={panelRef} className="pp-panel" data-testid="phone-panel" aria-label="Phone controls">
-              {isValidDeviceId(selectedId) && (
-                <PhoneDeployCard
-                  deviceId={selectedId}
-                  project={props.project}
-                  onStatusSummaryChange={setDeploySummary}
-                  scrollRequestTick={deployScrollTick}
-                />
-              )}
+            <aside
+              ref={panelRef}
+              className={isStreaming ? "pp-panel" : "pp-guide pp-guide-with-deploy"}
+              data-testid={isStreaming ? "phone-panel" : "phone-guide-panel"}
+              aria-label={isStreaming ? "Phone controls" : "Phone setup guidance"}
+            >
+              <PhoneDeployCard
+                deviceId={selectedId}
+                project={props.project}
+                onStatusSummaryChange={setDeploySummary}
+                scrollRequestTick={deployScrollTick}
+              />
 
-              <section className="pp-card">
+              {isStreaming ? (
+                <>
+                  <section className="pp-card">
                 <header className="pp-card-head">
                   <span>Control</span>
                   <span className="pp-meta" data-testid="phone-controller-label">{controllerLabel}</span>
@@ -1235,6 +1240,28 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
                   </div>
                 </div>
               </section>
+                </>
+              ) : (
+                (() => {
+                  const guide = guidanceForPhase(phase);
+                  if (!guide) return null;
+                  return (
+                    <section className="pp-guide-card" data-testid="phone-guidance" aria-label="Phone setup guidance">
+                      <header className="pp-guide-head">{guide.title}</header>
+                      <div className="pp-guide-body">
+                        {guide.lead && <p className="pp-guide-text">{guide.lead}</p>}
+                        {guide.steps && (
+                          <ul className="pp-guide-list">
+                            {guide.steps.map((step) => (
+                              <li key={step}>{step}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </section>
+                  );
+                })()
+              )}
             </aside>
             {scrollCueMode === "panel" && (
               <div className="pp-panel-scroll-cue" data-testid="phone-panel-scroll-cue" aria-hidden="true">

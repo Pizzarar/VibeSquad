@@ -101,8 +101,23 @@ export function buildDeployTopSummary(opts: {
   job: DeployJob | null;
   requestError: DeployErrorView | null;
   isBusyOtherBranch?: boolean;
+  isOtherServerBusy?: boolean;
 }): DeployTopSummary | null {
-  const { job, requestError, isBusyOtherBranch } = opts;
+  const { job, requestError, isBusyOtherBranch, isOtherServerBusy } = opts;
+  if (isOtherServerBusy) {
+    if (job?.code === "CANCELLED_INSTALL_IN_FLIGHT") {
+      return {
+        text: "Another server is finishing an install…",
+        actionLabel: "Show progress",
+        tone: "warn",
+      };
+    }
+    return {
+      text: job ? `Other server busy (${job.ref})` : "Other server busy",
+      actionLabel: "Show progress",
+      tone: "warn",
+    };
+  }
   if (job && isActiveDeployPhase(job.phase)) {
     if (isBusyOtherBranch) {
       return {
@@ -159,11 +174,30 @@ export function describeCancelFailure(opts: {
   code?: string | null;
   error?: string | null;
   status?: number;
+  otherServer?: boolean;
 }): DeployErrorView {
   if (opts.status === 401 || opts.status === 403) {
     return describeDeployFailure(opts);
   }
   const details = typeof opts.error === "string" ? sanitizeErrorDetails(opts.error) || null : null;
+  if (opts.otherServer || opts.code === "DEPLOY_BUSY") {
+    return {
+      title: "Cancel from the other server",
+      nextStep: "Another VibeSquad server is running this build on this phone, so it cannot be cancelled here.",
+      missingItems: [],
+      details,
+      tone: "warn",
+    };
+  }
+  if (opts.code === "NO_ACTIVE_DEPLOY") {
+    return {
+      title: "Build was not cancelled here",
+      nextStep: "This server is not running that build right now. Check the status before starting another one.",
+      missingItems: [],
+      details,
+      tone: "warn",
+    };
+  }
   return {
     title: "Could not cancel the build",
     nextStep: "The build is still running. You can try cancelling again.",
@@ -191,6 +225,20 @@ export type DeployJob = {
   finishedAt: string | null;
   code: string | null;
   error: string | null;
+  otherServer?: boolean;
+  busy?: boolean;
+};
+
+export type DeployStatusResponse = {
+  job: DeployJob | null;
+  busy: boolean;
+  otherServer: boolean;
+};
+
+export type BranchSuggestionsResponse = {
+  app: string;
+  repo: string;
+  options: BranchSuggestion[];
 };
 
 export type BranchSuggestion = {
@@ -278,6 +326,8 @@ export function parseDeployJob(raw: unknown): DeployJob | null {
     finishedAt,
     code,
     error,
+    ...(obj.otherServer === true ? { otherServer: true } : {}),
+    ...(obj.busy === true ? { busy: true } : {}),
   };
 }
 
@@ -291,7 +341,26 @@ export function parseDeployJobResponse(raw: unknown): { job: DeployJob | null } 
   return { job };
 }
 
-/** Parses GET /__vibesquad/try-builds?project=... response into branch suggestions. */
+/** Parses GET /deploy including cross-server lock flags (busy, otherServer). */
+export function parseDeployStatusResponse(raw: unknown): DeployStatusResponse | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const busy = obj.busy === true;
+  const otherServer = obj.otherServer === true;
+  if (obj.job === null || obj.job === undefined) {
+    if (!Object.prototype.hasOwnProperty.call(obj, "job") && !busy && !otherServer) return null;
+    return { job: null, busy, otherServer };
+  }
+  const job = parseDeployJob(obj.job);
+  if (!job) return null;
+  return {
+    job,
+    busy: busy || job.busy === true,
+    otherServer: otherServer || job.otherServer === true,
+  };
+}
+
+/** Parses GET /__vibesquad/device/deploy/refs (or legacy try-builds options) into branch suggestions. */
 export function parseBranchSuggestions(raw: unknown): BranchSuggestion[] {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
   const obj = raw as Record<string, unknown>;
@@ -308,6 +377,14 @@ export function parseBranchSuggestions(raw: unknown): BranchSuggestion[] {
     out.push({ ref, title, landed: rec.landed === true });
   }
   return out;
+}
+
+/** Parses app/repo metadata and branch suggestions from GET /__vibesquad/device/deploy/refs. */
+export function parseBranchSuggestionsResponse(raw: unknown): BranchSuggestionsResponse {
+  const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const app = sanitizePlainText(obj.app, 80) || "VibeSquad";
+  const repo = sanitizePlainText(obj.repo, 80) || app;
+  return { app, repo, options: parseBranchSuggestions(raw) };
 }
 
 /** Returns a short 7-character version label from a commit hash, or null if absent. */
@@ -388,7 +465,7 @@ export function describeDeployPhase(
 export function buildDeploySteps(phase: DeployPhase, reusedApk = false): DeployStageStep[] {
   const labels: Array<{ id: DeployStageStep["id"]; label: string }> = [
     { id: "prepare", label: "Prepare" },
-    { id: "build", label: reusedApk ? "Saved build" : "Build" },
+    { id: "build", label: reusedApk ? "Saved" : "Build" },
     { id: "install", label: "Install" },
     { id: "open", label: "Open" },
   ];
@@ -526,6 +603,14 @@ export function describeDeployFailure(opts: {
   }
 
   switch (code) {
+    case "BAD_RESPONSE":
+      return {
+        title: "Could not read the server's reply",
+        nextStep: "Checking the latest build status now. Wait a moment before starting another build.",
+        missingItems: [],
+        details,
+        tone: "warn",
+      };
     case "BAD_REF":
       return {
         title: "Branch not found",

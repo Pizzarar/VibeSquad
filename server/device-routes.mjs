@@ -270,6 +270,7 @@ export function createDeviceRoutes({
     const body = { error: String(e?.message ?? "deploy error"), code: e?.code ?? "DEPLOY_ERROR" };
     if (e?.missing) body.missing = e.missing;
     if (e?.job) body.job = e.job;
+    if (e?.otherServer) body.otherServer = true;
     return sendJson(res, status, body, { closeSocket, req });
   }
 
@@ -326,6 +327,14 @@ export function createDeviceRoutes({
         if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
         return resetDevice(res, rest[0]);
       }
+      if (rest.length === 2 && rest[0] === "deploy" && rest[1] === "refs") {
+        req.resume?.();
+        if (req.method !== "GET" && req.method !== "HEAD") return sendJson(res, 405, { error: "method not allowed" });
+        const refs = typeof deploy.listRefs === "function"
+          ? await deploy.listRefs()
+          : { app: "VibeSquad", repo: "VibeSquad", options: [] };
+        return sendJson(res, 200, { ok: true, ...refs });
+      }
       if (rest.length === 2 && ID_RE.test(rest[0]) && rest[1] === "deploy") {
         if (req.method === "POST") return startDeviceDeploy(req, res, rest[0]);
         req.resume?.();
@@ -335,6 +344,13 @@ export function createDeviceRoutes({
           if (jobId) {
             const job = deploy.getDeployById(rest[0], jobId);
             return job ? sendJson(res, 200, { job }) : sendJson(res, 404, { error: "deploy job not found", code: "NOT_FOUND" });
+          }
+          if (typeof deploy.getDeployStatus === "function") {
+            const status = deploy.getDeployStatus(rest[0]);
+            const body = { job: status.job };
+            if (status.busy) body.busy = true;
+            if (status.otherServer) body.otherServer = true;
+            return sendJson(res, 200, body);
           }
           return sendJson(res, 200, { job: deploy.getDeploy(rest[0]) });
         }

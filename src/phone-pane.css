@@ -504,6 +504,15 @@
   align-self: start;
 }
 
+.pp-guide-with-deploy {
+  gap: 8px;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+  align-self: stretch;
+}
+
 .pp-guide-card {
   background: var(--pp-p2);
   border: 1px solid var(--pp-line);
@@ -972,6 +981,11 @@
     overflow: visible;
   }
 
+  .pp-guide-with-deploy {
+    overflow: visible;
+    height: auto;
+  }
+
   .pp-deploy-form .pp-input,
   .pp-deploy-form .pp-btn,
   .pp-deploy-pick,
@@ -1071,6 +1085,11 @@
 
   .pp-panel {
     overflow: visible;
+  }
+
+  .pp-guide-with-deploy {
+    overflow: visible;
+    height: auto;
   }
 
   .pp-deploy-form .pp-input,

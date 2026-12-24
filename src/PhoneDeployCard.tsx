@@ -14,11 +14,11 @@ import {
   formatElapsedMs,
   formatShortCommit,
   isActiveDeployPhase,
-  isValidProjectSlug,
   nextDeployPollDelayMs,
-  parseBranchSuggestions,
+  parseBranchSuggestionsResponse,
   parseDeployJob,
   parseDeployJobResponse,
+  parseDeployStatusResponse,
   shouldAcceptDeployResponse,
   shouldPollDeploy,
   type BranchSuggestion,
@@ -26,7 +26,7 @@ import {
   type DeployJob,
   type DeployTopSummary,
 } from "./phoneDeployLogic";
-import { DEVICE_API_PREFIX, isValidDeviceId } from "./phonePaneLogic";
+import { DEVICE_API_PREFIX, isValidDeviceId, sanitizePlainText } from "./phonePaneLogic";
 
 const HTTP_TIMEOUT_MS = 10_000;
 
@@ -148,11 +148,15 @@ export function PhoneDeployCard(props: {
   onStatusSummaryChange?: (summary: DeployTopSummary | null) => void;
   scrollRequestTick?: number;
 }) {
-  const { deviceId, project, onStatusSummaryChange, scrollRequestTick = 0 } = props;
+  const { deviceId, onStatusSummaryChange, scrollRequestTick = 0 } = props;
 
   const [branchDraft, setBranchDraft] = useState<string>("");
+  const [appName, setAppName] = useState<string>("VibeSquad");
+  const [repoName, setRepoName] = useState<string>("VibeSquad");
   const [suggestions, setSuggestions] = useState<BranchSuggestion[]>([]);
   const [job, setJob] = useState<DeployJob | null>(null);
+  const [otherServerBusy, setOtherServerBusy] = useState<boolean>(false);
+  const [otherServerBusyNotice, setOtherServerBusyNotice] = useState<string | null>(null);
   const [busyConflictRef, setBusyConflictRef] = useState<string | null>(null);
   const [requestError, setRequestError] = useState<DeployErrorView | null>(null);
   const [cancelError, setCancelError] = useState<DeployErrorView | null>(null);
@@ -185,6 +189,15 @@ export function PhoneDeployCard(props: {
   const cancellingRef = useRef<boolean>(false);
   const pollAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
+  const initRetryTimerRef = useRef<number | null>(null);
+  const initRetryCountRef = useRef<number>(0);
+
+  const clearInitRetryTimer = useCallback(() => {
+    if (initRetryTimerRef.current !== null) {
+      window.clearTimeout(initRetryTimerRef.current);
+      initRetryTimerRef.current = null;
+    }
+  }, []);
 
   // Track page visibility so polling pauses when hidden and resumes on return.
   useEffect(() => {
@@ -196,6 +209,7 @@ export function PhoneDeployCard(props: {
     return () => {
       mountedRef.current = false;
       requestSeqRef.current++;
+      clearInitRetryTimer();
       pollAbortRef.current?.abort();
       actionAbortRef.current?.abort();
       if (copyTimerRef.current !== null) {
@@ -204,45 +218,101 @@ export function PhoneDeployCard(props: {
       }
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, []);
+  }, [clearInitRetryTimer]);
 
-  // Optionally load recent branch suggestions from the existing Try builds endpoint.
+  // Load branch suggestions from the exact same repo that deploy builds (M2).
   useEffect(() => {
-    if (!isValidProjectSlug(project)) {
-      setSuggestions([]);
-      return;
-    }
     const ctl = new AbortController();
-    const slug = project.trim().toLowerCase();
     void (async () => {
       try {
-        const resp = await fetchJson(`/__vibesquad/try-builds?${new URLSearchParams({ project: slug })}`, {
+        const resp = await fetchJson(`${DEVICE_API_PREFIX}/deploy/refs`, {
           method: "GET",
           signal: ctl.signal,
         });
         if (!mountedRef.current || ctl.signal.aborted || !resp.ok) return;
-        setSuggestions(parseBranchSuggestions(resp.body));
+        const parsed = parseBranchSuggestionsResponse(resp.body);
+        setAppName(parsed.app);
+        setRepoName(parsed.repo);
+        setSuggestions(parsed.options);
       } catch {
         // Silently degrade to plain text field when suggestions are unavailable.
       }
     })();
     return () => ctl.abort();
-  }, [project]);
+  }, []);
 
-  const fetchLatestForDevice = useCallback(async (targetDeviceId: string, seq: number) => {
+  const fetchLatestForDevice = useCallback(async (
+    targetDeviceId: string,
+    seq: number,
+    opts: { preserveErrorOnEmpty?: boolean } = {},
+  ) => {
+    clearInitRetryTimer();
     pollAbortRef.current?.abort();
     const ctl = new AbortController();
     pollAbortRef.current = ctl;
+
+    const scheduleRetry = () => {
+      if (
+        !mountedRef.current ||
+        deviceIdRef.current !== targetDeviceId ||
+        requestSeqRef.current !== seq
+      ) {
+        return;
+      }
+      initRetryCountRef.current += 1;
+      setPollConnectionLost(true);
+      const delay = nextDeployPollDelayMs(initRetryCountRef.current);
+      clearInitRetryTimer();
+      initRetryTimerRef.current = window.setTimeout(() => {
+        initRetryTimerRef.current = null;
+        if (
+          mountedRef.current &&
+          deviceIdRef.current === targetDeviceId &&
+          requestSeqRef.current === seq
+        ) {
+          void fetchLatestForDevice(targetDeviceId, seq, opts);
+        }
+      }, delay);
+    };
+
     try {
       const resp = await fetchJson(`${DEVICE_API_PREFIX}/${encodeURIComponent(targetDeviceId)}/deploy`, {
         method: "GET",
         signal: ctl.signal,
       });
       if (!mountedRef.current || ctl.signal.aborted) return;
-      if (!resp.ok) return;
-      const parsed = parseDeployJobResponse(resp.body);
-      if (!parsed) return;
       if (
+        !shouldAcceptDeployResponse({
+          responseDeviceId: targetDeviceId,
+          currentDeviceId: deviceIdRef.current,
+          requestSeq: seq,
+          currentSeq: requestSeqRef.current,
+        })
+      ) {
+        return;
+      }
+      if (!resp.ok) {
+        const code = typeof resp.body?.code === "string" ? resp.body.code : null;
+        const error = typeof resp.body?.error === "string" ? resp.body.error : null;
+        if (resp.status === 401 || resp.status === 403) {
+          // L2: Surface auth failures immediately and do not retry.
+          setPollConnectionLost(false);
+          setOtherServerBusy(false);
+          setOtherServerBusyNotice(null);
+          setRequestError(describeDeployFailure({ code, error, status: resp.status }));
+          return;
+        }
+        // L2: Retry transient/server failures on initial GET /deploy.
+        scheduleRetry();
+        return;
+      }
+      const parsed = parseDeployStatusResponse(resp.body);
+      if (!parsed) {
+        scheduleRetry();
+        return;
+      }
+      if (
+        parsed.job &&
         !shouldAcceptDeployResponse({
           responseDeviceId: targetDeviceId,
           currentDeviceId: deviceIdRef.current,
@@ -253,23 +323,39 @@ export function PhoneDeployCard(props: {
       ) {
         return;
       }
-      setJob(parsed.job);
-      if (parsed.job) {
+      initRetryCountRef.current = 0;
+      setPollConnectionLost(false);
+      if (parsed.otherServer && parsed.busy) {
+        setOtherServerBusy(true);
+        setJob(parsed.job && parsed.job.deviceId === targetDeviceId ? parsed.job : null);
         setRequestError(null);
         setCancelError(null);
-        setPollConnectionLost(false);
+        setNowMs(Date.now());
+        return;
+      }
+      setOtherServerBusy(false);
+      setOtherServerBusyNotice(null);
+      setJob(parsed.job);
+      if (parsed.job) {
+        if (!opts.preserveErrorOnEmpty || parsed.busy || isActiveDeployPhase(parsed.job.phase)) {
+          setRequestError(null);
+        }
+        setCancelError(null);
         setNowMs(Date.now());
       }
     } catch {
-      // Ignore transient initial load failures.
+      if (!mountedRef.current || ctl.signal.aborted) return;
+      scheduleRetry();
     } finally {
       if (pollAbortRef.current === ctl) pollAbortRef.current = null;
     }
-  }, []);
+  }, [clearInitRetryTimer]);
 
   // On mount and device change: drop stale state, stop old polls, and pick up any running/latest job.
   useEffect(() => {
     const seq = ++requestSeqRef.current;
+    clearInitRetryTimer();
+    initRetryCountRef.current = 0;
     pollAbortRef.current?.abort();
     actionAbortRef.current?.abort();
     submittingRef.current = false;
@@ -280,6 +366,8 @@ export function PhoneDeployCard(props: {
     setSubmitting(false);
     setCancelling(false);
     setJob(null);
+    setOtherServerBusy(false);
+    setOtherServerBusyNotice(null);
     setBusyConflictRef(null);
     setRequestError(null);
     setCancelError(null);
@@ -290,20 +378,24 @@ export function PhoneDeployCard(props: {
     if (isValidDeviceId(deviceId)) {
       void fetchLatestForDevice(deviceId, seq);
     }
-  }, [deviceId, fetchLatestForDevice]);
+  }, [deviceId, fetchLatestForDevice, clearInitRetryTimer]);
 
-  const pollingActive = shouldPollDeploy({
-    job,
-    selectedDeviceId: deviceId,
-    isVisible,
-    isMounted: mountedRef.current,
-  });
+  const pollingActive =
+    shouldPollDeploy({
+      job,
+      selectedDeviceId: deviceId,
+      isVisible,
+      isMounted: mountedRef.current,
+    }) ||
+    Boolean(otherServerBusy && isVisible && mountedRef.current && isValidDeviceId(deviceId));
 
-  // Poll GET /deploy/<jobId> only while a job is active and the pane is visible.
+  // Poll GET /deploy/<jobId> (or GET /deploy when a peer holds the lock without a readable job record)
+  // only while a job is active or another server holds the phone lock, and the pane is visible.
   useEffect(() => {
-    if (!pollingActive || !job) return;
+    if (!pollingActive) return;
     const targetDeviceId = deviceId;
-    const targetJobId = job.jobId;
+    const targetJobId = job?.jobId ?? null;
+    const pollByStatusOnly = !targetJobId;
     const seq = requestSeqRef.current;
     let timerId: number | null = null;
     let cancelled = false;
@@ -347,6 +439,8 @@ export function PhoneDeployCard(props: {
 
         if (recOutcome.action === "stop_error") {
           setJob(null);
+          setOtherServerBusy(false);
+          setOtherServerBusyNotice(null);
           setBusyConflictRef(null);
           setCancelError(null);
           setPollConnectionLost(false);
@@ -354,26 +448,64 @@ export function PhoneDeployCard(props: {
           return "done";
         }
 
-        const parsed = parseDeployJobResponse(latestResp.body);
-        const latestJob = parsed?.job ?? null;
-        if (
-          latestJob &&
-          latestJob.deviceId === targetDeviceId &&
-          (latestJob.jobId !== targetJobId || !isActiveDeployPhase(latestJob.phase))
-        ) {
+        const status = parseDeployStatusResponse(latestResp.body);
+        const latestJob = status?.job && status.job.deviceId === targetDeviceId ? status.job : null;
+
+        // H1: While another server still holds the lock, stay busy and never show an older job.
+        if (status?.otherServer && status.busy) {
+          setOtherServerBusy(true);
           setJob(latestJob);
           setRequestError(null);
           setCancelError(null);
           setPollConnectionLost(false);
-          if (!isActiveDeployPhase(latestJob.phase)) {
-            setBusyConflictRef(null);
-          }
+          setNowMs(Date.now());
+          return "retry_backoff";
+        }
+
+        // L4: If GET returns the same job still active (or still holding the lock), resume polling.
+        if (
+          latestJob &&
+          targetJobId &&
+          latestJob.jobId === targetJobId &&
+          (isActiveDeployPhase(latestJob.phase) || latestJob.busy)
+        ) {
+          setJob(latestJob);
+          setOtherServerBusy(Boolean(latestJob.otherServer && latestJob.busy));
+          setRequestError(null);
+          setCancelError(null);
+          setPollConnectionLost(true);
+          setNowMs(Date.now());
+          return "retry_backoff";
+        }
+
+        // Same job reached a terminal phase with lock released.
+        if (latestJob && targetJobId && latestJob.jobId === targetJobId && !isActiveDeployPhase(latestJob.phase)) {
+          setJob(latestJob);
+          setOtherServerBusy(false);
+          setOtherServerBusyNotice(null);
+          setBusyConflictRef(null);
+          setRequestError(null);
+          setCancelError(null);
+          setPollConnectionLost(false);
           setNowMs(Date.now());
           return "done";
         }
 
-        // Confirmed no active job after 404: stop polling, re-enable Build & open, and say plainly.
+        // A different ACTIVE job replaced the tracked job.
+        if (latestJob && latestJob.jobId !== targetJobId && (isActiveDeployPhase(latestJob.phase) || status?.busy)) {
+          setJob(latestJob);
+          setOtherServerBusy(Boolean(status?.otherServer && status?.busy));
+          setRequestError(null);
+          setCancelError(null);
+          setPollConnectionLost(false);
+          setNowMs(Date.now());
+          return "done";
+        }
+
+        // H1: NEVER adopt a different/older finished job after 404. Clear and say NOT_FOUND plainly.
         setJob(null);
+        setOtherServerBusy(false);
+        setOtherServerBusyNotice(null);
         setBusyConflictRef(null);
         setCancelError(null);
         setPollConnectionLost(false);
@@ -417,10 +549,10 @@ export function PhoneDeployCard(props: {
       pollAbortRef.current = ctl;
       let outcomeAction: "accept" | "reconcile_not_found" | "stop_error" | "retry_backoff" = "accept";
       try {
-        const resp = await fetchJson(
-          `${DEVICE_API_PREFIX}/${encodeURIComponent(targetDeviceId)}/deploy/${encodeURIComponent(targetJobId)}`,
-          { method: "GET", signal: ctl.signal },
-        );
+        const url = pollByStatusOnly
+          ? `${DEVICE_API_PREFIX}/${encodeURIComponent(targetDeviceId)}/deploy`
+          : `${DEVICE_API_PREFIX}/${encodeURIComponent(targetDeviceId)}/deploy/${encodeURIComponent(targetJobId)}`;
+        const resp = await fetchJson(url, { method: "GET", signal: ctl.signal });
         if (cancelled || !mountedRef.current || ctl.signal.aborted) return;
         if (
           !shouldAcceptDeployResponse({
@@ -446,26 +578,55 @@ export function PhoneDeployCard(props: {
         if (outcome.action === "accept") {
           consecutiveFailures = 0;
           setPollConnectionLost(false);
-          const parsed = parseDeployJobResponse(resp.body);
-          if (
-            parsed?.job &&
-            shouldAcceptDeployResponse({
-              responseDeviceId: targetDeviceId,
-              currentDeviceId: deviceIdRef.current,
-              requestSeq: seq,
-              currentSeq: requestSeqRef.current,
-              job: parsed.job,
-            })
-          ) {
-            setJob(parsed.job);
-            setRequestError(null);
-            setNowMs(Date.now());
-            if (!isActiveDeployPhase(parsed.job.phase) || parsed.job.jobId !== targetJobId) {
-              setCancelError(null);
-            }
-            if (!isActiveDeployPhase(parsed.job.phase)) {
+          if (pollByStatusOnly) {
+            const status = parseDeployStatusResponse(resp.body);
+            if (!status) {
+              consecutiveFailures++;
+              setPollConnectionLost(true);
+              outcomeAction = "retry_backoff";
+            } else if (status.otherServer && status.busy) {
+              setOtherServerBusy(true);
+              if (status.job && status.job.deviceId === targetDeviceId) {
+                setJob(status.job);
+              }
+              setRequestError(null);
+              setNowMs(Date.now());
+            } else {
+              setOtherServerBusy(false);
+              setOtherServerBusyNotice(null);
               setBusyConflictRef(null);
-              return; // Terminal phase reached: stop polling.
+              if (status.job && status.job.deviceId === targetDeviceId && isActiveDeployPhase(status.job.phase)) {
+                setJob(status.job);
+                setRequestError(null);
+                setNowMs(Date.now());
+              }
+              return; // Peer lock released and no job adopted here.
+            }
+          } else {
+            const parsed = parseDeployJobResponse(resp.body);
+            if (
+              parsed?.job &&
+              shouldAcceptDeployResponse({
+                responseDeviceId: targetDeviceId,
+                currentDeviceId: deviceIdRef.current,
+                requestSeq: seq,
+                currentSeq: requestSeqRef.current,
+                job: parsed.job,
+              })
+            ) {
+              const peerStillBusy = Boolean(parsed.job.otherServer && parsed.job.busy);
+              setOtherServerBusy(peerStillBusy);
+              if (!peerStillBusy) setOtherServerBusyNotice(null);
+              setJob(parsed.job);
+              setRequestError(null);
+              setNowMs(Date.now());
+              if (!peerStillBusy && (!isActiveDeployPhase(parsed.job.phase) || parsed.job.jobId !== targetJobId)) {
+                setCancelError(null);
+              }
+              if (!peerStillBusy && !isActiveDeployPhase(parsed.job.phase)) {
+                setBusyConflictRef(null);
+                return; // Terminal phase reached and lock released: stop polling.
+              }
             }
           }
         } else if (outcome.action === "reconcile_not_found") {
@@ -474,6 +635,8 @@ export function PhoneDeployCard(props: {
           outcomeAction = "retry_backoff";
         } else if (outcome.action === "stop_error") {
           setJob(null);
+          setOtherServerBusy(false);
+          setOtherServerBusyNotice(null);
           setBusyConflictRef(null);
           setCancelError(null);
           setPollConnectionLost(false);
@@ -514,7 +677,7 @@ export function PhoneDeployCard(props: {
       if (timerId !== null) window.clearTimeout(timerId);
       pollAbortRef.current?.abort();
     };
-  }, [pollingActive, job?.jobId, job?.phase, deviceId, pollRestartTick]);
+  }, [pollingActive, job?.jobId, job?.phase, otherServerBusy, deviceId, pollRestartTick]);
 
   // Live elapsed timer only while active and visible.
   useEffect(() => {
@@ -636,7 +799,7 @@ export function PhoneDeployCard(props: {
   const handleStart = async (ev: FormEvent) => {
     ev.preventDefault();
     const ref = branchDraft.trim();
-    if (!ref || !isValidDeviceId(deviceId) || submittingRef.current || jobIsActive) return;
+    if (!ref || !isValidDeviceId(deviceId) || submittingRef.current || jobIsActive || otherServerBusy) return;
 
     submittingRef.current = true;
     userScrolledSinceStartRef.current = false;
@@ -650,6 +813,7 @@ export function PhoneDeployCard(props: {
 
     const targetDeviceId = deviceId;
     const seq = ++requestSeqRef.current;
+    clearInitRetryTimer();
     pollAbortRef.current?.abort();
     actionAbortRef.current?.abort();
     const ctl = new AbortController();
@@ -685,18 +849,50 @@ export function PhoneDeployCard(props: {
             job: parsed.job,
           })
         ) {
+          setOtherServerBusy(false);
+          setOtherServerBusyNotice(null);
           setJob(parsed.job);
           setBusyConflictRef(null);
           setRequestError(null);
           setNowMs(Date.now());
+          return;
         }
+        // L1: A 202 with an unreadable or mismatched job must show an error and re-check GET /deploy.
+        setOtherServerBusy(false);
+        setOtherServerBusyNotice(null);
+        setRequestError(
+          describeDeployFailure({
+            code: "BAD_RESPONSE",
+            error: "Server returned 202 with an unreadable deploy job reply.",
+          }),
+        );
+        void fetchLatestForDevice(targetDeviceId, seq, { preserveErrorOnEmpty: true });
         return;
       }
 
       const code = typeof resp.body?.code === "string" ? resp.body.code : undefined;
       if (resp.status === 409 && code === "DEPLOY_BUSY") {
         const busyJob = parseDeployJob(resp.body?.job);
+        const isPeer = resp.body?.otherServer === true || busyJob?.otherServer === true;
+        if (isPeer) {
+          // H1: Never drop into an older finished job when another server owns the phone lock.
+          setOtherServerBusy(true);
+          setOtherServerBusyNotice(sanitizePlainText(resp.body?.error, 200) || null);
+          if (busyJob && busyJob.deviceId === targetDeviceId) {
+            setJob(busyJob);
+            setBusyConflictRef(busyJob.ref !== ref ? ref : null);
+          } else {
+            setJob(null);
+            setBusyConflictRef(ref);
+          }
+          setRequestError(null);
+          setCancelError(null);
+          setNowMs(Date.now());
+          return;
+        }
         if (busyJob && busyJob.deviceId === targetDeviceId) {
+          setOtherServerBusy(false);
+          setOtherServerBusyNotice(null);
           setJob(busyJob);
           setBusyConflictRef(busyJob.ref !== ref ? ref : null);
           setRequestError(null);
@@ -708,6 +904,8 @@ export function PhoneDeployCard(props: {
       }
 
       setJob(null);
+      setOtherServerBusy(false);
+      setOtherServerBusyNotice(null);
       setBusyConflictRef(null);
       setRequestError(
         describeDeployFailure({
@@ -728,6 +926,8 @@ export function PhoneDeployCard(props: {
         })
       ) {
         setJob(null);
+        setOtherServerBusy(false);
+        setOtherServerBusyNotice(null);
         setBusyConflictRef(null);
         setRequestError(describeDeployFailure({ code: "HOST_ERROR", error: "Could not reach the VibeSquad server." }));
       }
@@ -739,13 +939,23 @@ export function PhoneDeployCard(props: {
   };
 
   const handleCancel = async () => {
-    if (!isValidDeviceId(deviceId) || !job || !isActiveDeployPhase(job.phase) || cancellingRef.current) return;
+    if (
+      !isValidDeviceId(deviceId) ||
+      !job ||
+      otherServerBusy ||
+      !isActiveDeployPhase(job.phase) ||
+      cancellingRef.current
+    ) {
+      return;
+    }
     cancellingRef.current = true;
     setCancelling(true);
     setCancelError(null);
     const targetDeviceId = deviceId;
+    const requestedJobId = job.jobId;
     // Invalidate any in-flight poll started before Cancel so a late response cannot flash back to building.
     const seq = ++requestSeqRef.current;
+    clearInitRetryTimer();
     pollAbortRef.current?.abort();
     actionAbortRef.current?.abort();
     const ctl = new AbortController();
@@ -769,26 +979,71 @@ export function PhoneDeployCard(props: {
       }
 
       const code = typeof resp.body?.code === "string" ? resp.body.code : undefined;
-      if (resp.ok || (resp.status === 409 && code === "NO_ACTIVE_DEPLOY")) {
+      const errText = typeof resp.body?.error === "string" ? resp.body.error : null;
+      const returnedJob = parseDeployJob(resp.body?.job);
+      if (resp.ok) {
         setBusyConflictRef(null);
         setCancelError(null);
         setPollConnectionLost(false);
-        const returnedJob = parseDeployJob(resp.body?.job);
-        if (returnedJob && returnedJob.deviceId === targetDeviceId) {
+        setOtherServerBusy(false);
+        setOtherServerBusyNotice(null);
+        if (returnedJob && returnedJob.deviceId === targetDeviceId && returnedJob.jobId === requestedJobId) {
           setJob(returnedJob);
           setRequestError(null);
           setNowMs(Date.now());
         } else {
-          void fetchLatestForDevice(targetDeviceId, seq);
+          void fetchLatestForDevice(targetDeviceId, seq, { preserveErrorOnEmpty: true });
         }
+        return;
+      }
+
+      // H1: Never report a 409 NO_ACTIVE_DEPLOY (or DEPLOY_BUSY) cancel as success.
+      const isPeer = resp.body?.otherServer === true || returnedJob?.otherServer === true;
+      if (isPeer) {
+        setOtherServerBusy(true);
+        setOtherServerBusyNotice(sanitizePlainText(errText, 200) || null);
+        if (returnedJob && returnedJob.deviceId === targetDeviceId) {
+          setJob(returnedJob);
+        }
+        setCancelError(
+          describeCancelFailure({
+            code: "DEPLOY_BUSY",
+            error: errText,
+            status: resp.status,
+            otherServer: true,
+          }),
+        );
+        setPollRestartTick((t) => t + 1);
+        return;
+      }
+
+      if (
+        resp.status === 409 &&
+        code === "NO_ACTIVE_DEPLOY" &&
+        returnedJob &&
+        returnedJob.deviceId === targetDeviceId &&
+        returnedJob.jobId === requestedJobId &&
+        !isActiveDeployPhase(returnedJob.phase) &&
+        !returnedJob.busy
+      ) {
+        // Truthfully, this exact job already reached a terminal state before cancel arrived.
+        setBusyConflictRef(null);
+        setCancelError(null);
+        setPollConnectionLost(false);
+        setOtherServerBusy(false);
+        setOtherServerBusyNotice(null);
+        setJob(returnedJob);
+        setRequestError(null);
+        setNowMs(Date.now());
         return;
       }
 
       setCancelError(
         describeCancelFailure({
           code,
-          error: typeof resp.body?.error === "string" ? resp.body.error : null,
+          error: errText,
           status: resp.status,
+          otherServer: isPeer,
         }),
       );
       setPollRestartTick((t) => t + 1);
@@ -815,21 +1070,26 @@ export function PhoneDeployCard(props: {
 
   const failureView: DeployErrorView | null = useMemo(() => {
     if (requestError) return requestError;
-    if (job && (job.phase === "failed" || job.phase === "cancelled")) {
+    if (!otherServerBusy && job && (job.phase === "failed" || job.phase === "cancelled")) {
       return describeDeployFailure({ code: job.code, error: job.error });
     }
     return null;
-  }, [requestError, job]);
+  }, [requestError, otherServerBusy, job]);
 
   const announcement = useMemo(
-    () => buildDeployStatusAnnouncement(job, requestError ?? (jobIsActive ? cancelError : null)),
-    [job, jobIsActive, requestError, cancelError],
+    () =>
+      otherServerBusy
+        ? job?.ref
+          ? `Another VibeSquad server is using this phone for ${job.ref}. Cancel it from that server if needed.`
+          : "Another VibeSquad server is using this phone right now."
+        : buildDeployStatusAnnouncement(job, requestError ?? (jobIsActive ? cancelError : null)),
+    [otherServerBusy, job, jobIsActive, requestError, cancelError],
   );
 
   const isBusyOtherBranch = Boolean(busyConflictRef && job && jobIsActive && job.ref !== busyConflictRef);
   const topSummary = useMemo(
-    () => buildDeployTopSummary({ job, requestError, isBusyOtherBranch }),
-    [job, requestError, isBusyOtherBranch],
+    () => buildDeployTopSummary({ job, requestError, isBusyOtherBranch, isOtherServerBusy: otherServerBusy }),
+    [job, requestError, isBusyOtherBranch, otherServerBusy],
   );
 
   useEffect(() => {
@@ -846,10 +1106,12 @@ export function PhoneDeployCard(props: {
   const steps = job && jobIsActive ? buildDeploySteps(job.phase, job.reusedApk) : null;
   const deployState = requestError
     ? "error"
-    : job
-      ? job.phase
-      : "idle";
-  const formDisabled = !isValidDeviceId(deviceId) || submitting || jobIsActive;
+    : otherServerBusy
+      ? "busy-other-server"
+      : job
+        ? job.phase
+        : "idle";
+  const formDisabled = !isValidDeviceId(deviceId) || submitting || jobIsActive || otherServerBusy;
 
   return (
     <section
@@ -858,11 +1120,12 @@ export function PhoneDeployCard(props: {
       data-testid="phone-deploy-card"
       data-deploy-state={deployState}
       data-deploy-busy-other={isBusyOtherBranch ? "1" : undefined}
+      data-deploy-other-server={otherServerBusy ? "1" : undefined}
       aria-label="Try a branch"
     >
       <header className="pp-card-head">
         <span>Try a branch</span>
-        {jobIsActive && elapsed && (
+        {(jobIsActive || otherServerBusy) && elapsed && (
           <span className="pp-meta" data-testid="phone-deploy-elapsed">
             {elapsed}
           </span>
@@ -871,7 +1134,7 @@ export function PhoneDeployCard(props: {
 
       <div className="pp-card-body">
         <p className="pp-deploy-desc" data-testid="phone-deploy-desc">
-          Builds this branch, replaces the VibeSquad app on this phone, and opens it. This can take several minutes.
+          Builds this branch from the <strong>{repoName}</strong> repo, replaces the {appName} Android app on this phone, and opens it. This can take several minutes.
         </p>
 
         <form className="pp-deploy-form" onSubmit={(e) => void handleStart(e)}>
@@ -929,38 +1192,76 @@ export function PhoneDeployCard(props: {
           </div>
         )}
 
-        {job && jobIsActive && (
+        {(otherServerBusy || (job && jobIsActive)) && (
           <div
             ref={progressRef}
-            className={`pp-deploy-box${isBusyOtherBranch ? " pp-deploy-box-warn" : ""}`}
+            className={`pp-deploy-box${isBusyOtherBranch || otherServerBusy ? " pp-deploy-box-warn" : ""}`}
             data-testid="phone-deploy-progress"
           >
-            {isBusyOtherBranch && (
+            {otherServerBusy ? (
+              <p className="pp-deploy-busy-msg" data-testid="phone-deploy-busy-notice">
+                {job?.code === "CANCELLED_INSTALL_IN_FLIGHT" ? (
+                  "Another VibeSquad server is finishing an install on this phone. Wait for it to finish before starting a build here."
+                ) : job?.ref ? (
+                  <>
+                    Another VibeSquad server is using this phone for <strong className="pp-deploy-branch-strong">{job.ref}</strong>. Wait for it to finish, or cancel it from that server.
+                  </>
+                ) : (
+                  otherServerBusyNotice || "Another VibeSquad server is using this phone right now. Wait for it to finish before starting a build here."
+                )}
+              </p>
+            ) : isBusyOtherBranch && job ? (
               <p className="pp-deploy-busy-msg" data-testid="phone-deploy-busy-notice">
                 Another branch (<strong className="pp-deploy-branch-strong">{job.ref}</strong>) is already building. Yours hasn't started.
               </p>
-            )}
+            ) : null}
             <div className="pp-deploy-row">
               <strong className="pp-deploy-status" data-testid="phone-deploy-status">
-                {describeDeployPhase(job.phase, {
-                  reusedApk: job.reusedApk,
-                  code: job.code,
-                  otherBranch: isBusyOtherBranch,
-                })}
+                {otherServerBusy
+                  ? job?.code === "CANCELLED_INSTALL_IN_FLIGHT"
+                    ? "Another server is finishing an install…"
+                    : job
+                      ? describeDeployPhase(job.phase, {
+                          reusedApk: job.reusedApk,
+                          code: job.code,
+                          otherBranch: true,
+                        })
+                      : "Another server is using this phone…"
+                  : job
+                    ? describeDeployPhase(job.phase, {
+                        reusedApk: job.reusedApk,
+                        code: job.code,
+                        otherBranch: isBusyOtherBranch,
+                      })
+                    : ""}
               </strong>
-              <button
-                type="button"
-                className="pp-btn pp-btn-danger pp-btn-sm pp-deploy-action-btn"
-                data-testid="phone-deploy-cancel-btn"
-                disabled={cancelling}
-                onClick={() => void handleCancel()}
-              >
-                {cancelling ? "Cancelling…" : isBusyOtherBranch ? "Cancel that build" : "Cancel"}
-              </button>
+              {otherServerBusy ? (
+                <button
+                  type="button"
+                  className="pp-btn pp-btn-sm pp-deploy-action-btn"
+                  data-testid="phone-deploy-cancel-btn"
+                  disabled
+                  aria-disabled="true"
+                >
+                  Cancel on other server
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="pp-btn pp-btn-danger pp-btn-sm pp-deploy-action-btn"
+                  data-testid="phone-deploy-cancel-btn"
+                  disabled={cancelling}
+                  onClick={() => void handleCancel()}
+                >
+                  {cancelling ? "Cancelling…" : isBusyOtherBranch ? "Cancel that build" : "Cancel"}
+                </button>
+              )}
             </div>
-            <div className="pp-deploy-branch-meta" data-testid="phone-deploy-job-branch">
-              {job.ref}
-            </div>
+            {job?.ref && (
+              <div className="pp-deploy-branch-meta" data-testid="phone-deploy-job-branch">
+                {job.ref}
+              </div>
+            )}
             {pollConnectionLost && (
               <p className="pp-deploy-conn-lost" role="status" data-testid="phone-deploy-conn-lost">
                 Connection lost — retrying…
@@ -999,7 +1300,13 @@ export function PhoneDeployCard(props: {
           </div>
         )}
 
-        {job && job.phase === "done" && !requestError && (
+        {pollConnectionLost && !otherServerBusy && !(job && jobIsActive) && !requestError && (
+          <p className="pp-deploy-conn-lost" role="status" data-testid="phone-deploy-conn-lost">
+            Connection lost — retrying…
+          </p>
+        )}
+
+        {job && job.phase === "done" && !requestError && !otherServerBusy && (
           <div ref={doneRef} className="pp-deploy-box pp-deploy-box-ok" data-testid="phone-deploy-done">
             <div className="pp-deploy-row">
               <strong className="pp-deploy-status" data-testid="phone-deploy-status">

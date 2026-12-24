@@ -1,7 +1,9 @@
 // Browser tests for Phone play station "Try a branch" deploy UI (@and P5b, idea-2868).
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
@@ -28,7 +30,7 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
 };
 
-function startDeployPhoneServer({ devices, fakeStepDelayMs = 60, builder = null } = {}) {
+function startDeployPhoneServer({ devices, fakeStepDelayMs = 60, builder = null, repoRoot = undefined } = {}) {
   const prevHome = process.env.VIBESQUAD_HOME;
   const prevFake = process.env.VS_DEVICE_FAKE;
   const tmpBase = process.env.VS_TEST_TMPDIR || process.env.TMPDIR || path.join(os.homedir(), ".cache", "vs-test-tmp", "unit-and-phone-p5b");
@@ -56,6 +58,7 @@ function startDeployPhoneServer({ devices, fakeStepDelayMs = 60, builder = null 
       home: tmpHome,
       scratchRoot: tmpScratch,
       fakeStepDelayMs,
+      ...(repoRoot ? { repoRoot } : {}),
       ...(builder ? { builder } : {}),
     },
   });
@@ -84,6 +87,8 @@ function startDeployPhoneServer({ devices, fakeStepDelayMs = 60, builder = null 
       const baseUrl = `http://127.0.0.1:${addr.port}`;
       resolve({
         baseUrl,
+        tmpHome,
+        tmpScratch,
         cookieValue,
         fakeHost: host,
         deviceRoutes,
@@ -105,6 +110,18 @@ function startDeployPhoneServer({ devices, fakeStepDelayMs = 60, builder = null 
 
 const SHELL_ROUTES = [
   ["**/__vibesquad/device/**", (r) => r.continue()],
+  ["**/__vibesquad/device/deploy/refs", (r) =>
+    r.fulfill({
+      json: {
+        ok: true,
+        app: "VibeSquad",
+        repo: "VibeSquad",
+        options: [
+          { ref: "master", title: "Latest finished work", updatedAt: "2026-12-24T20:00:00Z", landed: true },
+          { ref: "unit-and-phone-p5b", title: "Try a branch on the phone", updatedAt: "2026-12-24T20:30:00Z" },
+        ],
+      },
+    })],
   [
     /\/__vibesquad\/try-builds(?:\?|$)/,
     (r) =>
@@ -344,7 +361,7 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
 
         // Plain description line explains what will happen
         const descText = await pane.getByTestId("phone-deploy-desc").innerText();
-        assert.ok(descText.includes("replaces the VibeSquad app") && descText.includes("several minutes"), `Unexpected description: ${descText}`);
+        assert.ok(descText.includes("VibeSquad Android app") && descText.includes("repo") && descText.includes("several minutes"), `Unexpected description: ${descText}`);
 
         // Branch suggestions really show up (proves project prop is passed to PhoneDeployCard)
         await pane.getByTestId("phone-deploy-suggestions").waitFor();
@@ -673,6 +690,11 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
         await assertFrameUnchanged(pane, frame1440, "done 1440");
         await page.setViewportSize({ width: 601, height: 844 });
         await page.waitForTimeout(80);
+        // If auto-scroll on outcome fired right as the narrow single-column view appeared, reset scroll before comparing frame geometry.
+        await page.evaluate(() => {
+          const body = document.querySelector('[data-testid="phone-pane"] .pp-body');
+          if (body) body.scrollTop = 0;
+        });
         await assertFrameUnchanged(pane, frame601, "done 601");
         await page.setViewportSize({ width: 1440, height: 900 });
         await page.waitForTimeout(80);
@@ -1217,9 +1239,10 @@ test("Try a branch polling edge cases: 404 reconcile, 401/403 stop, network loss
         await page.unroute("**/__vibesquad/device/*/deploy/cancel", cancelFailHandler);
         await page.unroute("**/__vibesquad/device/*/deploy/dep_canfail1", getCancelFail);
 
-        // 2d. Poll 404 + reconcile 503 fails -> retries with backoff (does NOT treat build as gone), then adopts a different latest job
+        // 2d. Poll 404 + reconcile 503 fails -> retries with backoff (does NOT treat build as gone),
+        // then refuses to adopt a DIFFERENT finished job as the result of the 404'd job (H1).
         let reconcileAttempts = 0;
-        const adoptedJob = makeJob("dep_adopted9", "done", { ref: "adopted-branch" });
+        const staleFinishedJob = makeJob("dep_adopted9", "done", { ref: "old-finished-branch" });
         const postReconcile = (route) => {
           if (route.request().method() === "POST") {
             return route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ job: makeJob("dep_old404x") }) });
@@ -1229,7 +1252,7 @@ test("Try a branch polling edge cases: 404 reconcile, 401/403 stop, network loss
             if (reconcileAttempts === 1) {
               return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "temporary outage" }) });
             }
-            return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ job: adoptedJob }) });
+            return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ job: staleFinishedJob }) });
           }
           return route.continue();
         };
@@ -1240,9 +1263,13 @@ test("Try a branch polling edge cases: 404 reconcile, 401/403 stop, network loss
         await startBtn.click();
         await pane.getByTestId("phone-deploy-conn-lost").waitFor({ timeout: 5_000 });
         assert.equal(await pane.getByTestId("phone-deploy-error").count(), 0, "Reconcile 503 must retry, not treat build as gone");
-        await pane.getByTestId("phone-deploy-done").waitFor({ timeout: 6_000 });
-        assert.equal(await pane.getByTestId("phone-deploy-result-branch").innerText(), "adopted-branch");
-        assert.ok(reconcileAttempts >= 2, `Expected reconcile retry then adopt, saw ${reconcileAttempts}`);
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-error-title"]')?.textContent === "Build is no longer known",
+          null,
+          { timeout: 6_000 },
+        );
+        assert.equal(await pane.getByTestId("phone-deploy-done").count(), 0, "H1: must never show a different older finished job after 404");
+        assert.ok(reconcileAttempts >= 2, `Expected reconcile retry then stop, saw ${reconcileAttempts}`);
         await page.unroute("**/__vibesquad/device/*/deploy", postReconcile);
         await page.unroute("**/__vibesquad/device/*/deploy/dep_old404x", getOld404);
 
@@ -1419,5 +1446,514 @@ test("Try a branch polling edge cases: 404 reconcile, 401/403 stop, network loss
     );
   } finally {
     await srv.close();
+  }
+});
+
+test("H1/M1/M2/L1/L2/L4 repair regressions: two-server busy state + screenshots, disconnect keeps card mounted, refs endpoint, unreadable 202, first GET errors, 404 active resume", { skip, timeout: 150_000 }, async (t) => {
+  const shotDir = process.env.PHONE_DEPLOY_SHOTS_DIR || null;
+  const deployModUrl = pathToFileURL(path.join(REPO_ROOT, "server", "device-deploy.mjs")).href;
+  const devId = "dev_fakeemulator01";
+  const tmpBase = process.env.VS_TEST_TMPDIR || path.join(os.homedir(), ".cache", "vs-test-tmp", "unit-and-phone-p5b");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  const tmpRepo = fs.mkdtempSync(path.join(tmpBase, "vs-p5b-repo-"));
+  const g = (...a) => execFileSync("git", a, { cwd: tmpRepo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  g("init", "-b", "main");
+  g("config", "user.email", "test@example.com");
+  g("config", "user.name", "Test");
+  fs.writeFileSync(path.join(tmpRepo, "README.md"), "p5b\n");
+  g("add", ".");
+  g("commit", "-m", "initial");
+  g("branch", "old-finished-ref");
+  g("branch", "peer-live-ref");
+  const srv = await startDeployPhoneServer({ fakeStepDelayMs: 60, repoRoot: tmpRepo });
+  const peerDir = fs.mkdtempSync(path.join(srv.tmpHome, "peer-h1-"));
+  const readyFile = path.join(peerDir, "ready.json");
+  const releaseFile = path.join(peerDir, "release");
+  const scriptPath = path.join(peerDir, "peer.mjs");
+  let peer = null;
+
+  try {
+    // Seed an older finished "done" job on this server before the peer takes the lock.
+    await srv.deviceRoutes.deploy.startDeploy({ host: srv.fakeHost, deviceId: devId, ref: "old-finished-ref" });
+    const oldDone = await srv.deviceRoutes.deploy.waitForDeploy(devId);
+    assert.equal(oldDone.phase, "done");
+    assert.equal(oldDone.ref, "old-finished-ref");
+
+    // Spawn a real second Node process holding the cross-server device lock during install.
+    fs.writeFileSync(scriptPath, `
+      import { existsSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      import { createDeviceDeployManager } from ${JSON.stringify(deployModUrl)};
+      const mgr = createDeviceDeployManager({
+        repoRoot: ${JSON.stringify(tmpRepo)},
+        home: ${JSON.stringify(srv.tmpHome)},
+        scratchRoot: ${JSON.stringify(srv.tmpScratch)},
+        builder: async ({ outDir, target, sha }) => {
+          const p = join(outDir, \`VibeSquad-preview-\${target}.apk\`);
+          writeFileSync(p, \`APK:\${sha}\`);
+          return p;
+        },
+      });
+      let entered;
+      const enteredP = new Promise((r) => { entered = r; });
+      const host = {
+        kind: "fake",
+        targetKey: "fake-peer-browser",
+        async listDevices() { return [{ id: ${JSON.stringify(devId)}, serial: ${JSON.stringify(devId)}, state: "device", kind: "emulator" }]; },
+        async install() {
+          entered();
+          while (!existsSync(${JSON.stringify(releaseFile)})) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          return { ok: true, stageCleanup: "ok" };
+        },
+        async shell() { return { code: 0, stdout: "", stderr: "" }; },
+      };
+      const job = await mgr.startDeploy({ host, deviceId: ${JSON.stringify(devId)}, ref: "peer-live-ref" });
+      await enteredP;
+      writeFileSync(${JSON.stringify(readyFile)}, JSON.stringify({ pid: process.pid, jobId: job.jobId }));
+      await mgr.waitForDeploy(${JSON.stringify(devId)});
+    `);
+    peer = spawn(process.execPath, [scriptPath], { stdio: "ignore" });
+    const deadline = Date.now() + 10_000;
+    while (!fs.existsSync(readyFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.ok(fs.existsSync(readyFile), "peer server must enter install and write ready.json");
+
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 140_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        // H1: Real two-server busy state (no deploy endpoint mocks!)
+        await page.goto(`${baseUrl}/?team=vibesquad&focus=1`, { waitUntil: "domcontentloaded" });
+        const pane = await openPhoneStation(page);
+        const deployCard = pane.getByTestId("phone-deploy-card");
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-other-server") === "1",
+          null,
+          { timeout: 6_000 },
+        );
+        const busyText = await pane.getByTestId("phone-deploy-busy-notice").innerText();
+        assert.ok(busyText.includes("Another VibeSquad server") && busyText.includes("peer-live-ref"), `Unexpected busy text: ${busyText}`);
+        assert.equal(await pane.getByTestId("phone-deploy-done").count(), 0, "Must never show old-finished-ref as done while peer holds lock");
+        const topText = await pane.getByTestId("phone-deploy-top-status").innerText();
+        assert.ok(topText.includes("Other server busy") && !topText.includes("Opened"), `Top status must show busy, got: ${topText}`);
+        assert.equal(await pane.getByTestId("phone-deploy-start-btn").isDisabled(), true, "Build & open must be disabled while peer owns lock");
+        assert.equal(await pane.getByTestId("phone-deploy-cancel-btn").isDisabled(), true, "Cancel must be disabled for peer-owned deploy");
+        assert.ok((await pane.getByTestId("phone-deploy-cancel-btn").innerText()).includes("other server"));
+
+        if (shotDir) {
+          fs.mkdirSync(shotDir, { recursive: true });
+          await page.waitForTimeout(150);
+          await page.screenshot({ path: path.join(shotDir, "busy-other-server-desktop-1440x900.png"), animations: "disabled" });
+        }
+
+        // Phone-width (390px container at 601px viewport so desktop PhonePane stays mounted rather than PhoneCockpit) screenshot of the busy state
+        await page.setViewportSize({ width: 601, height: 844 });
+        const prevPaneStyle = await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="phone-pane"]');
+          if (!el) return null;
+          const prev = { width: el.style.width, maxWidth: el.style.maxWidth, height: el.style.height };
+          el.style.width = "390px";
+          el.style.maxWidth = "390px";
+          el.style.height = "800px";
+          return prev;
+        });
+        await page.waitForTimeout(200);
+        const busyCardOverflow = await page.evaluate(() => {
+          const card = document.querySelector('[data-testid="phone-deploy-card"]');
+          return card ? card.scrollWidth > card.clientWidth + 1 : true;
+        });
+        assert.equal(busyCardOverflow, false, "Busy card must not overflow horizontally at 390px");
+        if (shotDir) {
+          await page.evaluate(() => {
+            document.querySelector('[data-testid="phone-deploy-card"]')?.scrollIntoView({ block: "center" });
+          });
+          await page.waitForTimeout(100);
+          await page.screenshot({ path: path.join(shotDir, "busy-other-server-phone-390x844.png"), animations: "disabled" });
+        }
+        await page.evaluate((prev) => {
+          const el = document.querySelector('[data-testid="phone-pane"]');
+          if (el && prev) {
+            el.style.width = prev.width;
+            el.style.maxWidth = prev.maxWidth;
+            el.style.height = prev.height;
+          }
+        }, prevPaneStyle);
+        await page.setViewportSize({ width: 1440, height: 900 });
+
+        // Release peer -> card finishes with peer-live-ref (never old-finished-ref)
+        fs.writeFileSync(releaseFile, "go");
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+          null,
+          { timeout: 10_000 },
+        );
+        assert.equal(await pane.getByTestId("phone-deploy-result-branch").innerText(), "peer-live-ref");
+
+        // M1: Disconnecting keeps PhoneDeployCard mounted so a running build can still be watched and cancelled
+        const m1Branch = pane.getByTestId("phone-deploy-branch-input");
+        const m1Start = pane.getByTestId("phone-deploy-start-btn");
+        let holdBuild;
+        const holdP = new Promise((r) => { holdBuild = r; });
+        const postSlow = (route) => {
+          if (route.request().method() === "POST") {
+            return route.fulfill({
+              status: 202,
+              contentType: "application/json",
+              body: JSON.stringify({
+                job: {
+                  jobId: "dep_m1keep01",
+                  deviceId: devId,
+                  ref: "m1-branch",
+                  sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                  phase: "building",
+                  reusedApk: false,
+                  startedAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  finishedAt: null,
+                  code: null,
+                  error: null,
+                },
+              }),
+            });
+          }
+          return route.continue();
+        };
+        let cancelHit = false;
+        const getSlow = (route) =>
+          route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              job: {
+                jobId: "dep_m1keep01",
+                deviceId: devId,
+                ref: "m1-branch",
+                sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                phase: cancelHit ? "cancelled" : "building",
+                reusedApk: false,
+                startedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+                finishedAt: cancelHit ? new Date().toISOString() : null,
+                code: cancelHit ? "CANCELLED" : null,
+                error: cancelHit ? "deploy cancelled" : null,
+              },
+            }),
+          });
+        const cancelRoute = (route) => {
+          cancelHit = true;
+          return route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              job: {
+                jobId: "dep_m1keep01",
+                deviceId: devId,
+                ref: "m1-branch",
+                sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                phase: "cancelled",
+                reusedApk: false,
+                startedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+                finishedAt: new Date().toISOString(),
+                code: "CANCELLED",
+                error: "deploy cancelled",
+              },
+            }),
+          });
+        };
+        await page.route("**/__vibesquad/device/*/deploy", postSlow);
+        await page.route("**/__vibesquad/device/*/deploy/dep_m1keep01", getSlow);
+        await page.route("**/__vibesquad/device/*/deploy/cancel", cancelRoute);
+        await m1Branch.fill("m1-branch");
+        await m1Start.click();
+        await pane.getByTestId("phone-deploy-progress").waitFor();
+        await pane.getByTestId("phone-disconnect-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "ended",
+          null,
+          { timeout: 5_000 },
+        );
+        // Card stays mounted with same job and working Cancel button!
+        assert.equal(await pane.getByTestId("phone-deploy-progress").isVisible(), true, "Deploy progress must stay visible after Disconnect");
+        assert.equal(await pane.getByTestId("phone-deploy-job-branch").innerText(), "m1-branch");
+        await pane.getByTestId("phone-deploy-cancel-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "cancelled",
+          null,
+          { timeout: 5_000 },
+        );
+        assert.equal(cancelHit, true, "Cancel must work while disconnected");
+        holdBuild?.();
+        void holdP;
+        await page.unroute("**/__vibesquad/device/*/deploy", postSlow);
+        await page.unroute("**/__vibesquad/device/*/deploy/dep_m1keep01", getSlow);
+        await page.unroute("**/__vibesquad/device/*/deploy/cancel", cancelRoute);
+
+        // H1 extra: if cancel ever gets 409 NO_ACTIVE_DEPLOY while tracking an active job, cancel must NOT be reported as done
+        const postNoAct = (route) => {
+          if (route.request().method() === "POST") {
+            return route.fulfill({
+              status: 202,
+              contentType: "application/json",
+              body: JSON.stringify({
+                job: {
+                  jobId: "dep_h1noact1",
+                  deviceId: devId,
+                  ref: "peer-race-branch",
+                  sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                  phase: "building",
+                  reusedApk: false,
+                  startedAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  finishedAt: null,
+                  code: null,
+                  error: null,
+                },
+              }),
+            });
+          }
+          return route.continue();
+        };
+        const getNoAct = (route) =>
+          route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              job: {
+                jobId: "dep_h1noact1",
+                deviceId: devId,
+                ref: "peer-race-branch",
+                sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                phase: "building",
+                reusedApk: false,
+                startedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+                finishedAt: null,
+                code: null,
+                error: null,
+              },
+            }),
+          });
+        const cancelNoAct = (route) =>
+          route.fulfill({
+            status: 409,
+            contentType: "application/json",
+            body: JSON.stringify({ code: "NO_ACTIVE_DEPLOY", error: "no deploy in progress for this device", job: oldDone }),
+          });
+        await page.route("**/__vibesquad/device/*/deploy", postNoAct);
+        await page.route("**/__vibesquad/device/*/deploy/dep_h1noact1", getNoAct);
+        await page.route("**/__vibesquad/device/*/deploy/cancel", cancelNoAct);
+        await m1Branch.fill("peer-race-branch");
+        await m1Start.click();
+        await pane.getByTestId("phone-deploy-cancel-btn").click();
+        await pane.getByTestId("phone-deploy-cancel-error").waitFor({ timeout: 5_000 });
+        assert.equal(await pane.getByTestId("phone-deploy-done").count(), 0, "NO_ACTIVE_DEPLOY must never adopt old done job");
+        assert.ok((await pane.getByTestId("phone-deploy-cancel-error").innerText()).includes("not cancelled here"));
+        await page.unroute("**/__vibesquad/device/*/deploy", postNoAct);
+        await page.unroute("**/__vibesquad/device/*/deploy/dep_h1noact1", getNoAct);
+        await page.unroute("**/__vibesquad/device/*/deploy/cancel", cancelNoAct);
+
+        // L4: after a 404 on poll, if GET /deploy returns the SAME job still active, resume polling and complete
+        let l4PollCount = 0;
+        const postL4 = (route) => {
+          if (route.request().method() === "POST") {
+            return route.fulfill({
+              status: 202,
+              contentType: "application/json",
+              body: JSON.stringify({
+                job: {
+                  jobId: "dep_l4resume1",
+                  deviceId: devId,
+                  ref: "l4-branch",
+                  sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                  phase: "building",
+                  reusedApk: false,
+                  startedAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  finishedAt: null,
+                  code: null,
+                  error: null,
+                },
+              }),
+            });
+          }
+          return route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              job: {
+                jobId: "dep_l4resume1",
+                deviceId: devId,
+                ref: "l4-branch",
+                sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                phase: "building",
+                reusedApk: false,
+                startedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+                finishedAt: null,
+                code: null,
+                error: null,
+              },
+            }),
+          });
+        };
+        const getL4 = (route) => {
+          l4PollCount++;
+          if (l4PollCount === 1) {
+            return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ code: "NOT_FOUND", error: "transient 404" }) });
+          }
+          return route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              job: {
+                jobId: "dep_l4resume1",
+                deviceId: devId,
+                ref: "l4-branch",
+                sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                phase: "done",
+                reusedApk: false,
+                startedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+                finishedAt: new Date().toISOString(),
+                code: null,
+                error: null,
+              },
+            }),
+          });
+        };
+        await page.route("**/__vibesquad/device/*/deploy", postL4);
+        await page.route("**/__vibesquad/device/*/deploy/dep_l4resume1", getL4);
+        await m1Branch.fill("l4-branch");
+        await m1Start.click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+          null,
+          { timeout: 6_000 },
+        );
+        assert.ok(l4PollCount >= 2, "Must resume polling after 404 when GET /deploy returns same active job");
+        assert.equal(await pane.getByTestId("phone-deploy-result-branch").innerText(), "l4-branch");
+        await page.unroute("**/__vibesquad/device/*/deploy", postL4);
+        await page.unroute("**/__vibesquad/device/*/deploy/dep_l4resume1", getL4);
+
+        // L1: 202 with an unreadable job shows an error and re-checks GET /deploy
+        let l1GetRechecks = 0;
+        const postBad202 = (route) => {
+          if (route.request().method() === "POST") {
+            return route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ job: { unreadable: true } }) });
+          }
+          l1GetRechecks++;
+          return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ job: null }) });
+        };
+        await page.route("**/__vibesquad/device/*/deploy", postBad202);
+        await m1Branch.fill("bad-202-branch");
+        await m1Start.click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-error-title"]')?.textContent === "Could not read the server's reply",
+          null,
+          { timeout: 5_000 },
+        );
+        await page.waitForTimeout(200);
+        assert.ok(l1GetRechecks >= 1, "Unreadable 202 must trigger GET /deploy re-check");
+        await page.unroute("**/__vibesquad/device/*/deploy", postBad202);
+      },
+    );
+
+    // L2 + M2: fresh load tests (403 stops without retry; 503 retries and recovers; refs come from /device/deploy/refs, never /try-builds)
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 60_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+        let tryBuildsHit = false;
+        let refsHit = false;
+        let l2Calls = 0;
+        await page.route(/\/__vibesquad\/try-builds(?:\?|$)/, (r) => {
+          tryBuildsHit = true;
+          return r.fulfill({ json: { ok: true, options: [{ ref: "wrong-project-branch", title: "Wrong" }] } });
+        });
+        await page.route("**/__vibesquad/device/deploy/refs", (r) => {
+          refsHit = true;
+          return r.fulfill({ json: { ok: true, app: "VibeSquad", repo: "DeployRepo", options: [{ ref: "deploy-repo-branch", title: "Right" }] } });
+        });
+        await page.route("**/__vibesquad/device/*/deploy", (r) => {
+          l2Calls++;
+          return r.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: "owner only" }) });
+        });
+
+        await page.goto(`${baseUrl}/?team=vibesquad&focus=1`, { waitUntil: "domcontentloaded" });
+        const pane = await openPhoneStation(page);
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-error-title"]')?.textContent === "Access refused",
+          null,
+          { timeout: 5_000 },
+        );
+        await page.waitForTimeout(2500);
+        assert.equal(l2Calls, 1, "Initial GET 403 must NOT retry");
+        assert.equal(refsHit, true, "Must fetch refs from /__vibesquad/device/deploy/refs");
+        assert.equal(tryBuildsHit, false, "Must NOT fetch suggestions from /__vibesquad/try-builds");
+        const desc = await pane.getByTestId("phone-deploy-desc").innerText();
+        assert.ok(desc.includes("DeployRepo") && desc.includes("VibeSquad Android app"), `Desc must name repo and app: ${desc}`);
+
+        // Fresh page: first GET 503 retries and recovers on 200
+        await page.unroute("**/__vibesquad/device/*/deploy");
+        let retryCalls = 0;
+        await page.route("**/__vibesquad/device/*/deploy", (r) => {
+          retryCalls++;
+          if (retryCalls === 1) {
+            return r.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "temp unavailable" }) });
+          }
+          return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ job: null }) });
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&focus=1`, { waitUntil: "domcontentloaded" });
+        const pane2 = await openPhoneStation(page);
+        await pane2.getByTestId("phone-deploy-conn-lost").waitFor({ timeout: 5_000 });
+        await page.waitForFunction(
+          () => !document.querySelector('[data-testid="phone-deploy-conn-lost"]'),
+          null,
+          { timeout: 6_000 },
+        );
+        assert.ok(retryCalls >= 2, "Initial GET 503 must retry and recover");
+      },
+    );
+  } finally {
+    if (peer) {
+      try { peer.kill("SIGKILL"); } catch {}
+    }
+    await srv.close();
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
 });

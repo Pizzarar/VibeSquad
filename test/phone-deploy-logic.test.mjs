@@ -19,8 +19,10 @@ import {
   isValidProjectSlug,
   nextDeployPollDelayMs,
   parseBranchSuggestions,
+  parseBranchSuggestionsResponse,
   parseDeployJob,
   parseDeployJobResponse,
+  parseDeployStatusResponse,
   sanitizeErrorDetails,
   shouldAcceptDeployResponse,
   shouldPollDeploy,
@@ -128,7 +130,7 @@ test("phase classification, labels, steps, commit formatting, and elapsed time u
     ["done", "active", "pending", "pending"],
   );
   const stepsReused = buildDeploySteps("installing", true);
-  assert.equal(stepsReused[1].label, "Saved build");
+  assert.equal(stepsReused[1].label, "Saved");
   assert.deepEqual(
     stepsReused.map((s) => s.state),
     ["done", "done", "active", "pending"],
@@ -324,4 +326,61 @@ test("otherBranch phase copy, top summary, cancel failure, and reconcile classif
   const rec403 = classifyDeployReconcileResponse({ ok: false, status: 403 });
   assert.equal(rec403.action, "stop_error");
   assert.equal(rec403.error.title, "Access refused");
+});
+
+test("H1/M2/L1: parseDeployStatusResponse, parseBranchSuggestionsResponse, otherServer summaries, cancel refusal, and BAD_RESPONSE", () => {
+  const peerStatus = parseDeployStatusResponse({
+    job: { ...SAMPLE_JOB, otherServer: true, busy: true },
+    busy: true,
+    otherServer: true,
+  });
+  assert.ok(peerStatus);
+  assert.equal(peerStatus.busy, true);
+  assert.equal(peerStatus.otherServer, true);
+  assert.equal(peerStatus.job?.otherServer, true);
+  assert.equal(peerStatus.job?.busy, true);
+
+  const peerNoJob = parseDeployStatusResponse({ job: null, busy: true, otherServer: true });
+  assert.deepEqual(peerNoJob, { job: null, busy: true, otherServer: true });
+  assert.equal(parseDeployStatusResponse({ job: { invalid: true } }), null);
+  assert.equal(parseDeployStatusResponse({}), null);
+
+  const refs = parseBranchSuggestionsResponse({
+    ok: true,
+    app: "VibeSquad",
+    repo: "VibeSquad-repo",
+    options: [{ ref: "master", title: "Main branch", landed: true }],
+  });
+  assert.equal(refs.app, "VibeSquad");
+  assert.equal(refs.repo, "VibeSquad-repo");
+  assert.deepEqual(refs.options, [{ ref: "master", title: "Main branch", landed: true }]);
+
+  const activeJob = parseDeployJob(SAMPLE_JOB);
+  const inFlightCancelJob = parseDeployJob({ ...SAMPLE_JOB, phase: "cancelled", code: "CANCELLED_INSTALL_IN_FLIGHT" });
+  assert.deepEqual(buildDeployTopSummary({ job: activeJob, requestError: null, isOtherServerBusy: true }), {
+    text: "Other server busy (unit-and-phone-p5b)",
+    actionLabel: "Show progress",
+    tone: "warn",
+  });
+  assert.deepEqual(buildDeployTopSummary({ job: null, requestError: null, isOtherServerBusy: true }), {
+    text: "Other server busy",
+    actionLabel: "Show progress",
+    tone: "warn",
+  });
+  assert.deepEqual(buildDeployTopSummary({ job: inFlightCancelJob, requestError: null, isOtherServerBusy: true }), {
+    text: "Another server is finishing an install…",
+    actionLabel: "Show progress",
+    tone: "warn",
+  });
+
+  const cPeer = describeCancelFailure({ status: 409, code: "DEPLOY_BUSY", otherServer: true, error: "other server" });
+  assert.equal(cPeer.title, "Cancel from the other server");
+  assert.equal(cPeer.tone, "warn");
+  const cNoActive = describeCancelFailure({ status: 409, code: "NO_ACTIVE_DEPLOY" });
+  assert.equal(cNoActive.title, "Build was not cancelled here");
+  assert.equal(cNoActive.tone, "warn");
+
+  const badResp = describeDeployFailure({ code: "BAD_RESPONSE", error: "bad json" });
+  assert.equal(badResp.title, "Could not read the server's reply");
+  assert.equal(badResp.tone, "warn");
 });
