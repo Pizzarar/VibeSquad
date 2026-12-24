@@ -5411,7 +5411,7 @@ export function BoringDecisionDesk({
                   disabled={sending || Boolean(pending)}
                   onClick={startGoWithAllLeans}
                 >
-                  {`Go with all ${goWithAllLeanIds.length} ${goWithAllLeanIds.length === 1 ? "pick" : "picks"}`}
+                  {goWithAllLeanIds.length === 1 ? "Go with the 1 pick" : `Go with all ${goWithAllLeanIds.length} picks`}
                 </button>
               )}
 

@@ -1344,3 +1344,8 @@ html[data-skin="final-mock"] .bdd-mock-older > summary {
   color: var(--muted);
   cursor: pointer;
 }
+
+html[data-skin="final-mock"] .bdd-mock-lean-rationale::first-letter,
+html[data-skin="final-mock"] .bdd-mock-alt-btn .bdd-mock-q-sub::first-letter {
+  text-transform: uppercase;
+}
