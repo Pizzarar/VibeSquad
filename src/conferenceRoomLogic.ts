@@ -13,6 +13,25 @@ export function plainSeatReason(reason?: string): string {
   return text;
 }
 
+/** Why a model gave no answer, in one plain clause. The full message stays in the opened reply. */
+export function plainReplyError(error?: string): string {
+  const text = error?.trim() ?? "";
+  if (/quota|usage limit|rate.?limit|\b429\b|\bcapped\b/i.test(text)) return "usage limit reached";
+  if (/\b401\b|unauthori[sz]ed|not (?:logged|signed) in|sign-?in|authenticat/i.test(text)) return "it needs to be signed in again";
+  if (/guest runner unavailable|ENOENT|spawn /i.test(text)) return "it could not be started";
+  return text.split(/\r?\n/)[0].replace(/^(?:error:\s*)+/i, "").trim();
+}
+
+/** Server refusals the owner can meet, in plain words. Anything else passes through unchanged. */
+export function plainRoomError(message: string): string {
+  const seat = /^seat unavailable \((.*)\)$/.exec(message)?.[1];
+  if (seat !== undefined) return `one of the models can’t answer right now (${plainSeatReason(seat)}).`;
+  if (/^no live RiffBot/i.test(message)) return "RiffBot is not running for this project. Use Ask Overlord instead.";
+  if (message === "round in progress") return "A round is still running. Wait for it to finish or press Stop.";
+  if (message === "room slate is empty") return "There is no outcome yet.";
+  return message;
+}
+
 const NAME_PARTS: Record<string, string> = { gpt: "GPT", glm: "GLM", deepseek: "DeepSeek", minimax: "MiniMax" };
 
 /** A model's name for people: "opencode-go/deepseek-v4.1-flash" reads "DeepSeek V4.1 Flash". A label that is already a name stays. */
@@ -52,7 +71,7 @@ export function seatProblems(lineup: readonly Seat[], seats: readonly TraySeat[]
   return lineup.flatMap((seat, index) => {
     const live = seats.find(s => s.provider === seat.provider && s.model === seat.model);
     if (live?.available || live?.pending) return [];
-    return [{ index, label: seat.label, detail: live?.reason ?? "", reason: live ? plainSeatReason(live.reason) : "no longer offered" }];
+    return [{ index, label: modelName(seat), detail: live?.reason ?? "", reason: live ? plainSeatReason(live.reason) : "no longer offered" }];
   });
 }
 
@@ -95,7 +114,8 @@ export function readableMarkdown(text: string): string {
     if (/^\s*(```|~~~)/.test(line)) { fenced = !fenced; return line; }
     if (fenced) return line;
     const heading = /^\s{0,3}#{1,6}\s+(.+?)\s*#*$/.exec(line)?.[1];
-    if (heading) return `**${heading.replace(/\*\*/g, "")}**`;
+    // Older outcomes carry the server's own heading, which calls the models seats.
+    if (heading) return `**${heading.replace(/\*\*/g, "").replace(/^Where the seats (agree|disagree)$/i, "Where the models $1")}**`;
     return line.replace(/^(\s*)[-*]\s+/, "$1• ");
   }).join("\n");
 }
@@ -114,12 +134,12 @@ export function roomTranscript(room: Room): string {
     out.push(`## Round ${i + 1}`, "### Owner", round.owner);
     if (round.images?.length) out.push(`Images: ${round.images.map(image => image.name).join(", ")}`);
     for (const reply of round.replies) {
-      out.push(`### ${reply.seat.label}`, reply.status === "ok" ? reply.text
+      out.push(`### ${modelName(reply.seat)}`, reply.status === "ok" ? reply.text
         : `_No answer: ${reply.error || (reply.status === "timeout" ? "timed out" : "failed")}_`);
     }
     if (round.status !== "done") out.push(`_Round ${round.status === "running" ? "still running" : round.status}._`);
   });
-  if (room.slate.trim()) out.push("## Slate", room.slate);
+  if (room.slate.trim()) out.push("## Outcome", room.slate);
   return out.join("\n\n") + "\n";
 }
 

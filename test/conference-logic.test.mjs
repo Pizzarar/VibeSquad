@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { modelName, plainSeatReason, unavailableGroups, unavailableLine, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
+import { modelName, plainReplyError, plainRoomError, plainSeatReason, unavailableGroups, unavailableLine, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
 import { resolveConferenceSeats } from "../src/conferenceLaunch.ts";
 
 test("slatePoints reads only the Slate's own agree/disagree sections and never guesses", () => {
@@ -33,7 +33,7 @@ test("topicTitle, transcript and file name", () => {
   const s = { label: "Alpha" };
   const text = roomTranscript({ title: "T", slate: "Final", rounds: [{ owner: "Go", status: "stopped", replies: [
     { seat: s, status: "ok", text: "Yes" }, { seat: { label: "Beta" }, status: "error", text: "", error: "quota" }] }] });
-  assert.equal(text, "# T\n\n## Round 1\n\n### Owner\n\nGo\n\n### Alpha\n\nYes\n\n### Beta\n\n_No answer: quota_\n\n_Round stopped._\n\n## Slate\n\nFinal\n");
+  assert.equal(text, "# T\n\n## Round 1\n\n### Owner\n\nGo\n\n### Alpha\n\nYes\n\n### Beta\n\n_No answer: quota_\n\n_Round stopped._\n\n## Outcome\n\nFinal\n");
   assert.equal(transcriptFileName("Été: plan / v2"), "ete-plan-v2.md");
   assert.equal(transcriptFileName("???"), "conference.md");
 });
@@ -61,4 +61,12 @@ test("models that can't join fold into one line, grouped by reason", () => {
   assert.equal(unavailableLine([]), "0 models can’t join");
   assert.deepEqual(unavailableGroups(seats), [
     { reason: "not set up for conferences", names: ["GLM 5.3", "GPT 5.4"] }, { reason: "usage limit reached", names: ["GPT 6 Sol"] }]);
+});
+
+test("a failed reply and a refused start say why in plain words", () => {
+  assert.equal(plainReplyError("error: Individual quota reached. Please upgrade your subscription.\nAGY_ERROR"), "usage limit reached");
+  assert.equal(plainReplyError("error: socket closed\nstack"), "socket closed");
+  assert.equal(plainReplyError(undefined), "");
+  assert.equal(plainRoomError("seat unavailable (capped)"), "one of the models can’t answer right now (usage limit reached).");
+  assert.equal(plainRoomError("anything else"), "anything else");
 });

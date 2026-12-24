@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { hasWebSearch } from "./councilAsk";
 import { conference, MAX_LINEUP, type Room, type RoomSummary, type Seat, type TraySeat } from "./conferenceRoomClient";
-import { modelName, topicTitle, unavailableGroups, unavailableLine } from "./conferenceRoomLogic";
+import { modelName, plainRoomError, topicTitle, unavailableGroups, unavailableLine } from "./conferenceRoomLogic";
 import { watchSeats } from "./seatWatch";
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+const errorText = (error: unknown) => plainRoomError(error instanceof Error ? error.message : String(error));
 const seatKey = (seat: Pick<Seat, "provider" | "model">) => `${seat.provider}/${seat.model}`;
 
 /** Start a conference from one page: a topic, the models that answer it in order, then Start. */
@@ -83,7 +83,7 @@ export function ConferenceStartForm({ squad, lastLineup, onCreated, onCancel }: 
       <textarea id="conf-start-topic" ref={topicBox} className="mock-well" autoFocus rows={5} value={topic} disabled={busy}
         placeholder="Write the question or idea. The first line becomes the room name." onChange={e => setTopic(e.target.value)} />
       <fieldset disabled={busy}>
-        <legend className="conf-start-label">Who answers? They speak in the order you pick them, and the last one writes the Slate.</legend>
+        <legend className="conf-start-label">Who answers? They speak in the order you pick them, and the last one writes the outcome.</legend>
         {!seats && !seatsError && <p role="status">Checking which models can answer…</p>}
         {seatsError && <p className="conf-warning" role="alert">{seatsError}{" "}
           <button type="button" className="mock-t" onClick={() => setAttempt(n => n + 1)}>Check again</button></p>}
@@ -96,7 +96,7 @@ export function ConferenceStartForm({ squad, lastLineup, onCreated, onCancel }: 
                 <span className="conf-start-num" aria-hidden="true">{at >= 0 ? at + 1 : "+"}</span>
                 <span title={seat.label}>{modelName(seat)}</span>
                 {hasWebSearch(seat.toolsAllowed) && <small>web</small>}
-                {at >= 0 && at === lineup.length - 1 && <small>writes the Slate</small>}
+                {at >= 0 && at === lineup.length - 1 && <small>writes the outcome</small>}
               </button>
             );
           })}

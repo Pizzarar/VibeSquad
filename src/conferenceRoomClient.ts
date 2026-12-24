@@ -96,12 +96,12 @@ export function imageRefusal(file: { name: string; type: string; size: number })
 /** Why a seat did not get this round's images, in the owner's words (server reasons from conference-room.mjs). */
 export function imageSkipText(reason: string): string {
   switch (reason) {
-    case "unsupported": return "this seat can't read images, so it got the text and the file names only";
+    case "unsupported": return "this model can't read images, so it got the text and the file names only";
     case "unavailable": return "the image files couldn't be read";
-    case "refused": return "the seat refused the images when it ran";
-    case "seat-unavailable": return "the seat was unavailable when its turn came";
-    case "timeout": return "the seat timed out before the images were confirmed";
-    default: return "the seat didn't run";
+    case "refused": return "the model refused the images when it ran";
+    case "seat-unavailable": return "the model was unavailable when its turn came";
+    case "timeout": return "the model timed out before the images were confirmed";
+    default: return "the model didn't run";
   }
 }
 
@@ -206,4 +206,4 @@ export const conference = {
 export const ROUND_STATUS_LABELS: Record<Round["status"], string> = {
   running: "Running", done: "Complete", stopped: "Stopped", interrupted: "Interrupted by restart",
 };
-export const MARK_INTERRUPTED_CONFIRM = "This round has no live relay (the server restarted). Mark it interrupted so you can pitch again?";
+export const MARK_INTERRUPTED_CONFIRM = "VibeSquad restarted during this round, so nobody is answering it. Mark it interrupted so you can ask again?";

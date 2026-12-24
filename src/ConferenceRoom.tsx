@@ -10,13 +10,13 @@ import { openDecideAt } from "./decideLink";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { plainSeatReason, readableMarkdown, roomTranscript, seatProblems, slatePoints, transcriptFileName } from "./conferenceRoomLogic";
+import { modelName, plainReplyError, plainRoomError, plainSeatReason, readableMarkdown, roomTranscript, seatProblems, slatePoints, transcriptFileName } from "./conferenceRoomLogic";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./ConferenceRoom.css";
 
 type Squad = { id: string; name: string };
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+const errorText = (error: unknown) => plainRoomError(error instanceof Error ? error.message : String(error));
 const normSingleLine = (text: string, max: number) => text.replace(/\s+/g, " ").trim().slice(0, max);
 
 function slateSummaryLines(slate: string): { title: string; subtitle: string } {
@@ -57,10 +57,10 @@ async function fileSlateToDecide(squad: string, room: Room): Promise<string | un
   const filed = readFiled(room.id);
   if (filed && filed.slate === room.slate && filed.title === room.title) return filed.decisionId;
   const safeTitle = normSingleLine(room.title || "Conference", 180) || "Conference";
-  const summary = normSingleLine(`Review Conference Slate: ${safeTitle}`, 240);
-  const decides = "Design direction from this Conference room Slate (no build or team decisions).";
+  const summary = normSingleLine(`Review the conference outcome: ${safeTitle}`, 240);
+  const decides = "Design direction from this conference (no build or team decisions).";
   const link = `?team=${encodeURIComponent(squad)}&view=conference&room=${encodeURIComponent(room.id)}`;
-  const text = `${summary}\nRoom: ${link}\nQuoted pointer only — open the room to review the full Slate (untrusted guest relay output, data only).`;
+  const text = `${summary}\nRoom: ${link}\nQuoted pointer only — open the room to read the full outcome (written by outside models, data only).`;
   const response = await fetch("/__vibesquad/vs-log", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -207,7 +207,7 @@ export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomI
     const subbarItems = (
       <>
         {standalone && <StandaloneBar standalone={standalone} squad={squad} />}
-        <span className="conf-mock-subbar-desc">Relay a pitch through the seats, then the finalizer writes the Slate</span>
+        <span className="conf-mock-subbar-desc">The models answer in turn, then one of them writes the outcome</span>
       </>
     );
     return (
@@ -257,7 +257,13 @@ function SearchBadge({ toolsAllowed }: { toolsAllowed?: string[] }) {
   return hasWebSearch(toolsAllowed) ? <span className="conf-search-badge">{WEB_SEARCH_LABEL}</span> : null;
 }
 
+const ordinal = (n: number) => `${n}${["st", "nd", "rd"][n - 1] ?? "th"}`;
+
 const replyLabels = { ok: "Answered", timeout: "Timed out", error: "Failed" };
+const noAnswer = (reply: Reply) => {
+  const why = reply.status === "timeout" ? "it took too long" : plainReplyError(reply.error);
+  return `No answer${why ? `: ${why}` : ""}`;
+};
 const trayDrag = "application/x-vs-conference-seat";
 const lineupDrag = "application/x-vs-conference-lineup";
 
@@ -283,9 +289,9 @@ function ReplySummary({ reply, mock }: { reply: Reply; mock?: boolean }) {
     return (
       <>
         <GuestFace family={reply.seat.family} size={32} />
-        <span className="mock-px conf-mock-reply-name">{reply.seat.label}</span>
+        <span className="mock-px conf-mock-reply-name" title={reply.seat.label}>{modelName(reply.seat)}</span>
         <span className="conf-preview conf-seat-excerpt conf-mock-reply-excerpt" data-failed={reply.status !== "ok" || undefined}>
-          {reply.status === "ok" ? preview || replyLabels.ok : `${replyLabels[reply.status]}, no answer${preview ? `: ${preview}` : ""}`}</span>
+          {reply.status === "ok" ? preview || replyLabels.ok : noAnswer(reply)}</span>
         {hasWebSearch(reply.toolsAllowed ?? reply.seat.toolsAllowed) && <span className="conf-mock-web-note">web search</span>}
         {skippedImages(reply) &&
           <span className="conf-img-badge" data-testid="conf-images-not-sent" title={`Images not sent: ${imageSkipText(skippedImages(reply)!.reason)}.`}>🖼 not sent</span>}
@@ -322,7 +328,7 @@ function ReplyCard({ reply, open, onToggle, mock, roundNumber }: { reply: Reply;
   if (mock) {
     return (
       <article className="conf-reply conf-mock-reply" data-testid="conf-reply" data-model={reply.seat.model}>
-        <button type="button" className="conf-reply-head mock-row conf-mock-reply-row" ref={header} aria-expanded={open} aria-controls={id} onClick={onToggle} data-relay-card data-tag={`${reply.seat.label}, round ${roundNumber} reply`} data-quote={reply.status === "ok" ? reply.text.slice(0, 1200) : undefined}>
+        <button type="button" className="conf-reply-head mock-row conf-mock-reply-row" ref={header} aria-expanded={open} aria-controls={id} onClick={onToggle} data-relay-card data-tag={`${modelName(reply.seat)}, round ${roundNumber} reply`} data-quote={reply.status === "ok" ? reply.text.slice(0, 1200) : undefined}>
           <ReplySummary reply={reply} mock />
           <span className="conf-mock-reply-act">{open ? "Hide ▾" : "Read ▸"}</span>
         </button>
@@ -448,7 +454,7 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat,
             {thinking && (
               <article className="conf-reply-preview conf-active-seat conf-mock-reply-row" data-relay-card role="status">
                 <GuestFace family={thinking.family} size={32} />
-                <span className="mock-px conf-mock-reply-name">{thinking.label}</span>
+                <span className="mock-px conf-mock-reply-name">{modelName(thinking)}</span>
                 <Thinking key={round.replies.length} startedAt={round.seatStartedAt || round.ts} />
               </article>
             )}
@@ -578,19 +584,19 @@ function ContextShelf({ room, locked, mutate, forceOpen }: {
         Context <span className="conf-context-meta">({docs.length})</span>
       </button>
       <p className="conf-context-meta" data-testid="conf-doc-cost">
-        Next round: ≈ {docTokens(nextChars)} × {lineup.length} {lineup.length === 1 ? "seat" : "seats"} ≈ {docTokens(nextChars * lineup.length)} tokens
-        {" · later rounds: "}{pinnedChars ? <>≈ {docTokens(pinnedChars * lineup.length)} tokens/round (pinned)</> : "0 (folded into the Slate)"}
+        Next round: ≈ {docTokens(nextChars)} × {lineup.length} {lineup.length === 1 ? "model" : "models"} ≈ {docTokens(nextChars * lineup.length)} tokens
+        {" · later rounds: "}{pinnedChars ? <>≈ {docTokens(pinnedChars * lineup.length)} tokens/round (pinned)</> : "0 (folded into the outcome)"}
       </p>
       {enabledChars > DOC_WARNING_CHARS && <p className="conf-warning">Enabled docs exceed 50,000 characters.</p>}
       <div id={shelfId} hidden={!open}>
-        <p className="conf-context-meta">Docs are sent to every seat's provider ({providers.join(", ") || "your lineup"}). Don't paste secrets.</p>
+        <p className="conf-context-meta">Docs are sent to every model's provider ({providers.join(", ") || "your lineup"}). Don't paste secrets.</p>
         {docs.length > 0 && <ul className="conf-docs">
           {docs.map(doc => (
             <li key={doc.id} aria-label={doc.name}>
               <div className="conf-doc-info">
                 <strong>{doc.name}</strong>
                 <span className="conf-context-meta">
-                  {(!doc.enabled ? "Off" : doc.pinned ? "Every round" : doc.sentInRound == null ? "Next round" : "In Slate")}
+                  {(!doc.enabled ? "Off" : doc.pinned ? "Every round" : doc.sentInRound == null ? "Next round" : "In the outcome")}
                   {" · ≈ "}{docTokens(doc.chars)} tokens
                 </span>
               </div>
@@ -685,7 +691,7 @@ export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked
   }
 
   const pitchTextarea = (
-    <textarea ref={pitchBox} aria-label="Pitch" placeholder="Pitch to the room…" rows={mock ? 2 : 3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
+    <textarea ref={pitchBox} aria-label="Pitch" placeholder={mock ? "Ask the models…" : "Pitch to the room…"} rows={mock ? 2 : 3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length}
       onChange={e => {
         const next = e.target.value;
         markDraftTouched(conferenceDraftKey(roomId));
@@ -711,7 +717,7 @@ export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked
             <button type="button" className="conf-add-image mock-t" disabled={locked || imgBusy || imagesFull || !lineup.length} onClick={() => imagePicker.current?.click()}>Add image</button>
             {/* With an empty box the button only puts the cursor in it; nothing is sent. */}
             <button className="conf-primary mock-b1" disabled={locked || imgBusy || !lineup.length || !!cannotStart}
-              title={cannotStart ? cannotStart : !lineup.length ? "Seat a model first" : message.trim() ? undefined : "Write your pitch first"}
+              title={cannotStart ? cannotStart : !lineup.length ? "Add a model first" : message.trim() ? undefined : "Write your question first"}
               onClick={event => {
                 if (message.trim()) return;
                 event.preventDefault();
@@ -722,8 +728,8 @@ export function ConferencePitchComposer({ roomId, lineup, seats, pending, locked
       ) : pitchTextarea}
       {!!pending.length && <ImageStrip roomId={roomId} images={pending} testId="conf-pending-image" removeDisabled={imgBusy} onRemove={locked ? undefined : image => onRemoveImage(image)} />}
       {blind.length > 0 && <p className="conf-hint" data-testid="conf-images-hint">
-        Text and file names only (can't see images): <strong>{blind.map(seat => seat.label).join(", ")}</strong>
-        {" "}· {blind.length} of {lineup.length} seats</p>}
+        Text and file names only (can't see images): <strong>{blind.map(modelName).join(", ")}</strong>
+        {" "}· {blind.length} of {lineup.length} models</p>}
       {imageError && <p className="conf-warning" role="alert" data-testid="conf-image-error">{imageError}</p>}
       {pitchError && <p id={pitchErrorId} className="conf-warning" role="alert">{pitchError}</p>}
       <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden data-testid="conf-image-input" aria-label="Add images"
@@ -799,7 +805,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   useEffect(() => watchSeats(signal => conference.seats(signal), {
     onReply: ({ seats }) => { setSeats(seats); setSeatsError(""); },
     onError: error => setSeatsError(errorText(error)),
-    onGiveUp: () => setSeatsError("Some seats are still being checked: check again in a moment"),
+    onGiveUp: () => setSeatsError("Some models are still being checked: check again in a moment"),
   }), [seatsCheck]);
 
   // Limits change while the page sits open: check the models again when the owner comes back to it.
@@ -1160,7 +1166,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     try {
       const decisionId = await fileSlateToDecide(squad, room);
       openDecideAt(decisionId);
-      setActionNotice({ text: "The Slate is on Decide." });
+      setActionNotice({ text: "The outcome is on Decide." });
     } catch (err) {
       const msg = errorText(err);
       setSlateError(msg);
@@ -1234,7 +1240,8 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     const nextChars = nextRoundDocChars(room);
     const nextTokEstimate = docTokens(nextChars * lineup.length);
     const points = slatePoints(room.slate);
-    const finalizerName = latest?.replies.find(r => r.seatIndex === finalizer)?.seat.label ?? "the finalizer";
+    const finalizerSeat = latest?.replies.find(r => r.seatIndex === finalizer)?.seat;
+    const finalizerName = finalizerSeat ? modelName(finalizerSeat) : "the last model";
     const closeRoomMenu = () => { if (roomMenuRef.current) roomMenuRef.current.open = false; };
     const latestTotals = room.rounds.length > 0 ? summarizeUsage(room.rounds) : null;
     const roomCostText = latestTotals && latestTotals.priced > 0
@@ -1269,7 +1276,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             <button type="button" className="mock-t" disabled={!room.rounds.length} onClick={() => { closeRoomMenu(); void copyTranscript(); }}>Copy the whole conference</button>
             <button type="button" className="mock-t" disabled={!room.rounds.length} onClick={() => { closeRoomMenu(); downloadTranscript(); }}>Download as Markdown</button>
             <button type="button" className="mock-t" data-testid="conf-graduate-btn" disabled={!canGraduate}
-              onClick={() => { closeRoomMenu(); void graduate(); }}>Send the Slate to RiffBot to plan</button>
+              onClick={() => { closeRoomMenu(); void graduate(); }}>Send the outcome to RiffBot to plan</button>
           </div>
         </details>
         <button type="button" className="mock-t" aria-expanded={contextOpen} data-testid="conf-context-toggle"
@@ -1283,7 +1290,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
         <button type="button" className="mock-t" data-testid="conf-ask-overlord" onClick={askOverlord}>
           Ask Overlord
         </button>
-        <span className="conf-mock-subbar-desc">Relay a pitch through the seats, then the finalizer writes the Slate</span>
+        <span className="conf-mock-subbar-desc">The models answer in turn, then one of them writes the outcome</span>
       </>
     );
 
@@ -1306,7 +1313,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             )}
             {pinning && (
               <div className="conf-mock-banner-note" data-testid="conf-pin-banner">
-                Click a seat, a reply or the Slate to pin it. Then save it to the Inbox or ask the Overlord about it.
+                Click a model, a reply or the outcome to pin it. Then save it to the Inbox or ask the Overlord about it.
                 <button type="button" className="mock-t" onClick={() => setPinning(false)}>Cancel</button>
               </div>
             )}
@@ -1351,12 +1358,12 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   data-testid="conf-seat"
                   data-available={seat.available}
                   data-pending={seat.pending ? "true" : undefined}
-                  aria-label={`Add ${seat.label}`}
+                  aria-label={`Add ${modelName(seat)}`}
                   disabled={!enabled}
                   draggable={enabled}
                   onDragStart={e => { e.dataTransfer.effectAllowed = "copy"; e.dataTransfer.setData(trayDrag, String(index)); }}
                   onClick={() => changeLineup(indices, seat)}>
-                  <span className="conf-mock-model-name">{seat.label}</span>
+                  <span className="conf-mock-model-name" title={seat.label}>{modelName(seat)}</span>
                   {hasWebSearch(seat.toolsAllowed) && <span className="conf-mock-web-note">web</span>}
                   {seat.pending && <span className="conf-mock-web-note" data-testid="conf-seat-reason" role="status">checking…</span>}
                   <span className="conf-mock-add-cue" aria-hidden="true">Add</span>
@@ -1365,11 +1372,11 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             })}
             {unavailableSeats.length > 0 && (
               <details className="conf-mock-unavail">
-                <summary className="mock-t conf-mock-unavail-sum">{unavailableSeats.length} unavailable ▾</summary>
+                <summary className="mock-t conf-mock-unavail-sum">{unavailableSeats.length} can’t join ▾</summary>
                 <div className="conf-mock-unavail-list">
                   {unavailableSeats.map(seat => (
                     <div className="conf-mock-unavail-item" key={`${seat.provider}/${seat.model}`} data-testid="conf-seat" data-available="false">
-                      <span className="conf-mock-unavail-name">{seat.label}</span>
+                      <span className="conf-mock-unavail-name">{modelName(seat)}</span>
                       <small data-testid="conf-seat-reason" title={seat.reason}>{plainSeatReason(seat.reason)}</small>
                     </div>
                   ))}
@@ -1385,26 +1392,26 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   const isFin = room.finalizer === i;
                   const isSelected = activeSeatIndex === i;
                   const problem = problems.find(p => p.index === i);
-                  const roleText = problem ? `Can’t answer: ${problem.reason}` : isFin ? "Finalizer" : hasWebSearch(seat.toolsAllowed) ? "Web search on" : `Seat ${i + 1}`;
+                  const roleText = problem ? `Can’t answer: ${problem.reason}` : isFin ? "Writes the outcome" : hasWebSearch(seat.toolsAllowed) ? "Can search the web" : `Answers ${ordinal(i + 1)}`;
                   return (
                     <li key={i} className={isSelected ? "conf-mock-seat is-selected" : "conf-mock-seat"}
                       data-testid="conf-lineup-seat" data-model={seat.model} draggable={!locked}
                       onDragOver={acceptDrop} onDrop={event => drop(event, i)}
                       onDragStart={e => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData(lineupDrag, String(i)); }}>
-                      <button type="button" className="conf-mock-seat-card" data-tag={`Seat ${i + 1}, ${seat.label}`} onClick={() => setSelectedSeat(i)} aria-pressed={isSelected}>
+                      <button type="button" className="conf-mock-seat-card" data-tag={`Model ${i + 1}, ${modelName(seat)}`} title={seat.label} onClick={() => setSelectedSeat(i)} aria-pressed={isSelected}>
                         <span className="conf-mock-sun">
                           <GuestFace family={seat.family} size={128} />
                         </span>
-                        <span className="mock-px conf-mock-seat-title">{i + 1} {seat.label}</span>
+                        <span className="mock-px conf-mock-seat-title">{i + 1} {modelName(seat)}</span>
                         <span className={isFin || problem ? "conf-mock-seat-role is-fin" : "conf-mock-seat-role"} data-problem={problem ? "true" : undefined} title={problem?.detail || undefined}>{roleText}</span>
                       </button>
                       <div className="conf-mock-seat-actions">
-                        <button type="button" className="mock-t" disabled={locked || i === 0} aria-label={`Move seat ${i + 1} earlier`} onClick={() => { move(i, i - 1); setSelectedSeat(i - 1); }}>◀</button>
-                        <button type="button" className="mock-t" disabled={locked || i === lineup.length - 1} aria-label={`Move seat ${i + 1} later`} onClick={() => { move(i, i + 1); setSelectedSeat(i + 1); }}>▶</button>
+                        <button type="button" className="mock-t" disabled={locked || i === 0} aria-label={`Move ${modelName(seat)} earlier`} onClick={() => { move(i, i - 1); setSelectedSeat(i - 1); }}>◀</button>
+                        <button type="button" className="mock-t" disabled={locked || i === lineup.length - 1} aria-label={`Move ${modelName(seat)} later`} onClick={() => { move(i, i + 1); setSelectedSeat(i + 1); }}>▶</button>
                         {!isFin && (
-                          <button type="button" className="mock-t" disabled={locked} aria-pressed={isFin} aria-label={`Make seat ${i + 1} the Finalizer`} onClick={() => void edit({ finalizer: i })}>Finalizer</button>
+                          <button type="button" className="mock-t" disabled={locked} aria-pressed={isFin} aria-label={`Let ${modelName(seat)} write the outcome`} onClick={() => void edit({ finalizer: i })}>Writes outcome</button>
                         )}
-                        <button type="button" className="mock-t" disabled={locked} aria-label={`Remove seat ${i + 1}`} onClick={() => { changeLineup(indices.filter(index => index !== i)); setSelectedSeat(null); }}>Remove</button>
+                        <button type="button" className="mock-t" disabled={locked} aria-label={`Remove ${modelName(seat)}`} onClick={() => { changeLineup(indices.filter(index => index !== i)); setSelectedSeat(null); }}>Remove</button>
                       </div>
                     </li>
                   );
@@ -1413,41 +1420,41 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               {freeCount > 0 && (
                 <p className="conf-mock-free" data-testid="conf-free-seats">
                   <span className="mock-px-kpi conf-mock-free-num">{freeCount}</span>
-                  <span>{freeCount === 1 ? "seat free." : "seats free."} Click a model to sit it down.</span>
+                  <span>more can join. Click a model to add it.</span>
                 </p>
               )}
             </section>
 
-            <section className="conf-slate conf-mock-slate" ref={slatePanel} aria-label="Room Slate">
+            <section className="conf-slate conf-mock-slate" ref={slatePanel} aria-label="Outcome">
               <div className="conf-mock-slate-bar">
-                <button type="button" className="mock-row conf-mock-slate-head" aria-expanded={slateOpen} aria-controls={slateId} data-tag={`Slate${slateSummary.title ? `: ${slateSummary.title}` : ""}`}
+                <button type="button" className="mock-row conf-mock-slate-head" aria-expanded={slateOpen} aria-controls={slateId} data-tag={`Outcome${slateSummary.title ? `: ${slateSummary.title}` : ""}`}
                   onClick={() => setSlateOpen(o => !o)}>
-                  <span className="mock-px">Slate</span>
-                  <span className="conf-mock-slate-title">{slateSummary.title || "No Slate yet"}</span>
+                  <span className="mock-px">Outcome</span>
+                  <span className="conf-mock-slate-title">{slateSummary.title || "No outcome yet"}</span>
                   <span className="conf-mock-slate-sub">{room.slateFlagged ? (room.slate.trim() ? "From an earlier round. The last round did not write a new one." : "The last round did not write one.") : slateSummary.subtitle}</span>
                   <span className="conf-mock-slate-open">{slateOpen ? "Close ▴" : "Open ▾"}</span>
                 </button>
                 <button type="button" className="mock-b2 conf-mock-decide-btn" data-testid="conf-take-to-decide"
                   disabled={!canGraduate || takingToDecide}
-                  title={!room.slate.trim() ? "No Slate yet" : slateDraft !== null && slateDraft !== room.slate ? "Save the Slate first" : "File a pointer card on Decide and open Decide"}
+                  title={!room.slate.trim() ? "No outcome yet" : slateDraft !== null && slateDraft !== room.slate ? "Save the outcome first" : "Put this outcome on the Decide page and open it"}
                   onClick={() => void takeToDecide()}>
                   Take to Decide
                 </button>
               </div>
               <div id={slateId} className="conf-mock-slate-drawer" hidden={!slateOpen}>
-                {room.slateFlagged && <p className="conf-warning">The last round ended without a new Slate from {finalizerName}. Pitch again, or pick another finalizer first.</p>}
+                {room.slateFlagged && <p className="conf-warning">The last round ended without a new outcome from {finalizerName}. Ask again, or let another model write it.</p>}
                 {slateDraft === null && <div className="conf-mock-slate-read">
-                  {room.slate.trim() ? <GuestMarkdown text={readableMarkdown(room.slate)} /> : <p>The last seat writes the Slate at the end of a round. You can also write one yourself.</p>}
-                  <button type="button" className="mock-b2" disabled={locked} onClick={() => setSlateDraft(room.slate)}>{room.slate.trim() ? "Edit the Slate" : "Write a Slate"}</button>
+                  {room.slate.trim() ? <GuestMarkdown text={readableMarkdown(room.slate)} /> : <p>One model writes the outcome at the end of each round. You can also write it yourself.</p>}
+                  <button type="button" className="mock-b2" disabled={locked} onClick={() => setSlateDraft(room.slate)}>{room.slate.trim() ? "Edit the outcome" : "Write the outcome"}</button>
                 </div>}
                 <form className="conf-mock-slate-form" hidden={slateDraft === null} onSubmit={e => { e.preventDefault(); if (slateDraft !== null) void edit({ slate: slateDraft }); }}>
-                  <textarea className="mock-well conf-mock-slate-area" aria-label="Room Slate" rows={5}
+                  <textarea className="mock-well conf-mock-slate-area" aria-label="Outcome text" rows={5}
                     aria-describedby={slateError ? `${slateId}-error` : undefined}
                     value={slateDraft ?? room.slate} disabled={locked} onChange={e => setSlateDraft(e.target.value)} />
                   {slateError && <p id={`${slateId}-error`} className="conf-warning" role="alert">{slateError}</p>}
                   <div className="conf-mock-slate-save-row">
                     <button type="button" className="mock-t" disabled={busy} onClick={() => { setSlateDraft(null); setSlateError(""); }}>Cancel</button>
-                    <button className="mock-b2" disabled={locked || slateDraft === null || slateDraft === room.slate}>Save slate</button>
+                    <button className="mock-b2" disabled={locked || slateDraft === null || slateDraft === room.slate}>Save the outcome</button>
                   </div>
                 </form>
               </div>
@@ -1469,7 +1476,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               </div>
               {running && room.relayActive === false && <p className="conf-warning" role="status" data-testid="conf-orphaned">VibeSquad restarted during this round, so nobody is answering it. Mark it interrupted to use the room again. The answers so far are kept.</p>}
               {room.rounds.length === 0 && (
-                <p className="conf-mock-empty-relay">No rounds yet. {lineup.length ? "Pitch below to run the seats." : "Click a model on the left to seat your lineup."}</p>
+                <p className="conf-mock-empty-relay">No rounds yet. {lineup.length ? "Write your question below to start one." : "Click a model on the left to add it."}</p>
               )}
               {room.rounds.map((round, index) => (
                 <RoundCard key={round.roundId} roomId={id} round={round} number={index + 1} current={round === latest}
@@ -1478,13 +1485,13 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   onSeat={seatIndex => setOpenReply(seatIndex === undefined ? undefined : { latestId: latest?.roundId, roundId: round.roundId, seatIndex })} />
               ))}
               {!running && room.rounds.length > 0 && room.slate.trim() && (
-                <section className="conf-points" aria-label="Where the seats agree and disagree" data-testid="conf-points">
-                  {points ? ([["Where the seats agree", points.agree], ["Where the seats disagree", points.disagree]] as const).map(([heading, items]) => (
+                <section className="conf-points" aria-label="Where the models agree and disagree" data-testid="conf-points">
+                  {points ? ([["Where the models agree", points.agree], ["Where the models disagree", points.disagree]] as const).map(([heading, items]) => (
                     <div key={heading} data-tag={heading} data-quote={items.join("\n").slice(0, 1200) || undefined}>
                       <h3 className="mock-px">{heading}</h3>
                       {items.length ? <ul>{items.map((item, i) => <li key={i}><GuestMarkdown text={item} /></li>)}</ul> : <p>Nothing listed.</p>}
                     </div>
-                  )) : <p>This Slate does not list where the seats agree and disagree. Open it to read the outcome. The next round’s Slate will list both.</p>}
+                  )) : <p>This outcome has no list of where the models agree and disagree. Open it above to read it. The next round’s outcome will list both.</p>}
                 </section>
               )}
               {running && showJump && <button type="button" className="conf-jump mock-b1" onClick={() => {
@@ -1497,7 +1504,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             <footer className="conf-mock-composer-wrap">
               {problems.length > 0 && (
                 <div className="conf-mock-problem" role="status" data-testid="conf-seat-problem">
-                  <span>{problemNames} can’t answer right now, so a round can’t start with {problems.length === 1 ? "this seat" : "these seats"}.</span>
+                  <span>{problemNames} can’t answer right now, so a round can’t start with {problems.length === 1 ? "this model" : "these models"}.</span>
                   <button type="button" className="mock-b2" disabled={locked} onClick={() => {
                     setSelectedSeat(null);
                     changeLineup(indices.filter(i => !problems.some(p => p.index === i)));
@@ -1513,7 +1520,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   onAddImages={files => void addImages(files)} onRemoveImage={image => void removeImage(image)} />
               </div>
               <p className="conf-mock-token-note" data-testid="conf-mock-token-note">
-                <span>Next round: {lineup.length} {lineup.length === 1 ? "seat" : "seats"}{nextChars > 0 && lineup.length > 0 ? `, context docs add about ${nextTokEstimate} tokens` : ""}</span>
+                <span>Next round: {lineup.length} {lineup.length === 1 ? "model" : "models"}{nextChars > 0 && lineup.length > 0 ? `, context docs add about ${nextTokEstimate} tokens` : ""}</span>
                 {latestTotals && latestTotals.replies > 0 && (
                   <span className="conf-mock-total-note">
                     {latestTotals.tokens.toLocaleString()} tokens used{roomCostText ? ` · ${roomCostText}` : ""}

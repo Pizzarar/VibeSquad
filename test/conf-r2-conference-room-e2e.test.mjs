@@ -400,7 +400,7 @@ for (const phone of [false, true]) {
       const shelf = screen.getByRole("region", { name: "Context", exact: true });
       const shelfToggle = shelf.getByRole("button", { name: /^Context/ });
       await shelfToggle.click();
-      const providerNote = shelf.getByText("Docs are sent to every seat's provider", { exact: false });
+      const providerNote = shelf.getByText("Docs are sent to every model's provider", { exact: false });
       assert.match(await providerNote.innerText(), /\(your lineup\)/);
       const chosen = [...seats.filter(seat => seat.available && seat.provider === "claude").slice(0, 2),
         seats.find(seat => seat.available && seat.provider === "codex")];
@@ -408,12 +408,12 @@ for (const phone of [false, true]) {
         await screen.getByRole("button", { name: "Add " + seat.label, exact: true }).click();
         await screen.getByTestId("conf-lineup-seat").nth(index).waitFor();
       }
-      assert.equal(await providerNote.innerText(), "Docs are sent to every seat's provider (Claude Code, Codex). Don't paste secrets.");
+      assert.equal(await providerNote.innerText(), "Docs are sent to every model's provider (Claude Code, Codex). Don't paste secrets.");
 
       const hint = shelf.getByTestId("conf-doc-cost");
-      const folded = "0 (folded into the Slate)";
+      const folded = "0 (folded into the outcome)";
       const cost = (perSeat, total, later = folded) => hint.getByText(
-        "Next round: ≈ " + perSeat + " × 3 seats ≈ " + total + " tokens · later rounds: " + later, { exact: true },
+        "Next round: ≈ " + perSeat + " × 3 models ≈ " + total + " tokens · later rounds: " + later, { exact: true },
       ).waitFor();
       const docName = shelf.getByLabel("Document name");
       const docText = shelf.getByLabel("Document text");
@@ -496,7 +496,7 @@ for (const phone of [false, true]) {
       }
       fixture.firstSeat.resolve();
       await rounds.nth(0).getByText("Complete").waitFor();
-      await renamed.getByText("In Slate · ≈ 10 tokens").waitFor();
+      await renamed.getByText("In the outcome · ≈ 10 tokens").waitFor();
       await cost(0, 0);
       const pastedBlock = '<doc name="Renamed context">\n' + pasted + '\n</doc>';
       const fileBlock = '<doc name="notes.md">\n' + markdown + '\n</doc>';
@@ -632,7 +632,7 @@ for (const phone of [false, true]) {
       const shelf = screen.getByRole("region", { name: "Context", exact: true });
       assert.equal(await shelf.getByRole("button", { name: /^Context/ }).getAttribute("aria-expanded"), "true");
       await shelf.getByRole("listitem", { name: "context.md" }).waitFor();
-      await shelf.getByText(/Docs are sent to every seat's provider/).waitFor();
+      await shelf.getByText(/Docs are sent to every model's provider/).waitFor();
       assert.equal(created.docs[0].text, inertFence);
       assert.equal(await card.count(), 0);
       assert.equal(await screen.getByTestId("conf-round").count(), 0);

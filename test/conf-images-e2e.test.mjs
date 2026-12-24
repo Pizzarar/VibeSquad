@@ -226,7 +226,7 @@ for (const phone of [false, true]) {
       const reason = grokReply.getByTestId("conf-images-not-sent-reason");
       await reason.waitFor();
       assert.ok(await reason.isVisible());
-      assert.equal(await reason.textContent(), "Images not sent · this seat can't read images, so it got the text and the file names only.");
+      assert.equal(await reason.textContent(), "Images not sent · this model can't read images, so it got the text and the file names only.");
       assert.equal(await screen.locator('[data-model="claude-sonnet-5-5"] [data-testid="conf-images-not-sent"]').count(), 0);
       if (phone) await roundThumbs.first().scrollIntoViewIfNeeded();
       else await reason.evaluate(el => el.scrollIntoView({ block: "center" }));
