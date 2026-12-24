@@ -964,17 +964,16 @@ function readTail(file, from, to) {
 const LOG_HEAD_BYTES = 64;
 /** Parsed lines of one append-only vs log, cached by (size, mtime) and extended from the last offset; a shrunk or replaced file
  * (first bytes differ) is re-read whole. Unparsable lines and non-objects are dropped, as every reader did before. */
-function logLines(file, maxBytes = Infinity) {
-  if (!logView) return readLogLines(file, maxBytes);
-  let recs = logView.get(file);
-  if (!recs) logView.set(file, recs = readLogLines(file, maxBytes).slice()); // the cache grows its array in place
-  return recs;
+function logLines(file) {
+  if (!logView) return readLogLines(file);
+  return logView.get(file) ?? [];
 }
-let logView = null; // path -> recs as first read by the running rollup step's pass (see withLogView); null outside a step
-/** Drives `it`, giving every logLines() call inside it the same lines per file. The view is set only while a step runs, so a
- * request that runs during a pause reads the live cache. */
-function* withLogView(it) {
-  const view = new Map();
+let logView = null; // path -> recs as they were when the running rollup started (see withLogView); null outside a step
+/** Drives `it`, giving every logLines() call inside it the same lines per file. All `files` are read together before the first
+ * step: a line is written to a team log and to its lane mirror, and counts from both or from neither. A log that appears later
+ * reads as empty. The view is set only while a step runs, so a request that runs during a pause reads the live cache. */
+function* withLogView(files, it) {
+  const view = new Map(files.map((f) => [f, readLogLines(f).slice()])); // the cache grows its arrays in place
   for (;;) {
     const outer = logView;
     let r;
@@ -984,7 +983,7 @@ function* withLogView(it) {
     yield r.value;
   }
 }
-function readLogLines(file, maxBytes) {
+function readLogLines(file, maxBytes = Infinity) {
   try { return logLinesUnsafe(file, maxBytes); } catch { logLineFiles.delete(file); return []; } // an unreadable entry (a directory named x.jsonl, EACCES) is skipped, as before the cache
 }
 function logLinesUnsafe(file, maxBytes) {
@@ -1018,7 +1017,7 @@ function logLinesUnsafe(file, maxBytes) {
 }
 /** True once logLines(file) is caught up (the warm loop calls this, yielding between 1 MB slices). */
 function logLinesStep(file, maxBytes) {
-  logLines(file, maxBytes);
+  readLogLines(file, maxBytes);
   const c = logLineFiles.get(file);
   return !c || c.size !== -1;
 }
@@ -5238,6 +5237,7 @@ export const usageTestHooks = {
   buildPlanScores,
   buildBurstCohorts,
   usageSteps,
+  warmUsageCaches,
   agentV2,
   foldEvent,
 };
@@ -5648,10 +5648,12 @@ function* mapSteps(list, fn, every = USAGE_STEP_EVERY) {
 }
 
 /** The /usage rollup as steps: `yield` marks a point where the async path may hand the loop back (no other effect). */
-function usageSteps(opts) { return withLogView(usageRollupSteps(opts)); }
-function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now: clock = Date.now, warmed, noSyncGit = false, forExport = false } = {}) {
-  const startedAt = clock(); // one clock reading per rollup: a run that crosses UTC midnight keeps the day it started on
-  const now = () => startedAt;
+function* usageSteps(opts = {}) {
+  const startedAt = (opts.now ?? Date.now)(); // one clock reading per rollup, before the logs: a run that crosses UTC midnight keeps the day it started on
+  const homeDir = opts.home || vibesquadHome();
+  return yield* withLogView(isForbiddenRealHome(homeDir) ? [] : vsLogFiles(homeDir), usageRollupSteps({ ...opts, now: () => startedAt }));
+}
+function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now, warmed, noSyncGit = false, forExport = false }) {
   const homeDir = home || vibesquadHome();
   const meteredSpend = forExport ? new Map() : null;
   const weekEnd = forExport ? Math.min(now(), until ? Date.parse(until) + 86400_000 - 1 : Infinity) : 0;
@@ -5682,7 +5684,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
     seen.add(file);
     let st;
     // warmed: getUsageAsync just folded it; archived + folded listing: immutable, reuse the fold without a stat
-    try { st = (warmed?.has(file) && usageFiles.get(file)) || (archived && arch.folded && !usageFiles.get(file)?.pendingMeter && usageFiles.get(file)) || refreshFile(file, statSync(file)); } catch { continue; }
+    try { st = warmed?.get(file) || (archived && arch.folded && !usageFiles.get(file)?.pendingMeter && usageFiles.get(file)) || refreshFile(file, statSync(file)); } catch { continue; }
     const agentSquad = st.team ?? laneTeams.get(st.lane) ?? null;
     allAgentSquads.push({ st, squad: agentSquad, agentId: n.slice(0, -6) });
     if (meteredSpend) {

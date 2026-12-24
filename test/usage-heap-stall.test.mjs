@@ -8,7 +8,6 @@ import { syncBuiltinESMExports } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import { clearUsageCache, getUsage, getUsageAsync, poolSpendSnapshot, readBootSizes, readUsageLedger, startUsageWarm, usageStats, usageTestHooks, warmUsageOnce } from '../server/providers-catalog.mjs';
 import { gitSpawnStats, _resetGitSpawn } from '../server/git-spawn.mjs';
 
@@ -726,14 +725,72 @@ test('usage: a turn and a vs-log line landing at any pause never mix into the ru
   };
   const { steps } = await run(-1);
   assert.ok(steps > 20);
-  // The agent logs are all taken in the first step or two. The vs log is taken at its first read, so its new lines count in
-  // every section (landed before that read) or in none.
+  // The vs logs are all taken before the first pause, the agent logs in the first step or two: nothing that lands later counts.
   for (let at = 1; at <= steps; at++) {
     const { value } = await run(at);
     assert.equal(value.totals.turns, base.totals.turns, `pause ${at}`);
-    if (!isDeepStrictEqual(value, withLate)) assert.deepEqual(value, base, `lines landing at pause ${at} of ${steps}`);
+    assert.deepEqual(value, base, `lines landing at pause ${at} of ${steps}`);
   }
   assert.equal(getUsage(opts).totals.turns, base.totals.turns + 1, 'the next rollup counts it');
+});
+
+test('usage: a line written to a team log and its lane mirror at any pause counts from both or from neither', async () => {
+  const home = buildHome(tmp(), { seed: 25, agents: 510 });
+  const ledger = path.join(home, 'runner', 'usage-ledger.jsonl');
+  const opts = { home, git: () => '', now: NOW };
+  const team = path.join(home, 'teams', 'sq-a', 'log.jsonl');
+  const mirror = path.join(home, 'logs', 'sq-a--pair.jsonl');
+  const fresh = path.join(home, 'logs', 'sq-a--fresh.jsonl'); // a lane whose first line lands mid-rollup
+  fs.mkdirSync(path.dirname(team), { recursive: true });
+  const line = (lane, type, text, at) => JSON.stringify({ ts: new Date(T0 + at).toISOString(), agent: 'Pair1', lane, team: 'sq-a', type, text, refs: [] }) + '\n';
+  const old = line('pair', 'handoff', 'first note', 8_000_000);
+  fs.appendFileSync(team, old);
+  fs.writeFileSync(mirror, old);
+  const teamBefore = fs.readFileSync(team);
+  const late = (lane) => ['handoff', 'done', 'metric'].map((type) => line(lane, type, type === 'metric' ? `boot-size role=worker provider=claude lane=${lane} chars=9000 total=9200 sys=10 plugin=20 artifact=30 brief=40 first=200 estTok=900` : 'PASS 3/3', 9_000_000)).join('');
+  const land = () => {
+    fs.appendFileSync(team, late('pair') + late('fresh'));
+    fs.appendFileSync(mirror, late('pair'));
+    fs.writeFileSync(fresh, late('fresh'));
+  };
+  clearUsageCache();
+  const base = getUsage(opts);
+  land();
+  fs.rmSync(ledger, { force: true });
+  assert.notDeepEqual(getUsage(opts), base, 'the lines do count in a later rollup');
+  const run = async (landAt) => {
+    fs.rmSync(ledger, { force: true });
+    fs.rmSync(fresh, { force: true });
+    fs.writeFileSync(team, teamBefore);
+    fs.writeFileSync(mirror, old);
+    clearUsageCache();
+    const it = usageTestHooks.usageSteps(opts);
+    let steps = 0;
+    for (let r; ;) {
+      r = it.next();
+      if (r.done) return { value: r.value, steps };
+      if (++steps === landAt) { land(); readBootSizes(home); }
+      await loopTurn();
+    }
+  };
+  const { steps } = await run(-1);
+  for (let at = 1; at <= steps; at++) assert.deepEqual((await run(at)).value, base, `lines landing at pause ${at} of ${steps}`);
+});
+
+test('usage: a turn folded by a budget check after the warm-up stays out of the rollup that warm-up was for', async () => {
+  const home = buildHome(tmp(), { seed: 26, agents: 510 });
+  const opts = { home, git: () => '', now: NOW };
+  clearUsageCache();
+  const base = getUsage(opts);
+  fs.rmSync(path.join(home, 'runner', 'usage-ledger.jsonl'), { force: true });
+  clearUsageCache();
+  const it = usageTestHooks.usageSteps({ ...opts, warmed: await usageTestHooks.warmUsageCaches(home) });
+  assert.equal(it.next().done, false); // paused with agents 500+ still to be added up
+  for (let i = 0; i < 510; i++) fs.appendFileSync(agentLog(home, i), turnLine(T0 + 9_000_000, 500));
+  await poolSpendSnapshot(home, 'claude', NOW());
+  let r;
+  do r = it.next(); while (!r.done);
+  assert.deepEqual(r.value, base);
 });
 
 test('usage: a budget check during the warm-up shares its reads and does not wait for it', async () => {
