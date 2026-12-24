@@ -49,7 +49,7 @@ import { hasStudioSlotPressure } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, projectPause, wakeState } from "./studio-scheduler.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 export { reconcileRestartWithWork, reconcileRestartWithCommitments, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
-import { matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
+import { buildHolderIndex, matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
 import { commitmentLedgerPath } from "./commitments.mjs";
 import { readPreview } from "./branch-preview.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
@@ -519,11 +519,13 @@ export function autoDrainVerdicts(leads, held, agents, teams = loadTeamsRegistry
   if (!Array.isArray(leads) || !held || !Array.isArray(held.ids) || !Array.isArray(agents)) return null;
   // Bug36 M1: a held id with no record in `agents` (spawned since the list, or the archived list failed) is a shell of
   // unknown lane: laneHolders would read it as nobody's and auto-drain its own lead. Fail closed: no verdicts at all.
-  const known = new Set(agents.map((a) => String((a && typeof a === "object" && a.meta && !a.labels ? toAgent(a) : a)?.id ?? "")));
+  const index = buildHolderIndex(agents, teams);
+  const known = new Set(index.list.map((a) => String(a?.id ?? "")));
   if (held.ids.some((id) => !known.has(String(id)))) return null;
+  const hl = held.ids.length ? holderLeads(held.ids, index.list, teams, index) : { leads: [], unresolved: [], gone: [], owners: {} };
   const out = {};
   for (const l of leads) {
-    const b = laneHolders(l.leadId, { held, agents, teams, callerTeam: l.team, callerLane: l.lane });
+    const b = laneHolders(l.leadId, { held, agents: index.list, teams, callerTeam: l.team, callerLane: l.lane, _index: index, _holderLeads: hl });
     if (b.refusal) continue; // unknown for this lead: asked
     out[l.leadId] = b.ids.length ? { ok: false, ids: b.ids, unprobedOnly: heldShells(held, b.ids).unprobedOnly } : { ok: true };
   }
@@ -1413,6 +1415,7 @@ export function createRestartRequestLoop({
   env = process.env,
   listAgents,
   listAgentsWithArchived = null,
+  getAgentsByIds = null,
   updateLeadLabels = null,
   slotPressure, warmSessionMinIdleMs,
   heldList = async () => null,
@@ -1512,8 +1515,19 @@ export function createRestartRequestLoop({
         let h = null;
         try { h = await heldList(); } catch { h = null; }
         let holders = agents;
-        if (h && listAgentsWithArchived && Array.isArray(h.ids) && h.ids.some((id) => !agents.some((a) => a?.id === id))) {
-          try { const all = await listAgentsWithArchived(); if (Array.isArray(all)) holders = all; } catch (e) { log(`restart-request: archived agent list failed: ${e?.message ?? e}`); }
+        if (h && Array.isArray(h.ids) && h.ids.length) {
+          const haveIds = new Set(agents.map((a) => a?.id));
+          const missingIds = h.ids.filter((id) => !haveIds.has(id));
+          if (missingIds.length) {
+            if (getAgentsByIds) {
+              try {
+                const extra = await getAgentsByIds(missingIds);
+                if (Array.isArray(extra)) holders = [...agents, ...extra.filter(Boolean)];
+              } catch (e) { log(`restart-request: missing held agent lookup failed: ${e?.message ?? e}`); }
+            } else if (listAgentsWithArchived) {
+              try { const all = await listAgentsWithArchived(); if (Array.isArray(all)) holders = all; } catch (e) { log(`restart-request: archived agent list failed: ${e?.message ?? e}`); }
+            }
+          }
         }
         held = h ? heldByLead(h, holders, reg) : null;
         leads = dropAsleepLeads(leads, agents, reg, asleep, held);
@@ -1812,6 +1826,7 @@ export async function startRestartRequestLoop({
     listAgents: () => backend.listAgents(),
     updateLeadLabels: (id, labels) => backend.updateAgent(id, { labels }),
     listAgentsWithArchived: () => backend.listAgents({ filter: { includeArchived: true } }),
+    getAgentsByIds: (ids) => Promise.all(ids.map((id) => backend.fetchAgent(id).then((r) => r?.agent ?? null, () => null))),
     heldList: async () => heldListFromHealth(await backend.rc.request("GET", "/health", undefined, { restartWait: false })),
     drain: {
       set: (req) => backend.rc.request("POST", "/drain/request", requestDrainBody(req), { restartWait: false }),

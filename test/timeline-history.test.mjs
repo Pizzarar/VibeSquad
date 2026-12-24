@@ -91,6 +91,10 @@ test("parseWorktreeFromCwd and parseMergeSubjectUnit handle edge cases", () => {
   assert.equal(parseMergeSubjectUnit("Merge my-unit r2: rename file (@art)"), "my-unit");
   assert.equal(parseMergeSubjectUnit("Merge my-unit (@bug)"), "my-unit");
   assert.equal(parseMergeSubjectUnit("Merge my-unit(@bug)"), "my-unit");
+  assert.equal(parseMergeSubjectUnit("Merge branch 'desk-answer-store' into desk-one-decide"), "desk-answer-store");
+  assert.equal(parseMergeSubjectUnit("Merge branch 'darkroom-bin-windowing' (idea-2557)"), "darkroom-bin-windowing");
+  assert.equal(parseMergeSubjectUnit("Merge commit 'd7bc9004' into hub48-landing"), null);
+  assert.equal(parseMergeSubjectUnit("Merge branch 'feat/x' into main"), null);
   assert.equal(parseMergeSubjectUnit("Merge origin/master into my-unit"), null);
   assert.equal(parseMergeSubjectUnit("merge(@bug): something"), null);
 });

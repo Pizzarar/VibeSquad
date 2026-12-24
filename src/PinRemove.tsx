@@ -1,12 +1,13 @@
 // Remove team (docs/PLAN_BUGS_BATCH1.md block 1): the Team ⋯ menu's confirm dialog.
 // Lists the agents that will be archived and the worktrees/branches; "Also delete worktrees + branches"
 // is off by default and disabled when another live team shares the folders.
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Pin } from "./pins";
 import { removePin } from "./pinActions";
 import { removeTeamPlan, type WorktreeResult } from "./pinRemoveLogic";
-import { loadArchived, usePaseo } from "./paseo";
+import { isLocallyDeletedArchived, usePaseo } from "./paseo";
+import { useArchivedQuery } from "./archivedQuery";
 import { getTeams, resolve } from "./teams";
 import { Modal } from "./TeamActions";
 import { restoreFocusReturn } from "./ctxMenuLogic";
@@ -16,7 +17,7 @@ type Phase = { kind: "confirm" } | { kind: "busy" } | { kind: "error"; message: 
 /** `displayName` + `noun="lane"` (Normal mode): name the dialog after the sidebar row and say "lane" instead of "team". Default wording (Psycho) is unchanged. */
 export function RemoveTeamDialog({ pin, onClose, displayName, noun = "team", returnTo }: { pin: Pin; onClose: () => void; displayName?: string; noun?: "team" | "lane"; returnTo?: unknown }) {
   const name = displayName || pin.lane.name;
-  const { agents, workspaces, archivedAgents, archivedStatus } = usePaseo();
+  const { agents, workspaces, archivedAgents } = usePaseo();
   const [deleteWorktrees, setDeleteWorktrees] = useState(false);
   const [phase, setPhase] = useState<Phase>({ kind: "confirm" });
   // idea-543: Cancel / Escape hands focus back to the ⋯ (or row) that opened the menu (Normal mode passes returnTo; Psycho's Modal restores its own opener).
@@ -24,8 +25,23 @@ export function RemoveTeamDialog({ pin, onClose, displayName, noun = "team", ret
     onClose();
     restoreFocusReturn(returnTo);
   };
-  // Archived agents can point at worktrees the live ones have left.
-  useEffect(() => void (archivedStatus === "idle" && loadArchived()), [archivedStatus]);
+  // Archived agents can point at worktrees the live ones have left: fetch only this lane's slim records on demand.
+  const laneKeys = useMemo(() => [pin.lane.id, ...(pin.lane.aliases ?? [])], [pin.lane.id, pin.lane.aliases]);
+  const archivedOpts = useMemo(
+    () => ({ slim: true, team: pin.squad.id, lane: laneKeys, limit: 200 }),
+    [pin.squad.id, laneKeys],
+  );
+  const archivedQuery = useArchivedQuery(archivedOpts);
+  const archivedForPlan = useMemo(() => {
+    const byId = new Map<string, (typeof archivedQuery.agents)[number]>();
+    for (const a of archivedAgents.values()) {
+      if (!isLocallyDeletedArchived(a.id)) byId.set(a.id, a);
+    }
+    for (const a of archivedQuery.agents) {
+      if (!byId.has(a.id)) byId.set(a.id, a);
+    }
+    return [...byId.values()];
+  }, [archivedAgents, archivedQuery.agents]);
 
   const plan = useMemo(
     () =>
@@ -34,10 +50,10 @@ export function RemoveTeamDialog({ pin, onClose, displayName, noun = "team", ret
         laneId: pin.lane.id,
         teams: getTeams(),
         members: resolve(agents),
-        archived: [...archivedAgents.values()],
+        archived: archivedForPlan,
         workspaces: [...workspaces.values()],
       }),
-    [pin.squad.id, pin.lane.id, agents, archivedAgents, workspaces],
+    [pin.squad.id, pin.lane.id, agents, archivedForPlan, workspaces],
   );
   const canDelete = !plan.sharedWith && plan.worktrees.length > 0;
 
@@ -102,7 +118,9 @@ export function RemoveTeamDialog({ pin, onClose, displayName, noun = "team", ret
                 ))}
               </ul>
             )}
-            <div className="pin-remove-section">{plan.worktrees.length ? "Worktrees + branches:" : "No worktrees."}</div>
+            <div className="pin-remove-section">
+              {plan.worktrees.length ? "Worktrees + branches:" : archivedQuery.loading ? "Checking archived worktrees…" : "No worktrees."}
+            </div>
             {plan.worktrees.length > 0 && (
               <ul className="pin-remove-list">
                 {plan.worktrees.map((w) => (

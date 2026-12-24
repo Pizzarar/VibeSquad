@@ -1006,8 +1006,12 @@ test("backstage folds unowned assistant replies to agent work into the same chec
     }
     const run = runs.get(entries[4]);
     assert.ok(run);
-    for (const idx of [5, 6, 7, 8, 9, 10, 11]) {
+    const foldedEnd = compactOverlordChat ? 10 : 11;
+    for (let idx = 5; idx <= foldedEnd; idx++) {
       assert.equal(runs.get(entries[idx]), run, `agent work and unowned reply ${idx} must share one backstage run`);
+    }
+    if (compactOverlordChat) {
+      assert.equal(runs.has(entries[11]), false, "newest finished reply stays readable in One Chat");
     }
     assert.equal(run.count, 2);
   }

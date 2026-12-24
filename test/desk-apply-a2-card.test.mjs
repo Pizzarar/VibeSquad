@@ -12,7 +12,7 @@ function componentUrl(name, imports = {}) {
   return moduleUrl(code.replace(/from "([^"]+)"/g, (_, s) => `from ${JSON.stringify(imports[s] ?? import.meta.resolve(s))}`));
 }
 const { ProposalApplyView } = await import(componentUrl("ProposalApplyCard", {
-  "./userName": moduleUrl("export const useDeviceRole = () => 'owner';"),
+  "./userName": moduleUrl("export const getDeviceRole = () => 'owner'; export const getLocalReadOnly = () => false; export const useDeviceRole = () => 'owner'; export const useLocalReadOnly = () => false;"),
   "./useSkin": moduleUrl("export const useSkin = () => false;"),
   "./pinActions": moduleUrl("export const openBriefEditor = () => {};"),
   "./proposalApplyLogic": new URL("../src/proposalApplyLogic.ts", import.meta.url).href,

@@ -239,6 +239,7 @@ html[data-skin="final-mock"] .fg-seg {
 }
 
 html[data-skin="final-mock"] .fg-seg:is([data-state="built"], [data-state="live"]) { border-color: var(--fg-solid); background: var(--fg-solid); }
+html[data-skin="final-mock"] .fg-seg[data-state="doneNoCode"] { border-style: dashed; border-color: var(--fg-edge); }
 html[data-skin="final-mock"] .fg-seg[data-state="idle"] { border-color: var(--fg-idle); background: var(--fg-idle); }
 html[data-skin="final-mock"] .fg-seg:is([data-state="building"], [data-state="checking"]) {
   border-color: var(--emerald, #79dfa8);
@@ -306,6 +307,7 @@ html[data-skin="final-mock"] .fg-piece[data-state="waiting"] .fg-piece-state { c
 
 html[data-skin="final-mock"] .fg-mark { flex: none; width: 9px; height: 9px; box-sizing: border-box; border: 2px solid var(--fg-edge); }
 html[data-skin="final-mock"] .fg-piece:is([data-state="built"], [data-state="live"]) .fg-mark { border-color: var(--fg-solid); background: var(--fg-solid); }
+html[data-skin="final-mock"] .fg-piece[data-state="doneNoCode"] .fg-mark { border-style: dashed; border-color: var(--fg-edge); }
 html[data-skin="final-mock"] .fg-piece:is([data-state="building"], [data-state="checking"]) .fg-mark { border-color: var(--emerald, #79dfa8); background: var(--emerald, #79dfa8); }
 html[data-skin="final-mock"] .fg-piece:is([data-state="neverStarted"], [data-state="frozen"]) .fg-mark { border-color: var(--hot-pink, #ff68a8); }
 html[data-skin="final-mock"] .fg-piece[data-state="waiting"] .fg-mark { border-color: var(--amber, #ffc46c); background: var(--amber, #ffc46c); }

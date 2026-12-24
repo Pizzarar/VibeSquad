@@ -3,11 +3,14 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
+import { tryCreateLock } from "../runner/lock.mjs";
 import {
   ANDROID_ACTIVITY,
   ANDROID_PACKAGE,
@@ -1316,4 +1319,339 @@ test("L3: scratch cleanup removes managed-scratch registry records on success, c
   }));
   createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot });
   assert.equal(readScratchRecords(scratchRoot).length, 0, "registry record must be removed after restart recovery");
+});
+
+// ---- P5a2 Tier A review leftover regression tests (M1, L1, L3) ----
+
+// P5a2 M1: cross-process per-device occupancy lock (live second process past staleMs, unabortable install past staleMs, crashed/reused owner, unsure owner TTL)
+test("P5a2 M1: cross-process device occupancy never expires a proven live owner by age (install or CANCELLED_INSTALL_IN_FLIGHT), reaps dead/reused owners immediately, and bounds unsure owners", async () => {
+  const repo = makeGitRepo("repo-p5a2-m1");
+  const { home, scratchRoot } = makeSandbox("sb-p5a2-m1");
+  const deployModUrl = pathToFileURL(join(import.meta.dirname, "..", "server", "device-deploy.mjs")).href;
+  const STALE_MS = 100;
+  const HOLD_PAST_STALE_MS = STALE_MS * 5 + 50; // 5.5x deviceLockStaleMs
+
+  // Helper to spawn a real second Node process running createDeviceDeployManager against the same home.
+  function spawnPeerDeployer(name, { cancelDuringInstall = false } = {}) {
+    const dir = join(work, name);
+    mkdirSync(dir, { recursive: true });
+    const readyFile = join(dir, "ready.json");
+    const cancelledFile = join(dir, "cancelled.json");
+    const releaseFile = join(dir, "release");
+    const scriptPath = join(dir, "peer.mjs");
+    writeFileSync(scriptPath, `
+      import { existsSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      import { createDeviceDeployManager } from ${JSON.stringify(deployModUrl)};
+      const mgr = createDeviceDeployManager({
+        repoRoot: ${JSON.stringify(repo.dir)},
+        home: ${JSON.stringify(home)},
+        scratchRoot: ${JSON.stringify(scratchRoot)},
+        cancelWaitMs: 80,
+        builder: async ({ outDir, target, sha }) => {
+          const p = join(outDir, \`VibeSquad-preview-\${target}.apk\`);
+          writeFileSync(p, \`APK:\${sha}\`);
+          return p;
+        },
+      });
+      let installEntered;
+      const enteredP = new Promise((r) => { installEntered = r; });
+      const host = {
+        kind: "fake",
+        targetKey: "fake-peer",
+        async listDevices() { return [{ id: ${JSON.stringify(ID)}, serial: ${JSON.stringify(ID)}, state: "device", kind: "emulator" }]; },
+        async install() {
+          installEntered();
+          while (!existsSync(${JSON.stringify(releaseFile)})) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          return { ok: true, stageCleanup: "ok" };
+        },
+        async shell() { return { code: 0, stdout: "", stderr: "" }; },
+      };
+      const job = await mgr.startDeploy({ host, deviceId: ${JSON.stringify(ID)}, ref: "main" });
+      await enteredP;
+      writeFileSync(${JSON.stringify(readyFile)}, JSON.stringify({ pid: process.pid, jobId: job.jobId }));
+      if (${JSON.stringify(cancelDuringInstall)}) {
+        const c = await mgr.cancelDeploy(${JSON.stringify(ID)});
+        writeFileSync(${JSON.stringify(cancelledFile)}, JSON.stringify(c));
+      }
+      await mgr.waitForDeploy(${JSON.stringify(ID)});
+    `);
+    const child = spawn(process.execPath, [scriptPath], { stdio: "ignore" });
+    return { child, readyFile, cancelledFile, releaseFile };
+  }
+
+  const { routes, port } = await startServer({
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      deviceLockStaleMs: STALE_MS,
+      builder: async ({ outDir, target, sha }) => {
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+
+  const children = [];
+  const lockPath = join(deployStateDir("repo-p5a2-m1", home), `device-${ID}.lock`);
+  try {
+    // 1a. Live second process holds the device slot well past 5x deviceLockStaleMs during install -> MUST still answer 409 DEPLOY_BUSY
+    const peer1 = spawnPeerDeployer("peer-live", { cancelDuringInstall: false });
+    children.push(peer1.child);
+    const ready1 = await waitUntil(() => existsSync(peer1.readyFile) ? JSON.parse(readFileSync(peer1.readyFile, "utf8")) : null);
+
+    await new Promise((r) => setTimeout(r, HOLD_PAST_STALE_MS));
+    // reconcileOnStart on a fresh manager must also keep a proven live owner's lock past staleMs
+    createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot, deviceLockStaleMs: STALE_MS });
+    assert.equal(existsSync(lockPath), true, "reconcileOnStart must not reap a proven live owner lock past staleMs");
+
+    const busy1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(busy1.status, 409, "proven live owner held past 5x deviceLockStaleMs during install must still get 409");
+    assert.equal(busy1.body.code, "DEPLOY_BUSY");
+    assert.equal(busy1.body.job?.jobId, ready1.jobId, "second server must return the peer's running job");
+
+    // Release peer1's install and wait for it to exit -> our server can now deploy
+    writeFileSync(peer1.releaseFile, "go");
+    await waitUntil(() => !pidAlive(peer1.child.pid));
+    const afterPeer1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(afterPeer1.status, 202);
+    assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+
+    // 1b. Live second process cancels during unabortable install (CANCELLED_INSTALL_IN_FLIGHT) and holds well past 5x deviceLockStaleMs -> MUST still answer 409
+    const peerCancel = spawnPeerDeployer("peer-live-cancel", { cancelDuringInstall: true });
+    children.push(peerCancel.child);
+    await waitUntil(() => existsSync(peerCancel.cancelledFile));
+    await new Promise((r) => setTimeout(r, HOLD_PAST_STALE_MS));
+
+    createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot, deviceLockStaleMs: STALE_MS });
+    assert.equal(existsSync(lockPath), true, "reconcileOnStart must not reap a proven live owner lock after CANCELLED_INSTALL_IN_FLIGHT");
+
+    const busyCancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(busyCancel.status, 409, "proven live owner held past 5x deviceLockStaleMs after CANCELLED_INSTALL_IN_FLIGHT must still get 409");
+    assert.equal(busyCancel.body.code, "DEPLOY_BUSY");
+    assert.equal(busyCancel.body.job?.code, "CANCELLED_INSTALL_IN_FLIGHT");
+
+    writeFileSync(peerCancel.releaseFile, "go");
+    await waitUntil(() => !pidAlive(peerCancel.child.pid));
+    const afterPeerCancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(afterPeerCancel.status, 202);
+    assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+
+    // 2a. Crashed second process (SIGKILL while holding slot) -> our already-running server reaps the dead lock immediately and succeeds
+    const peer2 = spawnPeerDeployer("peer-crash");
+    children.push(peer2.child);
+    await waitUntil(() => existsSync(peer2.readyFile));
+    peer2.child.kill("SIGKILL");
+    await waitUntil(() => !pidAlive(peer2.child.pid));
+
+    const afterCrash = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(afterCrash.status, 202, "dead peer lock must be reaped immediately so a new deploy succeeds");
+    assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+
+    // 2b. Live PID with mismatched processStart (PID reuse) -> reaped immediately even when startedAt is fresh
+    const reusedPidOwner = spawnSleeper();
+    children.push(reusedPidOwner);
+    writeFileSync(lockPath, JSON.stringify({
+      pid: reusedPidOwner.pid,
+      startedAt: Date.now(),
+      token: "reused-tok",
+      processStart: "old-boot/1",
+      jobId: "dep_reused_01",
+      deviceId: ID,
+    }));
+    const afterReuse = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(afterReuse.status, 202, "mismatched processStart (PID reuse) must be reaped immediately");
+    assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+
+    // 3a. Unsure owner (live PID with null processStart) blocks while fresh, then expires after deviceLockStaleMs
+    const unsureOwner = spawnSleeper();
+    children.push(unsureOwner);
+    writeFileSync(lockPath, JSON.stringify({
+      pid: unsureOwner.pid,
+      startedAt: Date.now(),
+      token: "unsure-tok",
+      processStart: null,
+      jobId: "dep_unsure_01",
+      deviceId: ID,
+    }));
+    const busyFresh = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(busyFresh.status, 409);
+    assert.equal(busyFresh.body.code, "DEPLOY_BUSY");
+
+    await new Promise((r) => setTimeout(r, STALE_MS + 60));
+    const afterStale = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(afterStale.status, 202, "unsure owner lock (missing processStart) must expire once staleMs elapses");
+    assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+
+    // 3b. Unsure owner (live PID with recorded processStart, but getProcessStart unreadable/undefined) expires after deviceLockStaleMs
+    const unreadableStartServer = await startServer({
+      deployOpts: {
+        repoRoot: repo.dir,
+        home,
+        scratchRoot,
+        deviceLockStaleMs: STALE_MS,
+        getProcessStart: () => undefined,
+        builder: async ({ outDir, target, sha }) => {
+          const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+          writeFileSync(p, `APK:${sha}`);
+          return p;
+        },
+      },
+    });
+    writeFileSync(lockPath, JSON.stringify({
+      pid: unsureOwner.pid,
+      startedAt: Date.now(),
+      token: "unreadable-tok",
+      processStart: "some-boot/42",
+      jobId: "dep_unreadable_01",
+      deviceId: ID,
+    }));
+    const busyUnreadable = await api(unreadableStartServer.port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(busyUnreadable.status, 409, "unreadable processStart owner must block while fresh");
+
+    await new Promise((r) => setTimeout(r, STALE_MS + 60));
+    const afterUnreadableStale = await api(unreadableStartServer.port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(afterUnreadableStale.status, 202, "unreadable processStart owner must expire once staleMs elapses");
+    assert.equal((await unreadableStartServer.routes.deploy.waitForDeploy(ID)).phase, "done");
+  } finally {
+    for (const c of children) {
+      try { c.kill("SIGKILL"); } catch {}
+    }
+    for (const c of children) {
+      if (c.pid && pidAlive(c.pid)) {
+        try { await waitUntil(() => !pidAlive(c.pid), 2000, 10); } catch {}
+      }
+    }
+  }
+});
+
+// P5a2 L1: pruneApkCache cannot unlink an APK out from under a concurrent pin/acquire
+test("P5a2 L1: pruneApkCache and acquireCachedApk are serialized so a concurrent pin is never unlinked", async () => {
+  const repo = makeGitRepo("repo-p5a2-l1");
+  const { home, scratchRoot } = makeSandbox("sb-p5a2-l1");
+  repo.g("checkout", "-b", "v2");
+  writeFileSync(join(repo.dir, "v2.txt"), "v2\n");
+  repo.g("add", ".");
+  repo.g("commit", "-m", "v2");
+  repo.g("checkout", "main");
+
+  const baseHost = createFakeDeviceHost({
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [
+      { id: ID, serial: ID, state: "device", kind: "emulator" },
+      { id: ID2, serial: ID2, state: "device", kind: "emulator" },
+    ],
+  });
+
+  let install2SawApk = null;
+  const host2 = {
+    ...baseHost,
+    targetKey: "fake-l1-host2",
+    async install(_id, apkPath) {
+      install2SawApk = existsSync(apkPath);
+      return { ok: true, stageCleanup: "ok" };
+    },
+  };
+
+  const makeBuilder = () => async ({ outDir, target, sha }) => {
+    const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+    writeFileSync(p, `APK:${sha}:${target}`);
+    return p;
+  };
+
+  let raced = false;
+  let mgr2StartPromise = null;
+  const mgr2 = createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot, maxCachedApks: 1, builder: makeBuilder() });
+  const mgr1 = createDeviceDeployManager({
+    repoRoot: repo.dir,
+    home,
+    scratchRoot,
+    maxCachedApks: 1,
+    builder: makeBuilder(),
+    onBeforePruneUnlink: async () => {
+      if (raced) return;
+      raced = true;
+      // Launch mgr2 deploying "main" right after pruneApkCache has snapshotted the folder and before it unlinks main's APK.
+      mgr2StartPromise = mgr2.startDeploy({ host: host2, deviceId: ID2, ref: "main" });
+      await new Promise((r) => setTimeout(r, 80));
+    },
+  });
+
+  // Prime cache with "main"
+  await mgr1.startDeploy({ host: baseHost, deviceId: ID, ref: "main" });
+  assert.equal((await mgr1.waitForDeploy(ID)).phase, "done");
+
+  // Deploy "v2" -> triggers pruneApkCache (maxCachedApks: 1), pausing between snapshot and unlink while mgr2 tries to acquire "main"
+  await mgr1.startDeploy({ host: baseHost, deviceId: ID, ref: "v2" });
+  const d1 = await mgr1.waitForDeploy(ID);
+  assert.equal(d1.phase, "done");
+  assert.equal(raced, true, "onBeforePruneUnlink must have fired");
+
+  await mgr2StartPromise;
+  const d2 = await mgr2.waitForDeploy(ID2);
+  assert.equal(d2.phase, "done");
+  assert.equal(install2SawApk, true, "installer must never receive an APK unlinked by a concurrent prune");
+});
+
+// P5a2 L3: cache hit at preflight that misses after queue wait fails as MISSING_TOOLCHAIN (not BUILD_FAILED)
+test("P5a2 L3: cache miss after queue wait re-checks toolchain and fails with MISSING_TOOLCHAIN", async () => {
+  const repo = makeGitRepo("repo-p5a2-l3");
+  const { home, scratchRoot } = makeSandbox("sb-p5a2-l3");
+
+  // Pre-populate a valid cached APK + sha256 sidecar so startDeploy preflight skips checkToolchain
+  const cacheDir = apkCacheDir("repo-p5a2-l3", home);
+  mkdirSync(cacheDir, { recursive: true });
+  const apkFile = join(cacheDir, `${repo.sha.toLowerCase()}-x86_64.apk`);
+  const content = "CACHED_APK_BYTES";
+  writeFileSync(apkFile, content);
+  writeFileSync(`${apkFile}.sha256`, `${createHash("sha256").update(content).digest("hex")}\n`);
+
+  const localHost = {
+    kind: "local",
+    targetKey: "local-l3-test",
+    async listDevices() { return [{ id: ID, serial: ID, state: "device", kind: "emulator" }]; },
+    async install() { return { ok: true, stageCleanup: "ok" }; },
+    async shell() { return { code: 0, stdout: "", stderr: "" }; },
+  };
+
+  let toolchainChecks = 0;
+  const mgr = createDeviceDeployManager({
+    repoRoot: repo.dir,
+    home,
+    scratchRoot,
+    checkToolchain: () => {
+      toolchainChecks++;
+      throw new DeployError("MISSING_TOOLCHAIN", "Cannot build Android preview APK: missing Android SDK", { status: 503, missing: ["Android SDK"] });
+    },
+  });
+
+  // Hold the cross-process host build lock with a live peer PID so the job queues after preflight
+  const blocker = spawnSleeper();
+  const buildLockPath = join(deployStateDir("repo-p5a2-l3", home), "build-local-l3-test.lock");
+  try {
+    assert.equal(tryCreateLock(buildLockPath, blocker.pid, { body: { token: "hold", processStart: processStart(blocker.pid) }, budgetMs: 0 }), true);
+
+    const job = await mgr.startDeploy({ host: localHost, deviceId: ID, ref: "main" });
+    assert.equal(job.phase, "queued");
+    assert.equal(toolchainChecks, 0, "preflight should skip checkToolchain on a valid cache hit");
+
+    // Evict the cached APK while the job is waiting for the host build slot, then release the lock
+    rmSync(apkFile, { force: true });
+    rmSync(`${apkFile}.sha256`, { force: true });
+    rmSync(buildLockPath, { force: true });
+
+    const done = await mgr.waitForDeploy(ID);
+    assert.equal(done.phase, "failed");
+    assert.equal(done.code, "MISSING_TOOLCHAIN", "cache miss after queue wait must report MISSING_TOOLCHAIN, not BUILD_FAILED");
+    assert.equal(toolchainChecks, 1, "checkToolchain must run on the actual build path");
+    assert.equal(readScratchRecords(scratchRoot).length, 0, "no scratch should be created when toolchain is missing");
+  } finally {
+    try { blocker.kill("SIGKILL"); } catch {}
+    try { rmSync(buildLockPath, { force: true }); } catch {}
+  }
 });

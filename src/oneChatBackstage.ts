@@ -4,7 +4,7 @@
 // and material blockers visible in the main One Chat thread.
 
 import { hasOneChatAck } from "./oneChatAck.ts";
-import { isConversationBoundary } from "./oneChatHandoff.ts";
+import { isConversationBoundary, isHandoffBootEntry } from "./oneChatHandoff.ts";
 
 export type BackstageCategory = "handoffs" | "restarts" | "routing" | "status";
 
@@ -172,6 +172,47 @@ function mergeCategories(existing: BackstageCategory[], incoming: BackstageCateg
   return CATEGORY_ORDER.filter((c) => set.has(c));
 }
 
+/** True when `entries` contains at least one readable message authored by the owner (not agent traffic, server pings, or boot prompts). */
+export function hasOwnerReadableMessage(entries: readonly BackstageEntryLike[]): boolean {
+  for (const entry of entries) {
+    const it = entry?.item;
+    if (!it || typeof it !== "object" || it.type !== "user_message") continue;
+    if (it.owner === false) continue;
+    if (isAgentTrafficItem(it)) continue;
+    if (entry.turnOwner && entry.turnOwner !== "owner") continue;
+    if (isHandoffBootEntry(entry)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Newest non-empty assistant reply whose enclosing turn has finished (`turnEnd`, `ownerBoundary`,
+ * conversation boundary, or a subsequent non-queued user turn). Partial streaming replies return null
+ * so the previous finished reply stays visible while a new turn is still running.
+ */
+export function findLatestFinishedReply<T extends BackstageEntryLike>(entries: readonly T[]): T | null {
+  let sawTurnEnd = false;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (!entry) continue;
+    if (isConversationBoundary(entry)) {
+      sawTurnEnd = true;
+      continue;
+    }
+    if (entry.item?.type === "assistant_message") {
+      const text = typeof entry.item.text === "string" ? entry.item.text : "";
+      if ((entry.turnEnd || entry.ownerBoundary || sawTurnEnd) && text.trim().length > 0) {
+        return entry;
+      }
+    }
+    if (entry.turnEnd || entry.ownerBoundary || (entry.item?.type === "user_message" && !entry.turnOwnerQueued)) {
+      sawTurnEnd = true;
+    }
+  }
+  return null;
+}
+
 export function computeBackstageRuns<T extends BackstageEntryLike>(
   entries: readonly T[],
   compactOverlordChat: boolean,
@@ -180,9 +221,12 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
     isFailedTool: (item: any) => boolean;
     /** idea-3139: a tool call open right now. Its row stays out of the fold; the rest of its turn folds as usual. */
     isOpenTool?: (entry: T) => boolean;
+    /** Keep the newest finished assistant reply readable even when an agent or server started that turn. Defaults to `compactOverlordChat`. */
+    keepLatestReply?: boolean;
   },
 ): Map<T, BackstageRun> {
   const isOpen = (entry: T) => opts.isOpenTool?.(entry) ?? false;
+  const latestFinishedReply = (opts.keepLatestReply ?? compactOverlordChat) ? findLatestFinishedReply(entries) : null;
   const runs = new Map<T, BackstageRun>();
   let run: BackstageRun | undefined;
   const lastBoundary = entries.reduce((last, entry, idx) => (isConversationBoundary(entry) ? idx : last), -1);
@@ -269,18 +313,35 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
           }
         }
         run = undefined;
-      } else if (!turn.every(isOpen)) {
+      } else if (!turn.every((entry) => isOpen(entry) || entry === latestFinishedReply)) {
         const categories = classifyBackstageTurn(turn);
-        if (!run) {
-          run = {
-            key: runKeyAt(start, first),
-            count: 0,
-            categories: [],
-          };
+        let folded = false;
+        for (let k = 0; k < turn.length; k++) {
+          const entry = turn[k];
+          if (isOpen(entry)) continue;
+          if (entry === latestFinishedReply) {
+            // Leave the newest finished reply visible in place and end the run so backstage rows stay contiguous.
+            run = undefined;
+            folded = false;
+            continue;
+          }
+          if (!run) {
+            run = {
+              key: runKeyAt(start + k, entry),
+              count: 0,
+              categories: [],
+            };
+          }
+          if (!folded) {
+            run.count++;
+            run.categories = mergeCategories(run.categories, categories);
+            folded = true;
+          }
+          runs.set(entry, run);
         }
-        run.count++;
-        run.categories = mergeCategories(run.categories, categories);
-        for (const entry of turn) if (!isOpen(entry)) runs.set(entry, run);
+        if (latestFinishedReply && turn.includes(latestFinishedReply)) {
+          run = undefined;
+        }
       }
     }
     start = end;

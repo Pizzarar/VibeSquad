@@ -611,6 +611,80 @@ test("follow-up 8: confirmedBuiltNotLivePieces omits TASKS.json done units when 
   );
 });
 
+test("true states: calmSplitPieces keeps doneNoCode visible and calmSingleStateWord reads plainly", () => {
+  const pieces = [
+    { key: "a", state: "built" },
+    { key: "b", state: "live" },
+    { key: "c", state: "doneNoCode" },
+    { key: "d", state: "notStarted" },
+  ];
+  const hidden = calmSplitPieces(pieces, false);
+  assert.deepEqual(hidden.shown.map((p) => p.key), ["d", "c"]);
+  assert.equal(hidden.finishedCount, 2);
+  assert.equal(calmSingleStateWord("doneNoCode"), "Marked done, no code recorded");
+});
+
+test("true states: confirmedBuiltNotLivePieces includes pending restart and excludes unknown or doneNoCode", () => {
+  const history = {
+    generatedAt: now,
+    runningVersionState: "checked",
+    workRunning: { "w-pend": false, "w-unk": "unknown", "w-live": true },
+    units: [
+      { unit: "u-pend", feature: "Ship", kind: null, writerStartAt: ago(10), lastEventAt: ago(2), landedAt: ago(1), landedSha: "a".repeat(40), inRunningVersion: false },
+      { unit: "u-unk", feature: "Ship", kind: null, writerStartAt: ago(10), lastEventAt: ago(2), landedAt: ago(1), landedSha: "b".repeat(40), inRunningVersion: "unknown" },
+    ],
+  };
+  const feed = {
+    projectId: P,
+    pending: [],
+    now,
+    status: {
+      projects: {},
+      work: [
+        work("w-pend", "done", { nextAction: "Pending", publish: { state: "published", sha: "c".repeat(40) } }),
+        work("w-unk", "done", { nextAction: "Unknown", publish: { state: "published", sha: "d".repeat(40) } }),
+      ],
+      laneNext: { [`${P}/core`]: [plan("open", "todo", { feature: "Ship" })] },
+      laneFeatureUnits: { [`${P}/core`]: [
+        plan("u-pend", "done", { feature: "Ship", codeState: "found" }),
+        plan("u-unk", "done", { feature: "Ship", codeState: "found" }),
+        plan("u-nocode", "done", { feature: "Ship", codeState: "missing" }),
+      ] },
+      history,
+    },
+    history,
+    views: [{ team: { id: P, lanes: [{ id: "core", name: "Core" }] }, lanes: [{ lane: { id: "core", name: "Core" }, members: [] }] }],
+  };
+  const timing = buildFeatureTimelineTiming(feed);
+  const grouped = groupFeatures(timing, feed);
+  const confirmed = confirmedBuiltNotLivePieces(grouped.groups, timing, feed);
+  const keys = confirmed.map((p) => p.key).sort();
+  assert.ok(keys.some((k) => k.includes("u-pend")), `expected u-pend in ${JSON.stringify(keys)}`);
+  assert.ok(keys.some((k) => k.includes("w-pend")), `expected w-pend in ${JSON.stringify(keys)}`);
+  assert.ok(!keys.some((k) => k.includes("u-unk")), `did not expect u-unk in ${JSON.stringify(keys)}`);
+  assert.ok(!keys.some((k) => k.includes("w-unk")), `did not expect w-unk in ${JSON.stringify(keys)}`);
+  assert.ok(!keys.some((k) => k.includes("u-nocode")), `did not expect u-nocode in ${JSON.stringify(keys)}`);
+
+  // L1: unknown live-state built pieces carry a plain-words hint instead of reading plain "Built" or "Built, not live".
+  assert.equal(calmSingleStateWord("built", true), "Built, live unknown");
+  assert.equal(calmSingleStateWord("built", false), "Built, not live");
+  const confirmedKeys = new Set(confirmed.map((p) => p.key));
+  const ship = grouped.groups.find((g) => g.title === "Ship");
+  const liveUnknownKeys = new Set(ship.pieces.filter((p) => p.state === "built" && !confirmedKeys.has(p.key)).map((p) => p.key));
+  assert.match(calmStatusLine(ship, false, liveUnknownKeys), /1 built, 1 built \(live unknown\)/);
+  assert.equal(
+    calmStatusLine({ pieces: [{ key: "u-unk", title: "U", state: "built", rowKey: null, agentIds: [], actionableItems: [] }], statusLine: "All built, not live yet" }, false, new Set(["u-unk"])),
+    "Built, live unknown",
+  );
+  assert.equal(
+    calmStatusLine({ pieces: [
+      { key: "u-1", title: "U1", state: "built", rowKey: null, agentIds: [], actionableItems: [] },
+      { key: "u-2", title: "U2", state: "built", rowKey: null, agentIds: [], actionableItems: [] },
+    ], statusLine: "All built, not live yet" }, false, new Set(["u-1", "u-2"])),
+    "All built, live unknown",
+  );
+});
+
 test("follow-up 5: calmSplitPieces keeps every non-finished state visible", () => {
   const pieces = [
     { key: "b", title: "Building", state: "building" },

@@ -4,6 +4,7 @@ import { formatObjectRef } from "./objectRef";
 import { resolvePaletteDestination, routePaletteAsk, type PaletteTarget } from "./paletteRouting";
 import { hubPinForSquad, isLive, isRemovedLane } from "./pins";
 import { sendMessage } from "./paseo";
+import { mergeArchivedMembers, useArchivedQuery } from "./archivedQuery";
 import { draftContextPrefix, draftInOneChat, oneChatOnScreen, paletteFoldOn } from "./paletteOneChat";
 import { resolveRightChatTarget } from "./skyZonesLogic";
 import { chooseFallbackChat } from "./overlordFallbackChoice";
@@ -1037,13 +1038,27 @@ export function CommandPaletteHost(props: {
   const bindingsRef = useRef(bindings);
   bindingsRef.current = bindings;
 
-  const all = useMemo(() => [...props.members, ...props.archived], [props.members, props.archived]);
+  const paletteOpen = mode === "palette";
+  const searchOpen = mode === "search";
+  const archivedOpts = useMemo(
+    () => (paletteOpen
+      ? { slim: true, q: q.trim() || undefined, sort: "updated" as const, limit: 50 }
+      : searchOpen
+        ? { slim: true, sort: "updated" as const, limit: 50 }
+        : null),
+    [paletteOpen, searchOpen, q],
+  );
+  const archivedQuery = useArchivedQuery(archivedOpts, { debounceMs: 150 });
+  const archivedAll = useMemo(
+    () => mergeArchivedMembers(props.archived, archivedQuery.members),
+    [props.archived, archivedQuery.members],
+  );
+  const all = useMemo(() => [...props.members, ...archivedAll], [props.members, archivedAll]);
   const allRef = useRef(all);
   allRef.current = all;
 
   const storybookProbeRev = useStorybookProbes(props.views.map((v) => v.team.id), mode === "palette");
 
-  const paletteOpen = mode === "palette";
   const { cards, decisions } = props;
   const [plans, setPlans] = useState<PaletteItem[]>([]);
   const squadKey = JSON.stringify(props.views.filter((v) => v.team.id !== UNASSIGNED.id).map((v) => v.team.id));
@@ -1503,6 +1518,16 @@ export function CommandPaletteHost(props: {
               {win.hidden > 0 && (
                 <button className={`cmd-item cmd-show-all ${sel === shown.length ? "on" : ""}`} data-testid="command-palette-show-all" onMouseEnter={() => setSel(shown.length)} onClick={expand}>
                   <b>Show all ({shown.length + win.hidden})</b>
+                </button>
+              )}
+              {archivedQuery.loading && (
+                <div className="cmd-empty muted small" role="status" data-testid="command-palette-archived-loading">
+                  Searching archived agents…
+                </div>
+              )}
+              {!archivedQuery.loading && archivedQuery.hasMore && (
+                <button type="button" className="cmd-item muted small" data-testid="command-palette-archived-more" onClick={archivedQuery.loadMore}>
+                  Load more archived ({archivedQuery.agents.length} of {archivedQuery.total})
                 </button>
               )}
             </div>}

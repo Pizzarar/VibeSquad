@@ -595,7 +595,22 @@ export async function drainedFeedbackGate(caller, type, text, backend, teams = n
   } catch (e) { console.warn(`[vibesquad] drained gate: runner /health failed: ${e?.message ?? e}`); }
   if (held?.ids?.length) {
     // idea-475 R2: archived records too, so an archived holder's shell reads as a gone owner (ownerGone), not a live blocker.
-    try { agents = await b.listAgents({ filter: { includeArchived: true } }); } catch (e) { console.warn(`[vibesquad] drained gate: agent list failed: ${e?.message ?? e}`); }
+    // Fetch unarchived first + only the missing held IDs to avoid pulling the entire archived roster on every drain check.
+    try {
+      if (typeof b.fetchAgent === "function") {
+        const live = await b.listAgents();
+        const have = new Set(live.map((a) => a?.id));
+        const missing = held.ids.filter((id) => !have.has(id));
+        if (missing.length) {
+          const extra = await Promise.all(missing.map((id) => b.fetchAgent(id).then((r) => r?.agent ?? r ?? null)));
+          agents = [...live, ...extra.filter(Boolean)];
+        } else {
+          agents = live;
+        }
+      } else {
+        agents = await b.listAgents({ filter: { includeArchived: true } });
+      }
+    } catch (e) { console.warn(`[vibesquad] drained gate: agent list failed: ${e?.message ?? e}`); }
   }
   const why = drainedLogRefusal(caller.id, { held, agents, teams: teams ?? loadTeamsRegistry(), callerTeam: caller.team ?? null, callerLane: caller.lane ?? null });
   if (why) throw Object.assign(new Error(why), { status: 409 });
@@ -2577,7 +2592,13 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
       const backend = opts.backend ?? sharedRunnerBackend();
       const deps = { ...storage, manageSlots: true, authorizePromiseFn: opts.authorizePromiseFn, backend, releaseWorkersFn: opts.releaseWorkersFn,
         appendLog: opts.appendLog ?? appendVsLogEntry };
-      const waveUnitMatch = route.match(/^\/waves\/([^/]+)\/units\/([^/]+)\/(ok|unok|reset)$/);
+      const waveUnitAddMatch = route.match(/^\/waves\/([^/]+)\/units\/add$/);
+      if (waveUnitAddMatch) {
+        const project = decodeURIComponent(waveUnitAddMatch[1]);
+        const r = await waveLoop.addWaveUnit(project, body, waveOpts);
+        return sendFor(req, res, 200, r, rootDir);
+      }
+      const waveUnitMatch = route.match(/^\/waves\/([^/]+)\/units\/([^/]+)\/(ok|unok|reset|edit)$/);
       if (waveUnitMatch) {
         const project = decodeURIComponent(waveUnitMatch[1]);
         const unit = decodeURIComponent(waveUnitMatch[2]);
@@ -2592,6 +2613,10 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
         }
         if (action === "reset") {
           const r = await waveLoop.resetWaveUnit(project, unit, { ...waveOpts, branch: body.branch });
+          return sendFor(req, res, 200, r, rootDir);
+        }
+        if (action === "edit") {
+          const r = await waveLoop.editWaveUnit(project, unit, body, waveOpts);
           return sendFor(req, res, 200, r, rootDir);
         }
       }

@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { toAgent } from "./backend/runner-backend.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
-import { loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
+import { effectiveAgentRole, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
 import { shellCmdTail } from "../runner/background.mjs";
 import { maskCommandSecrets } from "../runner/mask-cmd.mjs";
@@ -52,12 +52,34 @@ export function isInFlightHandoffWorker(a) {
  * idea-475: `owners` is each holder's own record (state live | archived | exited | missing) so a deferral names the agent
  * behind every shell; a holder whose owner is archived or exited goes to `gone` (no lead is asked to drain it).
  */
-export function holderLeads(heldIds, rawAgents, teams = loadTeamsRegistry()) {
+/** Build a single-pass index of normalized agents, ids, and live leads per Squad/lane for holder lookups. */
+export function buildHolderIndex(rawAgents, teams = loadTeamsRegistry()) {
+  const src = Array.isArray(rawAgents) ? rawAgents : [];
+  const list = src.map((a) => (a && typeof a === "object" && a.meta && !a.labels ? toAgent(a) : a));
+  const byId = new Map();
+  const leadsByLane = new Map();
+  const identityById = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (!a) continue;
+    byId.set(a.id, a);
+    if (!isLiveAgent(a) || effectiveAgentRole(a) !== "lead") continue;
+    const who = resolveAgentIdentity(a, { teams, cwd: a.cwd });
+    identityById.set(a.id, who);
+    if (who.isOrphan || !who.teamId || !who.laneId) continue;
+    const key = `${who.teamId.toLowerCase()}\0${who.laneId.toLowerCase()}`;
+    let bucket = leadsByLane.get(key);
+    if (!bucket) leadsByLane.set(key, (bucket = []));
+    bucket.push(a);
+  }
+  return { list, byId, leadsByLane, identityById };
+}
+
+export function holderLeads(heldIds, rawAgents, teams = loadTeamsRegistry(), index = null) {
   // The restart script hands over the runner's raw GET /agents?full=1 records (identity under meta.labels, no top-level labels);
   // whoCandidate / resolveAgentIdentity read the toAgent() shape. Fed raw, every lead read as a label-less worker and the
   // holder fell back to its cwd's lane ("no live lead in vibesquad/vibesquad", idea-215). Normalise records that carry meta.
-  const list = (Array.isArray(rawAgents) ? rawAgents : []).map((a) => (a && typeof a === "object" && a.meta && !a.labels ? toAgent(a) : a));
-  const byId = new Map(list.map((a) => [a?.id, a]));
+  const { byId, leadsByLane, identityById } = index ?? buildHolderIndex(rawAgents, teams);
   const leads = new Map();
   const unresolved = [];
   const gone = [];
@@ -65,7 +87,11 @@ export function holderLeads(heldIds, rawAgents, teams = loadTeamsRegistry()) {
   for (const id of heldIds ?? []) {
     const a = byId.get(id);
     if (!a) { owners[id] = { agentId: id, title: null, team: null, lane: null, role: null, state: "missing" }; unresolved.push({ agentId: id, reason: "not in the runner's agent list" }); continue; }
-    const who = resolveAgentIdentity(a, { teams, cwd: a.cwd });
+    let who = identityById.get(a.id);
+    if (!who) {
+      who = resolveAgentIdentity(a, { teams, cwd: a.cwd });
+      identityById.set(a.id, who);
+    }
     const dead = ownerGone(a);
     owners[id] = {
       agentId: id,
@@ -78,11 +104,12 @@ export function holderLeads(heldIds, rawAgents, teams = loadTeamsRegistry()) {
     if (dead) { gone.push({ agentId: id, reason: `owner ${dead}` }); continue; }
     if (who.isOrphan || !who.teamId || !who.laneId) { unresolved.push({ agentId: id, reason: "no Squad/lane label" }); continue; }
     // The holder's spawner (vs.parent) first: a live lead of the holder's lane is its owner by construction. Then the Squad/lane lookup.
+    const laneKey = `${who.teamId.toLowerCase()}\0${who.laneId.toLowerCase()}`;
+    const candidates = leadsByLane.get(laneKey) ?? [];
     let winner = null;
     const parent = byId.get(String(a.labels?.["vs.parent"] ?? ""));
-    if (parent && whoCandidate(parent, { teams, wantTeamId: who.teamId, wantLane: who.laneId })?.role === "lead") winner = parent;
+    if (parent && candidates.includes(parent)) winner = parent;
     if (!winner) {
-      const candidates = list.filter((x) => whoCandidate(x, { teams, wantTeamId: who.teamId, wantLane: who.laneId })?.role === "lead");
       const r = resolveLeadWinner(candidates);
       if (r.conflict) { unresolved.push({ agentId: id, reason: `lead CONFLICT in ${who.teamId}/${who.laneId}` }); continue; }
       winner = r.winner;
@@ -170,26 +197,36 @@ export function drainedLogRefusal(callerId, opts = {}) {
  * never read as "holds nothing"). The restart request's auto-drain uses this, so a server-recorded drain is exactly the
  * one a lead's own `vs log restart-feedback 'drained restart'` would be allowed to record.
  */
-export function laneHolders(callerId, { held, agents, teams = loadTeamsRegistry(), callerTeam = null, callerLane = null } = {}) {
+export function laneHolders(callerId, { held, agents, teams = loadTeamsRegistry(), callerTeam = null, callerLane = null, _index = null, _holderLeads = null } = {}) {
   const id = String(callerId ?? "");
   if (!held || !Array.isArray(held.ids)) return { refusal: "not recorded as drained: the runner's held background work could not be read (runner down, booting or too old to report it). Retry once the runner answers; vs restart status shows what it holds." };
   if (!held.ids.length) return { ids: [] };
   if (!Array.isArray(agents)) return { refusal: "not recorded as drained: the runner holds background work and its agent list could not be read, so it is unknown whose. Retry in a moment." };
-  const list = agents.map((a) => (a && typeof a === "object" && a.meta && !a.labels ? toAgent(a) : a));
-  const byId = new Map(list.map((a) => [a?.id, a]));
+  const index = _index ?? buildHolderIndex(agents, teams);
+  const { list, byId, identityById } = index;
   // A holder's Squad/lane through the registry (aliases resolve); an agent the registry cannot place falls back to its raw
   // team + lane labels, so an unregistered lane still blocks its own lead rather than reading as nobody's.
   const laneOf = (a) => {
     if (!a) return null;
-    const w = resolveAgentIdentity(a, { teams, cwd: a.cwd });
+    let w = identityById.get(a.id);
+    if (!w) {
+      w = resolveAgentIdentity(a, { teams, cwd: a.cwd });
+      identityById.set(a.id, w);
+    }
     if (w && !w.isOrphan && w.teamId && w.laneId) return `${w.teamId}/${w.laneId}`;
     const team = a.labels?.team ?? a.team;
     const lane = a.labels?.lane ?? a.lane;
     return team && lane ? `${team}/${lane}` : null;
   };
   // The caller's lane: the server-verified caller identity first (callerTeam/callerLane), else its roster record.
-  const mine = callerTeam && callerLane ? laneOf({ id, cwd: "", labels: { team: callerTeam, lane: callerLane, role: "lead" } }) : laneOf(byId.get(id));
-  const blockers = new Set(holderLeads(held.ids, list, teams).leads.filter((l) => l.leadId === id).flatMap((l) => l.heldAgents));
+  const mine = callerTeam && callerLane
+    ? (() => {
+        const w = resolveAgentIdentity({ id, cwd: "", labels: { team: callerTeam, lane: callerLane, role: "lead" } }, { teams, cwd: "" });
+        return w && !w.isOrphan && w.teamId && w.laneId ? `${w.teamId}/${w.laneId}` : `${callerTeam}/${callerLane}`;
+      })()
+    : laneOf(byId.get(id));
+  const hl = _holderLeads ?? holderLeads(held.ids, list, teams, index);
+  const blockers = new Set(hl.leads.filter((l) => l.leadId === id).flatMap((l) => l.heldAgents));
   for (const h of held.ids) {
     const a = byId.get(h);
     if (ownerGone(a)) continue; // idea-475: an archived/exited owner's shell is counted drainable, not held against the lane

@@ -1,6 +1,7 @@
 // H1 (PLAN_PER_ROLES_LADDER_1125 R1 fix, idea-974): the label that carries a caller's own provider/model on a role-name
 // spawn from spawn_worker (server/mcp/tools.mjs) to the spawn hook (server/hooks/agent-duties.ts). Kept light: tools.mjs
 // loads it eagerly and must stay instant on `initialize` / `tools/list`. Routing itself: spawn-route.mjs roleSpawnProfile.
+import { UNASSIGNED_TEAM_ID } from "./identity.mjs";
 import { routeProviderFamily } from "./stakes-ladder.mjs";
 import { lineageOfModel, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel } from "./model-ids.mjs";
@@ -67,6 +68,8 @@ export const OVERRIDE_AUTH_REF = "vs.override-auth-ref";
 export const REVIEW_OVERRIDE_UNAUTHORIZED = "REVIEW_OVERRIDE_UNAUTHORIZED";
 export const REVIEW_DECISION_TTL_MS = 15 * 60_000;
 export const REVIEW_OVERRIDE_MAX_WINDOW_MS = 12 * 60 * 60_000;
+const UNASSIGNED_TEAM = "unassigned";
+const isUnassignedTeam = value => !value || value === UNASSIGNED_TEAM || value === UNASSIGNED_TEAM_ID;
 
 const field = value => typeof value === "string" ? value.trim() : "";
 
@@ -76,10 +79,14 @@ export async function reviewOverrideGrant({ caller, team, reason, ref, authorize
   const why = field(reason);
   const reference = field(ref);
   const owner = caller?.kind === "owner";
-  const sameTeam = caller?.kind === "agent" && caller.id && team && caller.team === team;
+  const callerTeam = field(caller?.team);
+  const rawTeam = field(team);
+  const effectiveTeam = rawTeam && !isUnassignedTeam(rawTeam) ? rawTeam : callerTeam;
+  const sameTeam = caller?.kind === "agent" && caller.id && !isUnassignedTeam(effectiveTeam) && callerTeam === effectiveTeam;
   const id = owner ? "owner" : caller?.id || "unknown";
   let auth = "";
   let grantModel = "";
+  let decisionDetail = "";
   if (owner) auth = "owner";
   else if (sameTeam && caller.role === "lead" && caller.overlord === true) auth = "overlord";
   else if (sameTeam && reference && why) {
@@ -90,19 +97,38 @@ export async function reviewOverrideGrant({ caller, team, reason, ref, authorize
       if (typeof verdict === "object" && typeof verdict.model === "string" && verdict.model) grantModel = verdict.model;
     } else if (kind) {
       auth = "decision";
+    } else if (typeof verdict === "object" && verdict && typeof verdict.detail === "string" && verdict.detail) {
+      decisionDetail = verdict.detail;
     }
   }
   const cause = !why ? "missing-reason" : auth ? "" : reference ? "invalid-decision" : "missing-auth";
+  let detail = "";
+  if (cause === "missing-reason") {
+    detail = "overrideReason is required";
+  } else if (cause === "missing-auth") {
+    if (!caller) detail = "caller identity could not be verified";
+    else if (caller.kind !== "agent" || !caller.id) detail = "caller is not owner or a verified agent";
+    else if (isUnassignedTeam(effectiveTeam)) detail = `caller ${caller.id} has no Squad team`;
+    else if (callerTeam !== effectiveTeam) detail = `caller ${caller.id} team ${callerTeam || "none"} does not match target team ${effectiveTeam}`;
+    else detail = `caller ${caller.id} (role=${caller.role || "unknown"}) is not owner/Overlord and supplied no overrideAuthRef`;
+  } else if (cause === "invalid-decision") {
+    if (decisionDetail) detail = decisionDetail;
+    else if (!caller) detail = "caller identity could not be verified";
+    else if (isUnassignedTeam(effectiveTeam)) detail = `caller ${caller.id || "unknown"} has no Squad team`;
+    else if (callerTeam !== effectiveTeam) detail = `caller ${caller.id} team ${callerTeam || "none"} does not match target team ${effectiveTeam}`;
+    else detail = `decision ${reference} did not match a valid override-auth record`;
+  }
   return {
     caller: id, reason: why, auth,
     ref: auth === "decision" || auth === "decision-window" ? reference : "",
     cause,
+    ...(detail ? { detail } : {}),
     ...(grantModel ? { grantModel } : {}),
   };
 }
 
 export function reviewOverrideMetric(grant, provider, model, lane = "") {
-  const { caller, reason, auth, ref, cause } = grant;
+  const { caller, reason, auth, ref, cause, detail } = grant;
   const outcome = cause ? "refused" : "authorized";
   // Keep scorecard tokens unambiguous even when a free-form reason quotes another metric.
   const value = v => JSON.stringify(String(v || "-")).replaceAll("=", "\\u003d");
@@ -111,6 +137,7 @@ export function reviewOverrideMetric(grant, provider, model, lane = "") {
     cause ? `cause=${cause}` : `auth=${auth}${ref ? " ref=" + ref : ""}`,
     lane ? `lane=${lane}` : "",
     `provider=${value(provider)} model=${value(model)} reason=${value(reason)}`,
+    detail ? `detail=${value(detail)}` : "",
   ].filter(Boolean).join(" ");
 }
 
@@ -130,6 +157,7 @@ export function reviewOverrideMetric(grant, provider, model, lane = "") {
  */
 export const REVIEW_OVERRIDE_AUTH_TOKEN = "review-override-auth";
 const REVIEW_OVERRIDE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const REVIEW_OVERRIDE_LANE_ID = /^@?[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const REVIEW_OVERRIDE_LANE_GLOB = /^[A-Za-z0-9][A-Za-z0-9._:-]*\*$/;
 const REVIEW_OVERRIDE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const REVIEW_OVERRIDE_ISO_UTC = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/;
@@ -164,7 +192,7 @@ export function parseReviewOverrideAuth(text) {
   const hasWindowForm = "lanes" in out || "until" in out || "model" in out;
   if (hasCallerForm && hasWindowForm) return null;
   if (hasCallerForm) {
-    if (fields.length !== 2 || !REVIEW_OVERRIDE_ID.test(out.caller || "") || !REVIEW_OVERRIDE_ID.test(out.lane || "")) return null;
+    if (fields.length !== 2 || !REVIEW_OVERRIDE_ID.test(out.caller || "") || !REVIEW_OVERRIDE_LANE_ID.test(out.lane || "")) return null;
     return { caller: out.caller, lane: out.lane, note };
   }
   if (!("lanes" in out) || !("until" in out)) return null;
@@ -218,17 +246,26 @@ export function reviewOverrideAuthMatches(text, caller, lane) {
 /**
  * Match either a caller-bound 15-min record or a standing lane-scoped window record (max 12h cap).
  * @param {string} text
- * @param {{ caller?: string, lane?: string, model?: string, issuedAt?: number, now?: number }} [opts]
+ * @param {{ caller?: string, lane?: string, model?: string, issuedAt?: number, now?: number, canonicalizeLane?: (lane: string) => string }} [opts]
  * @returns {"" | "caller" | "window"}
  */
-export function matchReviewOverrideAuth(text, { caller = "", lane = "", model = "", issuedAt = NaN, now = Date.now() } = {}) {
+export function matchReviewOverrideAuth(text, { caller = "", lane = "", model = "", issuedAt = NaN, now = Date.now(), canonicalizeLane } = {}) {
   const rec = parseReviewOverrideAuth(text);
   if (!rec || !lane || !Number.isFinite(issuedAt) || issuedAt > now) return "";
+  const canon = (value) => {
+    const raw = String(value ?? "").trim();
+    if (!raw) return "";
+    if (typeof canonicalizeLane !== "function") return REVIEW_OVERRIDE_ID.test(raw) ? raw : "";
+    return String(canonicalizeLane(raw) ?? "").trim();
+  };
+  const targetLane = canon(lane);
+  if (!targetLane) return "";
   if ("caller" in rec) {
-    if (!caller || rec.caller !== caller || rec.lane !== lane) return "";
+    const recLane = canon(rec.lane);
+    if (!caller || !recLane || rec.caller !== caller || recLane !== targetLane) return "";
     return now - issuedAt < REVIEW_DECISION_TTL_MS ? "caller" : "";
   }
-  if (!reviewOverrideLaneMatches(rec.lanes, lane)) return "";
+  if (!reviewOverrideLaneMatches(rec.lanes, targetLane)) return "";
   const untilMs = parseIsoUtc(rec.until);
   if (!Number.isFinite(untilMs) || untilMs <= issuedAt || untilMs - issuedAt > REVIEW_OVERRIDE_MAX_WINDOW_MS) return "";
   if (now >= untilMs) return "";
@@ -269,7 +306,7 @@ export function formatReviewOverrideAuth({ caller, lane, note } = {}) {
   const c = String(caller ?? "").trim();
   const l = String(lane ?? "").trim();
   if (!REVIEW_OVERRIDE_ID.test(c)) throw new Error(`review-override-auth: invalid caller id "${c}"`);
-  if (!REVIEW_OVERRIDE_ID.test(l)) throw new Error(`review-override-auth: invalid lane id "${l}"`);
+  if (!REVIEW_OVERRIDE_LANE_ID.test(l)) throw new Error(`review-override-auth: invalid lane id "${l}"`);
   const n = String(note ?? "").trim();
   return `${REVIEW_OVERRIDE_AUTH_TOKEN} caller=${c} lane=${l}${n ? "; " + n : ""}`;
 }
@@ -290,8 +327,10 @@ export function formatReviewOverrideWindowAuth({ lanes, until, model, note } = {
   return `${REVIEW_OVERRIDE_AUTH_TOKEN} lanes=${g} until=${canonUntil}${m ? " model=" + m : ""}${n ? "; " + n : ""}`;
 }
 
-export function reviewOverrideRefusal(cause) {
+export function reviewOverrideRefusal(cause, detail = "") {
+  const why = field(detail);
+  const label = why ? `${cause}: ${why}` : cause;
   return Object.assign(new Error(
-    `${REVIEW_OVERRIDE_UNAUTHORIZED} (${cause}): omit Review pins or supply overrideReason and owner/Overlord authorization or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision: review-override-auth caller=<agent-id> lane=<lane-id> within 15 minutes, or standing review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>] up to 12h; optional "; <note>").`,
+    `${REVIEW_OVERRIDE_UNAUTHORIZED} (${label}): overrideAuthRef authorizes a provider/model pin only (never waives writer-family or Tier A checks). Omit Review pins or supply overrideReason and owner/Overlord authorization or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision: review-override-auth caller=<agent-id> lane=<lane-id> within 15 minutes, or standing review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>] up to 12h; optional "; <note>").`,
   ), { code: REVIEW_OVERRIDE_UNAUTHORIZED, status: 403, spawnRefused: true });
 }

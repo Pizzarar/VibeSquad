@@ -31,6 +31,7 @@ import { isManagedScratchCheckout, gitCheckoutKind } from "../git-refs-fs.mjs";
 import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnReason, spawnShownLine } from "../spawn-reason.mjs";
 import { ART_DUET, ART_PAINTERS, isLiveDuetMember, normalizeDuetJob } from "../art-duet.mjs";
 import { MAX_ART_SPRITES, renderArtGallery } from "../art-gallery.mjs";
+import { resolveCanonicalFeature } from "../feature-aliases.mjs";
 import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields } from "../needs-you-fields.mjs";
 
 export const MAX_LAST_MESSAGE = 2000;
@@ -590,6 +591,11 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   } else {
     if (team || labels.team) labels.team = team || labels.team;
     if (lane || labels.lane) labels.lane = lane || labels.lane;
+    // Store the canonical feature name when known so new spawns do not create duplicate rows; unknown names pass through.
+    if (typeof labels.feature === "string" && labels.feature.trim()) {
+      const canonFeature = resolveCanonicalFeature(clean(labels.team), labels.feature);
+      if (canonFeature) labels.feature = canonFeature;
+    }
   }
   let spawn = {};
   let profile = null;
@@ -1551,7 +1557,7 @@ export async function renderUnitArtGallery({ lane, env = process.env, cwd = proc
 /** Canonical VS tools. */
 export const VS_TOOLS = {
   spawn_worker: {
-    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Review pins require overrideReason plus either owner/Overlord authority or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision: either a 15-min caller-bound `review-override-auth caller=<agent-id> lane=<lane-id>` issued with `vs log decision --override-caller <id> --override-lane <lane>`, or a standing lane-scoped window `review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>]` up to 12h issued with `vs log decision --override-lanes '<prefix*>' --override-until <ISO|+Nh> [--override-model <id>]`; optional `; <note>`). At the Review round cap, overrideAuthRef also takes grant:<id>, the single-use 15-min owner grant from the Decision Desk's \"Grant review override\" button (bound to you and your lane; Review round cap only, never a pin). Returns {id, title}.",
+    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Review pins require overrideReason plus either owner/Overlord authority or overrideAuthRef (authorizes a provider/model pin only, never waives writer-family or Tier A checks; ISO timestamp of a Squad owner/Overlord decision: either a 15-min caller-bound `review-override-auth caller=<agent-id> lane=<lane-id>` issued with `vs log decision --override-caller <id> --override-lane <lane>`, or a standing lane-scoped window `review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>]` up to 12h issued with `vs log decision --override-lanes '<prefix*>' --override-until <ISO|+Nh> [--override-model <id>]`; optional `; <note>`). At the Review round cap, overrideAuthRef also takes grant:<id>, the single-use 15-min owner grant from the Decision Desk's \"Grant review override\" button (bound to you and your lane; Review round cap only, never a pin). Returns {id, title}.",
     inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, overrideReason: S, overrideAuthRef: S, thinkingOptionId: S, thinking: S, partnerId: S, sprites: PAINTER_SPRITES, labels: SPAWN_LABELS, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM, promiseRef: PROMISE_REF_PARAM }, ["title", "profile", "prompt"]),
     run: spawnWorker,
   },

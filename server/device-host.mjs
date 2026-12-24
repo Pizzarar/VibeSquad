@@ -827,7 +827,7 @@ class BaseHost {
     const serial = this.#serialOf(id);
     if (typeof apkPath !== "string" || !/\.apk$/i.test(apkPath)) throw new DeviceHostError("BAD_ARGS", "install needs a .apk path");
     if (signal?.aborted) throw new DeviceHostError("ABORTED", "install aborted");
-    return this.#transfer(apkPath, (p) => this.#adbRedacted(["-s", serial, "install", "-r", p], { timeoutMs: 300_000, signal }), "INSTALL_FAILED");
+    return this.#transfer(apkPath, (p) => this.#adbRedacted(["-s", serial, "install", "-r", p], { timeoutMs: 300_000, signal }), "INSTALL_FAILED", { signal });
   }
   async pushFile(id, localPath, remotePath) {
     this.#guard();
@@ -835,9 +835,11 @@ class BaseHost {
     if (typeof remotePath !== "string" || !remotePath.startsWith("/") || /[\0\r\n]/.test(remotePath)) throw new DeviceHostError("BAD_ARGS", "remotePath must be an absolute device path");
     return this.#transfer(localPath, (p) => this.#adbRedacted(["-s", serial, "push", p, remotePath], { timeoutMs: 300_000 }), "PUSH_FAILED");
   }
-  async #transfer(localPath, fn, failCode) {
+  async #transfer(localPath, fn, failCode, { signal = null } = {}) {
     const onCleanup = (c) => { if (c !== "ok") console.warn(`[device-host] staged file cleanup failed on ${this.targetKey}`); };
-    const { value, cleanup } = await this.#t.stage(localPath, fn, onCleanup);
+    const { value, cleanup } = signal
+      ? await this.#t.stage(localPath, fn, onCleanup, { signal })
+      : await this.#t.stage(localPath, fn, onCleanup);
     if (value.code !== 0) { const e = new DeviceHostError(failCode, value.stderr.trim() || value.stdout.trim()); e.stageCleanup = cleanup; throw e; }
     return { ok: true, stageCleanup: cleanup };
   }
@@ -1211,10 +1213,11 @@ function sshTransport(alias, config, stageRoot, serverPort) {
     // The forward lives on the remote loopback: an `ssh -W 127.0.0.1:<port>` stdio channel, no listener opened anywhere.
     connect: (port) => new ChildDuplex(spawnArgv(config.sshBin ?? "ssh", buildStdioForwardArgs(alias, port, config.sshArgs ?? []), { env: envOf(), stdio: ["pipe", "pipe", "ignore"] })),
     portFree: async () => true, // remote hosts: adb's own device list is the only signal
-    async stage(localPath, fn, onCleanup = () => {}) {
+    async stage(localPath, fn, onCleanup = () => {}, { signal = null } = {}) {
       // scp over the same ssh alias (no new port) into a random per-upload subdir; run adb on it; remove it, success or failure.
       if (!stageRoot) throw new DeviceHostError("NO_REMOTE_STAGE", "set VS_DEVICE_REMOTE_STAGE (an absolute Windows dir, e.g. C:\\VsStage, created by the owner) to push or install over ssh");
       if (typeof localPath !== "string" || !isAbsolute(localPath) || !existsSync(localPath)) throw new DeviceHostError("BAD_ARGS", "localPath must be an existing absolute file");
+      if (signal?.aborted) throw new DeviceHostError("ABORTED", "stage aborted");
       const name = localPath.split(/[\\/]/).pop().replace(/[^A-Za-z0-9._-]/g, "_") || "file";
       const dir = `${stageRoot}\\vs-${randomBytes(8).toString("hex")}`;
       const remote = `${dir}\\${name}`;
@@ -1223,9 +1226,9 @@ function sshTransport(alias, config, stageRoot, serverPort) {
       };
       let value;
       try {
-        const mk = await run("cmd.exe", ["/c", "mkdir", dir], { timeoutMs: 20_000 });
+        const mk = await run("cmd.exe", ["/c", "mkdir", dir], { timeoutMs: 20_000, ...(signal ? { signal } : {}) });
         if (mk.code !== 0) throw new DeviceHostError("STAGE_FAILED", `cannot create staging dir on ${alias}: ${mk.stderr.trim().slice(0, 200)}`);
-        const r = await runArgv(config.scpBin ?? "scp", ["-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "--", localPath, `${alias}:${remote.replace(/\\/g, "/")}`], { timeoutMs: 300_000, env: envOf() });
+        const r = await runArgv(config.scpBin ?? "scp", ["-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "--", localPath, `${alias}:${remote.replace(/\\/g, "/")}`], { timeoutMs: 300_000, env: envOf(), ...(signal ? { signal } : {}) });
         if (r.code !== 0) throw new DeviceHostError("SCP_FAILED", r.stderr.trim());
         value = await fn(remote);
       } catch (e) { e.stageCleanup = await cleanup(); onCleanup(e.stageCleanup); throw e; }

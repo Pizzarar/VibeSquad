@@ -3,6 +3,7 @@
 // Sections without real data (e.g. diagram, cost split) are omitted. The full plan text is loaded by featurePageActions.ts.
 import { buildFeatureTimeline, ownerText, type ComingRow, type FeatureRow } from "./featureTimelineLogic.ts";
 import { COMING_STATE_META, comingStateOf, isCheckingWorkState } from "./featureGroups.ts";
+import { normalizeFeatureText, resolveCanonicalFeature } from "../server/feature-aliases.mjs";
 import {
   buildFeatureTimelineTiming,
   formatEtDateTimeShort,
@@ -462,6 +463,12 @@ export function featureStageFor({ activeRow, comingRow, finishedRow, timing, lin
   return { stageIndex, stageId: FEATURE_STAGES[stageIndex].id, stageTone, subtitle };
 }
 
+function canonicalFeatureKey(projectId: string, rawKey: string): string {
+  if (!rawKey.startsWith("feat:")) return rawKey;
+  const canon = resolveCanonicalFeature(projectId, rawKey.slice(5));
+  return canon ? `feat:${normalizeFeatureText(canon)}` : rawKey;
+}
+
 export function buildFeatureDetailModel(input: {
   featureKey: string;
   projectId: string;
@@ -487,7 +494,11 @@ export function buildFeatureDetailModel(input: {
   for (const r of [...timeline.shown, ...timeline.quiet]) rowByKey.set(r.key, r);
   const comingByKey = new Map<string, ComingRow>();
   for (const c of [...timeline.coming, ...timeline.approved]) comingByKey.set(c.key, c);
-  const finishedRow = timingData.finishedRows.find(f => f.key === featureKey) ?? null;
+  const hasKey = (k: string): boolean =>
+    rowByKey.has(k) || comingByKey.has(k) || timingData.finishedRows.some(f => f.key === k);
+  const canonKey = canonicalFeatureKey(projectId, featureKey);
+  const resolvedKey = !hasKey(featureKey) && canonKey !== featureKey && hasKey(canonKey) ? canonKey : featureKey;
+  const finishedRow = timingData.finishedRows.find(f => f.key === resolvedKey) ?? null;
 
   const nameForKey = (k: string): string => {
     const r = rowByKey.get(k);
@@ -512,14 +523,14 @@ export function buildFeatureDetailModel(input: {
     for (const m of lane.members) agentById.set(m.agent.id, m.agent);
   }
 
-  const activeRow = rowByKey.get(featureKey) ?? null;
-  const comingRow = !activeRow ? comingByKey.get(featureKey) ?? null : null;
-  const timing = timingData.rows[featureKey];
+  const activeRow = rowByKey.get(resolvedKey) ?? null;
+  const comingRow = !activeRow ? comingByKey.get(resolvedKey) ?? null : null;
+  const timing = timingData.rows[resolvedKey];
 
   if (!activeRow && !comingRow && !finishedRow) {
     return {
       found: false,
-      key: featureKey,
+      key: resolvedKey,
       title: "Feature",
       subtitle: "",
       waveNumber: null,
@@ -548,7 +559,7 @@ export function buildFeatureDetailModel(input: {
 
   const projectWork = (status?.work ?? []).filter(w => !projectId || same(w.project, projectId));
   const workIds = new Set<string>(activeRow?.workIds ?? []);
-  if (featureKey.startsWith("work:")) workIds.add(featureKey.slice("work:".length));
+  if (resolvedKey.startsWith("work:")) workIds.add(resolvedKey.slice("work:".length));
   const linkedWork = projectWork.filter(w => workIds.has(w.workId));
 
   const projectWave = projectId ? status?.projects[projectId.toLowerCase()]?.waveNumber : undefined;
@@ -571,7 +582,7 @@ export function buildFeatureDetailModel(input: {
   const planCandidate = candidates.find(c => normCmp(c) !== normCmp(title)) ?? "";
   const planText = planCandidate || null;
 
-  const proposalIds = proposalIdsFor(featureKey, linkedWork, status, projectId);
+  const proposalIds = proposalIdsFor(resolvedKey, linkedWork, status, projectId);
   const proposalId = proposalIds.length === 1 ? proposalIds[0] : null;
   const proposalPromises = (status?.promises ?? []).filter(p => same(p.project, projectId) && proposalIdOf(p.proposalId) === proposalId);
 
@@ -599,7 +610,7 @@ export function buildFeatureDetailModel(input: {
 
   return {
     found: true,
-    key: featureKey,
+    key: resolvedKey,
     title,
     subtitle,
     waveNumber,
@@ -616,7 +627,7 @@ export function buildFeatureDetailModel(input: {
     waitsFor: waitsForRefs,
     holdsUp: holdsUpRefs,
     holdUp: buildHoldUp({ activeRow, comingRow, stageId, stageTone, linkedWork, waitsFor: waitsForRefs, lastSignAt: timing?.lastSignAt ?? null, now }),
-    outputs: buildOutputs({ featureKey, linkedWork, promises: proposalId ? proposalPromises : [], status, finishedRow, now }),
+    outputs: buildOutputs({ featureKey: resolvedKey, linkedWork, promises: proposalId ? proposalPromises : [], status, finishedRow, now }),
     touchesText: touches ? touchesSentences(touches) : null,
     workIds: linkedWork.map(w => w.workId),
     proposalId,

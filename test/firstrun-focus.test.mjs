@@ -203,12 +203,16 @@ test("a pending health response cannot auto-open the Setup Checklist for a read-
     statusRequests++;
     return route.fulfill({ json: READY });
   });
+  let archivedRequests = 0;
+  await context.route("**/__vibesquad/runner/agents**", (route) => {
+    if (route.request().url().includes("archived=1")) archivedRequests++;
+    return route.fulfill({ json: { agents: [], total: 0, hasMore: false, nextOffset: null } });
+  });
   try {
     const page = await context.newPage();
     const startup = Promise.all([
       page.waitForRequest("**/__vibesquad/health"),
       page.waitForResponse("**/api/teams"),
-      page.waitForResponse("**/__vibesquad/runner/agents?archived=1"),
       page.waitForResponse("**/__vibesquad/runner/events"),
     ]);
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
@@ -217,6 +221,7 @@ test("a pending health response cannot auto-open the Setup Checklist for a read-
     releaseHealth();
     await page.waitForLoadState("networkidle");
     assert.equal(statusRequests, 0);
+    assert.equal(archivedRequests, 0, "read-only tab makes no archived request at startup");
     assert.equal(await page.getByTestId("first-run-checklist-modal").count(), 0);
   } finally {
     releaseHealth();

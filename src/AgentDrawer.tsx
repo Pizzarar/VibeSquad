@@ -22,7 +22,7 @@ import { isRemote } from "./remoteSession";
 import { createSendLock, guardedSend, restoredDraft } from "./sendGuard";
 import { addImages, blobsToPaseoImages, getImages, rememberSent, removeImage, useImageDraft, type DraftImageView } from "./imageDrafts";
 import { enqueueQueued, requeueQueued, restoreText, takeQueued, useQueued } from "./composerQueue";
-import { consumeQueuedMovedToDraft, flushQueued } from "./composerQueueWire";
+import { consumeQueuedMovedToDraft, flushQueued, subscribeQueuedMovedToDraft } from "./composerQueueWire";
 import {
   attentionOf,
   brainstormUsedTokens,
@@ -205,11 +205,13 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const predecessorId = predLink?.id;
   const switchLabel = formatSwitchLabel(agent);
   const laneLabel = labels.lane || labels.lead || "";
+  const autoPageForOwner = Boolean(isBrainstormAgent(agent) || bustRoleForAgent(agent) === "overlord" || compactOverlordChat);
   const handoffOpts = useMemo(
     () =>
       handoffChain
         ? {
             handoffChain: true,
+            autoPageForOwner,
             switchLabelOf: formatSwitchLabel,
             currentAgent: {
               id: agent.id,
@@ -227,8 +229,10 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
               },
             },
           }
-        : undefined,
-    [handoffChain, agent.id, agent.provider, agent.model, agent.title, agent.createdAt, labels.team, laneLabel, labels.role, handoffFrom, restartedFrom, restartReason],
+        : autoPageForOwner
+          ? { autoPageForOwner: true }
+          : undefined,
+    [handoffChain, autoPageForOwner, agent.id, agent.provider, agent.model, agent.title, agent.createdAt, labels.team, laneLabel, labels.role, handoffFrom, restartedFrom, restartReason],
   );
   const conversationKey = handoffChain ? handoffMountKey(handoffOpts?.currentAgent) : agent.id;
   const { entries, error, hasMore, loadingMore, loadMore, loaded } = useHandoffTimeline(agent.id, agent.status, active, predecessorId, switchLabel, handoffOpts);
@@ -535,6 +539,17 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     } else if (!sameHandoff) {
       setLateSendNotice(null);
     }
+  }, [agent.id]);
+
+  // Also show the notice when the drawer is already open on the successor when rescueHandedOffQueues runs.
+  useEffect(() => {
+    const check = () => {
+      if (consumeQueuedMovedToDraft(agent.id)) {
+        setLateSendNotice("Your queued message wasn't sent before the handoff. It's in your draft.");
+      }
+    };
+    check();
+    return subscribeQueuedMovedToDraft(check);
   }, [agent.id]);
 
   /** One Chat only (idea-3240): a verb, an armed chip or a one-send recipient takes this send. False = send to the chat's own agent. */

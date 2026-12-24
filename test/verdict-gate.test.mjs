@@ -1720,3 +1720,59 @@ test("idea-3584: non-reviewer digests ignore only bare unadorned typed FAIL H/M/
     }
   }
 });
+
+test("idea-3614 B4: formatVerdictRefusal names the two-id pair command when pair coverage is incomplete", async () => {
+  const { incompletePairCoverage, evaluateMergeVerdicts, formatVerdictRefusal } = await import("../server/verdict.mjs");
+  const base = "1".repeat(40);
+  const tip = "2".repeat(40);
+  const onePairPass = [
+    {
+      verdict: "PASS",
+      line: `PASS 0/0/0 ${base}..${tip}`,
+      ts: "2026-12-24T12:00:00.000Z",
+      reviewer: "rn-c",
+      mode: "pair",
+      reviewerFamily: "claude",
+      writers: ["claude", "gemini"],
+      reviewBase: base,
+      reviewTip: tip,
+    },
+  ];
+  const pair = incompletePairCoverage(onePairPass, tip);
+  assert.deepEqual(pair, {
+    writers: ["claude", "gemini"],
+    covered: ["claude"],
+    missing: ["gemini"],
+    base,
+    tip,
+  });
+
+  const merges = [{ sha: "3".repeat(40), subject: "Merge unit-pair (@bug)", tip }];
+  const recorded = () => null;
+  recorded.incompletePair = (t) => (t === tip ? pair : null);
+  const res = evaluateMergeVerdicts({ merges, recorded });
+  assert.equal(res.ok, false);
+  assert.equal(res.refused[0].reason, "no-verdict");
+  assert.deepEqual(res.refused[0].pair, pair);
+  const msg = formatVerdictRefusal(res, { action: "merge", squads: ["vibesquad"] });
+  assert.match(msg, /incomplete pair review coverage \(covered: claude; missing: gemini; required: claude\+gemini\)/);
+  assert.match(msg, /vs verdict <id1> <id2> --branch <unit> --cwd <worktree>/);
+
+  // Regular missing verdict keeps the single-reviewer hint.
+  const plain = evaluateMergeVerdicts({ merges, recorded: () => null });
+  const plainMsg = formatVerdictRefusal(plain, { action: "merge", squads: ["vibesquad"] });
+  assert.match(plainMsg, /vs verdict <reviewer> --branch <unit> exits 0/);
+  assert.doesNotMatch(plainMsg, /<id1> <id2>/);
+
+  // Complete pair returns null from incompletePairCoverage.
+  const fullPair = [
+    ...onePairPass,
+    {
+      ...onePairPass[0],
+      ts: "2026-12-24T12:01:00.000Z",
+      reviewer: "rn-g",
+      reviewerFamily: "gemini",
+    },
+  ];
+  assert.equal(incompletePairCoverage(fullPair, tip), null);
+});

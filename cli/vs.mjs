@@ -409,6 +409,7 @@ export function parseArgs(argv) {
   ]);
   const booleans = new Set([
     "part",
+    "clearBrief",
     "protected", "allowDomainMismatch", "dualExperiential", "dualHighReversal",
     "sinceMe",
     "quiet",
@@ -713,8 +714,8 @@ Usage:
   vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen] [--review-override-ask]  (structured needs-you fields; free-text without flags still works; prints the Decision Desk id; --review-override-ask tags a Review round-cap override ask: only its card shows the owner a "Grant review override" button, which sends you a single-use 15-min grant:<id> ref for your next Review spawn; lean/option/reply answers never grant)
   vs log needs-you "<ask>" --kind action --verb <verb> [--args '<json-object>']  (typed owner action)
   vs log decision "<why>" --closes <decision-id|last>   close a Decision Desk card that is no longer needed (last = your own newest open needs-you); the server honours it only from the card's asker or its lane's live lead or Buddy
-  vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>   issue a 15-min caller-bound Review-pin authorization record (owner or Squad Overlord): logs "review-override-auth caller=<id> lane=<id>[; <note>]" and prints the --override-auth-ref timestamp
-  vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]   issue a standing lane-scoped Review-pin window (owner or Squad Overlord, max 12h): logs "review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>][; <note>]" and prints the --override-auth-ref timestamp
+  vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>   issue a 15-min caller-bound Review-pin authorization record (owner or Squad Overlord; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth caller=<id> lane=<id>[; <note>]" and prints the --override-auth-ref timestamp
+  vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]   issue a standing lane-scoped Review-pin window (owner or Squad Overlord, max 12h; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>][; <note>]" and prints the --override-auth-ref timestamp
   vs handoff [--out <path>] [--judgment-file <path> | --judgment -]  (writes the packet only — does NOT start a successor; run \`vs lead handoff\` to transfer the lane; Judgment max 40 lines; never hand-edit the packet)
   vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>] [--card-type bug|pref|owner-confirm --payload <json>]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
     Adds untriaged cards eligible for idle kicks (JSON status "parked", no parkedAt).
@@ -759,7 +760,7 @@ Usage:
     One-chat only. Run Implement and Review, then gate the exact branch pair without moving refs. Repeat to recheck.
   vs scheduler work reset-dispatch <id> --attempt <last-attempt-id>  Owner abandons a stalled attempt. Redispatch from a clean base.
     Find the attempt with work show <id>. Reset preserves the retry cap. Exhaustion requires a new authorized revision.
-  vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | ok <project> <unit> --quote <text> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>
+  vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | add-unit <project> [<unit>] [--file <unit.json>] [--goal <text> --branch <branch>] [--brief <docs/...>] | edit-unit <project> <unit> [--brief <docs/...>|--clear-brief] [--goal <text>] | ok <project> <unit> --quote <text> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>
     Owner: feature-wave loop (F1). Units run one at a time on integration/<wave>, ff-only, never master; ok/unok/reset are owner-only; reset moves the unit to a new branch.
   vs scheduler work block|unblock <id> [--reason <text>] [--next-action <text>]
   vs scheduler work evidence-ready <id> [--summary <text>] [--evidence-refs <ref,ref>]
@@ -809,7 +810,7 @@ Usage:
   vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
-    Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision: either a 15-min caller-bound record (vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>) or a standing lane-scoped window up to 12h (vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]). Text after the first ";", " -- " or newline is an annotation, ignored for matching.
+    Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision (authorizes a provider/model pin only, never waives writer-family or Tier A checks): either a 15-min caller-bound record (vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>) or a standing lane-scoped window up to 12h (vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]). Text after the first ";", " -- " or newline is an annotation, ignored for matching.
   vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (--profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
   vs restart [--dry-run] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
   vs restart request <tip> [--deadline <min, default 30>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] | vs restart status [--json] | vs restart abort [--reason "<why>"] | vs restart extend <min>   request/abort/extend: OWNER/Overlord only. extend (idea-673) pushes an open request's drain deadline out, or a vs restart still waiting for runner idle (its wait deadline and drain); abort while vs restart waits stops it before anything is stopped. Requests drain immediately after a quiet period. A successful restart queues normal requests for 15 minutes from its finish. --urgent bypasses the cooldown. Later tips join the current drain or chain after a ready/firing restart succeeds. Abort or failure cancels the chain.
@@ -822,6 +823,7 @@ Usage:
   vs logs <agent> [--limit <N>]   agent timeline entries
   vs inspect <agent>   full agent record
   vs verdict <reviewerAgentId> --branch <branch> [--cwd <dir>] [--json]   merge gate: PASS H/M/L <tip> or <base>..<tip> on the exact branch tip
+  vs verdict <id1> <id2> --branch <b> --cwd <w> [--json]   pair review merge gate (non-tierA-security mixed-writer branches): one full base..tip PASS per writer family present on the same tip
   vs verdict <reviewerAgentId> --plan <file> [--cwd <dir>] [--json]   plan gate: PASS H/M/L plan:<SHA-256 of file bytes>. Both gates require numeric counts (0 PASS, 1 FAIL, 2 unparseable, 3 stale, 4 ineligible, 5 target unresolved)
   vs push-guard check [remote] | install [--force]   shared-master push guard (idea-452): check = would pushing HEAD to <remote>/master pass (exit 1 when it carries another lane's or an untagged merge); install = core.hooksPath=.githooks (pre-push, pre-merge-commit, pre-commit, post-merge) so every git push of master runs it. Override one merge: git -c vs.pushInclude=<sha> push ... Verdict gate (idea-883): a unit merge into master/main (git merge, and push) needs a reviewer's recorded PASS on the merged tip in this repo's Squad log; docs-only/lead-checked units: the lead overrides with git -c vs.verdictOverride=<tip> on the merge AND the push (each use is logged). Syntax gate (idea-2854): every changed .mjs/.js/.cjs in a master/main push or merge must pass node --check (refusal names file:line; a failing fast-forward is undone by post-merge; no override)
   vs slot run --pool <name> [--max <N>] [--timeout <sec>] [--squad <id>] -- <cmd> [args...]   run <cmd> in a machine-wide N-slot pool (idea-267): waits FIFO for a free slot ("waiting for <pool> slot (N ahead)" every ~30s; N counts only waiters that can block you), passes the exit code through; a dead or silent holder is reclaimed. Godot suites: --pool godot (3 slots; VS_SLOT_MAX_GODOT overrides). --timeout: max wait for a slot, then exit 124. Reservations (idea-578): VS_SLOT_RESERVE_<POOL>=<squad>:<n>[,<squad>:<n>] or none; godot defaults to efi:2, so Squad efi may use all 3 slots and every other Squad together at most 1 (a caller takes a slot only if the unused part of each other Squad's reservation stays free). Your Squad is your agent's team label (VS_AGENT_ID); no agent or an unknown one = shared slots only; --squad <id> sets it. FIFO within each class; a waiter the rule blocks never holds up the waiters behind it
@@ -5032,15 +5034,36 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
 // pure HTTP client over `/__vibesquad/scheduler/waves/...` (M2: CLI never imports studio-scheduler or wave-loop).
 async function commandSchedulerWave(flags, ctx, out) {
   const [, sub = "status", project, unit, extra] = flags._;
-  const usage = () => { throw new Error("usage: vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | ok <project> <unit> --quote <owner words> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>"); };
-  const withUnit = ["ok", "unok", "reset"].includes(sub);
-  if (!project || extra || Boolean(unit) !== withUnit) usage();
+  const usage = () => { throw new Error("usage: vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | add-unit <project> [<unit>] [--file <unit.json>] [--goal <text> --branch <branch>] [--brief <docs/...>] | edit-unit <project> <unit> [--brief <docs/...>|--clear-brief] [--goal <text>] | ok <project> <unit> --quote <owner words> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>"); };
+  const withUnit = ["ok", "unok", "reset", "edit-unit"].includes(sub);
+  const optionalUnit = sub === "add-unit";
+  if (!project || extra || (!optionalUnit && Boolean(unit) !== withUnit)) usage();
   const waveBase = "/__vibesquad/scheduler/waves/" + encodeURIComponent(project);
   let result;
   if (sub === "status") result = await getFromVsServer(ctx, waveBase);
   else if (sub === "create") {
     if (!flags.file) usage();
     result = await postToVsServer(ctx, waveBase + "/create", { ...JSON.parse(fs.readFileSync(flags.file, "utf8")), project });
+  } else if (sub === "add-unit") {
+    const base = flags.file ? JSON.parse(fs.readFileSync(flags.file, "utf8")) : {};
+    const body = {
+      ...base,
+      ...(unit ? { id: unit } : {}),
+      ...(flags.goal !== undefined ? { goal: flags.goal } : {}),
+      ...(flags.branch !== undefined ? { branch: flags.branch } : {}),
+      ...(flags.brief !== undefined ? { brief: flags.brief } : {}),
+      ...(flags.doneCheck !== undefined ? { doneCheck: flags.doneCheck } : {}),
+      ...(flags.files !== undefined ? { files: String(flags.files).split(",").map(s => s.trim()).filter(Boolean) } : {}),
+    };
+    if (!body.id || !body.goal || !body.branch) usage();
+    result = await postToVsServer(ctx, waveBase + "/units/add", body);
+  } else if (sub === "edit-unit") {
+    const patch = {
+      ...(flags.clearBrief ? { brief: null } : flags.brief !== undefined ? { brief: flags.brief } : {}),
+      ...(flags.goal !== undefined ? { goal: flags.goal } : {}),
+    };
+    if (!Object.keys(patch).length) usage();
+    result = await postToVsServer(ctx, waveBase + "/units/" + encodeURIComponent(unit) + "/edit", patch);
   } else if (sub === "start") result = await postToVsServer(ctx, waveBase + "/start", {});
   else if (sub === "remove") result = await postToVsServer(ctx, waveBase + "/remove", {});
   else if (sub === "ok") {
@@ -5057,7 +5080,7 @@ async function commandSchedulerWave(flags, ctx, out) {
   else if (result?.units) {
     out([`${result.wave} ${result.project} -> ${result.integrationBranch} run ${result.runId ?? "none"}`,
       ...result.units.map(u => `  ${u.id} ${u.status}${u.waiting ? " " + u.waiting : ""}${u.reason ? " " + u.reason : ""}` +
-        `${u.ownerOk ? " ok:" + u.ownerOk.by : ""} ${u.branch}`),
+        `${u.ownerOk ? " ok:" + u.ownerOk.by : ""}${u.brief ? " brief:" + u.brief : ""} ${u.branch}`),
       ...(result.lastStop ? [`  stopped ${result.lastStop.code}${result.lastStop.hint ? ": " + result.lastStop.hint : ""}`] : [])].join("\n") + "\n");
   } else out(JSON.stringify(result) + "\n");
   return 0;

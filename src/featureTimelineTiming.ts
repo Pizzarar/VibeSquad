@@ -122,6 +122,8 @@ export type TimelineHistoryUnit = {
   builtAt?: number | null;
   /** A review or check copy: no builder ran in it and it has no commits of its own. */
   nothingToLand?: boolean;
+  /** Whether `landedSha` is contained in the server's running version: true (live), false (not running yet), or "unknown". */
+  inRunningVersion?: boolean | "unknown";
   /** Optional recorded attempt/revision links when emitted by a history producer. */
   workId?: string | null;
   runId?: string | null;
@@ -136,6 +138,10 @@ export type TimelineHistory = {
   units: TimelineHistoryUnit[];
   /** Agents whose events after workAt, up to seenAt, are only label bookkeeping. */
   labelOnly?: { agentId: string; workAt: number; seenAt: number }[];
+  /** How the server checked landings against its boot running version. */
+  runningVersionState?: "checked" | "unknown" | "not-applicable";
+  /** Per-workId landing containment check for published/merged work items. */
+  workRunning?: Record<string, boolean | "unknown">;
 };
 
 export type FeatureAgentBadge = {
@@ -1194,12 +1200,14 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   const isLiveWork = (w: SchedulerWork): boolean => {
     if (w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
     if (linkedPromisesFor([w], []).some(p => p.state === "landed")) return true;
-    const id = low(clean(w.workId)), sha = low(clean(w.publish?.sha)), runs = new Set(workRunIds(w));
+    const extraW = w as { landedSha?: string; landing?: { sha?: string } };
+    const shas = [w.publish?.sha, extraW.landedSha, extraW.landing?.sha].map(v => low(clean(v))).filter(Boolean);
+    const id = low(clean(w.workId)), runs = new Set(workRunIds(w));
     const recs = historyUnits.filter(u => {
       const uWork = low(clean(u?.workId));
       if (uWork) return uWork === id;
       return low(clean(u?.unit)) === id || [u?.runId, u?.attemptId].some(v => runs.has(low(clean(v))))
-        || (!!sha && shaSetHas(new Set([sha]), low(clean(u?.landedSha))));
+        || (shas.length > 0 && shas.some(sha => shaSetHas(new Set([sha]), low(clean(u?.landedSha)))));
     });
     const landedAt = Math.max(0, ...recs.map(u => validEpochMs(u.landedAt) ?? 0));
     return landedAt > 0 && landedAt >= Math.max(0, ...recs.map(u => validEpochMs(u.builtAt) ?? 0));

@@ -8,6 +8,9 @@ export interface FileLockOptions {
   timeoutMs?: number;
   staleMs?: number;
   alive?: (pid: number) => boolean;
+  checkProcessStart?: boolean;
+  getProcessStart?: (pid: number) => string | undefined;
+  keepProvenLive?: boolean;
 }
 export interface FileLockHandle {
   file: string;
@@ -28,8 +31,8 @@ export function updateJsonFile<T = any>(
 ): Promise<T>;
 export function reapStaleLock(
   lockFile: string,
-  seen: { pid?: number; startedAt?: number; token?: string } | null,
+  seen: { pid?: number; startedAt?: number; token?: string; processStart?: string | null } | null,
   seenMtime: number,
-  opts?: { staleMs?: number; alive?: (pid: number) => boolean },
+  opts?: { staleMs?: number; alive?: (pid: number) => boolean; checkProcessStart?: boolean; getProcessStart?: (pid: number) => string | undefined; keepProvenLive?: boolean },
 ): boolean;
 export function thenMaybe<T, R>(value: T | Promise<T>, f: (v: T) => R): R | Promise<R>;

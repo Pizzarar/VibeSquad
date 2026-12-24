@@ -115,11 +115,17 @@ export type SchedulerPromise = {
   /** idea-3479: a lead's landing stamp on this revision ("landed" | "part-landed"), with its merge commit. */
   landing?: string; landedSha?: string; landedAt?: string;
 };
+export type RunningVersionState = "checked" | "unknown" | "not-applicable";
+export type LaneUnitCodeState = "found" | "missing" | "unknown";
 /** Optional read model: next open units per lane, keyed "<project>/<lane>" (docs/lanes/<lane>/TASKS.json), capped server-side. */
 export type SchedulerLaneNextUnit = {
   id: string; goal: string; status: string; dependsOn?: string[];
   /** The feature this unit is a piece of, and the branch it is built on, as recorded in TASKS.json. */
   feature?: string; branch?: string;
+  /** Server-verified code lookup for a `done` unit (never set when unverified). */
+  codeState?: LaneUnitCodeState;
+  /** Whether the unit's recorded merge commit is contained in the server's running version. */
+  inRunningVersion?: boolean | "unknown";
 };
 /** Optional read model: blocked units per lane, keyed like laneNext, capped at 10; laneBlockedTotal holds the uncapped count per key. */
 export type SchedulerLaneBlockedUnit = { id: string; goal: string; reason: string; needsOwner?: boolean };
@@ -136,6 +142,8 @@ export type TimelineHistoryUnit = {
   builtAt?: number | null;
   /** A review or check copy: no builder ran in it and it has no commits of its own. */
   nothingToLand?: boolean;
+  /** Whether `landedSha` is contained in the server's running version: true (live), false (not running yet), or "unknown". */
+  inRunningVersion?: boolean | "unknown";
   /** Optional recorded attempt/revision links when emitted by a history producer. */
   workId?: string | null;
   runId?: string | null;
@@ -146,7 +154,15 @@ export type TimelineHistoryUnit = {
 };
 /** An agent whose events after workAt, up to seenAt, are only label bookkeeping. Anything newer than seenAt is unknown and counts as work. */
 export type TimelineLabelOnly = { agentId: string; workAt: number; seenAt: number };
-export type TimelineHistory = { generatedAt: number; units: TimelineHistoryUnit[]; labelOnly?: TimelineLabelOnly[] };
+export type TimelineHistory = {
+  generatedAt: number;
+  units: TimelineHistoryUnit[];
+  labelOnly?: TimelineLabelOnly[];
+  /** How the server checked landings against its boot running version. */
+  runningVersionState?: RunningVersionState;
+  /** Per-workId landing containment check for published/merged work items. */
+  workRunning?: Record<string, boolean | "unknown">;
+};
 export type SchedulerStatus = {
   projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
   laneNext?: Record<string, SchedulerLaneNextUnit[]>;
@@ -195,6 +211,9 @@ function parsePromises(raw: unknown): SchedulerPromise[] | undefined {
 }
 
 /** Read a list of units per lane, dropping entries without an id or goal and wrong-typed optional fields. */
+function parseRunningFlag(x: unknown): boolean | "unknown" | undefined {
+  return typeof x === "boolean" || x === "unknown" ? x : undefined;
+}
 function parseLaneUnits(raw: unknown): Record<string, SchedulerLaneNextUnit[]> {
   const out: Record<string, SchedulerLaneNextUnit[]> = {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
@@ -203,9 +222,12 @@ function parseLaneUnits(raw: unknown): Record<string, SchedulerLaneNextUnit[]> {
       && typeof u.goal === "string").map(u => {
         const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter((d): d is string => typeof d === "string" && !!d.trim()).map(d => d.trim()) : [];
         const feature = str(u.feature)?.trim(), branch = str(u.branch)?.trim();
+        const codeState = u.codeState === "found" || u.codeState === "missing" || u.codeState === "unknown" ? u.codeState : undefined;
+        const inRunningVersion = parseRunningFlag(u.inRunningVersion);
         return {
           id: u.id, goal: u.goal, status: typeof u.status === "string" && u.status.trim() ? u.status.trim().toLowerCase() : "todo",
           ...(dependsOn.length ? { dependsOn } : {}), ...(feature ? { feature } : {}), ...(branch ? { branch } : {}),
+          ...(codeState ? { codeState } : {}), ...(inRunningVersion !== undefined ? { inRunningVersion } : {}),
         };
       }) : [];
     if (kept.length) out[lane] = kept;
@@ -275,7 +297,7 @@ function parseTimelineHistory(raw: unknown): TimelineHistory | null | undefined 
   if (raw === undefined) return undefined;
   if (raw === null) return null;
   if (typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const r = raw as { generatedAt?: unknown; units?: unknown; labelOnly?: unknown };
+  const r = raw as { generatedAt?: unknown; units?: unknown; labelOnly?: unknown; runningVersionState?: unknown; workRunning?: unknown };
   if (typeof r.generatedAt !== "number" || !Number.isFinite(r.generatedAt) || !Array.isArray(r.units)) return undefined;
   const units: TimelineHistoryUnit[] = [];
   for (const u of r.units as Record<string, unknown>[]) {
@@ -286,6 +308,7 @@ function parseTimelineHistory(raw: unknown): TimelineHistory | null | undefined 
     const agentId = strOrNull(u.agentId);
     const promiseId = strOrNull(u.promiseId);
     const builtAt = finiteOrNull(u.builtAt);
+    const inRunningVersion = parseRunningFlag(u.inRunningVersion);
     const revision = finiteOrNull(u.revision) ?? strOrNull(typeof u.revision === "string" ? u.revision.trim() : u.revision);
     units.push({
       unit: u.unit,
@@ -297,6 +320,7 @@ function parseTimelineHistory(raw: unknown): TimelineHistory | null | undefined 
       landedSha: strOrNull(u.landedSha),
       ...(builtAt !== null ? { builtAt } : {}),
       ...(u.nothingToLand === true ? { nothingToLand: true } : {}),
+      ...(inRunningVersion !== undefined ? { inRunningVersion } : {}),
       ...(workId ? { workId } : {}),
       ...(runId ? { runId } : {}),
       ...(attemptId ? { attemptId } : {}),
@@ -309,7 +333,24 @@ function parseTimelineHistory(raw: unknown): TimelineHistory | null | undefined 
     const agentId = strOrNull(l?.agentId), workAt = finiteOrNull(l?.workAt), seenAt = finiteOrNull(l?.seenAt);
     return agentId && workAt !== null && seenAt !== null ? [{ agentId, workAt, seenAt }] : [];
   });
-  return { generatedAt: r.generatedAt, units, ...(labelOnly.length ? { labelOnly } : {}) };
+  const runningVersionState = r.runningVersionState === "checked" || r.runningVersionState === "unknown" || r.runningVersionState === "not-applicable"
+    ? r.runningVersionState : undefined;
+  let workRunning: Record<string, boolean | "unknown"> | undefined;
+  if (r.workRunning && typeof r.workRunning === "object" && !Array.isArray(r.workRunning)) {
+    const parsed: Record<string, boolean | "unknown"> = {};
+    for (const [k, v] of Object.entries(r.workRunning as Record<string, unknown>)) {
+      const f = parseRunningFlag(v);
+      if (k && f !== undefined) parsed[k] = f;
+    }
+    if (Object.keys(parsed).length) workRunning = parsed;
+  }
+  return {
+    generatedAt: r.generatedAt,
+    units,
+    ...(labelOnly.length ? { labelOnly } : {}),
+    ...(runningVersionState ? { runningVersionState } : {}),
+    ...(workRunning ? { workRunning } : {}),
+  };
 }
 
 const workOf = (status: SchedulerStatus | null, projectId: string | null) =>

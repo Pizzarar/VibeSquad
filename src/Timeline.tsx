@@ -28,7 +28,7 @@ import { MockChatContext, splitBareRefs, toolRunSummary, unfoldMixedWork } from 
 import { openDecideAt } from "./decideLink";
 import { openRightDockTab } from "./RightDock";
 import { perfEndPainted, perfSendEvent } from "./perf";
-import { TIMELINE_FILTERS, adjacentPrompt, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, type SearchLocation, type TimelineFilter, type TimelinePrompt } from "./timelineFilter";
+import { TIMELINE_FILTERS, adjacentPrompt, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, mergeTailPage, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, type SearchLocation, type TimelineFilter, type TimelinePrompt } from "./timelineFilter";
 import { BARE_NAME_RE, bareNameOf, BARE_PATH_RE, bareNamesVersion, isAbsInlinePath, isLocalHref, localLinkTarget, literalClickTarget, lookupBareName, parseFileToken, parseInlineCodePath, subscribeBareNames } from "./fileLinks";
 import { toolStartsExpanded, usePref } from "./prefs";
 import { TOOL_OUTPUT_FOLD_LINES, diffStats, foldLines, formatDuration, formatElapsed, openToolEntries, summarizeTools, toolDurationMs, toolKind, toolStartMs, toolTarget } from "./toolRows";
@@ -61,7 +61,7 @@ import { cardId, hasLooksDone, isHubPin, parseSendTo, parseSpinOff, sendToCardId
 import { etClock, etDateTime } from "./etTime";
 import { extractEntryOneChatAck, formatRevisionLabel, isCommitmentReadyToTry, ONE_CHAT_KIND_LABEL, ONE_CHAT_STATE_LABEL, parseOneChatAckFence, resolveSupersededBy, type OneChatAck, type OneChatCommitment } from "./oneChatAck";
 import { hydrateOneChatAck, useLiveCommitments } from "./oneChatLiveAdapter";
-import { computeBackstageRuns, formatBackstageSummary, isOwnerCalloutEntry, type BackstageRun } from "./oneChatBackstage";
+import { computeBackstageRuns, formatBackstageSummary, hasOwnerReadableMessage, isOwnerCalloutEntry, type BackstageRun } from "./oneChatBackstage";
 import {
   handoffMountKey,
   isSameLeadLane,
@@ -1404,11 +1404,21 @@ type LoadedPredSegment = {
   switchLabel?: string;
 };
 
+const MAX_AUTO_PAGES = 8;
+const MAX_GAP_FILL_PAGES = 5;
+
 type TimelineHandoffOpts = {
   handoffChain?: boolean;
   currentAgent?: HandoffAgentLike;
   switchLabelOf?: (agent: HandoffAgentLike) => string;
+  /** Automatically page back until an owner-readable message is present (bounded, no loop). */
+  autoPageForOwner?: boolean;
 };
+
+function realEpochOf(tAny: any): string | null {
+  const startCur = tAny?.startCursor ?? tAny?.payload?.startCursor;
+  return startCur && typeof startCur.epoch === "string" && startCur.epoch ? startCur.epoch : null;
+}
 
 function cursorFromPage(tAny: any, fallbackEntries: Entry[]): any {
   const startCur = tAny?.startCursor ?? tAny?.payload?.startCursor;
@@ -1442,6 +1452,7 @@ async function resolveSameLanePredMeta(
 
 function useTimelineImpl(agentId: string, status: string, active = true, predecessorId?: string, switchLabel?: string, handoffOpts?: TimelineHandoffOpts) {
   const handoffChain = Boolean(handoffOpts?.handoffChain && handoffOpts.currentAgent);
+  const autoPageForOwner = Boolean(handoffOpts?.autoPageForOwner);
   const rootAgent = handoffOpts?.currentAgent;
   const switchLabelOf = handoffOpts?.switchLabelOf;
   const switchLabelOfRef = useRef(switchLabelOf);
@@ -1460,6 +1471,9 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   const [loaded, setLoaded] = useState(false);
   const [loadedAgentId, setLoadedAgentId] = useState<string | null>(null);
   const earliestCursor = useRef<any>(null);
+  const earliestEpochRef = useRef<string | null>(null);
+  const tailReqIdRef = useRef(0);
+  const autoPageStateRef = useRef<{ count: number; lastSig: string }>({ count: 0, lastSig: "" });
   const activeRef = useRef(active);
   activeRef.current = active;
   const stale = useRef(false);
@@ -1502,6 +1516,12 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     initialPredPendingRef.current = false;
     visitedPredsRef.current = new Set([agentId]);
     prevChainRef.current = null;
+    autoPageStateRef.current = { count: 0, lastSig: "" };
+    entriesRef.current = [];
+    hasMoreRef.current = false;
+    loadedAgentIdRef.current = null;
+    earliestCursor.current = null;
+    earliestEpochRef.current = null;
     setPredSegments([]);
     setNextPredId(undefined);
     setEntries([]);
@@ -1681,9 +1701,125 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     if (agentId) void refreshDismissedCards(); // a card fired on another tab/device while this tab was open
   }, [agentId]);
 
+  const commitTailSnapshot = useCallback((
+    targetAgentId: string,
+    nextEntries: Entry[],
+    nextCursor: any,
+    nextEpoch: string | null,
+    nextHasMore: boolean,
+  ) => {
+    entriesRef.current = nextEntries;
+    earliestCursor.current = nextCursor;
+    earliestEpochRef.current = nextEpoch;
+    hasMoreRef.current = nextHasMore;
+    loadedAgentIdRef.current = targetAgentId;
+    lastSeq.current = maxEntrySeq(nextEntries);
+    setError(null);
+    setEntries(nextEntries);
+    setHasMore(nextHasMore);
+    setLoadedAgentId(targetAgentId);
+  }, []);
+
+  const applyTailPage = useCallback(async (
+    targetAgentId: string,
+    tAny: any,
+    reqId: number,
+    gen: number,
+    isAlive: () => boolean,
+  ) => {
+    if (!isAlive() || gen !== chainGenRef.current || reqId < tailReqIdRef.current) return;
+    if (tAny?.error) {
+      setError(String(tAny.error));
+      return;
+    }
+    const newEntries = coalesceReplies((tAny?.entries ?? []) as Entry[]);
+    const nextCursor = cursorFromPage(tAny, newEntries);
+    const nextEpoch = realEpochOf(tAny);
+    const nextHasMore = hasMoreOf(tAny, 60);
+
+    // First load for this agent (or after a live handoff reset): take the new tail directly.
+    if (loadedAgentIdRef.current !== targetAgentId) {
+      commitTailSnapshot(targetAgentId, newEntries, nextCursor, nextEpoch, nextHasMore);
+      return;
+    }
+
+    const res = mergeTailPage(entriesRef.current, newEntries, {
+      prevCursor: earliestCursor.current,
+      prevEpoch: earliestEpochRef.current,
+      prevHasMore: hasMoreRef.current,
+      nextCursor,
+      nextEpoch,
+      nextHasMore,
+    });
+    if (res.kind === "keep") return;
+    if (res.kind === "replace" || res.kind === "merge") {
+      commitTailSnapshot(targetAgentId, res.entries, res.earliestCursor, res.earliestEpoch, res.hasMore);
+      return;
+    }
+
+    // Gap between loaded entries and fetched tail: bridge it with bounded `before` fetches so no silent hole appears.
+    let bridge = newEntries;
+    let bridgeCursor = nextCursor;
+    let bridgeEpoch = nextEpoch;
+    let bridgeHasMore = nextHasMore;
+    for (let step = 0; step < MAX_GAP_FILL_PAGES && bridgeHasMore; step++) {
+      let page: any;
+      try {
+        page = await runnerFetchTimeline(targetAgentId, { direction: "before", cursor: bridgeCursor ?? undefined, limit: 60 });
+      } catch (e) {
+        if (isAlive() && gen === chainGenRef.current && reqId >= tailReqIdRef.current) {
+          setError(String(e));
+        }
+        return;
+      }
+      if (!isAlive() || gen !== chainGenRef.current || reqId < tailReqIdRef.current) return;
+      const pageAny = page as any;
+      const olderRaw = (pageAny?.entries ?? pageAny?.payload?.entries ?? []) as Entry[];
+      if (olderRaw.length === 0) {
+        bridgeHasMore = false;
+        break;
+      }
+      bridge = joinPages(coalesceReplies(olderRaw), bridge);
+      bridgeCursor = cursorFromPage(pageAny, olderRaw);
+      bridgeEpoch = realEpochOf(pageAny) ?? bridgeEpoch;
+      bridgeHasMore = pageAny?.hasOlder ?? pageAny?.payload?.hasOlder ?? (olderRaw.length >= 60);
+
+      const bridged = mergeTailPage(entriesRef.current, bridge, {
+        prevCursor: earliestCursor.current,
+        prevEpoch: earliestEpochRef.current,
+        prevHasMore: hasMoreRef.current,
+        nextCursor: bridgeCursor,
+        nextEpoch: bridgeEpoch,
+        nextHasMore: bridgeHasMore,
+      });
+      if (bridged.kind === "merge" || bridged.kind === "replace") {
+        commitTailSnapshot(targetAgentId, bridged.entries, bridged.earliestCursor, bridged.earliestEpoch, bridged.hasMore);
+        return;
+      }
+    }
+
+    // Either no timeline entries existed between prev and bridge (!bridgeHasMore), or the gap exceeded the page cap:
+    // fall back safely without showing a silent hole (contiguous bridge window with Load older messages).
+    if (!bridgeHasMore) {
+      commitTailSnapshot(
+        targetAgentId,
+        joinPages(entriesRef.current, bridge),
+        earliestCursor.current,
+        earliestEpochRef.current,
+        hasMoreRef.current,
+      );
+      return;
+    }
+    commitTailSnapshot(targetAgentId, bridge, bridgeCursor, bridgeEpoch, true);
+  }, [commitTailSnapshot]);
+
   useEffect(() => {
     if (DEMO) {
-      setEntries(demoTimeline(agentId) as Entry[]);
+      const demo = demoTimeline(agentId) as Entry[];
+      entriesRef.current = demo;
+      hasMoreRef.current = false;
+      loadedAgentIdRef.current = agentId;
+      setEntries(demo);
       setHasMore(false);
       setLoaded(true);
       setLoadedAgentId(agentId);
@@ -1726,14 +1862,20 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         );
       }
       predFetchedForRef.current = agentId;
+      entriesRef.current = [];
+      hasMoreRef.current = false;
+      loadedAgentIdRef.current = null;
+      earliestCursor.current = null;
+      earliestEpochRef.current = null;
       setEntries([]);
       setHasMore(false);
       setLoadedAgentId(null);
-      earliestCursor.current = null;
       // Keep `loaded` true so no skeleton/empty flash appears during the live handoff!
     } else {
       setLoaded(false);
+      loadedAgentIdRef.current = null;
       setLoadedAgentId(null);
+      autoPageStateRef.current = { count: 0, lastSig: "" };
       if (handoffChain) {
         chainGenRef.current++;
         predFetchedForRef.current = null;
@@ -1757,26 +1899,17 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     lastSeq.current = null; // other agent's seq must not judge this stream; load() sets the baseline
     let timer: ReturnType<typeof setTimeout> | null = null;
     const handle = agentRef(agentId);
+    const gen = chainGenRef.current;
 
     const load = async () => {
+      const reqId = ++tailReqIdRef.current;
       try {
         const t = await handle.timeline.refetch({ direction: "tail", limit: 60, projection: "projected" });
-        if (!alive) return;
-        if (t.error) setError(String(t.error));
-        else {
-          setError(null);
-          const newEntries = coalesceReplies(t.entries as Entry[]);
-          setEntries(newEntries);
-          lastSeq.current = maxEntrySeq(newEntries);
-          const tAny = t as any;
-          setHasMore(hasMoreOf(tAny));
-          setLoadedAgentId(agentId);
-          earliestCursor.current = cursorFromPage(tAny, newEntries);
-        }
+        await applyTailPage(agentId, t, reqId, gen, () => alive);
       } catch (e) {
-        if (alive) setError(String(e));
+        if (alive && gen === chainGenRef.current && reqId >= tailReqIdRef.current) setError(String(e));
       }
-      if (alive) setLoaded(true);
+      if (alive && gen === chainGenRef.current) setLoaded(true);
     };
 
     // The live stream already folds into `entries` (mergeLiveItem), so a refetch per event only re-reads 60
@@ -1808,14 +1941,20 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         const seq = "seq" in ev ? ev.seq : undefined;
         const ts = "timestamp" in ev ? ev.timestamp : undefined;
         perfSendEvent(agentId, (item as any)?.type === "assistant_message");
-        setEntries((cur) => mergeLiveItem(cur, item, ts, seq, (ev.event as any).turnId));
+        const nextLive = mergeLiveItem(entriesRef.current, item, ts, seq, (ev.event as any).turnId);
+        entriesRef.current = nextLive;
+        setEntries(nextLive);
         const need = syncNeeded(lastSeq.current, seq);
         if (seq != null && (lastSeq.current == null || seq > lastSeq.current)) lastSeq.current = seq;
         if (need === "gap") soon(600, false);
         else if (need === "unverified") soon(2500, true);
       } else {
         // A turn lifecycle event is a real turn boundary: the next turn's text never rejoins this turn's reply.
-        if (/^turn_(started|completed|failed|canceled)$/.test(String(ev.event.type))) setEntries((cur) => markTurnBoundary(cur));
+        if (/^turn_(started|completed|failed|canceled)$/.test(String(ev.event.type))) {
+          const marked = markTurnBoundary(entriesRef.current);
+          entriesRef.current = marked;
+          setEntries(marked);
+        }
         if (runnerRefresh) {
           if (String(ev.event.type) === "runner-catchup") runnerRefresh.catchUp();
           else runnerRefresh.request();
@@ -1830,7 +1969,7 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       if (typeof sub === "function") sub();
       else if (sub && typeof (sub as any).unsubscribe === "function") (sub as any).unsubscribe();
     };
-  }, [agentId]);
+  }, [agentId, applyTailPage]);
 
   const statusRefetchedFor = useRef<{ agentId: string; status: string } | null>(null);
   useEffect(() => {
@@ -1848,31 +1987,16 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       return;
     }
     let alive = true;
+    const reqId = ++tailReqIdRef.current;
+    const gen = chainGenRef.current;
     agentRef(agentId)
       .timeline.refetch({ direction: "tail", limit: 60, projection: "projected" })
-      .then((t) => {
-        if (!alive) return;
-        if (!t.error) {
-          const newEntries = coalesceReplies(t.entries as Entry[]);
-          setEntries(newEntries);
-          lastSeq.current = maxEntrySeq(newEntries);
-          const tAny = t as any;
-          setHasMore(hasMoreOf(tAny));
-          setLoadedAgentId(agentId);
-          const startCur = tAny.startCursor;
-          if (startCur && typeof startCur.epoch === "string" && typeof startCur.seq === "number") {
-            earliestCursor.current = startCur;
-          } else if (newEntries.length > 0) {
-            const first = newEntries[0] as any;
-            earliestCursor.current = { epoch: first.timestamp ?? "", seq: first.seqStart ?? 0 };
-          }
-        }
-      })
+      .then((t) => applyTailPage(agentId, t, reqId, gen, () => alive))
       .catch(() => {});
     return () => {
       alive = false;
     };
-  }, [agentId, status]);
+  }, [agentId, status, applyTailPage]);
 
   useEffect(() => {
     if (!active) return;
@@ -1900,10 +2024,16 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         const tAny = t as any;
         const older = (tAny.entries ?? tAny.payload?.entries ?? []) as Entry[];
         if (older.length > 0) {
-          setEntries((prev) => joinPages(coalesceReplies(older), prev));
+          const joined = joinPages(coalesceReplies(older), entriesRef.current);
+          const nextHasOlder = tAny.hasOlder ?? tAny.payload?.hasOlder ?? (older.length >= 60);
+          entriesRef.current = joined;
           earliestCursor.current = cursorFromPage(tAny, older);
-          setHasMore(tAny.hasOlder ?? tAny.payload?.hasOlder ?? (older.length >= 60));
+          earliestEpochRef.current = realEpochOf(tAny) ?? earliestEpochRef.current;
+          hasMoreRef.current = nextHasOlder;
+          setEntries(joined);
+          setHasMore(nextHasOlder);
         } else {
+          hasMoreRef.current = false;
           setHasMore(false);
         }
         return;
@@ -1965,6 +2095,22 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       if (gen === chainGenRef.current) setLoadingMore(false);
     }
   }, [agentId, hasMore, loadingMore, totalHasMore, handoffChain, nextPredId, fetchNextPredSegment]);
+
+  // If the loaded window contains no owner-readable message (e.g. 60+ agent/server-started turns),
+  // page back automatically with a firm cap and progress check, continuing into predecessor leads on handoff.
+  useEffect(() => {
+    if (DEMO || !autoPageForOwner || !loaded || loadedAgentId !== agentId || loadingMore || error || !totalHasMore) return;
+    if (initialPredPendingRef.current) return;
+    if (hasOwnerReadableMessage(combinedEntries)) return;
+    const state = autoPageStateRef.current;
+    if (state.count >= MAX_AUTO_PAGES) return;
+    const oldest = predSegments[0];
+    const sig = `${entries.length}|${hasMore}|${predSegments.length}|${oldest?.entries.length ?? 0}|${oldest?.hasOlder ?? false}|${nextPredId ?? ""}`;
+    if (sig === state.lastSig) return;
+    state.count++;
+    state.lastSig = sig;
+    void loadMore();
+  }, [autoPageForOwner, loaded, loadedAgentId, agentId, loadingMore, error, totalHasMore, combinedEntries, entries.length, hasMore, predSegments, nextPredId, loadMore]);
 
   return { entries: combinedEntries, error, hasMore: totalHasMore, loadingMore, loadMore, loaded };
 }
@@ -2626,7 +2772,22 @@ export function Timeline({
       if (el && !pinned.current) handoffSpotRef.current = readChatSpot(el);
     }
   }, [agentId, scopeKey]);
-  // Clear a pending prepend anchor if loading finishes without prepending new rows.
+  // Clear a pending prepend anchor if loading finishes without prepending new rows,
+  // and snapshot scrollTop if an auto-page started while the reader is scrolled up.
+  const wasLoadingMore = useRef(false);
+  useLayoutEffect(() => {
+    if (loadingMore && !wasLoadingMore.current && !pendingPrependRef.current && !pinned.current) {
+      const el = timelineRef.current;
+      if (el) {
+        pendingPrependRef.current = {
+          scrollHeight: el.scrollHeight,
+          scrollTop: el.scrollTop,
+          firstKey: firstEntryKey,
+        };
+      }
+    }
+    wasLoadingMore.current = loadingMore;
+  }, [loadingMore, firstEntryKey]);
   useEffect(() => {
     if (!loadingMore && pendingPrependRef.current) {
       pendingPrependRef.current = null;

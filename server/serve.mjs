@@ -71,10 +71,12 @@ import { startRunnerLifecycle } from "./backend/runner-lifecycle.mjs";
 import { logServerStart } from "./server-start.mjs";
 import { recordServerStart } from "./sync-runtime.mjs";
 import { runBriefOrphanSweep } from "./brief-orphan-sweep.mjs";
-import { refreshStale } from "./stale-runtime.mjs";
+import { captureBootBuildStamp, refreshStale } from "./stale-runtime.mjs";
 import { loadUserSettings } from "./user-settings.mjs";
 
 const rootDir = resolve(import.meta.dirname, "..");
+// Freeze the build stamp this process actually loaded before any later sync can overwrite it.
+captureBootBuildStamp(rootDir);
 const distDir = join(rootDir, "dist");
 const fallbackDistDir = rootDir.includes(".worktrees") ? resolve(rootDir, "../..", "dist") : null;
 const port = Number(process.env.VIBESQUAD_PORT || 4180);

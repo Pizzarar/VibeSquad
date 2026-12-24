@@ -1,9 +1,11 @@
-// F5 (PLAN_FEATURE_WAVES_1222): judgments = failed/rejected attempts and owner corrections, kept as append-only records
-// `{kind, workId, buildSha, reason, by, at}` in <home>/judgments/<project>.json. Locked read-modify-write via updateJsonFile.
-// Owner corrections reuse proposals.recordCorrection (the one correction path): recordProposalCorrectionJudgment applies it to the
-// proposal and mirrors the resulting correction into this store.
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+// F5 (PLAN_FEATURE_WAVES_1222): judgments = failed/rejected attempts and owner corrections, kept as records
+// `{kind, workId, buildSha, reason, by, at}` in <home>/judgments/<project>.json (idempotent on kind+workId+buildSha+reason;
+// oldest dropped past JUDGMENTS_MAX). Locked read-modify-write via updateJsonFile; symlinks refused.
+// Owner corrections reuse proposals.recordCorrection (the one correction path): recordProposalCorrectionJudgment writes the
+// judgment first (so a store failure leaves the proposal untouched), then applies recordCorrection unless proposal.corrections
+// already holds that correction (text + stored judgment timestamp), so retries stay idempotent and recover post-write crashes.
+import { lstatSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
 import { recordCorrection } from "./proposals.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
@@ -19,6 +21,15 @@ export const judgmentsFile = (project, home) => join(home || vibesquadHome(), "j
 const docRows = (doc) => (Array.isArray(doc?.judgments) ? doc.judgments : []);
 const same = (a, b) => a.kind === b.kind && a.workId === b.workId && a.buildSha === b.buildSha && a.reason === b.reason;
 
+function assertNoSymlink(file) {
+  for (const entry of [dirname(file), file]) {
+    if (lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw Object.assign(new Error("Unexpected symlink in judgments"), { code: "INVALID_STORE_PATH" });
+    }
+  }
+  return file;
+}
+
 /** Append one judgment (idempotent on kind+workId+buildSha+reason; oldest dropped past JUDGMENTS_MAX). Returns {record, added}. */
 export async function recordJudgment(project, input, { home, now = () => new Date().toISOString() } = {}) {
   if (!JUDGMENT_KINDS.includes(input?.kind)) throw new Error(`Invalid judgment kind: ${input?.kind}`);
@@ -27,8 +38,9 @@ export async function recordJudgment(project, input, { home, now = () => new Dat
     reason: str(input.reason, REASON_MAX), by: str(input.by, FIELD_MAX), at: str(input.at ?? now(), 40),
   };
   if (!record.workId) throw new Error("Judgment needs a workId");
+  const file = assertNoSymlink(judgmentsFile(project, home));
   let added = false, kept = record;
-  await updateJsonFile(judgmentsFile(project, home), (doc) => {
+  await updateJsonFile(file, (doc) => {
     const rows = docRows(doc);
     const dup = rows.find((r) => r && same(r, record));
     added = !dup;
@@ -41,15 +53,18 @@ export async function recordJudgment(project, input, { home, now = () => new Dat
 
 /** Read-only list (oldest first), optionally for one workId. Missing/bad file -> []. */
 export function listJudgments(project, { workId, home } = {}) {
+  const file = assertNoSymlink(judgmentsFile(project, home));
   let doc = null;
-  try { doc = JSON.parse(readFileSync(judgmentsFile(project, home), "utf8").replace(/^\uFEFF/, "")); } catch { /* missing or bad: empty */ }
+  try { doc = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, "")); } catch { /* missing or bad: empty */ }
   return docRows(doc).filter((r) => r && typeof r === "object" && (workId === undefined || r.workId === workId));
 }
 
-/** Owner correction on a proposal: the proposals.recordCorrection path, mirrored here as an owner-correction judgment. */
+/** Owner correction on a proposal: writes the owner-correction judgment first, then ensures proposals.recordCorrection is recorded once. */
 export async function recordProposalCorrectionJudgment(project, proposal, text, { workId, buildSha, by = "owner", home, ts = new Date().toISOString() } = {}) {
   // Store write first: if it throws, the in-memory proposal stays untouched.
   const result = await recordJudgment(project, { kind: "owner-correction", workId: workId ?? proposal.id, buildSha: buildSha ?? proposal.targetSha, reason: text, by, at: ts }, { home });
-  recordCorrection(proposal, text, ts);
+  const at = result.record.at;
+  const already = Array.isArray(proposal.corrections) && proposal.corrections.some((c) => c?.type === "correction" && c.text === text && c.ts === at);
+  if (!already) recordCorrection(proposal, text, at);
   return result;
 }

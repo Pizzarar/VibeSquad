@@ -263,9 +263,9 @@ export function calmRowsThatFit(opts: {
 }
 
 /** Calm state word for a single-piece feature row (never "0 of 1 built"). */
-export function calmSingleStateWord(state: PieceState): string {
+export function calmSingleStateWord(state: PieceState, liveUnknown = false): string {
   switch (state) {
-    case "built": return "Built, not live";
+    case "built": return liveUnknown ? "Built, live unknown" : "Built, not live";
     case "checking": return "Checking";
     case "building": return "Building";
     case "idle": return "Idle";
@@ -273,6 +273,7 @@ export function calmSingleStateWord(state: PieceState): string {
     case "neverStarted": return "Never started";
     case "frozen": return "Frozen";
     case "waiting": return "Waiting on you";
+    case "doneNoCode": return "Marked done, no code recorded";
     case "live": return "Live";
   }
 }
@@ -502,6 +503,17 @@ export function confirmedBuiltNotLivePieces(
 
   const unlandedUnits = new Set<string>();
   const landedUnits = new Set<string>();
+  const landedWorkIds = new Set<string>();
+  const landedShas = new Set<string>();
+  const unknownUnits = new Set<string>();
+  const unknownWorkIds = new Set<string>();
+  const unknownShas = new Set<string>();
+  const setHasSha = (set: ReadonlySet<string>, sha: string) => {
+    if (!sha) return false;
+    if (set.has(sha)) return true;
+    for (const s of set) if (s.startsWith(sha) || sha.startsWith(s)) return true;
+    return false;
+  };
   const byUnit = new Map<string, typeof historyUnits>();
   for (const u of historyUnits) {
     const k = canonicalUnit(u.unit);
@@ -510,19 +522,48 @@ export function confirmedBuiltNotLivePieces(
   for (const [unit, recs] of byUnit) {
     const builtAt = Math.max(0, ...recs.map(u => (typeof u.builtAt === "number" && Number.isFinite(u.builtAt) ? u.builtAt : 0)));
     const landedAt = Math.max(0, ...recs.map(u => (typeof u.landedAt === "number" && Number.isFinite(u.landedAt) ? u.landedAt : 0)));
+    const landingRecs = landedAt > 0 ? recs.filter(u => u.landedAt === landedAt) : [];
+    const pendingRestart = landingRecs.length > 0 && landingRecs.every(u => u.inRunningVersion === false);
+    const inRunning = landingRecs.some(u => u.inRunningVersion === true);
+    const runningUnknown = history?.runningVersionState === "unknown"
+      || (landingRecs.length > 0 && landingRecs.every(u => u.inRunningVersion === "unknown"));
     if (builtAt > 0 && builtAt > landedAt) unlandedUnits.add(unit);
-    else if (landedAt > 0 && landedAt >= builtAt) landedUnits.add(unit);
+    else if (pendingRestart) unlandedUnits.add(unit);
+    else if (landedAt > 0 && landedAt >= builtAt) {
+      if (runningUnknown) {
+        unknownUnits.add(unit);
+        for (const r of landingRecs) {
+          if (typeof r.workId === "string" && r.workId.trim()) unknownWorkIds.add(canonicalUnit(r.workId));
+          if (typeof r.landedSha === "string" && r.landedSha.trim()) unknownShas.add(r.landedSha.trim().toLowerCase());
+        }
+      } else if (inRunning || history?.runningVersionState !== "checked") {
+        landedUnits.add(unit);
+        for (const r of landingRecs) {
+          if (typeof r.workId === "string" && r.workId.trim()) landedWorkIds.add(canonicalUnit(r.workId));
+          if (typeof r.landedSha === "string" && r.landedSha.trim()) landedShas.add(r.landedSha.trim().toLowerCase());
+        }
+      }
+    }
   }
 
   const unlandedWorkKeys = new Set<string>();
   const unlandedWorkIds = new Set<string>();
   for (const w of status?.work ?? []) {
     if (project && typeof w.project === "string" && w.project.trim().toLowerCase() !== project) continue;
-    if (w.state === "done" && w.publish?.state !== "published" && w.retired?.outcome !== "merged") {
-      const id = canonicalUnit(w.workId);
-      if (!landedUnits.has(id)) {
+    const rawId = w.workId.trim().toLowerCase();
+    const id = canonicalUnit(rawId);
+    const pendingRestartWork = history?.workRunning?.[rawId] === false;
+    const wShas = [
+      w.publish?.sha,
+      (w as { landedSha?: string }).landedSha,
+      (w as { landing?: { sha?: string } }).landing?.sha,
+    ].map(v => (typeof v === "string" ? v.trim().toLowerCase() : "")).filter(Boolean);
+    const matchedLanding = landedUnits.has(id) || landedWorkIds.has(id) || wShas.some(s => setHasSha(landedShas, s));
+    const matchedUnknown = unknownUnits.has(id) || unknownWorkIds.has(id) || wShas.some(s => setHasSha(unknownShas, s));
+    if (w.state === "done" && (pendingRestartWork || (w.publish?.state !== "published" && w.retired?.outcome !== "merged"))) {
+      if (!matchedLanding && (pendingRestartWork || !matchedUnknown)) {
         unlandedWorkIds.add(id);
-        unlandedWorkKeys.add(`work:${w.workId.trim().toLowerCase()}`);
+        unlandedWorkKeys.add(`work:${rawId}`);
       }
     }
   }
@@ -576,8 +617,27 @@ export function calmOpenFeatureLabel(opts: {
   return `Open “${opts.opensName}”`;
 }
 
-/** Status line for calm mode: omits frozen/never-started counts when the inline frozen badge already shows them. */
-export function calmStatusLine(group: Pick<FeatureGroup, "pieces" | "statusLine">, showFrozenBadge: boolean): string {
-  if (!showFrozenBadge) return group.statusLine;
-  return groupStatusLine(group.pieces.filter(p => p.state !== "frozen" && p.state !== "neverStarted"));
+/** Status line for calm mode: omits frozen/never-started counts when the inline frozen badge already shows them, and marks built pieces whose live state is unknown. */
+export function calmStatusLine(
+  group: Pick<FeatureGroup, "pieces" | "statusLine">,
+  showFrozenBadge: boolean,
+  liveUnknownKeys?: ReadonlySet<string>,
+): string {
+  const shown = showFrozenBadge
+    ? group.pieces.filter(p => p.state !== "frozen" && p.state !== "neverStarted")
+    : group.pieces;
+  const builtPieces = shown.filter(p => p.state === "built");
+  const unknownCount = liveUnknownKeys ? builtPieces.filter(p => liveUnknownKeys.has(p.key)).length : 0;
+  if (unknownCount === 0) return showFrozenBadge ? groupStatusLine(shown) : group.statusLine;
+  const knownBuiltCount = builtPieces.length - unknownCount;
+  if (shown.length > 0 && shown.every(p => p.state === "built" || p.state === "live")) {
+    if (knownBuiltCount === 0) return unknownCount === 1 ? "Built, live unknown" : "All built, live unknown";
+    return `${knownBuiltCount} built (not live), ${unknownCount} built (live unknown)`;
+  }
+  return groupStatusLine(shown).replace(/\b\d+ built\b/, () => {
+    const parts: string[] = [];
+    if (knownBuiltCount > 0) parts.push(`${knownBuiltCount} built`);
+    parts.push(`${unknownCount} built (live unknown)`);
+    return parts.join(", ");
+  });
 }

@@ -1,6 +1,6 @@
 // Agent ops parity with Paseo: hard delete, bulk stop, reload. Runner-backed wrappers plus
 // the pure logic (targets, guards) the UI and tests share. Labels, never titles, decide roles.
-import { archiveAgent, getPaseoState, loadArchived, removeLocalAgent, stopAgent } from "./paseo";
+import { archiveAgent, removeLocalAgent, removeLocalArchivedAgent, stopAgent } from "./paseo";
 import { runnerReloadTimeline } from "./runnerBridge";
 import { DEMO } from "./demoFlag";
 import { closeTab } from "./panes";
@@ -13,9 +13,8 @@ export type { OpAgent, StopCandidate, StopScope } from "./paseoAgentOpsLogic.ts"
 export async function hardDeleteAgent(id: string): Promise<void> {
   if (!DEMO) await archiveAgent(id); // the runner has no hard-delete route: archive is as far as it goes
   removeLocalAgent(id); // archives locally; evict that entry right away (same tick, before React re-reads state)
-  getPaseoState().archivedAgents.delete(id);
+  removeLocalArchivedAgent(id);
   closeTab(id);
-  if (!DEMO) void loadArchived();
 }
 
 /** Cancels each agent's current run. Returns the ids that failed. */
