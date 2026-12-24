@@ -1321,6 +1321,9 @@ function sweepSize(bytes: number): string {
   return `${bytes} B`;
 }
 
+const plainSize = (bytes: number) => sweepSize(bytes).replace("iB", "B");
+const folderCount = (n: number) => `${n} ${n === 1 ? "folder" : "folders"}`;
+
 function waiverTeam(target: WaiverTarget, views: TeamView[]) {
   return views.find(v => v.team.id === target.team)?.team.name || target.team;
 }
@@ -1365,6 +1368,66 @@ function grantStatus(grant: WaiverGrant, now = Date.now()) {
   return `${grant.status === "reserved" ? "in use" : grant.usesLeft < (grant.maxUses ?? 1) ? "partly used" : "unused"} · ${grant.usesLeft ?? (grant.status === "reserved" ? 0 : 1)} / ${grant.maxUses ?? 1} uses left · Expires ${waiverExpiry(grant.expires, now)}`;
 }
 
+// New-look wording for review skips. The old look and the phone keep the words above.
+function skipPlace(target: WaiverTarget, views: TeamView[]) {
+  return `${waiverTeam(target, views)} · ${waiverLane(target, views)}`;
+}
+
+function skipCovers(target: WaiverTarget): string {
+  if (waiverKind(target) === "lane") return "Any work done entirely in this area";
+  if (target.promiseRef) {
+    return target.branches ? `Work for ${target.promiseRef}, only on ${target.branches.join(", ")}`
+      : `Work for ${target.promiseRef}, done entirely in this area`;
+  }
+  return `One piece of work: ${target.branch}`;
+}
+
+function skipLimits({ expiresAfterMs, maxUses = 1 }: Pick<WaiverPreview, "expiresAfterMs" | "maxUses">) {
+  const hours = Math.round(expiresAfterMs / 3_600_000);
+  const time = expiresAfterMs < 3_600_000 ? `${Math.max(1, Math.round(expiresAfterMs / 60_000))} min`
+    : hours % 24 === 0 ? `${hours / 24} ${hours === 24 ? "day" : "days"}` : `${hours} ${hours === 1 ? "hour" : "hours"}`;
+  return `Works ${maxUses === 1 ? "once" : `${maxUses} times`}, and ends ${time} after you allow it`;
+}
+
+const skipDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" });
+/** "Dec 26, 9:19 AM ET (in 2 days)" */
+function skipEnds(expires: number, now = Date.now()) {
+  const minutes = Math.ceil((expires - now) / 60_000);
+  const [n, unit] = minutes >= 1440 ? [Math.floor(minutes / 1440), "day"] : minutes >= 60 ? [Math.floor(minutes / 60), "hour"] : [minutes, "minute"];
+  return `${skipDay.format(expires)}, ${etClock(expires)} (${minutes > 0 ? `in ${n} ${unit}${n === 1 ? "" : "s"}` : "ended"})`;
+}
+
+function skipStatus(grant: WaiverGrant, now = Date.now()) {
+  const max = grant.maxUses ?? 1;
+  const left = grant.usesLeft ?? (grant.status === "reserved" ? 0 : 1);
+  return `${grant.status === "reserved" ? "Being used now · " : ""}${left} of ${max} ${max === 1 ? "use" : "uses"} left · Ends ${skipEnds(grant.expires, now)}`;
+}
+
+function SkipPreviewDetails({ preview, views }: { views: TeamView[]; preview: WaiverPreview }) {
+  const [target] = preview.targets;
+  return (
+    <>
+      <dl className="boring-waiver-facts">
+        <dt>Where</dt><dd>{skipPlace(target, views)}</dd>
+        <dt>Covers</dt><dd>{skipCovers(target)}</dd>
+        <dt>Why</dt><dd>{target.reason}</dd>
+        <dt>What is skipped</dt><dd>{preview.reviewerGate === "Tier A reviewer independence" ? "The check by a different AI" : preview.reviewerGate}</dd>
+        <dt>Limits</dt><dd>{skipLimits(preview)}</dd>
+      </dl>
+      {preview.existingGrants.length > 0 && (
+        <div className="boring-owner-alert">
+          <strong>You already allowed a skip for this.</strong>
+          <ul className="boring-owner-targets">
+            {preview.existingGrants.map((grant) => (
+              <li key={grant.id}>{skipCovers(grant)}<small>{grant.reason} · {skipStatus(grant)}</small></li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
+  );
+}
+
 function WaiverPreviewDetails({ preview, views }: { views: TeamView[]; preview: Omit<WaiverPreview, "cardId" | "verb" | "previewHash"> }) {
   const [target] = preview.targets;
   return (
@@ -1393,8 +1456,21 @@ function WaiverPreviewDetails({ preview, views }: { views: TeamView[]; preview: 
   );
 }
 
+const SWEEP_KEPT_WHY: Record<string, string> = {
+  "live-cwd": "Kept: an agent is using it",
+  "live-cwd-unknown": "Kept: could not check whether it is in use",
+  "sweep-lock-busy": "Kept: another sweep is running",
+  "target-changed": "Kept: it changed after you looked",
+};
+/** New-look reason for a folder the sweep left alone. An unknown code stays visible, so nothing is hidden. */
+function sweepKeptWhy(row: SweepOutcome): string {
+  if (row.reason && SWEEP_KEPT_WHY[row.reason]) return SWEEP_KEPT_WHY[row.reason];
+  const why = row.reason ? `: ${row.reason.replace(/-/g, " ")}` : "";
+  return `${row.action === "kept" ? "Kept" : "Could not delete it"}${why}`;
+}
+
 /** The outcome of a sweep: counts, retry reason and the kept/failed paths. Shared by the Decision Desk and the cockpit rail. */
-export function SweepResultCard({ result, headingRef, onClose }: { result: SweepResult; headingRef?: React.Ref<HTMLHeadingElement>; onClose: () => void }) {
+export function SweepResultCard({ result, headingRef, onClose, plain = false }: { plain?: boolean; result: SweepResult; headingRef?: React.Ref<HTMLHeadingElement>; onClose: () => void }) {
   const followUp = result.outcomes.filter((row) => row.action !== "removed");
   const kept = followUp.filter((row) => row.action === "kept").length;
   return (
@@ -1405,19 +1481,20 @@ export function SweepResultCard({ result, headingRef, onClose }: { result: Sweep
         {followUp.length > kept && ` · ${followUp.length - kept} failed`}
       </div>
       {result.retryReason && <span className="boring-decision-decides">
-        {result.retryReason === "sweep-lock-busy" ? "The sweep lock is busy." : "The live roster is unavailable."} Review the sweep again to retry.
+        {plain ? `${result.retryReason === "sweep-lock-busy" ? "Another sweep is running." : "Could not check which folders are in use."} Nothing was deleted. Try the sweep again.`
+          : <>{result.retryReason === "sweep-lock-busy" ? "The sweep lock is busy." : "The live roster is unavailable."} Review the sweep again to retry.</>}
       </span>}
       {followUp.length > 0 && (
         <div>
-          <strong>Paths requiring follow-up</strong>
-          <ul className="boring-owner-targets" tabIndex={0} aria-label="Paths requiring follow-up">
+          <strong>{plain ? "Not deleted" : "Paths requiring follow-up"}</strong>
+          <ul className="boring-owner-targets" tabIndex={0} aria-label={plain ? "Not deleted" : "Paths requiring follow-up"}>
             {followUp.map((row) => (
-              <li key={row.path}>{row.path}<small>{row.reason ?? row.action}</small></li>
+              <li key={row.path}>{row.path}<small>{plain ? sweepKeptWhy(row) : row.reason ?? row.action}</small></li>
             ))}
           </ul>
         </div>
       )}
-      {result.auditWarning && <div className="boring-owner-alert" role="alert">The sweep result could not be recorded. Ask the lead to check the squad log.</div>}
+      {result.auditWarning && <div className="boring-owner-alert" role="alert">{plain ? "This result was not saved. Ask the Overlord to check what was deleted." : "The sweep result could not be recorded. Ask the lead to check the squad log."}</div>}
       <div className="boring-decision-choices">
         <button type="button" className="boring-decision-dismiss" onClick={onClose}>Close</button>
       </div>
@@ -1443,7 +1520,9 @@ export function CatchUpResultCard({ result, headingRef, onClose }: { result: Cat
   );
 }
 
-export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, slideConfirm = false }: {
+export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, slideConfirm = false, plain: plainLook = false }: {
+  /** New-look words for sweeps and review skips. Changes no request. */
+  plain?: boolean;
   slideConfirm?: boolean;
   views: TeamView[];
   item: DecisionItem;
@@ -1465,14 +1544,20 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
   const isWaiver = item.action?.verb === "review-waiver";
   const isCatchUp = item.action?.verb === "catch-up-shared-main";
   const supported = isCatchUp || isWaiver || item.action?.verb === "sweep-apply";
-  const actionName = isCatchUp ? "Catch-up" : isWaiver ? "Waiver" : "Sweep";
+  const plain = plainLook && !isCatchUp;
+  const actionName = isCatchUp ? "Catch-up" : isWaiver ? (plain ? "Review skip" : "Waiver") : "Sweep";
   const sweep = preview?.verb === "sweep-apply" ? preview : null;
   const waiver = preview?.verb === "review-waiver" ? preview : null;
   const catchUpPreview = preview?.verb === "catch-up-shared-main" ? preview : null;
   const canReview = supported && !state && !item.actionFailed && !item.actionStarted;
-  const notice = state === "audit"
+  const failed = state === "failed" || item.actionFailed;
+  const notice = plain ? (state === "audit" ? "This ran, but the result was not saved. Ask the Overlord to check it before you dismiss this."
+    : failed ? "This did not work. Ask the Overlord to look into it and ask you again if it is still needed."
+    : state === "unknown" || (item.actionStarted && state !== "done") ? "This started, but we do not know how it ended. Ask the Overlord to check it before you dismiss this."
+    : null)
+    : state === "audit"
     ? `${isCatchUp ? "The catch-up" : actionName} result is missing from the audit. Ask the lead to check the squad log before dismissing.`
-    : state === "failed" || item.actionFailed
+    : failed
     ? `${actionName} failed. Ask the lead to check the squad log and post a new action if needed.`
     : state === "unknown" || (item.actionStarted && state !== "done")
     ? `${actionName} outcome is unknown. Ask the lead to check the squad log before dismissing.`
@@ -1507,14 +1592,18 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
           })
         : await fetch(`/__vibesquad/owner-actions/preview?cardId=${encodeURIComponent(item.id)}`);
       const data: OwnerActionResponse = await res.json();
+      // An answer without a preview used to leave the card exactly as it was, with no word why.
+      if (plain && mode === "preview" && res.ok && !data.preview) throw new Error(`${actionName} preview missing`);
       setPreview(data.preview ?? null);
       if (!res.ok) {
         if (data.code === "OWNER_ACTION_STALE" && preview && data.preview) {
-          setMessage(isWaiver ? "The waiver preview changed. Review the updated details before approving."
+          setMessage(plain ? (isWaiver ? "The details changed, so nothing was allowed. Look again before you allow it."
+            : `The folders changed, so nothing was deleted. It was ${preview.targets.length}, now it is ${data.preview.targets.length}. Look at the new list first.`)
+            : isWaiver ? "The waiver preview changed. Review the updated details before approving."
             : isCatchUp ? "The main checkout changed. Review the updated preview before approving."
             : `The targets changed. Previous count: ${preview.targets.length}. New count: ${data.preview.targets.length}. Review the updated list before approving.`);
         } else if (data.code === "OWNER_ACTION_WAIVER_EXISTS") {
-          setMessage("This target already has a waiver. Refresh the preview to see its status.");
+          setMessage(plain ? "You already allowed a skip for this. Check again to see it." : "This target already has a waiver. Refresh the preview to see its status.");
         } else if (data.code === "OWNER_ACTION_OUTCOME_UNKNOWN") {
           setState("unknown");
         } else if (data.code === "OWNER_ACTION_FAILED") {
@@ -1552,7 +1641,8 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
       }
     } catch {
       if (mode === "run") setPreview(null);
-      setMessage(mode === "run"
+      setMessage(plain && mode === "run" ? "Could not tell if it worked. Look again to check."
+        : mode === "run"
         ? `Could not verify the ${actionName.toLowerCase()} result. Review the ${isCatchUp ? "catch-up" : "action"} again to check its status.`
         : mode === "preview" ? `Could not load the ${actionName.toLowerCase()} preview. Try again.`
         : "Could not dismiss the action. Try again.");
@@ -1572,11 +1662,12 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
     setConfirm(next);
   };
   const list = (
-    <ul className="boring-owner-targets" aria-label="Directories to delete" tabIndex={0}>
+    <ul className="boring-owner-targets" aria-label={plain ? "Folders to delete" : "Directories to delete"} tabIndex={0}>
       {targets.map((target) => (
         <li key={target.path}>
           <span>{target.path}</span>
-          <small>{target.kind === "worktree" ? "Worktree" : "Scratch"} · {target.capped ? "At least " : ""}{sweepSize(target.bytes)} · {target.owner ?? "Owner unknown"}</small>
+          {plain ? <small>{target.kind === "worktree" ? "Copy of the project an agent worked in" : "Temporary files"} · {target.capped ? "at least " : ""}{plainSize(target.bytes)} · {target.owner && !/^UID /.test(target.owner) ? `made by ${target.owner}` : "maker unknown"}</small>
+            : <small>{target.kind === "worktree" ? "Worktree" : "Scratch"} · {target.capped ? "At least " : ""}{sweepSize(target.bytes)} · {target.owner ?? "Owner unknown"}</small>}
         </li>
       ))}
     </ul>
@@ -1606,17 +1697,30 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
     <div className="boring-owner-action">
       {!supported && <div className="boring-decision-decides">This action is unavailable in Decide.</div>}
       {notice && <div className="boring-owner-alert" role="alert" tabIndex={-1} ref={noticeRef}>{notice}</div>}
-      {state === "done" && <strong>{isWaiver ? "Waiver granted." : `${actionName} finished.`}</strong>}
+      {state === "done" && <strong>{plain && isWaiver ? "Review skip allowed." : isWaiver ? "Waiver granted." : `${actionName} finished.`}</strong>}
       {canReview && !preview && (
         <div className="boring-decision-decides">
-          <div>{item.decides || (isWaiver ? "Review the scope and limits before you skip cross-family review for Tier A."
+          <div>{item.decides || (plain ? (isWaiver ? "Lets this work go in without a check by a different AI."
+            : `Deletes leftover folders from ${waiverTeam({ team: String(item.action?.args.project ?? item.squad), lane: "", reason: "" }, views)} for good.`)
+            : isWaiver ? "Review the scope and limits before you skip cross-family review for Tier A."
             : isCatchUp ? "Move master to origin/master and save the current tip on a recovery branch."
             : `Permanently deletes eligible directories for ${String(item.action?.args.project ?? item.squad)}.`)}</div>
-          {!isWaiver && !isCatchUp && <div>Review before anything is deleted.</div>}
+          {!isWaiver && !isCatchUp && <div>{plain ? "You see the full list first. Nothing is deleted yet." : "Review before anything is deleted."}</div>}
         </div>
       )}
-      {waiver && canReview && !phoneConfirm && <WaiverPreviewDetails views={views} preview={waiver} />}
-      {sweep && canReview && (
+      {waiver && canReview && !phoneConfirm && (plain ? <SkipPreviewDetails views={views} preview={waiver} /> : <WaiverPreviewDetails views={views} preview={waiver} />)}
+      {sweep && canReview && plain && (
+        <>
+          {targets.length > 0 && <strong>{folderCount(targets.length)} to delete from {waiverTeam({ team: sweep.project, lane: "", reason: "" }, views)} · {targets.some((t) => t.capped) ? "at least " : ""}{plainSize(targets.reduce((total, t) => total + t.bytes, 0))}</strong>}
+          {sweep.liveRoster.status !== "checked" ? <span>Could not check which folders are in use, so nothing can be deleted yet.</span>
+            : targets.length === 0 ? <span>Nothing to delete right now.</span> : null}
+          {sweep.liveRoster.status === "checked" && sweep.liveRoster.excluded > 0 && (
+            <span className="boring-decision-decides">{folderCount(sweep.liveRoster.excluded)} in use will be left alone.</span>
+          )}
+          {targets.length > 0 && !phoneConfirm && list}
+        </>
+      )}
+      {sweep && canReview && !plain && (
         <>
           <strong>{sweep.project} · {targets.length} {targets.length === 1 ? "directory" : "directories"} · {targets.some((t) => t.capped) ? "At least " : ""}{sweepSize(targets.reduce((total, t) => total + t.bytes, 0))}</strong>
           <span className="boring-decision-decides">
@@ -1629,7 +1733,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
       )}
       {catchUpPreview?.blocked && canReview && <div className="boring-owner-alert" role="alert">{catchUpPreview.blocked}</div>}
       {message && <div className="boring-owner-alert" role="alert">{message}</div>}
-      {busy === "run" && <span className="boring-decision-decides" role="status">{isWaiver ? "Granting waiver…" : `Keep Decide open for the ${actionName.toLowerCase()} result.`}</span>}
+      {busy === "run" && <span className="boring-decision-decides" role="status">{plain ? (isWaiver ? "Allowing the skip…" : "Deleting. Keep this page open to see the result.") : isWaiver ? "Granting waiver…" : `Keep Decide open for the ${actionName.toLowerCase()} result.`}</span>}
       {phoneConfirm ? (
         <div ref={confirmRef}>
           <PhoneActionConfirmation title={isWaiver ? "Review waiver grant" : isCatchUp ? "Review master change" : "Review permanent deletion"} label={confirmLabel} disabled={Boolean(busy)}
@@ -1651,26 +1755,27 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
         </div>
       ) : confirm && ready ? (
         <div className="boring-owner-confirm" ref={confirmRef}>
-          <strong id={confirmationId}>{waiver ? `Skip cross-family review for ${waiverTeam(waiver.targets[0], views)} · ${waiverLane(waiver.targets[0], views)} · ${waiverScope(waiver.targets[0], views)} · ${waiverLimits(waiver)}?`
+          <strong id={confirmationId}>{plain ? (waiver ? "Let this work go in without a check by a different AI?" : `Delete ${targets.length === 1 ? "this folder" : `these ${targets.length} folders`} for good?`)
+            : waiver ? `Skip cross-family review for ${waiverTeam(waiver.targets[0], views)} · ${waiverLane(waiver.targets[0], views)} · ${waiverScope(waiver.targets[0], views)} · ${waiverLimits(waiver)}?`
             : isCatchUp ? "Move master to the reviewed origin/master commit?"
             : `Permanently delete ${targets.length} ${targets.length === 1 ? "directory" : "directories"}?`}</strong>
           <div className="boring-decision-choices">
-            <button type="button" className={`boring-decision-choice${isWaiver ? " boring-waiver-approve" : isCatchUp ? "" : " boring-owner-delete"}`} aria-describedby={confirmationId} onClick={() => submit("run")}>{isWaiver ? "Confirm waiver" : isCatchUp ? "Confirm catch-up" : "Confirm deletion"}</button>
+            <button type="button" className={`boring-decision-choice${isWaiver ? " boring-waiver-approve" : isCatchUp ? "" : " boring-owner-delete"}`} aria-describedby={confirmationId} onClick={() => submit("run")}>{plain ? (isWaiver ? "Yes, allow it" : targets.length === 1 ? "Yes, delete it" : "Yes, delete them") : isWaiver ? "Confirm waiver" : isCatchUp ? "Confirm catch-up" : "Confirm deletion"}</button>
             <button type="button" className="boring-decision-choice" aria-describedby={confirmationId} ref={cancelRef} onClick={() => changeConfirmation(false)}>Cancel</button>
           </div>
         </div>
       ) : state !== "done" && (
         <div className="boring-decision-choices">
           {canReview && (ready
-            ? <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => changeConfirmation(true)}>{busy === "run" ? (isWaiver ? "Granting…" : isCatchUp ? "Catching up…" : "Sweeping…") : "Approve"}</button>
+            ? <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => changeConfirmation(true)}>{plain ? (busy === "run" ? (isWaiver ? "Allowing…" : "Deleting…") : isWaiver ? "Allow this skip" : `Delete ${folderCount(targets.length)}`) : busy === "run" ? (isWaiver ? "Granting…" : isCatchUp ? "Catching up…" : "Sweeping…") : "Approve"}</button>
             : <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => submit("preview")}>
-                {busy === "preview" ? "Checking…" : preview ? "Refresh preview" : `Review ${actionName.toLowerCase()}`}
+                {busy === "preview" ? "Checking…" : plain ? (preview ? "Check again" : isWaiver ? "See the details" : "See what would be deleted") : preview ? "Refresh preview" : `Review ${actionName.toLowerCase()}`}
               </button>
           )}
           <button type="button" className="boring-decision-dismiss" disabled={Boolean(busy)} onClick={() => submit("dismiss")}>Dismiss</button>
         </div>
       )}
-      {canReview && !phoneConfirm && (targets.length > 6 ? <details><summary>All {targets.length} paths</summary>{list}</details> : targets.length > 0 ? list : null)}
+      {canReview && !phoneConfirm && !plain && (targets.length > 6 ? <details><summary>All {targets.length} paths</summary>{list}</details> : targets.length > 0 ? list : null)}
       {canReview && !phoneConfirm && catchUpDetails}
     </div>
   );
@@ -1886,7 +1991,9 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
   );
 }
 
-function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly, onAvailability }: {
+function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly, onAvailability, plain = false }: {
+  /** New look: plain words, and no form (it needs an area plus a branch or promise reference). */
+  plain?: boolean;
   views: TeamView[]; result: WaiverResult | null; onWaiversChanged: () => void;
   hasPending: boolean; revokeOnly?: boolean; onAvailability?: (available: boolean) => void;
 }) {
@@ -1931,14 +2038,14 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
         if (live) {
           setGrants([]);
           setConfirmId(null);
-          setError("Could not load review waivers. Try refreshing.");
+          setError(plain ? "Could not load your review skips. Try Refresh." : "Could not load review waivers. Try refreshing.");
         }
       } finally {
         if (live) setLoading(false);
       }
     })();
     return () => { live = false; };
-  }, [result, revision, decisions]);
+  }, [result, revision, decisions, plain]);
 
   const soonest = Math.min(...grants.map(grant => grant.expires));
   const urgent = soonest <= Date.now() + 3_600_000;
@@ -1971,10 +2078,10 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
       });
       if (!res.ok) throw new Error("Waiver revoke failed");
       setGrants((rows) => rows.filter((row) => row.id !== id));
-      setStatus("Waiver revoked.");
+      setStatus(plain ? "Taken back. That work needs its check again." : "Waiver revoked.");
       onWaiversChanged();
     } catch {
-      setError("Could not verify revocation. Refresh the list to check the waiver.");
+      setError(plain ? "Could not tell if it was taken back. Press Refresh to check." : "Could not verify revocation. Refresh the list to check the waiver.");
     } finally {
       setRevoking(false);
       setConfirmId(null);
@@ -1987,8 +2094,9 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
     <div className="boring-decision-card boring-owner-action boring-waiver-panel">
       {result && !revokeOnly && (
         <div role="status" tabIndex={-1} ref={resultRef}>
-          <strong>Waiver granted</strong> · {waiverTeam(result.target, views)} · {waiverLane(result.target, views)} · {waiverScope(result.target, views)}
-          <div>Expires {waiverExpiry(result.expires)}</div>
+          {plain ? <><strong>Review skip allowed</strong> · {skipPlace(result.target, views)} · {skipCovers(result.target)}</>
+            : <><strong>Waiver granted</strong> · {waiverTeam(result.target, views)} · {waiverLane(result.target, views)} · {waiverScope(result.target, views)}</>}
+          <div>{plain ? `Ends ${skipEnds(result.expires)}` : `Expires ${waiverExpiry(result.expires)}`}</div>
           {result.auditWarning && <div className="boring-owner-alert">{result.auditWarning}</div>}
         </div>
       )}
@@ -1999,37 +2107,43 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
         setOpen(next);
         if (next) refresh(n => n + 1);
       }}>
-        <summary ref={summaryRef}>Standing waivers · {loading && !grants.length ? "Loading…" : error && !grants.length ? "Unavailable" : `${grants.length} active`}
-          {grants.length > 0 && ` · Next expiry ${waiverExpiry(soonest)}`}
+        <summary ref={summaryRef}>{plain ? "Review skips you allowed" : "Standing waivers"} · {loading && !grants.length ? "Loading…" : error && !grants.length ? (plain ? "Could not load" : "Unavailable") : plain && !grants.length ? "None" : `${grants.length} active`}
+          {grants.length > 0 && ` · ${plain ? `Next one ends ${skipEnds(soonest)}` : `Next expiry ${waiverExpiry(soonest)}`}`}
         </summary>
         <div className="boring-owner-action">
-          {!revokeOnly && <NewWaiver key={created} views={views} grants={grants} disabled={loading || !!error || !!confirmId}
+          {plain && <div className="boring-decision-decides">A skip lets work go in without a check by a different AI.</div>}
+          {!revokeOnly && !plain && <NewWaiver key={created} views={views} grants={grants} disabled={loading || !!error || !!confirmId}
             onGranted={grant => {
               setCreated(grant.id);
               setStatus(`Waiver granted · ${waiverTeam(grant, views)} · ${waiverLane(grant, views)} · ${waiverScope(grant, views)} · expires ${waiverExpiry(grant.expires)}`);
               refresh(value => value + 1);
               onWaiversChanged();
             }} />}
-          {(loading || status) && <div role="status">{loading ? "Loading review waivers…" : status}</div>}
+          {(loading || status) && <div role="status">{loading ? (plain ? "Loading…" : "Loading review waivers…") : status}</div>}
           {error && <div className="boring-owner-alert" role="alert">{error}</div>}
-          {!loading && !error && grants.length === 0 && <div>No active waivers.</div>}
+          {!loading && !error && grants.length === 0 && <div>{plain ? "You have not allowed any skips." : "No active waivers."}</div>}
           {grants.length > 0 && (
-            <ul className="boring-waiver-grants" aria-label="Active review waivers">
+            <ul className="boring-waiver-grants" aria-label={plain ? "Review skips you allowed" : "Active review waivers"}>
               {grants.map((grant) => (
                 <li key={grant.id}>
-                  <div>
+                  {plain ? <div>
+                    <strong>{skipPlace(grant, views)}</strong>
+                    <div>{skipCovers(grant)}</div>
+                    <div>Why: {grant.reason}</div>
+                    <small>{skipStatus(grant)}</small>
+                  </div> : <div>
                     <span className="boring-waiver-chip" data-scope={waiverKind(grant)}>
                       {waiverKind(grant).toUpperCase()}
                     </span>{" "}
                     <strong>{waiverTeam(grant, views)} · {waiverLane(grant, views)} · {waiverCoverage(grant, views)}</strong>
                     <div>{grant.reason}</div>
                     <small>{grantStatus(grant)}</small>
-                  </div>
+                  </div>}
                   {confirmId === grant.id ? (
                     <div className="boring-owner-confirm">
-                      <strong>Revoke this waiver?</strong>
+                      <strong>{plain ? "Take back this skip?" : "Revoke this waiver?"}</strong>
                       <div className="boring-decision-choices">
-                        <button type="button" className="boring-decision-choice" disabled={revoking || loading} onClick={() => revoke(grant.id)}>Confirm revoke</button>
+                        <button type="button" className="boring-decision-choice" disabled={revoking || loading} onClick={() => revoke(grant.id)}>{plain ? "Yes, take it back" : "Confirm revoke"}</button>
                         <button type="button" className="boring-decision-choice" disabled={revoking} ref={cancelRef} onClick={() => {
                           restoreRevokeFocus.current = true;
                           setConfirmId(null);
@@ -2038,8 +2152,8 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
                     </div>
                   ) : null}
                   <button type="button" className="boring-decision-choice" hidden={confirmId === grant.id}
-                    aria-label={`Revoke waiver for ${waiverScope(grant, views)}`} disabled={loading || Boolean(confirmId)}
-                    onClick={(event) => { revokeRef.current = event.currentTarget; setConfirmId(grant.id); }}>Revoke</button>
+                    aria-label={plain ? `Take back the skip for ${skipPlace(grant, views)}. ${skipCovers(grant)}` : `Revoke waiver for ${waiverScope(grant, views)}`} disabled={loading || Boolean(confirmId)}
+                    onClick={(event) => { revokeRef.current = event.currentTarget; setConfirmId(grant.id); }}>{plain ? "Take back" : "Revoke"}</button>
                 </li>
               ))}
             </ul>
@@ -2048,7 +2162,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
             <button type="button" className="boring-decision-choice" disabled={loading || Boolean(confirmId)} onClick={() => {
               setStatus("");
               refresh((value) => value + 1);
-            }}>Refresh waivers</button>
+            }}>{plain ? "Refresh" : "Refresh waivers"}</button>
           </div>
         </div>
       </details>
@@ -2937,6 +3051,8 @@ export function BoringDecisionDesk({
   const isOneDecide = !cardsOnly && !moreOnly && !embedded;
   const mockSkin = useSkin();
   const useMockLayout = isOneDecide && mockSkin;
+  /** Desktop only: a phone (slide to confirm) keeps its own words even when it has the new look on. */
+  const plainWords = useMockLayout && !slideConfirm;
   const inMockFrame = useMockLayout && Boolean(mockFrame);
   const mockTheme = useMockTheme();
   const [mockSort, setMockSort] = useState<"oldest" | "newest">("oldest");
@@ -4185,7 +4301,7 @@ export function BoringDecisionDesk({
   const leadStateLabel = (l: StatusLaneLine) => {
     const s = l.leadState;
     const asks = l.openDecisions > 0 && (s === "idle" || s === "none" || s === "running");
-    if (useMockLayout) {
+    if (plainWords) {
       if (asks) return `${l.openDecisions} ${l.openDecisions === 1 ? "question" : "questions"}`;
       return s === "running" ? "working" : s === "needs-you" ? "needs you" : s === "error" ? "stopped with an error" : s === "idle" ? "not working" : "nobody on it";
     }
@@ -4462,14 +4578,14 @@ export function BoringDecisionDesk({
   const liveStatusSection = (
     <section
       ref={stripRef}
-      className={`boring-decision-strip${useMockLayout ? " is-plain" : ""}${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
+      className={`boring-decision-strip${plainWords ? " is-plain" : ""}${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
       data-testid="boring-decision-strip"
       data-scroll-more={!wide && stripScrollMore ? "true" : undefined}
       onScroll={updateStripScroll}
-      aria-label={useMockLayout ? "Who is working now" : "Squad status"}
+      aria-label={plainWords ? "Who is working now" : "Squad status"}
     >
       <div className="boring-decision-section-head">
-        <h2 className="boring-decision-section-title">{useMockLayout ? "Who is working now" : "Live Status"}</h2>
+        <h2 className="boring-decision-section-title">{plainWords ? "Who is working now" : "Live Status"}</h2>
         <span className="boring-decision-section-meta">{totalStatusLanes} {totalStatusLanes === 1 ? "area" : "areas"}</span>
       </div>
       <div className="boring-decision-strip-groups">
@@ -4497,17 +4613,17 @@ export function BoringDecisionDesk({
                           onClick={() => (lane.openAgentId && onOpenAgent ? onOpenAgent(g.view, lane.openAgentId) : onOpenProject?.(g.squadId))}
                         >
                           <span className={`boring-decision-dot st-${stClass}`} aria-hidden="true" />
-                          <span className="boring-decision-strip-lane-name">{useMockLayout && lane.laneId === "_desk" ? "Overlord" : lane.label}</span>
-                          {!useMockLayout && <span className="boring-decision-code-slot">{lane.code ? <code className="boring-decision-code" title={lane.code}>{lane.code}</code> : null}</span>}
+                          <span className="boring-decision-strip-lane-name">{plainWords && lane.laneId === "_desk" ? "Overlord" : lane.label}</span>
+                          {!plainWords && <span className="boring-decision-code-slot">{lane.code ? <code className="boring-decision-code" title={lane.code}>{lane.code}</code> : null}</span>}
                           <span className={`boring-decision-strip-state st-${stClass}`}>{leadStateLabel(lane)}</span>
                           <span className="boring-decision-strip-event" title={lane.lastEvent || undefined}>
                             {lane.lastEvent ? (
                               <>
-                                {!useMockLayout && lane.lastEventType && <span className="boring-decision-ev-tag">{lane.lastEventType}</span>}
+                                {!plainWords && lane.lastEventType && <span className="boring-decision-ev-tag">{lane.lastEventType}</span>}
                                 <span>{lane.lastEvent}</span>
                               </>
                             ) : (
-                              <span className="boring-decision-muted">{useMockLayout ? "Nothing finished lately" : "No recent done/decision"}</span>
+                              <span className="boring-decision-muted">{plainWords ? "Nothing finished lately" : "No recent done/decision"}</span>
                             )}
                           </span>
                           {lane.age && <span className="boring-decision-age">{lane.age}</span>}
@@ -4520,11 +4636,11 @@ export function BoringDecisionDesk({
                         className="boring-decision-quiet-btn"
                         data-testid={`boring-decision-strip-quiet-${g.squadId}`}
                         aria-expanded={open}
-                        title={useMockLayout ? (open ? "Hide the areas with nothing going on" : `${quiet.map((q) => q.label).join(", ")}: nothing in the last 2 hours`)
+                        title={plainWords ? (open ? "Hide the areas with nothing going on" : `${quiet.map((q) => q.label).join(", ")}: nothing in the last 2 hours`)
                           : open ? "Fold quiet lanes" : `${quiet.map((q) => q.label).join(", ")}: idle, no event in the last 2h`}
                         onClick={() => setQuietOpen((cur) => ({ ...cur, [g.squadId]: !cur[g.squadId] }))}
                       >
-                        {useMockLayout ? (open ? `Hide ${quiet.length} quiet` : `Show ${quiet.length} quiet`) : open ? `− hide ${quiet.length} quiet` : `+${quiet.length} quiet`}
+                        {plainWords ? (open ? `Hide ${quiet.length} quiet` : `Show ${quiet.length} quiet`) : open ? `− hide ${quiet.length} quiet` : `+${quiet.length} quiet`}
                       </button>
                     )}
                   </>
@@ -4742,7 +4858,7 @@ export function BoringDecisionDesk({
             ) : where ? (
               <AnswerJumpRow item={item} where={where} staged={Boolean(sel)} sendingNow={locked.has(item.id)} undoNow={undoable.has(item.id)} rowType={isOffscreen ? "offscreen" : rowType} />
             ) : rowType === "action" && !isOffscreen ? (
-              canAnswer ? <OwnerActionCard views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
+              canAnswer ? <OwnerActionCard plain={plainWords} views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
                 setSweepResult(result);
                 setCatchUpResult(null);
                 setLogRev((n) => n + 1);
@@ -5513,7 +5629,7 @@ export function BoringDecisionDesk({
                   disabled={sending || Boolean(pending)}
                   onClick={startGoWithAllLeans}
                 >
-                  {goWithAllLeanIds.length === 1 ? "Go with this pick" : `Go with all ${goWithAllLeanIds.length} picks`}
+                  {goWithAllLeanIds.length === 1 ? (plainWords ? "Go with this pick" : "Go with the 1 pick") : `Go with all ${goWithAllLeanIds.length} picks`}
                 </button>
               )}
 
@@ -5774,7 +5890,7 @@ export function BoringDecisionDesk({
             </aside>
 
             <div className="bdd-mock-focus" data-testid="decide-mock-focus">
-              {sweepResult && <SweepResultCard result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
+              {sweepResult && <SweepResultCard plain={plainWords} result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
               {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}
 
               {mockReceipt && (
@@ -5885,7 +6001,7 @@ export function BoringDecisionDesk({
                 </section>
               )}
 
-              <details className="bdd-mock-more-fold" data-testid="decide-more-fold" onToggle={handleMoreFoldToggle}>
+              <details className={`bdd-mock-more-fold${plainWords ? " is-plain" : ""}`} data-testid="decide-more-fold" onToggle={handleMoreFoldToggle}>
                 <summary>More: {doneSlot && mockFinishedRows.length > 0 ? "Finished work · " : ""}Review skips you allowed · Who is working now</summary>
                 <div className="boring-decision-more-content">
                   {doneSlot && mockFinishedRows.length > 0 && (
@@ -5902,7 +6018,7 @@ export function BoringDecisionDesk({
                       </ul>
                     </section>
                   )}
-                  {canAnswer && !DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+                  {canAnswer && !DEMO && <ReviewWaivers plain={plainWords} views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
                   {liveStatusSection}
                 </div>
               </details>

@@ -320,6 +320,45 @@ async function measureContrast(page, selectors) {
   }, selectors);
 }
 
+/** Every visible piece of text under root with its real contrast, lowest first. */
+async function textContrast(page, root) {
+  return page.evaluate((rootSel) => {
+    const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+    const rgba = (c) => {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = c;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+      return [r, g, b, a / 255];
+    };
+    const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3]));
+    const lum = (c) => c.map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const rows = [];
+    for (const el of document.querySelector(rootSel).querySelectorAll("*")) {
+      const typed = el.matches("input, textarea");
+      const text = typed ? el.value || el.placeholder : [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data).join("").trim();
+      if (!text || !el.checkVisibility() || el.getBoundingClientRect().width <= 1) continue;
+      const chain = [];
+      let dimmed = 1;
+      let image = false;
+      for (let up = el; up; up = up.parentElement) {
+        const style = getComputedStyle(up);
+        dimmed *= Number(style.opacity);
+        const bg = rgba(style.backgroundColor);
+        if (chain.at(-1)?.[3] !== 1) {
+          image ||= style.backgroundImage !== "none";
+          chain.push(bg);
+        }
+      }
+      const bg = chain.reduceRight((under, layer) => over(layer, under), [255, 255, 255]);
+      const fg = over(rgba(getComputedStyle(el, typed && !el.value ? "::placeholder" : null).color), bg);
+      const [a, b] = [lum(fg), lum(bg)];
+      rows.push({ what: `${el.tagName}.${el.className}: ${text.slice(0, 40)}`, ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05), dimmed, image, colours: `${fg.map(Math.round)} on ${bg.map(Math.round)}` });
+    }
+    return rows.sort((x, y) => x.ratio - y.ratio);
+  }, root);
+}
+
 async function openDecideSession(t, { theme = "dark", skin = true, plain = false, width = 1920, height = 1040, logsOverride = null, mutate = null, decisionsFail = false, phone = false }, body) {
   const now = Date.now();
   const fx = makeFixture(now);
@@ -327,6 +366,7 @@ async function openDecideSession(t, { theme = "dark", skin = true, plain = false
   mutate?.(fx, now);
   const postedAnswers = [];
   const postedPermissions = [];
+  const ownerCalls = [];
 
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
@@ -338,6 +378,22 @@ async function openDecideSession(t, { theme = "dark", skin = true, plain = false
         ["**/__vibesquad/runner/status", (route) => route.fulfill({ json: { enabled: true } })],
         [/\/__vibesquad\/inbox(?:\?|$)/, (route) => route.fulfill({ json: { ok: true, cards: [] } })],
         ["**/__vibesquad/bugs/hits*", (route) => route.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+        ["**/__vibesquad/owner-actions/**", (route) => {
+          const req = route.request();
+          const kind = /preview/.test(req.url()) ? "preview" : "run";
+          ownerCalls.push({ kind, body: req.postDataJSON() });
+          return route.fulfill(fx.ownerAction?.(kind) ?? { status: 500, json: { ok: false, error: "down" } });
+        }],
+        ["**/__vibesquad/runner/review-waiver", (route) => {
+          const req = route.request();
+          if (req.method() !== "GET") ownerCalls.push({ kind: req.method(), body: req.postDataJSON() });
+          if (req.method() === "DELETE") {
+            if (fx.takeBackFails) return route.fulfill({ status: 500, json: { ok: false } });
+            fx.grants = fx.grants.filter((g) => g.id !== req.postDataJSON().id);
+            return route.fulfill({ json: { ok: true } });
+          }
+          return fx.grantsFail ? route.fulfill({ status: 500, json: { ok: false } }) : route.fulfill({ json: { grants: fx.grants ?? [] } });
+        }],
         ["**/__vibesquad/leave*", (route) => route.fulfill({ json: { projects: [{ id: "proj-a", keepBuilding: false }] } })],
         [/\/runner\/agents\/[^/]+\/timeline\?/, (route) => {
           const id = /\/agents\/([^/]+)\/timeline/.exec(route.request().url())?.[1] ?? "";
@@ -405,7 +461,7 @@ async function openDecideSession(t, { theme = "dark", skin = true, plain = false
       await page.getByTestId("shell-v2-decide-open").click();
     }
     await page.getByTestId("boring-decision-desk").waitFor();
-    await body({ page, postedAnswers, postedPermissions, fx });
+    await body({ page, postedAnswers, postedPermissions, ownerCalls, fx });
   });
 }
 
@@ -956,41 +1012,7 @@ for (const theme of ["dark", "light"]) {
       await page.getByTestId("decide-mock-lean-box-ny-att-1").waitFor();
       await page.getByTestId("decide-mock-feature").waitFor();
       await page.waitForTimeout(200);
-      const got = await page.evaluate(() => {
-        const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
-        const rgba = (c) => {
-          ctx.clearRect(0, 0, 1, 1);
-          ctx.fillStyle = c;
-          ctx.fillRect(0, 0, 1, 1);
-          const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
-          return [r, g, b, a / 255];
-        };
-        const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3]));
-        const lum = (c) => c.map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
-        const rows = [];
-        for (const el of document.querySelector(".bdd-mock-frame").querySelectorAll("*")) {
-          const typed = el.matches("input, textarea");
-          const text = typed ? el.value || el.placeholder : [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data).join("").trim();
-          if (!text || !el.checkVisibility() || el.getBoundingClientRect().width <= 1) continue;
-          const chain = [];
-          let dimmed = 1;
-          let image = false;
-          for (let up = el; up; up = up.parentElement) {
-            const style = getComputedStyle(up);
-            dimmed *= Number(style.opacity);
-            const bg = rgba(style.backgroundColor);
-            if (chain.at(-1)?.[3] !== 1) {
-              image ||= style.backgroundImage !== "none";
-              chain.push(bg);
-            }
-          }
-          const bg = chain.reduceRight((under, layer) => over(layer, under), [255, 255, 255]);
-          const fg = over(rgba(getComputedStyle(el, typed && !el.value ? "::placeholder" : null).color), bg);
-          const [a, b] = [lum(fg), lum(bg)];
-          rows.push({ what: `${el.tagName}.${el.className}: ${text.slice(0, 40)}`, ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05), dimmed, image, colours: `${fg.map(Math.round)} on ${bg.map(Math.round)}` });
-        }
-        return rows.sort((x, y) => x.ratio - y.ratio);
-      });
+      const got = await textContrast(page, ".bdd-mock-frame");
       t.diagnostic(`${got.length} texts, lowest ${got[0]?.ratio.toFixed(2)}:1 ${got[0]?.what}`);
       assert.ok(got.length > 30, `only ${got.length} texts measured`);
       assert.deepEqual(got.filter((r) => r.ratio < 4.5 || r.dimmed < 1 || r.image), [], "Plain text is solid colour on solid colour, 4.5:1 or better");
@@ -1091,5 +1113,254 @@ test("Decide final-mock: questions that are probably settled are folded, uncount
     await page.getByTestId("decide-mock-receipt").waitFor();
     assert.deepEqual(postedAnswers[0].answers.map((a) => [a.id, a.choice]).sort(), [["ny-old-gone", "dismiss"], ["ny-old-live", "dismiss"]]);
     assert.equal(await fold.count(), 0);
+  });
+});
+
+const DAY = 86_400_000;
+const lowContrast = (rows) => rows.filter((r) => r.ratio < 4.5 || r.dimmed < 1);
+/** Text wider or taller than its own box, or running past the page column. */
+const cutOff = (page, root) => page.evaluate((sel) => {
+  const box = document.querySelector(sel);
+  const edge = box.getBoundingClientRect().right + 1;
+  return [...box.querySelectorAll("*")].filter((el) => el.checkVisibility() && el.textContent.trim()
+    && (el.getBoundingClientRect().right > edge || (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0 && getComputedStyle(el).overflowX !== "visible")
+      || (el.scrollHeight > el.clientHeight + 2 && el.clientHeight > 0 && getComputedStyle(el).overflowY !== "visible")))
+    .map((el) => `${el.className}: ${el.textContent.slice(0, 40)}`);
+}, root);
+
+const sweepPreview = (n, over = {}) => ({
+  cardId: "ny-action-5", verb: "sweep-apply", project: "proj-a", previewHash: "hash-1",
+  liveRoster: { status: "checked", excluded: 2 },
+  targets: Array.from({ length: n }, (_, i) => ({
+    path: `/home/me/.vibesquad/${i % 2 ? "scratch" : "worktrees"}/Alpha/old-unit-with-a-long-name-${i}`,
+    kind: i % 2 ? "scratch" : "worktree", bytes: 3 * 1024 ** 2, capped: i === 0, owner: i === 1 ? "UID 1000" : "ag-old",
+  })), ...over,
+});
+
+const grantsFixture = (now) => [
+  { id: "g-branch", team: "proj-a", lane: "ui", scope: "branch", branch: "toolbar-bevel", reason: "Only one AI is up this week", expires: now + 2 * DAY, usesLeft: 1, maxUses: 1, status: "pending" },
+  { id: "g-lane", team: "proj-b", lane: "panel", scope: "lane", reason: "Small text fixes", expires: now + 3 * DAY, usesLeft: 2, maxUses: 3, status: "reserved" },
+];
+const TECHNICAL = /waiver|\blane\b|tier a|cross-family|revoke|roster|scratch ·|worktree ·|uses left \/|director/i;
+
+for (const theme of ["dark", "light"]) {
+  test(`Decide final-mock: More reads in plain words, nothing is cut off, a skip can be taken back (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+    await openDecideSession(t, {
+      theme,
+      mutate: (fx, now) => {
+        fx.grants = grantsFixture(now);
+        fx.logsProjA.push({ ts: new Date(now - 60_000).toISOString(), type: "done", agent: "x", lane: "ui", text: "Finished a toolbar change with a long description that must wrap onto more lines and never be cut short, whatever the width of the column is" });
+      },
+    }, async ({ page, ownerCalls }) => {
+      const more = page.getByTestId("decide-more-fold");
+      await more.locator(":scope > summary").click();
+      const strip = page.getByTestId("boring-decision-strip");
+      await strip.waitFor();
+      assert.match(await strip.innerText(), /Who is working now/i);
+      const quiet = strip.getByRole("button", { name: /Show \d+ quiet/ });
+      while (await quiet.count()) await quiet.first().click();
+      assert.match(await strip.innerText(), /not working|working|nobody on it/);
+      assert.doesNotMatch(await strip.innerText(), /Live Status|No recent done/i);
+
+      const skips = page.locator(".boring-waiver-panel");
+      if (!await skips.locator("details").evaluate((el) => el.open)) await skips.locator("summary").click();
+      await skips.getByText("Why: Small text fixes").waitFor();
+      const words = await skips.innerText();
+      assert.match(words, /Review skips you allowed · 2 active/);
+      assert.match(words, /One piece of work: toolbar-bevel/);
+      assert.match(words, /Any work done entirely in this area/);
+      assert.match(words, /Ends [A-Z][a-z]{2} \d+, \d+:\d\d [AP]M ET \(in \d days?\)/);
+      assert.match(words, /Being used now · 2 of 3 uses left/);
+      assert.doesNotMatch(words, TECHNICAL);
+      assert.equal(await skips.getByRole("button", { name: /New/ }).count(), 0, "no form in the new look");
+      assert.deepEqual(await cutOff(page, '[data-testid="decide-more-fold"]'), []);
+      const rows = await textContrast(page, '[data-testid="decide-more-fold"]');
+      t.diagnostic(`More: ${rows.length} texts, lowest ${rows[0].ratio.toFixed(2)}:1 ${rows[0].what}`);
+      assert.deepEqual(lowContrast(rows), []);
+      await more.scrollIntoViewIfNeeded();
+      await strip.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: path.join(shotsDir(), `decide-more-${theme}.png`) });
+
+      await page.setViewportSize({ width: 1024, height: 800 });
+      await page.waitForTimeout(300);
+      await strip.scrollIntoViewIfNeeded();
+      assert.deepEqual(await cutOff(page, '[data-testid="decide-more-fold"]'), [], "1024px");
+      assert.deepEqual(await strip.locator(".boring-decision-strip-squad-btn").evaluateAll((els) => els.map((el) => getComputedStyle(el).position)), ["static", "static"], "project names stay above their own rows");
+      await page.screenshot({ path: path.join(shotsDir(), `decide-more-${theme}-1024.png`) });
+      await page.setViewportSize({ width: 1920, height: 1040 });
+
+      await skips.getByRole("button", { name: /Take back the skip for Alpha App/ }).click();
+      assert.deepEqual(ownerCalls, [], "nothing is sent before the confirm");
+      await skips.getByRole("button", { name: "Yes, take it back" }).click();
+      await skips.getByText("Review skips you allowed · 1 active").waitFor();
+      assert.deepEqual(ownerCalls, [{ kind: "DELETE", body: { id: "g-branch" } }]);
+    });
+  });
+
+  test(`Decide final-mock: "Go with this pick" fits and reads clearly (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+    await openDecideSession(t, { theme, mutate: (fx) => { fx.decisions = fx.decisions.filter((d) => d.id !== "ny-plain-2"); } }, async ({ page }) => {
+      const go = page.getByTestId("decide-mock-go-all-picks");
+      await go.waitFor();
+      assert.equal((await go.innerText()).trim(), "Go with this pick");
+      assert.ok(await go.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1), "label fits its button");
+      const row = (await textContrast(page, ".bdd-mock-frame")).find((r) => r.what.endsWith("Go with this pick"));
+      t.diagnostic(`Go with this pick ${row.ratio.toFixed(2)}:1 image=${row.image}`);
+      assert.ok(row.ratio >= 4.5, row.colours);
+      await go.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: path.join(shotsDir(), `decide-one-pick-${theme}.png`) });
+    });
+  });
+
+  test(`Decide final-mock: the sweep shows every folder before anything is deleted (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+    await openDecideSession(t, { theme, mutate: (fx) => { fx.ownerAction = () => ({ json: { ok: true, preview: sweepPreview(9) } }); } }, async ({ page, ownerCalls }) => {
+      await page.getByTestId("decide-mock-q-ny-action-5").click();
+      const card = page.locator(".bdd-mock-focus .boring-owner-action").first();
+      await card.getByRole("button", { name: "See what would be deleted" }).click();
+      const list = card.getByRole("list", { name: "Folders to delete" });
+      await list.waitFor();
+      const paths = await list.locator("li > span").allInnerTexts();
+      assert.deepEqual(paths, sweepPreview(9).targets.map((x) => x.path), "every path is on the page, none folded away");
+      assert.equal(await list.isVisible(), true);
+      const words = await card.innerText();
+      assert.match(words, /9 folders to delete from Alpha App · at least 27 MB/);
+      assert.match(words, /2 folders in use will be left alone/);
+      assert.doesNotMatch(words, /UID/);
+      assert.doesNotMatch(words, TECHNICAL);
+      assert.deepEqual(lowContrast(await textContrast(page, ".bdd-mock-focus .boring-owner-action")), []);
+      await card.getByRole("button", { name: "Delete 9 folders" }).click();
+      await card.getByText("Delete these 9 folders for good?").waitFor();
+      assert.deepEqual(lowContrast(await textContrast(page, ".bdd-mock-focus .boring-owner-action")), []);
+      await page.screenshot({ path: path.join(shotsDir(), `decide-sweep-${theme}.png`) });
+      await card.getByRole("button", { name: "Cancel" }).click();
+      assert.deepEqual(ownerCalls.map((c) => c.kind), ["preview"], "looking and cancelling runs nothing");
+    });
+  });
+}
+
+test("Decide final-mock: a sweep preview that fails says so, and trying again works", { skip, timeout: 120_000 }, async (t) => {
+  let answer;
+  await openDecideSession(t, { mutate: (fx) => { fx.ownerAction = () => answer; } }, async ({ page }) => {
+    await page.getByTestId("decide-mock-q-ny-action-5").click();
+    const card = page.locator(".bdd-mock-focus .boring-owner-action").first();
+    const see = card.getByRole("button", { name: "See what would be deleted" });
+    const failed = card.getByRole("alert").filter({ hasText: "Could not load the sweep preview" });
+    for (const [name, reply] of [
+      ["server error", { status: 500, json: { ok: false, error: "down" } }],
+      ["a page instead of data", { status: 200, contentType: "text/html", body: "<html></html>" }],
+      ["an answer with no preview", { json: { ok: true } }],
+      ["a refusal", { status: 400, json: { ok: false, code: "OWNER_ACTION_INVALID", error: "bad" } }],
+    ]) {
+      answer = reply;
+      await see.click();
+      await failed.waitFor({ timeout: 5_000 }).catch(() => assert.fail(`${name}: no message`));
+      answer = { json: { ok: true, preview: sweepPreview(0, { liveRoster: { status: "unavailable", excluded: 0 } }) } };
+      await see.click();
+      await card.getByText("Could not check which folders are in use, so nothing can be deleted yet.").waitFor();
+      assert.equal(await failed.count(), 0, "the message goes away");
+      assert.equal(await card.getByRole("button", { name: /^Delete/ }).count(), 0);
+      await page.getByTestId("decide-mock-q-ny-plain-2").click();
+      await page.getByTestId("decide-mock-q-ny-action-5").click();
+      await see.waitFor();
+    }
+    answer = { json: { ok: true, preview: sweepPreview(0) } };
+    await see.click();
+    await card.getByText("Nothing to delete right now.").waitFor();
+  });
+});
+
+test("Decide final-mock: the sweep result says in plain words what was kept and why", { skip, timeout: 120_000 }, async (t) => {
+  const preview = sweepPreview(3);
+  await openDecideSession(t, {
+    mutate: (fx) => {
+      fx.ownerAction = (kind) => ({ json: kind === "preview" ? { ok: true, preview } : { ok: true, result: { outcomes: [
+        { path: preview.targets[0].path, action: "removed", reason: null },
+        { path: preview.targets[1].path, action: "kept", reason: "live-cwd" },
+        { path: preview.targets[2].path, action: "failed", reason: "disk-error" },
+      ] } } });
+    },
+  }, async ({ page, ownerCalls }) => {
+    await page.getByTestId("decide-mock-q-ny-action-5").click();
+    const card = page.locator(".bdd-mock-focus .boring-owner-action").first();
+    await card.getByRole("button", { name: "See what would be deleted" }).click();
+    await card.getByRole("button", { name: "Delete 3 folders" }).click();
+    await card.getByRole("button", { name: "Yes, delete them" }).click();
+    const done = page.getByTestId("sweep-result");
+    await done.waitFor();
+    const words = await done.innerText();
+    assert.match(words, /1 deleted · 1 kept · 1 failed/);
+    assert.match(words, /Kept: an agent is using it/);
+    assert.match(words, /Could not delete it: disk error/);
+    assert.deepEqual(ownerCalls.find((c) => c.kind === "run").body, { cardId: "ny-action-5", verb: "sweep-apply", previewHash: "hash-1" }, "the request is unchanged");
+  });
+});
+
+test("Decide final-mock: review skips say when they are empty, cannot load, or cannot be taken back", { skip, timeout: 120_000 }, async (t) => {
+  await openDecideSession(t, { mutate: (fx) => { fx.grantsFail = true; fx.takeBackFails = true; } }, async ({ page, fx }) => {
+    await page.getByTestId("decide-more-fold").locator(":scope > summary").click();
+    const skips = page.locator(".boring-waiver-panel");
+    await skips.getByRole("alert").filter({ hasText: "Could not load your review skips. Try Refresh." }).waitFor();
+    fx.grantsFail = false;
+    await skips.getByRole("button", { name: "Refresh" }).click();
+    await skips.getByText("Review skips you allowed · None").waitFor();
+    if (!await skips.locator("details").evaluate((el) => el.open)) await skips.locator("summary").click();
+    await skips.getByText("You have not allowed any skips.").waitFor();
+    fx.grants = grantsFixture(Date.now());
+    await skips.getByRole("button", { name: "Refresh" }).click();
+    await skips.getByRole("button", { name: /Take back the skip for Alpha App/ }).click();
+    await skips.getByRole("button", { name: "Yes, take it back" }).click();
+    await skips.getByText("Could not tell if it was taken back. Press Refresh to check.").waitFor();
+    assert.match(await skips.innerText(), /2 active/, "a failed take-back leaves the skip listed");
+  });
+});
+
+test("Decide final-mock: a question that asks for a review skip reads in plain words", { skip, timeout: 120_000 }, async (t) => {
+  const target = { team: "proj-a", lane: "ui", reason: "Only one AI is up", branch: "toolbar-bevel" };
+  const reply = (existingGrants) => ({ json: { ok: true, preview: { cardId: "ny-action-5", verb: "review-waiver", previewHash: "w1", targets: [target], reviewerGate: "Tier A reviewer independence", expiresAfterMs: DAY, maxUses: 1, existingGrants } } });
+  await openDecideSession(t, {
+    mutate: (fx) => {
+      Object.assign(fx.decisions.find((d) => d.id === "ny-action-5"), { ask: "Skip the second check?", decides: "", action: { verb: "review-waiver", args: {} } });
+      fx.ownerAction = () => reply([]);
+    },
+  }, async ({ page, ownerCalls }) => {
+    await page.getByTestId("decide-mock-q-ny-action-5").click();
+    const card = page.locator(".bdd-mock-focus .boring-owner-action").first();
+    await card.getByRole("button", { name: "See the details" }).click();
+    await card.getByText("Works once, and ends 1 day after you allow it").waitFor();
+    assert.match(await card.innerText(), /The check by a different AI/);
+    await card.getByRole("button", { name: "Allow this skip" }).click();
+    await card.getByText("Let this work go in without a check by a different AI?").waitFor();
+    assert.doesNotMatch(await card.innerText(), TECHNICAL);
+    await card.getByRole("button", { name: "Cancel" }).click();
+    assert.deepEqual(ownerCalls.map((c) => c.kind), ["preview"]);
+  });
+});
+
+test("Decide final-mock: See it > Open opens a real web picture in a new tab", { skip, timeout: 120_000 }, async (t) => {
+  const url = "http://pictures.test/shot.png";
+  await openDecideSession(t, {
+    mutate: (fx) => {
+      const { attachment } = fx.decisions.find((d) => d.id === "ny-att-1").payload;
+      fx.picture = Buffer.from(attachment.url.split(",")[1], "base64");
+      attachment.url = url;
+    },
+  }, async ({ page, fx }) => {
+    await page.context().route(url, (route) => route.fulfill({ contentType: "image/png", body: fx.picture }));
+    const open = page.getByTestId("decide-mock-see-it-open");
+    await open.waitFor();
+    const [tab] = await Promise.all([page.context().waitForEvent("page", { timeout: 10_000 }), open.click()]);
+    await tab.waitForLoadState();
+    assert.equal(tab.url(), url);
+    assert.equal(await tab.locator("img").evaluate((img) => img.naturalWidth), 160, "the picture itself is showing");
+  });
+});
+
+test("Decide final-mock: a phone with the new look on keeps its own words and the skip form", { skip, timeout: 120_000 }, async (t) => {
+  await openDecideSession(t, { width: 390, height: 800, phone: true, mutate: (fx, now) => { fx.grants = grantsFixture(now); } }, async ({ page }) => {
+    await page.getByTestId("decide-more-fold").locator(":scope > summary").click();
+    const skips = page.locator(".boring-waiver-panel");
+    await skips.getByText(/Standing waivers · 2 active/).waitFor();
+    if (!await skips.locator("details").evaluate((el) => el.open)) await skips.locator("summary").click();
+    assert.equal(await skips.getByRole("button", { name: "New waiver" }).count(), 1);
+    assert.match(await page.getByTestId("boring-decision-strip").innerText(), /Live Status/i);
   });
 });

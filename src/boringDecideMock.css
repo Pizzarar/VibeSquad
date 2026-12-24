@@ -1411,3 +1411,23 @@ html[data-vibe="boring"][data-skin="final-mock"] .boring-decision-strip.is-plain
 html[data-vibe="boring"][data-skin="final-mock"] .boring-decision-strip.is-plain :is(.boring-decision-strip-event, .boring-decision-muted, .boring-decision-age) {
   color: var(--text-2);
 }
+
+/* More > Finished work: the whole line, wrapped, never cut. */
+html[data-skin="final-mock"] .bdd-mock-more-fold.is-plain .bdd-mock-finished .bdd-mock-answered-q {
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* More > Who is working now: the page scrolls, so the list has no small scroll box of its own that hides the last project. */
+html[data-vibe="boring"][data-skin="final-mock"] .bdd-mock-more-fold .boring-decision-strip.is-plain {
+  position: static;
+  max-height: none;
+  overflow: visible;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .bdd-mock-more-fold .boring-decision-strip.is-plain .boring-decision-strip-fade {
+  display: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .bdd-mock-more-fold .boring-decision-strip.is-plain .boring-decision-strip-squad-btn {
+  position: static;
+}
