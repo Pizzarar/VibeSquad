@@ -1187,7 +1187,15 @@ test("One Chat composer exposes Provider switcher, handoff-to-provider button, a
 
   // BoringAde -> BoringShellV2 -> ShellV2RightStack -> AgentDrawer wires onSuccessor for Overlord One Chat
   assert.match(boringAdeSrc, /<BoringShellV2[\s\S]*?onSuccessor=\{onSuccessor\}/);
-  assert.match(shellV2Src, /<ShellV2RightStack[\s\S]*?onSuccessor=\{onSuccessor\}/);
+  // The shell hands it over in chatProps, which every place that draws the chat must spread, with nothing overriding it after.
+  assert.match(shellV2Src, /export function BoringShellV2\(\{[^}]*\bonSuccessor\b[^}]*\}/);
+  assert.match(shellV2Src, /const chatProps = \{[^\n]*[{,]\s*onSuccessor\s*[,}][^\n]*;/);
+  const chats = shellV2Src.match(/<ShellV2RightStack\b[^\n]*/g) ?? [];
+  assert.ok(chats.length >= 1, "the shell draws the chat");
+  for (const chat of chats) {
+    assert.match(chat, /\{\.\.\.chatProps\}/);
+    assert.doesNotMatch(chat, /\bonSuccessor\b/);
+  }
   assert.match(rightStackSrc, /<AgentDrawer[\s\S]*?compactOverlordChat[\s\S]*?onSuccessor=/);
 });
 
