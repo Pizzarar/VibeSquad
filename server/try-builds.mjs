@@ -1,7 +1,7 @@
 // The Try page's list of things to try: the project's recent unfinished branches, each served from its own port by
 // branch-preview.mjs. Starting one never touches the live server.
 import { execFileSync } from "node:child_process";
-import { checkRef, getPreviewBuildHook, listPreviews, plainSubject, previewBadge, startPreview } from "./branch-preview.mjs";
+import { checkRef, getPreviewBuildHook, listPreviews, plainSubject, startPreview } from "./branch-preview.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { listHits } from "./preview-hits.mjs";
 
@@ -78,15 +78,19 @@ export async function listTryOptions({ project, repoRoot, home }) {
   // An older copy of the main branch is worth a row only while it is running.
   const started = [...previews.keys()].filter(ref => !seen.has(ref) && (!isMainline(ref) || previews.get(ref).running));
   const older = started.length ? await rows(started.flatMap(ref => [`refs/heads/${ref}`, `refs/remotes/${ref}`])) : [];
-  return [...landed, ...older, ...open].map(({ sha: _sha, ...item }) => {
+  const items = [...landed, ...older, ...open];
+  // Counted off the server's own thread: the page asks again every few seconds.
+  const behindBy = new Map(await Promise.all(items.filter(item => previews.get(item.ref)?.running).map(async ({ ref, sha }) =>
+    [ref, Number(await git(repoRoot, ["rev-list", "--count", `${previews.get(ref).pinnedSha}..${sha}`]).catch(() => 0))])));
+  return items.map(({ sha, ...item }) => {
     const preview = previews.get(item.ref);
     const job = jobs.get(`${project}:${item.ref}`);
     const state = job?.state === "building" ? "building" : preview?.running ? "running" : job?.state ?? "ready";
-    const badge = preview?.running ? previewBadge({ project, ref: item.ref, repoRoot, pinnedSha: preview.pinnedSha, home }) : null;
+    const behind = behindBy.get(item.ref);
     return {
       ...item, state, ...(state === "failed" && { error: job.error }),
       ...(preview?.running && { versionId: preview.versionId }),
-      ...(badge?.behind > 0 && { behind: badge.behind, nextFixes: fixedCards(project, badge.tipSha, repoRoot, { home }) }),
+      ...(behind > 0 && { behind, nextFixes: fixedCards(project, sha, repoRoot, { home }) }),
     };
   });
 }
