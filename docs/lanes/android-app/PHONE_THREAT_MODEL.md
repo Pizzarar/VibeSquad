@@ -81,3 +81,33 @@ Documented at the top of `server/device-routes.mjs`: binary `[u8 kind=1][u8 flag
 - **R3 Remote loopback.** Over ssh the forward lives on mediapp's loopback for the same short window; mediapp local processes are owner-trusted.
 - **R4 `VS_DEVICE_FAKE=1`** swaps in the fake host (no adb). Owner env only; it reduces capability rather than adding it.
 - **R5** Meshnet HTTPS viewers are owner devices on the tailnet; TLS is the meshnet CA (`E5_THREAT_MODEL.md`, pairing).
+
+## 10. Branch deploy (`@and` P5a, `server/device-deploy.mjs`)
+Routes (all under `/__vibesquad/device/`, so all inherit `deviceGate` and the E5 relay denylist §5/§7):
+- `POST /__vibesquad/device/<id>/deploy` (`{ref, target?}`) — 4 KiB JSON body cap; same-origin POST; returns `202 {job}` promptly without holding the request open for the build.
+- `GET /__vibesquad/device/<id>/deploy` (and `/deploy/<jobId>`) — returns public job state (strips internal `serverPid`, `buildPid`, `scratch` paths).
+- `POST /__vibesquad/device/<id>/deploy/cancel` — same-origin POST; aborts the active deploy, kills the build process group, and cleans up scratch.
+
+### Trust boundaries & defenses
+- **Ref validation and commit pinning.** Every `ref` is validated by `preview-safe.mjs`'s `checkRef` before git sees it (no leading `-`, no `..`, no spaces or shell metacharacters, no second ref-safety layer). Every deploy resolves `ref` fresh via `git rev-parse --verify --quiet <ref>^{commit}` (argv array, `shell: false`); a moved branch always produces a new sha and never reuses an APK built for an older commit.
+- **No shell strings.** Git, Node/build-android, and `DeviceHost.install`/`DeviceHost.shell` (`am start -n com.vibesquad.desktop/com.vibesquad.desktop.MainActivity`) all use fixed argv arrays with `shell: false`.
+- **Executing branch code safely.** The build runs the branch's `server/build-android.mjs --preview --target <x86_64|aarch64> --out <outDir>` in a managed scratch worktree (`createLocalScratch` + `assertManagedScratchPath`):
+  - **Scrubbed env (`buildScrubbedAndroidEnv`)**: starts from `preview-safe.mjs`'s `scrubbedEnv(tmpHome)` (`HOME`/`USERPROFILE`/`TMPDIR` inside scratch) and adds only explicit allowlisted Android/Java/Rust toolchain paths (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, `NDK_HOME`, `ANDROID_NDK_HOME`, `JAVA_HOME`, `CARGO_HOME`, `RUSTUP_HOME`, `GRADLE_USER_HOME`). Zero `VIBESQUAD_*`, `VS_*`, provider API keys, auth tokens, `NODE_OPTIONS`, or signing variables (`VS_KS_PASS`) are ever passed.
+  - **Debug-signed preview only**: `--preview` never reads the release keystore (`~/.vibesquad/signing/vibesquad-android.jks` is also unreachable via `$HOME`), never touches `dist-desktop/VibeSquad.apk`, and never invokes release/publish/signing scripts. `--out` is placed under `<tmpHome>/.vibesquad/scratch/<project>/<unit>` so `build-android.mjs`'s `assertPreviewOutDir` passes without passing any `VIBESQUAD_*` env var.
+  - **Process group isolation, timeout, cancel & shutdown**: spawned `detached` on POSIX (own process group); `runBuildProcess` kills the entire process group via `killTree(pid, { sync: true })` on timeout (default 15 min), cancel (`POST …/deploy/cancel`), server shutdown (`deviceRoutes.closeAll()`), and normal exit so no grandchildren survive.
+- **Concurrency & resource bounds.** At most one active deploy per device (second request gets `409 DEPLOY_BUSY` with the current job) and one build at a time per host (other devices queue in `queued` and can cancel cleanly). Scratch worktrees are deleted in `finally` on success, failure, and cancel. Reusable APKs are copied to `<vibesquadHome>/device-deploys/<project>/apks/<sha>-<target>.apk` and bounded to 5 files (LRU by mtime).
+- **Restart recovery.** State is persisted atomically to `<vibesquadHome>/device-deploys/<project>/<slug>.json` (`previewSlug(ref)`). On graceful shutdown `closeAll()` kills active build groups and marks jobs `failed` (`INTERRUPTED`). On startup `reconcileOnStart()` marks any non-terminal state files `failed` (`INTERRUPTED`), kills verified-stale build PIDs (`/proc/<pid>/cmdline` check on Linux), and cleans up leftover managed scratch.
+- **Stream lease independence.** Deploy calls only `listDevices`, `install`, and `shell`; it never acquires, resets, or stops a `StreamLease`, so a live viewer keeps their stream across install/launch.
+- **Bounded, sanitized error tails.** `sanitizeErrorTail` strips ANSI codes, redacts home directories, scratch paths, bearer/header/env tokens, provider keys, and raw device serials, and caps output to 40 lines / 4 KiB.
+- **Preflight without starting a build.** `checkAndroidToolchain` verifies Android SDK, NDK, JDK, and the Rust Android target (`rustup target list --installed`) before creating scratch or running a build, failing closed with `503 MISSING_TOOLCHAIN`.
+- **Fake mode (`VS_DEVICE_FAKE=1`).** Uses an in-process fake builder and `device-fake.mjs`'s `install`/`shell` stubs (no SDK, no adb, no sockets), still behind `deviceGate` and `checkRef`.
+
+### Deploy threat table additions
+| # | Threat | Defense | Test |
+|---|---|---|---|
+| T10 | Ref injection / flag injection / path traversal | `checkRef` from `preview-safe.mjs` before git; argv arrays only (`shell: false`) | `device-deploy.test.mjs` bad ref refused |
+| T11 | Unauthorized / cross-site / agent / relayed deploy | `deviceGate` on all deploy routes before body read; relay denylist covers `/__vibesquad/device/` | `device-deploy.test.mjs` auth/origin/agent/relay refused |
+| T12 | Secret or keystore exfiltration by branch build code | `buildScrubbedAndroidEnv` from `scrubbedEnv`; `HOME` inside scratch; `--preview` only; never touches `dist-desktop/` or release keystore | `device-deploy.test.mjs` env scrubbed |
+| T13 | Runaway / orphaned build processes or disk exhaustion | Own process group + `killTree` on cancel/timeout/exit/shutdown; restart reconciliation; scratch cleaned on all outcomes; APK cache bounded | `device-deploy.test.mjs` cancel kills process group, timeout, restart recovery, APK cache bound |
+| T14 | Stale APK deployed after branch moves | Fresh `git rev-parse` every deploy; cache keyed by `<sha>-<target>.apk` | `device-deploy.test.mjs` moved branch rebuilds |
+| T15 | Error output leaking secrets/paths or flooding responses | `sanitizeErrorTail` caps at 4 KiB / 40 lines and redacts tokens, keys, home paths, serials | `device-deploy.test.mjs` error tail bounded & redacted |
