@@ -1197,14 +1197,14 @@ for (const theme of ["dark", "light"]) {
     });
   });
 
-  test(`Decide final-mock: "Go with this pick" fits and reads clearly (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+  test(`Decide final-mock: "Go with the 1 pick" fits and reads clearly (${theme})`, { skip, timeout: 120_000 }, async (t) => {
     await openDecideSession(t, { theme, mutate: (fx) => { fx.decisions = fx.decisions.filter((d) => d.id !== "ny-plain-2"); } }, async ({ page }) => {
       const go = page.getByTestId("decide-mock-go-all-picks");
       await go.waitFor();
-      assert.equal((await go.innerText()).trim(), "Go with this pick");
+      assert.equal((await go.innerText()).trim(), "Go with the 1 pick");
       assert.ok(await go.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1), "label fits its button");
-      const row = (await textContrast(page, ".bdd-mock-frame")).find((r) => r.what.endsWith("Go with this pick"));
-      t.diagnostic(`Go with this pick ${row.ratio.toFixed(2)}:1 image=${row.image}`);
+      const row = (await textContrast(page, ".bdd-mock-frame")).find((r) => r.what.endsWith("Go with the 1 pick"));
+      t.diagnostic(`Go with the 1 pick ${row.ratio.toFixed(2)}:1 image=${row.image}`);
       assert.ok(row.ratio >= 4.5, row.colours);
       await go.scrollIntoViewIfNeeded();
       await page.screenshot({ path: path.join(shotsDir(), `decide-one-pick-${theme}.png`) });
