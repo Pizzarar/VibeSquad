@@ -72,7 +72,7 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
   const [targetSha, setTargetSha] = useState(source.targetSha ?? "");
   const [proposalId, setProposalId] = useState("");
   const [kind, setKind] = useState<"explore" | "deliver">("explore");
-  const [title, setTitle] = useState(source.text.split(/\r?\n/, 1)[0].slice(0, 100));
+  const [title, setTitle] = useState(() => (plain ? plainExcerptText(source.text) : source.text).trim().split(/\r?\n/, 1)[0].slice(0, 100));
   const [error, setError] = useState<{ summary: string; detail: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const existing = choices?.find(p => p.id === proposalId);
@@ -91,7 +91,7 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
         text: text.length > 4000 ? text.slice(0, 3999) + "…" : text,
         sourceRef: formatObjectRef("message", `${entry.sourceAgentId ?? agentId}/${entry.timestamp}`),
       });
-      setTitle(text.split(/\r?\n/, 1)[0].slice(0, 100));
+      setTitle((plain ? plainExcerptText(text) : text).trim().split(/\r?\n/, 1)[0].slice(0, 100));
     }).catch(() => {
       if (active) setSourceError(true);
     }).finally(() => { if (active) setLoadingSource(false); });
