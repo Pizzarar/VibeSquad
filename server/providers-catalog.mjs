@@ -2506,7 +2506,8 @@ const NOTE_TYPES = new Set(["metric", "decision", "blocker", "handoff"]);
 const FRICTION_DECISION_RE = /\b(?:cap|queue|jam|failover|re-dispatch|archiv|timeout|stuck|retry)\b/i;
 // plugin-agent metric noise (hook-timing / prompt-injection) never counts as a @usa/usage note.
 const PLUGIN_METRIC_NOISE_RE = /^(?:plugin:|hook-timing\b|prompt-injection\b)/i;
-export function readUsageLogSignals(home, { sinceMs, squad } = {}) {
+export function readUsageLogSignals(home, opts = {}) { return drainSync(usageLogSignalsSteps(home, opts)); }
+function* usageLogSignalsSteps(home, { sinceMs, squad } = {}) {
   const dir = home || vibesquadHome();
   if (isForbiddenRealHome(dir)) return { notes: [], friction: [], mcpAlias: [], spawnHygiene: [], templateDrift: [] };
   const files = vsLogFiles(dir); // cached, sliced reader (logLines): no sync re-read/re-parse per call
@@ -2515,8 +2516,10 @@ export function readUsageLogSignals(home, { sinceMs, squad } = {}) {
   const mcpCounts = new Map(); // "tool|lane" -> count
   const hygieneCounts = new Map(); // idea-2743: "kind|team|lane" -> count (team-mismatch / lane-autofix / team-label-fallback)
   const driftLatest = new Map(); // idea-2743: team -> { ts, rules } newest `template-drift:` line (a state, so sinceMs does not apply)
+  let n = 0;
   for (const file of files) {
     for (const e of logLines(file)) {
+      if (++n % USAGE_STEP_EVERY === 0) yield;
       const t = e.t;
       if (t === null || t === undefined) continue;
       const lane = typeof e.lane === "string" && e.lane ? e.lane : "";
@@ -3883,12 +3886,14 @@ function tipPassOf(branchShas, verdicts, subject = "") {
 
 /** usa-128 E1: claims joining agent runs to merged units, then the pure accounting (usage-accounting.mjs). Reads only the per-request
  * indexes; every run can win at most one claim there, so no usage event is counted twice. */
-function buildAcceptedUnitAccountingFor({ merged, agents, workerIndex, acctExtras, rows, aggAgents, scoped, nowMs, logTokens, ledgerNames }) {
+function* acceptedUnitAccountingSteps({ merged, agents, workerIndex, acctExtras, rows, aggAgents, scoped, nowMs, logTokens, ledgerNames }) {
   const agentById = new Map(agents.map((a) => [a.agentId, a]));
   const claims = new Map();
   const add = (sha, c) => getOrSet(claims, sha, () => []).push(c);
   const units = [];
+  let step = 0;
   for (const u of merged) {
+    if (++step % 100 === 0) yield;
     const x = acctExtras.get(u.sha);
     if (!x || u.fromLedger) continue; // ledger-archived units have no run evidence left
     units.push({ sha: u.sha, unit: u.unit, lane: u.lane, squad: u.squad, tipPass: x.tipPass, gated: x.gated, reason: x.reason, mergedAtMs: tsMs(u.mergedAt) });
@@ -3919,6 +3924,7 @@ function buildAcceptedUnitAccountingFor({ merged, agents, workerIndex, acctExtra
       }
     }
   }
+  yield;
   // lane + time proximity (weakest claim): a worker run outside any unit worktree that finished/ran in a lane is credited to the lane's
   // first merged unit within PROXIMITY_MS after it started. Runs in a worktree are never guessed (they have their own name evidence).
   const PROXIMITY_MS = 12 * 3600_000;
@@ -3932,6 +3938,7 @@ function buildAcceptedUnitAccountingFor({ merged, agents, workerIndex, acctExtra
   const claimed = new Set();
   for (const list of claims.values()) for (const c of list) claimed.add(c.agentId);
   for (const a of agents) {
+    if (++step % USAGE_STEP_EVERY === 0) yield;
     if (a.role !== "worker" || claimed.has(a.agentId) || isWorktreeCwd(a.cwd) || a.createdAt === null || a.createdAt === undefined || !a.lane) continue;
     const role = a.jobKind === "implementer" ? "implement" : a.jobKind === "reviewer" ? "review" : a.jobKind === "digest" ? "digest" : null;
     if (!role) continue;
@@ -3960,7 +3967,9 @@ function buildAcceptedUnitAccountingFor({ merged, agents, workerIndex, acctExtra
   };
   const DOCS_PLAIN_RE = /^(?:unit-)?(?:docs?|plans?|research|notes?|spec|brief)(?:-|$)/i; // docs units are committed plainly, no merge commit to find
   const attempts = new Map();
+  yield;
   for (const a of agents) {
+    if (++step % USAGE_STEP_EVERY === 0) yield;
     if (a.role !== "worker" || !isWorktreeCwd(a.cwd)) continue;
     const name = unitNameOfCwd(a.cwd);
     if (!name || workerIndex.mergedNames?.has(name) || workerIndex.mergedNames?.has(`unit-${name}`)) continue;
@@ -3977,6 +3986,7 @@ function buildAcceptedUnitAccountingFor({ merged, agents, workerIndex, acctExtra
     else if (start === null || start < floorMs || !Number.isFinite(floorMs)) bucket = "outsideWindow"; // started before the git log's oldest merge: the merge may be out of window
     attempts.set(a.agentId, { role, bucket, name: `${a.team ?? ""}/${name}` });
   }
+  yield;
   let rowsTotals = null;
   if (!scoped) {
     const days = buildLedgerSnapshot([], rows, aggAgents).filter((r) => r.kind === "day");
@@ -3991,13 +4001,17 @@ function buildAcceptedUnitAccountingFor({ merged, agents, workerIndex, acctExtra
     }
     rowsTotals = { totals: tot, byPool };
   }
+  yield;
+  // Pool and worktree lookups repeat for thousands of runs: one answer per distinct model / folder within this pass.
+  const poolMemo = new Map();
+  const wtMemo = new Map();
   return buildAcceptedUnitAccounting({
     agents, units, claims, attempts, rowsTotals, windowFromMs: nowMs - 7 * 86400_000,
-    poolOf: (a) => spawnFamily(a.provider, String(a.model ?? "").trim().toLowerCase()) || a.provider,
+    poolOf: (a) => getOrSet(poolMemo, `${a.provider}\u0000${a.model ?? ""}`, () => spawnFamily(a.provider, String(a.model ?? "").trim().toLowerCase()) || a.provider),
     reasonOf: (a) => {
       const k = a.jobKind ?? "unknown";
       if (a.role !== "worker") return k;
-      if (isWorktreeCwd(a.cwd)) return `${k}: worktree of a unit with no claim (squad mismatch / no merge match)`;
+      if (getOrSet(wtMemo, a.cwd, () => isWorktreeCwd(a.cwd))) return `${k}: worktree of a unit with no claim (squad mismatch / no merge match)`;
       if (!a.lane || a.lane === "unknown") return `${k}: no lane label`;
       return `${k}: lane run with no merged unit within 12h`;
     },
@@ -5129,6 +5143,34 @@ const USAGE_RESULT_TTL_MS = 5_000;
 const usageResults = new Map(); // request key -> { at, value }
 let usageQueue = Promise.resolve(); // one computation at a time: the sliced steps share the module caches
 
+/** The read phase of a rollup: folds the logs and refreshes git history into the module caches. Only reads; returns the folded files. */
+async function warmUsageInputs({ home, now, git } = {}) {
+  const warmed = await warmUsageCaches(home);
+  if (!git) {
+    await warmPooledMergedUnits(home, now); // an injected git (tests) keeps the sync single-repo path
+    await warmRouteChangedAt(now);
+  }
+  return warmed;
+}
+
+/** Runs only the read phase, in the same queue as getUsageAsync, so the next rollup starts from warm caches. It never adds
+ * anything up: no ledger write, no usage review. A request that arrives meanwhile waits for this read instead of repeating it. */
+export function warmUsageOnce(opts = {}) {
+  const p = usageQueue.then(async () => { await warmUsageInputs(opts); });
+  usageQueue = p.catch(() => {});
+  return p;
+}
+
+const USAGE_WARM_DELAY_MS = 5_000; // lets the server answer its first page loads before ~40 s of background reading
+/** Boot: one background warmUsageOnce() after `delayMs`. A failure is logged and the first Usage open reads the logs itself. */
+export function startUsageWarm({ delayMs = USAGE_WARM_DELAY_MS, warm = warmUsageOnce, log = (m) => console.warn(m) } = {}) {
+  const timer = setTimeout(async () => {
+    try { await warm(); } catch (err) { log(`usage warm-up failed: ${err?.message ?? err}`); }
+  }, delayMs);
+  timer.unref?.();
+  return { stop: () => clearTimeout(timer) };
+}
+
 /** getUsage() for request paths: warm caches off the loop, then the aggregate in slices. Same result as getUsage(opts). */
 export function getUsageAsync(opts = {}) {
   const key = JSON.stringify([opts.home ?? null, opts.since ?? null, opts.until ?? null, opts.squad ?? null, clampLeadLongThreshold(opts.leadLongThreshold), !!opts.usageReview?.suppressSchedule, !!opts.forExport]);
@@ -5141,11 +5183,7 @@ export function getUsageAsync(opts = {}) {
   const hit = usageInflight.get(key);
   if (hit) return hit;
   const p = usageQueue.then(async () => {
-    const warmed = await warmUsageCaches(opts.home);
-    if (!opts.git) {
-      await warmPooledMergedUnits(opts.home, opts.now); // an injected git (tests) keeps the sync single-repo path
-      await warmRouteChangedAt(opts.now);
-    }
+    const warmed = await warmUsageInputs(opts);
     const value = await drainSliced(usageSteps({ ...opts, warmed, noSyncGit: true })); // idea-518: steps read the warmed cache only
     if (ttl > 0) usageResults.set(key, { at: clock(), value });
     return value;
@@ -5227,10 +5265,11 @@ const roleDefaultProvider = (role) => ROLE_PROVIDER_CHAINS[role]?.[0] ?? null;
 
 /** The provider a failover/soft spawn skipped: a Claude run with family=claude walked past agy-claude (runs on the agy runner);
  * otherwise approximate the skipped pool from the current role and logged tier.
- * Older labels can lack one or both, so retain the generic chain fallback. */
-const failoverFromProvider = (a) => {
+ * Older labels can lack one or both, so retain the generic chain fallback. `rungHeads` = one caller's memo: the ranking is
+ * registry-only, so it is the same for every run with that role, tier and stakes. */
+const failoverFromProvider = (a, rungHeads = new Map()) => {
   const head = MODEL_FAMILIES[a.family]?.workflow?.failoverHead
-    ?? (a.routeTier ? defaultRankedRungs(a.routeRole, a.routeTier, a.stakes)[0]?.pool : undefined)
+    ?? (a.routeTier ? getOrSet(rungHeads, `${a.routeRole}|${a.routeTier}|${a.stakes}`, () => defaultRankedRungs(a.routeRole, a.routeTier, a.stakes)[0]?.pool) : undefined)
     ?? TIER_PROVIDER_CHAINS[a.routeTier]?.[0] ?? roleDefaultProvider(a.routeRole);
   // Usage rows and self-hop checks use runner ids, even when the chain starts on a quota pool.
   return ROUTE_POOLS[head]?.runner ?? head;
@@ -5256,6 +5295,7 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
   const weekAgo = now - PROVIDER_ROW_WINDOW_DAYS * 86400_000;
   const rp = new Map();
   const fo = [];
+  const rungHeads = new Map();
   for (const a of agents) {
     if (a.createdAt === null || a.createdAt === undefined) continue;
     if (a.createdAt >= weekAgo) {
@@ -5266,7 +5306,7 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
     }
     if (FAILOVER_WHYS.has(a.routeWhy)) {
       const to = idOf(a.provider);
-      const hop = failoverFromProvider(a) ?? null;
+      const hop = failoverFromProvider(a, rungHeads) ?? null;
       const from = a.routeWhy === "all-capped" ? to : (hop && hop !== to ? hop : null); // usa-95: no self-hop, as in buildProviderOverview
       fo.push({ at: a.createdAt, agentId: a.agentId, lane: a.lane ?? null, role: a.routeRole || a.role || "unknown", why: a.routeWhy, from, to, tier: a.routeTier || null });
     }
@@ -5322,12 +5362,6 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
   // usa-84 r1 m2: the same matrix over units merged in the last 7 days (the window the grid uses), ignoring since/until.
   const reviewMatrix7d = matrixOf((u) => { const t = Date.parse(u.mergedAt); return Number.isFinite(t) && t >= weekAgo && t <= now; });
   return { roleProvider7d, failovers, failoverTotals, reviewMatrix, reviewMatrix7d, shadowMismatch };
-}
-
-/** idea-2743: 7d spawn-hygiene counts + unresolved template drift for getUsage().routing (same 7d window as the rest of routing health). */
-function spawnHygieneOf(home, nowMs, squad) {
-  const { spawnHygiene, templateDrift } = readUsageLogSignals(home, { sinceMs: nowMs - 7 * 86400_000, squad });
-  return { spawnHygiene, templateDrift };
 }
 
 function providerUsageTotals() {
@@ -5456,6 +5490,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
   // usa-83 r1: last PROVIDER_ROW_WINDOW_DAYS days oldest first (zero days kept so the sparkline has a fixed width)
   const dayList = Array.from({ length: PROVIDER_ROW_WINDOW_DAYS }, (_, i) => dayOf(now - (PROVIDER_ROW_WINDOW_DAYS - 1 - i) * 86400_000));
   const agentById = new Map();
+  const rungHeads = new Map();
   for (const a of agents) {
     agentById.set(a.agentId, a);
     const r = at(a.provider);
@@ -5469,7 +5504,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
       if (a.routeWhy === "all-capped") r.allCapped += 1;
       else {
         r.fin += 1;
-        const from = failoverFromProvider(a);
+        const from = failoverFromProvider(a, rungHeads);
         const out = from && from !== r.id ? by.get(from) : null;
         if (out) out.fout += 1;
       }
@@ -5567,6 +5602,16 @@ export function getUsageLimits({ home, now = Date.now } = {}) {
 
 /** Test seam (test/usage-provider-rows.test.mjs). */
 export const providerOverviewTestHooks = { buildProviderOverview, buildRoutingHealth };
+
+/** list.map(fn) with a yield point every `every` items. */
+function* mapSteps(list, fn, every = USAGE_STEP_EVERY) {
+  const out = [];
+  for (const x of list) {
+    out.push(fn(x));
+    if (out.length % every === 0) yield;
+  }
+  return out;
+}
 
 /** The /usage rollup as steps: `yield` marks a point where the async path may hand the loop back (no other effect). */
 function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now = Date.now, warmed, noSyncGit = false, forExport = false } = {}) {
@@ -5700,8 +5745,11 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const laneCost = new Map(lanes.map((l) => [l.lane, l.costUsd]));
 
   // ---- v2: per-agent summaries, implementer attribution, unit cycles, fix-after-merge (usa-5)
-  const agents = agentStates.map(({ st, agentId, archived }) => agentV2(st, agentId, archived));
+  yield;
+  const agents = yield* mapSteps(agentStates, ({ st, agentId, archived }) => agentV2(st, agentId, archived));
+  yield;
   const workerIndex = indexWorkers(agents);
+  yield;
   workerIndex.mergesByName = new Map(); // usa-44: `${squad}|${unit name}` -> merges ascending by time (see attributeImplementer)
   workerIndex.mergedNames = new Set(); // lowercase names of every merged unit
   for (const u of mergedRaw) {
@@ -5714,6 +5762,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   for (const l of workerIndex.mergesByName.values()) l.sort((x, y) => x.ms - y.ms);
   yield;
   const dispatchIndex = buildDispatchBurstIndex(agents);
+  yield;
   const verdictIndex = buildReviewVerdictIndex(home, allAgentSquads.filter((a) => classifyJobKind(a.st) === "reviewer").map((a) => ({ agentId: a.agentId, verdictLines: a.st.verdictLines ?? [] }))); // usa-60
   /** usa-60: a unit's review outcome (shared by merged.units and the unfiltered autonomy.bySquad rows). */
   const reviewOutcomeOf = (u) => {
@@ -5723,6 +5772,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   };
   // usa-61: lane backfill for units whose subject has no (@code tag. Evidence only, in order: the attributed run's lane label,
   // the unit-<code>-* name prefix (only when <code> is an existing lane code/id in teams.json), the ledger row for the sha.
+  yield;
   const ledgerLaneBySha = new Map();
   for (const r of readUsageLedger(home)) if (r.kind === "unit" && r.sha && typeof r.lane === "string" && r.lane) ledgerLaneBySha.set(r.sha, r);
   const backfillLane = (u, implementer) => {
@@ -5742,12 +5792,14 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     return { lane: null, laneSource: "none" };
   };
   const merged = [];
+  yield;
   const stageSources = readStageSources(home); // usa-129
+  yield;
   const stageAgentById = new Map(agents.map((a) => [a.agentId, a]));
   const fixUnits = new Set();
   const acctExtras = new Map(); // usa-128 E1: sha -> { tip, verdicts, tipPass } (branchShas is stripped from the enriched unit)
   for (const u of mergedRaw) {
-    if (merged.length % 200 === 199) yield;
+    if (merged.length % 25 === 24) yield;
     merged.push(mergedUnitV2(u));
   }
   function mergedUnitV2(u) {
@@ -5842,6 +5894,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       ...stageFields,
     };
   }
+  yield;
   for (const u of merged) {
     if (!fixUnits.has(u.sha) || !u.lane || u.mergedAtMs === null) continue;
     u.fixAfterMerge = merged.some((p) => p !== u && p.lane === u.lane && p.squad === u.squad && p.mergedAtMs !== null && p.mergedAtMs < u.mergedAtMs && u.mergedAtMs - p.mergedAtMs <= FIX_AFTER_MERGE_WINDOW_MS);
@@ -5884,6 +5937,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     fg.turns += a.turns;
     fg.costUsd += a.costUsd;
   }
+  yield;
   const agentById = new Map(agents.map((a) => [a.agentId, a])); // agentId = log file name, unique
   for (const u of merged) {
     if (!u.implementerAgentId) continue;
@@ -5977,6 +6031,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     };
   }).sort((a, b) => b.costUsd - a.costUsd || a.profile.localeCompare(b.profile) || a.role.localeCompare(b.role));
 
+  yield;
   // per-lane v2 aggregates: working/idle time, unit cycle, fix rate, and plan cycle from handoff log entries.
   const workByLane = new Map();
   for (const a of agents) {
@@ -5997,6 +6052,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   for (const arr of mergesByLaneMs.values()) arr.sort((a, b) => a - b);
   const handoffsByLane = new Map();
   for (const h of readHandoffs(home)) getOrSet(handoffsByLane, h.lane, () => []).push(h.ts);
+  yield;
   const planByLane = new Map();
   for (const [lane, hts] of handoffsByLane) {
     const cycles = planCycles(hts, mergesByLaneMs.get(lane) ?? []);
@@ -6032,7 +6088,8 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     .map((a) => ({ agentId: a.agentId, profile: a.profile, provider: a.provider, role: a.role, lane: a.lane, message: a.lastError ?? "", errors: a.errors }));
 
   yield;
-  const acceptedUnitAccounting = buildAcceptedUnitAccountingFor({ merged, agents, workerIndex, acctExtras, rows, aggAgents, scoped: !!(since || until || squad), nowMs: now(), logTokens: (mergedSrc ?? mergedRawAll).logTokens ?? new Set(), ledgerNames: new Set(readUsageLedger(homeDir).filter((r) => r.kind === "unit" && typeof r.unit === "string" && r.unit).map((r) => r.unit.toLowerCase())) });
+  const acceptedUnitAccounting = yield* acceptedUnitAccountingSteps({ merged, agents, workerIndex, acctExtras, rows, aggAgents, scoped: !!(since || until || squad), nowMs: now(), logTokens: (mergedSrc ?? mergedRawAll).logTokens ?? new Set(), ledgerNames: new Set(readUsageLedger(homeDir).filter((r) => r.kind === "unit" && typeof r.unit === "string" && r.unit).map((r) => r.unit.toLowerCase())) });
+  yield;
   const acctBySha = new Map(acceptedUnitAccounting.units.map((r) => [r.sha, r]));
   for (const u of merged) { // per-unit breakdown rides the unit row (legacy fields untouched)
     const r = acctBySha.get(u.sha);
@@ -6040,9 +6097,14 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   }
   // ---- usa-10: durable ledger sync + fold archived entries (units/days absent from raw), then benchmark rollups.
   // Exports only read the ledger. A squad view would archive partial data.
-  if (!squad && !forExport) syncUsageLedger(homeDir, buildLedgerSnapshot(merged, rows, aggAgents), now, { excluded: mergedExcluded });
+  if (!squad && !forExport) {
+    const snapshot = buildLedgerSnapshot(merged, rows, aggAgents);
+    yield;
+    syncUsageLedger(homeDir, snapshot, now, { excluded: mergedExcluded }); // its read + append stay in one step
+  }
   yield;
   const ledger = readUsageLedger(homeDir);
+  yield;
   const rawShas = new Set(merged.map((u) => u.sha));
   const rawDays = new Set(rows.map((r) => r.day));
   // Fold only when the raw source is present but partial: units when git returned a (non-empty) bounded log whose older
@@ -6077,8 +6139,11 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   }
   const byDayFinal = by("day");
   if (foldedDayRows.length) for (const d of foldedDayRows) byDayFinal.push({ day: d.day, ...addStats(zeroStats(), d) });
+  yield;
   const byWorkflow = buildByWorkflow(merged, agentById);
+  yield;
   const measuredCohorts = matchedCohorts({ merged, agentById, since, until, historyAvailable: merged.length > 0 && agentById.size > 0 });
+  yield;
   // Raw and ledger units are already Squad-filtered. Share the inclusive UTC window
   // between provider families and Savings, leaving the historical merge list intact.
   const dated = !!(since || until);
@@ -6127,6 +6192,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   for (const list of providerFamiliesByProvider.values()) {
     list.sort((a, b) => b.units - a.units || b.costUsd - a.costUsd || b.runs - a.runs || a.family.localeCompare(b.family));
   }
+  yield;
   const ledgerCoverage = assessLedgerCoverage(ledger, { since, until, merged: windowUnits });
   const gapByDay = new Map(ledgerCoverage.gapDays.map((g) => [g.day, g]));
   for (const d of byDayFinal) {
@@ -6137,9 +6203,12 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     if (gap.reasons.includes("loc-incomplete")) d.locIncomplete = true;
   }
   const savings = buildSavings(windowUnits, totalsFinal, lanes, agents, rows, { dated, unknownMergeDate, coverage: ledgerCoverage });
+  yield;
   const cohorts = buildCohorts(merged, ledgerCoverage);
   const burstCohorts = buildBurstCohorts(merged);
+  yield;
   const floor = buildFloor(merged, agents, totalsFinal);
+  yield;
   const compactEvents = readCompactStepEvents(home, { squad, laneTeams });
   const lifeCapEvents = readCompactLifeCapEvents(home, { squad, laneTeams });
   yield;
@@ -6148,16 +6217,20 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const entries = yield* autonomyEntriesSteps(home, laneTeams);
   yield;
   const squads = [...new Set([...laneTeams.values(), ...entries.map((e) => e.squad), ...allAgentSquads.map((a) => a.squad), ...mergedRawAll.map(unitSquad)].filter(Boolean))].sort();
-  const autonomy = yield* buildAutonomySteps({
-    entries, squads, squad,
-    merged: mergedRawAll.map((u) => ({ squad: unitSquad(u), lane: u.lane, mergedAtMs: tsMs(u.mergedAt), ...(({ reviewRounds, reviewSource, firstReviewVerdict }) => ({ reviewRounds, reviewSource, firstReviewVerdict }))(reviewOutcomeOf(u)) })),
-    agents: allAgentSquads.map(({ st, squad: sq }) => { const a = agentV2(st, ""); return { squad: sq, turns: a.turns, costUsd: a.costUsd }; }),
-  });
+  yield;
+  const autonomyMerged = yield* mapSteps(mergedRawAll, (u) => ({ squad: unitSquad(u), lane: u.lane, mergedAtMs: tsMs(u.mergedAt), ...(({ reviewRounds, reviewSource, firstReviewVerdict }) => ({ reviewRounds, reviewSource, firstReviewVerdict }))(reviewOutcomeOf(u)) }));
+  const autonomyAgents = yield* mapSteps(allAgentSquads, ({ st, squad: sq }) => { const a = agentV2(st, ""); return { squad: sq, turns: a.turns, costUsd: a.costUsd }; });
+  yield;
+  const autonomy = yield* buildAutonomySteps({ entries, squads, squad, merged: autonomyMerged, agents: autonomyAgents });
   yield;
   const { spawnStorms, spawnFanOut } = computeSpawnStorms(agents);
+  yield;
   const leadLongTurns = buildLeadLongTurns(allAgentSquads, leadLongThreshold);
+  yield;
   const turnTriggers = buildTurnTriggers(agentStates);
+  yield;
   const postHandoffCost = buildPostHandoffCost(agentStates);
+  yield;
   const readyTime = buildReadyTime(agents);
   yield;
   const bootSize = yield* bootSizesSteps(home, { since, until });
@@ -6166,11 +6239,26 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const limitInputs = readLimitInputs(home, now());
   const { limits: limitRows, credits: creditRows, creditThresholdUsd } = limitInputs;
   const providers = buildProviderOverview({ ...limitInputs, agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, home: homeDir, now: now(), probed: probeSeen, since, until });
+  yield;
+  const planScores = buildPlanScores(entries, { now: now(), squad, roleByAgent: new Map(allAgentSquads.map((a) => [a.agentId, a.st.role])) });
+  yield;
+  const compaction = buildCompaction(agents, floor, compactEvents, lifeCapEvents);
+  yield;
+  const lifecyclePerDay = readLifecyclePerDay(home, now(), { squad, laneTeams }); // usa-131 idea-2881
+  yield;
+  const daySnapshot = squad ? buildLedgerSnapshot(merged, [...aggAll.values()].sort((a, b) => b.day.localeCompare(a.day) || b.costUsd - a.costUsd), aggAgentsAll) : buildLedgerSnapshot(merged, rows, aggAgents);
+  yield;
+  const cheapPool = buildCheapPool({ ledger, runnerDays: daySnapshot.filter((r) => r.kind === "day"), subscriptions: usageSubscriptions(home), limits: limitRows, now: now(), since, until, squad });
+  yield;
+  const routingHealth = buildRoutingHealth({ agents, merged, now: now(), since, until });
+  yield;
+  const { spawnHygiene, templateDrift } = yield* usageLogSignalsSteps(home, { sinceMs: now() - 7 * 86400_000, squad }); // idea-2743: same 7d window as the rest of routing health
+  yield;
   const result = {
     squad, squads, autonomy,
     ...(meteredSpend && { meteredSpend, [EXPORT_SCOPE]: { since, until, weekStartDay, weekEndDay, weekEnd } }),
     providers,
-    planScores: buildPlanScores(entries, { now: now(), squad, roleByAgent: new Map(allAgentSquads.map((a) => [a.agentId, a.st.role])) }),
+    planScores,
     note: "Cost is summed from turn_done.costUsd; token counts come from adapter usage events and are 0 for logs that have none.",
     files: seen.size,
     totals: totalsFinal,
@@ -6207,18 +6295,18 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     turnTriggers,
     postHandoffCost,
     readyTime,
-    compaction: buildCompaction(agents, floor, compactEvents, lifeCapEvents),
-    lifecyclePerDay: readLifecyclePerDay(home, now(), { squad, laneTeams }), // usa-131 idea-2881
+    compaction,
+    lifecyclePerDay,
     bootSize,
     recentErrors,
     byWorkflow,
     measuredCohorts,
     savings,
-    cheapPool: buildCheapPool({ ledger, runnerDays: (squad ? buildLedgerSnapshot(merged, [...aggAll.values()].sort((a, b) => b.day.localeCompare(a.day) || b.costUsd - a.costUsd), aggAgentsAll) : buildLedgerSnapshot(merged, rows, aggAgents)).filter((r) => r.kind === "day"), subscriptions: usageSubscriptions(home), limits: limitRows, now: now(), since, until, squad }),
+    cheapPool,
     cohorts,
     burstCohorts,
     floor,
-    routing: { routeChangedAt, ...buildRoutingHealth({ agents, merged, now: now(), since, until }), ...spawnHygieneOf(home, now(), squad) },
+    routing: { routeChangedAt, ...routingHealth, spawnHygiene, templateDrift },
   };
   if (!squad) maybeScheduleUsageReview(result, home, usageReview ?? {}); // the periodic review always audits the full rollup
   return { ...result, usageReview: usageReviewState(home, result, usageReview ?? {}) };
