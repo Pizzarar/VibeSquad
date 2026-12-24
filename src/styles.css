@@ -6682,6 +6682,8 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-empty p { margin: 0; }
 .phone-empty .btn { min-height: 44px; min-width: 44px; padding: 0 18px; }
 .phone-teams-error { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 0.875rem; }
+.phone-worker-finished-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 2px 2px 12px; border-bottom: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 0.85rem; }
+.phone-worker-finished-dismiss { flex: none; min-width: 44px; min-height: 44px; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 1.15rem; line-height: 1; padding: 0; cursor: pointer; }
 .phone-cockpit .phone-teams-error .btn,
 .phone-cockpit .phone-empty .btn {
   min-height: 44px;

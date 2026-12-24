@@ -189,7 +189,7 @@ test("idea-3604b: .phone-teams-error button says 'Retry projects' with visible b
   });
 });
 
-test("idea-3604c: missing linked worker shows 'Worker not found' title and keeps hint line", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3604c/idea-3612: missing linked worker in known project opens Overlord chat with finished note and no raw worker id", { skip, timeout: 60_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: makeRoutes({ teamsHandler: (r) => r.fulfill({ json: TEAMS_REGISTRY }) }),
@@ -197,14 +197,15 @@ test("idea-3604c: missing linked worker shows 'Worker not found' title and keeps
       contextOptions: { viewport: { width: 390, height: 844 } },
       initScript: initScript("dark"),
     });
-    const head = page.getByTestId("phone-worker-head");
-    const empty = page.getByTestId("phone-empty");
-    await head.waitFor({ timeout: 10_000 });
-    await page.getByText("That worker isn't running anymore.").waitFor({ timeout: 10_000 });
-    const headText = await head.innerText();
-    assert.match(headText, /Worker not found/);
-    assert.ok(!headText.includes("rn-ghost"), `raw worker id leaked in title: ${headText}`);
-    assert.match(await empty.innerText(), /Tap Back to pick another\./);
+    const note = page.getByTestId("phone-worker-finished-note");
+    await note.waitFor({ timeout: 10_000 });
+    assert.match(await note.innerText(), /That worker has finished\. Showing Overlord\./);
+    assert.match(await page.getByTestId("phone-squad-pill").innerText(), /VibeSquad/);
+    assert.equal(await page.getByTestId("phone-tab-overlord").getAttribute("aria-selected"), "true");
+    assert.equal(await page.getByTestId("phone-worker-head").count(), 0);
+    assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
+    const bodyText = await page.locator("body").innerText();
+    assert.ok(!bodyText.includes("rn-ghost"), `raw worker id leaked in view: ${bodyText}`);
     await page.close();
   });
 });
