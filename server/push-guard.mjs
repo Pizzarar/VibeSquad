@@ -32,7 +32,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { checkPushedSyntax, checkStagedSyntax, failClosed, formatSyntaxRefusal, GIT_MAX_BUFFER } from "./syntax-guard.mjs";
-import { entryVerdict, evaluateMergeVerdicts, formatVerdictOverrides, formatVerdictRefusal, isUnitMergeSubject, latestRecordedVerdict, newestVerdict, parseVerdictLine, reviewTurnText, runnerRecordVerdict } from "./verdict.mjs";
+import { entryVerdict, evaluateMergeVerdicts, formatVerdictOverrides, formatVerdictRefusal, isUnitMergeSubject, newestVerdict, parseVerdictLine, recordedVerdictsForTip, resolveTipVerdict, reviewTurnText, runnerRecordVerdict } from "./verdict.mjs";
 import { reviewAliases, reviewCoversTip } from "./review-equivalence.mjs";
 
 export const GUARDED_REFS = Object.freeze(["refs/heads/master", "refs/heads/main"]);
@@ -333,9 +333,13 @@ const normTips = (tips) => [...new Set((tips ?? []).map((t) => String(t ?? "").t
  * runnerRecordVerdict, from readRunnerVerdicts) adds the reviewers' own runner records; the newest of the two decides. No Squad,
  * or a missing/unreadable log, records nothing (fail closed).
  */
-export function readRecordedVerdicts({ tips = [], home = verdictHome(), squads = [], resolve, runner = null, byTip = null, aliases = null } = {}) {
+export function readRecordedVerdicts({ tips = [], home = verdictHome(), squads = [], resolve, runner = null, runnerAll = null, byTip = null, aliases = null } = {}) {
   const logs = byTip ?? squadLogEntries({ tips: [...tips, ...aliasTips(aliases)], home, squads });
-  const direct = (t) => newestVerdict(latestRecordedVerdict(logs.get(t) ?? [], t, { resolve }), runner?.get(t) ?? null);
+  const directList = (t) => [
+    ...recordedVerdictsForTip(logs.get(t) ?? [], t, { resolve }),
+    ...(runnerAll?.get(t) ?? (runner?.get(t) ? [runner.get(t)] : [])),
+  ];
+  const direct = (t) => resolveTipVerdict(directList(t), t);
   return (tip) => {
     const t = String(tip ?? "").toLowerCase();
     // idea-2834: the newest PASS on each earlier commit counts only when its review covers the tip (`covers(base)`). Fail
@@ -421,7 +425,7 @@ function headLooksLikeReview(file) {
  * (isReviewerAgent) of one of `squads`, and its final turn (the text `vs verdict` reads) has a verdict line whose
  * hash `resolve` maps to exactly the tip (verdict.mjs runnerRecordVerdict). Returns Map tip -> the newest such verdict.
  */
-export async function readRunnerVerdicts({ tips = [], home = verdictHome(), squads = [], resolve, tipTime, ids = [], env = process.env } = {}) {
+export async function readRunnerVerdicts({ tips = [], home = verdictHome(), squads = [], resolve, tipTime, ids = [], env = process.env, allOut = null } = {}) {
   const want = normTips(tips);
   const out = new Map();
   const teams = new Set(squadDirs(squads));
@@ -493,7 +497,13 @@ export async function readRunnerVerdicts({ tips = [], home = verdictHome(), squa
       for (let i = events.length - 1; i >= 0; i--) if (events[i]?.type === "output") { ts = events[i].ts ?? null; break; }
       for (const t of hit) {
         const v = runnerRecordVerdict({ agent, lastMessage, tip: t, resolve, ts });
-        if (v) out.set(t, newestVerdict(out.get(t) ?? null, v));
+        if (v) {
+          out.set(t, newestVerdict(out.get(t) ?? null, v));
+          if (allOut) {
+            if (!allOut.has(t)) allOut.set(t, []);
+            allOut.get(t).push(v);
+          }
+        }
       }
     }
   }
@@ -511,8 +521,9 @@ export async function recordedVerdicts({ tips = [], home = verdictHome(), squads
   for (const list of byTip.values()) {
     for (const e of list) if (e?.type === "done" && !entryVerdict(e) && Array.isArray(e.refs) && e.refs[0]) ids.add(String(e.refs[0]));
   }
-  const runner = await readRunnerVerdicts({ tips, home, squads, resolve, tipTime, ids: [...ids], env });
-  return readRecordedVerdicts({ tips, home, squads, resolve, runner, byTip, aliases });
+  const runnerAll = new Map();
+  const runner = await readRunnerVerdicts({ tips, home, squads, resolve, tipTime, ids: [...ids], env, allOut: runnerAll });
+  return readRecordedVerdicts({ tips, home, squads, resolve, runner, runnerAll, byTip, aliases });
 }
 
 /**
