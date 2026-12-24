@@ -615,7 +615,7 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await page.getByTestId("home-limits-panel").locator(".home-mock-limit-row").count(), 3);
 
       const firstLimit = page.getByTestId("home-limits-panel").locator(".home-mock-limit-row").first();
-      assert.equal((await firstLimit.locator(".home-mock-limit-pct").innerText()).trim(), "86% used, 14% left");
+      assert.equal((await firstLimit.locator(".home-mock-limit-pct").innerText()).trim(), "14% left");
       const fillShare = await firstLimit.locator(".home-mock-limit-fill").evaluate(el => el.getBoundingClientRect().width / el.parentElement.clientWidth);
       assert.ok(Math.abs(fillShare - 0.86) < 0.02, `limit bar should fill 86%, got ${(fillShare * 100).toFixed(1)}%`);
       // No plans waiting: no "needs your ok" row and no feed warning

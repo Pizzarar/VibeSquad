@@ -614,7 +614,7 @@ function HomeMockView({
                       <span className="home-mock-limit-fill" style={{ width: `${row.usedPct}%` }} />
                     </span>
                     <span className="home-mock-limit-pct">
-                      {row.usedPct}% used, {row.leftPct}% left{row.stale ? " (old)" : ""}
+                      {row.leftPct}% left{row.stale ? " (old)" : ""}
                     </span>
                   </li>
                 ))}
