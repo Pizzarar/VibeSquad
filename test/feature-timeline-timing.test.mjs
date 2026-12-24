@@ -1544,7 +1544,7 @@ test("hub120 item 2: refused start that never ran is not frozen-building and sha
   assert.equal(refused.neverStarted, true);
   assert.equal(refused.askOpen, undefined);
   assert.equal(refused.frozenMs, null, "refused start that never ran must not carry frozenMs");
-  assert.equal(refused.plainReason, "No approved Promise covered this start");
+  assert.equal(refused.plainReason, "Its plan was not approved yet");
 
   const gap = res.gaps.find(g => g.refId === "work:wrk_refused");
   assert.ok(gap, "refused start appears in What looks missing");

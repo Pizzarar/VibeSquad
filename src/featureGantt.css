@@ -459,8 +459,10 @@ html[data-skin="final-mock"] .fg-bar-label[data-muted="true"] {
 html[data-skin="final-mock"] .fg-edge-cluster {
   position: absolute;
   top: 8px;
+  /* Spans the track's start to the bar's edge, so a pill wider than the bar grows right instead of covering the row's name. */
+  left: 0;
+  min-width: max-content;
   height: 32px;
-  transform: translateX(-100%);
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;

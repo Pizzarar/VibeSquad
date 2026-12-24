@@ -398,7 +398,7 @@ test("so far: scheduler codes read as plain words, and a long name is not cut", 
     f.work[2].checkpoints = [{ ts: iso(DEMO_NOW - 40 * MIN), summary: "wave unit needs-owner PROMISE_UNAUTHORIZED", actor: "wave-loop" }];
   });
   const said = model.events.map(e => e.text).join("|");
-  assert.match(said, /Stopped: No approved Promise covered this start/);
+  assert.match(said, /Stopped: Its plan was not approved yet/);
   assert.doesNotMatch(said, /wave unit|_/);
   assert.doesNotMatch(model.title, /…$/);
 });
