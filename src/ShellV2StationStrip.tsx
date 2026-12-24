@@ -103,18 +103,20 @@ function stationAccent(id: string): CSSProperties {
   return { "--station-accent": `hsl(${Math.abs(hash) % 360} 82% 58%)` } as CSSProperties;
 }
 
-export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, mockBar, onNeedsProject }: {
+export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, overviewRequest, mockBar, onNeedsProject }: {
   project: { id: string; name: string } | null;
   owner: boolean;
   direction: ReturnType<typeof useDirectionQueue>;
   directionRequested: boolean;
   onDirectionOpened: () => void;
   openAttention: (row: NeedsYouRow) => void;
-  renderCockpit?: (controls: ReactNode, station: ReactNode, stationId: string) => ReactNode;
+  renderCockpit?: (controls: ReactNode, station: ReactNode, stationId: string, stationHidden: boolean) => ReactNode;
   selectionState?: [{ id: string; routeId: string | null } | undefined, (next: { id: string; routeId: string | null } | undefined) => void];
   hiddenByDecideState?: [boolean | undefined, (next: boolean) => void];
   /** Navigate → Project overview is on screen: the station panel stays mounted but hidden until a station button is pressed. */
   overview?: boolean;
+  /** Incremented on every explicit Project overview action so it re-shows overview even when overview is already true. */
+  overviewRequest?: number;
   /** No project is chosen (Home): opens the last used one, for a station that works on a project. */
   onNeedsProject?: () => void;
   /** Final mock skin: renders a single 50px top bar spanning left chrome, station tabs + More, and right cluster. */
@@ -282,9 +284,14 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const station = tab.id === "try" && tryOpensPanel ? tryStationDescriptor : stations.find(item => item.id === tab.id);
   const open = tryOpensPanel ? !!matchedTab : tab.id !== "try";
   const [overviewStation, setOverviewStation] = useState(false);
+  const [seenOverviewRequest, setSeenOverviewRequest] = useState(overviewRequest);
   if (!overview && overviewStation) setOverviewStation(false);
+  if (overviewRequest !== seenOverviewRequest) {
+    setSeenOverviewRequest(overviewRequest);
+    if (overviewStation) setOverviewStation(false);
+  }
   const hiddenByOverview = !!overview && !overviewStation;
-  const panelHidden = open && (hiddenByDecide || hiddenByOverview) && !cockpit;
+  const panelHidden = open && (hiddenByOverview || (!cockpit && hiddenByDecide));
 
   // Final mock, wide spacing: with room for it, More reads the name of the open station that lives in it.
   const moreStationLabel = isMock && !panelHidden ? moreTabs.find(item => item.id === activeTabIdForUi)?.label : undefined;
@@ -471,7 +478,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       // Only the message box: Esc on a composer button never reaches the chip, so there it closes the station.
       if (event.target instanceof HTMLTextAreaElement && event.target.closest("#shell-v2-overlord-chat .composer")?.querySelector(".one-chat-armed")) return;
       const details = disclosure.current;
-      if (!details?.open && !open) return;
+      if (!details?.open && (!open || panelHidden)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       if (details?.open) {
@@ -536,7 +543,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         setDraggedId(null);
         setDropTarget(null);
       }}>
-      <button type="button" id={`station-tab-${item.id}`} aria-pressed={!panelHidden && activeTabIdForUi === item.id}
+      <button type="button" id={`station-tab-${item.id}`} aria-pressed={!hiddenByOverview && !panelHidden && activeTabIdForUi === item.id}
         aria-label={mockNotReadyInMore ? `${item.label} (coming soon) — ${item.forLine}` : next ? (isMock ? `${item.label} (coming soon)` : `${item.label}, Next`) : undefined}
         title={mockNotReadyInMore ? `Coming soon: ${item.forLine}` : item.forLine} draggable={!mockNotReadyInMore} disabled={mockNotReadyInMore}
         onDragStart={event => {
@@ -599,7 +606,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       }
     }
   }, [isMock, visiblePrimaryKey, focusTab]);
-  const moreActive = !panelHidden && !!activeTabIdForUi && (moreTabs.some(item => item.id === activeTabIdForUi) || overflowPrimary.some(item => item.id === activeTabIdForUi));
+  const moreActive = !hiddenByOverview && !panelHidden && !!activeTabIdForUi && (moreTabs.some(item => item.id === activeTabIdForUi) || overflowPrimary.some(item => item.id === activeTabIdForUi));
   // Arrow keys walk every visible station button plus the More summary, in DOM order.
   const walkStrip = (event: ReactKeyboardEvent<HTMLElement>) => {
     const root = event.currentTarget.closest<HTMLElement>(".shell-v2-station-scroll");
@@ -722,7 +729,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     screenId={tab.id === route?.kind ? route?.screenId : undefined}
     artifactId={tab.id === route?.kind ? route?.artifactId : undefined} />) : null;
 
-  return renderCockpit ? renderCockpit(stripContent, panel, tab.id) : <>
+  return renderCockpit ? renderCockpit(stripContent, panel, tab.id, panelHidden || hiddenByOverview) : <>
     {stripContent}
     {panel && host?.isConnected && createPortal(panel, host)}
   </>;

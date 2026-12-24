@@ -330,23 +330,41 @@ const assertOnTop = async (locator, what) => {
 
 test("from Timeline, Navigate → Project overview shows the overview with the Done fold on top; Back to Cockpit brings Timeline back", { skip, timeout: 90_000 }, async t => {
   await visit(t, { lanes: [DONE_LANE] }, async page => {
-    await page.getByTestId("feature-timeline").waitFor();
+    await page.getByTestId("shell-v2-cockpit-grid").waitFor();
+    const fx = page.getByTestId("feature-timeline");
+    await fx.waitFor();
+    const panel = page.getByTestId("shell-v2-station-panel");
+    const rail = page.getByTestId("shell-v2-right-stack");
+    await page.evaluate(() => {
+      window.__bug3567 = {
+        panel: document.querySelector('[data-testid="shell-v2-station-panel"]'),
+        rail: document.querySelector('[data-testid="shell-v2-right-stack"]'),
+      };
+    });
     await openOverview(page);
     const toggle = page.getByTestId("boring-done-lanes-toggle");
     await toggle.waitFor();
     assert.match(await toggle.innerText(), /Done \(1\)/);
     await assertOnTop(toggle, "Done fold");
-    // Hidden, not closed: the station panel is still in the DOM with the hidden attribute, and its button is not pressed.
-    const panel = page.getByTestId("shell-v2-station-panel");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "overview: no horizontal overflow");
+    // Hidden, not unmounted: the exact same station panel and right rail DOM nodes stay mounted, and the station button is not pressed.
     assert.equal(await panel.count(), 1, "station kept mounted");
     assert.equal(await panel.getAttribute("hidden"), "");
+    assert.equal(await rail.count(), 1, "right rail kept mounted");
+    assert.deepEqual(await page.evaluate(() => ({
+      samePanel: document.querySelector('[data-testid="shell-v2-station-panel"]') === window.__bug3567.panel,
+      sameRail: document.querySelector('[data-testid="shell-v2-right-stack"]') === window.__bug3567.rail,
+    })), { samePanel: true, sameRail: true }, "same panel and rail DOM nodes while overview shows");
     assert.equal(await page.locator("#station-tab-timeline").getAttribute("aria-pressed"), "false");
     await toggle.click();
     await page.getByTestId("boring-done-lanes-list").getByTestId(`boring-lane-row-${DONE_LANE.id}`).waitFor();
     await page.getByRole("button", { name: "Back to Cockpit", exact: true }).click();
-    const fx = page.getByTestId("feature-timeline");
     await fx.waitFor();
     await assertOnTop(fx, "Timeline after Back to Cockpit");
+    assert.deepEqual(await page.evaluate(() => ({
+      samePanel: document.querySelector('[data-testid="shell-v2-station-panel"]') === window.__bug3567.panel,
+      sameRail: document.querySelector('[data-testid="shell-v2-right-stack"]') === window.__bug3567.rail,
+    })), { samePanel: true, sameRail: true }, "same panel and rail DOM nodes after Back to Cockpit");
   });
 });
 

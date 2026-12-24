@@ -602,6 +602,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const [shellCardId, setShellCardId] = useState<string | null>();
   const [shellCardTitle, setShellCardTitle] = useState<{ workId: string; title: string } | null>(null);
   const [projectOverview, setProjectOverview] = useState(false);
+  const [overviewRequest, setOverviewRequest] = useState(0);
+  const requestProjectOverview = () => {
+    setProjectOverview(true);
+    setOverviewRequest(n => n + 1);
+  };
 
   usePlainAttribute();
   const skinOn = useSkin();
@@ -1418,8 +1423,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     const lane = v?.team.lanes?.find(item => item.id === laneId);
     return lane?.name || laneId;
   };
-  const cockpit = shellV2 && !!shellProject && !opening && mode === "project" && !projectOverview && overviewTab === "overview"
-    && shellProject.id !== UNASSIGNED.id;
+  // Keep the cockpit shell mounted when Project overview opens (idea-3567), so the right rail and open station only hide instead of unmounting.
+  const inCockpitProject = shellV2 && !!shellProject && !opening && mode === "project" && shellProject.id !== UNASSIGNED.id;
+  const overviewOpen = inCockpitProject && (projectOverview || overviewTab !== "overview");
+  const cockpit = inCockpitProject;
   // A card picked on the Timeline board is the selected card (the removed Promise track column used to set it, idea-3140).
   // An explicit empty string or null clears the selection so Hold card never stays aimed at a previously picked card.
   useEffect(() => {
@@ -1717,6 +1724,118 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const mockPage = (title: string, className: string, content: ReactNode, actions?: ReactNode) => mockSingleBar
     ? <MockWindowFrame title={title} className={`page-mock-frame ${className}`} actions={actions}>{content}</MockWindowFrame>
     : content;
+  const showProjectView = !opening && (overviewOpen || (!cockpit && (mode === "project" || ((mode === "return" || mode === "home") && !owner))));
+  const projectView = showProjectView ? (
+    <div className="boring-dashboard-wrap" data-testid="boring-project-view">
+      {overviewOpen && !mockSingleBar && <div className="boring-project-heading"><h2 data-testid="boring-overview-title">Project overview</h2></div>}
+      {mockPage(view ? `Project: ${view.team.name}` : "Project", "project-mock-frame", <>
+      <StationSubbar ownActions>
+      <div className="boring-overview-bar">
+        <div className="boring-overview-tabs" data-testid="boring-overview-tabs">
+          <button type="button" className={`boring-switch-pill ${overviewTab === "overview" ? "on" : ""}`} data-testid="boring-tab-overview" onClick={() => setOverviewTab("overview")}>Overview</button>
+          <button type="button" className={`boring-switch-pill ${overviewTab === "inbox" ? "on" : ""}`} data-testid="boring-tab-inbox" onClick={() => setOverviewTab("inbox")}>{`Idea Inbox (${inboxCount})`}</button>
+          <button type="button" className={`boring-switch-pill ${overviewTab === "feed" ? "on" : ""}`} data-testid="boring-tab-feed" onClick={() => setOverviewTab("feed")}>{`Standup Feed (${feedCount})`}</button>
+        </div>
+        <div className="boring-overview-actions">
+          {ownerCanFlip && view && view.team.id !== UNASSIGNED.id &&
+            <DeskControllerFlip key={view.team.id} team={view.team} />}
+          {view && view.team.id !== UNASSIGNED.id && (
+            <BoringDirectionMenu key={view.team.id} squadId={view.team.id} direction={view.team.direction}
+              ownerCanEdit={ownerCanEdit} onChange={next => saveTeamDirection(view.team.id, next)} team={view.team} />
+          )}
+          <button type="button" className="boring-lane-add boring-overview-add" data-testid="boring-overview-new-lane-btn" onClick={onAddBuddy}>+ New lane</button>
+        </div>
+      </div>
+      </StationSubbar>
+      {view && overviewTab === "overview" && (
+        <>
+          <section className="boring-project-desk" aria-labelledby="boring-project-desk-heading" data-testid="boring-project-trinity">
+            <div className="boring-project-heading">
+              <h2 id="boring-project-desk-heading">Desk</h2>
+              <ContextChip key={view.team.id} teamId={view.team.id} />
+            </div>
+            <div className="boring-project-thinking" data-testid="boring-trinity-inert"><ThinkingSpacePill /></div>
+            <div className="boring-project-trinity-grid">
+              {(["overlord", "riffbot"] as const).map(role => {
+                const card = core[role];
+                const slot = role === "overlord" ? "_overlord" : "_riffbot";
+                return (
+                  <div className="boring-project-station" key={role}>
+                    {deskTile(view, `boring-project-core-${role}`, role === "overlord" ? "desk:lead" : "desk:brainstorm",
+                      role, card.label, card.short, card.status, card.needsYou, card.err, card.age,
+                      () => pickCore(slot, card.agentId))}
+                    {card.agentId && card.status !== "none" && ownerCanEdit && view.team.id !== UNASSIGNED.id && (
+                      <button type="button" className="boring-project-apply" aria-haspopup="menu" aria-label={`${card.short} actions`}
+                        onClick={event => openContextMenu(event, [{
+                          label: "Apply to Promise",
+                          run: () => applyFromConversation(view.team.id, hubPin?.lane.id ?? view.team.id, card.short, card.agentId,
+                            [{ id: hubPin?.lane.id ?? view.team.id, name: "Desk" }, ...conversations.map(lane => ({ id: lane.laneId, name: lane.name }))]),
+                        }])}>
+                        ⋯
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+              <div className="boring-project-station" onContextMenu={openBugsMenu}>
+                {deskTile(view, "boring-project-core-bugs", "lane:_bugs", "bugs", "Bugs", "Bugs",
+                  core.bugs.leadRunning || core.bugs.pin?.running ? "running" : core.bugs.pin?.brainstorm?.agent.status ?? "none",
+                  core.bugs.needsYou, core.bugs.err, core.bugs.age, () => pickBugs(),
+                  core.bugs.pin && crunchMark(view, core.bugs.pin.lane.id, "_bugs", core.bugs.pin.lane, true))}
+                {core.bugs.pin && core.bugs.pin.lead && (
+                  <button type="button" className="boring-lane-cell" data-testid="boring-project-lead-_bugs"
+                    onClick={() => pickRoleIn(view, core.bugs.pin!, "_bugs", "lead")}>Lead</button>
+                )}
+                {openBugsMenu && <button type="button" className="boring-row-menu-btn" aria-haspopup="menu"
+                  aria-label="Bugs project lane actions" data-testid="boring-lane-menu-_bugs" onClick={openBugsMenu}>⋯</button>}
+              </div>
+            </div>
+            {core.bugs.pin && core.bugs.pin.workers.length > 0 && workerList(view, core.bugs.pin, "_bugs", core.bugs.pin.workers,
+              "boring-project-workers-_bugs", "boring-project-workers-fold-_bugs", false, () => pickBugs(), "boring-project-worker")}
+            {hubPin && core.deskWorkers.length > 0 && (
+              <div role="group" aria-label="Desk workers">
+                {model.deskWorkersNeedsYou > 0 && (
+                  <div className="boring-project-desk-attention" data-testid="boring-project-desk-attention">
+                    Needs you {badge(model.deskWorkersNeedsYou, model.deskWorkersErr)}
+                  </div>
+                )}
+                {workerList(view, hubPin, "_desk", core.deskWorkers,
+                  "boring-project-desk-workers", "boring-project-desk-workers-fold", false,
+                  () => pickCore("_overlord", core.overlord.agentId), "boring-project-worker")}
+              </div>
+            )}
+          </section>
+          <section className="boring-project-lane-strip" aria-labelledby="boring-project-lanes-heading" data-testid="boring-lane-strip">
+            <h2 id="boring-project-lanes-heading">Lanes</h2>
+            {conversations.length === 0 && <p>No lanes yet</p>}
+            {laneRows.flatMap(row => {
+              const lane = conversations.find(item => item.laneId === row.laneId);
+              return lane ? [laneRowView(view, lane, row)] : [];
+            })}
+            {doneLaneRows && doneLaneRows.length > 0 && (
+              <div className="boring-done-lanes" data-testid="boring-done-lanes">
+                <button type="button" className="boring-idle-toggle boring-done-lanes-toggle" data-testid="boring-done-lanes-toggle"
+                  aria-expanded={doneFoldOpen} aria-controls="boring-done-lanes-list" onClick={() => setDoneFoldOpen(o => !o)}>
+                  <span className="boring-idle-chev" aria-hidden="true">{doneFoldOpen ? "▾" : "▸"}</span>Done ({doneLaneRows.length})
+                </button>
+                {doneFoldOpen && (
+                  <div id="boring-done-lanes-list" className="boring-done-lanes-list" data-testid="boring-done-lanes-list">
+                    {doneLaneRows.flatMap(row => {
+                      const lane = model.doneConversations?.find(item => item.laneId === row.laneId);
+                      return lane ? [laneRowView(view, lane, row)] : [];
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        </>
+      )}
+      {overviewTab === "inbox" && view && <IdeaInbox team={view.team} view={view} onOpenLane={onOpenPin} />}
+      {overviewTab === "feed" && view && <TeamFeed team={view.team} />}
+      </>)}
+    </div>
+  ) : null;
   return (
     <div className="boring-app" data-testid="boring-app" data-squad-state={squadState} data-shell={shellV2 ? "v2" : undefined} data-rail-wide={shellV2 ? "1091" : undefined} data-cockpit={cockpit || undefined}>
       {removingPin && <RemoveTeamDialog pin={removingPin.pin} displayName={removingPin.name} noun="lane" returnTo={removingPin.returnTo} onClose={() => setRemovingPin(null)} />}
@@ -1751,7 +1870,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         exposure={cockpit || mockSingleBar ? exposure : undefined}
         notices={mockSingleBar ? <>{bannerItems.filter(banner => banner !== exposure)}{asleepBar}</> : undefined}
         laneLabel={shellLaneName}
-        projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && ownerCanFlip && controllerTeam
+        projectLabel={shellProjectLabel} owner={owner} controllerFlip={cockpit && !overviewOpen && ownerCanFlip && controllerTeam
           ? <DeskControllerFlip key={controllerTeam.id} team={controllerTeam} />
           : laneFlip} feed={schedulerFeed} workspace={workspace}
         selected={selectedCard} work={selectedWork}
@@ -1761,8 +1880,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         cockpit={cockpit ? {
           mainRef, banners: <>{!mockSingleBar && bannerItems.filter(banner => banner !== exposure)}{!mockSingleBar && asleepBar}</>,
           exposure,
+          overview: overviewOpen ? projectView : undefined,
           lanes: selView?.team.lanes?.map(lane => ({ id: lane.id, name: lane.name || lane.id })) ?? [],
-          onOverview: () => setProjectOverview(true),
+          onOverview: requestProjectOverview,
           navigation: <div onClick={event => {
               if ((event.target as HTMLElement).closest("button") && !event.defaultPrevented) {
                 const details = event.currentTarget.closest("details");
@@ -1777,13 +1897,14 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
               <button type="button" onClick={() => openOverlay("search")}>Search chats</button>
               {ownerCanLeave && <button type="button" onClick={event => openShellDialog("leave", event.currentTarget.closest("details")?.querySelector("summary") ?? event.currentTarget)}>Before you leave</button>}
               {owner && <button type="button" onClick={event => openShellDialog("return", event.currentTarget.closest("details")?.querySelector("summary") ?? event.currentTarget)}>While you were away</button>}
-              <button type="button" onClick={() => setProjectOverview(true)}>Project overview</button>
+              <button type="button" onClick={requestProjectOverview}>Project overview</button>
               {allViews.filter(({ team }) => team.id !== shellProject.id).map(({ team }) =>
                 <button key={team.id} type="button" onClick={() => { setOverviewTab("overview", team.id); openProject(team.id); }}>{team.name || team.id}</button>)}
             </div>,
         } : undefined}
-        overview={mode === "project" && projectOverview}
-        onCockpit={mode === "project" && !!shellProject && !cockpit ? () => {
+        overview={overviewOpen}
+        overviewRequest={overviewRequest}
+        onCockpit={overviewOpen ? () => {
           setOverviewTab("overview"); setProjectOverview(false);
         } : undefined}
         onClassic={() => {
@@ -1853,116 +1974,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
             {mockPage("Usage", "usage-mock-frame", <UsageDashboard project={shellProject?.id ?? ""} perfection={{ pin: perfectionPin(views), onOpen: (p) => { setMode("chat"); setSelectedLaneId(p.lane.id); return onOpenPin(p); } }} />)}
           </div>
         )}
-        {!opening && (mode === "project" || ((mode === "return" || mode === "home") && !owner)) && (
-          <div className="boring-dashboard-wrap" data-testid="boring-project-view">
-            {mockPage(view ? `Project: ${view.team.name}` : "Project", "project-mock-frame", <>
-            <StationSubbar ownActions>
-            <div className="boring-overview-bar">
-              <div className="boring-overview-tabs" data-testid="boring-overview-tabs">
-                <button type="button" className={`boring-switch-pill ${overviewTab === "overview" ? "on" : ""}`} data-testid="boring-tab-overview" onClick={() => setOverviewTab("overview")}>Overview</button>
-                <button type="button" className={`boring-switch-pill ${overviewTab === "inbox" ? "on" : ""}`} data-testid="boring-tab-inbox" onClick={() => setOverviewTab("inbox")}>{`Idea Inbox (${inboxCount})`}</button>
-                <button type="button" className={`boring-switch-pill ${overviewTab === "feed" ? "on" : ""}`} data-testid="boring-tab-feed" onClick={() => setOverviewTab("feed")}>{`Standup Feed (${feedCount})`}</button>
-              </div>
-              <div className="boring-overview-actions">
-                {ownerCanFlip && view && view.team.id !== UNASSIGNED.id &&
-                  <DeskControllerFlip key={view.team.id} team={view.team} />}
-                {view && view.team.id !== UNASSIGNED.id && (
-                  <BoringDirectionMenu key={view.team.id} squadId={view.team.id} direction={view.team.direction}
-                    ownerCanEdit={ownerCanEdit} onChange={next => saveTeamDirection(view.team.id, next)} team={view.team} />
-                )}
-                <button type="button" className="boring-lane-add boring-overview-add" data-testid="boring-overview-new-lane-btn" onClick={onAddBuddy}>+ New lane</button>
-              </div>
-            </div>
-            </StationSubbar>
-            {view && overviewTab === "overview" && (
-              <>
-                <section className="boring-project-desk" aria-labelledby="boring-project-desk-heading" data-testid="boring-project-trinity">
-                  <div className="boring-project-heading">
-                    <h2 id="boring-project-desk-heading">Desk</h2>
-                    <ContextChip key={view.team.id} teamId={view.team.id} />
-                  </div>
-                  <div className="boring-project-thinking" data-testid="boring-trinity-inert"><ThinkingSpacePill /></div>
-                  <div className="boring-project-trinity-grid">
-                    {(["overlord", "riffbot"] as const).map(role => {
-                      const card = core[role];
-                      const slot = role === "overlord" ? "_overlord" : "_riffbot";
-                      return (
-                        <div className="boring-project-station" key={role}>
-                          {deskTile(view, `boring-project-core-${role}`, role === "overlord" ? "desk:lead" : "desk:brainstorm",
-                            role, card.label, card.short, card.status, card.needsYou, card.err, card.age,
-                            () => pickCore(slot, card.agentId))}
-                          {card.agentId && card.status !== "none" && ownerCanEdit && view.team.id !== UNASSIGNED.id && (
-                            <button type="button" className="boring-project-apply" aria-haspopup="menu" aria-label={`${card.short} actions`}
-                              onClick={event => openContextMenu(event, [{
-                                label: "Apply to Promise",
-                                run: () => applyFromConversation(view.team.id, hubPin?.lane.id ?? view.team.id, card.short, card.agentId,
-                                  [{ id: hubPin?.lane.id ?? view.team.id, name: "Desk" }, ...conversations.map(lane => ({ id: lane.laneId, name: lane.name }))]),
-                              }])}>
-                              ⋯
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                    <div className="boring-project-station" onContextMenu={openBugsMenu}>
-                      {deskTile(view, "boring-project-core-bugs", "lane:_bugs", "bugs", "Bugs", "Bugs",
-                        core.bugs.leadRunning || core.bugs.pin?.running ? "running" : core.bugs.pin?.brainstorm?.agent.status ?? "none",
-                        core.bugs.needsYou, core.bugs.err, core.bugs.age, () => pickBugs(),
-                        core.bugs.pin && crunchMark(view, core.bugs.pin.lane.id, "_bugs", core.bugs.pin.lane, true))}
-                      {core.bugs.pin && core.bugs.pin.lead && (
-                        <button type="button" className="boring-lane-cell" data-testid="boring-project-lead-_bugs"
-                          onClick={() => pickRoleIn(view, core.bugs.pin!, "_bugs", "lead")}>Lead</button>
-                      )}
-                      {openBugsMenu && <button type="button" className="boring-row-menu-btn" aria-haspopup="menu"
-                        aria-label="Bugs project lane actions" data-testid="boring-lane-menu-_bugs" onClick={openBugsMenu}>⋯</button>}
-                    </div>
-                  </div>
-                  {core.bugs.pin && core.bugs.pin.workers.length > 0 && workerList(view, core.bugs.pin, "_bugs", core.bugs.pin.workers,
-                    "boring-project-workers-_bugs", "boring-project-workers-fold-_bugs", false, () => pickBugs(), "boring-project-worker")}
-                  {hubPin && core.deskWorkers.length > 0 && (
-                    <div role="group" aria-label="Desk workers">
-                      {model.deskWorkersNeedsYou > 0 && (
-                        <div className="boring-project-desk-attention" data-testid="boring-project-desk-attention">
-                          Needs you {badge(model.deskWorkersNeedsYou, model.deskWorkersErr)}
-                        </div>
-                      )}
-                      {workerList(view, hubPin, "_desk", core.deskWorkers,
-                        "boring-project-desk-workers", "boring-project-desk-workers-fold", false,
-                        () => pickCore("_overlord", core.overlord.agentId), "boring-project-worker")}
-                    </div>
-                  )}
-                </section>
-                <section className="boring-project-lane-strip" aria-labelledby="boring-project-lanes-heading" data-testid="boring-lane-strip">
-                  <h2 id="boring-project-lanes-heading">Lanes</h2>
-                  {conversations.length === 0 && <p>No lanes yet</p>}
-                  {laneRows.flatMap(row => {
-                    const lane = conversations.find(item => item.laneId === row.laneId);
-                    return lane ? [laneRowView(view, lane, row)] : [];
-                  })}
-                  {doneLaneRows && doneLaneRows.length > 0 && (
-                    <div className="boring-done-lanes" data-testid="boring-done-lanes">
-                      <button type="button" className="boring-idle-toggle boring-done-lanes-toggle" data-testid="boring-done-lanes-toggle"
-                        aria-expanded={doneFoldOpen} aria-controls="boring-done-lanes-list" onClick={() => setDoneFoldOpen(o => !o)}>
-                        <span className="boring-idle-chev" aria-hidden="true">{doneFoldOpen ? "▾" : "▸"}</span>Done ({doneLaneRows.length})
-                      </button>
-                      {doneFoldOpen && (
-                        <div id="boring-done-lanes-list" className="boring-done-lanes-list" data-testid="boring-done-lanes-list">
-                          {doneLaneRows.flatMap(row => {
-                            const lane = model.doneConversations?.find(item => item.laneId === row.laneId);
-                            return lane ? [laneRowView(view, lane, row)] : [];
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </section>
-              </>
-            )}
-            {overviewTab === "inbox" && view && <IdeaInbox team={view.team} view={view} onOpenLane={onOpenPin} />}
-            {overviewTab === "feed" && view && <TeamFeed team={view.team} />}
-            </>)}
-          </div>
-        )}
+        {!opening && (mode === "project" || ((mode === "return" || mode === "home") && !owner)) && projectView}
         {!opening && mode === "chat" && (
           <div className={`boring-chat-column${detailsOpen ? " boring-details-open" : ""}`} data-testid="boring-chat-column">
             {mockPage(`Chat: ${laneLabel ?? view?.team.name ?? "agent"}`, "chat-mock-frame", panes.split && !dormantSlot ? splitPanes : agent ? <AgentDrawer key={agent.id} agent={agent} onClose={() => setMode("project")} onSuccessor={(profileName, draft) => onSuccessor(agent.id, profileName, draft)} active pinDecisions /> : panelPin ? (

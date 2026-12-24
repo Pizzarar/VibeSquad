@@ -680,7 +680,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, onNeedsProject, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview }: {
+export function BoringShellV2({ project, onNeedsProject, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview, overviewRequest }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -727,6 +727,8 @@ export function BoringShellV2({ project, onNeedsProject, projectViews, projectFo
   onCockpit?: () => void;
   /** Navigate → Project overview is on screen: an open station hides (stays mounted) so the overview shows. */
   overview?: boolean;
+  /** Incremented on every explicit Project overview action so it re-shows overview even when overview is already true. */
+  overviewRequest?: number;
   cockpit?: {
     mainRef: Ref<HTMLElement>;
     banners: ReactNode;
@@ -734,6 +736,8 @@ export function BoringShellV2({ project, onNeedsProject, projectViews, projectFo
     navigation: ReactNode;
     exposure: ReactNode;
     onOverview?: () => void;
+    /** Navigate → Project overview content shown inside the cockpit grid so the rail and station stay mounted (idea-3567). */
+    overview?: ReactNode;
   };
 }) {
   const skinOn = useSkin();
@@ -996,6 +1000,7 @@ export function BoringShellV2({ project, onNeedsProject, projectViews, projectFo
       {cockpit.navigation}
       {controllerFlip}
       {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="menu" />}
+      {project && <CrunchToggle key={`crunch:${project.id}`} teamId={project.id} variant="boring" />}
       {revert}
       {classic}
       <PlainToggle />
@@ -1015,23 +1020,26 @@ export function BoringShellV2({ project, onNeedsProject, projectViews, projectFo
     && !!activeRoute.featureKey
     && !(stationSelectionState[0] && stationSelectionState[0].routeId === activeRouteId);
   if (cockpit && project) return <><ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} mockBar={mockBar} renderCockpit={(tabs, station, stationId) => <>
+    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} mockBar={mockBar} renderCockpit={(tabs, station, stationId, stationHidden) => <>
     {attention.observers}
     {skinOn ? tabs : frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
       <ShellV2CockpitGrid projectId={project.id} owner={owner} right={right}
         station={featureRouteActive && activeRoute?.featureKey
-          ? <MockWindowFrame
-              title={`Feature${project.name ? `: ${project.name}` : ""}`}
-              testId="feature-detail-frame"
-              className="fd-mock-frame"
-            >
-              <FeatureDetailView project={project.id} projectName={project.name} featureKey={activeRoute.featureKey}
-                onBack={() => openAgent("station:timeline")} onOpenTry={() => openAgent("station:try")} onOpenAgent={id => openAgent(id)} />
-            </MockWindowFrame>
+          ? <div className="shell-v2-feature-host" hidden={stationHidden || undefined}>
+              <MockWindowFrame
+                title={`Feature${project.name ? `: ${project.name}` : ""}`}
+                testId="feature-detail-frame"
+                className="fd-mock-frame"
+              >
+                <FeatureDetailView project={project.id} projectName={project.name} featureKey={activeRoute.featureKey}
+                  onBack={() => openAgent("station:timeline")} onOpenTry={() => openAgent("station:try")} onOpenAgent={id => openAgent(id)} />
+              </MockWindowFrame>
+            </div>
           : station}
         stationId={featureRouteActive ? "feature" : stationId}
+        stationHidden={stationHidden} overview={cockpit.overview}
         rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}
         status={feed.status} error={feed.error} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
         onRefresh={() => { pending.refresh(); feed.refresh(); }}
@@ -1045,7 +1053,7 @@ export function BoringShellV2({ project, onNeedsProject, projectViews, projectFo
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant={skinOn ? "cockpit" : undefined} /></div>}
     {skinOn
       ? <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} mockBar={mockBar} onNeedsProject={onNeedsProject} />
+          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} mockBar={mockBar} onNeedsProject={onNeedsProject} />
       : frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} />)}{right}{skinOn && <ShellV2PageChatSplitter />}{!skinOn && navigate}</>{oneChat}</>;
+          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} />)}{right}{skinOn && <ShellV2PageChatSplitter />}{!skinOn && navigate}</>{oneChat}</>;
 }

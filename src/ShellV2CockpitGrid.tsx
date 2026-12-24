@@ -74,15 +74,18 @@ function BuildOverview({ model, projectId, onOpenLane }: {
   </div>;
 }
 
-export function ShellV2CockpitGrid({ rail, right, station, more, ...center }: CockpitCenterProps & {
+export function ShellV2CockpitGrid({ rail, right, station, stationHidden, overview, more, ...center }: CockpitCenterProps & {
   stationId?: string;
+  stationHidden?: boolean;
+  overview?: ReactNode;
   more?: ReactNode;
   rail: ReactNode;
   right: ReactNode;
   station: ReactNode;
 }) {
   const model = useBuildPageModel(center);
-  const build = !station;
+  const overviewVisible = !!overview && (!station || !!stationHidden);
+  const build = !station && !overviewVisible;
   const gridRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const toggle = gridRef.current?.querySelector(".shell-v2-right-toggle");
@@ -101,11 +104,13 @@ export function ShellV2CockpitGrid({ rail, right, station, more, ...center }: Co
   return <CockpitNeedsContext.Provider value={needs}>
   <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined}>
     <div className="shell-v2-rail-slot">{rail}</div>
-    {station ? null : <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
-      onOpenLane={laneId => center.onOpenLane(center.projectId, laneId)} onOpenDecide={onOpenDecide} />}
+    {build ? <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
+      onOpenLane={laneId => center.onOpenLane(center.projectId, laneId)} onOpenDecide={onOpenDecide} /> : null}
     <div className="shell-v2-cockpit-center">
-      {station || <BuildOverview key={center.projectId} model={model} projectId={center.projectId}
+      {station}
+      {build && <BuildOverview key={center.projectId} model={model} projectId={center.projectId}
         onOpenLane={center.onOpenLane} />}
+      {overview && <div className="shell-v2-cockpit-overview" hidden={!overviewVisible || undefined}>{overview}</div>}
     </div>
     {chatSplitter}
     {right}
