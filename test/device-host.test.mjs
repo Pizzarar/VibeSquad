@@ -613,7 +613,7 @@ test("R8: removal fails + empty first snapshot + forward lands later -> kill-ser
   assert.equal(r.h.poisoned, true, "kill-server failed -> poisoned");
 });
 
-const LIS_SSH = `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write((_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})&&Number((_sc.match(/LocalPort (\\d+)/)||[])[1])!==5137)?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } `;
+const LIS_SSH = `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")&&/^55\\d\\d$/.test((_sc.match(/LocalPort (\\d+)/)||[])[1]||"")){ if(_fs.existsSync(${JSON.stringify(join(tmp, "emuflag"))})) process.stdout.write("127.0.0.1\\n"); process.exit(0); } if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write((_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})&&Number((_sc.match(/LocalPort (\\d+)/)||[])[1])!==5137)?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } `;
 
 test("B: VS owns its adb server: -P/ANDROID_ADB_SERVER_PORT on every call, start-server first and once, never -a", async () => {
   const { root, ports } = fakeSdk("serverport", { devices: "R1\tdevice\n" });
@@ -766,6 +766,7 @@ function detachedSsh(name, { wild = false, neverStart = false } = {}) {
 const srv=d+"/server", fw=d+"/fwd.log", log=d+"/calls.log";
 if(sc.includes("Get-NetTCPConnection")){ const port=(sc.match(/LocalPort (\\d+)/)||[])[1]; fs.appendFileSync(log, JSON.stringify({listen:port})+"\\n");
   if(port==="5137"){ if(fs.existsSync(srv)) process.stdout.write(${JSON.stringify(wild)}?"0.0.0.0\\n":"127.0.0.1\\n"); }
+  else if(/^55\\d\\d$/.test(port)){ if(fs.existsSync(d+"/emuup")) process.stdout.write("127.0.0.1\\n"); }
   else if(fs.existsSync(fw) && fs.readFileSync(fw,"utf8").split("\\n").includes(port)) process.stdout.write(fs.existsSync(d+"/fwdwild")?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); }
 if(sc.includes("Win32_Process -Filter")){ fs.appendFileSync(log, JSON.stringify({procs:1})+"\\n"); if(fs.existsSync(d+"/launching")||fs.existsSync(srv)) process.stdout.write("999\\n"); process.exit(0); }
 const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString());
@@ -773,13 +774,14 @@ if(sc.includes("Invoke-CimMethod")){ fs.appendFileSync(log, JSON.stringify({cim:
 if(!${JSON.stringify(neverStart)}){ if(fs.existsSync(d+"/srvdelay")){ fs.writeFileSync(d+"/launching","1"); require("child_process").spawn(process.execPath,["-e","setTimeout(()=>{const f=require('fs');f.writeFileSync("+JSON.stringify(srv)+",'1');f.rmSync("+JSON.stringify(d+"/launching")+",{force:true})},"+fs.readFileSync(d+"/srvdelay","utf8")+")"],{detached:true,stdio:"ignore"}).unref(); } else fs.writeFileSync(srv,"1"); } process.exit(0); }
 fs.appendFileSync(log, JSON.stringify({adb:j.args})+"\\n");
 const a=j.args[0]==="-P"?j.args.slice(2):j.args;
-if(j.exe.endsWith("emulator.exe")){ fs.writeFileSync(d+"/emuup","1"); setInterval(()=>{},1000); return; }
+if(j.exe.endsWith("emulator.exe")){ fs.writeFileSync(d+"/emuup","1"); if(fs.existsSync(d+"/sshexit")){ setTimeout(()=>process.exit(0),700); return; } setInterval(()=>{},1000); return; }
+if(a[0]==="-s"&&a[2]==="shell"&&a[3]==="getprop"&&fs.existsSync(d+"/prophang")){ setInterval(()=>{},1000); return; }
 if(a[0]==="-s"&&a[2]==="shell"&&a[3]==="getprop"){ process.stdout.write(fs.existsSync(d+"/bootstuck")?"0\\n":"1\\n"); process.exit(0); }
 if(a[0]==="-s"&&a[2]==="emu"){ fs.appendFileSync(log, JSON.stringify({emu:a})+"\\n"); if(fs.existsSync(d+"/emufail")){ process.stderr.write("emu kill failed\\n"); process.exit(1); } if(!fs.existsSync(d+"/emustuck")) fs.rmSync(d+"/emuup",{force:true}); process.stdout.write("OK\\n"); process.exit(0); }
 if(a[0]==="kill-server"){ if(fs.existsSync(d+"/killfail")) process.exit(1); fs.rmSync(srv,{force:true}); fs.rmSync(fw,{force:true}); process.exit(0); }
 if(a[0]==="start-server"){ process.exit(0); } // plain start over ssh: dies with the session, no listener
 if(!fs.existsSync(srv) && a[0]!=="version") { process.stderr.write("server not running\\n"); process.exit(1); }
-if(a[0]==="devices") process.stdout.write("List of devices attached\\nR1\\tdevice\\n"+(fs.existsSync(d+"/emuup")?"emulator-5554\\tdevice\\n":""));
+if(a[0]==="devices") process.stdout.write("List of devices attached\\nR1\\tdevice\\n"+(fs.existsSync(d+"/emuup")&&!fs.existsSync(d+"/devhide")?"emulator-5554\\tdevice\\n":""));
 if(a[0]==="-s"&&a[2]==="forward"&&a[3]==="--no-rebind"){ fs.appendFileSync(fw, a[4].replace("tcp:","")+"\\n"); }
 if(a[0]==="-s"&&a[2]==="forward"&&a[3]==="--remove"){ if(fs.existsSync(d+"/rmfail")){process.stderr.write("cannot remove\\n");process.exit(1);} fs.writeFileSync(fw,""); }
 process.exit(0);`);
@@ -1090,4 +1092,87 @@ test("P1b/final-M5: isVsLayout uses the installer's canonical comparison (a .vib
   const h4 = mk("m5d");
   assert.equal(mod.isVsLayout(join(h4, ".vibesquad", "android-sdk"), h4), true);
   assert.equal(mod.isVsLayout("/opt/android-sdk", h4), false);
+});
+
+// ---- P1b round 6 (Sol r5): M1 per-port unresolved, M2 console-port exit evidence, M3 owned id + no release without exit proof ----
+test("P1b/r6-M1: an unresolved launch is bound to the port that launched: a host verifying a DIFFERENT port on the same alias cannot clear it", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("r6-m1");
+  f.flag("cimdrop");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  try {
+    const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH } }); // default port 5137
+    await assert.rejects(h.listDevices(), { code: "TRANSPORT_LOST" });
+    assert.equal(h.poisoned, true);
+    rmSync(join(f.dir, "cimdrop"));
+    const other = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH, VS_ADB_SERVER_PORT: "5138" } });
+    assert.equal(other.poisoned, false, "a different port on the same alias is not affected by the 5137 launch");
+    await other.verifyRecovery(); // verifies/stops ITS OWN port only
+    assert.equal(h.poisoned, true, "the 5137 launch stays unresolved: another port's verification must not clear it");
+    assert.ok(!f.calls().some((x) => x.adb && x.adb.join(" ") === "-P 5138 kill-server" && false));
+    assert.deepEqual(await h.verifyRecovery(), { recovered: true });
+    assert.equal(h.poisoned, false);
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
+});
+
+test("P1b/r6-M2: two empty `adb devices` do not release a running emulator: the console port must be gone on the device host", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("r6-m2");
+  const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+  const { id } = await h.bootEmulator("vs_x", { timeoutMs: 20000, pollMs: 100 });
+  f.flag("emustuck"); f.flag("devhide"); // emulator keeps running, but adb (restarted, default scan) no longer lists it
+  await assert.rejects(h.stopEmulator(id), (e) => e.code === "EMU_STOP_FAILED");
+  assert.equal(existsSync(join(f.dir, "emuup")), true);
+  rmSync(join(f.dir, "emustuck"));
+  await h.stopEmulator(id); // emu kill now really exits; console port gone + devices empty -> released
+  assert.equal(existsSync(join(f.dir, "emuup")), false);
+  await assert.rejects(h.stopEmulator(id), { code: "NOT_OURS" });
+});
+
+test("P1b/r6-M3: BOOT_TIMEOUT carries ownedEmulatorId; a dead ssh client does not release the console port while the remote emulator still listens", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("r6-m3a");
+  f.flag("bootstuck"); f.flag("emustuck");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  try {
+    const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+    const err = await h.bootEmulator("vs_x", { timeoutMs: 3000, pollMs: 100 }).then(() => null, (e) => e);
+    assert.equal(err?.code, "BOOT_TIMEOUT");
+    assert.match(err.ownedEmulatorId ?? "", /^dev_/, "the BOOT_TIMEOUT error itself carries the id (not just the inner ETIMEDOUT)");
+    rmSync(join(f.dir, "emustuck")); await h.stopEmulator(err.ownedEmulatorId); // cleanup: releases the kept ssh client
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
+  // ssh client exits by itself, remote emulator keeps running: ownership + poison, port not released
+  resetDeviceHostRegistry();
+  const g = detachedSsh("r6-m3b");
+  g.flag("bootstuck"); g.flag("sshexit");
+  console.error = (...x) => errs.push(x.join(" "));
+  try {
+    const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: g.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+    const err = await h.bootEmulator("vs_x", { timeoutMs: 6000, pollMs: 100 }).then(() => null, (e) => e);
+    assert.ok(err, "boot failed");
+    assert.equal(existsSync(join(g.dir, "emuup")), true, "remote emulator still running");
+    assert.match(err.ownedEmulatorId ?? "", /^dev_/, "ownership kept although the ssh client already exited");
+    assert.equal(h.poisoned, true);
+    await assert.rejects(h.stopEmulator(err.ownedEmulatorId), { code: "EMU_STOP_FAILED" }); // dead client does not let the record go while the console port listens
+    rmSync(join(g.dir, "emuup"));
+    await h.stopEmulator(err.ownedEmulatorId);
+    assert.deepEqual(await h.verifyRecovery(), { recovered: true });
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
+});
+
+test("P1b/r6-M3c: a getprop call that times out (inner ETIMEDOUT) is remapped to BOOT_TIMEOUT WITH the owned emulator id", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("r6-m3c");
+  f.flag("emustuck"); f.flag("bootstuck");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  try {
+    const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+    const p = h.bootEmulator("vs_x", { timeoutMs: 6000, pollMs: 100 });
+    setTimeout(() => f.flag("prophang"), 800); // emulator registers first, then the readiness poll hangs until the deadline
+    const err = await p.then(() => null, (e) => e);
+    assert.equal(err?.code, "BOOT_TIMEOUT");
+    assert.match(err.ownedEmulatorId ?? "", /^dev_/, "id survives the ETIMEDOUT -> BOOT_TIMEOUT remap");
+    rmSync(join(f.dir, "emustuck")); rmSync(join(f.dir, "prophang"));
+    await h.stopEmulator(err.ownedEmulatorId);
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
 });

@@ -236,11 +236,11 @@ const FORWARD_PORT_MIN = 20000, FORWARD_PORT_MAX = 60000;
 const DEVICE_SPEC_RE = /^localabstract:[A-Za-z0-9_.-]+$/;
 
 // Per-machine state shared by every host object for the same target ("local" / "ssh:<alias>"): the boot queue and the
-// console ports we handed out, plus `unresolved` (a detached adb launch whose outcome was lost: stays set until verifyRecovery succeeds). A second object for the same machine therefore cannot race the first.
+// console ports we handed out, plus `unresolved` (the adb server PORTS whose detached launch outcome was lost: a port stays in the set until a host verifying THAT port succeeds in verifyRecovery). A second object for the same machine therefore cannot race the first.
 const targetStates = new Map();
 function stateFor(key) {
   let st = targetStates.get(key);
-  if (!st) { st = { chain: Promise.resolve(), ports: new Set(), unresolved: false }; targetStates.set(key, st); }
+  if (!st) { st = { chain: Promise.resolve(), ports: new Set(), unresolved: new Set() }; targetStates.set(key, st); }
   return st;
 }
 const hostRegistry = new Map();
@@ -259,7 +259,7 @@ class BaseHost {
   #unconfirmedEmus = new Set(); // ids whose remote stop could not be confirmed after a failed boot: ownership is kept
   #serverPort; #running = false; #stopping = 0; #startP = null; #chain = Promise.resolve(); #ops = 0; #poisoned = false;
   /** Poisoned, or a lost detached launch is still unresolved for this target: both need verifyRecovery() before the host is trusted (or replaced) again. */
-  get poisoned() { return this.#poisoned || this.#state.unresolved; }
+  get poisoned() { return this.#poisoned || this.#state.unresolved.has(this.#serverPort); }
   #guard() { if (this.poisoned) throw new DeviceHostError("HOST_POISONED", `device host ${this.targetKey} was poisoned after a failed loopback rollback; recreate it`); }
 
   #idFor(serial) {
@@ -338,7 +338,7 @@ class BaseHost {
     } catch (e) {
       // A failed or aborted startup may still have launched (or may yet launch) a server that outlives us: stop it and
       // prove the port stably empty BEFORE this op finishes, else poison. Port 5137 is VS-reserved, so a wildcard server found there is stopped too.
-      if (launchUnknown) this.#state.unresolved = true; // persisted on the host (per target): survives this op, shutdown() and createDeviceHost()
+      if (launchUnknown) this.#state.unresolved.add(this.#serverPort); // persisted on the host (per target): survives this op, shutdown() and createDeviceHost()
       const confirmed = await this.#stopAndConfirm(adb, "failed adb server startup");
       if (launchUnknown && confirmed) {
         // We never learned whether the detached launch happened (ssh dropped / timed out mid-request); an empty port now proves
@@ -391,7 +391,7 @@ class BaseHost {
     if (await this.#stopAndConfirm(adb, "shutdown")) {
       this.#running = false; this.#forwards.clear();
       // An empty port right after a lost launch proves nothing (the launch may still land): same snapshots, same non-answer.
-      if (this.#state.unresolved) throw new DeviceHostError("SHUTDOWN_UNCONFIRMED", `a detached adb launch on ${this.targetKey} has an unknown outcome; the port is empty now but that does not prove it stays stopped. Verify/kill on the device host, then call verifyRecovery()`);
+      if (this.#state.unresolved.has(this.#serverPort)) throw new DeviceHostError("SHUTDOWN_UNCONFIRMED", `a detached adb launch on ${this.targetKey} has an unknown outcome; the port is empty now but that does not prove it stays stopped. Verify/kill on the device host, then call verifyRecovery()`);
       return { stopped: true };
     }
     throw new DeviceHostError("SHUTDOWN_UNCONFIRMED", `could not confirm the adb server on port ${this.#serverPort} stopped`);
@@ -413,19 +413,27 @@ class BaseHost {
         if (!(await this.#stopAndConfirm(adb, "recovery verify"))) throw new DeviceHostError("RECOVERY_UNCONFIRMED", `could not confirm the adb server on port ${this.#serverPort} stopped; host stays poisoned`);
         for (const id of this.#unconfirmedEmus) { const c = this.#children.get(id); if (c && alive(c)) killTree(c.pid, { sync: true }); this.#children.delete(id); const sr = this.#byId.get(id); if (sr) this.#state.ports.delete(Number(sr.slice("emulator-".length))); }
         this.#unconfirmedEmus.clear();
-        this.#poisoned = false; this.#state.unresolved = false; this.#running = false; this.#forwards.clear();
+        this.#poisoned = false; this.#state.unresolved.delete(this.#serverPort); this.#running = false; this.#forwards.clear();
         return { recovered: true };
       } finally { this.#stopping--; }
     });
   }
-  /** True once `serial` has stayed out of `adb devices` for two consecutive reads within the exit budget (raw read on OUR port; never throws). */
+  /**
+   * True once `serial` has stayed out of `adb devices` AND its console port has had no listener on the device host, for two
+   * consecutive reads within the exit budget (raw reads on OUR port; never throws). An empty `adb devices` alone proves nothing: a
+   * restarted adb server's default scan stops at port 5585 while we allocate console ports up to 5680, so a running emulator can be invisible.
+   */
   async #emuGone(adb, serial) {
+    const cport = Number(/^emulator-(\d+)$/.exec(serial)?.[1]);
+    if (!cport) return false;
     const until = Date.now() + this.#emuExitBudget;
     let absent = 0;
     for (;;) {
       try {
         const r = await this.#t.run(adb, ["-P", String(this.#serverPort), "devices"], { timeoutMs: 10_000 });
-        if (r.code === 0 && !r.stdout.split(/\r?\n/).some((l) => l.trim().split(/\s+/)[0] === serial)) { if (++absent >= 2) return true; }
+        const gone = r.code === 0 && !r.stdout.split(/\r?\n/).some((l) => l.trim().split(/\s+/)[0] === serial)
+          && (await this.#t.listeners(cport, { timeoutMs: 10_000 })).length === 0; // exit evidence from the device host itself
+        if (gone) { if (++absent >= 2) return true; }
         else absent = 0;
       } catch { absent = 0; }
       if (Date.now() >= until) return false;
@@ -628,8 +636,11 @@ class BaseHost {
         // Local: killing our own child process is the stop. Over ssh the local child is only the ssh client, so ask the remote
         // emulator on our port to exit, but only if we saw OUR emulator register there while OUR child was alive, and CONFIRM it
         // left `adb devices`. An unconfirmed stop keeps the ssh client, the ownership record and the console port reserved, and poisons the host.
-        if (this.#t.remote && registered && stillOurs) {
-          const stop = await this.#remoteStop(serialFor(), 5000);
+        if (this.#t.remote && registered) {
+          // Our ssh client already exited: that proves nothing about the remote emulator. Never ask a port that may now be someone else's
+          // to exit, but never release it either until the device host shows the console port gone.
+          const stop = stillOurs ? await this.#remoteStop(serialFor(), 5000)
+            : (await this.#emuGone((await this.#t.sdkPaths({ timeoutMs: 15_000 }).catch(() => ({}))).adb, serialFor())) ? { ok: true } : { ok: false, cause: "the ssh client exited and the emulator's console port is still present (or cannot be checked) on the device host" };
           if (!stop.ok) {
             keepOwnership = true;
             this.#poisoned = true; this.#unconfirmedEmus.add(id);
@@ -643,7 +654,7 @@ class BaseHost {
         if (id) this.#children.delete(id);
         if (port !== null) this.#state.ports.delete(port);
       }
-      if (e instanceof DeviceHostError && e.code === "ETIMEDOUT") throw timeout(); // any inner timeout is a boot timeout
+      if (e instanceof DeviceHostError && e.code === "ETIMEDOUT") { const t = timeout(); if (e.ownedEmulatorId) t.ownedEmulatorId = e.ownedEmulatorId; throw t; } // any inner timeout is a boot timeout (keeps the owned id)
       throw e;
     }
   }
@@ -656,6 +667,12 @@ class BaseHost {
     const port = Number(serial.slice("emulator-".length));
     if (!alive(child)) {
       // Our child is gone: the port may now belong to someone else's emulator. Drop the record and send nothing.
+      // Remote + a failed boot left it unconfirmed: dropping the record releases the port, so only once the device host shows it gone.
+      if (this.#t.remote && this.#unconfirmedEmus.has(id)) {
+        const adb = (await this.#t.sdkPaths({ timeoutMs: 15_000 })).adb;
+        if (!(await this.#emuGone(adb, serial))) throw new DeviceHostError("EMU_STOP_FAILED", "the emulator's console port is still present on the device host; ownership kept, stop it there and retry");
+        this.#unconfirmedEmus.delete(id);
+      }
       this.#children.delete(id); this.#state.ports.delete(port);
       return;
     }

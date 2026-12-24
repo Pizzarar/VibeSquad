@@ -446,6 +446,18 @@ test("P1b/final-M4: a symlinked FILE inside <sdkRoot>/licenses is refused before
   assert.ok(calls.some((c) => c.includes("--licenses")), "a regular license file does not block sdkmanager");
 });
 
+test("P1b/r6-L2: <sdkRoot>/licenses itself being an IN-TREE symlink is refused before sdkmanager --licenses runs", async () => {
+  const home = join(tmp, "l2dir"); const t = toolPaths(createSetupContext({ host: "local", env: {}, home }));
+  mkdirSync(t.sdkRoot, { recursive: true });
+  const real = join(home, ".vibesquad", "real-licenses"); mkdirSync(real, { recursive: true });
+  symlinkSync(real, join(t.sdkRoot, "licenses"));
+  const calls = [];
+  const files = new Set([join(t.jdkHome, "bin", "java"), t.sdkmanager]);
+  const ctx = createSetupContext({ host: "local", env: {}, home, platform: "linux", arch: "x64", exists: async (p) => files.has(p), runner: async (f, a) => { calls.push([f, ...a]); return ok(); } });
+  await assert.rejects(installLocalSdk(ctx), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+  assert.ok(!calls.some((c) => c.includes("--licenses")), "sdkmanager --licenses never ran");
+});
+
 test("P1b/final-M5: probe passes the shared AVD env when ~/.vibesquad is a link to a strict child of the profile and the SDK path is the real one", async () => {
   const home = join(tmp, "m5probe"); mkdirSync(join(home, "data", "vs", "android-sdk"), { recursive: true });
   symlinkSync(join(home, "data", "vs"), join(home, ".vibesquad"));

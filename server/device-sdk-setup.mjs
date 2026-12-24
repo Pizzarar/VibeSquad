@@ -233,6 +233,8 @@ export function assertWithinVsHome(ctx, dest, what = "destination") {
 /** `sdkmanager --licenses` writes into <sdkRoot>/licenses: the dir AND every existing entry in it must be a real file/dir under ~/.vibesquad (no symlinks, nothing resolving outside), else it would write through the link. */
 export function assertLicensesSafe(ctx, dir) {
   assertWithinVsHome(ctx, dir, "SDK licenses dir");
+  try { if (lstatSync(dir).isSymbolicLink()) throw new SetupError("PATH_OUTSIDE_VSHOME", `${dir} is a symlink; refusing to run sdkmanager --licenses (it would write through it)`); }
+  catch (e) { if (e instanceof SetupError) throw e; if (e?.code !== "ENOENT") throw new SetupError("PATH_UNRESOLVABLE", `cannot stat ${dir}: ${e?.code ?? e?.message}`); }
   let names = [];
   try { names = readdirSync(dir); } catch (e) { if (e?.code === "ENOENT") return; throw new SetupError("PATH_UNRESOLVABLE", `cannot read ${dir}: ${e?.code ?? e?.message}`); }
   for (const n of names) {
