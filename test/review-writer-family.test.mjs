@@ -2547,6 +2547,12 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
   try {
     await h.attachPaseo(agents);
     const scope = { team: "vibesquad", lane: "vibesquad" };
+    // Register live lane "other" so canonicalOverrideLane resolves it and this assert exercises the writer-family refusal.
+    writeFileSync(
+      join(env.vsHome, "teams.json"),
+      JSON.stringify({ teams: [{ id: scope.team, name: "VibeSquad", lanes: [{ id: scope.lane, paths: ["VibeSquad"] }, { id: "other", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }),
+      "utf8",
+    );
     const caller = { ...scope, kind: "agent", role: "lead", id: "rn-des18" };
     const { entry: authEntry } = appendVsLogEntry(
       { teamId: scope.team, laneId: scope.lane, agent: "owner", type: "decision",
