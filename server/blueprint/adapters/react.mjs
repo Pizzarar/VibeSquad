@@ -2,6 +2,10 @@ import { posix } from "node:path";
 import { adapterGraph } from "../schema.mjs";
 
 const screenName = /(?:View|Page|Screen)$/;
+// Whole pages that are not called one. Only a file's main component counts.
+const entryFile = /^(?:src\/)?(?:main|index)\.[cm]?[jt]sx?$/;
+const pageName = /(?:Dashboard|Desk|Settings)$/;
+const crashCatcher = /ErrorBoundary$/; // Wraps the app; nobody opens it.
 const capitalized = /^[A-Z][\w$]*$/;
 const systemName = /(?:^|[\W_])(?:api|stores?|hooks?|services?|context)(?:[\W_]|$)|(?:Store|Context|Service|Api)$|^use[A-Z]/;
 const noOp = /^(?:\(\)|[\w$]+|\([^)]*\))\s*=>\s*(?:\{\s*(?:return\s*(?:undefined|void\s+0)?\s*;?\s*)?\}|undefined|void\s+0)$/;
@@ -92,6 +96,9 @@ function componentValue(tokens) {
 function importBindings(tokens, index) {
   const bindings = [];
   let i = index + 1;
+  // `import "./setup"` binds nothing, but it does load the file.
+  const bare = literal(rawAt(tokens, i));
+  if (bare) return { specifier: bare, bindings, line: tokens[index].line };
   if (rawAt(tokens, i) === "type") return null;
   if (/^[\w$]+$/.test(rawAt(tokens, i) ?? "")) bindings.push([tokens[i++].raw, "default"]);
   if (rawAt(tokens, i) === ",") i++;
@@ -394,6 +401,88 @@ function references(modules) {
   return refs;
 }
 
+const titleKeys = new Set(["label", "title", "name"]);
+const bodyKeys = new Set(["Body", "body", "Component", "component", "element", "render", "view", "screen", "content"]);
+
+/** `{ label: "Usage", Body: UsageDashboard }`: an entry in a menu or tab table names the screen it opens. */
+function namedScreens(module) {
+  const { tokens } = module;
+  const found = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].raw !== "{" || tokens[i].close == null) continue;
+    let title;
+    let body;
+    let key = true;
+    for (let at = i + 1; at < tokens[i].close; at = (tokens[at].close ?? at) + 1) {
+      const { raw } = tokens[at];
+      if (raw === ",") { key = true; continue; }
+      if (!key) continue;
+      key = false;
+      const name = literal(raw) ?? raw;
+      const next = rawAt(tokens, at + 1);
+      if (titleKeys.has(name) && next === ":" && [",", "}"].includes(rawAt(tokens, at + 3))) title = literal(rawAt(tokens, at + 2));
+      if (!bodyKeys.has(name) || ![":", "("].includes(next)) continue;
+      let end = at + 1;
+      while (end < tokens[i].close && tokens[end].raw !== ",") end = (tokens[end].close ?? end) + 1;
+      body = { start: at + 2, end };
+    }
+    if (title?.trim() && body) found.push({ title: title.trim(), line: tokens[i].line, names: [...new Set(tokens.slice(body.start, body.end)
+      .filter(({ raw }, n) => capitalized.test(raw) && ![".", "?."].includes(rawAt(tokens, body.start + n - 1))).map(({ raw }) => raw))] });
+  }
+  return found;
+}
+
+/**
+ * A tab table is often filled by code that only gets imported, so nothing mentions its screens by name.
+ * Follow the imports up from the table to the first screen that loads it.
+ */
+function linkTables(graph, modules, refs, entries) {
+  const importers = new Map();
+  for (const module of modules.values()) for (const { specifier } of module.imports) {
+    const target = resolveImport(modules, module.file, specifier);
+    if (!target) continue;
+    if (!importers.has(target)) importers.set(target, new Set());
+    importers.get(target).add(module);
+  }
+  const mentionedBy = new Map();
+  for (const [from, list] of refs) for (const [decl] of list) {
+    if (!mentionedBy.has(decl)) mentionedBy.set(decl, new Set());
+    mentionedBy.get(decl).add(from);
+  }
+  const home = new Map([...modules.values()].flatMap((module) => module.declarations.map((decl) => [decl, module])));
+  function screensLoading(module) {
+    const found = new Set();
+    const seen = new Set();
+    const queue = module.declarations.filter(({ topLevel }) => topLevel);
+    for (let step = queue.shift(); step; step = queue.shift()) {
+      if (seen.has(step)) continue;
+      seen.add(step);
+      const screen = home.get(step)?.screens.get(step.name);
+      if (screen) found.add(screen);
+      else queue.push(...mentionedBy.get(step) ?? []);
+    }
+    return found;
+  }
+  const loading = new Map();
+  for (const { module, screen, line } of entries) {
+    if (!loading.has(module)) {
+      let found = new Set();
+      const seen = new Set([module]);
+      for (let level = [module]; level.length && !found.size;) {
+        level = [...new Set(level.flatMap((item) => [...importers.get(item) ?? []]))].filter((item) => !seen.has(item));
+        // The entry file may open one table on a page of its own; the app itself is the better answer.
+        if (level.some((item) => !entryFile.test(item.file))) level = level.filter((item) => !entryFile.test(item.file));
+        for (const item of level) {
+          seen.add(item);
+          for (const owner of screensLoading(item)) found.add(owner);
+        }
+      }
+      loading.set(module, found);
+    }
+    for (const owner of loading.get(module)) if (!graph.linked(owner, screen)) graph.edge(owner, screen, "nav", module.file, line, "Tab");
+  }
+}
+
 /**
  * A screen with no link in may still open through something not followed here: a lazy import, a re-export,
  * a name in a string, or a file whose brackets could not be matched. Those are "couldn't tell", not dead ends.
@@ -429,6 +518,7 @@ export function scanReact(files, truncated) {
   const modules = new Map([...files].map(([file, source]) => [file, sourceModule(file, source)]));
   const routeRecords = [];
   const routeTargets = new Map();
+  const tableEntries = [];
 
   for (const module of modules.values()) {
     const name = stem(module.file);
@@ -442,8 +532,9 @@ export function scanReact(files, truncated) {
     // View as part of the exported component instead of giving it its own screen.
     const hasPrivateView = topLevel.some((decl) => !decl.exported && screenName.test(decl.name));
     for (const decl of topLevel) {
+      if (crashCatcher.test(decl.name)) continue;
       if ((screenName.test(decl.name) && (decl.exported || !primary || decl === primary)) ||
-          (decl === primary && hasPrivateView) ||
+          (decl === primary && (hasPrivateView || pageName.test(decl.name))) ||
           (pageFile && (decl === primary || decl.name === name)) ||
           (app && decl.name === "App")) addScreen(graph, module, decl.name, decl.line);
     }
@@ -459,7 +550,7 @@ export function scanReact(files, truncated) {
     if (!name) return;
     const binding = module.bindings.get(name);
     const target = binding ? binding.target : module;
-    if (!target) return;
+    if (!target || crashCatcher.test(name)) return;
     const declared = binding?.imported === "default"
       ? target.declarations.find(({ defaultExport }) => defaultExport) : target.declarations.find((decl) => decl.name === (binding?.imported ?? name));
     const resolved = declared?.name ?? (binding?.imported === "default" ? stem(target.file) : binding?.imported ?? name);
@@ -469,7 +560,7 @@ export function scanReact(files, truncated) {
   }
 
   for (const module of modules.values()) {
-    const entry = /^(?:src\/)?(?:main|index)\.[cm]?[jt]sx?$/.test(module.file);
+    const entry = entryFile.test(module.file);
     if (entry) for (const tag of module.tags) {
       if (!capitalized.test(tag.tag)) continue;
       const screen = component(module, tag.tag, true);
@@ -494,6 +585,17 @@ export function scanReact(files, truncated) {
       graph.edge(node, screen, "nav", module.file, line, "Route element");
       const owner = parent?.node ?? module.screens.values().next().value;
       graph.edge(owner, node, "nav", module.file, line, "Route");
+    }
+  }
+
+  for (const module of modules.values()) {
+    for (const { title, names, line } of namedScreens(module)) {
+      const known = names.map((name) => component(module, name)).find(Boolean);
+      const screen = known ?? names.map((name) => component(module, name, true)).find(Boolean);
+      if (!screen) continue;
+      screen.meta = { title, ...screen.meta };
+      graph.entry(screen);
+      tableEntries.push({ module, screen, line });
     }
   }
 
@@ -545,8 +647,9 @@ export function scanReact(files, truncated) {
         activeHandler(form?.attrs.get("onSubmit"), module) || activeAction(form?.attrs.get("action"), module));
       // A menu trigger can open through CSS hover or focus without a JSX handler.
       const menuTrigger = tag === "button" && ["menu", "true"].includes(attr(attrs, "aria-haspopup"));
-      const wired = click || wiredSubmit || (!submits && (spread || menuTrigger ||
-        ["onPress", "onSelect"].some((key) => activeHandler(attrs.get(key), module)) ||
+      const opensPopover = ["popoverTarget", "popovertarget", "commandfor", "commandFor"].some((key) => attrs.has(key));
+      const wired = click || wiredSubmit || (!submits && (spread || menuTrigger || opensPopover ||
+        ["onPress", "onSelect", "onDoubleClick", "onPointerDown", "onMouseDown", "onKeyDown"].some((key) => activeHandler(attrs.get(key), module)) ||
         dynamicDestination || !placeholder(destination)));
       // A button that is always off says so itself; it is not a missing connection.
       const alwaysOff = attrs.has("disabled") && !attrs.get("disabled")?.length;
@@ -590,6 +693,7 @@ export function scanReact(files, truncated) {
       }
     }
   }
+  linkTables(graph, modules, refs, tableEntries);
   markUnsure(graph, modules);
   graph.duplicates(routeRecords.filter(({ meta }) => !meta.index), ({ route }) => route?.replace(/\/+$/, "") || (route ? "/" : undefined));
   graph.duplicates(components, ({ label }) => label.toLowerCase());

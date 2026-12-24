@@ -28,7 +28,8 @@ export type BlueprintNode = Source & {
   parentId?: string;
   route?: string;
   /** `unsure`: the code mentions this screen in a way the scan could not follow. */
-  meta?: { unsure?: boolean };
+  /** `title`: the name the project's own menu or tab table gives the screen. */
+  meta?: { unsure?: boolean; title?: string };
 };
 
 export type BlueprintEdge = Source & {
@@ -51,6 +52,8 @@ export type BlueprintGraph = {
   nodes: BlueprintNode[];
   edges: BlueprintEdge[];
   issues: BlueprintIssue[];
+  /** Kinds of code the scan could read here; none means it had nothing to draw from. */
+  adapters?: string[];
   truncated: boolean;
   truncationReasons?: string[];
 };
@@ -110,7 +113,7 @@ export function filterBlueprint(nodes: readonly BlueprintNode[], issues: Map<str
   const terms = search.toLowerCase().trim().split(/\s+/).filter(Boolean);
   return nodes.filter((node) => {
     if (health !== "all" && !nodeHealth(node, issues.get(node.id) ?? []).has(health)) return false;
-    const text = [node.label, node.kind, node.adapter, node.file, node.route].join(" ").toLowerCase();
+    const text = [node.label, node.meta?.title, node.kind, node.adapter, node.file, node.route].join(" ").toLowerCase();
     return terms.every((term) => text.includes(term));
   });
 }
