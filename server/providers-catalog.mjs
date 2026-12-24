@@ -965,6 +965,26 @@ const LOG_HEAD_BYTES = 64;
 /** Parsed lines of one append-only vs log, cached by (size, mtime) and extended from the last offset; a shrunk or replaced file
  * (first bytes differ) is re-read whole. Unparsable lines and non-objects are dropped, as every reader did before. */
 function logLines(file, maxBytes = Infinity) {
+  if (!logView) return readLogLines(file, maxBytes);
+  let recs = logView.get(file);
+  if (!recs) logView.set(file, recs = readLogLines(file, maxBytes).slice()); // the cache grows its array in place
+  return recs;
+}
+let logView = null; // path -> recs as first read by the running rollup step's pass (see withLogView); null outside a step
+/** Drives `it`, giving every logLines() call inside it the same lines per file. The view is set only while a step runs, so a
+ * request that runs during a pause reads the live cache. */
+function* withLogView(it) {
+  const view = new Map();
+  for (;;) {
+    const outer = logView;
+    let r;
+    logView = view;
+    try { r = it.next(); } finally { logView = outer; }
+    if (r.done) return r.value;
+    yield r.value;
+  }
+}
+function readLogLines(file, maxBytes) {
   try { return logLinesUnsafe(file, maxBytes); } catch { logLineFiles.delete(file); return []; } // an unreadable entry (a directory named x.jsonl, EACCES) is skipped, as before the cache
 }
 function logLinesUnsafe(file, maxBytes) {
@@ -5627,7 +5647,8 @@ function* mapSteps(list, fn, every = USAGE_STEP_EVERY) {
 }
 
 /** The /usage rollup as steps: `yield` marks a point where the async path may hand the loop back (no other effect). */
-function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now: clock = Date.now, warmed, noSyncGit = false, forExport = false } = {}) {
+function usageSteps(opts) { return withLogView(usageRollupSteps(opts)); }
+function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now: clock = Date.now, warmed, noSyncGit = false, forExport = false } = {}) {
   const startedAt = clock(); // one clock reading per rollup: a run that crosses UTC midnight keeps the day it started on
   const now = () => startedAt;
   const homeDir = home || vibesquadHome();
