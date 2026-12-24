@@ -307,6 +307,25 @@ function mergePromiseRecords(existing, incoming) {
   }
 
   const existingPartsById = new Map(existing.parts.map((p) => [p.id, p]));
+  const incomingPieceIdsByPart = new Map(incoming.parts.map((p) => [p.id, new Set(p.pieces.map((pc) => pc.id))]));
+  const incomingPieceIds = new Set();
+  for (const ids of incomingPieceIdsByPart.values()) {
+    for (const id of ids) incomingPieceIds.add(id);
+  }
+  // Track existing pieces removed from their original part and present in another incoming part
+  // so moves carry `done` over by piece id and drop the old copy without bleeding into unmoved same-id pieces.
+  const movedDoneByPieceId = new Map();
+  const movedPieceKeys = new Set();
+  for (const ep of existing.parts) {
+    const keptInSamePart = incomingPieceIdsByPart.get(ep.id);
+    for (const pc of ep.pieces) {
+      if (keptInSamePart?.has(pc.id)) continue;
+      if (!incomingPieceIds.has(pc.id)) continue;
+      movedDoneByPieceId.set(pc.id, Boolean(movedDoneByPieceId.get(pc.id) || pc.done));
+      movedPieceKeys.add(`${ep.id}\0${pc.id}`);
+    }
+  }
+
   const seenPartIds = new Set();
   const parts = [];
   let keptPieces = 0;
@@ -319,12 +338,13 @@ function mergePromiseRecords(existing, incoming) {
     const pieces = [];
     for (const pc of p.pieces) {
       const prevPiece = prevPiecesById.get(pc.id);
-      pieces.push({ id: pc.id, text: pc.text, done: Boolean(prevPiece?.done || pc.done) });
+      const carriedDone = prevPiece ? prevPiece.done : Boolean(movedDoneByPieceId.get(pc.id));
+      pieces.push({ id: pc.id, text: pc.text, done: Boolean(carriedDone || pc.done) });
       seenPieceIds.add(pc.id);
     }
     if (prevPart) {
       for (const pc of prevPart.pieces) {
-        if (!seenPieceIds.has(pc.id)) {
+        if (!seenPieceIds.has(pc.id) && !movedPieceKeys.has(`${prevPart.id}\0${pc.id}`)) {
           pieces.push({ id: pc.id, text: pc.text, done: pc.done });
           seenPieceIds.add(pc.id);
           keptPieces++;
@@ -339,7 +359,7 @@ function mergePromiseRecords(existing, incoming) {
       const pieces = [];
       const seenPieceIds = new Set();
       for (const pc of ep.pieces) {
-        if (!seenPieceIds.has(pc.id)) {
+        if (!seenPieceIds.has(pc.id) && !movedPieceKeys.has(`${ep.id}\0${pc.id}`)) {
           pieces.push({ id: pc.id, text: pc.text, done: pc.done });
           seenPieceIds.add(pc.id);
           keptPieces++;
