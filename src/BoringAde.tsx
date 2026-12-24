@@ -602,6 +602,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const [shellCardId, setShellCardId] = useState<string | null>();
   const [shellCardTitle, setShellCardTitle] = useState<{ workId: string; title: string } | null>(null);
   const [projectOverview, setProjectOverview] = useState(false);
+  const [overviewRequest, setOverviewRequest] = useState(0);
+  const requestProjectOverview = () => {
+    setProjectOverview(true);
+    setOverviewRequest(n => n + 1);
+  };
 
   usePlainAttribute();
   const skinOn = useSkin();
@@ -1877,7 +1882,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           exposure,
           overview: overviewOpen ? projectView : undefined,
           lanes: selView?.team.lanes?.map(lane => ({ id: lane.id, name: lane.name || lane.id })) ?? [],
-          onOverview: () => setProjectOverview(true),
+          onOverview: requestProjectOverview,
           navigation: <div onClick={event => {
               if ((event.target as HTMLElement).closest("button") && !event.defaultPrevented) {
                 const details = event.currentTarget.closest("details");
@@ -1892,12 +1897,13 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
               <button type="button" onClick={() => openOverlay("search")}>Search chats</button>
               {ownerCanLeave && <button type="button" onClick={event => openShellDialog("leave", event.currentTarget.closest("details")?.querySelector("summary") ?? event.currentTarget)}>Before you leave</button>}
               {owner && <button type="button" onClick={event => openShellDialog("return", event.currentTarget.closest("details")?.querySelector("summary") ?? event.currentTarget)}>While you were away</button>}
-              <button type="button" onClick={() => setProjectOverview(true)}>Project overview</button>
+              <button type="button" onClick={requestProjectOverview}>Project overview</button>
               {allViews.filter(({ team }) => team.id !== shellProject.id).map(({ team }) =>
                 <button key={team.id} type="button" onClick={() => { setOverviewTab("overview", team.id); openProject(team.id); }}>{team.name || team.id}</button>)}
             </div>,
         } : undefined}
         overview={overviewOpen}
+        overviewRequest={overviewRequest}
         onCockpit={overviewOpen ? () => {
           setOverviewTab("overview"); setProjectOverview(false);
         } : undefined}

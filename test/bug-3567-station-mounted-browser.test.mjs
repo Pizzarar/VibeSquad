@@ -23,6 +23,30 @@ const openOverview = async page => {
   await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
 };
 
+const openMockOverview = async page => {
+  await page.getByTestId("shell-v2-mock-more-trigger").click();
+  await page.getByTestId("shell-v2-mock-overview").click();
+};
+
+const clickStationTab = async (page, id) => {
+  const tab = page.locator(`#station-tab-${id}`);
+  if (!await tab.isVisible()) await page.getByTestId("shell-v2-mock-more-trigger").click();
+  await tab.click();
+};
+
+const assertNoStationCurrent = async (page, label) => {
+  const state = await page.evaluate(() => {
+    const tabs = [...document.querySelectorAll("button[id^='station-tab-']")];
+    return {
+      pressed: tabs.filter(el => el.getAttribute("aria-pressed") === "true").map(el => el.id),
+      current: tabs.filter(el => el.hasAttribute("aria-current")).map(el => el.id),
+      selected: tabs.filter(el => el.hasAttribute("aria-selected")).map(el => el.id),
+      moreActive: document.querySelector(".shell-v2-station-more")?.hasAttribute("data-active") ?? false,
+    };
+  });
+  assert.deepEqual(state, { pressed: [], current: [], selected: [], moreActive: false }, `${label}: no station marked current`);
+};
+
 const assertOnTop = async (locator, what) => {
   const box = await locator.evaluate(node => {
     const r = node.getBoundingClientRect();
@@ -33,12 +57,13 @@ const assertOnTop = async (locator, what) => {
   assert.ok(box.top, `${what}: on top at its centre (hit ${box.hit})`);
 };
 
-async function visit(t, body) {
+async function visit(t, body, { skin = "off" } = {}) {
+  const skinInit = skin === "off" ? `localStorage.setItem("vs.skin","off");` : "";
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       defaultTimeout: 8000,
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.skin","off");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","dark");
+      initScript: `${skinInit}localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","dark");
         window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); this.onmessage({data:JSON.stringify({kind:"connected"})}); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(AGENTS)}})});},50);} close(){} addEventListener(){} };`,
       routeHandlers: [
         ["**/__vibesquad/**", r => r.request().method() === "GET" ? r.fallback() : r.fulfill({ status: 403, json: { ok: false } })],
@@ -182,25 +207,12 @@ test("idea-3567: overview shows its title and clears active state on all station
     const title = page.getByTestId("boring-overview-title");
     assert.equal(await tryTab.getAttribute("aria-pressed"), "true", "Build/Try starts pressed");
 
-    const assertNoStationCurrent = async label => {
-      const state = await page.evaluate(() => {
-        const tabs = [...document.querySelectorAll("button[id^='station-tab-']")];
-        return {
-          pressed: tabs.filter(el => el.getAttribute("aria-pressed") === "true").map(el => el.id),
-          current: tabs.filter(el => el.hasAttribute("aria-current")).map(el => el.id),
-          selected: tabs.filter(el => el.hasAttribute("aria-selected")).map(el => el.id),
-          moreActive: document.querySelector(".shell-v2-station-more")?.hasAttribute("data-active") ?? false,
-        };
-      });
-      assert.deepEqual(state, { pressed: [], current: [], selected: [], moreActive: false }, `${label}: no station marked current`);
-    };
-
     // Case 1: open overview from Build (try).
     await openOverview(page);
     await title.waitFor();
     assert.equal((await title.textContent())?.trim(), "Project overview");
     await assertOnTop(title, "Project overview title from Build");
-    await assertNoStationCurrent("overview from Build");
+    await assertNoStationCurrent(page, "overview from Build");
 
     await page.getByRole("button", { name: "Back to Cockpit", exact: true }).click();
     await page.getByTestId("shell-v2-build-timeline").waitFor();
@@ -213,7 +225,7 @@ test("idea-3567: overview shows its title and clears active state on all station
     await openOverview(page);
     await title.waitFor();
     await assertOnTop(title, "Project overview title from Usage");
-    await assertNoStationCurrent("overview from Usage");
+    await assertNoStationCurrent(page, "overview from Usage");
 
     await page.getByRole("button", { name: "Back to Cockpit", exact: true }).click();
     await panel.waitFor();
@@ -297,4 +309,147 @@ test("idea-3567: Decide buttons show the waiting ask count while Project overvie
     assert.equal((await headerDecide.locator(".shell-v2-decide-count").textContent())?.trim(), "1", "header Decide shows 1 while overview is open");
     assert.equal((await railDecide.locator(".shell-v2-rail-badge").textContent())?.trim(), "1", "rail Decide shows 1 while overview is open");
   });
+});
+
+test("idea-3567: second Project overview click re-shows overview after station tab click (classic vs.skin=off)", { skip, timeout: 90_000 }, async t => {
+  await visit(t, async page => {
+    await page.getByTestId("shell-v2-build-timeline").waitFor();
+    const toggle = page.getByTestId("boring-done-lanes-toggle");
+    const panel = page.getByTestId("shell-v2-station-panel");
+    const usageTab = page.locator("#station-tab-usage");
+    const area = page.locator("#shell-v2-overlord-chat .composer textarea").first();
+    await area.waitFor();
+    await area.fill("Draft surviving second overview click");
+
+    await openOverview(page);
+    await toggle.waitFor();
+    await assertOnTop(toggle, "classic overview first open");
+
+    await usageTab.click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage");
+    await assertOnTop(panel, "classic Usage station over overview");
+    assert.equal(await usageTab.getAttribute("aria-pressed"), "true");
+    assert.equal(await toggle.isVisible(), false);
+    await page.evaluate(() => {
+      window.__bug282Classic = {
+        panel: document.querySelector('[data-testid="shell-v2-station-panel"]'),
+        area: document.querySelector("#shell-v2-overlord-chat .composer textarea"),
+      };
+    });
+
+    await openOverview(page);
+    await toggle.waitFor();
+    await assertOnTop(toggle, "classic overview second open");
+    assert.equal(await panel.count(), 1);
+    assert.equal(await panel.getAttribute("hidden"), "");
+    await assertNoStationCurrent(page, "classic overview second open");
+    assert.equal(await area.inputValue(), "Draft surviving second overview click");
+    assert.deepEqual(await page.evaluate(() => ({
+      samePanel: document.querySelector('[data-testid="shell-v2-station-panel"]') === window.__bug282Classic.panel,
+      sameArea: document.querySelector("#shell-v2-overlord-chat .composer textarea") === window.__bug282Classic.area,
+    })), { samePanel: true, sameArea: true }, "station and composer stay mounted across second overview click");
+
+    // Re-opening Usage reveals the same mounted station panel again.
+    await usageTab.click();
+    await assertOnTop(panel, "classic Usage station reopened");
+    assert.equal(await usageTab.getAttribute("aria-pressed"), "true");
+    assert.equal(await page.evaluate(() => document.querySelector('[data-testid="shell-v2-station-panel"]') === window.__bug282Classic.panel), true);
+  }, { skin: "off" });
+});
+
+test("idea-3567: second Project overview click re-shows overview after station tab click (default final-mock)", { skip, timeout: 90_000 }, async t => {
+  await visit(t, async page => {
+    await page.getByTestId("shell-v2-mock-more-trigger").waitFor();
+    const toggle = page.getByTestId("boring-done-lanes-toggle");
+    const panel = page.getByTestId("shell-v2-station-panel");
+    const usageTab = page.locator("#station-tab-usage");
+    const area = page.locator("#shell-v2-overlord-chat .composer textarea").first();
+    await area.waitFor();
+    await area.fill("Mock draft surviving second overview click");
+
+    await openMockOverview(page);
+    await toggle.waitFor();
+    await assertOnTop(toggle, "final-mock overview first open");
+    await assertNoStationCurrent(page, "final-mock overview first open");
+
+    await clickStationTab(page, "usage");
+    await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage");
+    await assertOnTop(panel, "final-mock Usage station over overview");
+    assert.equal(await usageTab.getAttribute("aria-pressed"), "true");
+    assert.equal(await toggle.isVisible(), false);
+    await page.evaluate(() => {
+      window.__bug282Mock = {
+        panel: document.querySelector('[data-testid="shell-v2-station-panel"]'),
+        area: document.querySelector("#shell-v2-overlord-chat .composer textarea"),
+      };
+    });
+
+    await openMockOverview(page);
+    await toggle.waitFor();
+    await assertOnTop(toggle, "final-mock overview second open");
+    assert.equal(await panel.count(), 1);
+    assert.equal(await panel.getAttribute("hidden"), "");
+    await assertNoStationCurrent(page, "final-mock overview second open");
+    assert.equal(await area.inputValue(), "Mock draft surviving second overview click");
+    assert.deepEqual(await page.evaluate(() => ({
+      samePanel: document.querySelector('[data-testid="shell-v2-station-panel"]') === window.__bug282Mock.panel,
+      sameArea: document.querySelector("#shell-v2-overlord-chat .composer textarea") === window.__bug282Mock.area,
+    })), { samePanel: true, sameArea: true }, "station and composer stay mounted across second mock overview click");
+
+    // Re-opening Usage reveals the same mounted station panel again.
+    await clickStationTab(page, "usage");
+    await assertOnTop(panel, "final-mock Usage station reopened");
+    assert.equal(await usageTab.getAttribute("aria-pressed"), "true");
+    assert.equal(await page.evaluate(() => document.querySelector('[data-testid="shell-v2-station-panel"]') === window.__bug282Mock.panel), true);
+  }, { skin: "default" });
+});
+
+test("idea-3567: final-mock clears station aria-pressed and preserves state on Escape while overview shows (Bug280 L2)", { skip, timeout: 90_000 }, async t => {
+  await visit(t, async page => {
+    await page.getByTestId("shell-v2-mock-more-trigger").waitFor();
+    await clickStationTab(page, "usage");
+    const panel = page.getByTestId("shell-v2-station-panel");
+    await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage");
+    const usageTab = page.locator("#station-tab-usage");
+    const toggle = page.getByTestId("boring-done-lanes-toggle");
+    const area = page.locator("#shell-v2-overlord-chat .composer textarea").first();
+    await area.waitFor();
+    await area.fill("Mock draft across Esc");
+    assert.equal(await usageTab.getAttribute("aria-pressed"), "true");
+
+    // Case 1: Esc from overview outside the composer.
+    await openMockOverview(page);
+    await toggle.waitFor();
+    await assertOnTop(toggle, "final-mock overview open over Usage");
+    assert.equal(await panel.count(), 1);
+    assert.equal(await panel.getAttribute("hidden"), "");
+    await assertNoStationCurrent(page, "final-mock overview before Esc");
+    await page.keyboard.press("Escape");
+    assert.equal(await toggle.isVisible(), true, "overview remains open on Esc");
+    assert.equal(await panel.count(), 1, "Usage panel stays mounted on Esc");
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-usage", "Usage stays selected on Esc");
+    assert.equal(await panel.getAttribute("hidden"), "", "Usage panel stays hidden under overview");
+    await assertNoStationCurrent(page, "final-mock overview after Esc");
+    assert.notEqual(await page.evaluate(() => document.activeElement?.id ?? ""), "station-tab-try", "focus does not jump to Try tab");
+    assert.notEqual(await page.evaluate(() => document.activeElement?.id ?? ""), "station-tab-timeline", "focus does not jump to Timeline tab");
+
+    // Case 2: Esc from overview with focus in composer (no armed reply chip).
+    await area.focus();
+    assert.equal(await page.locator("#shell-v2-overlord-chat .composer .one-chat-armed").count(), 0);
+    await page.keyboard.press("Escape");
+    assert.equal(await toggle.isVisible(), true, "overview remains open on Esc from composer");
+    assert.equal(await panel.count(), 1, "Usage panel stays mounted on Esc from composer");
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-usage", "Usage stays selected on Esc from composer");
+    assert.equal(await panel.getAttribute("hidden"), "", "Usage panel stays hidden under overview after Esc from composer");
+    await assertNoStationCurrent(page, "final-mock overview after composer Esc");
+    assert.equal(await page.evaluate(() => document.activeElement === document.querySelector("#shell-v2-overlord-chat .composer textarea")), true, "focus stays in composer");
+    assert.equal(await area.inputValue(), "Mock draft across Esc", "composer draft intact");
+
+    // Re-opening Usage reveals the same mounted station with pressed state restored.
+    await clickStationTab(page, "usage");
+    await assertOnTop(panel, "final-mock Usage station after Esc");
+    assert.equal(await panel.getAttribute("aria-labelledby"), "station-tab-usage");
+    assert.equal(await usageTab.getAttribute("aria-pressed"), "true");
+    assert.equal(await area.inputValue(), "Mock draft across Esc");
+  }, { skin: "default" });
 });

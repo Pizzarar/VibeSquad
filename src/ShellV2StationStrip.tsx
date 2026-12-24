@@ -103,7 +103,7 @@ function stationAccent(id: string): CSSProperties {
   return { "--station-accent": `hsl(${Math.abs(hash) % 360} 82% 58%)` } as CSSProperties;
 }
 
-export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, mockBar, onNeedsProject }: {
+export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, overviewRequest, mockBar, onNeedsProject }: {
   project: { id: string; name: string } | null;
   owner: boolean;
   direction: ReturnType<typeof useDirectionQueue>;
@@ -115,6 +115,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   hiddenByDecideState?: [boolean | undefined, (next: boolean) => void];
   /** Navigate → Project overview is on screen: the station panel stays mounted but hidden until a station button is pressed. */
   overview?: boolean;
+  /** Incremented on every explicit Project overview action so it re-shows overview even when overview is already true. */
+  overviewRequest?: number;
   /** No project is chosen (Home): opens the last used one, for a station that works on a project. */
   onNeedsProject?: () => void;
   /** Final mock skin: renders a single 50px top bar spanning left chrome, station tabs + More, and right cluster. */
@@ -282,7 +284,12 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const station = tab.id === "try" && tryOpensPanel ? tryStationDescriptor : stations.find(item => item.id === tab.id);
   const open = tryOpensPanel ? !!matchedTab : tab.id !== "try";
   const [overviewStation, setOverviewStation] = useState(false);
+  const [seenOverviewRequest, setSeenOverviewRequest] = useState(overviewRequest);
   if (!overview && overviewStation) setOverviewStation(false);
+  if (overviewRequest !== seenOverviewRequest) {
+    setSeenOverviewRequest(overviewRequest);
+    if (overviewStation) setOverviewStation(false);
+  }
   const hiddenByOverview = !!overview && !overviewStation;
   const panelHidden = open && (hiddenByOverview || (!cockpit && hiddenByDecide));
 
