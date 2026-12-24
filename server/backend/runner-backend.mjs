@@ -27,7 +27,7 @@ import { AGY_CLAUDE_FAMILY, GROK_SUB_POOL, OPENCODE_GO_POOL, PROVIDERS, quotaMat
 import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
 import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
-import { effectiveAgentRole } from "../identity.mjs";
+import { effectiveAgentRole, isRetiredRole } from "../identity.mjs";
 import { tokenFlagClearOps } from "../token-flag.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
@@ -84,6 +84,10 @@ const bounded =(p, ms = ROSTER_FETCH_MS) => {
 
 export const isAutoArchivedWorker = (agent) =>
   Boolean(agent?.archivedAt && agent.labels?.role === "worker" && agent.labels?.["vs.auto-archived"] === "1");
+
+/** Workers and retired roles (e.g. former-lead) archived by the server sweep carry vs.auto-archived=1 and revive on send. */
+export const isAutoArchivedAgent = (agent) =>
+  Boolean(agent?.archivedAt && agent.labels?.["vs.auto-archived"] === "1" && (agent.labels?.role === "worker" || isRetiredRole(agent.labels?.role)));
 
 // The runner returns this specific 409 before mutating the agent log. Retrying other failures could duplicate a spawn.
 // idea-3525 (Bug176 M1): a busy 409 still standing when the budget runs out is tagged code WORKTREE_CLEANUP_BUSY, so no
@@ -1675,13 +1679,14 @@ export class RunnerBackend {
     }
     // idea-3484b: a wake while the worktree sweep holds the run lock gets 409 WORKTREE_CLEANUP_BUSY before any write: retried.
     const post = () => retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, body, as));
-    // A worker closed by the done-report path (role=worker + vs.auto-archived) is archived but resumable: a follow-up brings it back
-    // first, because the runner refuses to resume an archived agent. Retired leads / Buddies and manually archived agents are never revived.
-    // The unarchive is the gated step (an agent caller needs unarchive rights on the worker: its lead, its parent, the Overlord);
-    // clearing the auto-archived marker afterwards is this backend's own bookkeeping (vs.auto-archived is admin-only meta).
+    // An agent closed by the server auto-archive path (vs.auto-archived=1 on role=worker or a retired role like former-lead)
+    // is archived but resumable: a follow-up brings it back first, because the runner refuses to resume an archived agent.
+    // Live leads / Buddies / Overlords and manually archived (unmarked) agents are never revived.
+    // The unarchive is the gated step (an agent caller needs unarchive rights on the target); clearing the auto-archived
+    // marker afterwards is this backend's own bookkeeping (vs.auto-archived is admin-only meta).
     const revive = async () => {
       const a = (await this.fetchAgent(id)).agent;
-      if (!isAutoArchivedWorker(a)) return false;
+      if (!isAutoArchivedAgent(a)) return false;
       await this.unarchiveAgent(id, as);
       await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
       return true;

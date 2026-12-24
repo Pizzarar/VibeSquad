@@ -129,7 +129,7 @@ test('create and revive retry the worktree lock, then a follow-up reaches the au
   }
 });
 
-test('send revives only an auto-archived worker: a retired lead stays archived and the send fails', async () => {
+test('send revives auto-archived workers and former-leads: unmarked archives and live leads stay archived and fail', async () => {
   const runner = new Runner({ dir: tmp(), adapters: { claude: parkableAdapter() } });
   const server = createServer(runner, { token: 't' });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -139,17 +139,28 @@ test('send revives only an auto-archived worker: a retired lead stays archived a
   const mk = (role) => backend.createAgent({ config: { provider: 'claude', model: 'm', cwd: process.cwd(), title: role }, initialPrompt: 'x', labels: { team: 'vibesquad', lane: 'bug', role }, env: {} });
   try {
     const lead = await mk('lead');
+    const formerLead = await mk('former-lead');
     const worker = await mk('worker');
-    for (const a of [lead, worker]) { await backend.waitForFinish(a.id, 2000); await new Promise((r) => setTimeout(r, 20)); runner.park(a.id); }
-    // Unmarked archives (a retired lead, a manual archive) are never revived, even for a worker.
+    for (const a of [lead, formerLead, worker]) { await backend.waitForFinish(a.id, 2000); await new Promise((r) => setTimeout(r, 20)); runner.park(a.id); }
+    // Unmarked archives (a manual archive of lead/former-lead/worker) are never revived.
     await backend.archiveAgent(lead.id);
     await assert.rejects(() => backend.sendAgentPrompt(lead.id, 'hi'), /not running/);
+    await backend.archiveAgent(formerLead.id);
+    await assert.rejects(() => backend.sendAgentPrompt(formerLead.id, 'hi'), /not running/, 'unmarked former-lead archive is not revived');
     await backend.archiveAgent(worker.id);
     await assert.rejects(() => backend.sendAgentPrompt(worker.id, 'hi'), /not running/, 'unmarked worker archive is not revived');
     assert.equal((await backend.fetchAgent(lead.id)).agent.archivedAt !== null, true);
+    // Marked active lead is still never revived.
+    await backend.updateAgent(lead.id, { labels: { 'vs.auto-archived': '1' } });
+    await assert.rejects(() => backend.sendAgentPrompt(lead.id, 'hi'), /not running/, 'active lead is never revived even if marked');
+    // Marked worker and former-lead both revive on a later message.
     await backend.updateAgent(worker.id, { labels: { 'vs.auto-archived': '1' } });
     await backend.sendAgentPrompt(worker.id, 'hi');
     assert.equal((await backend.getAgentTimeline(worker.id)).at(-1).item.text, 'echo:hi');
+    await backend.updateAgent(formerLead.id, { labels: { 'vs.auto-archived': '1' } });
+    await backend.sendAgentPrompt(formerLead.id, 'handoff-q');
+    assert.equal((await backend.getAgentTimeline(formerLead.id)).at(-1).item.text, 'echo:handoff-q');
+    assert.equal((await backend.fetchAgent(formerLead.id)).agent.archivedAt, null);
   } finally {
     server.close(); server.closeAllConnections?.();
   }

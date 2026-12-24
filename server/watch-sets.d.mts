@@ -93,6 +93,7 @@ export const SUITE_LOCK_FILE: string;
 export const PRUNE_AFTER_MS: number;
 export const DIGEST_MERGE_MAX: number;
 export function watchesPath(opts?: { home?: string }): string;
+export function openWatchedAgentRefs(opts?: { home?: string }): Set<string> | null;
 
 export function addWatch(
   spec: { owner: string; team?: string; lane?: string; items: Array<{ kind: WatchKind; ref?: string }>; stallMin?: number; escalateMin?: number },
@@ -149,6 +150,7 @@ export interface WatchEngine {
   onRunnerEvent(ev: any): void;
   onLogEntry(team: string, entry: { ts: string; agent: string; lane: string; type: string; text: string; refs: string[] }): string[];
   holdingSets(entry: any, setIds: string[]): Promise<WatchSet[]>;
+  watchedRefs(): Set<string>;
   /** Resolves once attemptedAt is on disk (await it before the send); never rejects. */
   markAttempted(keys: string[], to: string): Promise<void>;
   /** idea-219: true when the ping's set was cancelled (fresh read). Checked right before a send. */

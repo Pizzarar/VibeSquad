@@ -79,6 +79,16 @@ function isNonWorkerNudgeTarget(agent) {
 const vsHome = (home) => path.resolve(home || process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad"));
 export const watchesPath = ({ home } = {}) => path.join(vsHome(home), "watches.json");
 
+/** Open (armed) watch sets' agent item refs, read once from watches.json. Returns null if the file is unreadable/corrupt. */
+export function openWatchedAgentRefs({ home } = {}) {
+  try {
+    const doc = readDoc(watchesPath({ home }));
+    return new Set(doc.sets.filter(isOpen).flatMap((s) => (Array.isArray(s.items) ? s.items : []).filter((i) => i.kind === "agent").map((i) => i.ref)));
+  } catch {
+    return null;
+  }
+}
+
 const iso = (ms) => new Date(ms).toISOString();
 const timeOf = (v) => (typeof v === "number" ? v : typeof v === "string" ? Date.parse(v) : NaN);
 
@@ -1755,6 +1765,7 @@ export function createWatchEngine({
     onRunnerEvent,
     onLogEntry,
     holdingSets,
+    watchedRefs,
     markAttempted,
     isCancelled,
     markDelivered,

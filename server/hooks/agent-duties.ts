@@ -166,7 +166,7 @@ import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEviden
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model-guard.mjs";
-import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
+import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, openWatchedAgentRefs, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, reportsFailure, reviewTurnText, reviewVerdict, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
@@ -2366,6 +2366,10 @@ export interface Deps {
   modelDrift?: { probe?: () => Promise<any>; file?: string; team?: string; weeklyMs?: number; bootDelayMs?: number } | null;
   /** A worker is archived this long after its last `done` report (lead may still send a fix round meanwhile). */
   doneArchiveGraceMs?: number;
+  /** Max agents archived per burst before yielding to the event loop and UI (default 25). */
+  sweepArchiveBatchSize?: number;
+  /** Pause in ms between archive bursts during a bulk sweep pass (default 250). */
+  sweepArchiveBatchPauseMs?: number;
   /** An open digest agent older than this is orphaned (its waiter died with a server restart): the sweep archives it. */
   digestStaleMs?: number;
   /** The worker's unit branch (its cwd's HEAD) and whether it is merged into master. Unknown => merged:false (keep). */
@@ -2569,6 +2573,13 @@ interface AgentSnap {
 }
 
 const WORKER_AGE_OUT_MS = 7 * 24 * 60 * 60_000;
+const RETIRED_AGE_OUT_MS = 24 * 60 * 60_000;
+// 25 agents per burst with a 250 ms pause spreads a ~1500-agent first pass over ~60 bursts (~15 s in pauses, ~30–60 s
+// total with HTTP calls), staying well under the 5-min sweep interval while keeping runner/UI bursts small.
+const SWEEP_ARCHIVE_BATCH_SIZE = 25;
+const SWEEP_ARCHIVE_BATCH_PAUSE_MS = 250;
+const PROTECTED_SWEEP_ROLES = new Set(["lead", "brainstorm", "overlord"]);
+const ACTIVE_STATUSES = new Set(["running", "queued", "starting", "initializing"]);
 
 // The runner's updatedAt also moves on a label change. Prefer actual turn clocks
 // when available, and never infer inactivity from birth alone or a malformed date.
@@ -2579,39 +2590,6 @@ function workerActivityAt(a: AgentSnap): number {
   if (!times.length) return NaN;
   if (a.createdAt != null) times.push(Date.parse(a.createdAt));
   return Math.max(...times);
-}
-
-type AgeOutGit = { unit: string; keep?: "dirty" | "unmerged" | "unknown-branch" };
-
-// A local merge alone is insufficient for age-out. Check HEAD even on master
-// and detached checkouts, and include untracked files regardless of git config.
-async function ageOutGit(cwd?: string): Promise<AgeOutGit> {
-  const unknown = { unit: "", keep: "unknown-branch" } as const;
-  if (!cwd) return unknown;
-  try {
-    let dir = await fs.promises.realpath(cwd);
-    for (;;) {
-      try {
-        await fs.promises.lstat(path.join(dir, ".git"));
-        break;
-      } catch (err: any) {
-        if (err.code !== "ENOENT") return unknown;
-      }
-      const parent = path.dirname(dir);
-      if (parent === dir) return { unit: "" }; // confirmed non-repository
-      dir = parent;
-    }
-  } catch {
-    return unknown;
-  }
-  const status = await unitBranchGit(cwd, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none"]);
-  if (!status.ok) return unknown;
-  const unit = /^# branch\.head (.+)$/m.exec(status.out)?.[1] ?? "";
-  const tip = /^# branch\.oid ([0-9a-f]+)$/m.exec(status.out)?.[1];
-  if (/^[^#]/m.test(status.out)) return { unit, keep: "dirty" };
-  if (!unit || !tip) return unknown;
-  const merged = await unitBranchGit(cwd, ["merge-base", "--is-ancestor", tip, "refs/remotes/origin/master"]);
-  return merged.ok ? { unit } : { unit, keep: merged.code === 1 ? "unmerged" : "unknown-branch" };
 }
 
 let logStream: "stderr" | "stdout" | null = null;
@@ -7567,14 +7545,17 @@ ${detail}` : text, refs: [d.setId] };
     }
 
     /**
-     * B1 (lean boot): archive finished WORKERS that the immediate close missed or that waited out their grace. Same archive
-     * path as `vs archive` / closeFinishedWorker (deps.archiveAgent + the auto-archived marker, so a later send revives).
-     * Only explicit workers outside a live duet. Normal completion requires an idle, merged pass past grace.
-     * After seven days without a turn, even a stuck worker can retire if its work is clean and on origin/master.
+     * B1 (lean boot): archive finished WORKERS and retired roles (isRetiredRole, e.g. former-lead) that waited out their cutoff.
+     * Same archive path as `vs archive` / closeFinishedWorker (deps.archiveAgent + the auto-archived marker, so a later send revives).
+     * Active roles (lead, brainstorm, overlord) are never archived however old. Running/queued/starting agents, agents with pending
+     * permissions, live duet partners, and agents an armed watch set is waiting on are never archived.
+     * - Aged workers (7d without a turn): archived regardless of git/folder state (archiving never touches folders/branches/files).
+     * - Retired roles (24h without activity): archived if idle/closed with no pending permission.
+     * - Non-aged workers: unchanged (idle, no attention, merged PASS past grace).
      * B3: `sweepDoneWorkersReport` is the same predicate with `apply: false` (dry run: no marker, no archive) and a per-Squad/lane
-     * breakdown of what it would archive and why the rest is kept; `apply: true` archives through the identical path.
+     * breakdown of what it would archive and why the rest is kept; `apply: true` archives through the identical path in yielding batches.
      */
-    type SweepKeepReason = "unverified-snapshot" | "dirty" | "recent-turn" | "fail" | "unmerged" | "unknown-branch" | "in-grace" | "not-worker" | "no-done-report" | "not-idle" | "needs-attention" | "no-squad" | "duet-partner";
+    type SweepKeepReason = "unverified-snapshot" | "dirty" | "recent-turn" | "fail" | "unmerged" | "unknown-branch" | "in-grace" | "not-worker" | "no-done-report" | "not-idle" | "needs-attention" | "no-squad" | "duet-partner" | "watched";
     interface SweepItem { id: string; team: string; lane: string }
     interface SweepReport {
       dryRun: boolean;
@@ -7598,13 +7579,23 @@ ${detail}` : text, refs: [d.setId] };
         archive: [],
         count: 0,
         byLane: {},
-        kept: { "unverified-snapshot": [], dirty: [], "recent-turn": [], fail: [], unmerged: [], "unknown-branch": [], "in-grace": [], "not-worker": [], "no-done-report": [], "not-idle": [], "needs-attention": [], "no-squad": [], "duet-partner": [] },
+        kept: { "unverified-snapshot": [], dirty: [], "recent-turn": [], fail: [], unmerged: [], "unknown-branch": [], "in-grace": [], "not-worker": [], "no-done-report": [], "not-idle": [], "needs-attention": [], "no-squad": [], "duet-partner": [], watched: [] },
       };
       const paseo = paseoApi;
       if (!paseo) return report;
       if (sweeping) return { ...report, busy: true };
       sweeping = true;
       try {
+        const loadWatched = (): Set<string> | null => {
+          if (watch) return watch.watchedRefs();
+          if (deps.watchSets === false) return new Set<string>();
+          return openWatchedAgentRefs({ home: baseDir() });
+        };
+        let watched = loadWatched();
+        if (watched === null) {
+          log("worker sweep skipped: watch registry unreadable");
+          return report;
+        }
         const roster = await workerRoster(paseo).catch((err) => {
           report.truncated = true;
           throw err;
@@ -7628,26 +7619,73 @@ ${detail}` : text, refs: [d.setId] };
           return k;
         };
         const branchState = new Map<string, Promise<{ unit: string; merged: boolean }>>(); // once per cwd per sweep
-        const ageOutStates = new Map<string, AgeOutGit>();
         const cutoff = now - WORKER_AGE_OUT_MS;
+        const retiredCutoff = now - RETIRED_AGE_OUT_MS;
+        const roleOf = (labels: Labels) => String(labels.role ?? "").trim().toLowerCase();
         const idle = (a: AgentSnap) => ["idle", "closed"].includes(String(a.status ?? "").toLowerCase());
+        const isActive = (a: AgentSnap) => ACTIVE_STATUSES.has(String(a.status ?? "").toLowerCase());
+        const hasPendingPermission = (a: AgentSnap) => Boolean(a.pendingPermissions?.length);
         const blocked = (a: AgentSnap) => a.requiresAttention || a.pendingPermissions?.length;
-        const stillWorker = (fresh: AgentSnap | null, listed: AgentSnap): fresh is AgentSnap =>
-          !!fresh && !fresh.archivedAt && !fresh.internal &&
-          isExplicitWorker(fresh.labels) && !isDigestAgent(fresh.labels) && !liveDuetPainterOf(fresh, agents) &&
-          fresh.cwd === listed.cwd && ["team", "lane", "branch", "unit", AUTO_ARCHIVED_LABEL].every((k) => fresh.labels[k] === listed.labels[k]);
+        const stillEligible = (fresh: AgentSnap | null, listed: AgentSnap, kind: "worker" | "retired"): fresh is AgentSnap => {
+          if (!fresh || fresh.archivedAt || fresh.internal || isDigestAgent(fresh.labels) || liveDuetPainterOf(fresh, agents)) return false;
+          const r = roleOf(fresh.labels);
+          if (PROTECTED_SWEEP_ROLES.has(r)) return false;
+          if (kind === "retired" ? !isRetiredRole(r) : !isExplicitWorker(fresh.labels)) return false;
+          return fresh.cwd === listed.cwd && ["team", "lane", "branch", "unit", AUTO_ARCHIVED_LABEL].every((k) => fresh.labels[k] === listed.labels[k]);
+        };
+        type SweepCandidate = { a: AgentSnap; item: SweepItem; where: { team: string; lane: string } | null; kind: "worker" | "retired"; aged: boolean; at: number; unit: string };
+        const candidates: SweepCandidate[] = [];
+        let scanned = 0;
         for (const listed of agents) {
+          if (++scanned % 50 === 0) await new Promise<void>((r) => setImmediate(r));
           let a = listed;
           if (!a.id || a.archivedAt || a.internal) continue;
           const where = teamOf(a.labels, a.cwd);
           const item: SweepItem = { id: a.id, team: where?.team ?? "-", lane: where?.lane ?? String(a.labels.lane ?? "-") };
           const keep = (reason: SweepKeepReason) => void report.kept[reason].push(item);
-          if (isDigestAgent(a.labels) || !isExplicitWorker(a.labels)) {
+          const role = roleOf(a.labels);
+          if (PROTECTED_SWEEP_ROLES.has(role)) {
+            keep("not-worker");
+            continue;
+          }
+          const isWorker = !isDigestAgent(a.labels) && isExplicitWorker(a.labels);
+          const isRetired = !isDigestAgent(a.labels) && isRetiredRole(role);
+          if (!isWorker && !isRetired) {
             keep("not-worker");
             continue;
           }
           if (liveDuetPainterOf(a, agents)) {
             keep("duet-partner"); // idea-783: an Art Director stays while its Painter is live (same rule as closeFinishedWorker)
+            continue;
+          }
+          if (watched.has(a.id)) {
+            keep("watched");
+            continue;
+          }
+          if (isRetired) {
+            // Runner lists omit turn clocks: re-read when created before cutoff but updatedAt/lastActivityAt is newer.
+            if (Date.parse(a.createdAt ?? "") < retiredCutoff && workerActivityAt(a) >= retiredCutoff &&
+                !a.lastPromptAt && !a.lastProgressAt) {
+              const detail = await snap(paseo, a.id);
+              if (!stillEligible(detail, a, "retired")) {
+                keep("unverified-snapshot");
+                continue;
+              }
+              a = detail;
+            }
+            if (!(workerActivityAt(a) < retiredCutoff)) {
+              keep("recent-turn");
+              continue;
+            }
+            if (!idle(a)) {
+              keep("not-idle");
+              continue;
+            }
+            if (hasPendingPermission(a)) {
+              keep("needs-attention");
+              continue;
+            }
+            candidates.push({ a, item, where, kind: "retired", aged: true, at: NaN, unit: String(a.labels.unit || a.labels.branch || "") });
             continue;
           }
           if (where && !logIndex.has(where.team)) logIndex.set(where.team, await indexDoneEntries(where.team, authorKind));
@@ -7658,7 +7696,7 @@ ${detail}` : text, refs: [d.setId] };
           if (Date.parse(a.createdAt ?? "") < cutoff && workerActivityAt(a) >= cutoff &&
               !a.lastPromptAt && !a.lastProgressAt && (!done || at < cutoff)) {
             const detail = await snap(paseo, a.id);
-            if (!stillWorker(detail, a)) {
+            if (!stillEligible(detail, a, "worker")) {
               keep("unverified-snapshot");
               continue;
             }
@@ -7670,20 +7708,16 @@ ${detail}` : text, refs: [d.setId] };
           if (!aged && a.labels[AUTO_ARCHIVED_LABEL] === "1") continue;
           let unit = "";
           if (aged) {
-            const key = a.cwd ?? "";
-            const state = ageOutStates.get(key) ?? await ageOutGit(a.cwd);
-            ageOutStates.set(key, state);
-            if (state.keep) {
-              keep(state.keep);
+            if (isActive(a)) {
+              keep("not-idle");
               continue;
             }
-            // A named branch must match the checkout we inspected.
-            const named = String(a.labels.branch || a.labels.unit || "").replace(/^origin\//, "");
-            if (named && state.unit !== named) {
-              keep("unknown-branch");
+            if (hasPendingPermission(a)) {
+              keep("needs-attention");
               continue;
             }
-            unit = state.unit;
+            // Git/folder state no longer holds back aged workers; archiving never deletes or modifies folders, branches or files.
+            unit = String(a.labels.unit || a.labels.branch || "");
           } else {
             if (!where) {
               keep("no-squad");
@@ -7728,27 +7762,91 @@ ${detail}` : text, refs: [d.setId] };
             }
             unit = state.unit;
           }
-          if (apply) {
-            // Re-read right before archiving: a fix round may have started since the list.
-            const fresh = await snap(paseo, a.id);
-            if (!stillWorker(fresh, a)) {
-              keep("unverified-snapshot");
-              continue;
-            }
-            if (aged ? !(workerActivityAt(fresh) < cutoff) : !idle(fresh) || blocked(fresh) || Date.parse(fresh.lastPromptAt ?? "") > at) continue;
-            if (fresh.labels[AUTO_ARCHIVED_LABEL] !== "1") {
-              await deps.setLabels(a.id, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((err: unknown) => log(`auto-archive marker failed for ${a.id}: ${err}`));
-            }
-            try {
-              await deps.archiveAgent(a.id);
-            } catch (err) {
-              log(`worker sweep archive failed for ${a.id}: ${err}`);
-              continue;
-            }
-            if (where) appendLog(where.team, { agent: a.id, lane: where.lane, type: "metric", text: `worker-auto-archive id=${a.id} unit=${unit || a.labels.unit || "-"}${aged ? " age-out" : ""}`, refs: [a.id] });
+          candidates.push({ a, item, where, kind: "worker", aged, at, unit });
+        }
+        if (!apply) {
+          for (const c of candidates) {
+            report.archive.push(c.item);
+            ((report.byLane[c.item.team] ??= {})[c.item.lane] ??= []).push(c.item.id);
           }
-          report.archive.push(item);
-          ((report.byLane[item.team] ??= {})[item.lane] ??= []).push(item.id);
+        } else {
+          const batchSize = Math.max(1, deps.sweepArchiveBatchSize ?? SWEEP_ARCHIVE_BATCH_SIZE);
+          const batchPauseMs = Math.max(0, deps.sweepArchiveBatchPauseMs ?? SWEEP_ARCHIVE_BATCH_PAUSE_MS);
+          const bulkByTeam = new Map<string, { workers: number; retired: number; ids: string[] }>();
+          let totalBulkWorkers = 0;
+          let totalBulkRetired = 0;
+          let batches = 0;
+          for (let start = 0; start < candidates.length; start += batchSize) {
+            if (start > 0) {
+              if (lifetime.signal.aborted) break;
+              if (batchPauseMs > 0) await new Promise<void>((r) => setTimeout(r, batchPauseMs));
+              else await new Promise<void>((r) => setImmediate(r));
+              const refreshed = loadWatched();
+              if (refreshed === null) {
+                log("worker sweep paused: watch registry unreadable");
+                break;
+              }
+              watched = refreshed;
+            }
+            batches++;
+            const batch = candidates.slice(start, start + batchSize);
+            for (const c of batch) {
+              if (watched.has(c.a.id)) {
+                report.kept.watched.push(c.item);
+                continue;
+              }
+              // Re-read right before archiving: a fix round, turn, or permission may have started since the list.
+              const fresh = await snap(paseo, c.a.id);
+              if (!stillEligible(fresh, c.a, c.kind)) {
+                report.kept["unverified-snapshot"].push(c.item);
+                continue;
+              }
+              if (c.kind === "retired") {
+                if (!(workerActivityAt(fresh) < retiredCutoff) || !idle(fresh) || hasPendingPermission(fresh)) continue;
+              } else if (c.aged) {
+                if (!(workerActivityAt(fresh) < cutoff) || isActive(fresh) || hasPendingPermission(fresh)) continue;
+              } else {
+                if (!idle(fresh) || blocked(fresh) || Date.parse(fresh.lastPromptAt ?? "") > c.at) continue;
+              }
+              if (fresh.labels[AUTO_ARCHIVED_LABEL] !== "1") {
+                await deps.setLabels(c.a.id, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((err: unknown) => log(`auto-archive marker failed for ${c.a.id}: ${err}`));
+              }
+              try {
+                await deps.archiveAgent(c.a.id);
+              } catch (err) {
+                log(`worker sweep archive failed for ${c.a.id}: ${err}`);
+                continue;
+              }
+              if (c.aged) {
+                if (c.kind === "retired") totalBulkRetired++;
+                else totalBulkWorkers++;
+                if (c.where) {
+                  let st = bulkByTeam.get(c.where.team);
+                  if (!st) bulkByTeam.set(c.where.team, (st = { workers: 0, retired: 0, ids: [] }));
+                  if (c.kind === "retired") st.retired++;
+                  else st.workers++;
+                  if (st.ids.length < 10) st.ids.push(c.a.id);
+                }
+              } else if (c.where) {
+                appendLog(c.where.team, { agent: c.a.id, lane: c.where.lane, type: "metric", text: `worker-auto-archive id=${c.a.id} unit=${c.unit || c.a.labels.unit || "-"}`, refs: [c.a.id] });
+              }
+              report.archive.push(c.item);
+              ((report.byLane[c.item.team] ??= {})[c.item.lane] ??= []).push(c.item.id);
+            }
+          }
+          for (const [team, st] of bulkByTeam) {
+            const total = st.workers + st.retired;
+            appendLog(team, {
+              agent: "vibesquad-server",
+              lane: team,
+              type: "metric",
+              text: `worker-auto-archive-bulk count=${total} workers=${st.workers} retired=${st.retired} batches=${batches} sample=${st.ids.join(",")}`,
+              refs: st.ids,
+            });
+          }
+          if (totalBulkWorkers + totalBulkRetired > 0) {
+            log(`worker-auto-archive-bulk count=${totalBulkWorkers + totalBulkRetired} workers=${totalBulkWorkers} retired=${totalBulkRetired} batches=${batches}`);
+          }
         }
         report.count = report.archive.length;
       } catch (err) {
