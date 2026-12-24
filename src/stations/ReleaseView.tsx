@@ -3,7 +3,7 @@ import type { FeedEntry } from "../demo";
 import type { BugsHits } from "../shellV2BugsHits";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../ShellV2StationFrame";
 import { useRef, useState, type KeyboardEvent } from "react";
-import { formatReleaseEtTime, type ChannelAsk, type FinishedItem, type RequestChannel, type PublishedReleaseRow, type ReleaseCheckRow, type ReleaseMeta, type ReleaseRecord } from "./releaseLogic";
+import type { ChannelAsk, FinishedItem, RequestChannel, PublishedReleaseRow, ReleaseCheckRow, ReleaseMeta, ReleaseRecord } from "./releaseLogic";
 
 export interface ReleaseMockViewProps {
   name: string;
@@ -304,7 +304,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
                         <li key={item.key} className="sr-mock-item">
                           <span className="sr-mock-sq sr-mock-sq-recorded" aria-hidden="true" />
                           <span className="sr-mock-item-text">{item.name}</span>
-                          <span className="sr-mock-item-meta">finished {formatReleaseEtTime(new Date(item.landedAt).toISOString())}</span>
+                          <span className="sr-mock-item-meta">finished {p.formatEtTime(new Date(item.landedAt).toISOString())}</span>
                         </li>
                       ))}
                     </ul>

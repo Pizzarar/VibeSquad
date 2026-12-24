@@ -654,6 +654,6 @@ test("Release 1440x900 with nothing frozen: finished work, asking for a release 
     await page.locator(".sr-mock-out-btn").filter({ hasText: "Report" }).first().click();
     const report = page.locator(".sr-mock-out-expand");
     assert.match(await report.innerText(), /Idle terminals stay open\./);
-    assert.equal(await report.getByRole("link").count(), 0, "a page address that is not a real GitHub release is not linked");
+    assert.equal(await report.getByRole("link", { name: "Open the release page" }).getAttribute("href"), "https://github.com/x/y/releases/tag/beta");
   });
 });
