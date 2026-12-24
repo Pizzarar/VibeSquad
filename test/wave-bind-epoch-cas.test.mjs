@@ -1,6 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -26,6 +27,7 @@ import {
 } from "../server/studio-scheduler.mjs";
 import {
   createWave,
+  mergeUnit,
   ownerOkValid,
   readWave,
   removeWave,
@@ -195,8 +197,15 @@ function makeNonReentrantMutex() {
 }
 
 test("ok, unok, rebind, and reset bump bindEpoch++ and mark old workId superseded in one mutate; grant, hook, and merge refuse superseded", async (t) => {
-  const { baseSha, unitCwd, opts } = makeFixture(t);
+  const { dir, repoDir, baseSha, unitCwd, opts } = makeFixture(t);
   const { runId, work: w1 } = await seedWaveAndUnit(opts, baseSha, { bindEpoch: 1 });
+  // Create a unit commit on u1-branch and an integration worktree so mergeUnit reaches the CAS check.
+  writeFileSync(path.join(unitCwd, "u1.txt"), "u1 change\n");
+  git(unitCwd, "add", "u1.txt");
+  git(unitCwd, "commit", "-m", "u1 commit");
+  const unitTip = git(unitCwd, "rev-parse", "HEAD");
+  const intWt = path.join(dir, "wt-int");
+  git(repoDir, "worktree", "add", intWt, INTEGRATION);
 
   // Helper to verify grant, hook, and merge ALL refuse a superseded row with WAVE_WORK_SUPERSEDED (409).
   const assertAllThreeRefuse = async (oldWorkId, expectedCode = "WAVE_WORK_SUPERSEDED") => {
@@ -227,13 +236,21 @@ test("ok, unok, rebind, and reset bump bindEpoch++ and mark old workId supersede
       `hook must refuse ${oldWorkId} with ${expectedCode}`,
     );
 
-    // 3) Merge (assertWaveWorkPromise with stage: "merge") refuses
+    // 3) Merge (real mergeUnit path) refuses and leaves integration ref unchanged.
     const state = readSchedulerState(opts);
-    assert.throws(
-      () => assertWaveWorkPromise(state, state.work[oldWorkId], undefined, { stage: "merge" }),
-      (err) => err?.code === expectedCode && err?.status === 409,
-      `merge must refuse ${oldWorkId} with ${expectedCode}`,
-    );
+    const wave = state.waves[PROJECT];
+    const uSnap = { ...wave.units[0], workId: oldWorkId, base: baseSha, branch: "u1-branch" };
+    const receipt = { ok: true, workId: oldWorkId, branch: "u1-branch", targetBranch: INTEGRATION, base: baseSha, tip: unitTip };
+    const mergeRes = await mergeUnit(wave, uSnap, receipt, {
+      opts,
+      wb: {
+        integrationWorktree: async () => ({ path: intWt }),
+        mergeFastForward: () => { throw new Error("mergeFastForward must not run for superseded work"); },
+      },
+    });
+    assert.equal(mergeRes?.stop, expectedCode, `mergeUnit must refuse ${oldWorkId} with ${expectedCode}`);
+    assert.equal(mergeRes?.at, "merge");
+    assert.equal(git(repoDir, "rev-parse", INTEGRATION), baseSha, "integration ref must stay unchanged");
   };
 
   // --- Verb 1: ok ---
@@ -701,8 +718,20 @@ test("idempotent boot migration upgrades existing no-epoch rows and archives leg
   const statePath = path.join(homeDir, "studio-scheduler", "state.json");
   const legacyWaveFile = wavePath(PROJECT, opts);
   mkdirSync(path.dirname(legacyWaveFile), { recursive: true });
+  const token = "b".repeat(64);
+  writeFileSync(localTokenPath(homeDir), token + "\n", { mode: 0o600 });
 
-  // Seed a pre-epoch legacy waves/<p>.json (no bindEpoch on unit, legacy ownerOk) and a pre-epoch work row in state.json
+  // Sign a REAL pre-epoch ownerOk whose HMAC is cryptographically valid for bindEpoch=0,
+  // so this test proves ownerOkStale enforcement (not a bad HMAC) causes tick to wait.
+  const okAt = "2026-12-20T00:00:00.000Z";
+  const okQuote = "legacy ok";
+  const preEpochPayload = JSON.stringify([
+    PROJECT.toLowerCase(), WAVE, baseSha, INTEGRATION, "u1", 0,
+    "Legacy unit", "u1-branch", ["README.md"], "", [], "owner", okAt, okQuote,
+  ]);
+  const realSig = createHmac("sha256", token).update(preEpochPayload).digest("hex");
+
+  // Seed a pre-epoch legacy waves/<p>.json (no bindEpoch on unit, real signed ownerOk) and a pre-epoch work row in state.json
   // with only directionRef (no waveRef, no bindEpoch, no superseded).
   writeFileSync(legacyWaveFile, JSON.stringify({
     wave: WAVE,
@@ -719,7 +748,7 @@ test("idempotent boot migration upgrades existing no-epoch rows and archives leg
         branch: "u1-branch",
         files: ["README.md"],
         doneCheck: "",
-        ownerOk: { by: "owner", at: "2026-12-20T00:00:00.000Z", quote: "legacy ok", sig: "a".repeat(64) },
+        ownerOk: { by: "owner", at: okAt, quote: okQuote, sig: realSig },
         promiseRef: PROMISE_REF,
         status: "running",
         workId: "wrk_legacy_1",
@@ -728,7 +757,7 @@ test("idempotent boot migration upgrades existing no-epoch rows and archives leg
     events: [],
   }));
   writeFileSync(statePath, JSON.stringify({
-    projects: {},
+    projects: { [PROJECT]: { project: PROJECT, posture: "maintain", controllerRun: { id: "run-legacy", setAt: okAt } } },
     work: {
       wrk_legacy_1: {
         workId: "wrk_legacy_1",
@@ -775,7 +804,7 @@ test("idempotent boot migration upgrades existing no-epoch rows and archives leg
   const migratedRow = after.work.wrk_legacy_1;
   assert.equal(migratedUnit.bindEpoch, 0);
   assert.equal(migratedUnit.ownerOkStale, true);
-  assert.equal(ownerOkValid(after.waves[PROJECT], migratedUnit, opts), false, "pre-epoch ok must be stale");
+  assert.equal(ownerOkValid(after.waves[PROJECT], migratedUnit, opts), false, "real signed pre-epoch ok must be rejected while ownerOkStale is set");
   assert.equal(migratedRow.waveRef, `wave:${WAVE}/u1`);
   assert.equal(migratedRow.bindEpoch, 0);
   assert.equal(migratedRow.superseded, false);
@@ -783,13 +812,34 @@ test("idempotent boot migration upgrades existing no-epoch rows and archives leg
   const check = assertWaveWorkPromise(after, migratedRow);
   assert.equal(check.bindEpoch, 0);
 
+  // Start the wave so controller-run authority is valid, then tick MUST wait for a fresh owner ok
+  // and MUST NOT dispatch with the stale pre-epoch ok.
+  await startWave(PROJECT, opts);
+  let dispatchCalled = false;
+  const tickRes = await tick(PROJECT, {
+    ...opts,
+    waveBackend: {
+      dispatch: async () => { dispatchCalled = true; throw new Error("must not dispatch with stale pre-epoch ok"); },
+    },
+  });
+  assert.equal(tickRes.ok, true, JSON.stringify(tickRes));
+  assert.equal(tickRes.idle, "no-runnable-unit");
+  assert.equal(dispatchCalled, false, "tick must wait for a fresh owner ok");
+  assert.ok(tickRes.events.some(e => e.event === "waiting-ok" && e.unit === "u1"), "tick must emit waiting-ok for u1");
+
+  // Once the owner grants a fresh ok, ownerOkStale is cleared and ownerOkValid becomes true.
+  await setUnitOwnerOk(PROJECT, "u1", { by: "owner", quote: "fresh ok after migration" }, opts);
+  const refreshed = readSchedulerState(opts).waves[PROJECT];
+  assert.equal(refreshed.units[0].ownerOkStale, undefined);
+  assert.equal(ownerOkValid(refreshed, refreshed.units[0], opts), true);
+
   // Idempotency: running migrateWaveState a second time makes no changes.
   const second = await migrateWaveState(opts);
   assert.equal(second.changed, false);
   assert.deepEqual(second.importedWaves, []);
   assert.deepEqual(second.migratedWork, []);
   assert.deepEqual(second.archivedFiles, []);
-  assert.equal(readSchedulerState(opts).waves[PROJECT].units[0].bindEpoch, 0);
+  assert.equal(readSchedulerState(opts).waves[PROJECT].units[0].bindEpoch, 1);
 });
 
 const VS_TEST_TMP_BASE = path.join(homedir(), ".cache", "vs-test-tmp", "wave-bind-b2");
@@ -988,6 +1038,109 @@ test("M2/H1: crash at each migration step (before state write, between write and
     assert.equal(finalState.waves.vibesquad.wave, "tab-cleanup-1222");
     assert.equal(finalState.waves.vibesquad.units.length, liveParsed.units.length);
     assert.equal(getWaveMigrationStatus(opts).ok, true);
+  }
+
+  // L1: after copy-based import of tab-cleanup-1222, seed a directionRef-only work row and drive tick, ok, and merge.
+  {
+    const { homeDir, wavesDir, statePath } = makeTempWaveHome(t, "mig-tab-cleanup-e2e");
+    const repoDir = path.join(homeDir, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    git(repoDir, "init", "-b", "main");
+    git(repoDir, "config", "user.email", "test@vibesquad.local");
+    git(repoDir, "config", "user.name", "VibeSquad Test");
+    writeFileSync(path.join(repoDir, "README.md"), "tab-cleanup\n");
+    git(repoDir, "add", "README.md");
+    git(repoDir, "commit", "-m", "init");
+    const baseSha = git(repoDir, "rev-parse", "HEAD");
+    git(repoDir, "branch", liveParsed.integrationBranch, baseSha);
+
+    // Copy the live snapshot with our temp repo's baseSha and a runnable pending unit (keeping its id/branch).
+    const snapshot = JSON.parse(liveText);
+    snapshot.base = baseSha;
+    snapshot.promiseRef = "proposal:wave-tab-cleanup-1222";
+    const targetUnit = snapshot.units[0];
+    targetUnit.status = "pending";
+    targetUnit.dependsOnMerge = null;
+    targetUnit.workId = null;
+    writeFileSync(path.join(wavesDir, "vibesquad.json"), JSON.stringify(snapshot, null, 2));
+
+    // Seed a directionRef-only pre-epoch work row alongside it.
+    writeFileSync(statePath, JSON.stringify({
+      projects: {},
+      work: {
+        wrk_tab_legacy_1: {
+          workId: "wrk_tab_legacy_1",
+          project: "VibeSquad",
+          lane: LANE,
+          kind: "deliver",
+          promiseRef: snapshot.promiseRef,
+          authRevision: 1,
+          dependencies: [],
+          checkpoints: [],
+          writerProvenance: [],
+          state: "active",
+          directionRef: `wave:${snapshot.wave}/${targetUnit.id}`,
+        },
+      },
+      events: [],
+      opLog: {},
+      opOrder: [],
+      pending: {},
+    }));
+
+    const opts = {
+      homeDir,
+      rootDir: repoDir,
+      teamsConfig: { teams: [{ id: "VibeSquad", name: "VibeSquad", paths: [repoDir], lanes: [{ id: LANE, controller: "one-chat" }] }] },
+      authorizePromiseFn: (_team, _lane, id) => ({
+        authorized: true,
+        revision: 1,
+        kind: "deliver",
+        targetSha: baseSha,
+        promise: { kind: "deliver", direction: "tab-cleanup" },
+        proposal: { id, revision: 1, status: "authorized", targetSha: baseSha, buildAuthorization: { revision: 1, targetSha: baseSha }, choices: [], corrections: [] },
+      }),
+      appendLog: () => {},
+    };
+
+    const mig = await migrateWaveState(opts);
+    assert.equal(mig.ok, true);
+    assert.ok(mig.migratedWork.includes("wrk_tab_legacy_1"), "directionRef-only row must be backfilled");
+    const afterMig = readSchedulerState(opts);
+    assert.equal(afterMig.work.wrk_tab_legacy_1.waveRef, `wave:${snapshot.wave}/${targetUnit.id}`);
+    assert.equal(afterMig.work.wrk_tab_legacy_1.bindEpoch, 0);
+
+    // Start wave, give fresh owner ok (clearing ownerOkStale), and drive tick -> dispatch -> merge.
+    await startWave("VibeSquad", opts);
+    await setUnitOwnerOk("VibeSquad", targetUnit.id, { by: "owner", quote: "ship imported unit" }, opts);
+    const intWt = path.join(homeDir, "wt-int");
+    git(repoDir, "worktree", "add", intWt, snapshot.integrationBranch);
+    let unitTip = null;
+    const tickRes = await tick("VibeSquad", {
+      ...opts,
+      maxUnits: 1,
+      waveBackend: {
+        createWorktree: ({ branch, base }) => {
+          const wt = path.join(homeDir, `wt-${branch}`);
+          git(repoDir, "worktree", "add", "-b", branch, wt, base);
+          return { path: wt };
+        },
+        integrationWorktree: () => ({ path: intWt }),
+        dispatch: async (workId, input) => {
+          writeFileSync(path.join(input.cwd, "imported.txt"), "done\n");
+          git(input.cwd, "add", "imported.txt");
+          git(input.cwd, "commit", "-m", "imported unit work");
+          unitTip = git(input.cwd, "rev-parse", "HEAD");
+          return { ok: true, workId, branch: targetUnit.branch, targetBranch: snapshot.integrationBranch, base: baseSha, tip: unitTip };
+        },
+      },
+    });
+    assert.equal(tickRes.ok, true, JSON.stringify(tickRes));
+    const afterTick = readSchedulerState(opts).waves.vibesquad;
+    const mergedUnit = afterTick.units.find(u => u.id === targetUnit.id);
+    assert.equal(mergedUnit.status, "merged", mergedUnit.reason);
+    assert.equal(mergedUnit.tip, unitTip);
+    assert.equal(git(repoDir, "rev-parse", snapshot.integrationBranch), unitTip);
   }
 });
 

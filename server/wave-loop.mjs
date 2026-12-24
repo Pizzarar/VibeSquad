@@ -462,6 +462,7 @@ const okKey = opts => readLocalToken(localTokenPath(home(opts)));
 const sign = (key, payload) => createHmac("sha256", key).update(payload).digest("hex");
 
 export function ownerOkValid(wave, u, opts = {}) {
+  if (u?.ownerOkStale) return false;
   const ok = u.ownerOk;
   if (!ok || typeof ok !== "object" || typeof ok.sig !== "string" || !/^[0-9a-f]{64}$/.test(ok.sig)) return false;
   const key = okKey(opts);
@@ -890,7 +891,14 @@ async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit, re
   }
 }
 
-async function mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwner, retire }) {
+export async function mergeUnit(wave, u, receipt, ctx = {}) {
+  const opts = ctx.opts ?? {};
+  const git = ctx.git ?? gitIn(projectRepo(wave.project, opts));
+  const wb = ctx.wb ?? { ...defaultWaveBackend, ...opts.waveBackend };
+  const log = ctx.log ?? (async () => {});
+  const saveUnit = ctx.saveUnit ?? (async () => {});
+  const toOwner = ctx.toOwner ?? (async (status, code) => ({ status, code }));
+  const retire = ctx.retire ?? (async () => true);
   const { project, integrationBranch: target } = wave;
   const tip = refSha(git, u.branch);
   if (receipt.branch !== u.branch || receipt.targetBranch !== target || receipt.base !== u.base || receipt.tip !== tip ||
