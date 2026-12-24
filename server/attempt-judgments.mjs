@@ -2,7 +2,8 @@
 // `{kind, workId, buildSha, reason, by, at}` in <home>/judgments/<project>.json (idempotent on kind+workId+buildSha+reason;
 // oldest dropped past JUDGMENTS_MAX). Locked read-modify-write via updateJsonFile; symlinks refused.
 // Owner corrections reuse proposals.recordCorrection (the one correction path): recordProposalCorrectionJudgment writes the
-// judgment first (so a store failure leaves the proposal untouched), then applies recordCorrection only when added is true.
+// judgment first (so a store failure leaves the proposal untouched), then applies recordCorrection unless proposal.corrections
+// already holds that correction (text + stored judgment timestamp), so retries stay idempotent and recover post-write crashes.
 import { lstatSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
@@ -58,10 +59,12 @@ export function listJudgments(project, { workId, home } = {}) {
   return docRows(doc).filter((r) => r && typeof r === "object" && (workId === undefined || r.workId === workId));
 }
 
-/** Owner correction on a proposal: writes the owner-correction judgment first, then applies proposals.recordCorrection once. */
+/** Owner correction on a proposal: writes the owner-correction judgment first, then ensures proposals.recordCorrection is recorded once. */
 export async function recordProposalCorrectionJudgment(project, proposal, text, { workId, buildSha, by = "owner", home, ts = new Date().toISOString() } = {}) {
   // Store write first: if it throws, the in-memory proposal stays untouched.
   const result = await recordJudgment(project, { kind: "owner-correction", workId: workId ?? proposal.id, buildSha: buildSha ?? proposal.targetSha, reason: text, by, at: ts }, { home });
-  if (result.added) recordCorrection(proposal, text, ts);
+  const at = result.record.at;
+  const already = Array.isArray(proposal.corrections) && proposal.corrections.some((c) => c?.type === "correction" && c.text === text && c.ts === at);
+  if (!already) recordCorrection(proposal, text, at);
   return result;
 }
