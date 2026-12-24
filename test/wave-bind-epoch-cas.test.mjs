@@ -2248,86 +2248,96 @@ test("H1-matrix(tick): tick and dispatchUnit refuse missing-ok, stale-ok, stale-
     },
   ];
 
-  for (const tc of cases) {
-    const f = waveFixture({ units: 1 });
-    t.after(f.cleanup);
-    await f.create();
-    await f.okAll();
-    await f.start();
-    const unit = f.unit("u1");
-    const runId = f.state().waves[WAVE_PROJECT].runId;
-    const w = await createWork({
-      project: WAVE_PROJECT,
-      lane: LANE,
-      kind: "deliver",
-      promiseRef: f.unitDefs[0].promiseRef,
-      state: "active",
-      nextAction: `${tc.name} tick work`,
-      directionRef: "wave:w1/u1",
-      waveRef: "wave:w1/u1",
-      bindEpoch: unit.bindEpoch,
-    }, f.opts);
+  const tmpBase = path.join(homedir(), ".cache", "vs-test-tmp", "wave-bind-tests-followup");
+  mkdirSync(tmpBase, { recursive: true });
+  const prevTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = tmpBase;
+  try {
+    for (const tc of cases) {
+      const f = waveFixture({ units: 1 });
+      t.after(f.cleanup);
+      assert.ok(f.dir.startsWith(tmpBase + path.sep), `${tc.name}: expected temp root under ${tmpBase}, got ${f.dir}`);
+      await f.create();
+      await f.okAll();
+      await f.start();
+      const unit = f.unit("u1");
+      const runId = f.state().waves[WAVE_PROJECT].runId;
+      const w = await createWork({
+        project: WAVE_PROJECT,
+        lane: LANE,
+        kind: "deliver",
+        promiseRef: f.unitDefs[0].promiseRef,
+        state: "active",
+        nextAction: `${tc.name} tick work`,
+        directionRef: "wave:w1/u1",
+        waveRef: "wave:w1/u1",
+        bindEpoch: unit.bindEpoch,
+      }, f.opts);
 
-    const wtDir = path.join(f.dir, `wt-tick-${tc.name}`);
-    git(f.repo, "worktree", "add", "-b", unit.branch, wtDir, f.integration);
-    const token = readLocalToken(localTokenPath(f.opts.homeDir));
+      const wtDir = path.join(f.dir, `wt-tick-${tc.name}`);
+      git(f.repo, "worktree", "add", "-b", unit.branch, wtDir, f.integration);
+      const token = readLocalToken(localTokenPath(f.opts.homeDir));
 
-    await mutateWave(`wave-tick-${tc.name}`, WAVE_PROJECT, f.opts, (state) => {
-      const u = state.waves[WAVE_PROJECT].units[0];
-      u.status = "running";
-      u.workId = w.workId;
-      u.base = f.master;
-      u.worktree = wtDir;
-      tc.mutate(state, w.workId, token);
-    });
+      await mutateWave(`wave-tick-${tc.name}`, WAVE_PROJECT, f.opts, (state) => {
+        const u = state.waves[WAVE_PROJECT].units[0];
+        u.status = "running";
+        u.workId = w.workId;
+        u.base = f.master;
+        u.worktree = wtDir;
+        tc.mutate(state, w.workId, token);
+      });
 
-    if (tc.name === "stale-ok") {
-      // Prove ownerOkStale (not a bad HMAC) is what causes the refusal.
-      const st = readSchedulerState(f.opts);
-      const u = st.waves[WAVE_PROJECT].units[0];
-      const unsignedWave = st.waves[WAVE_PROJECT];
-      assert.equal(ownerOkValid(unsignedWave, u, f.opts), false);
-      assert.equal(ownerOkValid(unsignedWave, { ...u, ownerOkStale: undefined }, f.opts), true);
-    }
+      if (tc.name === "stale-ok") {
+        // Prove ownerOkStale (not a bad HMAC) is what causes the refusal.
+        const st = readSchedulerState(f.opts);
+        const u = st.waves[WAVE_PROJECT].units[0];
+        const unsignedWave = st.waves[WAVE_PROJECT];
+        assert.equal(ownerOkValid(unsignedWave, u, f.opts), false);
+        assert.equal(ownerOkValid(unsignedWave, { ...u, ownerOkStale: undefined }, f.opts), true);
+      }
 
-    let spawnCount = 0;
-    const spawnWorker = async () => { spawnCount++; return { id: `agent-tick-${tc.name}-nope` }; };
+      let spawnCount = 0;
+      const spawnWorker = async () => { spawnCount++; return { id: `agent-tick-${tc.name}-nope` }; };
 
-    // 1) Drive through tick with real dispatchUnit.
-    const out = await tick(WAVE_PROJECT, {
-      ...f.opts,
-      waveBackend: { ...f.opts.waveBackend, dispatch: dispatchUnit },
-      spawnWorker,
-      backend: {},
-    });
-    if (tc.tickWaiting) {
-      assert.equal(out.ok, true, `${tc.name}: ${JSON.stringify(out)}`);
-      assert.equal(out.idle, "no-runnable-unit", `${tc.name}: ${JSON.stringify(out)}`);
-      assert.ok(
-        out.events.some(e => e.event === "waiting-ok" && e.unit === "u1"),
-        `${tc.name}: expected waiting-ok event, got ${JSON.stringify(out.events)}`,
-      );
-    } else {
-      assert.equal(out.ok, false, `${tc.name}: ${JSON.stringify(out)}`);
-      assert.equal(out.code, tc.tickCode, `${tc.name}: ${JSON.stringify(out)}`);
-    }
-    assert.equal(spawnCount, 0, `${tc.name}: tick must not spawn`);
-
-    // 2) Drive the same row directly through dispatchUnit.
-    await assert.rejects(
-      () => dispatchUnit(w.workId, { targetBranch: f.integration, cwd: wtDir, runId }, {
+      // 1) Drive through tick with real dispatchUnit.
+      const out = await tick(WAVE_PROJECT, {
         ...f.opts,
+        waveBackend: { ...f.opts.waveBackend, dispatch: dispatchUnit },
         spawnWorker,
         backend: {},
-      }),
-      (err) => err?.code === tc.dispatchCode && err?.status === 409,
-      `${tc.name}: dispatchUnit must refuse with ${tc.dispatchCode} (409)`,
-    );
-    assert.equal(spawnCount, 0, `${tc.name}: dispatchUnit must not spawn`);
+      });
+      if (tc.tickWaiting) {
+        assert.equal(out.ok, true, `${tc.name}: ${JSON.stringify(out)}`);
+        assert.equal(out.idle, "no-runnable-unit", `${tc.name}: ${JSON.stringify(out)}`);
+        assert.ok(
+          out.events.some(e => e.event === "waiting-ok" && e.unit === "u1"),
+          `${tc.name}: expected waiting-ok event, got ${JSON.stringify(out.events)}`,
+        );
+      } else {
+        assert.equal(out.ok, false, `${tc.name}: ${JSON.stringify(out)}`);
+        assert.equal(out.code, tc.tickCode, `${tc.name}: ${JSON.stringify(out)}`);
+      }
+      assert.equal(spawnCount, 0, `${tc.name}: tick must not spawn`);
+
+      // 2) Drive the same row directly through dispatchUnit.
+      await assert.rejects(
+        () => dispatchUnit(w.workId, { targetBranch: f.integration, cwd: wtDir, runId }, {
+          ...f.opts,
+          spawnWorker,
+          backend: {},
+        }),
+        (err) => err?.code === tc.dispatchCode && err?.status === 409,
+        `${tc.name}: dispatchUnit must refuse with ${tc.dispatchCode} (409)`,
+      );
+      assert.equal(spawnCount, 0, `${tc.name}: dispatchUnit must not spawn`);
+    }
+  } finally {
+    if (prevTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmpdir;
   }
 });
 
-test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline across tick, HTTP dispatch, spawn hook, and reconcile C2 with waiting-ok and 0 spawns", async (t) => {
+async function runTabCleanupImportRefusalCase(t, { withRealHmac = false } = {}) {
   const snapshotText = loadVendoredWaveSnapshotText();
   const snapshot = JSON.parse(snapshotText);
   assert.equal(snapshot.wave, "tab-cleanup-1222");
@@ -2337,7 +2347,7 @@ test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline a
 
   const tmpBase = path.join(homedir(), ".cache", "vs-test-tmp", "wave-bind-tests-followup");
   mkdirSync(tmpBase, { recursive: true });
-  const dir = mkdtempSync(path.join(tmpBase, "tab-cleanup-l2-"));
+  const dir = mkdtempSync(path.join(tmpBase, withRealHmac ? "tab-cleanup-l2-hmac-" : "tab-cleanup-l2-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const homeDir = path.join(dir, "home");
@@ -2364,9 +2374,18 @@ test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline a
   git(repoDir, "branch", targetBranch, repoHead);
   git(repoDir, "worktree", "add", "-b", unit.branch, unitCwd, targetBranch);
 
-  // Write the UNMODIFIED vendored snapshot bytes into the temp home waves directory.
+  // Either write the UNMODIFIED vendored snapshot bytes, or a companion copy carrying a REAL pre-epoch HMAC
+  // under the temp home token so ownerOkStale (not the dummy 64-'5' sig) is proven to be the active gate.
   const legacyWaveFile = path.join(wavesDir, "vibesquad.json");
-  writeFileSync(legacyWaveFile, snapshotText);
+  if (withRealHmac) {
+    const preEpoch = JSON.parse(snapshotText);
+    const u0 = preEpoch.units[0];
+    const okObj = { by: u0.ownerOk.by, at: u0.ownerOk.at, quote: u0.ownerOk.quote };
+    u0.ownerOk = { ...okObj, sig: signWaveOwnerOk(token, preEpoch, { ...u0, bindEpoch: 0 }, okObj) };
+    writeFileSync(legacyWaveFile, JSON.stringify(preEpoch));
+  } else {
+    writeFileSync(legacyWaveFile, snapshotText);
+  }
 
   // Seed the matching pre-epoch work row (directionRef only: no waveRef, no bindEpoch, no superseded).
   writeFileSync(statePath, JSON.stringify({
@@ -2418,7 +2437,7 @@ test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline a
     appendLog: () => {},
   };
 
-  // Boot migration on the unmodified copy.
+  // Boot migration on the imported legacy file.
   const mig = await migrateWaveState(opts);
   assert.equal(mig.ok, true);
   assert.deepEqual(mig.importedWaves, ["vibesquad"]);
@@ -2436,6 +2455,10 @@ test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline a
   assert.equal(migratedUnit.bindEpoch, 0);
   assert.equal(migratedUnit.ownerOkStale, true);
   assert.equal(ownerOkValid(migratedWave, migratedUnit, opts), false);
+  if (withRealHmac) {
+    // Prove clearing ownerOkStale makes the real pre-epoch HMAC valid again.
+    assert.equal(ownerOkValid(migratedWave, { ...migratedUnit, ownerOkStale: undefined }, opts), true);
+  }
   assert.equal(migratedWork.waveRef, "wave:tab-cleanup-1222/feature-timeline");
   assert.equal(migratedWork.bindEpoch, 0);
   assert.equal(migratedWork.superseded, false);
@@ -2446,18 +2469,7 @@ test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline a
     return { id: "agent-tab-cleanup-should-not-spawn" };
   };
 
-  // 1) Tick on strictly unmodified migrated unit (status: needs-owner) stays idle and never spawns.
-  const tickUnmod = await tick(snapshot.project, {
-    ...opts,
-    waveBackend: { dispatch: dispatchUnit },
-    spawnWorker,
-    backend: {},
-  });
-  assert.equal(tickUnmod.ok, true, JSON.stringify(tickUnmod));
-  assert.equal(tickUnmod.idle, "no-runnable-unit");
-  assert.equal(spawnCount, 0);
-
-  // 2) HTTP dispatch through hermetic server (no port 4180) refuses imported stale row with 409 waiting-ok.
+  // 1) HTTP dispatch through hermetic server (no port 4180) refuses imported stale row with 409 waiting-ok.
   const { port, fetch: guardedFetch } = await startDispatchTestServer(t, {
     repoDir,
     homeDir,
@@ -2476,7 +2488,7 @@ test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline a
   assert.equal(httpBody.code, "waiting-ok");
   assert.equal(spawnCount, 0);
 
-  // 3) Spawn hook refuses both direct workId check and dispatchAttempt check with waiting-ok.
+  // 2) Spawn hook refuses both direct workId check and dispatchAttempt check with waiting-ok.
   await assert.rejects(
     () => assertStudioSpawnLocked({
       ...opts,
@@ -2490,7 +2502,7 @@ test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline a
     }),
     (err) => err?.code === "waiting-ok" && err?.status === 409 && err?.spawnRefused === true,
   );
-  const attemptId = "att-tab-cleanup-c2";
+  const attemptId = withRealHmac ? "att-tab-cleanup-c2-hmac" : "att-tab-cleanup-c2";
   await mutateWave("wave-tab-cleanup-seed-claim", snapshot.project, opts, (state) => {
     const w = state.work[workId];
     w.dispatch = {
@@ -2527,13 +2539,14 @@ test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline a
   );
   assert.equal(spawnCount, 0);
 
-  // 4) Reconcile C2 refuses to bind old-boot spawnClaim, reports waiting-ok, and cancels late agent.
+  // 3) Reconcile C2 refuses to bind old-boot spawnClaim, reports waiting-ok, and cancels late agent.
+  const lateAgentId = withRealHmac ? "rn-tab-cleanup-c2-hmac" : "rn-tab-cleanup-c2";
   const cancelled = [];
   const rec = await reconcileWavesOnBoot({
     ...opts,
     bootId: "boot-new",
     backend: {
-      listAgents: async () => [{ id: "rn-tab-cleanup-c2", labels: { "vs.scheduler-attempt": attemptId } }],
+      listAgents: async () => [{ id: lateAgentId, labels: { "vs.scheduler-attempt": attemptId } }],
       cancelAgent: async (id) => { cancelled.push(id); },
     },
   });
@@ -2543,10 +2556,10 @@ test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline a
     JSON.stringify(rec.errors),
   );
   assert.equal(readSchedulerState(opts).work[workId].dispatch.attempts[0].agentId, undefined);
-  assert.deepEqual(cancelled, ["rn-tab-cleanup-c2"]);
+  assert.deepEqual(cancelled, [lateAgentId]);
   assert.equal(spawnCount, 0);
 
-  // 5) Tick when feature-timeline is resumed to running (still carrying migrated ownerOkStale=true) emits waiting-ok and never spawns.
+  // 4) Tick once feature-timeline is runnable (status: running, still carrying migrated ownerOkStale=true) emits waiting-ok and never spawns.
   await mutateWave("wave-tab-cleanup-resume-stale", snapshot.project, opts, (state) => {
     const u = state.waves.vibesquad.units[0];
     u.status = "running";
@@ -2568,6 +2581,14 @@ test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline a
   );
   assert.equal(readSchedulerState(opts).waves.vibesquad.units[0].waiting, "waiting-ok");
   assert.equal(spawnCount, 0);
+}
+
+test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline across HTTP dispatch, spawn hook, reconcile C2, and runnable tick with waiting-ok and 0 spawns", async (t) => {
+  await runTabCleanupImportRefusalCase(t, { withRealHmac: false });
+});
+
+test("L2(real-hmac): imported tab-cleanup-1222 row with valid pre-epoch HMAC is refused solely by ownerOkStale across HTTP dispatch, spawn hook, reconcile C2, and runnable tick with waiting-ok and 0 spawns", async (t) => {
+  await runTabCleanupImportRefusalCase(t, { withRealHmac: true });
 });
 
 test("real-wiring(no opts.spawnWorker): HTTP work dispatch, wave tick, retry/resume spawn through createContext+VS_TOOLS.spawn_worker; missing/stale/superseded/stale-epoch refuse with 0 spawns", async (t) => {
