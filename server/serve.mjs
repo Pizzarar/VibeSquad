@@ -51,7 +51,7 @@ import { startCreditGuardWatcher } from "./credit-guard.mjs";
 import { startGrokUsageWatcher } from "./grok-usage-guard.mjs";
 import { startOpencodeGoUsageWatcher } from "./go-usage-guard.mjs";
 import { startShadowTrials } from "./shadow-trials.mjs";
-import { loadRunnerSettings, onUsageRefresh, readLimits, readUsageLedger } from "./providers-catalog.mjs";
+import { loadRunnerSettings, onUsageRefresh, readLimits, readUsageLedger, startUsageWarm } from "./providers-catalog.mjs";
 import { runVsAsync } from "./restart-request.mjs";
 import { startTokenWatcher } from "./token-watch.mjs";
 import { startIdleLaneKick } from "./idle-lane-kick.mjs";
@@ -607,6 +607,10 @@ if (isMain) {
     }
     if (process.env.VS_GROK_USAGE !== "0" && !underTestRunner()) {
       try { const gu = startGrokUsageWatcher(); server.once("close", () => gu.stop()); } catch { console.warn("Grok usage poller not started"); }
+    }
+    // Reads the run logs and git history once in the background, so the first Usage open after a restart only adds up costs.
+    if (process.env.VS_USAGE_WARM !== "0" && !underTestRunner()) {
+      try { const uw = startUsageWarm(); server.once("close", () => uw.stop()); } catch (err) { console.warn("usage warm-up not started:", err?.message ?? err); }
     }
     // Context budget duties for runner agents (lead nudge / successor handoff, Buddy warn / retire).
     if (process.env.VS_TOKEN_WATCH !== "0") {

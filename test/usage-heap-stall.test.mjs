@@ -8,7 +8,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { clearUsageCache, getUsage, getUsageAsync, readBootSizes, usageStats, usageTestHooks } from '../server/providers-catalog.mjs';
+import { clearUsageCache, getUsage, getUsageAsync, readBootSizes, startUsageWarm, usageStats, usageTestHooks, warmUsageOnce } from '../server/providers-catalog.mjs';
 import { gitSpawnStats, _resetGitSpawn } from '../server/git-spawn.mjs';
 
 const tmpDirs = [];
@@ -623,4 +623,58 @@ test('idea-240 L3: result-cache TTL follows opts.now; clearUsageCache resets the
     t += 6_000;
     assert.equal((await getUsageAsync({ home, now })).totals.turns, 2, 'injected clock past TTL: recomputed');
   });
+});
+
+// ---------------------------------------------------------------- boot warm-up (hub-usage-warm)
+
+test('usage warm-up: warmUsageOnce fills the caches, writes nothing, and the next rollup re-reads no log', async () => {
+  const base = tmp();
+  const home = path.join(base, 'h');
+  fs.mkdirSync(home);
+  buildHome(home, { seed: 11, agents: 520 });
+  const cold = path.join(base, 'cold');
+  fs.cpSync(home, cold, { recursive: true });
+  const repo = buildRepo(path.join(base, 'r1', 'proj'), 3);
+  const listing = () => fs.readdirSync(home, { recursive: true }).sort();
+  const before = listing();
+  clearUsageCache();
+  _resetGitSpawn();
+  const stop = tickCounter();
+  await withRoot(repo, () => warmUsageOnce({ home, now: NOW }));
+  assert.ok(stop() >= 3, 'the loop turned while warming');
+  assert.deepEqual(listing(), before, 'no usage-ledger.jsonl or review file written');
+  const { readBytes, files } = usageStats();
+  assert.equal(files, 520);
+  const spawns = gitSpawnStats.dispatches;
+  assert.ok(spawns > 0, 'git history was read by the warm-up');
+  const warm = await withRoot(repo, () => getUsageAsync({ home, now: NOW, cacheMs: 0 }));
+  assert.equal(usageStats().readBytes, readBytes, 'the first rollup reads no log bytes');
+  assert.equal(gitSpawnStats.dispatches, spawns, 'and spawns no git');
+  clearUsageCache();
+  assert.deepEqual(warm, withRoot(repo, () => getUsage({ home: cold, now: NOW })), 'same numbers as a cold rollup');
+});
+
+test('usage warm-up: an open during the warm-up waits for it instead of reading the logs twice', async () => {
+  const home = buildHome(tmp(), { seed: 12, agents: 510 });
+  const git = () => '';
+  clearUsageCache();
+  const b0 = usageStats().readBytes;
+  await warmUsageOnce({ home, now: NOW, git });
+  const once = usageStats().readBytes - b0;
+  clearUsageCache();
+  const b1 = usageStats().readBytes;
+  await Promise.all([warmUsageOnce({ home, now: NOW, git }), getUsageAsync({ home, now: NOW, git })]);
+  assert.equal(usageStats().readBytes - b1, once);
+});
+
+test('usage warm-up: a failed warm-up rejects for its caller only; the queue and startUsageWarm carry on', async () => {
+  const home = tmp();
+  await assert.rejects(warmUsageOnce({ home, now: () => { throw new Error('clock broke'); } }), /clock broke/);
+  assert.equal((await getUsageAsync({ home, now: NOW, git: () => '' })).files, 0, 'missing runner folder: empty rollup, queue still works');
+  const logged = await new Promise((ok) => { startUsageWarm({ delayMs: 0, warm: async () => { throw new Error('disk gone'); }, log: ok }); });
+  assert.match(logged, /disk gone/);
+  let ran = 0;
+  startUsageWarm({ delayMs: 5, warm: async () => { ran += 1; } }).stop();
+  await new Promise((ok) => setTimeout(ok, 30));
+  assert.equal(ran, 0, 'stop() before the delay cancels it');
 });

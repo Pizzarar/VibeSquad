@@ -5129,6 +5129,34 @@ const USAGE_RESULT_TTL_MS = 5_000;
 const usageResults = new Map(); // request key -> { at, value }
 let usageQueue = Promise.resolve(); // one computation at a time: the sliced steps share the module caches
 
+/** The read phase of a rollup: folds the logs and refreshes git history into the module caches. Only reads; returns the folded files. */
+async function warmUsageInputs({ home, now, git } = {}) {
+  const warmed = await warmUsageCaches(home);
+  if (!git) {
+    await warmPooledMergedUnits(home, now); // an injected git (tests) keeps the sync single-repo path
+    await warmRouteChangedAt(now);
+  }
+  return warmed;
+}
+
+/** Runs only the read phase, in the same queue as getUsageAsync, so the next rollup starts from warm caches. It never adds
+ * anything up: no ledger write, no usage review. A request that arrives meanwhile waits for this read instead of repeating it. */
+export function warmUsageOnce(opts = {}) {
+  const p = usageQueue.then(async () => { await warmUsageInputs(opts); });
+  usageQueue = p.catch(() => {});
+  return p;
+}
+
+const USAGE_WARM_DELAY_MS = 5_000; // lets the server answer its first page loads before ~40 s of background reading
+/** Boot: one background warmUsageOnce() after `delayMs`. A failure is logged and the first Usage open reads the logs itself. */
+export function startUsageWarm({ delayMs = USAGE_WARM_DELAY_MS, warm = warmUsageOnce, log = (m) => console.warn(m) } = {}) {
+  const timer = setTimeout(async () => {
+    try { await warm(); } catch (err) { log(`usage warm-up failed: ${err?.message ?? err}`); }
+  }, delayMs);
+  timer.unref?.();
+  return { stop: () => clearTimeout(timer) };
+}
+
 /** getUsage() for request paths: warm caches off the loop, then the aggregate in slices. Same result as getUsage(opts). */
 export function getUsageAsync(opts = {}) {
   const key = JSON.stringify([opts.home ?? null, opts.since ?? null, opts.until ?? null, opts.squad ?? null, clampLeadLongThreshold(opts.leadLongThreshold), !!opts.usageReview?.suppressSchedule, !!opts.forExport]);
@@ -5141,11 +5169,7 @@ export function getUsageAsync(opts = {}) {
   const hit = usageInflight.get(key);
   if (hit) return hit;
   const p = usageQueue.then(async () => {
-    const warmed = await warmUsageCaches(opts.home);
-    if (!opts.git) {
-      await warmPooledMergedUnits(opts.home, opts.now); // an injected git (tests) keeps the sync single-repo path
-      await warmRouteChangedAt(opts.now);
-    }
+    const warmed = await warmUsageInputs(opts);
     const value = await drainSliced(usageSteps({ ...opts, warmed, noSyncGit: true })); // idea-518: steps read the warmed cache only
     if (ttl > 0) usageResults.set(key, { at: clock(), value });
     return value;
