@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { groupWaiting, isWaiting, mergeWaiting, visibleWaiting, waitingKey, type WaitingRow } from "./proposalsWaiting";
 import { setProposalCounts, setProposalStatus } from "./proposalCounts";
 import type { ApplyItem } from "./proposalApplyLogic";
+import { PhoneProposalApprovalContext } from "./ProposalApplyCard";
 import { useSkin } from "./useSkin";
 
 const POLL_MS = 15_000;
@@ -23,7 +24,8 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   /** Optional listener for already-loaded pending rows (e.g. Decide mock queue summary; zero extra fetches). */
   onWaitingChange?: (info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }) => void;
 }) {
-  const plain = useSkin();
+  const phoneApproval = useContext(PhoneProposalApprovalContext);
+  const plain = useSkin() && !phoneApproval;
   const [rows, setRows] = useState<WaitingRow[]>([]);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
