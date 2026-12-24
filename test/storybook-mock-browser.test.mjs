@@ -586,3 +586,54 @@ test("B10 Storybook skin OFF regression: original Storybook layout untouched", {
     assert.equal(await page.getByTestId("sb-tab-home").getAttribute("aria-selected"), "true");
   });
 });
+
+// The station (new look) keeps its own history: Back walks Storybook views in place and never opens the full-page takeover (?sb=).
+const stationState = page => page.evaluate(() => ({
+  station: !!document.querySelector("[data-testid=shell-v2-station-panel] [data-testid=storybook-view]"),
+  map: !!document.querySelector("[data-testid=sb-mock-map]"),
+  tab: document.querySelector(".sb-tab[aria-selected=true]")?.dataset.testid ?? null,
+  menu: !!document.querySelector("[data-testid=sb-mock-views-menu]"),
+  takeover: new URLSearchParams(location.search).has("sb"),
+}));
+const MAP = { station: true, map: true, tab: null, menu: false, takeover: false };
+const tabState = tab => ({ station: true, map: false, tab: `sb-tab-${tab}`, menu: false, takeover: false });
+/** Waits for the expected state, then checks it still holds once late history / focus work has landed. */
+async function expectState(page, want, label) {
+  for (let i = 0; i < 30 && JSON.stringify(await stationState(page)) !== JSON.stringify(want); i++) await page.waitForTimeout(100);
+  await page.waitForTimeout(200);
+  assert.deepEqual(await stationState(page), want, label);
+}
+async function openMockView(page, name) {
+  await page.getByTestId("sb-mock-views-btn").click();
+  await page.getByTestId(`sb-mock-view-${name}`).click();
+  await expectState(page, tabState(name), `open ${name}`);
+}
+
+test("B10 Storybook station: Back walks the Storybook views, story map included, then leaves", { skip }, async t => {
+  await openStorybookPage(t, {}, async ({ page, pageErrors }) => {
+    await page.getByTestId("sb-mock-map").waitFor();
+    await openMockView(page, "home");
+    await openMockView(page, "items");
+    await page.getByTestId("sb-mock-to-map").click();
+    await expectState(page, MAP, "Story map button");
+    await openMockView(page, "review");
+
+    await page.goBack();
+    await expectState(page, MAP, "Back 1: the story map between Items and Review");
+    await page.goBack();
+    await expectState(page, tabState("items"), "Back 2: Items");
+    await page.goBack();
+    await expectState(page, tabState("home"), "Back 3: Home tab");
+    await page.goBack();
+    await expectState(page, MAP, "Back 4: the first story map");
+    await page.goForward();
+    await expectState(page, tabState("home"), "Forward: Home tab again");
+    await page.goBack();
+    await expectState(page, MAP, "Back again: the first story map");
+
+    await page.goBack();
+    await page.getByTestId("storybook-view").waitFor({ state: "detached" });
+    assert.equal(new URL(page.url()).searchParams.has("sb"), false, "leaving the station does not open the takeover");
+    assert.deepEqual(pageErrors, []);
+  });
+});

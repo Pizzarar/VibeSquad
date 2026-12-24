@@ -972,13 +972,17 @@ export type SbNavState = {
   depth: number;
   fromTab: SbTab | null; // tab of the previous nav entry (what Back returns to), null at depth 0
   fromSel: string | null; // that entry's selection in its tab (an entity id) when it is a sheet
+  view?: SbStationView; // new-look station only: the story map or the tabs. Absent in the full-page Storybook.
+  fromView?: SbStationView; // the previous nav entry's view, when it had one
 };
+export type SbStationView = "map" | "tabs";
 
 export function initialSbNav(): SbNavState {
   return { tab: "home", sel: { ...EMPTY_SB_SEL }, questMode: "arcs", scope: "problems", checks: null, scrollTop: 0, depth: 0, fromTab: null, fromSel: null };
 }
 
 export function isSameSbNav(a: SbNavState, b: SbNavState): boolean {
+  if (a.view !== b.view) return false;
   if (a.tab !== b.tab || a.questMode !== b.questMode || a.scope !== b.scope) return false;
   if (a.sel[a.tab] !== b.sel[b.tab]) return false;
   return (a.checks?.join(",") ?? "") === (b.checks?.join(",") ?? "");
@@ -986,14 +990,18 @@ export function isSameSbNav(a: SbNavState, b: SbNavState): boolean {
 
 export function nextSbNav(
   cur: SbNavState,
-  patch: { tab?: SbTab; sel?: Partial<Record<SbTab, string | null>>; questMode?: SbQuestMode; scope?: FindingScope; checks?: string[] | null; scrollTop?: number },
+  patch: { tab?: SbTab; sel?: Partial<Record<SbTab, string | null>>; questMode?: SbQuestMode; scope?: FindingScope; checks?: string[] | null; scrollTop?: number; view?: SbStationView },
 ): SbNavState {
   const tab = patch.tab ?? cur.tab;
   const sel = patch.sel ? { ...cur.sel, ...patch.sel } : { ...cur.sel };
   const questMode = patch.questMode ?? cur.questMode;
   const scope = patch.scope ?? cur.scope;
   const checks = patch.checks !== undefined ? patch.checks : cur.checks;
-  return { tab, sel, questMode, scope, checks, scrollTop: patch.scrollTop ?? 0, depth: cur.depth + 1, fromTab: cur.tab, fromSel: cur.sel[cur.tab] };
+  const view = patch.view ?? cur.view;
+  return {
+    tab, sel, questMode, scope, checks, scrollTop: patch.scrollTop ?? 0, depth: cur.depth + 1, fromTab: cur.tab, fromSel: cur.sel[cur.tab],
+    ...(view ? { view } : {}), ...(cur.view ? { fromView: cur.view } : {}),
+  };
 }
 
 export function readSbNav(state: unknown): SbNavState | null {
@@ -1014,13 +1022,17 @@ export function readSbNav(state: unknown): SbNavState | null {
   const depth = typeof r.depth === "number" && Number.isFinite(r.depth) && r.depth >= 0 ? r.depth : 0;
   const fromTab = typeof r.fromTab === "string" && Object.hasOwn(SB_TAB_LABEL, r.fromTab) ? (r.fromTab as SbTab) : null;
   const fromSel = typeof r.fromSel === "string" ? r.fromSel : null;
-  return { tab, sel, questMode, scope, checks, scrollTop, depth, fromTab, fromSel };
+  const view = readStationView(r.view);
+  const fromView = readStationView(r.fromView);
+  return { tab, sel, questMode, scope, checks, scrollTop, depth, fromTab, fromSel, ...(view ? { view } : {}), ...(fromView ? { fromView } : {}) };
 }
+const readStationView = (v: unknown): SbStationView | null => (v === "map" || v === "tabs" ? v : null);
 
 /** Crumb label = what history.back() really returns to: the previous nav entry (its tab name, or its sheet's name on a same-tab hop).
  * Only inside Storybook (depth > 0 means the previous entry is ours). nameOf resolves a sheet id to its display name. */
-export function sheetBackLabel(nav: Pick<SbNavState, "tab" | "fromTab" | "depth"> & { fromSel?: string | null }, nameOf?: (tab: SbTab, id: string) => string | null | undefined): string | null {
+export function sheetBackLabel(nav: Pick<SbNavState, "tab" | "fromTab" | "depth" | "fromView"> & { fromSel?: string | null }, nameOf?: (tab: SbTab, id: string) => string | null | undefined): string | null {
   if (!SB_SHEET_TABS.has(nav.tab) || !nav.fromTab || nav.depth <= 0) return null;
+  if (nav.fromView === "map") return "← Story map";
   if (nav.fromTab === nav.tab && nav.fromSel) return `← ${nameOf?.(nav.tab, nav.fromSel) ?? nav.fromSel}`;
   return `← ${SB_TAB_LABEL[nav.fromTab]}`;
 }

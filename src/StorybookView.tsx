@@ -11,7 +11,7 @@ import {
   FINDING_SCOPE_HELP, FINDING_SCOPE_LABEL, effectiveScope, problemCount, scopeCounts, scopeItems, type FindingScope,
   entityKey, indexEntities, auditCounts, buildTextChanges, canMarkChangesSeen, type SbChanges, interpretLoad, interpretRefresh, questChains, shortSha, toggleCategory, cleanTodo,
   speakerKeyOf,
-  EMPTY_SB_SEL, initialSbNav, isSameSbNav, nextSbNav, readSbNav, sbCloseSteps, sheetBackLabel, type SbNavState, type SbQuestMode, type SbTab,
+  EMPTY_SB_SEL, initialSbNav, isSameSbNav, nextSbNav, readSbNav, sbCloseSteps, sheetBackLabel, type SbNavState, type SbQuestMode, type SbStationView, type SbTab,
   type EntityIndex, type LoadState, type SbCategory, type SbEntity, type SbFinding, type SbSnapshot, type ListItem,
 } from "./storybookLogic";
 import { closeBlueprint, getBlueprintTarget, takeBlueprintReplace } from "./blueprintNavigation";
@@ -1768,6 +1768,9 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const finalMock = useSkin();
   const lightTheme = useLightTheme();
   const inMockFrame = useStationMockFrame();
+  // New-look station: its history entries keep the URL as it is and carry { sbStation }, never ?sb= / { sb }, which mean the full-page
+  // takeover (Back onto one would open it over the station). Each entry also says whether the story map or the tabs were showing.
+  const inStation = finalMock && inMockFrame;
   useStationFrameTitle(finalMock && inMockFrame ? (name ? `Storybook: ${name}` : "Storybook") : null);
   const [state, setState] = useState<LoadState>(initial ? { kind: "ok", snap: initial } : { kind: "loading" });
   const [mockView, setMockView] = useState<"map" | "tabs">("map");
@@ -1813,6 +1816,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     setScope(next.scope);
     setChecks(next.checks ? new Set(next.checks) : null);
     setNavView(next);
+    if (next.view) setMockView(next.view);
     if (restoreScroll !== null) {
       pendingScrollRef.current = restoreScroll;
       setScrollTick((n) => n + 1);
@@ -1820,34 +1824,46 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   }, []);
 
   const pushNav = useCallback((
-    patch: { tab?: Tab; sel?: Partial<Record<Tab, string | null>>; questMode?: QuestMode; scope?: FindingScope; checks?: string[] | null },
+    patch: { tab?: Tab; sel?: Partial<Record<Tab, string | null>>; questMode?: QuestMode; scope?: FindingScope; checks?: string[] | null; view?: SbStationView },
     opts?: { restoreTabScroll?: boolean; skipScroll?: boolean },
   ) => {
-    const cur = navRef.current;
+    const cur: SbNavState = inStation ? { ...navRef.current, view: navRef.current.view ?? "map" } : navRef.current;
     const curScroll = rootRef.current?.scrollTop ?? 0;
     tabScrollRef.current[cur.tab] = curScroll;
     const destTab = patch.tab ?? cur.tab;
     const destScroll = opts?.restoreTabScroll ? (tabScrollRef.current[destTab] ?? 0) : 0;
-    const next = nextSbNav(cur, { ...patch, scrollTop: destScroll });
+    // In the station every move lands on the tabs, unless it asks for the map.
+    const next = nextSbNav(cur, { ...patch, scrollTop: destScroll, ...(inStation ? { view: patch.view ?? "tabs" } : {}) });
     if (isSameSbNav(cur, next)) return;
     if (typeof history !== "undefined") {
       const curState = history.state && typeof history.state === "object" ? history.state : {};
-      history.replaceState({ ...curState, sb: projectId, sbNav: { ...cur, scrollTop: curScroll } }, "", withSb(projectId));
-      history.pushState({ sb: projectId, sbNav: next }, "", withSb(projectId));
+      const left = { ...cur, scrollTop: curScroll };
+      if (inStation) {
+        history.replaceState({ ...curState, sbStation: projectId, sbNav: left }, "");
+        history.pushState({ sbStation: projectId, sbNav: next }, "");
+      } else {
+        history.replaceState({ ...curState, sb: projectId, sbNav: left }, "", withSb(projectId));
+        history.pushState({ sb: projectId, sbNav: next }, "", withSb(projectId));
+      }
     }
     applyNav(next, opts?.skipScroll ? null : destScroll);
-  }, [projectId, applyNav]);
+  }, [projectId, applyNav, inStation]);
 
   useEffect(() => {
     if (typeof history === "undefined") return;
-    const st = history.state as { sb?: unknown } | null;
-    const saved = st?.sb === projectId ? readSbNav(history.state) : null; // another project's entry must not seed this one
+    const st = history.state as { sb?: unknown; sbStation?: unknown } | null;
+    const saved = (inStation ? st?.sbStation : st?.sb) === projectId ? readSbNav(history.state) : null; // another project's entry must not seed this one
     if (saved) applyNav(saved, saved.scrollTop);
-  }, [projectId, applyNav]);
+  }, [projectId, applyNav, inStation]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onPop = () => {
+      if (inStation) {
+        const own = (history.state as { sbStation?: unknown } | null)?.sbStation === projectId ? readSbNav(history.state) : null;
+        if (own) applyNav(own, own.scrollTop); // any other entry is not ours: App and the station strip land it
+        return;
+      }
       if (urlProject() !== projectId) return;
       const st = history.state as { sb?: unknown } | null;
       const restored = (st?.sb === projectId ? readSbNav(history.state) : null) ?? initialSbNav();
@@ -1855,7 +1871,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [projectId, applyNav]);
+  }, [projectId, applyNav, inStation]);
 
   // Restore the pending scroll only once the snapshot content is rendered, and retry for a few frames while the page is still too short
   // (a sheet reaching full height, a reload before the snapshot loads), then give up so a stale target never hijacks later scrolling.
@@ -2165,7 +2181,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     setTimeout(() => el.classList.remove("sb-flash"), 1800);
   }, [jump, tab, sel.quests]);
 
-  const backLabel = sheetBackLabel({ tab, fromTab: navView.fromTab, fromSel: navView.fromSel, depth: navView.depth }, (t, id) => {
+  const backLabel = sheetBackLabel({ tab, fromTab: navView.fromTab, fromSel: navView.fromSel, fromView: navView.fromView, depth: navView.depth }, (t, id) => {
     const kinds = t === "world" ? ["location"] : t === "cast" ? ["character", "enemy", "trader"] : ["item"];
     for (const k of kinds) { const e = idx.get(k, id); if (e?.display) return e.display; }
     return null;
@@ -2264,6 +2280,10 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     const handleFixBreak = (b: StoryMapBreak) => {
       draftToOverlord(`Fix Storybook break: ${b.title}\n${b.desc}\nProject: ${name}\n`);
     };
+    const showMap = () => {
+      if (inStation) pushNav({ view: "map" });
+      else setMockView("map");
+    };
     const openClassicTab = (t: Tab) => {
       setViewsOpen(false);
       setMockView("tabs");
@@ -2287,13 +2307,13 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
               <button type="button" className="mock-t" data-testid="sb-mock-riff" disabled={!snap} onClick={() => handleRiff(currentNode)}>Riff on this scene</button>
             </>
           ) : (
-            <button type="button" className="mock-t" data-testid="sb-mock-to-map" onClick={() => setMockView("map")}>← Story map</button>
+            <button type="button" className="mock-t" data-testid="sb-mock-to-map" onClick={showMap}>← Story map</button>
           )}
           <div className="sb-mock-views-wrap">
             <button type="button" className="mock-t" data-testid="sb-mock-views-btn" aria-expanded={viewsOpen} onClick={() => setViewsOpen(o => !o)}>Views ▾</button>
             {viewsOpen && (
               <div className="sb-mock-views-menu" role="menu" aria-label="Storybook views" data-testid="sb-mock-views-menu">
-                <button type="button" role="menuitem" className="mock-t" aria-current={mockView === "map" ? "true" : undefined} onClick={() => { setViewsOpen(false); setMockView("map"); }}>Story map</button>
+                <button type="button" role="menuitem" className="mock-t" aria-current={mockView === "map" ? "true" : undefined} onClick={() => { setViewsOpen(false); showMap(); }}>Story map</button>
                 {TABS.filter(t => t.built).map(({ id: t, label }) => (
                   <button key={t} type="button" role="menuitem" className="mock-t" data-testid={`sb-mock-view-${t}`} aria-current={mockView === "tabs" && tab === t ? "true" : undefined} onClick={() => openClassicTab(t)}>
                     {label}{t === "problems" ? ` (${problems})` : ""}
