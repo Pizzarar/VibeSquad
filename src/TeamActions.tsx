@@ -64,9 +64,14 @@ export function buildName(i: NameInput): { title: string; labels: Record<string,
   return { title, labels };
 }
 
+// Top-most modal owns Escape, so closing a dialog stacked over Settings leaves Settings open.
+const openModalStack: symbol[] = [];
+
 export function Modal(props: { title: string; onClose: () => void; children: React.ReactNode; footer?: React.ReactNode; wide?: boolean; className?: string }) {
   const { onClose } = props;
   const openerRef = useRef(document.activeElement as HTMLElement | null); // render-time: before autoFocus children run
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     const opener = openerRef.current;
     return () => {
@@ -76,10 +81,22 @@ export function Modal(props: { title: string; onClose: () => void; children: Rea
     };
   }, []);
   useEffect(() => {
-    const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const id = Symbol("modal");
+    openModalStack.push(id);
+    const k = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (openModalStack[openModalStack.length - 1] !== id) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current();
+    };
     window.addEventListener("keydown", k);
-    return () => window.removeEventListener("keydown", k);
-  }, [onClose]);
+    return () => {
+      window.removeEventListener("keydown", k);
+      const idx = openModalStack.lastIndexOf(id);
+      if (idx >= 0) openModalStack.splice(idx, 1);
+    };
+  }, []);
   return (
     <div className="modal-back" onMouseDown={onClose}>
       <div className={`modal ${props.wide ? "wide" : ""} ${props.className ?? ""}`} onMouseDown={(e) => e.stopPropagation()} role="dialog" aria-label={props.title}>

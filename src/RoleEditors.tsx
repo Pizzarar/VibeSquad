@@ -12,6 +12,7 @@ import { ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { registryLabel } from "../server/coordinator-profiles.mjs";
 
 const provLabel = (p: string) => registryLabel(p, true) ?? p;
+const roleDisplayName = (key: string, name: string) => (key === "brainstorm" && name === "Brainstorm" ? "Buddy" : name);
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const splitTools = (v: string) => [...new Set(v.split(/[\s,]+/).map((x) => x.trim().toLowerCase()).filter(Boolean))];
@@ -186,7 +187,8 @@ export function RoleEditorSection() {
     select(to);
     focusAfter(`#role-tab-${CSS.escape(to)}`);
   };
-  const unsavedNames = keys.filter((k) => draftDirty(roles[k], drafts[k])).map((k) => roles[k].name);
+  const unsavedNames = keys.filter((k) => draftDirty(roles[k], drafts[k])).map((k) => roleDisplayName(k, roles[k].name));
+  const displayName = roleDisplayName(key, draft.name);
   const addable = providers.filter((p) => !p.disabled && (p.status === "active" || p.status === "trial") && !draft.providers.includes(p.id));
   const onDiscard = () => {
     setDrafts((all) => {
@@ -207,7 +209,7 @@ export function RoleEditorSection() {
         const { [key]: _drop, ...rest } = all;
         return rest;
       });
-      setStatus({ ok: true, text: `Saved ${draft.name}.` });
+      setStatus({ ok: true, text: `Saved ${displayName}.` });
     } catch (e) {
       setStatus({ ok: false, text: errText(e) });
     } finally {
@@ -219,11 +221,11 @@ export function RoleEditorSection() {
     <section ref={rootRef} className="ts-team re-section" data-testid="role-editor-section" data-setting-id="role-editor">
       <div className="ts-scale-head" style={{ marginBottom: 8 }}>
         <div>
-          <div className="field-label">ROLES (prompt · tools · modes)</div>
+          <div className="field-label">ROLES (what each agent does)</div>
           <div className="muted small">
-            A role is a job, not a model: the model comes from the tier ladder below. A spawn uses the first provider in the
+            A role is a job, not a model: the model comes from the levels below. A new agent uses the first service in the
             list that is not at its usage limit.
-            {rolesSource === "v1" && " Nothing saved yet: these roles are built from your legacy profiles. The first save stores them (backup: profiles.json.bak-p5)."}
+            {rolesSource === "v1" && " Nothing saved yet: these roles are built from your older profiles. The first save stores them (backup: profiles.json.bak-p5)."}
           </div>
         </div>
       </div>
@@ -245,7 +247,7 @@ export function RoleEditorSection() {
               onClick={() => select(k)}
               onKeyDown={onTabKey}
             >
-              {roles[k].name}
+              {roleDisplayName(k, roles[k].name)}
               <span className="re-tier-pip" data-tier={roles[k].tier}>{roles[k].tier}</span>
               {unsaved && <span className="re-dot" title="Unsaved changes" aria-label="unsaved changes" />}
             </button>
@@ -254,10 +256,10 @@ export function RoleEditorSection() {
       </div>
       <div className="re-body" role="tabpanel" id="role-editor-panel" aria-labelledby={`role-tab-${key}`}>
         <div className="row2">
-          <Field label="ROLE NAME">
+          <Field label="NAME">
             <input value={draft.name} data-testid="role-name" onChange={(e) => upd({ name: e.target.value })} />
           </Field>
-          <Field label="TIER (default rung of the ladder)">
+          <Field label="DEFAULT LEVEL">
             <select value={draft.tier} data-testid="role-tier" onChange={(e) => upd({ tier: e.target.value as Tier })}>
               {TIERS.map((t) => (
                 <option key={t} value={t}>{t}</option>
@@ -265,10 +267,10 @@ export function RoleEditorSection() {
             </select>
           </Field>
         </div>
-        <Field label="PROMPT (shared across projects)">
+        <Field label="INSTRUCTIONS (shared across projects)">
           <textarea rows={5} value={draft.prompt} data-testid="role-prompt" onChange={(e) => upd({ prompt: e.target.value })} />
         </Field>
-        <Field label="TOOLS (extra MCP servers, comma separated)">
+        <Field label="EXTRA TOOLS (separated by commas)">
           <input
             value={cur.toolsText}
             placeholder="playwright, vibesquad"
@@ -276,15 +278,15 @@ export function RoleEditorSection() {
             onChange={(e) => put({ ...cur, toolsText: e.target.value })}
           />
         </Field>
-        <div className="field-label" style={{ marginTop: 4 }}>PROVIDERS &amp; MODES (first = preferred, the rest are the failover order)</div>
+        <div className="field-label" style={{ marginTop: 4 }}>SERVICES &amp; MODES (first choice first, then backups)</div>
         <table className="re-table" data-testid="role-modes-table">
           <thead>
             <tr>
               <th>#</th>
-              <th>Provider</th>
-              <th>Mode ID</th>
-              <th title="The ladder rung's effort wins; this is used when the rung has none. Blank = the provider's default.">
-                Effort (if the rung has none)
+              <th>Service</th>
+              <th>Work mode</th>
+              <th title="The model level's thinking effort wins; this is used only when the level leaves it blank. Blank = the service's default.">
+                Thinking effort (backup)
               </th>
               <th aria-label="actions" />
             </tr>
@@ -321,7 +323,7 @@ export function RoleEditorSection() {
                       // Blank = explicitly cleared (null), so a shipped role's effort does not snap back on save.
                       onChange={(e) => updMode(fam, { effort: e.target.value || null })}
                     >
-                      <EffortOptions value={effort} blank="provider default" />
+                      <EffortOptions value={effort} blank="service default" />
                     </select>
                   </td>
                   <td className="re-actions">
@@ -365,7 +367,7 @@ export function RoleEditorSection() {
         )}
         <div className="re-save">
           <button type="button" className="btn ok small" data-testid="save-role-btn" disabled={busy || !dirty} onClick={() => void onSave()}>
-            {busy ? "Saving…" : `Save role (${draft.name})`}
+            {busy ? "Saving…" : `Save role (${displayName})`}
           </button>
           {dirty && (
             <button type="button" className="btn ghost small" data-testid="discard-role-btn" disabled={busy} onClick={onDiscard}>
@@ -415,15 +417,15 @@ export function LadderEditorSection() {
   if (!ladder) {
     return (
       <section className="ts-team re-section" data-testid="ladder-editor-section" data-setting-id="ladder-editor">
-        <div className="field-label">TIER LADDER</div>
-        <div className="muted small">Loading ladder…</div>
+        <div className="field-label">MODEL LEVELS</div>
+        <div className="muted small">Loading model levels…</div>
       </section>
     );
   }
   const provs = Object.keys(ladder);
   const cellOf = (fam: string, tier: Tier): LadderRung => edits[fam]?.[tier] ?? ladder[fam]?.[tier] ?? {};
   const usedBy = (tier: Tier) =>
-    Object.entries(roles ?? {}).filter(([k, r]) => !isHiddenRoleKey(k) && r.tier === tier).map(([, r]) => r).map((r) => r.name).join(", ");
+    Object.entries(roles ?? {}).filter(([k, r]) => !isHiddenRoleKey(k) && r.tier === tier).map(([k, r]) => roleDisplayName(k, r.name)).join(", ");
   const defOf = (fam: string, tier: Tier) => ladderDefaults?.[fam]?.[tier] ?? {};
   const cellChanged = (fam: string, tier: Tier) =>
     edits[fam]?.[tier] !== undefined &&
@@ -453,7 +455,7 @@ export function LadderEditorSection() {
       }
       await saveLadderRungs(patch);
       setEdits({});
-      setStatus({ ok: true, text: "Ladder saved." });
+      setStatus({ ok: true, text: "Levels saved." });
     } catch (e) {
       setStatus({ ok: false, text: errText(e) });
     } finally {
@@ -467,11 +469,11 @@ export function LadderEditorSection() {
 
   return (
     <section ref={rootRef} className="ts-team re-section" data-testid="ladder-editor-section" data-setting-id="ladder-editor">
-      <div className="field-label">TIER LADDER (provider × top | mid | cheap)</div>
+      <div className="field-label">MODEL LEVELS (top, mid, and low-cost)</div>
       <div className="muted small" style={{ marginBottom: 8 }}>
-        Each spawn uses one tier: high-stakes work uses Top, simple mechanical work uses Cheap, and everything else uses the
-        role&apos;s own tier. The provider the spawn lands on picks the row. A rung&apos;s effort wins over the role&apos;s;
-        if neither sets one, the provider default applies.
+        Each new agent picks a level: big or risky work uses Top, quick routine work uses Cheap, and everything else uses the
+        role&apos;s default level. The level&apos;s thinking effort overrides the role&apos;s; if blank, the service uses its
+        own default.
       </div>
       <table className="re-table re-ladder" data-testid="ladder-table">
         <thead>
@@ -505,7 +507,7 @@ export function LadderEditorSection() {
                       <WrapField
                         value={r.model ?? ""}
                         aria-label={`${provLabel(fam)} ${tier} model`}
-                        placeholder={def.model ?? "(provider model)"}
+                        placeholder={def.model ?? "service default"}
                         data-testid={`ladder-model-${fam}-${tier}`}
                         onValue={(v) => set(fam, tier, "model", v)}
                       />
@@ -516,7 +518,7 @@ export function LadderEditorSection() {
                         data-testid={`ladder-effort-${fam}-${tier}`}
                         onChange={(e) => set(fam, tier, "effort", e.target.value)}
                       >
-                        <EffortOptions value={effort} blank={def.effort ? `default (${def.effort})` : "role's effort"} />
+                        <EffortOptions value={effort} blank={def.effort ? `default (${def.effort})` : "use role default"} />
                       </select>
                       {fable && (
                         <div className="small re-bad" role="alert">Fable is picked per spawn only; it can&apos;t be a ladder rung.</div>
@@ -543,7 +545,7 @@ export function LadderEditorSection() {
       </table>
       <div className="re-save">
         <button type="button" className="btn ok small" data-testid="save-ladder-btn" disabled={busy || !dirty} onClick={() => void onSave()}>
-          {busy ? "Saving…" : "Save ladder"}
+          {busy ? "Saving…" : "Save levels"}
         </button>
         {dirty && (
           <button
