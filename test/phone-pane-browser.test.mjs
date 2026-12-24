@@ -888,6 +888,96 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
           }
         }
 
+        // idea-3658 follow-up: Landscape at 1085x800 and 1100x800 fills the frame within 2px with no overflow
+        await pane.getByTestId("phone-rotate-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-resolution"]')?.textContent === "256×144",
+          null,
+          { timeout: 10_000 },
+        );
+        for (const vp of [
+          { width: 1085, height: 800 },
+          { width: 1100, height: 800 },
+        ]) {
+          await page.setViewportSize(vp);
+          await page.waitForTimeout(100);
+          const wrapBox = await pane.locator(".pp-frame-wrap").boundingBox();
+          const frameBox = await pane.getByTestId("phone-screen-frame").boundingBox();
+          const canvasBox = await canvas.boundingBox();
+          assert.ok(wrapBox && frameBox && canvasBox);
+          assert.ok(
+            frameBox.width <= wrapBox.width + 1 && frameBox.height <= wrapBox.height + 1,
+            `landscape ${vp.width}x${vp.height}: frame ${JSON.stringify(frameBox)} overflows wrap ${JSON.stringify(wrapBox)}`,
+          );
+          assert.ok(
+            Math.abs((frameBox.width - 12) - canvasBox.width) <= 1.5 &&
+              Math.abs((frameBox.height - 12) - canvasBox.height) <= 1.5,
+            `landscape ${vp.width}x${vp.height}: canvas ${JSON.stringify(canvasBox)} must fill frame inner box ${JSON.stringify(frameBox)}`,
+          );
+          const videoAspect = 256 / 144;
+          const canvasAspect = canvasBox.width / canvasBox.height;
+          const fittedW = videoAspect > canvasAspect ? canvasBox.width : canvasBox.height * videoAspect;
+          const fittedH = videoAspect > canvasAspect ? canvasBox.width / videoAspect : canvasBox.height;
+          assert.ok(
+            Math.abs(canvasBox.width - fittedW) <= 2 && Math.abs(canvasBox.height - fittedH) <= 2,
+            `landscape ${vp.width}x${vp.height}: picture (${fittedW.toFixed(1)}x${fittedH.toFixed(1)}) must fill canvas (${canvasBox.width.toFixed(1)}x${canvasBox.height.toFixed(1)}) within 2px`,
+          );
+        }
+        // Rotate back to portrait
+        await pane.getByTestId("phone-rotate-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-resolution"]')?.textContent === "144×256",
+          null,
+          { timeout: 10_000 },
+        );
+
+        // idea-3658 follow-up: Stuck overlay at a short window height keeps title reachable at scrollTop=0 and button clickable after scrolling
+        await page.setViewportSize({ width: 1085, height: 520 });
+        await page.waitForTimeout(100);
+        srv.fakeHost.fail.stop = 10;
+        await pane.getByTestId("phone-disconnect-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "ended",
+          null,
+          { timeout: 5_000 },
+        );
+        await new Promise((r) => setTimeout(r, 80));
+        await pane.getByTestId("phone-connect-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "stuck",
+          null,
+          { timeout: 5_000 },
+        );
+        await page.waitForTimeout(80);
+        const shortStuckCheck = await page.evaluate(() => {
+          const ov = document.querySelector('[data-testid="phone-state-overlay"]');
+          const title = ov?.querySelector(".pp-overlay-title");
+          if (!ov || !title) return null;
+          ov.scrollTop = 0;
+          const ovRect = ov.getBoundingClientRect();
+          const titleRect = title.getBoundingClientRect();
+          return {
+            scrollHeight: ov.scrollHeight,
+            clientHeight: ov.clientHeight,
+            titleTop: Number(titleRect.top.toFixed(1)),
+            ovTop: Number(ovRect.top.toFixed(1)),
+            titleReachable: titleRect.top >= ovRect.top - 1 && titleRect.bottom <= ovRect.bottom + 1,
+          };
+        });
+        assert.ok(shortStuckCheck, "short stuck check expected overlay and title");
+        assert.equal(shortStuckCheck.titleReachable, true, `short stuck overlay title must be reachable at top: ${JSON.stringify(shortStuckCheck)}`);
+        srv.fakeHost.fail.stop = 0;
+        const resetBtn = pane.getByTestId("phone-reset-btn");
+        await resetBtn.scrollIntoViewIfNeeded();
+        await resetBtn.click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live",
+          null,
+          { timeout: 10_000 },
+        );
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.waitForTimeout(100);
+
         // 390px narrow layout check & N1 focus-bar + bottom-edge tap check & screenshot
         await page.evaluate(() => {
           const el = document.querySelector('[data-testid="phone-pane"]');
@@ -1328,6 +1418,45 @@ test("S-L3/L4: component coverage with stubbed VideoDecoder & WebSocket (delta d
         assert.equal(throwCheck[0].closedCount, 1, "decoder.close() must be called once when configure throws");
         const errText = await pane.getByTestId("phone-error-banner").innerText();
         assert.equal(errText.includes("Video decoder error:"), false, `error banner must be plain English, got: ${errText}`);
+
+        // 4. idea-3658 follow-up: 1080x2400 tall phone ratio fills frame within 2px at 1085x800 and 1100x800 with no overflow
+        await page.evaluate(() => {
+          const ws = window.__phoneTest.sockets[window.__phoneTest.sockets.length - 1];
+          ws._injectMessage(JSON.stringify({ t: "config", codec: "avc1.42C01E", width: 1080, height: 2400, name: "Tall Phone" }));
+        });
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-resolution"]')?.textContent === "1080×2400",
+          null,
+          { timeout: 5_000 },
+        );
+        for (const vp of [
+          { width: 1085, height: 800 },
+          { width: 1100, height: 800 },
+        ]) {
+          await page.setViewportSize(vp);
+          await page.waitForTimeout(100);
+          const wrapBox = await pane.locator(".pp-frame-wrap").boundingBox();
+          const frameBox = await pane.getByTestId("phone-screen-frame").boundingBox();
+          const canvasBox = await canvas.boundingBox();
+          assert.ok(wrapBox && frameBox && canvasBox);
+          assert.ok(
+            frameBox.width <= wrapBox.width + 1 && frameBox.height <= wrapBox.height + 1,
+            `1080x2400 ${vp.width}x${vp.height}: frame ${JSON.stringify(frameBox)} overflows wrap ${JSON.stringify(wrapBox)}`,
+          );
+          assert.ok(
+            Math.abs((frameBox.width - 12) - canvasBox.width) <= 1.5 &&
+              Math.abs((frameBox.height - 12) - canvasBox.height) <= 1.5,
+            `1080x2400 ${vp.width}x${vp.height}: canvas ${JSON.stringify(canvasBox)} must fill frame inner box ${JSON.stringify(frameBox)}`,
+          );
+          const videoAspect = 1080 / 2400;
+          const canvasAspect = canvasBox.width / canvasBox.height;
+          const fittedW = videoAspect > canvasAspect ? canvasBox.width : canvasBox.height * videoAspect;
+          const fittedH = videoAspect > canvasAspect ? canvasBox.width / videoAspect : canvasBox.height;
+          assert.ok(
+            Math.abs(canvasBox.width - fittedW) <= 2 && Math.abs(canvasBox.height - fittedH) <= 2,
+            `1080x2400 ${vp.width}x${vp.height}: picture (${fittedW.toFixed(1)}x${fittedH.toFixed(1)}) must fill canvas (${canvasBox.width.toFixed(1)}x${canvasBox.height.toFixed(1)}) within 2px`,
+          );
+        }
       },
     );
   } finally {
