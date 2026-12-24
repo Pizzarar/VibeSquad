@@ -418,3 +418,32 @@ test("direct sha/branch/workId matching fixes false built-not-live while preserv
   const confirmed = confirmedBuiltNotLivePieces(out.groups, timing, feed);
   assert.deepEqual(confirmed.map((p) => p.title), ["Really unlanded"]);
 });
+
+test("reused branch name never marks a newer work item live from another unit's history landing", () => {
+  const { out } = build({
+    laneFeatureUnits: {
+      [`${P}/core`]: [plan("w-new", "done", { feature: "Chat", branch: "hub-chat-across-handoffs" })],
+    },
+    work: [
+      work("w-new", "done", {
+        nextAction: "New chat handoff fix",
+        publish: { state: "published", sha: "2".repeat(40) },
+      }),
+    ],
+    history: [
+      hUnit("hub-chat-across-handoffs", {
+        workId: "w-old",
+        landedAt: ago(8),
+        landedSha: "1".repeat(40),
+        inRunningVersion: true,
+      }),
+    ],
+    historyMeta: { runningVersionState: "checked" },
+  });
+
+  const all = [...out.groups, ...out.live];
+  const piece = all.flatMap((g) => g.pieces).find((p) => p.title.includes("New chat handoff fix") || p.key.includes("w-new"));
+  assert.ok(piece, "expected piece for w-new");
+  assert.equal(piece.state, "built", "must not infer live from an older unit's landing on a reused branch");
+  assert.equal(out.live.length, 0);
+});

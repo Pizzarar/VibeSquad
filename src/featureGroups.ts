@@ -247,8 +247,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (wk && wk !== k) addByUnit(wk, u);
   }
   /** A finished unit is live only when history has its landing, nothing newer waits to land, and (on a checked repo) the running server contains it. */
-  const landedUnit = (id: string, planFallback?: Planned) => {
-    const recs = byUnit.get(id) ?? [];
+  const landedInRecs = (recs: typeof historyUnits, planFallback?: Planned) => {
     const landedAt = Math.max(0, ...recs.map(u => u.landedAt ?? 0));
     const builtAt = Math.max(0, ...recs.map(u => u.builtAt ?? 0));
     if (builtAt > landedAt) return false;
@@ -269,6 +268,20 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const extraW = w as { landedSha?: string; landing?: { sha?: string } };
     return [w.publish?.sha, extraW.landedSha, extraW.landing?.sha].map(v => low(clean(v))).filter(Boolean);
   };
+  const shaMatch = (a: string, b: string) => !!a && !!b && (a.startsWith(b) || b.startsWith(a));
+  const recsForUnit = (recs: typeof historyUnits, unitId: string) => {
+    if (!unitId) return recs;
+    const w = works.get(unitId);
+    const shas = workShasOf(w);
+    return recs.filter(u => {
+      const uWork = low(clean(u.workId));
+      const uSha = low(clean(u.landedSha));
+      if (uWork && uWork !== unitId && canonical(uWork) !== unitId) return false;
+      if (shas.length > 0 && uSha && !shas.some(s => shaMatch(uSha, s))) return false;
+      return true;
+    });
+  };
+  const landedUnit = (id: string, planFallback?: Planned) => landedInRecs(recsForUnit(byUnit.get(id) ?? [], id), planFallback);
   const workHasRecordedCode = (w: SchedulerWork | undefined): boolean => {
     if (!w) return false;
     if (w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
@@ -282,7 +295,6 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (recs.some(u => (u.landedAt ?? 0) > 0 || (u.builtAt ?? 0) > 0 || !!clean(u.landedSha))) return true;
     return workHasRecordedCode(works.get(unitId));
   };
-  const shaMatch = (a: string, b: string) => !!a && !!b && (a.startsWith(b) || b.startsWith(a));
   const hasDirectLanding = (w: SchedulerWork | undefined): boolean => {
     if (!w) return false;
     if (w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
@@ -301,12 +313,16 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     // Checked repo with no direct workRunning verdict: require a matching history unit verified in the running version.
     const w = works.get(wid);
     const shas = workShasOf(w);
-    const branches = branchesOfUnit.get(canonical(wid)) ?? new Set<string>();
-    const hits = historyUnits.filter(u =>
-      low(u.workId) === wid || canonical(low(u.unit)) === canonical(wid)
-      || branches.has(low(u.unit))
-      || (shas.length > 0 && !!clean(u.landedSha) && shas.some(s => shaMatch(low(u.landedSha), s))),
-    );
+    const hits = historyUnits.filter(u => {
+      const uWork = low(clean(u.workId));
+      const uSha = low(clean(u.landedSha));
+      // Never attribute another work item's or commit's landing (e.g. from a reused branch name).
+      if (uWork && uWork !== wid) return false;
+      if (shas.length > 0 && uSha && !shas.some(s => shaMatch(uSha, s))) return false;
+      return uWork === wid
+        || (shas.length > 0 && !!uSha && shas.some(s => shaMatch(uSha, s)))
+        || canonical(low(u.unit)) === canonical(wid);
+    });
     const landedAt = Math.max(0, ...hits.map(u => u.landedAt ?? 0));
     const builtAt = Math.max(0, ...hits.map(u => u.builtAt ?? 0));
     if (landedAt > 0 && landedAt >= builtAt) {
@@ -575,11 +591,21 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       ...(d.unit ? [...(branchesOfUnit.get(d.unit) ?? [])] : []),
     ].filter(Boolean).flatMap(k => [k, canonical(k)]));
     if (!directKeys.length) continue;
-    const recs = [...new Set(directKeys.flatMap(k => byUnit.get(k) ?? []))];
+    const rawRecs = [...new Set(directKeys.flatMap(k => byUnit.get(k) ?? []))];
+    const matchedWork = directKeys.map(k => works.get(k)).find(Boolean);
+    const workShas = workShasOf(matchedWork);
+    const recs = rawRecs.filter(u => {
+      const uWork = low(clean(u.workId));
+      const uSha = low(clean(u.landedSha));
+      if (matchedWork && uWork && uWork !== low(matchedWork.workId)) return false;
+      if (!matchedWork && d.unit && uWork && canonical(uWork) !== d.unit) return false;
+      if (workShas.length > 0 && uSha && !workShas.some(s => shaMatch(uSha, s))) return false;
+      return true;
+    });
     const landedAt = Math.max(0, ...recs.map(u => u.landedAt ?? 0));
     const builtAt = Math.max(0, ...recs.map(u => u.builtAt ?? 0));
-    const planFallback = d.unit ? plan.find(p => p.id === d.unit) : undefined;
-    const matchedWork = directKeys.map(k => works.get(k)).find(Boolean);
+    const planMatches = d.unit ? plan.filter(p => p.id === d.unit) : [];
+    const planFallback = planByKey.get(d.key) ?? (planMatches.length === 1 ? planMatches[0] : undefined);
     if (d.state === "idle") {
       const writerWorkedAfter = (cutoff: number) => d.agentIds.some(id => {
         const m = workers.get(id);
@@ -589,7 +615,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       });
       if (landedAt > 0 && builtAt <= landedAt) {
         if (!writerWorkedAfter(landedAt)) {
-          const isLive = directKeys.some(k => landedUnit(k, planFallback));
+          const isLive = landedInRecs(recs, planFallback);
           d.state = isLive ? "live" : "built";
         }
       } else if (landedAt === 0 && (matchedWork?.publish?.state === "published" || matchedWork?.retired?.outcome === "merged")) {
@@ -600,8 +626,11 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       } else if (low(matchedWork?.state) === "done") {
         d.state = "built";
       }
-    } else if (d.state === "built" && (directKeys.some(k => landedUnit(k, planFallback)) || (hasDirectLanding(matchedWork) && liveAllowedForWork(matchedWork!.workId)))) {
-      d.state = "live";
+    } else if (d.state === "built") {
+      const unitRecs = (d.unit ? (byUnit.get(d.unit) ?? []) : []).filter(u => recs.includes(u));
+      if (landedInRecs(unitRecs, planFallback) || (hasDirectLanding(matchedWork) && liveAllowedForWork(matchedWork!.workId))) {
+        d.state = "live";
+      }
     }
     const l = linkOfUnit(recs);
     d.promise ||= l.promise;

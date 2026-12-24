@@ -52,11 +52,17 @@ function defaultGit(repoDir, args, input) {
   });
 }
 
+export function codeTruthUnitKey(lane, id) {
+  const i = low(id);
+  return i ? `${low(lane)}\0${i}` : "";
+}
+
 export function createCodeTruthCache() {
   return {
     ancestors: new Map(), // `${repoKey}\0${runningCommit}` -> { status: "ok", set } | { status: "error", retryAfter }
-    merges: new Map(),    // repoKey -> { masterSha, at, byUnit: Map<string, string> | null }
-    refs: new Map(),      // repoKey -> { masterSha, at, resolved: Map<string, string | null> }
+    merges: new Map(),    // repoKey -> { masterSha, at, byUnit: Map<string, Array<{ sha, firstParent, secondParents }>> | null }
+    parents: new Map(),   // repoKey -> { masterSha, at, map: Map<string, string[]> | null }
+    refs: new Map(),      // repoKey -> { masterSha, at, resolved: Map<string, string> } (immutable commit SHAs only; never caches nulls or refs/)
     projects: new Map(),  // `${repoKey}\0${projectKey}` -> { snapshot, lastScanAt, inputSig, runningCommit, inFlight }
   };
 }
@@ -138,7 +144,7 @@ async function loadMergesIndex(repoKey, repoDir, masterSha, cache, gitFn, now) {
   if (readRefSha(repoDir, "refs/heads/master")) refs.push("master");
   for (const ref of refs.length ? [...refs, "HEAD"] : ["origin/master", "master", "HEAD"]) {
     try {
-      stdout = await gitFn(repoDir, ["log", "--merges", "--format=%H%x00%s", ref]);
+      stdout = await gitFn(repoDir, ["log", "--merges", "--format=%H%x00%P%x00%s", ref]);
       break;
     } catch {
       stdout = null;
@@ -151,19 +157,101 @@ async function loadMergesIndex(repoKey, repoDir, masterSha, cache, gitFn, now) {
   const byUnit = new Map();
   for (const line of stdout.split("\n")) {
     if (!line) continue;
-    const sep = line.indexOf("\0");
-    if (sep < 0) continue;
-    const sha = line.slice(0, sep).trim().toLowerCase();
-    const subject = line.slice(sep + 1);
+    const sep1 = line.indexOf("\0");
+    if (sep1 < 0) continue;
+    const sep2 = line.indexOf("\0", sep1 + 1);
+    if (sep2 < 0) continue;
+    const sha = line.slice(0, sep1).trim().toLowerCase();
+    const parentsRaw = line.slice(sep1 + 1, sep2).trim().toLowerCase();
+    const subject = line.slice(sep2 + 1);
     if (!FULL_SHA_RE.test(sha)) continue;
     const unit = parseMergeSubjectUnit(subject);
     if (!unit) continue;
+    const parents = parentsRaw ? parentsRaw.split(/\s+/).filter(p => FULL_SHA_RE.test(p)) : [];
+    const firstParent = parents[0] ?? null;
+    const secondParents = parents.slice(1);
+    if (!secondParents.length) continue;
     const key = unit.toLowerCase();
-    // `git log` walks newest-first, so the first hit is the newest merge for that unit/branch.
-    if (!byUnit.has(key)) byUnit.set(key, sha);
+    // Keep all merges for a unit/branch: branches get reused across units.
+    let list = byUnit.get(key);
+    if (!list) { list = []; byUnit.set(key, list); }
+    list.push({ sha, firstParent, secondParents });
   }
   cache.merges.set(repoKey, { masterSha, at: now, byUnit });
   return byUnit;
+}
+
+async function loadCommitParents(repoKey, repoDir, masterSha, cache, gitFn, now) {
+  const cached = cache.parents.get(repoKey);
+  if (cached && cached.map !== null) {
+    if (masterSha && cached.masterSha === masterSha) return cached.map;
+    if (!masterSha && now - cached.at < CODE_TRUTH_CACHE_MS) return cached.map;
+  }
+  if (cached && cached.map === null && now - cached.at < CODE_TRUTH_CACHE_MS) {
+    return null;
+  }
+  let stdout = null;
+  const refs = [];
+  if (readRefSha(repoDir, "refs/remotes/origin/master")) refs.push("origin/master");
+  if (readRefSha(repoDir, "refs/heads/master")) refs.push("master");
+  for (const ref of refs.length ? [...refs, "HEAD"] : ["origin/master", "master", "HEAD"]) {
+    try {
+      stdout = await gitFn(repoDir, ["rev-list", "--parents", ref]);
+      break;
+    } catch {
+      stdout = null;
+    }
+  }
+  if (stdout === null) {
+    cache.parents.set(repoKey, { masterSha, at: now, map: null });
+    return null;
+  }
+  const map = new Map();
+  for (const line of stdout.split("\n")) {
+    if (!line) continue;
+    const parts = line.trim().toLowerCase().split(/\s+/);
+    const sha = parts[0];
+    if (!FULL_SHA_RE.test(sha)) continue;
+    map.set(sha, parts.slice(1).filter(p => FULL_SHA_RE.test(p)));
+  }
+  cache.parents.set(repoKey, { masterSha, at: now, map });
+  return map;
+}
+
+function isReachableFrom(target, start, parentMap) {
+  if (target === start) return true;
+  if (!parentMap.has(start) || !parentMap.has(target)) return false;
+  const visited = new Set([start]);
+  const stack = [start];
+  while (stack.length) {
+    const cur = stack.pop();
+    const parents = parentMap.get(cur);
+    if (!parents) continue;
+    for (const p of parents) {
+      if (p === target) return true;
+      if (!visited.has(p)) {
+        visited.add(p);
+        stack.push(p);
+      }
+    }
+  }
+  return false;
+}
+
+function findAttributedMerge(commitSha, candidates, parentMap) {
+  if (!commitSha || !candidates.length) return null;
+  // Direct second-parent match requires no graph walk.
+  for (const m of candidates) {
+    if (m.secondParents.includes(commitSha)) return m;
+  }
+  if (!parentMap || !parentMap.has(commitSha)) return null;
+  for (const m of candidates) {
+    if (!m.secondParents.some(p2 => isReachableFrom(commitSha, p2, parentMap))) continue;
+    // Do not attribute a later merge whose first parent already contained the commit.
+    if (m.firstParent && isReachableFrom(commitSha, m.firstParent, parentMap)) continue;
+    return m;
+  }
+  return null;
 }
 
 async function resolveBatchInputs(repoKey, repoDir, masterSha, inputs, cache, gitFn, now) {
@@ -173,28 +261,40 @@ async function resolveBatchInputs(repoKey, repoDir, masterSha, inputs, cache, gi
     entry = { masterSha, at: now, resolved: new Map() };
     cache.refs.set(repoKey, entry);
   }
-  const missing = [];
+  const result = new Map();
+  const toCheck = [];
   const seen = new Set();
   for (const raw of inputs) {
     if (!raw || seen.has(raw)) continue;
     seen.add(raw);
-    if (!entry.resolved.has(raw)) missing.push(raw);
+    const isRef = raw.startsWith("refs/");
+    // Always re-check mutable branch refs and never cache null lookups.
+    if (!isRef && entry.resolved.has(raw)) {
+      result.set(raw, entry.resolved.get(raw));
+    } else {
+      toCheck.push(raw);
+    }
   }
-  if (!missing.length) return { ok: true, resolved: entry.resolved };
+  if (!toCheck.length) return { ok: true, resolved: result };
   try {
-    const out = await gitFn(repoDir, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], `${missing.join("\n")}\n`);
+    const out = await gitFn(repoDir, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], `${toCheck.join("\n")}\n`);
     const lines = out.split("\n");
-    for (let i = 0; i < missing.length; i++) {
+    for (let i = 0; i < toCheck.length; i++) {
+      const key = toCheck[i];
       const line = (lines[i] ?? "").trim();
       const parts = line.split(/\s+/);
       const sha = parts[0]?.toLowerCase() ?? "";
       const type = parts[1] ?? "";
-      entry.resolved.set(missing[i], type === "commit" && FULL_SHA_RE.test(sha) ? sha : null);
+      const resolvedSha = type === "commit" && FULL_SHA_RE.test(sha) ? sha : null;
+      result.set(key, resolvedSha);
+      if (resolvedSha && !key.startsWith("refs/")) {
+        entry.resolved.set(key, resolvedSha);
+      }
     }
     entry.at = now;
-    return { ok: true, resolved: entry.resolved };
+    return { ok: true, resolved: result };
   } catch {
-    return { ok: false, resolved: entry.resolved };
+    return { ok: false, resolved: result };
   }
 }
 
@@ -295,12 +395,14 @@ export async function scanTimelineCodeTruth({
     }
   }
 
-  const unitStates = {};
+  const pendingUnits = [];
+  let needsParentGraph = false;
   for (const u of units) {
     if (!u || low(u.status) !== "done") continue;
     const id = clean(u.id);
     if (!id) continue;
     const idKey = id.toLowerCase();
+    const stateKey = codeTruthUnitKey(u.lane, id);
     const branchKey = isSafeBranchRef(u.branch) ? clean(u.branch).toLowerCase() : "";
     const commitInput = isSafeSha(u.commit) ? clean(u.commit).toLowerCase() : "";
     const commitSha = commitInput ? (resolved.get(commitInput) ?? null) : null;
@@ -308,18 +410,44 @@ export async function scanTimelineCodeTruth({
     const branchSha = branchRef
       ? (resolved.get(`refs/heads/${branchRef}`) ?? resolved.get(`refs/remotes/origin/${branchRef}`) ?? null)
       : null;
-    const mergeSha = mergesByUnit
-      ? ((branchKey && mergesByUnit.get(branchKey)) || mergesByUnit.get(idKey) || null)
-      : null;
+    const candidates = mergesByUnit
+      ? [...(branchKey ? (mergesByUnit.get(branchKey) ?? []) : []), ...(branchKey !== idKey ? (mergesByUnit.get(idKey) ?? []) : [])]
+      : [];
+    const directInRunning = runningVersionState === "checked" && !!commitSha && ancestors.has(commitSha);
+    const directMergeHit = !!commitSha && candidates.some(m => m.secondParents.includes(commitSha));
+    if (runningVersionState === "checked" && commitSha && !directInRunning && !directMergeHit && candidates.length > 0) {
+      needsParentGraph = true;
+    }
+    pendingUnits.push({ stateKey, commitSha, branchSha, candidates, directInRunning });
+  }
 
+  const parentMap = needsParentGraph
+    ? await loadCommitParents(repoKey, repoDir, masterSha, cache, gitFn, now)
+    : null;
+
+  const unitStates = {};
+  for (const pu of pendingUnits) {
     const codeState = !gitOk
       ? "unknown"
-      : (commitSha || branchSha || mergeSha)
+      : (pu.commitSha || pu.branchSha || pu.candidates.length > 0)
         ? "found"
         : "missing";
 
-    const inRunningVersion = mergeSha ? isContained(mergeSha, ancestors, runningVersionState) : undefined;
-    unitStates[idKey] = {
+    let inRunningVersion;
+    if (runningVersionState === "not-applicable" || !pu.commitSha) {
+      // Never infer "live" from a merge subject or branch name without a verified recorded commit.
+      inRunningVersion = undefined;
+    } else if (runningVersionState === "unknown") {
+      inRunningVersion = "unknown";
+    } else if (pu.directInRunning) {
+      // A recorded commit directly contained in the running version is good evidence.
+      inRunningVersion = true;
+    } else {
+      const attributed = findAttributedMerge(pu.commitSha, pu.candidates, parentMap);
+      inRunningVersion = attributed ? isContained(attributed.sha, ancestors, runningVersionState) : undefined;
+    }
+
+    unitStates[pu.stateKey] = {
       codeState,
       ...(inRunningVersion !== undefined ? { inRunningVersion } : {}),
     };
@@ -340,7 +468,7 @@ function inputSignature(units, historyUnits, workItems) {
   const parts = [];
   for (const u of units) {
     if (!u || low(u.status) !== "done") continue;
-    parts.push(`u:${low(u.id)}:${low(u.commit)}:${low(u.branch)}`);
+    parts.push(`u:${low(u.lane)}:${low(u.id)}:${low(u.commit)}:${low(u.branch)}`);
   }
   for (const h of historyUnits) {
     if (h?.landedSha) parts.push(`h:${low(h.landedSha)}`);
