@@ -767,7 +767,7 @@ Usage:
   All scheduler writes accept --idempotency-key <key> and --json.
   vs commitment add "<title>" --kind <feedback|bug|idea|work> --source-msg-id <id> [--source-index <n>] [--work-id <id>] [--ref <ref>] [--sha <sha>] [--preview-ref <ref>] [--wait-reason <text>] [--wait-next <text>] [--team <t>] [--lane <l>] [--json]
   vs commitment set <id> [--state <s>] [--title <t>] [--kind <k>] [--wait-reason <text>] [--wait-next <text>] [--work-id <id>] [--ref <ref>] [--sha <sha>] [--preview-ref <ref>] [--expected-revision <n>] [--build-revision <n>] [--stamp-commit <sha>] [--by <id>] [--team <t>] [--lane <l>] [--json]
-  vs commitment split <id> "<title>" --kind <k> ["<title2>" --kind <k2> ...] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
+  vs commitment split <id> "<title>" --kind <feedback|bug|idea|work> ["<title2>" --kind <feedback|bug|idea|work> ...] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
   vs commitment list [--state <s1,s2>] [--kind <k1,k2>] [--source-msg-id <id>] [--work-id <id>] [--open|--closed] [--limit <n>] [--team <t>] [--lane <l>] [--json]
   vs commitment hold <id> [--wait-reason <text>|--reason <text>] [--wait-next <text>] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
   vs commitment release <id> [--state <s>] [--wait-reason <text>] [--wait-next <text>] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
@@ -5168,10 +5168,13 @@ export async function commandCommitment(flags, ctx = createContext(), out = s =>
       ? flags.splitKinds
       : (flags.kind !== undefined ? [flags.kind] : []);
     if (!id || !titles.length || !kinds.length) {
-      throw new Error('usage: vs commitment split <id> "<title>" --kind <k> ["<title2>" --kind <k2> ...]');
+      throw new Error('usage: vs commitment split <id> "<title>" --kind <feedback|bug|idea|work> ["<title2>" --kind <feedback|bug|idea|work> ...]');
     }
     if (kinds.length !== titles.length && kinds.length !== 1) {
       throw new Error(`commitment split: expected 1 or ${titles.length} --kind flags, got ${kinds.length}`);
+    }
+    if (kinds.some((k) => String(k).trim() === "ask")) {
+      throw new Error("commitment split cannot use --kind ask (asks are created by owner intake only)");
     }
     const children = titles.map((title, idx) => ({
       title,

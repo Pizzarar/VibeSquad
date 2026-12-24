@@ -943,7 +943,7 @@ test("M1/L1/L3 (rn-acac40c14870): stable collision key on retry, legacy variant 
     kind: "ask",
     title: "Legacy pre-upgrade ask",
     sourceMsgId: "c:legacy-upgrade-1",
-    fallbackSourceMsgId: "c:legacy-upgrade-1#111111111111",
+    fallbackSourceMsgId: clientCollisionSourceId("c:legacy-upgrade-1", "Legacy pre-upgrade ask"),
     sourceText: "Legacy pre-upgrade ask",
     sourceIndex: 0,
     origin: "owner-intake",
@@ -959,11 +959,12 @@ test("M1/L1/L3 (rn-acac40c14870): stable collision key on retry, legacy variant 
     sourceText: "Base text",
     sourceIndex: 0,
   });
+  const l3FallbackId = clientCollisionSourceId("c:l3-base", "Collision text 1");
   const collisionRow = await ledger.add({
     kind: "ask",
     title: "Collision text 1",
     sourceMsgId: "c:l3-base",
-    fallbackSourceMsgId: "c:l3-base#aaaaaaaaaaaa",
+    fallbackSourceMsgId: l3FallbackId,
     sourceText: "Collision text 1",
     sourceIndex: 0,
   });
@@ -975,7 +976,7 @@ test("M1/L1/L3 (rn-acac40c14870): stable collision key on retry, legacy variant 
     kind: "ask",
     title: "Collision text 1",
     sourceMsgId: "c:l3-base",
-    fallbackSourceMsgId: "c:l3-base#aaaaaaaaaaaa",
+    fallbackSourceMsgId: l3FallbackId,
     sourceText: "Collision text 1",
     sourceIndex: 0,
   });
@@ -988,7 +989,7 @@ test("M1/L1/L3 (rn-acac40c14870): stable collision key on retry, legacy variant 
       kind: "ask",
       title: "Collision text 2",
       sourceMsgId: "c:l3-base",
-      fallbackSourceMsgId: "c:l3-base#aaaaaaaaaaaa",
+      fallbackSourceMsgId: l3FallbackId,
       sourceText: "Collision text 2",
       sourceIndex: 0,
     }),
@@ -1215,4 +1216,95 @@ test("idea-3641 M1/L1/L2/L3: long prefix-sharing collision ids -> 2 asks, bare X
   assert.equal(rec.unrecordedSourceMsgIds.length, 0, "receipt for B must be recognized as recorded");
   const bCount = listCommitments(l2Scope, {}, { rootDir: homeDir }).filter((c) => c.title === "L2 Ask B").length;
   assert.equal(bCount, 1);
+});
+
+test("idea-3644: split refuses kind=ask in ledger, API, and CLI; parent stays unchanged and listed in chips", async (t) => {
+  const { homeDir, sendInput, postCommitments, agentHeaders, runCli } = await startK6Server(t);
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: homeDir });
+
+  // Owner sends an ask via intake
+  assert.equal((await sendInput("rn-lead-mod", { text: "Split refusal owner ask", clientMsgId: "split-ask-1" })).status, 200);
+  const initial = listCommitments(scope, {}, { rootDir: homeDir });
+  assert.equal(initial.length, 1);
+  const parent = initial[0];
+  assert.equal(parent.kind, "ask");
+
+  const ledgerFile = commitmentLedgerPath(scope, { rootDir: homeDir });
+  const bytesBefore = readFileSync(ledgerFile, "utf8");
+
+  // 1. Ledger splitCommitment refuses single or mixed kind=ask children with COMMITMENT_INVALID
+  await assert.rejects(
+    () => ledger.split(parent.id, [{ kind: "ask", title: "Child ask" }]),
+    (err) => err?.code === "COMMITMENT_INVALID" && err?.statusCode === 400 && /ask/i.test(err.message),
+  );
+  await assert.rejects(
+    () => ledger.split(parent.id, [
+      { kind: "bug", title: "Valid bug child" },
+      { kind: "ask", title: "Disallowed ask child" },
+    ]),
+    (err) => err?.code === "COMMITMENT_INVALID" && err?.statusCode === 400 && /ask/i.test(err.message),
+  );
+
+  // 2. API split action refuses kind=ask for coordinator and owner with 400 COMMITMENT_INVALID
+  const coordRes = await postCommitments(
+    {
+      action: "split",
+      team: "vibesquad",
+      lane: "mod",
+      id: parent.id,
+      children: [{ kind: "ask", title: "API child ask" }],
+    },
+    agentHeaders("rn-lead-mod"),
+  );
+  assert.equal(coordRes.status, 400);
+  const coordJson = await coordRes.json();
+  assert.equal(coordJson.ok, false);
+  assert.equal(coordJson.code, "COMMITMENT_INVALID");
+  assert.match(coordJson.error, /ask/i);
+
+  const ownerRes = await postCommitments({
+    action: "split",
+    team: "vibesquad",
+    lane: "mod",
+    id: parent.id,
+    children: [
+      { kind: "work", title: "Valid work child" },
+      { kind: "ask", title: "Owner API child ask" },
+    ],
+  });
+  assert.equal(ownerRes.status, 400);
+  const ownerJson = await ownerRes.json();
+  assert.equal(ownerJson.ok, false);
+  assert.equal(ownerJson.code, "COMMITMENT_INVALID");
+  assert.match(ownerJson.error, /ask/i);
+
+  // 3. CLI `vs commitment split ... --kind ask` refuses with a clear reason
+  await assert.rejects(
+    () => runCli(["split", parent.id, "CLI child ask", "--kind", "ask", "--team", "vibesquad", "--lane", "mod"]),
+    /cannot use --kind ask/i,
+  );
+  await assert.rejects(
+    () => runCli([
+      "split", parent.id,
+      "Valid bug", "--kind", "bug",
+      "Bad ask", "--kind", "ask",
+      "--team", "vibesquad", "--lane", "mod",
+    ]),
+    /cannot use --kind ask/i,
+  );
+
+  // 4. CLI help for `vs commitment split` lists non-ask kinds only
+  const vsSrc = readFileSync(new URL("../cli/vs.mjs", import.meta.url), "utf8");
+  assert.match(vsSrc, /vs commitment split <id> "<title>" --kind <feedback\|bug\|idea\|work>/);
+  assert.doesNotMatch(vsSrc, /vs commitment split [^\n]*\bask\b/);
+
+  // 5. Nothing written, parent unchanged, and parent still listed in chips
+  assert.equal(readFileSync(ledgerFile, "utf8"), bytesBefore, "ledger bytes must be unchanged after refused ask split");
+  assert.deepEqual(ledger.get(parent.id), parent);
+  const after = listCommitments(scope, {}, { rootDir: homeDir });
+  assert.equal(after.length, 1);
+
+  const chips = buildContextChips({ laneId: "mod", commitments: after });
+  assert.match(chips, new RegExp(parent.id), "parent ask must remain listed in context chips");
 });

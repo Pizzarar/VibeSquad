@@ -2344,6 +2344,18 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
         return sendJson(res, 200, { ok: true, ...result });
       }
       if (action === "split") {
+        if (
+          Array.isArray(body.children)
+          && body.children.some(
+            (child) => child && typeof child === "object" && !Array.isArray(child) && String(child.kind ?? "").trim() === "ask",
+          )
+        ) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: "COMMITMENT_INVALID",
+            error: "kind=ask is reserved for owner intake and cannot be created via split",
+          });
+        }
         const splitOpts = body.expectedRevision !== undefined
           ? { ...ledgerOpts, expectedRevision: body.expectedRevision }
           : ledgerOpts;
