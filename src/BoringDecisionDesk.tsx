@@ -6197,7 +6197,7 @@ export function BoringDecisionDesk({
           const metaContent = showExtra
             ? decideCounts.total === null
               ? `Oldest first · ${[`${prominent.length} shown`, ...extraParts].join(" · ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
-              : `Oldest first · ${activeFeedTotal} ${activeFeedTotal === decideCounts.total ? "waiting" : "in view"}: ${[`${prominent.length} shown`, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
+              : `Oldest first · ${activeFeedTotal} ${activeFeedTotal === decideCounts.total ? (activeFeedTotal === 1 ? "ask" : "asks") : "in view"}: ${[`${prominent.length} shown`, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
             : ["Oldest first · ", prominent.length, " shown · ", deferred.length, " deferred"];
           return (
             <div className="boring-decision-section-head">

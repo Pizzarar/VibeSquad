@@ -345,6 +345,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const pendingPopFocusRef = useRef<"worker" | "decide" | "chat" | null>(null);
   const [popFocusSeq, setPopFocusSeq] = useState(0);
   const [retryingTeams, setRetryingTeams] = useState(false);
+  const [retrySettledSeq, setRetrySettledSeq] = useState(0);
   const retryInFlight = useRef(false);
   const retryFocusPendingRef = useRef(false);
   const handleRetryTeams = () => {
@@ -359,6 +360,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     ).finally(() => {
       retryInFlight.current = false;
       setRetryingTeams(false);
+      setRetrySettledSeq((n) => n + 1);
     });
   };
   const navGen0 = useRef(navGen);
@@ -548,8 +550,9 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const tabKey = activeTab.toLowerCase();
   // Move focus to a labelled target if Retry succeeded and removed the focused Retry button.
   useEffect(() => {
-    if (!retryFocusPendingRef.current || !teamsLoaded || teamsError || typeof document === "undefined") return;
+    if (!retryFocusPendingRef.current || retryInFlight.current || typeof document === "undefined") return;
     retryFocusPendingRef.current = false;
+    if (!teamsLoaded || teamsError) return;
     const active = document.activeElement;
     if (active && active !== document.body && active.isConnected) return;
     const pickVisible = (sel: string) => {
@@ -564,7 +567,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         ? (pickVisible(".boring-one-decide-title") ?? pickVisible('[role="tab"][aria-selected="true"]') ?? pickVisible('[data-testid="phone-squad-pill"]'))
         : (pickVisible('[data-testid="phone-squad-pill"]') ?? pickVisible('[role="tab"][aria-selected="true"]'));
     target?.focus({ preventScroll: true });
-  }, [teamsLoaded, teamsError, workerAgentId, activeTab]);
+  }, [retrySettledSeq, teamsLoaded, teamsError, workerAgentId, activeTab]);
   const needsTabActive = shellV2 && attention.canDecide && activeTab === "Needs";
   const schedulerFeed = useSchedulerStatus(needsTabActive);
   const phoneBlockedViews = needsTabActive
@@ -676,7 +679,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
 
   let body: ReactNode;
   if (teamsLoadError && (activeTab === "Chat" || (shellV2 && workerAgentId))) {
-    body = <Empty what={TEAMS_ERROR_TEXT} action="Retry" busy={retryingTeams} busyLabel="Retrying…" ariaDisabled onAction={onRetryTeams ? handleRetryTeams : undefined} />;
+    body = <Empty what={TEAMS_ERROR_TEXT} action="Retry projects" busy={retryingTeams} busyLabel="Retrying…" ariaDisabled onAction={onRetryTeams ? handleRetryTeams : undefined} />;
   } else if (shellV2 && workerAgentId) {
     const m = waitingForTeams ? null : workerMatch?.member;
     body = m ? (

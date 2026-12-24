@@ -253,8 +253,209 @@ test("idea-3603: Decide counts wording names shown, deferred, and proposals summ
     const squadCount = (await page.getByTestId("boring-decision-squad-vibesquad").locator(".boring-decision-squad-count").innerText()).trim();
 
     assert.equal(heading, "9 asks need you");
-    assert.match(meta, /9 waiting: 3 shown, 2 deferred, 4 proposals/, `feed meta must name all parts summing to 9 (got: ${meta})`);
+    assert.match(meta, /9 asks: 3 shown, 2 deferred, 4 proposals/, `feed meta must name all parts summing to 9 (got: ${meta})`);
     assert.match(squadCount, /3 decisions here \(9 total: 2 deferred, 4 proposals\)/, `project line must name deferred and proposals (got: ${squadCount})`);
     await page.close();
+  });
+});
+
+test("m3: Decide feed line uses singular '1 ask' for one and keeps 'in view' when filtered", { skip, timeout: 60_000 }, async (t) => {
+  const oneProposal = [{
+    laneId: "alpha",
+    authorizationState: "none",
+    proposal: {
+      id: "prop-00000011",
+      title: "Single proposal",
+      summary: "Summary",
+      status: "open",
+      revision: 1,
+      promise: { kind: "deliver", direction: "Ship one", spendingLimit: { maxUnits: 1 } },
+    },
+  }];
+  const twoTeamRegistry = {
+    folders: [],
+    teams: [
+      ...TEAMS_REGISTRY.teams,
+      {
+        id: "other",
+        name: "Other",
+        color: "#3b82f6",
+        paths: [],
+        lanes: [
+          { id: "hub", name: "Hub", hub: true, state: "pinned" },
+          { id: "work", name: "Work", state: "pinned" },
+        ],
+      },
+    ],
+  };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page: p1 } = await openPage({
+      routeHandlers: makeRoutes({ teamsHandler: (r) => r.fulfill({ json: TEAMS_REGISTRY }), decisions: [], proposals: oneProposal }),
+      url: `${baseUrl}/?view=decisions`,
+      contextOptions: { viewport: { width: 1280, height: 900 } },
+      initScript: initScript("dark"),
+    });
+    await p1.getByTestId("one-decide-count").waitFor({ timeout: 10_000 });
+    await p1.waitForFunction(() => document.querySelector('[data-testid="one-decide-count"]')?.textContent?.includes("1 ask"), null, { timeout: 10_000 });
+    const meta1 = (await p1.locator('[data-testid="boring-decision-feed"] .boring-decision-section-meta').first().innerText()).trim();
+    assert.match(meta1, /1 ask: 0 shown, 1 proposal/, `single ask must use singular '1 ask' (got: ${meta1})`);
+    await p1.close();
+
+    const twoDecisions = [
+      { id: "d-v", squad: "vibesquad", lane: "alpha", kind: "yesno", ask: "VS?", lean: "Yes", alts: ["No"], ts: NOW - 20_000 },
+      { id: "d-o", squad: "other", lane: "work", kind: "yesno", ask: "Other?", lean: "Yes", alts: ["No"], ts: NOW - 10_000 },
+    ];
+    const { page: p2 } = await openPage({
+      routeHandlers: [
+        ...makeRoutes({ teamsHandler: (r) => r.fulfill({ json: twoTeamRegistry }), decisions: twoDecisions, proposals: [] })
+          .filter(([pat]) => pat !== "**/__vibesquad/proposals/find*"),
+        ["**/__vibesquad/proposals/find*", (r) => {
+          const sp = new URL(r.request().url()).searchParams;
+          if (sp.get("pending") === "1") {
+            return r.fulfill({ json: { ok: true, items: sp.get("teamId") === "vibesquad" ? oneProposal : [] } });
+          }
+          const found = sp.get("teamId") === "vibesquad" ? oneProposal.find((p) => p.proposal.id === sp.get("proposalId")) : undefined;
+          return found ? r.fulfill({ json: { ok: true, ...found } }) : r.fulfill({ status: 404, json: { ok: false, error: "not found" } });
+        }],
+      ],
+      url: `${baseUrl}/?view=decisions`,
+      contextOptions: { viewport: { width: 1280, height: 900 } },
+      initScript: initScript("dark"),
+    });
+    await p2.getByTestId("one-decide-count").waitFor({ timeout: 10_000 });
+    await p2.waitForFunction(() => document.querySelector('[data-testid="one-decide-count"]')?.textContent?.includes("3 asks"), null, { timeout: 10_000 });
+    await p2.getByTestId("boring-decision-pill-other").click();
+    await p2.waitForFunction(() => document.querySelector('[data-testid="boring-decision-feed"] .boring-decision-section-meta')?.textContent?.includes("in view"), null, { timeout: 10_000 });
+    const filteredMeta = (await p2.locator('[data-testid="boring-decision-feed"] .boring-decision-section-meta').first().innerText()).trim();
+    assert.match(filteredMeta, /2 in view: 1 shown, 1 proposal/, `filtered list must keep 'in view' (got: ${filteredMeta})`);
+    await p2.close();
+  });
+});
+
+test("m1: Chat tab .phone-empty Retry button says 'Retry projects' with visible border in light and dark at 390 and 320", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    for (const theme of ["dark", "light"]) {
+      for (const width of [390, 320]) {
+        const { page } = await openPage({
+          routeHandlers: makeRoutes({ teamsHandler: (r) => r.fulfill({ status: 500, json: { error: "boom" } }) }),
+          url: `${baseUrl}/?team=vibesquad`,
+          contextOptions: { viewport: { width, height: 844 } },
+          initScript: initScript(theme),
+        });
+        const btn = page.getByTestId("phone-empty").locator(".btn");
+        await btn.waitFor({ timeout: 10_000 });
+        const info = await btn.evaluate((el) => {
+          const cs = getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          return {
+            text: el.textContent?.trim() ?? "",
+            borderTopWidth: parseFloat(cs.borderTopWidth),
+            borderTopStyle: cs.borderTopStyle,
+            borderTopColor: cs.borderTopColor,
+            height: r.height,
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+          };
+        });
+        assert.equal(info.text, "Retry projects", `${theme} ${width}: Chat tab retry label`);
+        assert.ok(info.borderTopWidth >= 1, `${theme} ${width}: borderTopWidth=${info.borderTopWidth}`);
+        assert.equal(info.borderTopStyle, "solid", `${theme} ${width}: borderTopStyle=${info.borderTopStyle}`);
+        assert.notEqual(info.borderTopColor, "rgba(0, 0, 0, 0)", `${theme} ${width}: borderTopColor must be visible`);
+        assert.notEqual(info.borderTopColor, "transparent", `${theme} ${width}: borderTopColor must be visible`);
+        assert.ok(info.height >= 44, `${theme} ${width}: height=${info.height}`);
+        assert.ok(info.scrollWidth <= info.innerWidth + 1, `${theme} ${width}: horizontal overflow ${info.scrollWidth} > ${info.innerWidth}`);
+        await page.close();
+      }
+    }
+  });
+});
+
+test("C1: real hooks do not crash when /health turns read-only (a) after 2.5s idle or (b) mid-Undo countdown", { skip, timeout: 60_000 }, async (t) => {
+  const proposal = {
+    laneId: "alpha",
+    authorizationState: "none",
+    proposal: {
+      id: "prop-c1000001",
+      title: "Real hook read-only guard",
+      summary: "Details stay visible after /health answers read-only.",
+      status: "open",
+      revision: 1,
+      targetSha: "a".repeat(40),
+      promise: { kind: "deliver", direction: "Keep card readable and send nothing.", spendingLimit: { maxUnits: 2 } },
+    },
+  };
+  const makeC1Routes = (healthHandler, authorizeCalls) => [
+    ...makeRoutes({ teamsHandler: (r) => r.fulfill({ json: TEAMS_REGISTRY }), proposals: [proposal] })
+      .filter(([pat]) => pat !== "**/__vibesquad/health"),
+    ["**/__vibesquad/health", healthHandler],
+    ["**/__vibesquad/proposals/authorize", async (r) => {
+      authorizeCalls.push(r.postData());
+      return r.fulfill({ json: { ok: true } });
+    }],
+  ];
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    // (a) /health answers read-only after 2.5s with proposal card already open.
+    const authCallsA = [];
+    const errorsA = [];
+    const { page: pA } = await openPage({
+      routeHandlers: makeC1Routes(async (r) => {
+        await new Promise((res) => setTimeout(res, 2500));
+        return r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "read-only" } });
+      }, authCallsA),
+      url: `${baseUrl}/?view=decisions`,
+      contextOptions: { viewport: { width: 1280, height: 900 } },
+      initScript: initScript("dark"),
+    });
+    pA.on("pageerror", (e) => errorsA.push(String(e)));
+    const cardA = pA.getByTestId("proposal-apply-card");
+    await cardA.waitFor({ timeout: 10_000 });
+    await pA.waitForTimeout(3200);
+    const bodyA = await pA.locator("body").innerText();
+    assert.doesNotMatch(bodyA, /hit an error while drawing the screen/i, "scenario (a) must not crash React");
+    assert.deepEqual(errorsA, [], `scenario (a) pageerrors: ${errorsA.join("; ")}`);
+    assert.match(await cardA.innerText(), /Real hook read-only guard/);
+    assert.match(await cardA.innerText(), /Keep card readable and send nothing\./);
+    assert.equal(await cardA.getByTestId("proposal-apply-btn").count(), 0, "no Apply after read-only");
+    assert.equal(await cardA.getByTestId("proposal-apply-revoke").count(), 0, "no Revoke after read-only");
+    assert.doesNotMatch(await cardA.innerText(), /Read-only turned on\. Nothing was approved\./, "idle card must not claim a pending apply was cancelled");
+    assert.deepEqual(authCallsA, []);
+    await pA.close();
+
+    // (b) device turns read-only during the 8s Undo countdown.
+    const authCallsB = [];
+    const errorsB = [];
+    const releaseHealthB = Promise.withResolvers();
+    const { page: pB } = await openPage({
+      routeHandlers: makeC1Routes(async (r) => {
+        await releaseHealthB.promise;
+        return r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "read-only" } });
+      }, authCallsB),
+      url: `${baseUrl}/?view=decisions`,
+      contextOptions: { viewport: { width: 1280, height: 900 } },
+      initScript: initScript("dark"),
+    });
+    pB.on("pageerror", (e) => errorsB.push(String(e)));
+    const cardB = pB.getByTestId("proposal-apply-card");
+    await cardB.getByTestId("proposal-apply-btn").click();
+    await cardB.getByTestId("proposal-apply-wait").waitFor({ timeout: 5_000 });
+
+    // Flip to read-only mid-countdown via the real /health response.
+    releaseHealthB.resolve();
+    await pB.waitForTimeout(400);
+    const bodyB = await pB.locator("body").innerText();
+    assert.doesNotMatch(bodyB, /hit an error while drawing the screen/i, "scenario (b) must not crash React");
+    assert.deepEqual(errorsB, [], `scenario (b) pageerrors: ${errorsB.join("; ")}`);
+    assert.match(await cardB.innerText(), /Real hook read-only guard/);
+    assert.match(await cardB.innerText(), /Keep card readable and send nothing\./);
+    assert.equal(await cardB.getByTestId("proposal-apply-btn").count(), 0, "no Apply after read-only");
+    assert.equal(await cardB.getByTestId("proposal-apply-revoke").count(), 0, "no Revoke after read-only");
+    assert.equal(await cardB.getByTestId("proposal-apply-undo").count(), 0, "no Undo after read-only");
+    assert.match(await cardB.innerText(), /Read-only turned on\. Nothing was approved\./, "cancelled countdown must explain nothing was approved");
+
+    // Wait past the original 8s countdown to confirm nothing is sent.
+    await pB.waitForTimeout(8200);
+    assert.deepEqual(authCallsB, [], "must not send authorize after read-only cancels countdown");
+    await pB.close();
   });
 });
