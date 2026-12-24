@@ -3,6 +3,7 @@ import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { groupWaiting, isWaiting, mergeWaiting, visibleWaiting, waitingKey, type WaitingRow } from "./proposalsWaiting";
 import { setProposalCounts, setProposalStatus } from "./proposalCounts";
 import type { ApplyItem } from "./proposalApplyLogic";
+import { useSkin } from "./useSkin";
 
 const POLL_MS = 15_000;
 let waitingOwnerMounts = 0;
@@ -22,6 +23,7 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   /** Optional listener for already-loaded pending rows (e.g. Decide mock queue summary; zero extra fetches). */
   onWaitingChange?: (info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }) => void;
 }) {
+  const plain = useSkin();
   const [rows, setRows] = useState<WaitingRow[]>([]);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
@@ -159,7 +161,7 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
         }),
         ...(doneRows.length > 0 ? [
           <h3 key="h:done" className="boring-proposals-waiting-squad" data-testid="boring-proposals-authorized-heading">
-            Just authorized · <span data-testid="boring-proposals-authorized-count">{doneRows.length}</span>
+            {plain ? "You just approved" : "Just authorized"} · <span data-testid="boring-proposals-authorized-count">{doneRows.length}</span>
           </h3>,
           ...doneRows.map(card),
         ] : []),

@@ -41,6 +41,7 @@ const imports = {
     const same = (a, b) => a?.length === b.length && a.every((value, i) => Object.is(value, b[i]));
   `),
   "./userName": moduleUrl("export const useDeviceRole = () => 'owner';"),
+  "./useSkin": moduleUrl("export const useSkin = () => globalThis.u10Skin ?? false;"),
   "./pinActions": moduleUrl("export const openBriefEditor = () => { throw Error('Unexpected navigation'); };"),
   "./proposalApplyLogic": new URL("../src/proposalApplyLogic.ts", import.meta.url).href,
 };
@@ -175,4 +176,27 @@ test("Undo at 7,999 ms sends nothing, including after a cold remount", async (t)
   await card.load();
   assert.equal(card.state.reads, 2);
   assert.deepEqual(card.state.writes, []);
+});
+
+test("a list instead of the one proposal shows a message, never a crash", async (t) => {
+  const card = fixture(t);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ok: true, items: [{ laneId, proposal: revisionTwo, authorizationState: "none" }] }));
+  card.render();
+  await setImmediate();
+  const out = card.render();
+  assert.match(renderToStaticMarkup(out), /role="alert"[^>]*>Could not load this proposal</);
+  assert.equal(controls(out, "proposal-apply-btn").length, 0);
+});
+
+test("the new look changes the words, not what is sent", async (t) => {
+  globalThis.u10Skin = true;
+  t.after(() => { delete globalThis.u10Skin; });
+  const card = fixture(t);
+  assert.match(renderToStaticMarkup(card.render()), /Loading this proposal/);
+  await setImmediate();
+  assert.match(renderToStaticMarkup(card.render()), />Go ahead</);
+  card.click("proposal-apply-btn");
+  await card.advance(8000);
+  assert.deepEqual(card.state.writes, [expectedRequest]);
+  assert.match(renderToStaticMarkup(card.render()), /Approved ✓/);
 });

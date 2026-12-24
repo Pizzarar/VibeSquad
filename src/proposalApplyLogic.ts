@@ -26,16 +26,25 @@ export type ApplyControls = { apply: boolean; revoke: boolean; review: boolean; 
 
 /** Which buttons may show. Non-owners and closed proposals get none; Apply needs a promise. */
 export function applyControls(
-  { owner, status, state, hasPromise, needsReview }:
-  { owner: boolean; status: string; state: ApplyState; hasPromise: boolean; needsReview: boolean },
+  { owner, status, state, hasPromise, needsReview, plain = false }:
+  { owner: boolean; status: string; state: ApplyState; hasPromise: boolean; needsReview: boolean; /** Wording of `reason` only. */ plain?: boolean },
 ): ApplyControls {
   const none = { apply: false, revoke: false, review: false };
-  if (!owner) return { ...none, reason: "Only the owner can apply." };
-  if (status === "rejected" || status === "superseded") return { ...none, reason: `Proposal is ${status}. It cannot be applied.` };
-  if (needsReview) return { ...none, review: true, reason: "Changed since you opened it. Review again." };
+  if (!owner) return { ...none, reason: plain ? "Only the owner can say yes to this." : "Only the owner can apply." };
+  if (status === "rejected" || status === "superseded") return { ...none, reason: plain ? "There is nothing to approve here any more." : `Proposal is ${status}. It cannot be applied.` };
+  if (needsReview) return { ...none, review: true, reason: plain ? "You can go ahead once you have read the changes." : "Changed since you opened it. Review again." };
   if (state === "authorized") return { ...none, revoke: true, reason: "" };
-  if (!hasPromise) return { ...none, reason: "No promise terms yet. Ask the lane's Brainstorm to fill them in." };
-  return { ...none, apply: true, reason: state === "revoked" ? "Revoked. Apply authorizes this revision again." : "" };
+  if (!hasPromise) return { ...none, reason: plain ? "It does not say yet what will be done, so there is nothing to approve." : "No promise terms yet. Ask the lane's Brainstorm to fill them in." };
+  const revoked = plain ? "You can still go ahead with it as it is now." : "Revoked. Apply authorizes this revision again.";
+  return { ...none, apply: true, reason: state === "revoked" ? revoked : "" };
+}
+
+/** Where the proposal stands, in everyday words. An unfamiliar status is shown as stored rather than hidden. */
+export function plainStateLabel(status: string, state: ApplyState): string {
+  const where = { authorized: "Approved ✓", stale: "Approved, but it has changed since", revoked: "Approval taken back", none: "Not approved yet" }[state] ?? "Not approved yet";
+  if (status === "open") return where;
+  const closed = status === "rejected" ? "Turned down" : status === "superseded" ? "Replaced by a newer proposal" : status;
+  return state === "none" ? closed : `${closed} · ${where}`;
 }
 
 const CAP_LABELS: Record<string, (n: number) => string> = {
@@ -43,6 +52,12 @@ const CAP_LABELS: Record<string, (n: number) => string> = {
   maxUsd: (n) => `up to $${n.toLocaleString("en-US", { maximumFractionDigits: 20 })}`,
   maxTokens: (n) => `${compact(n)} tok`,
   maxMinutes: (n) => `${n} min`,
+};
+const PLAIN_CAP_LABELS: Record<string, (n: number) => string> = {
+  ...CAP_LABELS,
+  maxUnits: (n) => `${n} ${n === 1 ? "piece" : "pieces"} of work`,
+  maxTokens: (n) => `${compact(n)} tokens`,
+  maxMinutes: (n) => `${n} ${n === 1 ? "minute" : "minutes"}`,
 };
 function compact(n: number) {
   if (n >= 1e6 && n % 1e5 === 0) return `${+(n / 1e6).toFixed(1)}M`;
@@ -57,11 +72,12 @@ const isShownInCapsText = (limit: Record<string, number> | undefined, key: strin
 };
 
 /** Display-only caps from the existing promise.spendingLimit; unknown keys are ignored. */
-export function capsText(promise: ApplyProposal["promise"]): string[] {
+export function capsText(promise: ApplyProposal["promise"], plain = false): string[] {
+  const labels = plain ? PLAIN_CAP_LABELS : CAP_LABELS;
   const limit = promise?.spendingLimit;
   if (!limit || typeof limit !== "object") return [];
-  return Object.keys(CAP_LABELS).flatMap((key) =>
-    isShownInCapsText(limit, key) ? [CAP_LABELS[key](limit[key])] : [],
+  return Object.keys(labels).flatMap((key) =>
+    isShownInCapsText(limit, key) ? [labels[key](limit[key])] : [],
   );
 }
 
@@ -323,6 +339,35 @@ export function promiseTerms(p: ApplyProposal): { label: string; value: string }
   // Each correction is its own row with its revision, whole: a valid correction is never cut or dropped.
   const out = rows.filter(([, value]) => value !== "").map(([label, value]) => ({ label, value: clip(value, DIRECTION_CAP) }));
   for (const c of p.corrections ?? []) out.push({ label: `Correction r${c.revision}`, value: text(c.text) });
+  return out;
+}
+
+const PLAIN_CAP_NAMES: Record<string, string> = { maxUnits: "pieces of work", maxUsd: "dollars", maxTokens: "tokens", maxMinutes: "minutes" };
+export const plainCapLabel = (key: string) => `Limit: ${PLAIN_CAP_NAMES[key] ?? key}`;
+const PLAIN_KINDS: Record<string, string> = { deliver: "Build it", explore: "Try it out" };
+/** Eastern time for a full timestamp; anything else (a bare date, free text) stays as stored. */
+function plainDeadline(value: string): string {
+  const at = /T.*(Z|[+-]\d\d:?\d\d)$/.test(value) ? new Date(value) : undefined;
+  if (!at || Number.isNaN(at.getTime())) return value;
+  return `${at.toLocaleString("en-US", { timeZone: "America/New_York", year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} ET`;
+}
+
+/**
+ * The same terms as promiseTerms under everyday labels. The only row left out is the direction (or curiosity)
+ * whose text is exactly what the card already shows as its direction.
+ */
+export function plainPromiseTerms(p: ApplyProposal): { label: string; value: string }[] {
+  const f = fieldsOf(p, capKeys(p.promise));
+  const shown = promiseDirection(p.promise);
+  const rows = [["What will be done", f.direction], ["What to find out", f.curiosity]].filter(([, value]) => clip(value, DIRECTION_CAP) !== shown);
+  rows.push(["Type", Object.hasOwn(PLAIN_KINDS, f.kind) ? PLAIN_KINDS[f.kind] : f.kind], ["What to try", f.experiment], ["What you should see", f.acceptanceScene],
+    ["Done when", f.completionCondition], ["Who answers for it", f.accountableLead], ["Deadline", plainDeadline(f.deadline)], ["Exact code version", f.target]);
+  for (const k of capKeys(p.promise)) {
+    if (!isShownInCapsText(p.promise?.spendingLimit, k)) rows.push([plainCapLabel(k), f[`cap:${k}`]]);
+  }
+  const out = rows.filter(([, value]) => value !== "").map(([label, value]) => ({ label, value: clip(value, DIRECTION_CAP) }));
+  const corrections = p.corrections ?? [];
+  corrections.forEach((c, i) => out.push({ label: corrections.length > 1 ? `Correction ${i + 1}` : "Correction", value: text(c.text) }));
   return out;
 }
 
