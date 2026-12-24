@@ -11,12 +11,13 @@
 // reviewer and a replacement on one unit, are one piece. Two feature labels on one unit are two pieces, unless the plan names its feature.
 // Every planned unit with a feature is a piece, worker or not: todo is not started, running with nobody on it is idle, blocked is frozen, done is
 // built, or live when history has its landing. Finished units, and units of a hidden lane, join a feature on the page and never add one.
-import { featureName, managedWorktree, OPEN_ROW_MS, workerWrites, type FeatureRow, type FeatureTimelineInput } from "./featureTimelineLogic.ts";
+import { featureName, managedWorktree, OPEN_ROW_MS, workerWrites, type ActionableItem, type FeatureRow, type FeatureTimelineInput } from "./featureTimelineLogic.ts";
 import type { FeatureRowTiming, FeatureTimelineTiming } from "./featureTimelineTiming.ts";
 import { isHiddenLane, type Member } from "./teams.ts";
 
 export type PieceState = "built" | "building" | "idle" | "notStarted" | "neverStarted" | "frozen" | "waiting" | "live";
-export type FeaturePiece = { key: string; title: string; state: PieceState; rowKey: string | null; agentIds: string[] };
+/** `actionableItems`: what this piece itself needs from the owner. Its row's list can also name its sisters'. */
+export type FeaturePiece = { key: string; title: string; state: PieceState; rowKey: string | null; agentIds: string[]; actionableItems: ActionableItem[] };
 export type FeatureGroup = {
   key: string; title: string; pieces: FeaturePiece[]; builtCount: number; statusLine: string; live: boolean;
   groupedBy: "promise" | "feature" | "plan" | "single";
@@ -35,6 +36,8 @@ const low = (v: unknown): string => clean(v).toLowerCase();
 const featureKey = (v: unknown): string => low(v).replace(/\s+/g, " ");
 const promiseKey = (v: unknown): string => low(v).replace(/^(?:proposal|promise):/, "").replace(/@(?:\d+|\?)$/, "");
 const uniq = (ids: readonly string[]): string[] => [...new Set(ids)];
+export const uniqItems = (items: readonly ActionableItem[]): ActionableItem[] =>
+  items.filter((a, i) => items.findIndex(b => b.kind === a.kind && b.id === a.id) === i);
 
 const pieceStateOf = (row: FeatureRow, t: FeatureRowTiming | undefined): PieceState => {
   if (row.state === "done") return "built";
@@ -175,6 +178,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (!same) { drafts.push(d); return; }
     same.state = moreUrgent(same.state, d.state);
     same.agentIds = uniq([...same.agentIds, ...d.agentIds]);
+    same.actionableItems = uniqItems([...same.actionableItems, ...d.actionableItems]);
     same.rowKey ??= d.rowKey;
     same.promise ||= d.promise;
     if (!same.feature) { same.feature = d.feature; same.featureTitle = d.featureTitle; }
@@ -192,15 +196,15 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
   };
 
   const addRow = (key: string, name: string, state: PieceState, row?: FeatureRow) => {
-    const agentIds = row?.agentIds ?? [];
+    const agentIds = row?.agentIds ?? [], items = row?.actionableItems ?? [];
     const own = key.startsWith("feat:") ? key.slice(5) : "";
     const keyUnit = canonical(low(/^(?:unit:|wt:[^/]+\/|work:|next:[^:]*:)(.+)$/.exec(key)?.[1]));
     const keyPromise = /^(?:work:)?promise:(.+)$/.exec(key)?.[1];
     const rowPromise = promiseKey(row?.promiseIds?.[0] ?? row?.promiseGroups?.[0] ?? keyPromise) || (promiseOfWork.get(keyUnit) ?? "");
-    const draft = (k: string, title: string, st: PieceState, unit: string, ids: string[]): Draft => {
+    const draft = (k: string, title: string, st: PieceState, unit: string, ids: string[], mine: ActionableItem[]): Draft => {
       const l = linksOf(ids);
       return {
-        key: k, title, state: st, rowKey: key, agentIds: ids, unit, promise: (promiseOfWork.get(unit) ?? "") || rowPromise || l.promise,
+        key: k, title, state: st, rowKey: key, agentIds: ids, actionableItems: mine, unit, promise: (promiseOfWork.get(unit) ?? "") || rowPromise || l.promise,
         feature: l.feature || featureKey(own), featureTitle: l.feature ? l.featureTitle : featureName(own),
         summary: !ids.length && (!!own || !!keyPromise),
       };
@@ -218,30 +222,32 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       else loose.push(m.agent.id); // A check of an unplanned unit with no writer beside it, or a worker with no unit: no separate piece is recorded.
     }
     if (units.size < 2) {
-      put(draft(key, name, state, [...units.keys()][0] ?? (keyPromise ? "" : keyUnit), [...agentIds]));
+      put(draft(key, name, state, [...units.keys()][0] ?? (keyPromise ? "" : keyUnit), [...agentIds], items));
       return;
     }
     const badges = new Map((rows[key]?.agentBadges ?? []).map(b => [b.id, b]));
     const stateOfAgent = (id: string): PieceState => {
-      if (row!.actionableItems?.some(a => a.kind === "ask-agent" && a.id === id)) return "waiting";
+      if (items.some(a => a.kind === "ask-agent" && a.id === id)) return "waiting";
       const st = workers.get(id)?.agent.status;
       if (st === "error" || badges.get(id)?.frozen || row!.errors.some(e => e.id === id)) return "frozen";
       return st === "running" || st === "initializing" ? "building" : "idle";
     };
     const split = [...units].map(([unit, ids]) => {
       const w = works.get(unit);
-      const held = row!.actionableItems?.some(a => a.kind !== "ask-agent" && low(a.id) === unit);
+      const mine = items.filter(a => (a.kind === "ask-agent" ? ids.includes(a.id) : low(a.id) === unit));
       const states = ids.map(stateOfAgent);
-      if (held) states.push("waiting");
+      if (mine.some(a => a.kind !== "ask-agent")) states.push("waiting");
       else if (w && ["blocked", "parked", "held"].includes(low(w.state))) states.push("frozen");
-      return draft(`${key}#${unit}`, titleOf(unit, ids) || name, states.length ? states.reduce(moreUrgent) : "idle", unit, ids);
+      return draft(`${key}#${unit}`, titleOf(unit, ids) || name, states.length ? states.reduce(moreUrgent) : "idle", unit, ids, mine);
     });
     // A check that names no unit here, a lead's question or a stop that belongs to no single unit still shows, under the row's own name.
     const left = [...loose, ...agentIds.filter(id => !workers.has(id))];
     const looseState = loose.length ? loose.map(stateOfAgent).reduce(moreUrgent) : null;
     const lost = (state === "waiting" || state === "frozen") && !split.some(d => d.state === state) ? state : null;
+    const unclaimed = items.filter(a => !split.some(d => d.actionableItems.includes(a)));
+    const leftState = unclaimed.length ? "waiting" : lost ?? looseState;
     split.forEach(put);
-    if (lost || looseState) put(draft(key, name, lost ?? looseState!, "", left));
+    if (leftState) put(draft(key, name, leftState, "", left, unclaimed));
   };
   for (const r of [...timeline.shown, ...timeline.quiet]) addRow(r.key, r.name, pieceStateOf(r, rows[r.key]), r);
   for (const c of [...timeline.approved, ...timeline.coming]) addRow(c.key, c.name, "notStarted");
@@ -285,7 +291,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       if (worked.state === "idle" || worked.state === "notStarted") worked.state = done;
       return;
     }
-    put({ key: p.key, title: p.goal || featureName(p.id) || p.id, state, rowKey: null, agentIds: [], unit: p.id, summary: false,
+    put({ key: p.key, title: p.goal || featureName(p.id) || p.id, state, rowKey: null, agentIds: [], actionableItems: [], unit: p.id, summary: false,
       promise: (promiseOfWork.get(p.id) ?? "") || l.promise, feature: p.feature, featureTitle: p.featureTitle });
   };
   const featured = plan.filter(p => p.feature);
@@ -310,7 +316,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const lastAt = Math.max(0, ...recs.map(u => u.lastEventAt ?? 0));
     if (!landedAt && !builtAt && lastAt < openSince) continue; // Tried and left: nothing was built.
     put({ key: `unit:${unit}`, title: planned.get(unit) || featureName(unit) || unit, state: builtAt > landedAt ? "built" : landedAt ? "live" : "idle",
-      rowKey: null, agentIds: [], unit, summary: false, ...l });
+      rowKey: null, agentIds: [], actionableItems: [], unit, summary: false, ...l });
   }
 
   // Idle writers that carry a unit or feature label. Without a time limit every worker ever parked would come back.
@@ -329,7 +335,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     }
     const at = Date.parse(clean((m.agent as { lastActivityAt?: string | null }).lastActivityAt) || clean(m.agent.updatedAt));
     if (!(at >= openSince)) continue;
-    put({ key: unit ? `unit:${unit}` : `agent:${id}`, title: titleOf(unit, [id]) || l.featureTitle || "Unnamed work", state: "idle", rowKey: null, agentIds: [id], unit, summary: false, ...l });
+    put({ key: unit ? `unit:${unit}` : `agent:${id}`, title: titleOf(unit, [id]) || l.featureTitle || "Unnamed work", state: "idle", rowKey: null, agentIds: [id], actionableItems: [], unit, summary: false, ...l });
   }
 
   // --- Features ---------------------------------------------------------------------------------------------------------------------
@@ -354,7 +360,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       && (b.by !== "promise" || openPromises.has(key.slice(8))));
     const summary = b.pieces.find(p => p.summary);
     const pieces = (keepSummary ? b.pieces : parts)
-      .map(({ key: k, title, state, rowKey, agentIds }): FeaturePiece => ({ key: k, title, state, rowKey: rowKey ?? summary?.rowKey ?? null, agentIds }))
+      .map(({ key: k, title, state, rowKey, agentIds, actionableItems }): FeaturePiece => ({ key: k, title, state, rowKey: rowKey ?? summary?.rowKey ?? null, agentIds, actionableItems }))
       .sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
     return {
       key, title: b.title, pieces, builtCount: pieces.filter(p => p.state === "built" || p.state === "live").length,
