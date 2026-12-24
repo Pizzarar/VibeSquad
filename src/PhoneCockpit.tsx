@@ -19,6 +19,7 @@ import { providerSpec } from "./pixel";
 import { drawerSpawnWhy, spawnReasonLabel } from "./roleSpawn";
 import { setPref, usePref } from "./prefs";
 import { setBoringLandedGen, setBoringShownAgent } from "./pinFocus";
+import { resolveTabKind } from "./panes";
 import { isAndroidUserAgent } from "./remoteSession";
 import {
   defaultSurface,
@@ -263,6 +264,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
+    setFinishedWorkerNote(null);
     setBoringShownAgent(null);
     setSurface(s);
     setMenu(false);
@@ -300,6 +302,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     return new URLSearchParams(location.search).get("team")?.trim() || null;
   });
   const [workerFromDecide, setWorkerFromDecide] = useState(false);
+  const [finishedWorkerNote, setFinishedWorkerNote] = useState<string | null>(null);
   const workerFromDecideRef = useRef(false);
   workerFromDecideRef.current = workerFromDecide;
   const [menu, setMenu] = useState(false);
@@ -390,6 +393,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       const params = new URLSearchParams(location.search);
       const nextAgent = params.get("agent")?.trim() || null;
       const nextTeam = params.get("team")?.trim() || null;
+      setFinishedWorkerNote(null);
       if (nextAgent) {
         const changed = nextAgent !== workerAgentIdRef.current || nextTeam !== workerTeamParamRef.current;
         setUtilityTab(null);
@@ -441,20 +445,96 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     el?.focus({ preventScroll: true });
   }, [popFocusSeq]);
 
-  const requestedTeamKnown = !workerTeamParam || views.some((v) => v.team.id.toLowerCase() === workerTeamParam.toLowerCase());
+  const stationRoute = shellV2 ? resolveTabKind(workerAgentId) : null;
+  const stationId = stationRoute?.kind === "station" ? (stationRoute.stationId?.toLowerCase() ?? null) : null;
+  const stationTarget: "Try" | "Projects" | "Decide" | null =
+    stationId === "try" ? "Try" : stationId === "projects" ? "Projects" : stationId === "decide" ? "Decide" : null;
+  const requestedTeamView = useMemo(() => {
+    if (!workerTeamParam) return null;
+    return views.find((v) => v.team.id.toLowerCase() === workerTeamParam.toLowerCase()) ?? null;
+  }, [workerTeamParam, views]);
+  const requestedTeamKnown = !workerTeamParam || Boolean(requestedTeamView);
   const waitingForTeams = Boolean(shellV2 && workerAgentId && !teamsLoaded);
-  const waitingForRoster = Boolean(shellV2 && workerAgentId && teamsLoaded && requestedTeamKnown && !rosterLoaded && runnerConn !== "down");
+  const waitingForRoster = Boolean(shellV2 && workerAgentId && teamsLoaded && requestedTeamKnown && !rosterLoaded && runnerConn !== "down" && !stationTarget);
 
   // Resolve the opened worker (from Waiting in chat or ?agent= deep link) across all loaded squads.
   const workerMatch = useMemo(() => {
-    if (!shellV2 || !workerAgentId || !teamsLoaded) return null;
+    if (!shellV2 || !workerAgentId || stationId || !teamsLoaded) return null;
     if (workerTeamParam && !requestedTeamKnown) return null;
     for (const v of views) {
       const member = v.members.find((m) => m.agent.id === workerAgentId);
       if (member) return { view: v, member };
     }
     return null;
-  }, [shellV2, workerAgentId, teamsLoaded, workerTeamParam, requestedTeamKnown, views]);
+  }, [shellV2, workerAgentId, stationId, teamsLoaded, workerTeamParam, requestedTeamKnown, views]);
+
+  // idea-3612: agent=station:<name> is never a worker. Open the phone's own screen (Try, Projects, Decide) when it has one;
+  // otherwise open that project's Overlord chat (or Start Overlord) with no finished-worker note.
+  const stationFallbackTargetView = requestedTeamView ?? view ?? null;
+  const stationFallback = shellV2 && stationId && teamsLoaded && requestedTeamKnown && !waitingForRoster && (stationTarget || stationFallbackTargetView)
+    ? { target: stationTarget, view: stationFallbackTargetView }
+    : null;
+
+  useEffect(() => {
+    if (!stationFallback) return;
+    const targetId = stationFallback.view?.team.id ?? null;
+    if (targetId && view?.team.id.toLowerCase() !== targetId.toLowerCase()) {
+      onSquad(targetId);
+      return;
+    }
+    if (typeof history !== "undefined" && typeof location !== "undefined") {
+      const params = new URLSearchParams(location.search);
+      params.delete("agent");
+      if (stationFallback.target === "Decide") params.set("view", "decisions");
+      else params.delete("view");
+      if (targetId) params.set("team", targetId);
+      const qs = params.toString();
+      history.replaceState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+    }
+    setBoringShownAgent(null);
+    setWorkerAgentId(null);
+    setWorkerTeamParam(null);
+    setWorkerFromDecide(false);
+    setFinishedWorkerNote(null);
+    if (stationFallback.target === "Try" || stationFallback.target === "Projects") {
+      setUtilityTab(stationFallback.target);
+    } else if (stationFallback.target === "Decide") {
+      setUtilityTab(null);
+      setSurface("decide");
+    } else {
+      setUtilityTab(null);
+      setSurface("overlord");
+    }
+  }, [stationFallback, view?.team.id, onSquad]);
+
+  // idea-3612: once teams and roster have loaded, a gone worker in a known project opens that project's Overlord chat (or Start Overlord).
+  const workerFallbackView = shellV2 && workerAgentId && !stationId && teamsLoaded && rosterLoaded && !workerMatch && !workerFromDecide
+    ? requestedTeamView
+    : null;
+
+  useEffect(() => {
+    if (!workerFallbackView) return;
+    const targetId = workerFallbackView.team.id;
+    if (view?.team.id.toLowerCase() !== targetId.toLowerCase()) {
+      onSquad(targetId);
+      return;
+    }
+    if (typeof history !== "undefined" && typeof location !== "undefined") {
+      const params = new URLSearchParams(location.search);
+      params.delete("agent");
+      params.delete("view");
+      params.set("team", targetId);
+      const qs = params.toString();
+      history.replaceState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+    }
+    setBoringShownAgent(null);
+    setWorkerAgentId(null);
+    setWorkerTeamParam(null);
+    setWorkerFromDecide(false);
+    setUtilityTab(null);
+    setSurface("overlord");
+    setFinishedWorkerNote(targetId);
+  }, [workerFallbackView, view?.team.id, onSquad]);
 
   // When a deep-linked worker belongs to a different squad, align the selected squad pill.
   useEffect(() => {
@@ -467,6 +547,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setUtilityTab(null);
     setMenu(false);
     setSquadMenu(false);
+    setFinishedWorkerNote(null);
     setWorkerFromDecide(fromDecide);
     setWorkerAgentId(agentId);
     setWorkerTeamParam(teamId);
@@ -518,6 +599,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
+    setFinishedWorkerNote(null);
     // idea-463: the Bugs lane is a Trinity tab; never open it as a duplicate @<lane> Buddy tab.
     if (isBugsLane(bugs, req.laneId)) {
       setSurface("bugs");
@@ -670,6 +752,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     else {
       setWorkerAgentId(null);
       setWorkerFromDecide(false);
+      setFinishedWorkerNote(null);
       setBoringShownAgent(null);
       setUtilityTab(next as "Try" | "Projects");
       setMenu(false);
@@ -684,7 +767,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     const m = waitingForTeams ? null : workerMatch?.member;
     body = m ? (
       <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={closeWorker} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
-    ) : waitingForTeams || waitingForRoster ? (
+    ) : waitingForTeams || waitingForRoster || workerFallbackView || stationFallback ? (
       <Empty what="Loading…" action="" />
     ) : (
       <Empty
@@ -783,6 +866,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               aria-selected={v.team.id === view?.team.id}
               className={`phone-squad-opt ${v.team.id === view?.team.id ? "on" : ""}`}
               onClick={() => {
+                if (v.team.id !== view?.team.id) setFinishedWorkerNote(null);
                 if (workerAgentId && v.team.id !== view?.team.id) pick(shown); // an open worker chat would pull the pill back to its own squad
                 onSquad(v.team.id);
                 setSquadMenu(false);
@@ -907,7 +991,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               {workerFromDecide ? "← Back to Decide" : "← Back"}
             </button>
             <span className="phone-buddy-name">
-              {waitingForTeams || waitingForRoster ? "" : workerMatch ? cleanTitle(workerMatch.member.agent.title) : "Worker not found"}
+              {waitingForTeams || waitingForRoster || workerFallbackView || stationFallback ? "" : workerMatch ? cleanTitle(workerMatch.member.agent.title) : "Worker not found"}
             </span>
           </div>
         )}
@@ -991,6 +1075,12 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           {tab("bugs", SURFACE_LABEL.bugs, bugs.needsYou)}
           {buddyLane && tab("buddy", `@${buddyLane}`)}
         </nav>}
+        {shellV2 && activeTab === "Chat" && !workerAgentId && shown === "overlord" && finishedWorkerNote && view?.team.id.toLowerCase() === finishedWorkerNote.toLowerCase() && (
+          <div className="phone-worker-finished-note" role="status" data-testid="phone-worker-finished-note">
+            <span>{zones.overlord.member ? "That worker has finished. Showing Overlord." : "That worker has finished."}</span>
+            <button type="button" className="phone-worker-finished-dismiss" aria-label="Dismiss" onClick={() => setFinishedWorkerNote(null)}>×</button>
+          </div>
+        )}
         <div className="phone-chat" id={shellV2 ? "shell-v2-phone-panel" : undefined} role={shellV2 ? "tabpanel" : undefined}
           aria-labelledby={shellV2 ? `shell-v2-phone-tab-${tabKey}` : undefined}>
           <PhoneProposalApprovalContext.Provider value={shellV2 ? {
