@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { MAX_DEPTH, MAX_FILES, scanBlueprint } from "../server/blueprint/scanner.mjs";
+import { scanReact } from "../server/blueprint/adapters/react.mjs";
 import { validateGraph } from "../server/blueprint/schema.mjs";
 
 function fixture(t) {
@@ -499,4 +500,26 @@ test("Godot follows a menu table of scene paths, takes its names, and is unsure 
   assert.deepEqual(["raids_view", "pair_a", "pair_b", "bonus_room"].map(into), [1, 1, 1, 0]);
   assert.equal(node("bonus_room").meta?.unsure, true);
   assert.deepEqual(graph.issues.filter(({ kind }) => kind === "dead-screen").map((issue) => issue.label), ["lost_room"]);
+});
+
+test("React reads a full-size file of openings that never close in one pass", () => {
+  const size = 1024 * 1024;
+  for (const shape of ["/[", "/", "=/a", "/[/\\", "`${", '"', "'", '\\"', "='", '="\\', "/*", "`${/[", "`${/*", '`${\\"', "<a>", "let a ", "function a "]) {
+    const source = shape.repeat(Math.floor(size / shape.length));
+    const start = performance.now();
+    scanReact(new Map([["src/App.tsx", source]]), false);
+    const took = performance.now() - start;
+    assert.ok(took < 5000, JSON.stringify(shape) + " took " + Math.round(took) + " ms");
+  }
+});
+
+test("React reads past comments and regular expressions inside a template", (t) => {
+  for (const part of ["cap // use `here\n", "cap.replace(/`/g, '')", "cap.replace(/[}/`]/g, '')", 'cap === "\\"`"', "cap /* ` */"]) {
+    const { root, put } = fixture(t);
+    put("src/App.tsx", 'import { RealView } from "./RealView";\nexport default function App({ cap }) {\n  const a = `x ${' + part + '}`;\n  return <RealView />;\n}\nconst b = `later`;');
+    put("src/RealView.tsx", "export function RealView() { return <p>Real</p>; }");
+    const graph = scanBlueprint(root);
+    assert.equal(graph.edges.length, 1, part);
+    assert.equal(graph.nodes.find(({ label }) => label === "RealView").meta?.unsure, undefined, part);
+  }
 });

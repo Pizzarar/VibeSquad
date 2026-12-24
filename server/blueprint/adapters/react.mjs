@@ -13,24 +13,110 @@ const noOp = /^(?:\(\)|[\w$]+|\([^)]*\))\s*=>\s*(?:\{\s*(?:return\s*(?:undefined
 // A regular expression can only start where a value is expected.
 const beforeRegex = new Set(["(", ",", "=", ":", "[", "!", "&", "|", "?", "{", ";", "=>", "return"]);
 
+/**
+ * Reads one token at a time. Failed looks ahead are remembered, so a file full of openings that never
+ * close costs one pass, not one pass per opening.
+ */
+function tokenReader(source) {
+  const space = /\s*/y;
+  const word = /[\w$]+/y;
+  const lineComment = /[^\r\n]*/y;
+  const flags = /[a-z]*/y;
+  const endOf = (pattern, at) => {
+    pattern.lastIndex = at;
+    pattern.exec(source);
+    return pattern.lastIndex;
+  };
+  const endsLine = (char) => char === undefined || char === "\n" || char === "\r";
+  const never = new Set(); // Closings that do not occur in the rest of the file.
+  const openUntil = { '"': 0, "'": 0 }; // No string starting before this offset closes.
+  let regexFailed; // Per offset: 1 when a regex cannot end from here, 2 the same from inside its [...].
+
+  function closing(text, at) {
+    if (never.has(text)) return;
+    const found = source.indexOf(text, at);
+    if (found >= 0) return found + text.length;
+    never.add(text);
+  }
+  function string(start) {
+    const quote = source[start];
+    if (start < openUntil[quote]) return;
+    let at = start + 1;
+    while (!endsLine(source[at]) && source[at] !== quote) at += source[at] === "\\" ? 2 : 1;
+    if (source[at] === quote) return at + 1;
+    openUntil[quote] = at;
+  }
+  function regex(start) {
+    if (source[start + 1] === "*" || source[start + 1] === "/") return;
+    const walk = (visit) => {
+      let state = 1;
+      let at = start + 1;
+      while (!endsLine(source[at]) && !(regexFailed?.[at] & state)) {
+        visit?.(at, state);
+        const char = source[at];
+        if (char === "/" && state === 1) return endOf(flags, at + 1);
+        if (char === "\\") {
+          if (endsLine(source[at + 1])) return;
+          at++;
+        } else if (char === "[") state = 2;
+        else if (char === "]") state = 1;
+        at++;
+      }
+    };
+    const end = walk();
+    if (end) return end;
+    regexFailed ??= new Uint8Array(source.length);
+    walk((at, state) => { regexFailed[at] |= state; });
+  }
+
+  /** The token at or after `from`; `before` is the one in front of it. A template is only its opening backtick here. */
+  return function read(from, before) {
+    const start = endOf(space, from);
+    const char = source[start];
+    if (char === undefined) return;
+    const next = source[start + 1];
+    let end;
+    if (char === "/") {
+      if (next === "/") end = endOf(lineComment, start);
+      else if (next === "*") end = closing("*/", start + 2);
+      else if (!before || beforeRegex.has(before)) end = regex(start);
+    } else if (char === '"' || char === "'") end = string(start) ?? (before === "=" ? closing(char, start + 1) : undefined);
+    else if (char === "=" && next === ">") end = start + 2;
+    else {
+      word.lastIndex = start;
+      if (word.test(source)) end = word.lastIndex;
+    }
+    return { start, end: end ?? start + 1 };
+  };
+}
+
+const isComment = (raw) => raw.startsWith("//") || raw.startsWith("/*");
+
 /** Where the template starting at `start` ends, following `${}` parts that hold templates of their own. */
-function templateEnd(source, start) {
-  const code = /\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'|[`{}]/g;
+function templateEnd(source, start, read) {
   const text = /\\[\s\S]|`|\$\{/g;
   // Each entry is an open template, holding how many braces are open in its current ${} part (0: in its text).
   const open = [0];
   let at = start + 1;
+  let before;
   while (open.length) {
-    const scan = open.at(-1) ? code : text;
-    scan.lastIndex = at;
-    const match = scan.exec(source);
-    if (!match) return;
-    at = scan.lastIndex;
-    const raw = match[0];
-    if (scan === text) {
-      if (raw === "`") open.pop();
-      else if (raw === "${") open[open.length - 1] = 1;
-    } else if (raw === "`") open.push(0);
+    if (!open.at(-1)) {
+      text.lastIndex = at;
+      const match = text.exec(source);
+      if (!match) return;
+      at = text.lastIndex;
+      if (match[0] === "`") open.pop();
+      else if (match[0] === "${") open[open.length - 1] = 1;
+      before = match[0] === "${" ? "{" : match[0];
+      continue;
+    }
+    const token = read(at, before);
+    if (!token) return;
+    at = token.end;
+    const raw = source.slice(token.start, at);
+    if (isComment(raw)) continue;
+    before = raw;
+    if (raw === "`") open.push(0);
     else if (raw === "{") open[open.length - 1]++;
     else if (raw === "}") open[open.length - 1]--;
   }
@@ -41,37 +127,29 @@ function tokenize(source) {
   // Keep source locations and matched delimiters. Comments, strings, templates and regular
   // expressions form single tokens so their contents cannot be mistaken for code. A quote that
   // does not close on its line is an apostrophe in page text, unless it is a value after "=".
-  const pattern = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|[\w$]+|=>|[^\s]/g;
-  const multiline = /"[^"]*"|'[^']*'/y;
-  const regex = /\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\[\r\n])+\/[a-z]*/y;
+  const read = tokenReader(source);
   const tokens = [];
   const stack = [];
   const opening = new Map([["(", ")"], ["{", "}"], ["[", "]"]]);
   let line = 1;
   let offset = 0;
   let templates = true;
-  for (let match = pattern.exec(source); match; match = pattern.exec(source)) {
-    while (offset < match.index) if (source[offset++] === "\n") line++;
-    let raw = match[0];
-    const before = tokens.at(-1)?.raw;
-    if (raw === "`" && templates) {
-      const end = templateEnd(source, offset);
-      if (end) raw = source.slice(offset, end);
-      else templates = false;
-    } else if ((raw === '"' || raw === "'") && before === "=" || raw === "/" && (!before || beforeRegex.has(before))) {
-      const whole = raw === "/" ? regex : multiline;
-      whole.lastIndex = offset;
-      raw = whole.exec(source)?.[0] ?? raw;
+  for (let token = read(0); token; token = read(offset, tokens.at(-1)?.raw)) {
+    while (offset < token.start) if (source[offset++] === "\n") line++;
+    let { end } = token;
+    if (source[offset] === "`" && templates) {
+      const whole = templateEnd(source, offset, read);
+      if (whole) end = whole;
+      else templates = false; // Nothing closes it, so read the rest of the file as plain code.
     }
-    pattern.lastIndex = offset + raw.length;
-    if (!raw.startsWith("//") && !raw.startsWith("/*")) {
+    const raw = source.slice(offset, end);
+    if (!isComment(raw)) {
       const index = tokens.length;
-      tokens.push({ raw, line, start: offset, end: offset + raw.length, parent: stack.at(-1) });
+      tokens.push({ raw, line, start: offset, end, parent: stack.at(-1) });
       if (opening.has(raw)) stack.push(index);
       if (opening.get(tokens[stack.at(-1)]?.raw) === raw) tokens[stack.pop()].close = index;
     }
-    for (const char of raw) if (char === "\n") line++;
-    offset += raw.length;
+    while (offset < end) if (source[offset++] === "\n") line++;
   }
   return tokens;
 }
@@ -245,13 +323,15 @@ function sourceModule(file, source) {
         while (tokens[end]) {
           const token = tokens[end].raw;
           if (!typeDepth && ["{", ";", "="].includes(token)) break;
+          // Another declaration before any body: this one could not be read.
+          if (["function", "class"].includes(token) && tokens[end - 1].raw !== "extends") break;
           if (token === "<") typeDepth++;
           if (token === ">" && typeDepth) typeDepth--;
           end = (tokens[end].close ?? end) + 1;
         }
         end = tokens[end]?.close ?? end;
       } else {
-        while (tokens[end] && ![";", "export", "const", "function"].includes(tokens[end].raw)) {
+        while (tokens[end] && ![";", "export", "const", "let", "function"].includes(tokens[end].raw)) {
           if (tokens[end].line > line && ["}", "return"].includes(tokens[end].raw)) break;
           end = (tokens[end].close ?? end) + 1;
         }
@@ -277,13 +357,15 @@ function sourceModule(file, source) {
           if (jsx.tag) {
             const text = source.slice(tokens[jsx.end + (tokens[jsx.end].raw === "/" ? 1 : 0)].end);
             const content = tokens[jsx.end].raw === ">" ? text.match(/^([^<>{}\r\n]{1,200})</)?.[1]?.trim() : undefined;
-            const form = child || (frame && frame.end < i) ? jsxStack.findLast((entry) => entry.tag === "form") : undefined;
+            const form = frame?.end < i ? frame.form : undefined;
             tags.push({ ...jsx, index: i, line, content, form });
           }
-          const parentRoute = jsxStack.findLast((entry) => entry.route)?.route;
+          const parentRoute = frame?.route;
           const route = jsx.tag === "Route" ? { attrs: jsx.attrs, line, index: i, parent: parentRoute } : undefined;
           if (route) routes.push(route);
-          if (tokens[jsx.end].raw === ">") jsxStack.push({ ...jsx, parent: tokens[i].parent, route });
+          // Each open tag carries its nearest form and route, so deep nesting is not searched again per tag.
+          if (tokens[jsx.end].raw === ">") jsxStack.push({ ...jsx, parent: tokens[i].parent,
+            route: route ?? parentRoute, form: jsx.tag === "form" ? jsx : frame?.form });
         }
       }
     }
