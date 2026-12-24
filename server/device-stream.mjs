@@ -527,7 +527,11 @@ export class DeviceStream extends EventEmitter {
     this.#closed = true;
     for (const s of [this.#video, this.#control]) { try { s?.destroy(); } catch { /* already gone */ } }
     const lease = this.#lease;
-    this.#stopping = lease ? Promise.resolve().then(() => lease.stop()).then(() => undefined) : Promise.resolve();
+    // Settles only after start() has also finished unwinding (it may still be awaiting the lease's own stop pass), so a
+    // caller that awaits stop() never sees a start() rejection arrive afterwards. #run never awaits this: no cycle.
+    const unwound = () => this.#starting?.then(() => {}, () => {});
+    this.#stopping = Promise.resolve().then(() => lease?.stop())
+      .then(async () => { await unwound(); }, async (e) => { await unwound(); throw e; });
     this.#stopping.catch(() => {}); // internal stop() calls do not await it; callers that do still see the rejection
     this.emit("closed", { reason });
     return this.#stopping;
