@@ -34,14 +34,14 @@ const kindOrder = (kind: string) => {
   const k = kind.toLowerCase();
   if (/^(?:people|person|cast|character|characters|npc|npcs|avatar|avatars|hero|heroes|sprite|sprites|enemy|enemies|trader|traders|squad|player|portrait|portraits|busts?)$/.test(k)) return 0;
   if (/^(?:building|buildings|environment|environments|scene|scenes|room|rooms|office|hall|map|maps|bg|background|backgrounds|location|locations|board|camp)$/.test(k)) return 1;
-  if (/^(?:thing|things|prop|props|item|items|object|objects|icon|icons|cover|plant)$/.test(k)) return 2;
+  if (/^(?:thing|things|prop|props|item|items|object|objects|icon|icons|plant)$/.test(k)) return 2;
   if (k === "ui") return 3;
   return k === "image" || k === "other" ? 5 : 4;
 };
 const BACKDROP_KIND_RE = /^(?:environment|scene|map|bg|background)s?$/i;
 /** Plain shelf names for the usual kinds; anything else keeps its own name. */
 const shelfTitle = (kind: string) => ["People", "Buildings", "Things"][BACKDROP_KIND_RE.test(kind) ? 3 : kindOrder(kind)]
-  ?? ({ ui: "Screens", image: OTHER_SHELF, other: OTHER_SHELF, video: "Videos", fx: "Effects", node: "Map points", nav: "Menu icons", still: "Scenes" } as Record<string, string>)[kind.toLowerCase()] ?? formatKindTitle(kind);
+  ?? ({ ui: "Screens and buttons", cover: "Raid cover", "contact sheet": "Contact sheets", image: OTHER_SHELF, other: OTHER_SHELF, video: "Videos", fx: "Effects", node: "Map points", nav: "Menu icons", still: "Scenes", glyph: "Symbols", slot: "Empty slots", skill: "Skills", concept: "Early ideas" } as Record<string, string>)[kind.toLowerCase()] ?? formatKindTitle(kind);
 const OTHER_SHELF = "Other pictures";
 /** Fewer untagged pictures than this share the last shelf instead of getting their own. */
 const SMALL_SHELF = 4;
@@ -721,11 +721,13 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   const resolvedSelection: MockSelection | undefined = useMemo(() => {
     if (mockSelection?.kind === "subject" && scopedSubjects.some((card) => card.id === mockSelection.id)) return mockSelection;
     if (mockSelection?.kind === "slot" && scopedMissing.some((slot) => slot.id === mockSelection.id)) return mockSelection;
-    const firstWithTakes = overviewSubjects.find(({ card }) => card.takes.length > 1)?.card ?? overviewSubjects[0]?.card;
-    if (firstWithTakes) return { kind: "subject", id: firstWithTakes.id };
+    // Open on a person, building or thing with takes to compare, else the first piece on the first shelf.
+    const inOrder = mockGroups.flatMap((group) => group.items.flatMap((item) => item.kind === "subject" ? [{ card: item.card, main: kindOrder(group.rawKind) <= 2 }] : []));
+    const first = (inOrder.find(({ card, main }) => main && card.takes.length > 1) ?? inOrder[0])?.card;
+    if (first) return { kind: "subject", id: first.id };
     if (scopedMissing[0]) return { kind: "slot", id: scopedMissing[0].id };
     return undefined;
-  }, [mockSelection, scopedSubjects, scopedMissing, overviewSubjects]);
+  }, [mockSelection, scopedSubjects, scopedMissing, mockGroups]);
   const selectedCard = resolvedSelection?.kind === "subject"
     ? scopedSubjects.find((card) => card.id === resolvedSelection.id)
     : undefined;
@@ -1149,7 +1151,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             onClick={() => setMockMode("together")}>All together</button>
         </div>
         <div className="dr-mock-viewbar-right">
-          <span className="dr-mock-summary" data-testid="dr-mock-summary">{summaryParts.join(", ")}</span>
+          <span className="dr-mock-summary" data-testid="dr-mock-summary">{error && !assets.length ? "" : summaryParts.join(", ")}</span>
           {(mockMode === "overview" || mockMode === "status") && <button type="button" className="mock-t"
             aria-pressed={showMockFilters || mockMode === "status"}
             onClick={() => {

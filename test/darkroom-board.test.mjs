@@ -250,6 +250,15 @@ test("a picture is shelved by what it shows, not by the folder it was made in", 
   assert.equal(boardKind(project("assets/traders/v2/doc.png")), "traders");
   assert.equal(boardKind(project("assets/img/lamp.png")), "image");
   assert.equal(boardKind(generated("boss.png", { kind: "cast" })), "cast");
+  assert.equal(boardKind(project("art/portraits/AI_gemini_2026-11-18_p2_contact_sheet.png")), "contact sheet");
+  assert.equal(boardKind(project("art/HARBOR_PS2/scav_aim.png")), "harbor");
+  assert.equal(boardKind(project("public/ui/station-icons-b/attach.png")), "station icons");
+  assert.equal(boardKind(project("art/raid_sprite/guard_poses.png")), "sprite");
+  assert.equal(boardKind(project("scratch/h1c-v4/face.png")), "image");
+  assert.equal(boardKind(project("public/office/roof-dark.png")), "ui");
+  assert.equal(boardKind(project("public/ui/u3/chip-dark.png")), "ui");
+  assert.equal(boardKind(project("public/ui/busts/lead.png")), "busts");
+  assert.equal(boardKind(project("art/office/desk.png")), "office");
 });
 
 test("piece names drop the shelf word and keep plain names as they are", () => {

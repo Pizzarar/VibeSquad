@@ -163,13 +163,27 @@ const shortName = (name: string) => name.replace(/^AI_.+?_\d{4}-\d{2}-\d{2}_/i, 
 /** "item.energy_drink.png" says it is an item. */
 const nameKind = (name: string) => /^([a-z][a-z_]*)\.(?=.*\.)/i.exec(shortName(name))?.[1];
 // Folders that say how or when a picture was made, not what it shows.
-const PLUMBING_FOLDER_RE = /^(?:[a-z]{0,2}\d+(?:_.*)?|x\d+|v\d.*|delivery.*|strips?|src|raw|out|output|assets?|images?|img|media|art|public|ui|static|pipeline(?:_src)?|ai_generated|wip|generated|canon(?:ical)?|approved|mock|redraws?|concept)$/i;
+const PLUMBING_FOLDER_RE = /^(?:[a-z]{0,2}\d+(?:_.*)?|x\d+|v\d.*|delivery.*|strips?|src|raw|out|output|assets?|images?|img|media|art|public|ui|static|pipeline(?:_src)?|ai_generated|wip|generated|canon(?:ical)?|approved|mock|redraws?|redraw_work|refs?|scratch|concept)$/i;
+
+const USUAL_KIND_RE = /^(?:sprites?|props?|icons?|portraits?|busts?|tiles?|backgrounds?)$/;
+/** "HARBOR_PS2" is the harbor, "station-icons-b" is station icons, "raid_sprite" is a sprite. Nothing left means no shelf name. */
+function plainKind(raw: string): string {
+  const words = raw.toLowerCase().split(/[_\s-]+/).filter((word) => word && !/^[a-z]{1,2}\d+[a-z]?$|^\d+$/.test(word));
+  if (words.length > 1 && /^[a-z]$/.test(words[words.length - 1])) words.pop();
+  if (/^(?:raid|item)$/.test(words[0]) && USUAL_KIND_RE.test(words[words.length - 1])) return words[words.length - 1];
+  return words.join(" ") || "image";
+}
 
 /** What a picture is of: its recorded kind, else its file name, else its folder. */
 export function boardKind(asset: BoardAsset): string {
   if (asset.manifest?.kind || asset.kind !== "image") return asset.manifest?.kind || asset.kind;
+  // One picture showing many pieces side by side is not a piece itself.
+  if (/contact[_ -]?sheet/i.test(asset.name)) return "contact sheet";
+  // A web app's public/office and public/ui hold parts of its screens, not buildings.
+  const screenPart = /(?:^|\/)public\/(?:office|ui)\/(?:[a-z]\d+\/)*[^/]+$/i.test(asset.path);
+  if (screenPart && !nameKind(asset.name)) return "ui";
   const folder = asset.path.split("/").slice(0, -1).reverse().find((part) => !PLUMBING_FOLDER_RE.test(part));
-  return (nameKind(asset.name) ?? folder ?? asset.kind).replace(/[_\s-]+/g, " ").toLowerCase();
+  return plainKind(nameKind(asset.name) ?? folder ?? asset.kind);
 }
 
 /** The name to show for a subject title: "Item.Energy Drink" sits on the Items shelf, so it reads "Energy Drink". */

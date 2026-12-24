@@ -448,14 +448,14 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     assert.equal(await page.locator(".dr-mock-take-waiting").count(), 0);
     assert.equal(await compare.getByRole("button").count(), 3);
     await places.getByRole("button", { name: "All", exact: true }).click();
-    await page.getByRole("button", { name: "Show all 300", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Show all 301", exact: true }).waitFor();
     assert.ok(await page.locator(".dr-mock-tile").count() < 60);
     await page.locator(".dr-mock-tile-missing", { hasText: "Signal Flag" }).waitFor();
     await page.getByRole("button", { name: "Do they match?", exact: true }).click();
-    await page.getByRole("button", { name: "Other pictures", exact: true }).click();
-    await page.getByText("1 to 8 of 300", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Screens and buttons", exact: true }).click();
+    await page.getByText("1 to 8 of 301", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Next", exact: true }).click();
-    await page.getByText("9 to 16 of 300", { exact: true }).waitFor();
+    await page.getByText("9 to 16 of 301", { exact: true }).waitFor();
     await page.getByRole("button", { name: "What it needs", exact: true }).click();
     await page.setViewportSize({ width: 1920, height: 1040 });
     await page.screenshot({ path: join(shotsDir, "darkroom-full-1920x1040.png") });
