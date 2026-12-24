@@ -37,6 +37,20 @@ const tryStationDescriptor: StationDescriptor = {
 };
 
 const readActiveTab = () => activeTabId(getPanes());
+// The tab that Back stepped out of. It stays the active tab (closing it would bring the next one forward, such as a Feature page),
+// so BoringAde reads this to leave it out of the URL: otherwise the entry Back landed on names it and a reload reopens it.
+let backedOutTab: string | null = null;
+const backedOutSubs = new Set<() => void>();
+function setBackedOutTab(id: string | null) {
+  if (id === backedOutTab) return;
+  backedOutTab = id;
+  for (const notify of backedOutSubs) notify();
+}
+const subscribeBackedOut = (notify: () => void) => {
+  backedOutSubs.add(notify);
+  return () => void backedOutSubs.delete(notify);
+};
+export const useBackedOutTab = () => useSyncExternalStore(subscribeBackedOut, () => backedOutTab, () => null);
 const isLostFocus = (el: Element | null) => !el || el === document.body || el === document.documentElement || !el.isConnected;
 const compactQuery = "(max-width: 1399px)";
 const readCompact = () => window.matchMedia(compactQuery).matches;
@@ -206,6 +220,10 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     window.addEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
     return () => window.removeEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
   }, [routeId, setSelection, showStation]);
+  // With no selection over it the active tab is on screen again, so the URL names it again.
+  useLayoutEffect(() => {
+    if (!selection) setBackedOutTab(null);
+  }, [selection]);
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
   useEffect(() => {
@@ -224,7 +242,10 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       } else if (timelineInUrl && !urlAgent && !p.get("view")) {
         // Back past the Timeline: its tab is still the active one, so close it here or this step would do nothing.
         const active = readActiveTab();
-        if (active && resolveTabKind(active)) setSelection({ id: "__closed__", routeId: active });
+        if (active && resolveTabKind(active)) {
+          setSelection({ id: "__closed__", routeId: active });
+          setBackedOutTab(active);
+        }
       }
     };
     window.addEventListener("popstate", onPop);

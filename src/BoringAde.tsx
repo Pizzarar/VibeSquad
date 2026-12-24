@@ -45,7 +45,7 @@ import { BoringReturnView } from "./BoringReturnView";
 import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
-import { openShellStation } from "./ShellV2StationStrip";
+import { openShellStation, useBackedOutTab } from "./ShellV2StationStrip";
 import { MockWindowFrame, StationSubbar } from "./ShellV2StationFrame";
 import { BoringShellV2, CardResumeControl, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
@@ -973,7 +973,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   }, [mode, agent?.id]);
   // R5-4: App's URL sync names the agent on screen: every way back to Overview or usage (project row, breadcrumb, drawer
   // close) drops ?agent=, and a lane's resolved Buddy/Lead or the hub fallback is named even when it is not the pane's tab.
-  const stationAgent = shellV2 && resolveTabKind(activeAgentId) ? activeAgentId : null;
+  const backedOutTab = useBackedOutTab();
+  const stationAgent = shellV2 && resolveTabKind(activeAgentId) && activeAgentId !== backedOutTab ? activeAgentId : null;
   const urlAgent = stationAgent ?? boringUrlAgent({
     rosterLoaded: !!rosterLoaded,
     landingPending: activeLandable && landedFor !== activeAgentId,
