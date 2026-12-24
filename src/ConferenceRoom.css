@@ -707,6 +707,10 @@ html[data-skin="final-mock"] .conf-mock-lineup {
   image-rendering: pixelated;
 }
 html[data-skin="final-mock"] .conf-mock-seats {
+  /* More than four models do not fit side by side: scroll to the rest. */
+  overflow-x: auto;
+  min-width: 0;
+  max-width: 100%;
   list-style: none;
   margin: 0;
   padding: 0;
