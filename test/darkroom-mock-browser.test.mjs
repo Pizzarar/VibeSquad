@@ -101,6 +101,9 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
   let generationPosts = 0;
   let generatedItems = generatedPayload;
   let acceptInput = false;
+  let projectFiles = [];
+  let refuseStatus = false;
+  const statusPosts = [];
   const sentTexts = [];
 
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
@@ -137,7 +140,12 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
         if (url.pathname === "/__vibesquad/log") return route.fulfill({ json: [] });
         if (url.pathname === "/__vibesquad/first-run/status" || url.pathname.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
         if (url.pathname === "/__vibesquad/files") {
-          return route.fulfill({ json: { cwd: "/fixture/VibeSquad", files: [], truncated: false } });
+          return route.fulfill({ json: { cwd: "/fixture/VibeSquad", files: projectFiles, truncated: false } });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/status") {
+          if (refuseStatus) return route.fulfill({ status: 403, json: { ok: false, error: "owner-only" } });
+          statusPosts.push(route.request().postDataJSON());
+          return route.fulfill({ json: { ok: true } });
         }
         if (url.pathname === "/__vibesquad/darkroom/generated") {
           return route.fulfill({ json: { items: generatedItems, counts: { generated: generatedItems.length, scratch: 0, repoScratch: 0 }, truncated: false } });
@@ -219,7 +227,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     // Verify "Say what's off" opens Stage view and "← Board" returns.
     await page.getByRole("button", { name: "Say what’s off", exact: true }).click();
     await page.getByTestId("darkroom-stage").waitFor();
-    await page.getByRole("button", { name: "← Board", exact: true }).click();
+    await page.keyboard.press("Escape"); // Back to the board, not out of the Darkroom.
     await page.locator(".dr-mock-groups").waitFor();
 
     // Verify unit Beta shows honest style anchor fallback (no fake swatches/prose).
@@ -229,10 +237,10 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     await places.getByRole("button", { name: "Alpha", exact: true }).click();
     await page.locator(".dr-mock-tile", { hasText: "Signal Shed" }).click();
 
-    // Verify missing slot selection in aside shows brief and disabled Generate (no live Art Agent).
+    // A missing piece shows its brief. With no painter around, the lead takes the request.
     await page.locator(".dr-mock-tile-missing", { hasText: "Night Pilot" }).click();
     await page.getByText("Pilot wearing reflective deck coat.", { exact: true }).waitFor();
-    assert.equal(await page.locator(".dr-mock-aside").getByRole("button", { name: "Generate", exact: true }).isDisabled(), true);
+    assert.equal(await page.locator(".dr-mock-aside").getByRole("button", { name: "Generate", exact: true }).isEnabled(), true);
 
     // Select Signal Shed again before lineup / theme shots.
     await page.locator(".dr-mock-tile", { hasText: "Signal Shed" }).click();
@@ -332,18 +340,36 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
 
     assert.equal(generationPosts, 0, "Nothing is sent until the owner asks");
 
-    // A failed send says so and keeps the button; nothing is marked as asked for.
+    await page.evaluate(() => { delete document.documentElement.dataset.plain; });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    // The button lists what goes out first. Esc and Cancel send nothing.
     const make = page.getByRole("button", { name: "Make the 3 missing", exact: true });
+    const list = page.getByRole("form", { name: "Ask for the missing art" });
     await make.click();
+    assert.equal(await list.getByRole("checkbox").count(), 3);
+    await page.screenshot({ path: join(shotsDir, "darkroom-confirm-1440x900.png") });
+    await page.keyboard.press("Escape");
+    await list.waitFor({ state: "detached" });
+    await make.click();
+    await list.getByRole("checkbox", { name: "Night Pilot" }).uncheck();
+    await list.getByRole("button", { name: "Ask for 2 pieces", exact: true }).waitFor();
+    await list.getByRole("checkbox", { name: "Night Pilot" }).check();
+    assert.equal(generationPosts, 0, "Opening the list sends nothing");
+
+    // A failed send says so and keeps the list; nothing is marked as asked for.
+    await list.getByRole("button", { name: "Ask for 3 pieces", exact: true }).click();
     await page.locator(".dr-mock-alerts [role='alert']").waitFor();
-    await page.waitForFunction(() => [...document.querySelectorAll("button")].some((b) => b.textContent === "Make the 3 missing" && !b.disabled));
+    const ask = list.getByRole("button", { name: "Ask for 3 pieces", exact: true });
+    await ask.waitFor();
     assert.equal(await page.locator(".dr-mock-missing-box[data-asked]").count(), 0);
 
     // Art that landed since the page loaded is left out, and a double click still sends once.
     acceptInput = true;
-    generatedItems = [...generatedPayload, { ...generatedPayload[0], path: "art/alpha/night_pilot.png", name: "night_pilot.png" }];
+    const nightPilot = { ...generatedPayload[0], path: "art/alpha/night_pilot.png", name: "night_pilot.png" };
+    pngByPath.set(nightPilot.path, pngByPath.get(generatedPayload[0].path));
+    generatedItems = [...generatedPayload, nightPilot];
     const before = sentTexts.length;
-    await make.evaluate((button) => { button.click(); button.click(); });
+    await ask.evaluate((button) => { button.click(); button.click(); });
     await page.getByText("Asked Overlord for 2 pieces.", { exact: true }).waitFor();
     assert.equal(sentTexts.length, before + 1, "One click, one brief");
     assert.match(sentTexts.at(-1).path, /rn-lead\/input$/);
@@ -353,10 +379,86 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     assert.doesNotMatch(sentTexts.at(-1).body, /Night Pilot/);
     assert.equal(await page.locator(".dr-mock-missing-box[data-asked]").count(), 2);
 
-    // Only the piece that has since landed is left: nothing more is sent for it.
-    await page.getByRole("button", { name: "Make the 1 missing", exact: true }).click();
-    await page.getByText("Nothing left to make here. Reload to see the newest art.", { exact: true }).waitFor();
-    assert.equal(sentTexts.length, before + 1);
+    // The piece that had landed is on the shelf without a reload, and nothing is left to ask for.
+    await page.locator(".dr-mock-tile", { hasText: "Night Pilot" }).locator("img").waitFor();
+    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "9 made, 1 to review, 2 asked for, 0 missing");
+    assert.equal(await page.getByRole("button", { name: /^Make the/ }).count(), 0);
+    await page.getByTestId("dr-mock-waiting").getByText(/Waiting for 2 pieces/).waitFor();
+    await page.screenshot({ path: join(shotsDir, "darkroom-waiting-1440x900.png") });
+
+    // "Painting" is only said while a painter is running a job that names the piece.
+    agents.push({ ...agents[0], id: "rn-paint", title: "North Gate", status: "running", labels: { team: project.id, lane: project.id, role: "implement", profile: "Art Painter" } });
+    await page.locator(".dr-mock-missing-box[data-painting]", { hasText: "Painting" }).waitFor();
+    assert.equal(await page.locator(".dr-mock-missing-box[data-painting]").count(), 1);
+    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "9 made, 1 to review, 1 being painted, 1 asked for, 0 missing");
+
+    // Asked-for art shows up by itself when it is done, waiting for a look.
+    const northGate = { ...generatedPayload[6], path: "art/alpha/north_gate.png", name: "north_gate.png", takeLabel: undefined };
+    pngByPath.set(northGate.path, pngByPath.get(generatedPayload[6].path));
+    generatedItems = [...generatedItems, northGate];
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    const arrived = page.getByRole("group", { name: "Just arrived" });
+    await arrived.getByRole("button", { name: "North Gate", exact: true }).click();
+    assert.equal(await page.locator(".dr-mock-tile", { hasText: "North Gate" }).getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator(".dr-mock-tile-missing", { hasText: "North Gate" }).count(), 0);
+    await page.getByTestId("dr-mock-waiting").getByText(/Waiting for 1 piece\./).waitFor();
+
+    // Compare takes at full size and pick the other one: it becomes the only one kept.
+    await page.locator(".dr-mock-tile", { hasText: "Signal Shed" }).click();
+    await page.getByRole("button", { name: "Compare bigger", exact: true }).click();
+    const big = page.getByRole("group", { name: "Takes of Signal Shed" });
+    await page.waitForFunction(() => [...document.querySelectorAll(".dr-mock-compare img")].filter((img) => img.naturalWidth).length === 2);
+    await page.screenshot({ path: join(shotsDir, "darkroom-compare-1440x900.png") });
+    assert.equal(await big.locator("figure[data-keeping]").count(), 1);
+    await big.getByRole("button", { name: "✓ Keep this take", exact: true }).click();
+    await page.getByText("Keeping this take of Signal Shed.", { exact: true }).waitFor();
+    assert.deepEqual(statusPosts.map(({ path, verdict }) => [path, verdict]),
+      [["art/alpha/signal_shed_v2.png", "PASS"], ["art/alpha/signal_shed_v1.png", "NEEDS_REVIEW"]]);
+    assert.equal(await big.locator("figure[data-keeping]").count(), 1);
+    await page.keyboard.press("Escape");
+    await page.locator(".dr-mock-groups").waitFor();
+
+    // The big single view picks the same way: the earlier pick gives up its mark.
+    await compare.getByRole("button").nth(1).click();
+    await page.getByRole("button", { name: "Say what’s off", exact: true }).click();
+    await page.getByTestId("darkroom-stage").waitFor();
+    await page.getByRole("button", { name: "✓ Keep this take", exact: true }).click();
+    await page.getByText("Keeping this take.", { exact: true }).waitFor();
+    assert.deepEqual(statusPosts.slice(2).map(({ path, verdict }) => [path, verdict]),
+      [["art/alpha/signal_shed_v1.png", "PASS"], ["art/alpha/signal_shed_v2.png", "NEEDS_REVIEW"]]);
+    await page.getByRole("button", { name: "← Board", exact: true }).click();
+
+    // A refused pick says why and changes nothing.
+    refuseStatus = true;
+    await compare.getByRole("button").nth(1).click();
+    await page.locator(".dr-mock-aside").getByRole("button", { name: "✓ Keep this take" }).click();
+    await page.getByText("Only your own device can change art.", { exact: true }).waitFor();
+
+    // A new take shows as asked for until it lands next to the others.
+    await page.locator(".dr-mock-aside").getByRole("button", { name: "New take", exact: true }).click();
+    await page.getByRole("button", { name: "Send request", exact: true }).click();
+    await page.locator(".dr-mock-take-waiting").waitFor();
+    const shed3 = { ...generatedPayload[6], path: "art/alpha/signal_shed_v3.png", name: "signal_shed_v3.png", takeLabel: undefined };
+    pngByPath.set(shed3.path, pngByPath.get(generatedPayload[6].path));
+    // A very full project: a long shelf is cut, evidence pictures stay out, and what is missing stays in sight.
+    projectFiles = [...Array.from({ length: 300 }, (_, i) => `public/ui/icon_n${i}x.png`), ...Array.from({ length: 50 }, (_, i) => `docs/ux/proof_n${i}x.png`)];
+    generatedItems = [...generatedItems, shed3];
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.getByText("A new take is here.", { exact: true }).waitFor();
+    assert.equal(await page.locator(".dr-mock-take-waiting").count(), 0);
+    assert.equal(await compare.getByRole("button").count(), 3);
+    await places.getByRole("button", { name: "All", exact: true }).click();
+    await page.getByRole("button", { name: "Show all 300", exact: true }).waitFor();
+    assert.ok(await page.locator(".dr-mock-tile").count() < 60);
+    await page.locator(".dr-mock-tile-missing", { hasText: "Signal Flag" }).waitFor();
+    await page.getByRole("button", { name: "Do they match?", exact: true }).click();
+    await page.getByRole("button", { name: "Other pictures", exact: true }).click();
+    await page.getByText("1 to 8 of 300", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Next", exact: true }).click();
+    await page.getByText("9 to 16 of 300", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "What it needs", exact: true }).click();
+    await page.setViewportSize({ width: 1920, height: 1040 });
+    await page.screenshot({ path: join(shotsDir, "darkroom-full-1920x1040.png") });
 
     // Verify skin OFF reverts cleanly to legacy ArtBoard DOM and preserves Missing-only + Add Slot.
     await page.evaluate(() => {
@@ -369,7 +471,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     assert.equal(await page.locator(".dr-mock-body").count(), 0);
     assert.equal(await page.getByRole("button", { name: "+ Add Slot", exact: true }).count(), 0);
     assert.equal(generationPosts, sentTexts.length);
-    assert.equal(sentTexts.length, before + 1, "Turning the skin off sends nothing");
+    assert.equal(sentTexts.length, before + 2, "Turning the skin off sends nothing");
     assert.deepEqual(errors, []);
   });
 });
@@ -445,12 +547,16 @@ for (const localAccess of ["owner", "read-only"]) {
         else assert.equal(title, reason, name);
       };
       await check(root.getByRole("button", { name: "Make the 3 missing", exact: true }));
+      assert.equal(await root.getByText("You can look here, but only your own device can ask for art or pick takes.", { exact: true }).count(), mine ? 0 : 1);
       await root.locator(".dr-mock-tile-missing", { hasText: "Night Pilot" }).click();
       await check(root.locator(".dr-mock-aside").getByRole("button", { name: "Generate", exact: true }));
       await root.locator(".dr-mock-tile", { hasText: "Signal Shed" }).click();
       await check(root.getByRole("button", { name: "New take", exact: true }));
+      await root.getByRole("group", { name: "Compare takes" }).getByRole("button", { name: /Take 2/ }).click();
+      await check(root.getByRole("button", { name: "✓ Keep this take", exact: true }));
       await root.getByRole("button", { name: "Say what’s off", exact: true }).click();
       await page.getByTestId("darkroom-stage").waitFor();
+      await page.screenshot({ path: join(shotsDir, `darkroom-stage-${localAccess}.png`) });
       await check(root.locator(".dr-send"));
       await check(root.getByRole("button", { name: "✎ Send Fixes" }));
       await check(root.getByRole("button", { name: "↻ New Take" }));

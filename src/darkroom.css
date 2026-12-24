@@ -849,6 +849,11 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-grid[data-wide="true
 }
 @container (max-width: 820px) {
   html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+@container (max-width: 600px) {
+  html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
   html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-grid[data-wide="true"] > * {
@@ -1276,6 +1281,91 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-slot-popover {
   background: var(--dr-panel);
   color: var(--dr-ink);
   border: 2px solid var(--dr-line);
+}
+
+/* Ask for the missing art: what goes out, then what is on its way and what came back */
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-confirm {
+  flex: none;
+  padding: 10px 14px 12px;
+  background: var(--dr-control);
+  color: var(--dr-ink);
+  font-size: 13px;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-confirm p { margin: 0 0 8px; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-confirm-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  max-height: 30vh;
+  margin-bottom: 10px;
+  overflow: auto;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-confirm-list label { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; cursor: pointer; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-confirm-list input { width: 16px; height: 16px; margin: 0; accent-color: var(--dr-active); }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-progress {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  padding: 6px 14px;
+  background: var(--dr-panel);
+  border-bottom: 1px solid var(--dr-line);
+  color: var(--dr-body);
+  font-size: 13px;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-notice { color: var(--dr-active); }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-blocked { color: var(--dr-review); }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-arrived { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 4px; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-arrived b { color: var(--dr-active); }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-review { color: var(--dr-review); font-size: 12px; line-height: 1.4; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root button.dr-mock-more { margin-top: 8px; color: var(--dr-active); }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-missing-box[data-painting] { animation: dr-painting 1.8s ease-in-out infinite; }
+@keyframes dr-painting { 50% { opacity: .55; } }
+@media (prefers-reduced-motion: reduce) {
+  html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-missing-box[data-painting] { animation: none; }
+}
+html[data-plain="1"] .dr-root.dr-mock-root .dr-mock-missing-box[data-painting] { animation: none; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-takes { max-height: 540px; overflow-y: auto; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-take-waiting {
+  display: grid;
+  place-items: center;
+  min-height: 128px;
+  padding: 10px;
+  border: 2px dashed var(--dr-active);
+  color: var(--dr-active);
+  font-size: 13px;
+  text-align: center;
+}
+
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-main:focus { outline: none; }
+
+/* Compare bigger: every take of one piece, large, with the pick under each */
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-compare { padding: 18px 20px; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 14px;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-compare figure {
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  background: var(--dr-bg);
+  box-shadow: inset 0 0 0 2px var(--dr-line);
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-compare figure[data-keeping] { box-shadow: inset 0 0 0 2px var(--dr-active); }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-compare .dr-board-thumb { height: min(46vh, 420px); aspect-ratio: auto; background: transparent; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-compare .dr-board-thumb img { image-rendering: pixelated; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-compare figcaption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 34px;
+  margin-top: 10px;
+  color: var(--dr-ink);
 }
 
 /* Plain mode fallbacks (html[data-plain="1"]): crisp 1px borders, solid fills, zero border-image */

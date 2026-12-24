@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   addMissingSlot, ASKED_TTL_MS, assetStatus, buildSubjects, cleanupTakeLabel, filterAudioTracks, filterSubjects, loadAskedSlots, loadMissingSlots, markSlotsAsked, mergeMissingSlots, parseMissingSlots,
-  otherPrunableTakes, removeMissingSlot, saveMissingSlots, slotsWithoutArt, subjectTitle, switchTake, takeLabel, takeLabels, unresolvedSlots,
+  otherPrunableTakes, removeMissingSlot, saveMissingSlots, slotsWithoutArt, subjectTitle, switchTake, takeLabel, takeLabels, unresolvedSlots, clearAskedSlots, isBeingPainted, isBoardArt, keptTake, takeAskId, takesToRelease, waitingTakeId,
 } from "../src/darkroomBoard.ts";
 import { assetKey, formatAudioTime, indexGeneratedMedia, indexMedia, partitionDarkroomAudio } from "../src/darkroomLogic.ts";
 
@@ -196,4 +196,51 @@ test("asked-for slots survive a reload, expire, and ignore damaged storage", () 
     for (const key of data.keys()) data.set(key, broken);
     assert.deepEqual(loadAskedSlots("p", storage, 3000), {});
   }
+});
+
+test("a request is forgotten once its art is here, and a new take is waited for until there is one more", () => {
+  const data = new Map();
+  const storage = { getItem: (key) => data.get(key) ?? null, setItem: (key, value) => data.set(key, value) };
+  markSlotsAsked("p", storage, ["a", "b"], 1000);
+  assert.deepEqual(clearAskedSlots("p", storage, ["a", "never"], 2000), { b: 1000 });
+  assert.deepEqual(loadAskedSlots("p", storage, 2000), { b: 1000 });
+  const [one] = buildSubjects([generated("boss_r1.png")]);
+  const [two] = buildSubjects([generated("boss_r1.png"), generated("boss_r2.png")]);
+  const asked = { [takeAskId(one)]: 1000 };
+  assert.equal(waitingTakeId(one, asked), takeAskId(one));
+  assert.equal(waitingTakeId(two, asked), undefined);
+  assert.equal(waitingTakeId(one, {}), undefined);
+});
+
+test("painting needs a running painter whose job names the piece", () => {
+  const painter = (over) => ({ status: "running", title: "Art Painter", labels: { job: "north-gate and lamp" }, ...over });
+  assert.equal(isBeingPainted({ title: "North Gate" }, [painter()]), true);
+  assert.equal(isBeingPainted({ title: "Gate" }, [painter({ labels: {}, title: "Floodgates" })]), false);
+  assert.equal(isBeingPainted({ title: "North Gate" }, [painter({ status: "idle" })]), false);
+  assert.equal(isBeingPainted({ title: "North Gate" }, [painter({ queued: { ahead: 1 } })]), false);
+  assert.equal(isBeingPainted({ title: "!!" }, [painter()]), false);
+  assert.equal(isBeingPainted({ title: "North Gate" }, []), false);
+});
+
+test("a subject keeps one take: the pick wins over art that is only good by default", () => {
+  const file = project("art/boss.png");
+  const first = generated("boss_r1.png", { verdict: "PASS" });
+  const second = generated("boss_r2.png", { verdict: "NEEDS_REVIEW" });
+  const [card] = buildSubjects([file, first, second]).filter(({ takes }) => takes.includes(first));
+  assert.equal(keptTake(card), first);
+  assert.deepEqual(takesToRelease(card, second), [first]);
+  assert.deepEqual(takesToRelease(card, first), []);
+  const [loose] = buildSubjects([file]);
+  assert.equal(keptTake(loose), file);
+  assert.deepEqual(takesToRelease(loose, second), [], "a project file with no mark is left alone");
+  assert.equal(keptTake(buildSubjects([second])[0]), undefined);
+});
+
+test("evidence pictures are not art the project needs, unless someone judged them", () => {
+  assert.equal(isBoardArt(project("docs/ux-usa93/home.png")), false);
+  assert.equal(isBoardArt(project("artifacts/run/home.png")), false);
+  assert.equal(isBoardArt(project("docs/art/boss.png")), true);
+  assert.equal(isBoardArt(project("public/ui/icon.png")), true);
+  assert.equal(isBoardArt(generated("docs/home.png")), true);
+  assert.equal(isBoardArt(project("docs/home.png"), { "project:docs/home.png": "PASS" }), true);
 });
