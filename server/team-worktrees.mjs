@@ -4,7 +4,7 @@
 // with git's reason so the dialog can say why.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, openSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, openSync, readSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
@@ -1305,7 +1305,67 @@ export const cwdHoldsWorktree = (wtPath, cwds) => (cwds ?? []).some((c) => c && 
 export const GIT_ACTIVITY_HOLD_MS = 6 * 60 * 60_000;
 // An operation in progress (merge, cherry-pick, revert, rebase, bisect, a held index/HEAD lock) holds the tree at any age.
 const GIT_OP_MARKERS = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "index.lock", "HEAD.lock"];
-const GIT_ACTIVITY_FILES = ["HEAD", "index", join("logs", "HEAD"), "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "AUTO_MERGE"];
+const GIT_HEAD_REFLOG = join("logs", "HEAD");
+const GIT_ACTIVITY_FILES = ["HEAD", "index", GIT_HEAD_REFLOG, "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "AUTO_MERGE"];
+const REFLOG_TAIL_BYTES = 4096;
+const REFLOG_MAX_TAIL_BYTES = 1024 * 1024;
+const REFLOG_ENTRY_HEAD_RE = /^(?:[0-9a-f]{40} [0-9a-f]{40}|[0-9a-f]{64} [0-9a-f]{64}) .*<[^>]*> (\d{1,12}) [+-]\d{4}$/;
+
+/**
+ * Timestamp (epoch ms) of the last entry in a reflog file, reading only its tail (so `git gc` rewriting the file mtime
+ * does not make an idle worktree look active). Returns null for a missing or empty file (no signal), falls back to the
+ * file's mtime when a non-empty file's last entry cannot be parsed, and returns undefined when unreadable (fail closed).
+ */
+function reflogLastEntryMs(file) {
+  let fd;
+  try {
+    fd = openSync(file, "r");
+  } catch (e) {
+    return e?.code === "ENOENT" ? null : undefined;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return undefined;
+    if (st.size === 0) return null;
+    let win = Math.min(st.size, REFLOG_TAIL_BYTES);
+    while (true) {
+      const start = Math.max(0, st.size - win);
+      const len = st.size - start;
+      const buf = Buffer.allocUnsafe(len);
+      let got = 0;
+      while (got < len) {
+        const n = readSync(fd, buf, got, len - got, start + got);
+        if (n <= 0) return st.mtimeMs;
+        got += n;
+      }
+      const trimmed = buf.toString("utf8").replace(/[\r\n]+$/, "");
+      if (!trimmed) {
+        if (start === 0 || win >= REFLOG_MAX_TAIL_BYTES) return st.mtimeMs;
+        win = Math.min(st.size, win * 4);
+        continue;
+      }
+      const nl = trimmed.lastIndexOf("\n");
+      if (nl < 0 && start > 0) {
+        if (win >= REFLOG_MAX_TAIL_BYTES) return st.mtimeMs;
+        win = Math.min(st.size, win * 4);
+        continue;
+      }
+      const last = nl >= 0 ? trimmed.slice(nl + 1) : trimmed;
+      const tab = last.indexOf("\t");
+      const head = tab >= 0 ? last.slice(0, tab) : last;
+      const m = REFLOG_ENTRY_HEAD_RE.exec(head);
+      if (!m) return st.mtimeMs;
+      const ms = Number(m[1]) * 1000;
+      return Number.isFinite(ms) ? ms : st.mtimeMs;
+    }
+  } catch {
+    return undefined;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {}
+  }
+}
 
 /**
  * idea-2253: cwds of every process this user can inspect (Linux /proc/<pid>/cwd). null = unknown (callers keep): /proc
@@ -1338,7 +1398,10 @@ export function readProcessCwds({ procRoot = "/proc", platform = process.platfor
 /**
  * idea-2253: is a live agent using `wtPath` even though no roster cwd points at it? Signals, cheapest first:
  *   git-op-in-progress   a merge / cherry-pick / revert / rebase / bisect is under way, or index.lock / HEAD.lock is held;
- *   recent-git-activity  the worktree's HEAD, index, reflog or merge files changed within `activityMs`;
+ *   recent-git-activity  the worktree's HEAD, index or merge files changed within `activityMs`, or logs/HEAD's last entry
+ *                        timestamp is within `activityMs` (or in the future). logs/HEAD reads only the file tail so `git gc`
+ *                        rewriting its mtime does not hold idle trees; an unparseable non-empty log falls back to mtime,
+ *                        and an empty or missing log gives no signal;
  *   live-process         some process's cwd is the worktree or inside it (Linux /proc; `procCwds` seam).
  * Returns the keep reason or null. Anything unreadable returns "in-use-unknown" (fail closed: keep).
  */
@@ -1359,9 +1422,16 @@ export function worktreeInUse(wtPath, { now = Date.now(), activityMs = GIT_ACTIV
   }
   if (activityMs > 0) {
     for (const f of GIT_ACTIVITY_FILES) {
+      const p = join(gd, f);
+      if (f === GIT_HEAD_REFLOG) {
+        const ts = reflogLastEntryMs(p);
+        if (ts === undefined) return "in-use-unknown";
+        if (ts !== null && now - ts < activityMs) return "recent-git-activity";
+        continue;
+      }
       let st;
       try {
-        st = statSync(join(gd, f), { throwIfNoEntry: false });
+        st = statSync(p, { throwIfNoEntry: false });
       } catch {
         return "in-use-unknown";
       }

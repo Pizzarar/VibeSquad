@@ -5,7 +5,7 @@ import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -51,11 +51,21 @@ const branchExists = (repo, b) => {
   }
 };
 const byBranch = (res) => Object.fromEntries((res.results ?? []).map((r) => [r.branch, r]));
-/** Age a worktree's git metadata (its .git file and private git dir) so neither freshness nor recent git activity holds it. */
+/** Age a worktree's git metadata (its .git file, private git dir, and HEAD reflog entry timestamps) so neither freshness nor recent git activity holds it. */
 function age(wt, ms = 3 * 24 * 60 * 60_000) {
   const t = new Date(Date.now() - ms);
   const gd = git(["rev-parse", "--absolute-git-dir"], wt);
-  for (const f of [join(wt, ".git"), ...readdirSync(gd).map((n) => join(gd, n)), join(gd, "logs", "HEAD")]) {
+  const log = join(gd, "logs", "HEAD");
+  try {
+    const sec = Math.floor(t.getTime() / 1000);
+    const aged = readFileSync(log, "utf8").split("\n").map((l) => {
+      const tab = l.indexOf("\t");
+      const head = (tab >= 0 ? l.slice(0, tab) : l).replace(/(<[^>]*>) \d+ ([+-]\d{4})$/, `$1 ${sec} $2`);
+      return tab >= 0 ? head + l.slice(tab) : head;
+    }).join("\n");
+    writeFileSync(log, aged);
+  } catch {}
+  for (const f of [join(wt, ".git"), ...readdirSync(gd).map((n) => join(gd, n)), log]) {
     try {
       utimesSync(f, t, t);
     } catch {}
