@@ -17,11 +17,13 @@ test("Apply slots hand off on unmount and keep the survivor on remount under Str
       resolveId(source) {
         if (source === entry) return entry;
         if (source === "./ProposalApplyCard") return "\0apply-card-stub";
+        if (source === "./useSkin") return "\0old-look";
       },
       load(id) {
         if (id === "\0apply-card-stub") {
           return 'import { createElement } from "react"; export const ProposalApplyCard = () => createElement("button", null, "Apply");';
         }
+        if (id === "\0old-look") return "export const useDesktopSkin = () => false;"; // the ids below are the old look's words
         if (id !== entry) return;
         return `
           import { StrictMode, useLayoutEffect } from "react";

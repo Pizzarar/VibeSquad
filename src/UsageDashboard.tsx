@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { USAGE_LIMITS_URL, type UsageLimits, takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, shadowSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerUsageText, providerBoxes, boxCreditLines, boxSubCapLines, boxPlanStatusLines, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, providersWithPricingGaps, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
-import { useSkin } from "./useSkin";
+import { useDesktopSkin, useSkin } from "./useSkin";
 import { UsageMockEmpty, UsageMockView } from "./UsageMockView";
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
@@ -463,6 +463,7 @@ export function UsageDashboard({ perfection, project }: {
   project?: string;
 }) {
   const skinOn = useSkin();
+  const plainWords = useDesktopSkin(); // the phone shows this component too and keeps its wording
   const [mockDetailsOpen, setMockDetailsOpen] = useState<boolean>(() => {
     if (typeof location === "undefined") return false;
     try {
@@ -797,7 +798,7 @@ export function UsageDashboard({ perfection, project }: {
         )}
       </section>
       <section className="usage-panel usage-routing-sec" data-testid="usage-routing-matrix" aria-labelledby="usage-routing-mx-h">
-        <div className="usage-panel-head" id="usage-routing-mx-h">Who wrote it and who reviewed it<span className="small muted" data-testid="usage-routing-matrix-window"> · {mxWindow}</span>{matrix && <span className="small muted"> · {matrix.total} reviewed unit{matrix.total === 1 ? "" : "s"}{matrix.selfPct !== null ? ` · ${pctText(matrix.selfPct)} self-review` : ""}{matrix.unknownReviewer > 0 ? ` · ${matrix.unknownReviewer} reviewer unknown` : ""}</span>}</div>
+        <div className="usage-panel-head" id="usage-routing-mx-h">Who wrote it and who reviewed it<span className="small muted" data-testid="usage-routing-matrix-window"> · {mxWindow}</span>{matrix && <span className="small muted"> · {plainWords ? `${matrix.total} ${matrix.total === 1 ? "piece" : "pieces"} of work reviewed` : `${matrix.total} reviewed unit${matrix.total === 1 ? "" : "s"}`}{matrix.selfPct !== null ? ` · ${pctText(matrix.selfPct)} ${plainWords ? "reviewed by the same AI family that wrote it" : "self-review"}` : ""}{matrix.unknownReviewer > 0 ? ` · ${matrix.unknownReviewer} reviewer unknown` : ""}</span>}</div>
         {has7d && (
           <button type="button" className="usage-routing-more" data-testid="usage-routing-matrix-window-toggle" aria-pressed={mxAll} onClick={() => setMxAll((v) => !v)}>{mxAll ? "Show last 7 days" : "Show all time"}</button>
         )}
@@ -806,7 +807,9 @@ export function UsageDashboard({ perfection, project }: {
         ) : (
           <div className="usage-table-wrap usage-routing-wrap">
             <table className="usage-table usage-routing-table" data-testid="usage-routing-matrix-table">
-              <caption className="usage-sr">Merged units by the family that wrote them (rows) and the family that reviewed them (columns). Cells where both are the same known family are self-review. Unknown means no run was found for that side.</caption>
+              <caption className="usage-sr">{plainWords
+                ? "Finished pieces of work by the AI family that wrote them (rows) and the AI family that reviewed them (columns). Cells marked same AI were written and reviewed by one family. Unknown means no run was found for that side."
+                : "Merged units by the family that wrote them (rows) and the family that reviewed them (columns). Cells where both are the same known family are self-review. Unknown means no run was found for that side."}</caption>
               <thead><tr><th scope="col">Written by ↓ / reviewed by →</th>{matrix.reviewers.map((r) => <th scope="col" className="num" key={r} data-family={r} title={r === "unknown" ? "No reviewer run found for this unit" : undefined}>{familyLabel(r, data.providers)}</th>)}</tr></thead>
               <tbody>
                 {matrix.writers.map((w) => (
@@ -817,7 +820,7 @@ export function UsageDashboard({ perfection, project }: {
                       const self = w === r && n > 0 && w !== "unknown";
                       return (
                         <td key={r} className={`num usage-matrix-cell${self ? " is-self" : n === 0 ? " is-none" : ""}`} data-writer={w} data-reviewer={r} data-self={self ? "true" : undefined} data-n={n}>
-                          {n === 0 ? <span className="muted">–</span> : <b>{n}</b>}{self && <span className="usage-matrix-self small"> self-review</span>}
+                          {n === 0 ? <span className="muted">–</span> : <b>{n}</b>}{self && <span className="usage-matrix-self small"> {plainWords ? "same AI" : "self-review"}</span>}
                         </td>
                       );
                     })}
@@ -827,7 +830,7 @@ export function UsageDashboard({ perfection, project }: {
             </table>
           </div>
         )}
-        {matrix && <div className="usage-matrix-legend small muted" data-testid="usage-routing-matrix-legend">Outlined cell = self-review (same known family wrote and reviewed). Unknown = no run found for that side.</div>}
+        {matrix && <div className="usage-matrix-legend small muted" data-testid="usage-routing-matrix-legend">{plainWords ? "Outlined cell = the same AI family wrote and reviewed the work." : "Outlined cell = self-review (same known family wrote and reviewed)."} Unknown = no run found for that side.</div>}
       </section>
     </>
   );
@@ -1398,7 +1401,7 @@ export function UsageDashboard({ perfection, project }: {
                   </tbody>
                 </table>
               </div>
-              <div className="small muted" data-testid="usage-quality-note">PASS % excludes units with no review record; $/unit excludes shared implementer credits; fix rounds and fix-after-merge use all merged units; "low n" = fewer than {QUALITY_MIN_N} reviewed units, ranked last.</div>
+              <div className="small muted" data-testid="usage-quality-note">PASS % excludes units with no review record; $/unit excludes shared implementer credits; fix rounds and fix-after-merge use all merged units; "low n" = fewer than {QUALITY_MIN_N} {plainWords ? "pieces of work reviewed" : "reviewed units"}, ranked last.</div>
             </div>
           )}
           {data.burstCohorts && (

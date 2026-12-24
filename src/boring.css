@@ -3193,6 +3193,8 @@ html[data-vibe="boring"] .proposal-apply-actions .btn { flex: 1 1 auto; min-heig
 html[data-vibe="boring"] .tl-proposal-chips { display: grid; gap: 6px; margin-top: 6px; min-width: 0; }
 html[data-vibe="boring"] .tl-proposal-chip-row { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 html[data-vibe="boring"] .tl-proposal-chip { max-width: 100%; overflow-wrap: anywhere; }
+/* The new look names a proposal by its title, which can take more than one line. */
+html[data-vibe="boring"][data-skin="final-mock"] .tl-proposal-chip { height: auto; white-space: normal; text-align: left; }
 html[data-vibe="boring"] .tl-promise-block { margin: 6px 0; min-width: 0; }
 html[data-vibe="boring"] .decision-apply-slot .proposal-apply-card { margin-top: 8px; }
 html[data-vibe="boring"] .proposal-apply-meta, html[data-vibe="boring"] .proposal-apply-lane-note, html[data-vibe="boring"] .proposal-apply-reason { font-size: 12px; }

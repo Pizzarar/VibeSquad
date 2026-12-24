@@ -108,6 +108,7 @@ function makeUsageFixture(nowMs) {
         { role: "worker", provider: "alpha", runs: 5, costUsd: 2.1, turns: 18 },
       ],
       failovers: [],
+      reviewMatrix: { alpha: { beta: 8, alpha: 1 } },
     },
   };
 }
@@ -271,7 +272,7 @@ async function pixelGlyphGaps(page) {
 test("Usage mock view (final-mock dark/light/plain) matches spec, enforces honest fallbacks, contrast >= 4.5:1, and prefills Overlord without sending", { skip }, async t => {
   await ensureDist();
   const nowMs = Date.now();
-  const usageFixture = makeUsageFixture(nowMs);
+  const usageFixture = { ...makeUsageFixture(nowMs), merged: { units: [{ implementerModel: "alpha-1", firstReviewVerdict: "PASS", reviewRounds: 1, fixRounds: 0, costUsd: 1 }] } };
   const schedulerFixture = makeSchedulerFixture();
   const sentPrompts = [];
 
@@ -366,6 +367,15 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       await page.getByTestId("usage-mock-routing").click();
       await page.getByTestId("usage-tabs").waitFor({ timeout: 10_000 });
       assert.equal(await page.getByTestId("usage-tab-routing").getAttribute("aria-selected"), "true");
+      // Who reviewed what, in plain words
+      const reviews = page.getByTestId("usage-routing-matrix");
+      const reviewWords = await reviews.innerText();
+      assert.match(reviewWords, /9 pieces of work reviewed · 11% reviewed by the same AI family that wrote it/);
+      assert.match(await reviews.locator('td[data-self="true"]').innerText(), /^1\s*same AI$/);
+      assert.match(reviewWords, /Outlined cell = the same AI family wrote and reviewed the work\. Unknown = no run found for that side\./);
+      assert.doesNotMatch(await reviews.evaluate(el => el.textContent), /self-review|\bunits?\b/i);
+      await page.getByTestId("usage-tab-quality").click();
+      assert.match(await page.getByTestId("usage-quality-note").textContent(), /fewer than \d+ pieces of work reviewed, ranked last/);
       await page.getByTestId("usage-mock-more").click();
       assert.equal(await page.getByTestId("usage-tab-overview").getAttribute("aria-selected"), "true");
       await page.getByTestId("usage-mock-back").click();
@@ -701,6 +711,12 @@ test("hub234: Escape while a cap is saving closes nothing; the result still show
     await page.keyboard.press("Escape");
     await id("cap").waitFor({ state: "detached" });
     assert.equal(await page.getByTestId("phone-usage-view").count(), 1, "that Escape belonged to the panel alone");
+    // The phone shows the same review table and keeps its words, also with the new look on
+    await id("routing").click();
+    const reviews = page.getByTestId("usage-routing-matrix");
+    await reviews.waitFor();
+    assert.match(await reviews.innerText(), /9 reviewed units · 11% self-review/);
+    assert.match(await reviews.locator('td[data-self="true"]').textContent(), /^1\s*self-review$/); // CSS hides the word at this width
   });
 });
 

@@ -54,6 +54,7 @@ import { SpinOffCard, SendToCard, findPinForAgent, showPinToast, useSendTo } fro
 import { LooksDoneCard } from "./PinDone";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard, focusApplyControl, useProposalOwners } from "./ChatProposalApplyCard";
+import { ProposalName } from "./ProposalName";
 import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parsePromiseFence, proposalIdsIn, type PromiseRef } from "./proposalChatLogic";
 import { chatAskDismissKey, decisionCardId, parseDecision, scopedChatAskId } from "./decisionLogic";
 import { cardId, hasLooksDone, isHubPin, parseSendTo, parseSpinOff, sendToCardId, sendToLegacyId, spinOffCardId } from "./pins";
@@ -606,7 +607,7 @@ function indexProposalSlots(slots: [string, ProposalSlot][]) {
 /** Final-mock Overlord chat: a proposal is approved on Decide, so the transcript only links there. */
 function ProposalDecideLink({ teamId, laneId, id }: { teamId: string; laneId?: string; id: string }) {
   return <button type="button" className="btn ghost small tl-proposal-chip" data-testid="tl-proposal-decide"
-    onClick={() => openDecideAt(laneId ? `proposal:${teamId.toLowerCase()}:${laneId}:${id}` : undefined)}>Open {id} in Decide ↗</button>;
+    onClick={() => openDecideAt(laneId ? `proposal:${teamId.toLowerCase()}:${laneId}:${id}` : undefined)}>Open <ProposalName teamId={teamId} id={id} /> in Decide ↗</button>;
 }
 
 function ProposalFence({ teamId, proposal }: { teamId: string; proposal: PromiseRef }) {
@@ -652,7 +653,7 @@ function ProposalChips({ teamId, message, ids, slots }: { teamId: string; messag
               if (open === id) { setOpen(); return; }
               pendingFocus.current = focusApplyControl(id);
               if (!pendingFocus.current && !linked) setOpen(id);
-            }}>{linked ? "View" : "Apply"} {id}</button>;
+            }}>{linked ? "View" : "Apply"} <ProposalName teamId={teamId} id={id} /></button>;
         })}
       </div>
       {open && <ChatProposalApplyCard key={open} teamId={teamId} proposalId={open} onDismiss={() => setOpen()} />}

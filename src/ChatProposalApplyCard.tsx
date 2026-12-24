@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useSyncExternalStore, type ComponentProps } from "react";
 import { ProposalApplyCard } from "./ProposalApplyCard";
+import { ProposalName } from "./ProposalName";
 
 // The earliest mounted slot owns the card across chat and the Decision Desk.
 // Keep other slots in mount order so unmounting the owner hands off to the next slot.
@@ -49,7 +50,7 @@ export function ChatProposalApplyCard(props: ComponentProps<typeof ProposalApply
   return <button type="button" className="btn ghost small tl-proposal-chip" onClick={() => {
     pendingFocus.current?.();
     pendingFocus.current = focusApplyControl(proposalId);
-  }}>View {proposalId}</button>;
+  }}>View <ProposalName teamId={props.teamId} id={proposalId} /></button>;
 }
 
 const APPLY_CONTROL = '[data-testid="proposal-apply-btn"],[data-testid="proposal-apply-review"],[data-testid="proposal-apply-undo"],[data-testid="proposal-apply-open"]';
