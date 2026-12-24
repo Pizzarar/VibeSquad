@@ -7,6 +7,8 @@ export type ReturnPlayable = { noteCount?: number } & (
       status: string;
       createdAt: string;
       href: string | null;
+      /** Known only while the build is a branch's own running preview. */
+      branch?: string | null; commit?: string; fixes?: string[];
       reviewPosition: Record<string, unknown> | null;
       contextRefs: string[];
       evidence: { evidenceId: string; kind: string; summary: string | null; uri: string | null }[];

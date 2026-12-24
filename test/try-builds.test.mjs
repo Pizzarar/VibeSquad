@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { listPreviews, plainSubject, stopPreview } from "../server/branch-preview.mjs";
-import { addHit, resolveHit } from "../server/preview-hits.mjs";
+import { addHit, listHits, reopenCardHits, resolveHit } from "../server/preview-hits.mjs";
 import { buildReturnDigest } from "../server/return-digest.mjs";
 import { resolveTeamsFilePath } from "../server/teams-file.mjs";
 import { fixedCards, listTryOptions, startTryBuild } from "../server/try-builds.mjs";
@@ -75,6 +75,10 @@ test("a branch goes from the list to a running build, a recorded fix shows on th
   const [after] = (await digest()).filter(item => item.href);
   assert.deepEqual([after.label, after.fixes], ["Wind-up", ["idea-7"]]);
   assert.notEqual(after.versionId, before.versionId);
+
+  assert.equal(await reopenCardHits(project, "idea-7", { home }), 1);
+  assert.deepEqual(fixedCards(project, fix, repoRoot, { home }), [], "a fix that is still off no longer counts");
+  assert.deepEqual(listHits(project, { home }).map(item => [item.status, item.sha]), [["open", fix]]);
 
   await stopPreview({ project, ref: "slower-roach", repoRoot, root, home });
   assert.equal((await digest()).some(item => item.href), false, "a stopped build is not offered as playable");

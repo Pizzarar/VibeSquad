@@ -590,6 +590,18 @@ export async function resolveHit({ project, id, resolvedSha, home, lane, onResol
   });
 }
 
+/** The owner tried the fix and it is still off. The mark opens again against that fix, so only a newer commit can close it. */
+export function reopenCardHits(project, reportId, { home } = {}) {
+  return change(project, home, (s) => {
+    const hits = s.hits.filter((h) => h.meta?.reportId === reportId && h.status === "resolved" && h.resolvedSha);
+    for (const h of hits) {
+      Object.assign(h, { status: "open", sha: h.resolvedSha, resolvedAt: null, resolvedSha: null, reopenedAt: new Date().toISOString() });
+      delete h.commitmentSync;
+    }
+    return hits.length;
+  });
+}
+
 /**
  * Verify every open hit of a ref that has a repro, and retry commitment sync on resolved hits whose
  * commitmentSync is pending or failed; returns the updated hits.

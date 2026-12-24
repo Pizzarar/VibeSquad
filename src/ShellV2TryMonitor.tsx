@@ -7,9 +7,10 @@ import { vsGitCommits, vsGitStatus, type VsCommitMeta } from "./vsGit";
 import { subscribeBugsHits } from "./shellV2BugsHits";
 import { StationSubbar, useStationMockFrame } from "./ShellV2StationFrame";
 import {
-  buildKeepRef, defaultMarkText, fetchTryMarks, formatPlayed, keepTry, landedInBuild, listTryBuilds, markKeepRef, reopenTryMark,
-  selectTryBuild, sendTryHit, shapeFromDrag, shapeSpot, stillCrop, tagTryPoint, TryHitError,
-  type TryBucket, type TryBuild, type TryBuildEntry, type TryMark, type TryPoint, type TryShape, type TryTag,
+  agoText, buildKeepRef, defaultMarkText, fetchTryMarks, fetchTryOptions, fixesText, formatPlayed, keepTry, landedInBuild, listTryBuilds,
+  markKeepRef, opensHere, placeHref, readTryPlace, reopenTryMark,
+  selectTryBuild, sendTryHit, shapeFromDrag, shapeSpot, startTryOption, stillCrop, tagTryPoint, TryHitError,
+  type TryBucket, type TryBuild, type TryBuildEntry, type TryMark, type TryOption, type TryPlace, type TryPoint, type TryShape, type TryTag,
 } from "./shellV2TryMonitorLogic";
 import "./shellV2TryMonitor.css";
 
@@ -263,12 +264,14 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
 
 const DIGEST_POLL_MS = 60_000;
 const MARKS_POLL_MS = 20_000;
+const OPTIONS_POLL_MS = 30_000;
+const BUILDING_POLL_MS = 3_000;
 const MARKS_SHOWN = 12;
 /** The line down to the note box is `reach` long, as in the mock, and shrinks to `gap` when the stage is short. */
 const COMPOSER = { width: 300, height: 170, gap: 40, reach: 128 };
 
 type Size = { w: number; h: number };
-type Draft = { shape: TryShape; from: TryPoint; to: TryPoint; at: number; text: string; still: string | null };
+type Draft = { shape: TryShape; from: TryPoint; to: TryPoint; at: number; text: string; still: string | null; spot: TryPlace | null };
 type Feedback = { text: string; failed?: boolean };
 type Session = { id: string; startedAt: number | null };
 type Recognizer = {
@@ -307,7 +310,34 @@ function MarkDrawing({ mark, size, ring }: { mark: { shape: TryShape; from: TryP
   return <path d={`M${x1} ${y1}L${x2} ${y2}M${head[0]}L${x2} ${y2}L${head[1]}`} />;
 }
 
-function StageMark({ n, label, mark, size, bucket, ghost }: {
+/** Everything the owner could try, started or not. */
+function TryPicker({ options, currentId, starting, error, onOpen, onStart }: {
+  options: TryOption[]; currentId?: string; starting: string | null; error: string | null;
+  onOpen: (option: TryOption) => void; onStart: (option: TryOption) => void;
+}) {
+  return <section className="try-mock-picks" aria-label="Pick something to try">
+    <h3 className="mock-px">Pick something to try</h3>
+    <p>Each one opens as its own copy. What you use every day keeps running.</p>
+    {error && <p role="alert">{error}</p>}
+    <ul>{options.map(option => {
+      const busy = option.state === "building" || starting === option.ref;
+      const open = option.state === "running";
+      return <li key={option.ref} title={option.ref}>
+        <div>
+          <b>{option.landed ? "Everything finished so far" : option.title}</b>
+          <span role={busy ? "status" : undefined}>{busy ? "Building now. This can take a few minutes" : option.state === "failed" ? option.error
+            : `${option.landed ? `Newest: ${option.title}, ` : "Changed "}${agoText(option.updatedAt)}`}</span>
+        </div>
+        {open && option.versionId === currentId ? <span>Open now</span>
+          : <button type="button" className={open ? "mock-b1" : "mock-b2"} disabled={busy} aria-label={`${open ? "Open" : "Try"} ${option.landed ? "everything finished so far" : option.title}`}
+            onClick={() => (open ? onOpen : onStart)(option)}>{busy ? "Building…" : open ? "Open" : option.state === "failed" ? "Try again" : "Build and try"}</button>}
+      </li>;
+    })}</ul>
+  </section>;
+}
+
+function StageMark({ n, label, mark, size, bucket, ghost, shift }: {
+  shift?: [number, number];
   n: number; label?: string; mark: { shape: TryShape; from: TryPoint; to: TryPoint }; size: Size; bucket: TryBucket | "draft" | null; ghost?: boolean;
 }) {
   const ring = Math.min(64, size.w * 0.065);
@@ -316,7 +346,8 @@ function StageMark({ n, label, mark, size, bucket, ghost }: {
   const [x, y] = mark.shape === "arrow" ? [mark.from.x * size.w, mark.from.y * size.h]
     : mark.shape === "circle" ? [Math.max(mark.from.x, mark.to.x) * size.w, Math.min(mark.from.y, mark.to.y) * size.h]
       : mark.shape === "mark" ? [spot.x * size.w - ring, spot.y * size.h - ring] : [spot.x * size.w, spot.y * size.h];
-  return <div className="try-mock-mark" data-bucket={bucket ?? undefined} data-ghost={ghost || undefined}>
+  return <div className="try-mock-mark" data-bucket={bucket ?? undefined} data-ghost={ghost || undefined}
+    style={shift && { transform: `translate(${shift[0]}px, ${shift[1]}px)` }}>
     <svg aria-hidden="true" width={size.w} height={size.h}><MarkDrawing {...{ mark, size, ring }} /></svg>
     <span className="try-mock-mark-label" style={{ left: Math.max(0, Math.min(x - 11, size.w - 60)), top: Math.max(0, Math.min(y - 11, size.h - 24)) }}>
       <span className="mock-chip">{n}</span>{label && <span className="try-mock-mark-text">{label}</span>}
@@ -380,6 +411,12 @@ function TryMockPage({ projectId, reportHits }: { projectId: string; reportHits:
   const [checking, setChecking] = useState(false);
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => setRevision(value => value + 1), []);
+  const [options, setOptions] = useState<TryOption[]>([]);
+  const [optionsRevision, setOptionsRevision] = useState(0);
+  const [starting, setStarting] = useState<string | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
+  const building = options.some(option => option.state === "building");
+  const wasBuilding = useRef(false);
 
   useEffect(() => {
     let controller: AbortController | null = null;
@@ -405,6 +442,35 @@ function TryMockPage({ projectId, reportHits }: { projectId: string; reportHits:
   }, [projectId, revision]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    const load = () => fetchTryOptions(projectId, controller.signal).then(next => {
+      if (!controller.signal.aborted) setOptions(next);
+    }).catch(() => { /* The builds already listed still work, and the next check may succeed. */ });
+    void load();
+    const timer = setInterval(() => { if (!document.hidden) void load(); }, building ? BUILDING_POLL_MS : OPTIONS_POLL_MS);
+    return () => { clearInterval(timer); controller.abort(); };
+  }, [projectId, building, optionsRevision]);
+  useEffect(() => {
+    if (wasBuilding.current && !building) refresh();
+    wasBuilding.current = building;
+  }, [building, refresh]);
+
+  async function start(option: TryOption) {
+    if (starting) return;
+    setStarting(option.ref);
+    setStartError(null);
+    try {
+      await startTryOption(projectId, option.ref);
+      setOptions(current => current.map(item => item.ref === option.ref ? { ...item, state: "building" } : item));
+      setOptionsRevision(value => value + 1);
+    } catch (cause) {
+      setStartError(errorText(cause));
+    } finally {
+      setStarting(null);
+    }
+  }
+
+  useEffect(() => {
     let controller: AbortController | null = null;
     const load = () => {
       controller?.abort();
@@ -425,20 +491,23 @@ function TryMockPage({ projectId, reportHits }: { projectId: string; reportHits:
     const loading = !builds && !error;
     return <section className="try-mock-empty" aria-label="Try monitor" data-testid="shell-v2-try-monitor">
       <header>
-        <span role="status">{loading ? "Checking for a playable build…" : error ? "Could not check for a playable build." : "No registered web preview for this project."}</span>
+        <span role="status">{loading ? "Checking for a playable build…" : error ? "Could not check for a playable build."
+          : options.length ? "Nothing is open yet." : "No registered web preview for this project."}</span>
         {!loading && <button type="button" className="mock-b2" disabled={checking} onClick={refresh}>{error ? "Retry" : "Refresh"}</button>}
       </header>
-      {!loading && <TryFallback projectId={projectId} changes={changes} digestUnavailable={error} onOpenDiagnostics={() => setDiagnostics(true)} />}
+      {!loading && (options.length ? <TryPicker {...{ options, starting }} error={startError} onOpen={refresh} onStart={option => void start(option)} />
+        : <TryFallback projectId={projectId} changes={changes} digestUnavailable={error} onOpenDiagnostics={() => setDiagnostics(true)} />)}
       {diagnostics && <DiagnosticsModal onClose={() => setDiagnostics(false)} />}
     </section>;
   }
-  return <TryMockStage {...{ projectId, reportHits, build, changes, marks, marksError, error, refresh }} builds={builds ?? [build]}
+  return <TryMockStage {...{ projectId, reportHits, build, changes, marks, marksError, error, refresh, options, starting, startError }} onStart={start} builds={builds ?? [build]}
     newBuild={builds?.[0] && builds[0].versionId !== seenNewest && builds[0].versionId !== build.versionId ? builds[0] : null}
     onLater={() => setSeenNewest(builds?.[0]?.versionId ?? null)}
     onSwitch={next => { setBuild(next); setSeenNewest(builds?.[0]?.versionId ?? null); }} />;
 }
 
-function TryMockStage({ projectId, reportHits, build, builds, changes, marks, marksError, error, newBuild, refresh, onLater, onSwitch }: {
+function TryMockStage({ projectId, reportHits, build, builds, changes, marks, marksError, error, newBuild, refresh, options, starting, startError, onStart, onLater, onSwitch }: {
+  options: TryOption[]; starting: string | null; startError: string | null; onStart: (option: TryOption) => Promise<void>;
   projectId: string; reportHits: boolean; build: TryBuildEntry; builds: TryBuildEntry[]; changes: ReturnProject["changes"];
   marks: TryMark[] | null; marksError: boolean; error: boolean; newBuild: TryBuildEntry | null;
   refresh: () => void; onLater: () => void; onSwitch: (build: TryBuildEntry) => void;
@@ -457,6 +526,12 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const [showAll, setShowAll] = useState(false);
   const [kept, setKept] = useState<string[]>([]);
   const [saving, setSaving] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  /** Where the build says it is now, and where it was last sent. `visit` reopens the frame even at an address it already had. */
+  const [here, setHere] = useState<TryPlace | null>(null);
+  const [sent, setSent] = useState<{ to: TryPlace | null; visit: number }>({ to: null, visit: 0 });
+  const [putOff, setPutOff] = useState("");
+  const frame = useRef<HTMLIFrameElement>(null);
   const { element: screen, setElement: setScreen, size } = useElementSize();
   const page = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLButtonElement>(null);
@@ -474,6 +549,20 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   }, []);
   useEffect(() => { if (tool !== "play") picker.current?.focus(); }, [tool]);
   const drafting = draft !== null;
+  const holding = tool !== "play" || drafting;
+  const tell = (message: { freeze?: boolean; scroll?: [number, number] }) => frame.current?.contentWindow?.postMessage({ vsTry: 1, ...message }, "*");
+  useEffect(() => {
+    // The frame has no origin of its own, so the window it came from is the only thing to check.
+    const listen = (event: MessageEvent) => {
+      if (!frame.current || event.source !== frame.current.contentWindow || event.data?.vsTry !== 1) return;
+      const next = readTryPlace(event.data);
+      if (next) setHere(next);
+    };
+    window.addEventListener("message", listen);
+    return () => window.removeEventListener("message", listen);
+  }, []);
+  const talks = here !== null;
+  useEffect(() => { if (talks) tell({ freeze: holding }); }, [talks, holding]);
   const wasDrafting = useRef(false);
   useEffect(() => {
     // Play is disabled while a mark is open, so hand focus back only once it is not.
@@ -490,6 +579,13 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const sessionMarks = (marks ?? []).filter(item => item.mark.session === session.id);
   const shown = marks?.find(item => item.cardId === shownCard) ?? null;
   const listed = showAll ? marks ?? [] : (marks ?? []).slice(-MARKS_SHOWN);
+  const option = options.find(item => build.branch ? item.ref === build.branch : item.versionId === build.versionId);
+  const rebuilding = option?.state === "building" || (starting !== null && starting === option?.ref);
+  const nextFixes = (option?.nextFixes ?? []).filter(id => !build.fixes.includes(id));
+  const offer = !newBuild && option && (rebuilding || nextFixes.some(id => marks?.some(item => item.cardId === id)) && putOff !== nextFixes.join()) ? option : null;
+  const loads = opensHere(build.href, window.location.hostname);
+  const shiftOf = (mark: TryMark["mark"]): [number, number] | undefined => here && mark.scroll ? [mark.scroll[0] - here.scroll[0], mark.scroll[1] - here.scroll[1]] : undefined;
+  const onThisPage = (mark: TryMark["mark"]) => !here || !mark.place || mark.place === here.place;
   const locked = drafting || sending;
   const lockTitle = drafting ? "Send or discard your mark first" : undefined;
 
@@ -502,7 +598,23 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     current.stop();
     setListening(false);
   }
-  function restart() {
+  /** Open the frame again at `to`, or at the start. */
+  function visit(to: TryPlace | null) {
+    setHere(null);
+    setSent(current => ({ to, visit: current.visit + 1 }));
+  }
+  function showMark(item: TryMark) {
+    setTool("play");
+    setCompare(false);
+    setPicking(false);
+    setShownCard(item.cardId);
+    const spot = readTryPlace(item.mark);
+    if (!spot || !here) return;
+    if (spot.place !== here.place) visit(spot);
+    else if (spot.scroll.join() !== here.scroll.join()) tell({ scroll: spot.scroll });
+  }
+  function restart(to: TryPlace | null = null) {
+    visit(to);
     setSession(newSession());
     setTool("play");
     setShownCard(null);
@@ -510,7 +622,9 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   }
   function switchTo(next: TryBuildEntry) {
     if (locked) return;
-    if (next.versionId !== build.versionId) { restart(); setCompare(false); setKept([]); }
+    setPicking(false);
+    // A newer build of the same work opens where the owner already was.
+    if (next.versionId !== build.versionId) { restart(next.branch && next.branch === build.branch ? here : null); setCompare(false); setKept([]); }
     onSwitch(next);
   }
   function endDraft() {
@@ -525,7 +639,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     if (!drawn || sending) return;
     setFeedback(null);
     setShownCard(null);
-    setDraft(current => ({ text: "", still: null, at: playedNow(), ...current, shape, ...drawn }));
+    setDraft(current => ({ text: "", still: null, at: playedNow(), spot: here, ...current, shape, ...drawn }));
   }
   function pointAt(event: PointerEvent<HTMLElement>): TryPoint {
     const box = event.currentTarget.getBoundingClientRect();
@@ -604,7 +718,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     const { shape, from, to, at, still } = draft;
     const spot = shapeSpot(draft);
     const text = draft.text.trim() || defaultMarkText(draft);
-    const mark = { shape, from, to, at, session: session.id, versionId: build.versionId };
+    const mark = { shape, from, to, at, session: session.id, versionId: build.versionId, ...draft.spot };
     // An unchanged retry is the same report, even if the stage was resized since, so a send that did land is not filed twice.
     const payload = JSON.stringify([bucket, text, mark, still]);
     if (attempt.current?.payload !== payload) {
@@ -617,7 +731,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
       const result = await sendTryHit({ projectId, build, text, tag: attempt.current.tag, clientReportId: attempt.current.id, bucket, mark, still });
       if (!mounted.current) return;
       endDraft();
-      const sent = bucket === "keep" ? "Kept." : bucket === "next" ? "Saved for next." : result.delivered ? "Sent to Bugs." : "Filed for Bugs. Not picked up yet.";
+      const sent = bucket === "keep" ? "Kept." : bucket === "next" ? "Saved for next." : result.toldBuilder ? "Sent to Bugs and to the team building it." : result.delivered ? "Sent to Bugs." : "Filed for Bugs. Not picked up yet.";
       setFeedback({ text: result.stillMissing ? `${sent} The still may not have attached.` : sent });
     } catch (cause) {
       if (mounted.current) setFeedback({ text: cause instanceof TryHitError ? cause.message : "Couldn't confirm the mark was filed. It is still here, so send it again.", failed: true });
@@ -646,7 +760,8 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     return text;
   });
   const stillOff = (item: TryMark) => save(markKeepRef(item.cardId), async () => {
-    const { told } = await reopenTryMark(projectId, item, build);
+    const { told } = await reopenTryMark(projectId, item, build, build.fixes.includes(item.cardId));
+    refresh();
     return told ? `Mark ${item.n} is open again and Bugs was told.` : `Mark ${item.n} is open again, but no Bugs agent is running to tell.`;
   });
 
@@ -680,11 +795,13 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
         {index < 0 && <option value={build.versionId}>{build.label}</option>}
         {builds.map(item => <option key={item.versionId} value={item.versionId}>{item.label}</option>)}
       </select>
-      <button type="button" className="mock-t" disabled={locked} title={lockTitle} onClick={restart}>Restart</button>
+      {options.length > 0 && <button type="button" className="mock-t" aria-expanded={picking} disabled={locked} title={lockTitle}
+        onClick={() => { setTool("play"); setPicking(value => !value); }}>More to try</button>}
+      <button type="button" className="mock-t" disabled={locked || rebuilding} title={rebuilding ? "Wait for the newer build" : lockTitle} onClick={() => restart()}>Restart</button>
       <button type="button" className="mock-t" onClick={fullScreen}>Full screen</button>
       <button type="button" className="mock-t" aria-pressed={phone} disabled={locked} title={lockTitle} onClick={() => setPhone(value => !value)}>Phone size</button>
       <a className="mock-t" href={build.href} target="_blank" rel="noopener noreferrer">Open in a tab</a>
-      {reportHits && <span className="try-mock-hint">The build keeps running while you mark</span>}
+      {reportHits && <span className="try-mock-hint">{talks ? "The picture holds still while you mark" : "The build keeps running while you mark"}</span>}
     </StationSubbar>
     <div className="try-mock-main">
       <div className="try-mock-work">
@@ -698,15 +815,28 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
         </div>}
         <div className="try-mock-stage">
           {newBuild && <div className="try-mock-banner" role="status">
-            <b>New build ready: {newBuild.label}</b>
+            <b>New build ready: {fixesText(newBuild.fixes.filter(id => !build.fixes.includes(id)), marks ?? []) ?? newBuild.label}</b>
             {drafting && <span>Finish your mark first</span>}
             <button type="button" className="try-mock-switch" disabled={locked} onClick={() => switchTo(newBuild)}>Switch</button>
             <button type="button" onClick={onLater}>Later</button>
           </div>}
+          {offer && <div className="try-mock-banner" role="status">
+            <b>{rebuilding ? "Building the newer one. Keep playing this one meanwhile" : `A newer version ${fixesText(nextFixes, marks ?? [])}`}</b>
+            {!rebuilding && <>
+              <button type="button" className="try-mock-switch" onClick={() => void onStart(offer)}>Build it</button>
+              <button type="button" onClick={() => setPutOff(nextFixes.join())}>Later</button>
+            </>}
+          </div>}
+          {!loads && <p className="try-mock-elsewhere" role="status">This build opens only on the computer that runs VibeSquad. Open VibeSquad there to try it.</p>}
+          {picking && <TryPicker options={options} currentId={build.versionId} starting={starting} error={startError} onStart={item => void onStart(item)}
+            onOpen={item => { const next = builds.find(other => other.versionId === item.versionId); if (next) switchTo(next); else refresh(); }} />}
           <div className="try-mock-screens" data-compare={compare || undefined}>
             <div className="try-mock-screen" ref={setScreen} data-phone={phone || undefined}>
-              <iframe key={session.id} src={build.href} title={build.label} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer"
-                inert={tool !== "play" || drafting} onLoad={() => setSession(current => current.startedAt ? current : { ...current, startedAt: Date.now() })} />
+              <iframe ref={frame} key={`${session.id}:${sent.visit}`} src={placeHref(build, sent.to)} title={build.label} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer"
+                inert={holding} onLoad={() => {
+                  setSession(current => current.startedAt ? current : { ...current, startedAt: Date.now() });
+                  if (sent.to) tell({ scroll: sent.to.scroll });
+                }} />
               {(tool !== "play" || drafting) && <button ref={picker} type="button" className="try-mock-picker" disabled={sending}
                 aria-label={`${TOOLS.find(item => item.id === tool)?.label ?? "Mark"}: draw on the build, or press Enter to mark the middle`}
                 onPointerDown={event => { event.currentTarget.setPointerCapture(event.pointerId); const start = pointAt(event); setDrag({ start, end: start }); }}
@@ -715,8 +845,8 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
                 onPointerCancel={() => setDrag(null)}
                 onClick={event => { if (event.detail === 0 && tool !== "play") place(tool, { x: 0.5, y: 0.5 }, { x: 0.5, y: 0.5 }); }}
                 onKeyDown={event => { if (event.key === "Escape" && !drafting) { event.preventDefault(); event.stopPropagation(); setTool("play"); play.current?.focus(); } }} />}
-              {!compare && sessionMarks.filter(item => item !== shown).map(item => <StageMark key={item.cardId} n={item.n} label={item.text} mark={item.mark} size={size} bucket={item.bucket} />)}
-              {shown && !drafting && <StageMark n={shown.n} label={shown.text} mark={shown.mark} size={size} bucket={shown.bucket} ghost />}
+              {!compare && sessionMarks.filter(item => item !== shown && onThisPage(item.mark)).map(item => <StageMark key={item.cardId} shift={shiftOf(item.mark)} n={item.n} label={item.text} mark={item.mark} size={size} bucket={item.bucket} />)}
+              {shown && !drafting && onThisPage(shown.mark) && <StageMark shift={shiftOf(shown.mark)} n={shown.n} label={shown.text} mark={shown.mark} size={size} bucket={shown.bucket} ghost />}
               {drawing && <StageMark n={nextNumber} mark={drawing} size={size} bucket="draft" />}
               {composer && draft && <>
                 {composer.line && <span className="try-mock-line" style={composer.line} />}
@@ -748,13 +878,13 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
               <span className="try-mock-side">Last build</span>
             </div>}
             {!compare && !capturing && <span className="try-mock-badge" data-tone={drafting || tool !== "play" ? "marking" : shown ? "shown" : undefined}>
-              {drafting ? `Marking ${formatPlayed(draft.at)}` : tool !== "play" ? "Draw on the build" : shown ? `Mark ${shown.n} was here. Play to it yourself` : "Running"}
+              {drafting ? `Marking ${formatPlayed(draft.at)}` : tool !== "play" ? "Draw on the build" : shown ? shown.mark.place && talks ? `Back where you made mark ${shown.n}` : `Mark ${shown.n} was here. Play to it yourself` : "Running"}
             </span>}
           </div>
         </div>
       </div>
       {feedback && <p className="try-mock-feedback" role={feedback.failed ? "alert" : "status"}>{feedback.text}</p>}
-      <SessionStrip session={session} marks={sessionMarks} draft={draft && { n: nextNumber, at: draft.at }} onShow={cardId => { if (!locked) setShownCard(cardId); }} />
+      <SessionStrip session={session} marks={sessionMarks} draft={draft && { n: nextNumber, at: draft.at }} onShow={cardId => { const item = marks?.find(other => other.cardId === cardId); if (item && !locked) showMark(item); }} />
     </div>
     <aside className="try-mock-aside" aria-label="Marks and build">
       <div className="try-mock-marks">
@@ -768,23 +898,26 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
         {listed.map(item => {
           const ref = markKeepRef(item.cardId);
           const keptHere = keptRefs.includes(ref);
-          const retry = item.status === "Closed" && item.versionId !== build.versionId && !keptHere;
+          const fixed = build.fixes.includes(item.cardId);
+          const retry = (fixed || item.status === "Closed" && item.versionId !== build.versionId) && !keptHere;
+          const word = fixed ? "Fixed" : "Closed";
           const showing = shownCard === item.cardId;
           const from = item.versionId && item.versionId !== build.versionId ? builds.find(other => other.versionId === item.versionId)?.label : null;
           return <article key={item.cardId} aria-label={`Mark ${item.n}`}>
             <button type="button" className="try-mock-thumb" data-bucket={item.bucket ?? undefined} aria-pressed={showing} disabled={locked}
-              aria-label={`Show where mark ${item.n} is`} onClick={() => setShownCard(showing ? null : item.cardId)}>
+              aria-label={`Show where mark ${item.n} is`} onClick={() => showing ? setShownCard(null) : showMark(item)}>
               <svg aria-hidden="true" width="84" height="66"><MarkDrawing mark={item.mark} size={{ w: 84, h: 66 }} ring={9} /></svg>
               <span className="mock-chip">{item.n}</span>
             </button>
             <div>
               <p>“{item.text}” {item.mark.at !== null && <span>{formatPlayed(item.mark.at)}</span>}{from && <span> on {from}</span>}</p>
-              <b data-status={keptHere ? "Kept" : item.status}>{keptHere ? "Kept in this build" : retry ? showing ? "Closed. Feel right?" : "Closed, try it again" : item.status}</b>
+              <b data-status={keptHere ? "Kept" : fixed ? "Closed" : item.status}>{keptHere ? "Kept in this build" : retry ? showing ? `${word}. Feel right?` : `${word}, try it again`
+                : newBuild?.fixes.includes(item.cardId) ? "Fixed in the new build" : nextFixes.includes(item.cardId) ? "Fixed, not built yet" : item.status}</b>
               {retry && <div className="try-mock-actions">
                 {showing ? <>
                   <button type="button" className="mock-b1" disabled={saving !== null} onClick={() => void keep(ref, `Mark ${item.n} kept.`)}>Keep it</button>
                   <button type="button" className="mock-t" disabled={saving !== null} onClick={() => void stillOff(item)}>Still off</button>
-                </> : <button type="button" className="mock-b1" disabled={locked} onClick={() => setShownCard(item.cardId)}>Show the spot</button>}
+                </> : <button type="button" className="mock-b1" disabled={locked} onClick={() => showMark(item)}>{item.mark.place && talks ? "Go back to it" : "Show the spot"}</button>}
               </div>}
             </div>
           </article>;
@@ -797,7 +930,15 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
           <div><p>{draft.text && `“${draft.text}” `}<span>{formatPlayed(draft.at)}</span></p><b data-status="draft">Writing it now</b></div>
         </article>}
       </div>
+      <div className="try-mock-tune">
+        <div className="try-mock-head"><h3 className="mock-px">Tune</h3><div className="mock-rule" aria-hidden="true" /></div>
+        <label>Change values while you play <span>Coming soon</span><input type="range" disabled /></label>
+      </div>
       {error && <p className="try-mock-quiet" role="alert">Could not check for new builds. <button type="button" className="mock-t" onClick={refresh}>Retry</button></p>}
+      {startError && !picking && <p className="try-mock-quiet" role="alert">{startError}</p>}
+      {option?.state === "failed" && <p className="try-mock-quiet" role="alert">The newer build failed. {option.error} <button type="button" className="mock-t" onClick={() => void onStart(option)}>Try again</button></p>}
+      {!offer && !newBuild && (option?.behind ?? 0) > 0 && <p className="try-mock-quiet">There is newer work than this build. <button type="button" className="mock-t"
+        disabled={locked || starting !== null} onClick={() => void onStart(option!)}>Build the newest</button></p>}
       {landed.length > 0 && <details className="try-mock-landed">
         <summary>{landed.length} landed since the last build ▾</summary>
         <ul>{landed.map((text, i) => <li key={i}>{text}</li>)}</ul>

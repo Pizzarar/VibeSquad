@@ -10,6 +10,7 @@ import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterIn
 import { appendTesterThreadLine, isOwnerPlaytestCard, isTesterCard, OWNER_PLAYTEST_SOURCE, readTesterThread, testerThreadLines } from "./tester-thread.mjs";
 import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
 import { fileRiffHit, sanitizeBucket, sanitizeBuildId, versionCommit } from "./riff-hit.mjs";
+import { reopenCardHits } from "./preview-hits.mjs";
 import { listTryOptions, startTryBuild } from "./try-builds.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { linesFromEnd, tailLines } from "./log-tail.mjs";
@@ -2531,7 +2532,8 @@ async function handleEvidence(req, res, path, caller, rootDir, opts) {
   }
 }
 
-/** GET ?project= -> what the owner can try. POST { project, ref, refresh? } -> build it on its own port. Owner only: it runs branch code. */
+/** GET ?project= -> what the owner can try. POST { project, ref, refresh? } -> build it on its own port;
+ * POST { project, stillOff: cardId } -> its recorded fix did not work. Owner only: it runs branch code. */
 async function handleTryBuilds(req, res, caller, rootDir, opts) {
   if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "owner-only" });
   const read = req.method === "GET";
@@ -2544,6 +2546,7 @@ async function handleTryBuilds(req, res, caller, rootDir, opts) {
     if (!repoRoot) return sendJson(res, 404, { ok: false, error: "This project has no folder on this computer." });
     const scope = { project, repoRoot, home: opts.homeDir };
     if (read) return sendJson(res, 200, { ok: true, options: await listTryOptions(scope) });
+    if (typeof body.stillOff === "string") return sendJson(res, 200, { ok: true, reopened: await reopenCardHits(project, body.stillOff, { home: opts.homeDir }) });
     const { state } = await startTryBuild({ ...scope, ref: body.ref, refresh: body.refresh === true, createdBy: "owner", ...opts.tryPreview });
     return sendJson(res, 202, { ok: true, state });
   } catch (e) {

@@ -431,6 +431,37 @@ html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-banner butt
   cursor: default;
 }
 
+/* What the owner can try: a full list when nothing is open, a sheet over the build otherwise. */
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-picks { padding: 20px 24px; color: var(--text); font-size: 14px; }
+html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-picks { position: absolute; inset: 0; z-index: 5; overflow: auto; background: var(--panel); }
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-picks > :is(h3, p) { margin: 0 0 8px; }
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-picks ul { margin: 12px 0 0; padding: 0; list-style: none; }
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-picks li {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-picks li > div { flex: 1; min-width: 0; display: grid; gap: 2px; overflow-wrap: anywhere; }
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-picks li button { flex: none; }
+html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-elsewhere {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  padding: 24px;
+  background: var(--panel);
+  color: var(--text);
+  text-align: center;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-tune { padding: 0 16px 8px; }
+html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-tune label { display: grid; grid-template-columns: 1fr auto; gap: 6px; font-size: 13px; color: var(--text); }
+html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-tune input { grid-column: 1 / -1; width: 100%; }
+
 /* Drawn over somebody else's page, so mark colours stay the bright ones in both themes. */
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-mark {
   position: absolute;
