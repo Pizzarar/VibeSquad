@@ -27,6 +27,7 @@ import { PROVIDERS, familyLabel } from "../server/provider-registry.mjs";
 import { isInboxLoadedOnce, refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
 import type { InboxCard } from "./types";
 import { openAgent } from "./panes";
+import { finishedFoldLabel, orderGanttRows, readFinishedOpen, writeFinishedOpen } from "./featureGanttOrder";
 import "./featureGantt.css";
 
 export type GanttCategory = "moving" | "frozen" | "waiting" | "planned" | "finished";
@@ -36,6 +37,10 @@ export const GANTT_HOUR_PCT = 12.8;
 const PAST_SPAN_HOURS = GANTT_NOW_PCT / GANTT_HOUR_PCT;
 const STUB_WIDTH_PCT = 6;
 const MAX_MASCOTS = 3;
+const FOLD_FOCUS_KEY = "\u0000finished-fold";
+const storage = () => localStorage;
+
+type LabelClear = { leftPx?: number; vertical?: "above" | "below" };
 
 /** Chart columns right of Now: Next hour 46-60, Tonight 60-74, This week 74-88. A real estimate lands inside its column. */
 export function futurePct(ts: number, now: number): number {
@@ -298,13 +303,12 @@ function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
     if (r.stopped || r.state === "errored" || r.state === "needs-owner" || r.state === "idle") pushFeature(r);
   }
 
-  // 3. Planned rows (coming + approved).
-  const plannedMap = new Map<string, GanttRow>();
-  for (const c of [...timeline.coming, ...timeline.approved]) {
+  // 3. Planned rows. Approved work is listed first: it is nearer to starting than work still coming.
+  for (const c of [...timeline.approved, ...timeline.coming]) {
     if (seen.has(c.key)) continue;
     seen.add(c.key);
     const t = tMap[c.key];
-    plannedMap.set(c.key, {
+    out.push({
       key: c.key,
       name: c.name,
       category: "planned",
@@ -343,67 +347,7 @@ function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
     });
   }
 
-  // Group blockers with their planned dependents so connector lines stay short and honest:
-  // finished; moving rows that hold up planned work (with waiting-on-owner/moving co-blockers pulled in right before each
-  // shared planned dependent, and planned dependents that need no owner OK first); remaining waiting-on-owner; ready to try;
-  // independent moving rows; frozen; idle; remaining planned. Stable inside each group. Every row appears once.
-  const finishedGroup = out.filter(r => r.category === "finished");
-  const movingGroup = out.filter(r => r.category === "moving");
-  const waitingOwnerGroup = out.filter(r => r.category === "waiting" && !r.isReadyToTry && !r.isIdle);
-  const readyToTryGroup = out.filter(r => r.category === "waiting" && r.isReadyToTry);
-  const frozenGroup = out.filter(r => r.category === "frozen");
-  const idleGroup = out.filter(r => r.category === "waiting" && r.isIdle);
-  const activeBlockerByKey = new Map([...movingGroup, ...waitingOwnerGroup].map(r => [r.key, r]));
-
-  const placed = new Set<string>();
-  const ordered: GanttRow[] = [];
-  const pushOnce = (row: GanttRow) => {
-    if (placed.has(row.key)) return;
-    placed.add(row.key);
-    ordered.push(row);
-  };
-  const plannedChildrenOf = (parent: GanttRow): GanttRow[] =>
-    parent.holdsUp
-      .map(k => plannedMap.get(k))
-      .filter((c): c is GanttRow => !!c && !placed.has(c.key))
-      .sort((a, b) => Number(a.awaitingOwnerOk) - Number(b.awaitingOwnerOk));
-  const pushPlannedDependents = (parent: GanttRow, pullCoBlockers: boolean) => {
-    for (const child of plannedChildrenOf(parent)) {
-      if (placed.has(child.key)) continue;
-      if (pullCoBlockers) {
-        for (const depKey of child.dependsOn) {
-          if (placed.has(depKey)) continue;
-          const co = activeBlockerByKey.get(depKey);
-          if (co) pushOnce(co);
-        }
-      }
-      pushOnce(child);
-      pushPlannedDependents(child, pullCoBlockers);
-    }
-  };
-
-  for (const r of finishedGroup) pushOnce(r);
-  for (const r of movingGroup) {
-    if (!r.holdsUp.some(k => plannedMap.has(k))) continue;
-    pushOnce(r);
-    pushPlannedDependents(r, true);
-  }
-  for (const r of waitingOwnerGroup) {
-    pushOnce(r);
-    pushPlannedDependents(r, true);
-  }
-  for (const r of readyToTryGroup) pushOnce(r);
-  for (const r of movingGroup) {
-    pushOnce(r);
-    pushPlannedDependents(r, false);
-  }
-  for (const r of frozenGroup) pushOnce(r);
-  for (const r of idleGroup) {
-    pushOnce(r);
-    pushPlannedDependents(r, false);
-  }
-  for (const pr of plannedMap.values()) pushOnce(pr);
-  return ordered;
+  return orderGanttRows(out);
 }
 
 type BarGeometry = {
@@ -632,7 +576,7 @@ export function FeatureGantt({
   const [ideaNote, setIdeaNote] = useState<string | null>(null);
   const [busyIdeaId, setBusyIdeaId] = useState<string | null>(null);
   const [edges, setEdges] = useState<DepEdge[]>([]);
-  const [labelClear, setLabelClear] = useState<Readonly<Record<string, { leftPx?: number; above?: boolean }>>>({});
+  const [labelClear, setLabelClear] = useState<Readonly<Record<string, LabelClear>>>({});
   const [svgSize, setSvgSize] = useState<{ w: number; h: number }>({ w: 1000, h: 400 });
 
   const chartInnerRef = useRef<HTMLDivElement>(null);
@@ -682,6 +626,26 @@ export function FeatureGantt({
   }, [selectedKey, rowByKey, onSelect]);
   useEffect(() => { setDetailOpen(false); }, [selectedKey]);
 
+  const finishedRows = useMemo(() => allRows.filter(r => r.category === "finished"), [allRows]);
+  const activeRows = useMemo(() => allRows.filter(r => r.category !== "finished"), [allRows]);
+  const selectedFinished = selected?.category === "finished";
+  // Only a press on the fold line is remembered. Selecting a finished feature or filtering to finished work opens it for now.
+  const [finishedOpen, setFinishedOpen] = useState(() => selectedFinished || readFinishedOpen(storage));
+  useLayoutEffect(() => { if (selectedFinished) setFinishedOpen(true); }, [selectedKey, selectedFinished]);
+  const toggleFinished = () => {
+    writeFinishedOpen(storage, !finishedOpen);
+    setFinishedOpen(!finishedOpen);
+  };
+  // Bring a selected finished row into view once its fold is open; a refresh does not move the list.
+  useLayoutEffect(() => {
+    if (selectedKey && selectedFinished && finishedOpen) rowRefs.current.get(selectedKey)?.scrollIntoView({ block: "nearest" });
+  }, [selectedKey, selectedFinished, finishedOpen]);
+  const focusKeys = [
+    ...activeRows.map(r => r.key),
+    ...(finishedRows.length ? [FOLD_FOCUS_KEY] : []),
+    ...(finishedOpen ? finishedRows.map(r => r.key) : []),
+  ];
+
   const hourTicks = useMemo(() => pastHourTicks(now), [now]);
 
   // Redraw SVG elbow connectors from recorded dependencies only, on layout/resize/selection change.
@@ -696,7 +660,8 @@ export function FeatureGantt({
       setSvgSize(prev => (prev.w === w && prev.h === h ? prev : { w, h }));
 
       const nextEdges: DepEdge[] = [];
-      const nextLabelClear: Record<string, { leftPx?: number; above?: boolean }> = {};
+      const nextLabelClear: Record<string, LabelClear> = {};
+      const turns: Array<{ x: number; top: number; bottom: number }> = [];
       for (const child of allRows) {
         if (!child.dependsOn.length) continue;
         const childAnchor = barAnchorRefs.current.get(child.key);
@@ -710,12 +675,12 @@ export function FeatureGantt({
         const trackRect = childAnchor.parentElement?.getBoundingClientRect();
         const turnBack = ((trackRect?.width ?? 0) * ELBOW_BACK_PCT) / 100;
         const trackLeft = (trackRect?.left ?? cRect.left) - cRect.left;
-        const clearLabel = (key: string, turnX: number) => {
+        const clearLabel = (key: string, turnX: number, vertical: "above" | "below") => {
           const bar = barsByKey.get(key);
           if (!trackRect || !bar?.dashedLabel || bar.dashedLabelLeftPct === null) return;
           const px = Math.ceil(turnX - trackLeft);
           if (px <= (bar.dashedLabelLeftPct / 100) * trackRect.width || px <= (nextLabelClear[key]?.leftPx ?? 0)) return;
-          nextLabelClear[key] = trackRect.width - px >= 96 ? { leftPx: px } : { above: true };
+          nextLabelClear[key] = trackRect.width - px >= 96 ? { leftPx: px } : { vertical };
         };
 
         for (const parentKey of child.dependsOn) {
@@ -728,13 +693,35 @@ export function FeatureGantt({
           const y1 = pRect.top - cRect.top + pRect.height / 2;
           const x1 = pBarRect.right - cRect.left;
           const active = selectedKey === parentKey || selectedKey === child.key;
+          // Finished work no longer holds anything up, and its line would cross the whole chart: draw it only when asked about.
+          if (!active && rowByKey.get(parentKey)?.category === "finished") continue;
           // Turn just before the waiting bar; only when it starts no later than the blocker ends, turn right after the blocker.
           const elbowX = x2 - turnBack > x1 ? x2 - turnBack : x1 + 8;
           const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y2.toFixed(1)} L ${Math.max(0, x2).toFixed(1)} ${y2.toFixed(1)}`;
           nextEdges.push({ key: `${parentKey}->${child.key}`, d, active });
-          clearLabel(parentKey, elbowX);
-          if (x2 <= elbowX) clearLabel(child.key, elbowX);
+          turns.push({ x: elbowX, top: Math.min(y1, y2), bottom: Math.max(y1, y2) });
+          // The line leaves the blocker toward the waiting row, so a label with no room beside it goes on the other side.
+          clearLabel(parentKey, elbowX, y2 < y1 ? "below" : "above");
+          if (x2 <= elbowX) clearLabel(child.key, elbowX, y2 < y1 ? "above" : "below");
         }
+      }
+      // A line can also pass rows it does not belong to: move their labels past it when they would sit on it.
+      turns.sort((a, b) => a.x - b.x);
+      for (const row of allRows) {
+        const bar = barsByKey.get(row.key);
+        const rowEl = rowRefs.current.get(row.key);
+        const track = barAnchorRefs.current.get(row.key)?.parentElement?.getBoundingClientRect();
+        const label = rowEl?.querySelector<HTMLElement>(".fg-bar-label");
+        if (!rowEl || !track || !label || !bar || bar.dashedLabelLeftPct === null || nextLabelClear[row.key]?.vertical) continue;
+        const mid = rowEl.getBoundingClientRect().top - cRect.top + rowEl.offsetHeight / 2;
+        const natural = (bar.dashedLabelLeftPct / 100) * track.width;
+        let left = nextLabelClear[row.key]?.leftPx ?? natural;
+        for (const turn of turns) {
+          const x = turn.x - (track.left - cRect.left);
+          if (turn.top >= mid - 1 || turn.bottom <= mid + 1 || x < left || x > left + label.scrollWidth) continue;
+          if (track.width - x >= label.scrollWidth) left = Math.ceil(x) + 1;
+        }
+        if (left > natural) nextLabelClear[row.key] = { leftPx: left };
       }
       // Draw inactive lines first, active selected lines last (on top).
       nextEdges.sort((a, b) => Number(a.active) - Number(b.active));
@@ -744,7 +731,7 @@ export function FeatureGantt({
         const nextKeys = Object.keys(nextLabelClear);
         if (prevKeys.length !== nextKeys.length) return nextLabelClear;
         for (const k of nextKeys) {
-          if (prev[k]?.leftPx !== nextLabelClear[k]?.leftPx || prev[k]?.above !== nextLabelClear[k]?.above) {
+          if (prev[k]?.leftPx !== nextLabelClear[k]?.leftPx || prev[k]?.vertical !== nextLabelClear[k]?.vertical) {
             return nextLabelClear;
           }
         }
@@ -765,15 +752,19 @@ export function FeatureGantt({
       ro.disconnect();
       window.removeEventListener("resize", recompute);
     };
-  }, [allRows, rowByKey, selectedKey, depSignature, barsByKey]);
+  }, [allRows, rowByKey, selectedKey, depSignature, barsByKey, finishedOpen]);
 
-  const toggleFilter = (cat: GanttCategory) => setFilter(cur => (cur === cat ? null : cat));
+  const toggleFilter = (cat: GanttCategory) => {
+    const next = filter === cat ? null : cat;
+    setFilter(next);
+    if (next === "finished") setFinishedOpen(true);
+    else if (filter === "finished") setFinishedOpen(selectedFinished || readFinishedOpen(storage));
+  };
 
-  const onRowKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+  const onRowKeyDown = (e: KeyboardEvent<HTMLButtonElement>, key: string) => {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      const targetIdx = e.key === "ArrowDown" ? Math.min(allRows.length - 1, idx + 1) : Math.max(0, idx - 1);
-      const targetKey = allRows[targetIdx]?.key;
+      const targetKey = focusKeys[focusKeys.indexOf(key) + (e.key === "ArrowDown" ? 1 : -1)];
       if (targetKey) rowRefs.current.get(targetKey)?.focus();
     } else if (e.key === "Escape" && selectedKey) {
       e.preventDefault();
@@ -906,6 +897,136 @@ export function FeatureGantt({
     return "";
   })();
 
+  const renderRow = (row: GanttRow): ReactNode => {
+    const bar = barsByKey.get(row.key)!;
+    const isSelected = selectedKey === row.key;
+    const isDim = filter !== null && (row.category !== filter || (filter === "waiting" && row.isIdle));
+    const showWorkingPill = row.category === "moving"
+      && row.startedAt !== null
+      && row.estimate.medianMs !== null
+      && now - row.startedAt > row.estimate.medianMs;
+    const showFrozenPill = row.category === "frozen" && !row.neverStarted && row.frozenMs !== null;
+    const badges = row.agentBadges.slice(0, MAX_MASCOTS);
+    const extraBadges = Math.max(0, row.agentBadges.length - MAX_MASCOTS);
+
+    // Anchor span used by SVG connector measurement: left edge = start of dashed/solid bar, right edge = end of estimate/solid bar.
+    const anchorLeft = bar.dashedLeftPct ?? bar.solidLeftPct ?? GANTT_NOW_PCT;
+    const anchorRight = bar.dashedLeftPct !== null && bar.dashedWidthPct !== null
+      ? bar.dashedLeftPct + bar.dashedWidthPct
+      : bar.solidLeftPct !== null && bar.solidWidthPct !== null
+        ? bar.solidLeftPct + bar.solidWidthPct
+        : GANTT_NOW_PCT;
+
+    return (
+      <button
+        key={row.key}
+        ref={el => {
+          if (el) rowRefs.current.set(row.key, el);
+          else rowRefs.current.delete(row.key);
+        }}
+        type="button"
+        className="fg-row mock-row"
+        data-testid="fg-row"
+        data-feature={row.key}
+        data-cat={row.category}
+        data-idle={row.isIdle || undefined}
+        data-dim={isDim || undefined}
+        aria-pressed={isSelected}
+        onClick={() => onSelect(isSelected ? null : row.key)}
+        onKeyDown={e => onRowKeyDown(e, row.key)}
+      >
+        <span className="fg-row-label">
+          <span className="fg-row-title">{row.name}</span>
+          <span className="fg-row-sub">{row.subLabel}</span>
+        </span>
+        <span className="fg-row-track">
+          <span
+            ref={el => {
+              if (el) barAnchorRefs.current.set(row.key, el);
+              else barAnchorRefs.current.delete(row.key);
+            }}
+            aria-hidden="true"
+            style={{
+              position: "absolute",
+              top: 17,
+              height: 14,
+              left: `${anchorLeft}%`,
+              width: `${Math.max(0.5, anchorRight - anchorLeft)}%`,
+              pointerEvents: "none",
+            }}
+          />
+
+          {bar.solidLeftPct !== null && bar.solidWidthPct !== null && (
+            <span
+              className={bar.isStub ? "fg-bar-stub" : "fg-bar-solid"}
+              data-cat={row.category}
+              data-idle={row.isIdle || undefined}
+              data-stub={bar.isStub || undefined}
+              style={{ left: `${bar.solidLeftPct}%`, width: `${bar.solidWidthPct}%` }}
+              aria-hidden="true"
+            />
+          )}
+
+          {bar.dashedLeftPct !== null && bar.dashedWidthPct !== null && (
+            <span
+              className="fg-bar-dashed"
+              data-cat={row.category}
+              data-idle={row.isIdle || undefined}
+              style={{ left: `${bar.dashedLeftPct}%`, width: `${bar.dashedWidthPct}%` }}
+              aria-hidden="true"
+            />
+          )}
+
+          {bar.edgePct !== null && (showWorkingPill || showFrozenPill || badges.length > 0) && (
+            <span className="fg-edge-cluster" style={{ left: `${bar.edgePct}%` }} aria-hidden="true">
+              {showFrozenPill && (
+                <span className="fg-pill" data-tone="frozen">
+                  Frozen {formatDurationShort(row.frozenMs!)}
+                </span>
+              )}
+              {!showFrozenPill && showWorkingPill && (
+                <span className="fg-pill">
+                  Working {formatDurationShort(now - row.startedAt!)}
+                </span>
+              )}
+              {badges.map(badge => (
+                <img
+                  key={badge.id}
+                  className="fg-mascot"
+                  data-frozen={badge.frozen || undefined}
+                  src={mascotSrcFor(badge.role)}
+                  alt=""
+                  width={32}
+                  height={32}
+                />
+              ))}
+              {extraBadges > 0 && <span className="fg-mascot-more">+{extraBadges}</span>}
+            </span>
+          )}
+
+          {bar.dashedLabel && bar.dashedLabelLeftPct !== null && (() => {
+            const clear = labelClear[row.key];
+            const style = clear?.leftPx !== undefined
+              ? { left: `${clear.leftPx}px` }
+              : clear?.vertical
+                ? { left: `${bar.dashedLabelLeftPct}%`, top: clear.vertical === "above" ? 0 : 28 }
+                : { left: `${bar.dashedLabelLeftPct}%` };
+            return (
+              <span
+                className="fg-bar-label"
+                data-muted={bar.dashedLabelMuted || undefined}
+                style={style}
+                title={bar.dashedLabel}
+              >
+                {bar.dashedLabel}
+              </span>
+            );
+          })()}
+        </span>
+      </button>
+    );
+  };
+
   return (
     <section className="fg-win mock-win" data-testid="feature-gantt" aria-label="Timeline">
       {/* 1. Window title bar */}
@@ -1023,135 +1144,31 @@ export function FeatureGantt({
                   : "Nothing is active, blocked, planned or finished yet."}
               </p>
             )}
-            {allRows.map((row, idx) => {
-              const bar = barsByKey.get(row.key)!;
-              const isSelected = selectedKey === row.key;
-              const isDim = filter !== null && (row.category !== filter || (filter === "waiting" && row.isIdle));
-              const showWorkingPill = row.category === "moving"
-                && row.startedAt !== null
-                && row.estimate.medianMs !== null
-                && now - row.startedAt > row.estimate.medianMs;
-              const showFrozenPill = row.category === "frozen" && !row.neverStarted && row.frozenMs !== null;
-              const badges = row.agentBadges.slice(0, MAX_MASCOTS);
-              const extraBadges = Math.max(0, row.agentBadges.length - MAX_MASCOTS);
-
-              // Anchor span used by SVG connector measurement: left edge = start of dashed/solid bar, right edge = end of estimate/solid bar.
-              const anchorLeft = bar.dashedLeftPct ?? bar.solidLeftPct ?? GANTT_NOW_PCT;
-              const anchorRight = bar.dashedLeftPct !== null && bar.dashedWidthPct !== null
-                ? bar.dashedLeftPct + bar.dashedWidthPct
-                : bar.solidLeftPct !== null && bar.solidWidthPct !== null
-                  ? bar.solidLeftPct + bar.solidWidthPct
-                  : GANTT_NOW_PCT;
-
-              return (
-                <button
-                  key={row.key}
-                  ref={el => {
-                    if (el) rowRefs.current.set(row.key, el);
-                    else rowRefs.current.delete(row.key);
-                  }}
-                  type="button"
-                  className="fg-row mock-row"
-                  data-testid="fg-row"
-                  data-feature={row.key}
-                  data-cat={row.category}
-                  data-idle={row.isIdle || undefined}
-                  data-dim={isDim || undefined}
-                  aria-pressed={isSelected}
-                  onClick={() => onSelect(isSelected ? null : row.key)}
-                  onKeyDown={e => onRowKeyDown(e, idx)}
-                >
-                  <span className="fg-row-label">
-                    <span className="fg-row-title">{row.name}</span>
-                    <span className="fg-row-sub">{row.subLabel}</span>
-                  </span>
-                  <span className="fg-row-track">
-                    <span
-                      ref={el => {
-                        if (el) barAnchorRefs.current.set(row.key, el);
-                        else barAnchorRefs.current.delete(row.key);
-                      }}
-                      aria-hidden="true"
-                      style={{
-                        position: "absolute",
-                        top: 17,
-                        height: 14,
-                        left: `${anchorLeft}%`,
-                        width: `${Math.max(0.5, anchorRight - anchorLeft)}%`,
-                        pointerEvents: "none",
-                      }}
-                    />
-
-                    {bar.solidLeftPct !== null && bar.solidWidthPct !== null && (
-                      <span
-                        className={bar.isStub ? "fg-bar-stub" : "fg-bar-solid"}
-                        data-cat={row.category}
-                        data-idle={row.isIdle || undefined}
-                        data-stub={bar.isStub || undefined}
-                        style={{ left: `${bar.solidLeftPct}%`, width: `${bar.solidWidthPct}%` }}
-                        aria-hidden="true"
-                      />
-                    )}
-
-                    {bar.dashedLeftPct !== null && bar.dashedWidthPct !== null && (
-                      <span
-                        className="fg-bar-dashed"
-                        data-cat={row.category}
-                        data-idle={row.isIdle || undefined}
-                        style={{ left: `${bar.dashedLeftPct}%`, width: `${bar.dashedWidthPct}%` }}
-                        aria-hidden="true"
-                      />
-                    )}
-
-                    {bar.edgePct !== null && (showWorkingPill || showFrozenPill || badges.length > 0) && (
-                      <span className="fg-edge-cluster" style={{ left: `${bar.edgePct}%` }} aria-hidden="true">
-                        {showFrozenPill && (
-                          <span className="fg-pill" data-tone="frozen">
-                            Frozen {formatDurationShort(row.frozenMs!)}
-                          </span>
-                        )}
-                        {!showFrozenPill && showWorkingPill && (
-                          <span className="fg-pill">
-                            Working {formatDurationShort(now - row.startedAt!)}
-                          </span>
-                        )}
-                        {badges.map(badge => (
-                          <img
-                            key={badge.id}
-                            className="fg-mascot"
-                            data-frozen={badge.frozen || undefined}
-                            src={mascotSrcFor(badge.role)}
-                            alt=""
-                            width={32}
-                            height={32}
-                          />
-                        ))}
-                        {extraBadges > 0 && <span className="fg-mascot-more">+{extraBadges}</span>}
-                      </span>
-                    )}
-
-                    {bar.dashedLabel && bar.dashedLabelLeftPct !== null && (() => {
-                      const clear = labelClear[row.key];
-                      const style = clear?.leftPx !== undefined
-                        ? { left: `${clear.leftPx}px` }
-                        : clear?.above
-                          ? { left: `${bar.dashedLabelLeftPct}%`, top: 0 }
-                          : { left: `${bar.dashedLabelLeftPct}%` };
-                      return (
-                        <span
-                          className="fg-bar-label"
-                          data-muted={bar.dashedLabelMuted || undefined}
-                          style={style}
-                          title={bar.dashedLabel}
-                        >
-                          {bar.dashedLabel}
-                        </span>
-                      );
-                    })()}
-                  </span>
-                </button>
-              );
-            })}
+            {activeRows.map(renderRow)}
+            {finishedRows.length > 0 && (
+              <button
+                ref={el => {
+                  if (el) rowRefs.current.set(FOLD_FOCUS_KEY, el);
+                  else rowRefs.current.delete(FOLD_FOCUS_KEY);
+                }}
+                type="button"
+                className="fg-row mock-row"
+                data-testid="fg-finished-fold"
+                data-cat="finished"
+                data-dim={(filter !== null && filter !== "finished") || undefined}
+                aria-expanded={finishedOpen}
+                aria-controls={finishedOpen ? "fg-finished-rows" : undefined}
+                onClick={toggleFinished}
+                onKeyDown={e => onRowKeyDown(e, FOLD_FOCUS_KEY)}
+              >
+                <span className="fg-row-label">
+                  <span className="fg-row-title"><span aria-hidden="true">{finishedOpen ? "▾" : "▸"} </span>{finishedFoldLabel(finishedRows)}</span>
+                </span>
+              </button>
+            )}
+            {finishedOpen && finishedRows.length > 0 && (
+              <div id="fg-finished-rows" role="group" aria-label="Finished features">{finishedRows.map(renderRow)}</div>
+            )}
           </div>
         </div>
 

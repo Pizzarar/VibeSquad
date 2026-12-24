@@ -498,6 +498,9 @@ test("B2 final-mock Gantt: demo 10 rows, B0 tokens, fonts, row order, labels, no
     // 1. Project passed to /__vibesquad/scheduler/status
     assert.ok(statusUrls.some(u => u.includes("project=vibesquad")), `expected project=vibesquad in ${JSON.stringify(statusUrls)}`);
 
+    // Finished work is folded by default; open it to check its bar.
+    await page.getByTestId("fg-finished-fold").click();
+
     // 1b. Items 1, 2, 3, 4: B0 Midnight Mall tokens, teal Now line, #b5a5d8 finished bar, purple surfaces, real fonts loaded
     const themeCheck = await page.evaluate(async () => {
       await document.fonts.ready;
@@ -556,22 +559,22 @@ test("B2 final-mock Gantt: demo 10 rows, B0 tokens, fonts, row order, labels, no
     assert.equal((await gantt.getByTestId("fg-kpi-planned").locator(".fg-kpi-num").innerText()).trim(), "3");
     assert.equal((await gantt.getByTestId("fg-kpi-finished").locator(".fg-kpi-num").innerText()).trim(), "1");
 
-    // 4. Exact dependency-grouped row order matching the mock (connected blocker+dependent clusters, zero hard-coded titles)
+    // 4. Exact dependency-grouped row order top to bottom: planned (soonest lowest), in progress, finished
     const rows = gantt.getByTestId("fg-row");
     assert.equal(await rows.count(), 10, "demo fixture renders 10 rows");
     const rowKeys = await rows.evaluateAll(els => els.map(e => e.getAttribute("data-feature")));
     assert.equal(new Set(rowKeys).size, rowKeys.length, "each row appears once");
     assert.deepEqual(rowKeys, [
-      "work:w-rail-group",
-      "work:w-layout",
-      "next:ui:u-contrast",
       "proposal:vibesquad:ui:prop-compact",
-      "work:w-crash",
-      "work:w-approve",
       "next:rel:u-beta2",
-      "work:w-verify-1440",
+      "next:ui:u-contrast",
+      "work:w-layout",
+      "work:w-crash",
       "work:w-sprites",
+      "work:w-approve",
+      "work:w-verify-1440",
       "work:w-team-actions",
+      "work:w-rail-group",
     ]);
     const chartText = await gantt.getByTestId("fg-chart-scroll").innerText();
     assert.doesNotMatch(chartText, /rn-layout-rev|rn-crash-1|rn-frozen/);
@@ -867,6 +870,7 @@ test("B2 final-mock Gantt: real status-live.json + roster-live.json render clean
   const shot = SHOTS ? path.join(SHOTS, "gantt-real-1920.png") : "";
   await openFixturePage(t, fixture, { width: 1920, height: 1040, freezeNow: true, nowMs, shot }, async ({ page }) => {
     const gantt = page.getByTestId("feature-gantt");
+    await gantt.getByTestId("fg-finished-fold").click();
     const rowCount = await gantt.getByTestId("fg-row").count();
     assert.ok(rowCount >= 10, `expected real data rows, got ${rowCount}`);
     const movingCount = Number((await gantt.getByTestId("fg-kpi-moving").locator(".fg-kpi-num").innerText()).trim());
@@ -904,7 +908,8 @@ for (const useSharedPromiseRef of [false, true]) {
       assert.equal((await gantt.getByTestId("fg-kpi-finished").locator(".fg-kpi-num").innerText()).trim(), "1");
 
       const rows = gantt.getByTestId("fg-row");
-      assert.equal(await rows.count(), 11, "1 finished + 6 moving + 3 planned + 1 frozen");
+      assert.equal(await rows.count(), 10, "6 moving + 3 planned + 1 frozen; finished is folded");
+      assert.equal((await gantt.getByTestId("fg-finished-fold").innerText()).trim().replace(/^▸\s*/, ""), "Live · 1");
       const headerRow = gantt.locator('[data-feature="feat:header polish"]');
       assert.equal(await headerRow.count(), 1, "Header polish row exists once");
       assert.equal(await headerRow.locator(".fg-mascot").count(), 3, "builder + 2 reviewers on same row");
@@ -1114,6 +1119,7 @@ test("hub120 browser: items 1-5 (late promise stamp, refused start, unlinked lea
   await openFixturePage(t, fixture, { width: 1920, height: 1080, freezeNow: true, nowMs }, async ({ page }) => {
     const gantt = page.getByTestId("feature-gantt");
 
+    await gantt.getByTestId("fg-finished-fold").click();
     // Item 1: R22 shows Dec 17 ET, no bar, and finishedToday === 0
     assert.equal((await gantt.getByTestId("fg-kpi-finished").locator(".fg-kpi-num").innerText()).trim(), "0");
     const r22 = gantt.locator('[data-feature="promise:prop-r22"]');
@@ -1223,5 +1229,73 @@ test("hub234 browser: asking the Overlord from the Timeline says what happened, 
     await note.waitFor({ timeout: 5_000 });
     assert.equal(await note.getAttribute("role"), "alert");
     assert.equal((await note.innerText()).trim(), "No Overlord chat is open");
+  });
+});
+
+test("finished fold: closed by default, keyboard, remembered, filter, selection, and no line to a folded row", { skip, timeout: 90_000 }, async t => {
+  const fixture = makeDemoFixture();
+  // A planned row that waits for finished work: its line may only show when the finished row is on screen.
+  fixture.laneNext["vibesquad/ui"].push({ id: "u-after-done", goal: "Follow the finished work", status: "todo", dependsOn: ["w-rail-group"] });
+  const doneAt = DEMO_NOW - 3 * HR;
+  fixture.work.push({ workId: "w-older", project: "vibesquad", lane: "ui", state: "done", kind: "ui-quick", nextAction: "Older finished work", publish: { state: "published", finishedAt: iso(doneAt) } });
+  const shot = SHOTS ? path.join(SHOTS, "gantt-order-1440.png") : "";
+  await openFixturePage(t, makeDemoFixture(), { width: 1440, height: 900, shot }, async ({ page }) => {
+    assert.equal(await page.getByTestId("fg-finished-fold").getAttribute("aria-expanded"), "false");
+  });
+  await openFixturePage(t, fixture, { width: 1440, height: 900 }, async ({ page }) => {
+    const gantt = page.getByTestId("feature-gantt");
+    const fold = gantt.getByTestId("fg-finished-fold");
+    const doneRow = gantt.locator('[data-feature="work:w-rail-group"]');
+    const paths = gantt.locator('[data-testid="fg-deps-svg"] path');
+    const focused = () => page.evaluate(() => document.activeElement?.getAttribute("data-feature") ?? document.activeElement?.getAttribute("data-testid"));
+    assert.equal(await fold.getAttribute("aria-expanded"), "false");
+    assert.match(await fold.innerText(), /Live · 2/);
+    assert.equal(await doneRow.count(), 0);
+    assert.equal(await paths.count(), 4);
+    await gantt.locator('[data-feature="next:ui:u-after-done"]').click();
+    assert.equal(await paths.count(), 4, "selecting its dependent draws no line to a folded row");
+
+    // Arrow keys reach the fold and stop there while it is closed; Enter opens it, newest first.
+    await gantt.locator('[data-feature="work:w-team-actions"]').focus();
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await focused(), "fg-finished-fold");
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await focused(), "fg-finished-fold");
+    await page.keyboard.press("Enter");
+    assert.equal(await fold.getAttribute("aria-expanded"), "true");
+    assert.deepEqual(await gantt.locator('#fg-finished-rows [data-testid="fg-row"]').evaluateAll(els => els.map(e => e.dataset.feature)), ["work:w-rail-group", "work:w-older"]);
+    assert.equal(await paths.count(), 5, "with both rows on screen the selected dependency is drawn");
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await focused(), "work:w-rail-group");
+    await page.keyboard.press("ArrowUp");
+    assert.equal(await focused(), "fg-finished-fold");
+
+    // Closing it removes the rows and the line again.
+    await fold.click();
+    assert.equal(await doneRow.count(), 0);
+    assert.equal(await paths.count(), 4);
+
+    // The finished filter shows the rows for as long as it is on, without changing what is remembered.
+    await gantt.getByTestId("fg-kpi-finished").click();
+    assert.equal(await doneRow.count(), 1);
+    assert.equal(await doneRow.getAttribute("data-dim"), null);
+    assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.finished.v1")), "0");
+    await gantt.getByTestId("fg-kpi-finished").click();
+    assert.equal(await doneRow.count(), 0);
+
+    // A finished selection keeps its row on screen when the filter goes off.
+    await gantt.getByTestId("fg-kpi-finished").click();
+    await doneRow.click();
+    await gantt.getByTestId("fg-kpi-finished").click();
+    assert.equal(await doneRow.getAttribute("aria-pressed"), "true");
+    assert.match(await gantt.getByTestId("fg-selected").innerText(), /Project rail folder grouping/);
+
+    // Remembered over a reload.
+    await fold.click();
+    await fold.click();
+    await page.reload();
+    await fold.waitFor();
+    assert.equal(await fold.getAttribute("aria-expanded"), "true");
+    assert.equal(await doneRow.count(), 1);
   });
 });
