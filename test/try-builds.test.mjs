@@ -1,7 +1,8 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -64,6 +65,19 @@ test("a branch goes from the list to a running build, a recorded fix shows on th
   await resolveHit({ project, id: hit.id, resolvedSha: fix, home, log: () => {} });
   const [behind] = await listTryOptions(scope);
   assert.deepEqual([behind.behind, behind.nextFixes, behind.versionId], [1, ["idea-7"], running.versionId]);
+  const blocking = [];
+  for (const name of ["execFileSync", "spawnSync"]) {
+    const real = childProcess[name];
+    t.mock.method(childProcess, name, (cmd, args, ...rest) => { if (cmd === "git") blocking.push(args[0]); return real(cmd, args, ...rest); });
+  }
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual((await listTryOptions(scope))[0], behind);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(blocking, [], "asking again with nothing new runs no git on the server's own thread");
   assert.deepEqual(fixedCards(project, seen, repoRoot, { home }), [], "the build it was seen on does not have the fix");
 
   writeFileSync(resolveTeamsFilePath(base), JSON.stringify({ teams: [{ id: project, name: "Demo", paths: [repoRoot], lanes: [] }] }));

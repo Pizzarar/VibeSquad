@@ -136,10 +136,12 @@ export function isOurPreview(rec) {
   return cmd.includes("branch-preview-serve.mjs") && cmd.includes(` ${rec.port} `) && Boolean(rec.cfg) && cmd.includes(rec.cfg);
 }
 
+/** Every started preview. A record that cannot be read (cut short, or no ref) is left on disk and skipped. */
 export function listPreviews(project, { home } = {}) {
   const dir = stateDir(project, home);
   if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter((f) => f.endsWith(".json") && !/\.(serve|pin)\.json$/.test(f)).map((f) => JSON.parse(readFileSync(join(dir, f), "utf8")))
+  return readdirSync(dir).filter((f) => f.endsWith(".json") && !/\.(serve|pin)\.json$/.test(f)).map((f) => readJson(join(dir, f)))
+    .filter((p) => typeof p?.ref === "string")
     .map((p) => ({ ...p, running: isOurPreview(p) }));
 }
 
@@ -305,8 +307,8 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     const pinned = readJson(pinFile(project, ref, home));
     const reuseVersion = pinned && pinned.pinnedSha === sha ? pinned.versionId : null;
     const pinnedAt = pinned && pinned.pinnedSha === sha ? pinned.pinnedAt : new Date().toISOString();
-    // Badge generation reads the hit store and can fail. Validate it before publishing the stamp or
-    // registering a playable version, so a malformed store cannot strand a ready build in the queue.
+    // Work out the badge and title (both read git) before publishing the stamp or registering a playable
+    // version, so a failure here cannot strand a ready build in the queue.
     const badge = previewBadge({ project, ref, repoRoot, pinnedSha: sha, home });
     const title = plainSubject(git(repoRoot, "log", "-1", "--format=%s", sha));
     // Publish the new stamp before the first ledger sweep so an old-SHA hit cannot promote in an

@@ -1,7 +1,7 @@
 // The Try page's list of things to try: the project's recent unfinished branches, each served from its own port by
 // branch-preview.mjs. Starting one never touches the live server.
 import { execFileSync } from "node:child_process";
-import { checkRef, listPreviews, plainSubject, previewBadge, startPreview } from "./branch-preview.mjs";
+import { checkRef, listPreviews, plainSubject, startPreview } from "./branch-preview.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { listHits } from "./preview-hits.mjs";
 
@@ -41,10 +41,10 @@ async function git(repoRoot, args) {
 }
 
 export async function listTryOptions({ project, repoRoot, home }) {
-  const format = "--format=%(refname:short)%09%(committerdate:iso-strict)%09%(subject)";
+  const format = "--format=%(refname:short)%09%(committerdate:iso-strict)%09%(objectname)%09%(subject)";
   const rows = text => text.split("\n").filter(Boolean).map(line => {
-    const [ref, updatedAt, ...subject] = line.split("\t");
-    return { ref, updatedAt, title: plainSubject(subject.join(" ")) ?? ref };
+    const [ref, updatedAt, tip, ...subject] = line.split("\t");
+    return { ref, updatedAt, tip, title: plainSubject(subject.join(" ")) ?? ref };
   });
   const previews = new Map(listPreviews(project, { home }).map(preview => [preview.ref, preview]));
   const bases = rows(await git(repoRoot, ["for-each-ref", format, "refs/heads/master", "refs/heads/main"]));
@@ -53,15 +53,19 @@ export async function listTryOptions({ project, repoRoot, home }) {
   const seen = new Set([...open, ...(base ? [base] : [])].map(item => item.ref));
   const started = [...previews.keys()].filter(ref => !seen.has(ref));
   const older = started.length ? rows(await git(repoRoot, ["for-each-ref", format, ...started.map(ref => `refs/heads/${ref}`)])) : [];
-  return [...older, ...open, ...(base ? [{ ...base, landed: true }] : [])].map(item => {
+  const items = [...older, ...open, ...(base ? [{ ...base, landed: true }] : [])];
+  // Counted off the server's own thread: the page asks again every few seconds.
+  const behindBy = new Map(await Promise.all(items.filter(item => previews.get(item.ref)?.running).map(async ({ ref, tip }) =>
+    [ref, Number(await git(repoRoot, ["rev-list", "--count", `${previews.get(ref).pinnedSha}..${tip}`]).catch(() => 0))])));
+  return items.map(({ tip, ...item }) => {
     const preview = previews.get(item.ref);
     const job = jobs.get(`${project}:${item.ref}`);
     const state = job?.state === "building" ? "building" : preview?.running ? "running" : job?.state ?? "ready";
-    const badge = preview?.running ? previewBadge({ project, ref: item.ref, repoRoot, pinnedSha: preview.pinnedSha, home }) : null;
+    const behind = behindBy.get(item.ref);
     return {
       ...item, state, ...(state === "failed" && { error: job.error }),
       ...(preview?.running && { versionId: preview.versionId }),
-      ...(badge?.behind > 0 && { behind: badge.behind, nextFixes: fixedCards(project, badge.tipSha, repoRoot, { home }) }),
+      ...(behind > 0 && { behind, nextFixes: fixedCards(project, tip, repoRoot, { home }) }),
     };
   });
 }
