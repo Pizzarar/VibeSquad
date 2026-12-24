@@ -88,19 +88,19 @@ function sweepExpired(now) {
   for (const [id, ask] of openAsks) {
     if (now >= ask.expiresAt) {
       openAsks.delete(id);
-      if (now - ask.expiresAt < EXPIRED_KEEP_MS) expiredAsks.set(id, ask);
+      if (ask.posted === true && now - ask.expiresAt < EXPIRED_KEEP_MS) expiredAsks.set(id, ask);
     }
   }
   for (const [id, ask] of expiredAsks) if (now - ask.expiresAt >= EXPIRED_KEEP_MS) expiredAsks.delete(id);
 }
 
-/** Zero-I/O check: true only when targetAgentId is an Overlord with an open ask or an unreported ask expired < 15m ago. */
+/** Zero-I/O check: true only when targetAgentId is an Overlord with an open posted ask or an unreported posted ask expired < 15m ago. */
 export function hasPendingChatGrantFor(targetAgentId, now = Date.now()) {
   const target = String(targetAgentId ?? "");
   if (!target) return false;
   sweepExpired(now);
-  for (const ask of openAsks.values()) if (ask.overlordId === target) return true;
-  for (const ask of expiredAsks.values()) if (ask.overlordId === target) return true;
+  for (const ask of openAsks.values()) if (ask.overlordId === target && ask.posted === true) return true;
+  for (const ask of expiredAsks.values()) if (ask.overlordId === target && ask.posted === true) return true;
   return false;
 }
 
@@ -124,7 +124,9 @@ const defaultPostChat = (backend, appendLog) => async ({ team, lane, targetAgent
 function bad(status, error) { return Object.assign(new Error(error), { status }); }
 
 /** Registers one open review-override ask for the verified live Overlord and posts wording + server binding line to chat. */
-export async function registerChatGrantAsk({ caller, body, agents, teams, postChat, now = Date.now(), homeDir: _h } = {}) {
+export async function registerChatGrantAsk({ caller, body, agents, teams, postChat, now, homeDir: _h } = {}) {
+  const readNow = typeof now === "function" ? now : now === undefined ? () => Date.now() : () => now;
+  const startedAt = readNow();
   if (caller?.kind !== "agent" || caller.role !== "lead" || caller.overlord !== true || !caller.team) {
     throw bad(403, "only the Squad's live Overlord may register a chat grant ask");
   }
@@ -149,16 +151,16 @@ export async function registerChatGrantAsk({ caller, body, agents, teams, postCh
   let expiresAtMs;
   if (body?.expiresAt !== undefined && body?.expiresAt !== null) {
     expiresAtMs = typeof body.expiresAt === "number" ? body.expiresAt : Date.parse(String(body.expiresAt));
-    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) throw bad(400, "expiresAt must be in the future");
-    expiresAtMs = Math.min(expiresAtMs, now + GRANT_TTL_MS);
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= startedAt) throw bad(400, "expiresAt must be in the future");
+    expiresAtMs = Math.min(expiresAtMs, startedAt + GRANT_TTL_MS);
   } else if (body?.ttlMs !== undefined && body?.ttlMs !== null) {
     const ttl = Number(body.ttlMs);
     if (!Number.isFinite(ttl) || ttl <= 0) throw bad(400, "ttlMs must be positive");
-    expiresAtMs = now + Math.min(ttl, GRANT_TTL_MS);
+    expiresAtMs = startedAt + Math.min(ttl, GRANT_TTL_MS);
   } else {
-    expiresAtMs = now + GRANT_TTL_MS;
+    expiresAtMs = startedAt + GRANT_TTL_MS;
   }
-  sweepExpired(now);
+  sweepExpired(startedAt);
   const overlordId = String(caller.id);
   if ([...openAsks.values()].some((a) => a.overlordId === overlordId)) {
     throw bad(409, "an open chat grant ask already exists for this Overlord");
@@ -168,21 +170,31 @@ export async function registerChatGrantAsk({ caller, body, agents, teams, postCh
   const targetName = agentShortName(target, targetCaller);
   const bindingLine = `Grants: one Review round-cap override · @${lane} · ${targetName} (${targetCaller}) · branch ${branch} · expires ${etClock(expiresAtMs)}`;
   const postedText = `${wording}\n${bindingLine}`;
-  const ask = Object.freeze({
+  const askBase = {
     askId, team, overlordId, caller: targetCaller, targetName, lane, branch, wording, bindingLine,
-    registeredAt: now, expiresAt: expiresAtMs, expiresAtIso: new Date(expiresAtMs).toISOString(),
-  });
-  openAsks.set(askId, ask);
+    expiresAt: expiresAtMs, expiresAtIso: new Date(expiresAtMs).toISOString(),
+  };
+  // Reserve the slot before awaiting postChat, but keep posted=false / registeredAt=null until postChat succeeds.
+  openAsks.set(askId, Object.freeze({ ...askBase, posted: false, registeredAt: null }));
   try {
     if (typeof postChat === "function") {
-      await postChat({ team, lane, targetAgentId: ask.overlordId, askId, kind: "ask", text: postedText });
+      const postRes = await postChat({ team, lane, targetAgentId: askBase.overlordId, askId, kind: "ask", text: postedText });
+      if (postRes && typeof postRes === "object" && postRes.ok === false) {
+        throw new Error(postRes.error || "postChat returned ok: false");
+      }
     }
   } catch (e) {
     openAsks.delete(askId);
     throw bad(502, `could not post ask wording to chat: ${e?.message ?? e}`);
   }
+  const registeredAt = readNow();
+  if (!openAsks.has(askId)) {
+    throw bad(409, "chat grant ask expired or was removed while posting");
+  }
+  const ask = Object.freeze({ ...askBase, posted: true, registeredAt });
+  openAsks.set(askId, ask);
   const openCount = [...openAsks.values()].filter((a) => a.overlordId === ask.overlordId).length;
-  return { ok: true, askId, team, lane, caller: targetCaller, targetName, branch, wording, bindingLine, postedText, expiresAt: ask.expiresAtIso, registeredAt: new Date(now).toISOString(), openCount };
+  return { ok: true, askId, team, lane, caller: targetCaller, targetName, branch, wording, bindingLine, postedText, expiresAt: ask.expiresAtIso, registeredAt: new Date(registeredAt).toISOString(), openCount };
 }
 
 /** Handles one owner-actor chat message. Silent and zero-I/O unless target is an Overlord with an open or recently expired ask. */
@@ -192,8 +204,9 @@ export async function handleChatGrantOwnerInput({ actor, targetAgentId, text, ms
   if (!target) return { handled: false, minted: false };
   sweepExpired(now);
   const at = typeof msgAt === "number" && Number.isFinite(msgAt) ? msgAt : now;
-  const eligible = [...openAsks.values()].filter((a) => a.overlordId === target && at >= a.registeredAt);
-  const expiredForTarget = [...expiredAsks.values()].filter((a) => a.overlordId === target && at >= a.registeredAt);
+  const isEligible = (a) => a.overlordId === target && a.posted === true && typeof a.registeredAt === "number" && Number.isFinite(a.registeredAt) && at >= a.registeredAt;
+  const eligible = [...openAsks.values()].filter(isEligible);
+  const expiredForTarget = [...expiredAsks.values()].filter(isEligible);
   if (!eligible.length && !expiredForTarget.length) return { handled: false, minted: false };
 
   const clearYes = isClearYes(text);
@@ -255,7 +268,7 @@ export async function handleChatGrantAsk(req, res, { caller, readBody, sendJson,
   try { agents = await backend.listAgents(); } catch { return sendJson(res, 503, { ok: false, error: "could not read agents", retryable: true }); }
   try {
     const body = await readBody(req);
-    const result = await registerChatGrantAsk({ caller, body, agents, teams: loadTeamsRegistry(rootDir), postChat: postChat ?? defaultPostChat(backend, appendLog), now: now(), homeDir });
+    const result = await registerChatGrantAsk({ caller, body, agents, teams: loadTeamsRegistry(rootDir), postChat: postChat ?? defaultPostChat(backend, appendLog), now, homeDir });
     return sendJson(res, 200, result);
   } catch (e) {
     return sendJson(res, e?.status && e.status >= 400 ? e.status : 500, { ok: false, error: String(e?.message ?? e) });
