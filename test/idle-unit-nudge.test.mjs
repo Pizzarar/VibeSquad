@@ -219,3 +219,68 @@ test("a watch counts as armed only while something in it can still finish", asyn
   await s.run(11);
   assert.equal(s.sent.length, 1);
 });
+
+test("a hub Buddy's turns do not restart the Overlord's gaps or clear Work stopped", async () => {
+  const s = setup({ agents: [ag("OV", "lead", "vs"), ag("B", "brainstorm", "vs")] });
+  const buddyTurn = async (mins) => { s.agents[1].status = "running"; await s.run(mins); s.agents[1].status = "idle"; };
+  await s.run(15);
+  await buddyTurn(1);
+  await s.run(26); // to 42
+  assert.deepEqual(s.ats(), [10, 30]);
+  assert.ok(workStoppedOf("vs"));
+  await buddyTurn(7); // a long one too
+  assert.ok(workStoppedOf("vs"));
+  await s.run(100);
+  assert.deepEqual(s.ats(), [10, 30, 70, 130]);
+});
+
+test("a Buddy's turn right after the lead's reply does not make the lead's next turn look long", async () => {
+  const s = setup({ agents: [ag("OV", "lead", "vs"), ag("B", "brainstorm", "vs")] });
+  const turn = async (i, mins) => { s.agents[i].status = "running"; await s.run(mins); s.agents[i].status = "idle"; };
+  await s.run(11);
+  await turn(0, 1); // the reply, 11 to 12
+  await turn(1, 20); // the Buddy, 12 to 32
+  await s.run(1); // nudge 2 at 32
+  await turn(0, 1); // the reply to it
+  await s.run(50);
+  assert.deepEqual(s.ats(), [10, 32, 72]);
+});
+
+test("a lane with units and no lead: its Buddy is never nudged, the Overlord is told once per unit list", async () => {
+  const s = setup({ lane: "bug", agents: [ag("B", "brainstorm", "bug"), ag("OV", "lead", "vs", { status: "running" })] });
+  await s.run(400);
+  assert.deepEqual(s.sent.map((x) => [x.id, x.at]), [["OV", 10]]);
+  assert.match(s.sent[0].text, /Lane bug has open recorded work but no live lead: pages: goal pages; walk: goal walk\./);
+  s.write([unit("pages", "todo"), unit("walk", "running")]); // same units, other states
+  s.agents[0].status = "running"; await s.run(2); s.agents[0].status = "idle";
+  await s.run(60);
+  assert.equal(s.sent.length, 1);
+  s.write([unit("walk"), unit("new")]);
+  await s.run(60);
+  assert.deepEqual(s.sent.map((x) => x.id), ["OV", "OV"]);
+  s.write([]);
+  await s.run(60);
+  assert.equal(s.sent.length, 2);
+});
+
+test("a lane with no lead waits for an Overlord to tell, and its Buddy still gets the lane's cards once", async () => {
+  const card = { text: "idea-7 a card" };
+  const s = setup({ lane: "bug", agents: [ag("B", "brainstorm", "bug")],
+    deps: { openWork: async () => [{ text: "pages: goal pages", unit: unit("pages") }, card] } });
+  await s.run(30);
+  assert.deepEqual(s.sent.map((x) => [x.id, x.at]), [["B", 10]]);
+  assert.match(s.sent[0].text, /idea-7 a card/);
+  s.agents.push(ag("OV", "lead", "vs", { status: "running" }));
+  await s.run(60);
+  assert.deepEqual(s.sent.map((x) => x.id), ["B", "OV"]);
+});
+
+test("a short gap between two leads is not reported as a lane with no lead", async () => {
+  const s = setup({ lane: "bug", agents: [ag("L", "lead", "bug", { status: "running" }), ag("B", "brainstorm", "bug"), ag("OV", "lead", "vs", { status: "running" })] });
+  await s.run(20);
+  const [lead] = s.agents.splice(0, 1);
+  await s.run(5);
+  s.agents.unshift(lead);
+  await s.run(20);
+  assert.deepEqual(s.sent, []);
+});
