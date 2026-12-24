@@ -978,6 +978,33 @@ test("B2 final-mock Gantt: H6 in-progress promise with only an idle worker shows
   });
 });
 
+test("B2 final-mock Gantt: built work with no agents left reads Built, not live yet, with its worked time as the bar", { skip, timeout: 90_000 }, async t => {
+  const fixture = {
+    teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "hub", name: "Hub", hub: true }] }],
+    agents: [{ cwd: "/workspace/project", id: "rn-overlord", provider: "gemini", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } }],
+    work: [], laneNext: {}, promises: [], proposals: [], hits: [], inbox: [],
+    history: { generatedAt: DEMO_NOW, units: [{
+      unit: "page-a", feature: "Home page finished", kind: null, writerStartAt: DEMO_NOW - 90 * MIN, lastEventAt: DEMO_NOW - 30 * MIN,
+      landedAt: null, landedSha: null, builtAt: DEMO_NOW - 31 * MIN,
+    }] },
+  };
+  for (const size of [{ width: 1440, height: 900 }, { width: 1920, height: 1080 }]) {
+    await openFixturePage(t, fixture, size, async ({ page }) => {
+      const gantt = page.getByTestId("feature-gantt");
+      const row = gantt.locator('[data-feature="feat:home page finished"]');
+      assert.equal(await row.count(), 1);
+      assert.match(await row.innerText(), /Home page finished\s+Built, not live yet/);
+      assert.equal(await row.locator('[data-stub="true"]').count(), 0, "a real start, not a stub");
+      for (const kpi of ["moving", "waiting", "finished"]) {
+        assert.equal((await gantt.getByTestId(`fg-kpi-${kpi}`).locator(".fg-kpi-num").innerText()).trim(), "0", kpi);
+      }
+      await row.click();
+      assert.match(await gantt.getByTestId("fg-selected").innerText(), /Built, not live yet/);
+      assert.deepEqual(await checkLabelsAndOverlap(page), []);
+    });
+  }
+});
+
 test("B2 final-mock Gantt: sparse real-world data shows stub bar, no guess yet, 0 dep lines, quiet empty sections", { skip, timeout: 90_000 }, async t => {
   const sparse = makeSparseFixture();
   const shot = SHOTS ? path.join(SHOTS, "gantt-sparse.png") : "";

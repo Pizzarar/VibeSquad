@@ -128,6 +128,10 @@ export type TimelineHistoryUnit = {
   lastEventAt: number | null;
   landedAt: number | null;
   landedSha: string | null;
+  /** Newest commit of the unit that master lacks. Absent when there is none. */
+  builtAt?: number | null;
+  /** A review or check copy: no builder ran in it and it has no commits of its own. */
+  nothingToLand?: boolean;
   /** Optional recorded attempt/revision links when emitted by a history producer. */
   workId?: string | null;
   runId?: string | null;
@@ -249,6 +253,7 @@ function parseTimelineHistory(raw: unknown): TimelineHistory | null | undefined 
     const attemptId = strOrNull(u.attemptId);
     const agentId = strOrNull(u.agentId);
     const promiseId = strOrNull(u.promiseId);
+    const builtAt = finiteOrNull(u.builtAt);
     const revision = finiteOrNull(u.revision) ?? strOrNull(typeof u.revision === "string" ? u.revision.trim() : u.revision);
     units.push({
       unit: u.unit,
@@ -258,6 +263,8 @@ function parseTimelineHistory(raw: unknown): TimelineHistory | null | undefined 
       lastEventAt: finiteOrNull(u.lastEventAt),
       landedAt: finiteOrNull(u.landedAt),
       landedSha: strOrNull(u.landedSha),
+      ...(builtAt !== null ? { builtAt } : {}),
+      ...(u.nothingToLand === true ? { nothingToLand: true } : {}),
       ...(workId ? { workId } : {}),
       ...(runId ? { runId } : {}),
       ...(attemptId ? { attemptId } : {}),

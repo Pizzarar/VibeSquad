@@ -29,10 +29,24 @@ function soonestFirst<T extends OrderableRow>(planned: T[]): T[] {
     Number(a.awaitingOwnerOk) - Number(b.awaitingOwnerOk) || (end(a) === end(b) ? 0 : end(a) - end(b)));
   const waiting = new Set(left.map(r => r.key));
   const out: T[] = [];
+  const byKey = new Map(left.map(r => [r.key, r]));
+  /** Every row still waiting that this one needs first, itself included when it is in a loop. */
+  const needs = (r: T): Set<string> => {
+    const seen = new Set<string>();
+    const todo = [r];
+    for (let x = todo.pop(); x; x = todo.pop()) {
+      for (const k of x.dependsOn) if (k !== x.key && waiting.has(k) && !seen.has(k)) { seen.add(k); todo.push(byKey.get(k)!); }
+    }
+    return seen;
+  };
   while (left.length) {
-    // Rows in a dependency loop have no free row: take the soonest one and carry on.
-    const free = left.findIndex(r => !r.dependsOn.some(k => k !== r.key && waiting.has(k)));
-    const [next] = left.splice(Math.max(0, free), 1);
+    let at = left.findIndex(r => !r.dependsOn.some(k => k !== r.key && waiting.has(k)));
+    if (at < 0) {
+      // Only dependency loops hold what is left. Start with the soonest row whose loop waits on nothing outside it, not one behind the loop.
+      const need = new Map(left.map(r => [r.key, needs(r)]));
+      at = left.findIndex(r => [...need.get(r.key)!].every(k => need.get(k)!.has(r.key)));
+    }
+    const [next] = left.splice(Math.max(0, at), 1);
     waiting.delete(next.key);
     out.push(next);
   }
