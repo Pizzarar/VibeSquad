@@ -599,44 +599,6 @@ html[data-skin="final-mock"] .sg-mock-cast-note {
   max-width: 24ch;
 }
 
-html[data-skin="final-mock"] .sg-mock-default-btn {
-  position: absolute;
-  top: 104px;
-  padding: 2px 8px;
-  border: 1px solid var(--line, #54428a);
-  border-radius: 0;
-  background: var(--panel, #21163d);
-  color: var(--muted, #b5a5d8);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-/* Shown when you point at or tab to a mascot (always on touch), so the cast reads as a clean line-up. */
-@media (hover: hover) {
-  html[data-skin="final-mock"] .sg-mock-cast-item:not(:hover, :focus-within) .sg-mock-default-btn:not(.is-default) {
-    clip-path: inset(50%);
-  }
-}
-
-html[data-skin="final-mock"] .sg-mock-default-btn:hover,
-html[data-skin="final-mock"] .sg-mock-default-btn:focus-visible {
-  background: var(--panel-hi, #33255c);
-  color: var(--text, #f7f0ff);
-}
-
-html[data-skin="final-mock"] .sg-mock-default-btn.is-default {
-  border-color: var(--cyan, #4fd6cf);
-  background: var(--panel-hi, #33255c);
-  color: var(--cyan, #4fd6cf);
-}
-
-html[data-skin="final-mock"][data-theme="light"] .sg-mock-default-btn.is-default {
-  border-color: var(--cyan-t, #1f5f61);
-  color: var(--cyan-t, #1f5f61);
-}
-
 /* Lower band: Colours, Rules, and 16px Tiny-read preview */
 html[data-skin="final-mock"] .sg-mock-lower {
   flex: 1 1 auto;
@@ -833,7 +795,7 @@ html[data-skin="final-mock"] .sg-mock-new-actions {
   gap: 12px;
 }
 
-html[data-skin="final-mock"] .sg-mock-root :is(.sg-mock-step, .sg-mock-note, .sg-mock-new-actions, .sg-mock-look, .sg-mock-empty) button.mock-t {
+html[data-skin="final-mock"] .sg-mock-root :is(.sg-mock-step, .sg-mock-shelves, .sg-mock-note, .sg-mock-new-actions, .sg-mock-look, .sg-mock-empty) button.mock-t {
   min-height: 24px;
   padding: 2px 8px;
   border: 0;
@@ -845,10 +807,10 @@ html[data-skin="final-mock"] .sg-mock-root :is(.sg-mock-step, .sg-mock-note, .sg
   font-weight: 600;
   cursor: pointer;
 }
-html[data-skin="final-mock"][data-theme="light"] .sg-mock-root :is(.sg-mock-step, .sg-mock-note, .sg-mock-new-actions, .sg-mock-look, .sg-mock-empty) button.mock-t {
+html[data-skin="final-mock"][data-theme="light"] .sg-mock-root :is(.sg-mock-step, .sg-mock-shelves, .sg-mock-note, .sg-mock-new-actions, .sg-mock-look, .sg-mock-empty) button.mock-t {
   color: var(--text, #2b1840);
 }
-html[data-skin="final-mock"] .sg-mock-root :is(.sg-mock-step, .sg-mock-note, .sg-mock-new-actions, .sg-mock-look, .sg-mock-empty) button.mock-t:hover:not(:disabled) {
+html[data-skin="final-mock"] .sg-mock-root :is(.sg-mock-step, .sg-mock-shelves, .sg-mock-note, .sg-mock-new-actions, .sg-mock-look, .sg-mock-empty) button.mock-t:hover:not(:disabled) {
   background: var(--panel-hi, #33255c);
 }
 html[data-skin="final-mock"] .sg-mock-step {
@@ -884,6 +846,20 @@ html[data-skin="final-mock"] .sg-mock-open {
 html[data-skin="final-mock"] .sg-mock-open:is(:hover, :focus-visible) {
   border-color: var(--cyan, #4fd6cf);
 }
+
+/* Another project's own pictures, in the place of the mascot cast */
+html[data-skin="final-mock"] .sg-mock-soon { margin-top: 16px; text-align: center; }
+html[data-skin="final-mock"] .sg-mock-own { padding: 18px 28px; display: flex; flex-direction: column; gap: 14px; }
+html[data-skin="final-mock"] .sg-mock-shelves { display: flex; flex-wrap: wrap; gap: 4px; }
+html[data-skin="final-mock"] .sg-mock-shelves button span { margin-left: 5px; color: var(--muted, #b5a5d8); font-weight: 400; }
+html[data-skin="final-mock"] .sg-mock-root .sg-mock-shelves button.mock-t[aria-pressed="true"] { background: var(--panel-hi, #33255c); }
+html[data-skin="final-mock"] .sg-mock-own[data-preview-theme="dark"] .dr-board-thumb { background: #140c26; }
+html[data-skin="final-mock"] .sg-mock-own[data-preview-theme="light"] .dr-board-thumb { background: #e0d1dc; }
+html[data-skin="final-mock"] .sg-mock-swatches[data-many] .sg-mock-swatch-chip { height: 28px; }
+html[data-skin="final-mock"] .sg-mock-tiny-pair > [data-size] { display: block; }
+html[data-skin="final-mock"] .sg-mock-tiny-pair > [data-size="32"] { width: 32px; height: 32px; }
+html[data-skin="final-mock"] .sg-mock-tiny-pair > [data-size="16"] { width: 16px; height: 16px; }
+html[data-skin="final-mock"] .sg-mock-tiny-pair .dr-board-thumb { width: 100%; height: 100%; aspect-ratio: auto; font-size: 0; }
 
 /* Everything the owner kept, across the full width */
 html[data-skin="final-mock"] .sg-mock-kept {
@@ -939,9 +915,6 @@ html[data-skin="final-mock"] .sg-mock-look .dr-board-thumb {
   height: min(74vh, 760px);
   aspect-ratio: auto;
   background: var(--bg, #140c26);
-}
-html[data-skin="final-mock"] .sg-mock-default-btn:disabled {
-  cursor: default;
 }
 
 /* Plain mode fallback */
