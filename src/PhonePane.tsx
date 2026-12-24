@@ -42,6 +42,8 @@ import {
   type DeviceInfo,
   type PanePhase,
 } from "./phonePaneLogic";
+import { getActivePhoneScroller, PhoneDeployCard } from "./PhoneDeployCard";
+import type { DeployTopSummary } from "./phoneDeployLogic";
 import "./phone-pane.css";
 
 const HTTP_TIMEOUT_MS = 10_000;
@@ -142,7 +144,7 @@ function guidanceForPhase(phase: PanePhase): { title: string; lead?: string; ste
   }
 }
 
-export function PhonePane(_props: { project?: string; screenId?: string; artifactId?: string }) {
+export function PhonePane(props: { project?: string; screenId?: string; artifactId?: string }) {
   const codecsSupport = useMemo(
     () =>
       checkWebCodecsSupport({
@@ -172,10 +174,15 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
   const [resetting, setResetting] = useState<boolean>(false);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [reconnectAttempt, setReconnectAttempt] = useState<number>(0);
+  const [scrollCueMode, setScrollCueMode] = useState<"none" | "panel" | "body">("none");
+  const [deploySummary, setDeploySummary] = useState<DeployTopSummary | null>(null);
+  const [deployScrollTick, setDeployScrollTick] = useState<number>(0);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const screenRef = useRef<HTMLDivElement | null>(null);
   const leaveFocusRef = useRef<HTMLButtonElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef<HTMLElement | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
@@ -867,6 +874,47 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
   const onlineDevices = devices.filter((d) => d.state === "device");
   const activeDevice = devices.find((d) => d.id === selectedId) ?? null;
 
+  // Track whether the active scroller (.pp-panel on wide, .pp-body on <= 680px) has more content below.
+  useEffect(() => {
+    if (!isStreaming) {
+      setScrollCueMode("none");
+      setDeploySummary(null);
+      return;
+    }
+    const panelEl = panelRef.current;
+    const bodyEl = bodyRef.current;
+    if (!panelEl && !bodyEl) return;
+    const update = () => {
+      const scroller = getActivePhoneScroller(panelEl ?? bodyEl);
+      if (!scroller) {
+        setScrollCueMode("none");
+        return;
+      }
+      const hasMore = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 8;
+      if (!hasMore) {
+        setScrollCueMode("none");
+      } else {
+        setScrollCueMode(scroller === bodyEl ? "body" : "panel");
+      }
+    };
+    update();
+    panelEl?.addEventListener("scroll", update, { passive: true });
+    bodyEl?.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
+    if (panelEl) ro?.observe(panelEl);
+    if (bodyEl) ro?.observe(bodyEl);
+    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(update) : null;
+    if (panelEl) mo?.observe(panelEl, { childList: true, subtree: true, attributes: true });
+    return () => {
+      panelEl?.removeEventListener("scroll", update);
+      bodyEl?.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+      ro?.disconnect();
+      mo?.disconnect();
+    };
+  }, [isStreaming, canControl, selectedId]);
+
   const controllerLabel = !isStreaming
     ? "Not connected"
     : controllerState.you || role === "controller"
@@ -915,6 +963,18 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
         )}
 
         <div className="pp-bar-actions">
+          {isStreaming && deploySummary && (
+            <button
+              type="button"
+              className={`pp-deploy-top-btn is-${deploySummary.tone}`}
+              data-testid="phone-deploy-top-status"
+              title={`${deploySummary.text} ${deploySummary.actionLabel}`}
+              onClick={() => setDeployScrollTick((t) => t + 1)}
+            >
+              <span className="pp-deploy-top-text">{deploySummary.text}</span>
+              <span className="pp-deploy-top-action">{deploySummary.actionLabel}</span>
+            </button>
+          )}
           {isStreaming || phase === "connecting" || phase === "reconnecting" ? (
             <button
               type="button"
@@ -951,7 +1011,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
         </div>
       )}
 
-      <div className="pp-body">
+      <div ref={bodyRef} className="pp-body">
         <div className="pp-stage" data-testid="phone-stage">
           <div className="pp-frame-wrap">
             <div
@@ -1045,127 +1105,170 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
           </div>
         </div>
 
-        {isStreaming ? (
-          <aside className="pp-panel" aria-label="Phone controls">
-            <section className="pp-card">
-              <header className="pp-card-head">
-                <span>Control</span>
-                <span className="pp-meta" data-testid="phone-controller-label">{controllerLabel}</span>
-              </header>
-              <div className="pp-card-body">
-                <div className="pp-row">
-                  {role === "controller" ? (
-                    <button
-                      type="button"
-                      className="pp-btn"
-                      data-testid="phone-release-btn"
-                      onClick={() => {
-                        releaseAllPointers();
-                        sendJson({ t: "release" });
-                      }}
-                    >
-                      Release control
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="pp-btn pp-btn-primary"
-                      data-testid="phone-claim-btn"
-                      disabled={!isStreaming || (controllerState.held && !controllerState.you)}
-                      onClick={() => sendJson({ t: "claim" })}
-                    >
-                      Claim control
-                    </button>
-                  )}
-                  {canControl && (
-                    <button
-                      type="button"
-                      className="pp-btn"
-                      data-testid="phone-rotate-btn"
-                      onClick={sendRotate}
-                    >
-                      Rotate
-                    </button>
-                  )}
-                </div>
-                {canControl && (
-                  <div className="pp-hw-grid" role="group" aria-label="Device buttons">
-                    <button type="button" className="pp-btn" data-testid="phone-key-back" onClick={() => sendKey("back")}>
-                      Back
-                    </button>
-                    <button type="button" className="pp-btn" data-testid="phone-key-home" onClick={() => sendKey("home")}>
-                      Home
-                    </button>
-                    <button type="button" className="pp-btn" data-testid="phone-key-recents" onClick={() => sendKey("recents")}>
-                      Recents
-                    </button>
-                    <button type="button" className="pp-btn" data-testid="phone-key-power" onClick={() => sendKey("power")}>
-                      Power
-                    </button>
-                  </div>
-                )}
-              </div>
-            </section>
+        {isValidDeviceId(selectedId) ? (
+          <div className="pp-panel-wrap">
+            <aside
+              ref={panelRef}
+              className={isStreaming ? "pp-panel" : "pp-guide pp-guide-with-deploy"}
+              data-testid={isStreaming ? "phone-panel" : "phone-guide-panel"}
+              aria-label={isStreaming ? "Phone controls" : "Phone setup guidance"}
+            >
+              <PhoneDeployCard
+                deviceId={selectedId}
+                project={props.project}
+                onStatusSummaryChange={setDeploySummary}
+                scrollRequestTick={deployScrollTick}
+              />
 
-            {canControl && (
-              <section className="pp-card">
+              {isStreaming ? (
+                <>
+                  <section className="pp-card">
                 <header className="pp-card-head">
-                  <span>Type text</span>
+                  <span>Control</span>
+                  <span className="pp-meta" data-testid="phone-controller-label">{controllerLabel}</span>
                 </header>
                 <div className="pp-card-body">
-                  <form className="pp-text-form" onSubmit={onSubmitText}>
-                    <label className="pp-sr-only" htmlFor="pp-text-input">Type text to phone</label>
-                    <input
-                      id="pp-text-input"
-                      type="text"
-                      className="pp-input"
-                      data-testid="phone-text-input"
-                      placeholder="Type and press Send…"
-                      value={textDraft}
-                      onChange={(e) => setTextDraft(e.target.value)}
-                    />
-                    <button
-                      type="submit"
-                      className="pp-btn pp-btn-primary"
-                      data-testid="phone-text-send-btn"
-                      disabled={textDraft.length === 0}
-                    >
-                      Send
-                    </button>
-                  </form>
-                  <p className="pp-hint">
-                    Click the screen to type directly. Press Esc or Tab to leave screen focus.
-                  </p>
+                  <div className="pp-row">
+                    {role === "controller" ? (
+                      <button
+                        type="button"
+                        className="pp-btn"
+                        data-testid="phone-release-btn"
+                        onClick={() => {
+                          releaseAllPointers();
+                          sendJson({ t: "release" });
+                        }}
+                      >
+                        Release control
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="pp-btn pp-btn-primary"
+                        data-testid="phone-claim-btn"
+                        disabled={!isStreaming || (controllerState.held && !controllerState.you)}
+                        onClick={() => sendJson({ t: "claim" })}
+                      >
+                        Claim control
+                      </button>
+                    )}
+                    {canControl && (
+                      <button
+                        type="button"
+                        className="pp-btn"
+                        data-testid="phone-rotate-btn"
+                        onClick={sendRotate}
+                      >
+                        Rotate
+                      </button>
+                    )}
+                  </div>
+                  {canControl && (
+                    <div className="pp-hw-grid" role="group" aria-label="Device buttons">
+                      <button type="button" className="pp-btn" data-testid="phone-key-back" onClick={() => sendKey("back")}>
+                        Back
+                      </button>
+                      <button type="button" className="pp-btn" data-testid="phone-key-home" onClick={() => sendKey("home")}>
+                        Home
+                      </button>
+                      <button type="button" className="pp-btn" data-testid="phone-key-recents" onClick={() => sendKey("recents")}>
+                        Recents
+                      </button>
+                      <button type="button" className="pp-btn" data-testid="phone-key-power" onClick={() => sendKey("power")}>
+                        Power
+                      </button>
+                    </div>
+                  )}
                 </div>
               </section>
-            )}
 
-            <section className="pp-card">
-              <header className="pp-card-head">
-                <span>Stream</span>
-              </header>
-              <div className="pp-card-body">
-                <div className="pp-facts">
-                  <div className="pp-tile pp-tile-wide">
-                    <i>Device</i>
-                    <b data-testid="phone-device-name">
-                      {streamName || (activeDevice ? formatDeviceLabel(activeDevice) : "None")}
-                    </b>
+              {canControl && (
+                <section className="pp-card">
+                  <header className="pp-card-head">
+                    <span>Type text</span>
+                  </header>
+                  <div className="pp-card-body">
+                    <form className="pp-text-form" onSubmit={onSubmitText}>
+                      <label className="pp-sr-only" htmlFor="pp-text-input">Type text to phone</label>
+                      <input
+                        id="pp-text-input"
+                        type="text"
+                        className="pp-input"
+                        data-testid="phone-text-input"
+                        placeholder="Type and press Send…"
+                        value={textDraft}
+                        onChange={(e) => setTextDraft(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="pp-btn pp-btn-primary"
+                        data-testid="phone-text-send-btn"
+                        disabled={textDraft.length === 0}
+                      >
+                        Send
+                      </button>
+                    </form>
+                    <p className="pp-hint">
+                      Click the screen to type directly. Press Esc or Tab to leave screen focus.
+                    </p>
                   </div>
-                  <div className="pp-tile">
-                    <i>Resolution</i>
-                    <b data-testid="phone-resolution">
-                      {videoSize ? `${videoSize.width}×${videoSize.height}` : "—"}
-                    </b>
-                  </div>
-                  <div className="pp-tile">
-                    <i>State</i>
-                    <b>{reconnectAttempt > 0 ? `Retry #${reconnectAttempt}` : pill.text}</b>
+                </section>
+              )}
+
+              <section className="pp-card">
+                <header className="pp-card-head">
+                  <span>Stream</span>
+                </header>
+                <div className="pp-card-body">
+                  <div className="pp-facts">
+                    <div className="pp-tile pp-tile-wide">
+                      <i>Device</i>
+                      <b data-testid="phone-device-name">
+                        {streamName || (activeDevice ? formatDeviceLabel(activeDevice) : "None")}
+                      </b>
+                    </div>
+                    <div className="pp-tile">
+                      <i>Resolution</i>
+                      <b data-testid="phone-resolution">
+                        {videoSize ? `${videoSize.width}×${videoSize.height}` : "—"}
+                      </b>
+                    </div>
+                    <div className="pp-tile">
+                      <i>State</i>
+                      <b>{reconnectAttempt > 0 ? `Retry #${reconnectAttempt}` : pill.text}</b>
+                    </div>
                   </div>
                 </div>
+              </section>
+                </>
+              ) : (
+                (() => {
+                  const guide = guidanceForPhase(phase);
+                  if (!guide) return null;
+                  return (
+                    <section className="pp-guide-card" data-testid="phone-guidance" aria-label="Phone setup guidance">
+                      <header className="pp-guide-head">{guide.title}</header>
+                      <div className="pp-guide-body">
+                        {guide.lead && <p className="pp-guide-text">{guide.lead}</p>}
+                        {guide.steps && (
+                          <ul className="pp-guide-list">
+                            {guide.steps.map((step) => (
+                              <li key={step}>{step}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </section>
+                  );
+                })()
+              )}
+            </aside>
+            {scrollCueMode === "panel" && (
+              <div className="pp-panel-scroll-cue" data-testid="phone-panel-scroll-cue" aria-hidden="true">
+                <span className="pp-panel-scroll-pill">More below ↓</span>
               </div>
-            </section>
-          </aside>
+            )}
+          </div>
         ) : (
           (() => {
             const guide = guidanceForPhase(phase);
@@ -1190,6 +1293,11 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
           })()
         )}
       </div>
+      {scrollCueMode === "body" && (
+        <div className="pp-panel-scroll-cue is-body" data-testid="phone-panel-scroll-cue" aria-hidden="true">
+          <span className="pp-panel-scroll-pill">More below ↓</span>
+        </div>
+      )}
     </div>
   );
 }

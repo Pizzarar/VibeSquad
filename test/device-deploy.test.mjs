@@ -173,6 +173,7 @@ test("deploy routes enforce deviceGate: no auth, bad origin, agent headers, bad 
     ["POST", `/__vibesquad/device/${ID}/deploy`, { ref: "main" }],
     ["GET", `/__vibesquad/device/${ID}/deploy`, null],
     ["POST", `/__vibesquad/device/${ID}/deploy/cancel`, null],
+    ["GET", `/__vibesquad/device/deploy/refs`, null],
   ]) {
     // No auth -> 401
     assert.equal((await api(port, method, path, { body })).status, 401, `no auth ${method} ${path}`);
@@ -184,6 +185,19 @@ test("deploy routes enforce deviceGate: no auth, bad origin, agent headers, bad 
     assert.equal((await api(port, method, path, { headers: { ...LOCAL, "x-vs-agent-token": "t" }, body })).status, 403, `agent header ${method} ${path}`);
     // Foreign Host -> 403
     assert.equal((await rawReq(port, method, path, { headers: { host: "evil.example:4180", ...LOCAL }, body })).status, 403, `bad host ${method} ${path}`);
+  }
+
+  // L3: bug-tester and owner-playtest paired devices refused (403) on start, read, cancel, and refs
+  const tester = await auth.redeemPairCode({ rawCode: auth.createPairCode(undefined, null, { role: "bug-tester", allowedTeams: ["squad-a"] }) });
+  const playtest = await auth.redeemPairCode({ rawCode: auth.createPairCode(undefined, null, { role: "owner-playtest" }) });
+  assert.equal(tester.state, "paired");
+  assert.equal(playtest.state, "paired");
+  for (const dev of [tester, playtest]) {
+    const h = { "x-vs-device-token": dev.token };
+    assert.equal((await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: h, body: { ref: "main" } })).status, 403, `${dev.role} POST deploy`);
+    assert.equal((await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: h })).status, 403, `${dev.role} GET deploy`);
+    assert.equal((await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: h })).status, 403, `${dev.role} POST cancel`);
+    assert.equal((await api(port, "GET", `/__vibesquad/device/deploy/refs`, { headers: h })).status, 403, `${dev.role} GET refs`);
   }
 
   // Relay denylist + deviceGate relay refusal
@@ -1654,4 +1668,164 @@ test("P5a2 L3: cache miss after queue wait re-checks toolchain and fails with MI
     try { blocker.kill("SIGKILL"); } catch {}
     try { rmSync(buildLockPath, { force: true }); } catch {}
   }
+});
+
+// ---- P5b repair regression tests (H1, M2) ----
+
+test("P5b H1: two-server lock contention reports peer job truthfully on GET/GET by id, refuses cancel without killing peer, and never returns older done job", async () => {
+  const repo = makeGitRepo("repo-p5b-h1");
+  repo.g("branch", "peer-branch");
+  repo.g("branch", "old-done-branch");
+  const { home, scratchRoot } = makeSandbox("sb-p5b-h1");
+  const deployModUrl = pathToFileURL(join(import.meta.dirname, "..", "server", "device-deploy.mjs")).href;
+
+  // Create an older finished job on this server first.
+  const { routes, port } = await startServer({
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ outDir, target, sha }) => {
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  const oldStart = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "old-done-branch" } });
+  assert.equal(oldStart.status, 202);
+  const oldDone = await routes.deploy.waitForDeploy(ID);
+  assert.equal(oldDone.phase, "done");
+  assert.equal(oldDone.ref, "old-done-branch");
+
+  // Spawn a real peer VS server process holding the device lock in installing phase.
+  const peerDir = join(work, "peer-p5b-h1");
+  mkdirSync(peerDir, { recursive: true });
+  const readyFile = join(peerDir, "ready.json");
+  const releaseFile = join(peerDir, "release");
+  const scriptPath = join(peerDir, "peer.mjs");
+  writeFileSync(scriptPath, `
+    import { existsSync, writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    import { createDeviceDeployManager } from ${JSON.stringify(deployModUrl)};
+    const mgr = createDeviceDeployManager({
+      repoRoot: ${JSON.stringify(repo.dir)},
+      home: ${JSON.stringify(home)},
+      scratchRoot: ${JSON.stringify(scratchRoot)},
+      builder: async ({ outDir, target, sha }) => {
+        const p = join(outDir, \`VibeSquad-preview-\${target}.apk\`);
+        writeFileSync(p, \`APK:\${sha}\`);
+        return p;
+      },
+    });
+    let entered;
+    const enteredP = new Promise((r) => { entered = r; });
+    const host = {
+      kind: "fake",
+      targetKey: "fake-peer-h1",
+      async listDevices() { return [{ id: ${JSON.stringify(ID)}, serial: ${JSON.stringify(ID)}, state: "device", kind: "emulator" }]; },
+      async install() {
+        entered();
+        while (!existsSync(${JSON.stringify(releaseFile)})) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        return { ok: true, stageCleanup: "ok" };
+      },
+      async shell() { return { code: 0, stdout: "", stderr: "" }; },
+    };
+    const job = await mgr.startDeploy({ host, deviceId: ${JSON.stringify(ID)}, ref: "peer-branch" });
+    await enteredP;
+    writeFileSync(${JSON.stringify(readyFile)}, JSON.stringify({ pid: process.pid, jobId: job.jobId }));
+    await mgr.waitForDeploy(${JSON.stringify(ID)});
+  `);
+  const peer = spawn(process.execPath, [scriptPath], { stdio: "ignore" });
+  const lockPath = join(deployStateDir("repo-p5b-h1", home), `device-${ID}.lock`);
+  try {
+    const ready = await waitUntil(() => existsSync(readyFile) ? JSON.parse(readFileSync(readyFile, "utf8")) : null);
+
+    // 1. POST /deploy -> 409 DEPLOY_BUSY with otherServer: true and peer job
+    const startBusy = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(startBusy.status, 409);
+    assert.equal(startBusy.body.code, "DEPLOY_BUSY");
+    assert.equal(startBusy.body.otherServer, true);
+    assert.equal(startBusy.body.job?.jobId, ready.jobId);
+    assert.equal(startBusy.body.job?.ref, "peer-branch");
+    assert.equal(startBusy.body.job?.otherServer, true);
+
+    // 2. GET /deploy -> MUST return peer's live job (NOT old-done-branch)
+    const getStatus = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(getStatus.status, 200);
+    assert.equal(getStatus.body.busy, true);
+    assert.equal(getStatus.body.otherServer, true);
+    assert.equal(getStatus.body.job?.jobId, ready.jobId);
+    assert.equal(getStatus.body.job?.ref, "peer-branch");
+    assert.equal(getStatus.body.job?.phase, "installing");
+
+    // 3. GET /deploy/<peerJobId> -> MUST return peer's live state (NOT 404)
+    const getById = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${ready.jobId}`, { headers: LOCAL });
+    assert.equal(getById.status, 200);
+    assert.equal(getById.body.job?.jobId, ready.jobId);
+    assert.equal(getById.body.job?.ref, "peer-branch");
+    assert.equal(getById.body.job?.otherServer, true);
+    assert.equal(getById.body.job?.busy, true);
+
+    // 4. POST /deploy/cancel -> MUST refuse with 409 DEPLOY_BUSY otherServer: true (NOT NO_ACTIVE_DEPLOY) and leave peer alive
+    const cancelResp = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL });
+    assert.equal(cancelResp.status, 409);
+    assert.equal(cancelResp.body.code, "DEPLOY_BUSY");
+    assert.equal(cancelResp.body.otherServer, true);
+    assert.equal(pidAlive(peer.pid), true, "cancel on another server must never kill the peer process");
+
+    // 5. Release peer -> wait for exit -> GET /deploy/<peerJobId> returns peer's real terminal done state
+    writeFileSync(releaseFile, "go");
+    await waitUntil(() => !pidAlive(peer.pid));
+    const afterById = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${ready.jobId}`, { headers: LOCAL });
+    assert.equal(afterById.status, 200);
+    assert.equal(afterById.body.job?.phase, "done");
+    assert.equal(afterById.body.job?.ref, "peer-branch");
+
+    // 6. Peer lock with NO readable job record yet -> GET /deploy reports busy:true, otherServer:true, job:null (never older done job)
+    const sleeper = spawnSleeper();
+    try {
+      writeFileSync(lockPath, JSON.stringify({
+        pid: sleeper.pid,
+        startedAt: Date.now(),
+        token: "no-rec-tok",
+        processStart: processStart(sleeper.pid),
+        jobId: "dep_missing_rec_01",
+        deviceId: ID,
+      }));
+      const noRecStatus = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+      assert.equal(noRecStatus.status, 200);
+      assert.equal(noRecStatus.body.busy, true);
+      assert.equal(noRecStatus.body.otherServer, true);
+      assert.equal(noRecStatus.body.job, null, "must never return older finished job while peer holds lock");
+    } finally {
+      try { sleeper.kill("SIGKILL"); } catch {}
+      try { rmSync(lockPath, { force: true }); } catch {}
+    }
+  } finally {
+    try { peer.kill("SIGKILL"); } catch {}
+  }
+});
+
+test("P5b M2: GET /__vibesquad/device/deploy/refs lists refs from the exact repo deploy builds", async () => {
+  const repo = makeGitRepo("repo-p5b-m2");
+  repo.g("checkout", "-b", "phone-preview-branch");
+  writeFileSync(join(repo.dir, "feat.txt"), "hello\n");
+  repo.g("add", ".");
+  repo.g("commit", "-m", "Add phone preview feature");
+  repo.g("checkout", "main");
+
+  const { home, scratchRoot } = makeSandbox("sb-p5b-m2");
+  const { port } = await startServer({ deployOpts: { repoRoot: repo.dir, home, scratchRoot } });
+
+  const r = await api(port, "GET", `/__vibesquad/device/deploy/refs`, { headers: LOCAL });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.ok, true);
+  assert.equal(r.body.app, "VibeSquad");
+  assert.equal(r.body.repo, "repo-p5b-m2");
+  const refs = r.body.options.map((o) => o.ref);
+  assert.ok(refs.includes("main"), `expected main in ${JSON.stringify(refs)}`);
+  assert.ok(refs.includes("phone-preview-branch"), `expected phone-preview-branch in ${JSON.stringify(refs)}`);
 });

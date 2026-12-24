@@ -25,6 +25,7 @@ import { basename, delimiter, dirname, join, relative, resolve, sep } from "node
 import { pidAlive as defaultPidAlive, readLock, tryCreateLock } from "../runner/lock.mjs";
 import { ANDROID_TARGETS, resolveAndroidEnv } from "./build-android.mjs";
 import { isLockStale, processStart as defaultProcessStart, reapStaleLock, withFileLock } from "./file-lock.mjs";
+import { gitExecOffLoop } from "./git-spawn.mjs";
 import { assertManagedScratchPath, createLocalScratch, removeLocalScratch, resolveManagedScratchRoot } from "./managed-scratch.mjs";
 import { previewSlug, readJson, safeNameOf } from "./preview-read.mjs";
 import { PreviewError, checkRef, scrubbedEnv } from "./preview-safe.mjs";
@@ -49,13 +50,14 @@ const SHA256_RE = /^[0-9a-f]{64}$/i;
 const FAKE_FAIL_RE = /(?:^|\/)(?:fake[-_/])?fail(?:[-_/](preparing|building|installing|launching))?$/i;
 
 export class DeployError extends Error {
-  constructor(code, message, { status = 500, missing = null, job = null } = {}) {
+  constructor(code, message, { status = 500, missing = null, job = null, otherServer = false } = {}) {
     super(message);
     this.name = "DeployError";
     this.code = code;
     this.status = status;
     if (missing) this.missing = missing;
     if (job) this.job = job;
+    if (otherServer) this.otherServer = true;
   }
 }
 
@@ -384,9 +386,9 @@ function writeTextAtomic(file, text) {
   }
 }
 
-function publicView(rec) {
+function publicView(rec, { otherServer = false, busy = false } = {}) {
   if (!rec) return null;
-  return {
+  const view = {
     jobId: rec.jobId,
     deviceId: rec.deviceId,
     project: rec.project,
@@ -402,6 +404,9 @@ function publicView(rec) {
     code: rec.code ?? null,
     error: rec.error ?? null,
   };
+  if (otherServer) view.otherServer = true;
+  if (busy) view.busy = true;
+  return view;
 }
 
 /**
@@ -548,14 +553,39 @@ export function createDeviceDeployManager({
     return join(deployStateDir(projectName, home), `device-${safeId}.lock`);
   }
 
-  function readBusyJobFromLock(info) {
+  function readBusyJobFromLock(info, expectedDeviceId = null) {
     if (!info || typeof info.jobId !== "string" || !info.jobId) return null;
     try {
       const rec = readJson(deployStateFile(projectName, info.jobId, home));
-      return rec && rec.deviceId ? rec : null;
+      if (!rec || !rec.deviceId) return null;
+      if (expectedDeviceId && rec.deviceId !== expectedDeviceId) return null;
+      return rec;
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Returns live lock info when another VS server process currently holds deviceId's occupancy lock, else null.
+   * Re-reads the peer's persisted job record from disk (validated against deviceId) so GET/cancel stay truthful.
+   */
+  function getPeerLockState(deviceId) {
+    let lockFile;
+    try {
+      lockFile = deviceSlotLockFile(deviceId);
+    } catch {
+      return null;
+    }
+    if (!existsSync(lockFile)) return null;
+    const info = readLock(lockFile);
+    let mtime = null;
+    try { mtime = statSync(lockFile).mtimeMs; } catch { return null; }
+    if (isLockStale(info, mtime, deviceLockStaleOpts)) return null;
+    if (info?.pid === process.pid && (!info.processStart || info.processStart === ownProcessStart)) {
+      return null;
+    }
+    const rec = readBusyJobFromLock(info, deviceId);
+    return { info, rec };
   }
 
   /**
@@ -596,20 +626,26 @@ export function createDeviceDeployManager({
       if (isLockStale(info, mtime, deviceLockStaleOpts)) {
         if (reapStaleLock(lockFile, info, mtime, deviceLockStaleOpts)) continue;
       }
-      const running = readBusyJobFromLock(info);
+      const running = readBusyJobFromLock(info, deviceId);
+      const isPeer = !(info?.pid === process.pid && (!info.processStart || info.processStart === ownProcessStart));
       const msg = running?.code === "CANCELLED_INSTALL_IN_FLIGHT"
         ? "a previous install for this device is still in progress"
-        : "a deploy is already running for this device";
+        : isPeer
+          ? "another VibeSquad server is already deploying to this device"
+          : "a deploy is already running for this device";
       throw new DeployError("DEPLOY_BUSY", msg, {
         status: 409,
-        job: running ? publicView(running) : null,
+        otherServer: isPeer,
+        job: running ? publicView(running, isPeer ? { otherServer: true, busy: true } : { busy: true }) : null,
       });
     }
     const info = readLock(lockFile);
-    const running = readBusyJobFromLock(info);
-    throw new DeployError("DEPLOY_BUSY", "a deploy is already running for this device", {
+    const running = readBusyJobFromLock(info, deviceId);
+    const isPeer = !(info?.pid === process.pid && (!info.processStart || info.processStart === ownProcessStart));
+    throw new DeployError("DEPLOY_BUSY", isPeer ? "another VibeSquad server is already deploying to this device" : "a deploy is already running for this device", {
       status: 409,
-      job: running ? publicView(running) : null,
+      otherServer: isPeer,
+      job: running ? publicView(running, isPeer ? { otherServer: true, busy: true } : { busy: true }) : null,
     });
   }
 
@@ -1228,22 +1264,118 @@ export function createDeviceDeployManager({
     return publicView(rec);
   }
 
-  function getDeploy(deviceId) {
+  function getDeployStatus(deviceId) {
     const live = activeByDevice.get(deviceId);
-    if (live?.rec) return publicView(live.rec);
+    if (live) {
+      return {
+        job: live.rec ? publicView(live.rec, { busy: true }) : null,
+        busy: true,
+        otherServer: false,
+      };
+    }
+    const peer = getPeerLockState(deviceId);
+    if (peer) {
+      return {
+        job: peer.rec ? publicView(peer.rec, { otherServer: true, busy: true }) : null,
+        busy: true,
+        otherServer: true,
+      };
+    }
     const latest = latestByDevice.get(deviceId);
-    return latest ? publicView(latest) : null;
+    return {
+      job: latest ? publicView(latest) : null,
+      busy: false,
+      otherServer: false,
+    };
+  }
+
+  function getDeploy(deviceId) {
+    return getDeployStatus(deviceId).job;
   }
 
   function getDeployById(deviceId, jobId) {
-    const rec = byJobId.get(jobId);
-    if (!rec || rec.deviceId !== deviceId) return null;
-    return publicView(rec);
+    const live = activeByDevice.get(deviceId);
+    if (live?.rec?.jobId === jobId) {
+      return publicView(live.rec, live.installStillRunning ? { busy: true } : undefined);
+    }
+    const peer = getPeerLockState(deviceId);
+    if (peer?.info?.jobId === jobId) {
+      return peer.rec ? publicView(peer.rec, { otherServer: true, busy: true }) : null;
+    }
+    const cached = byJobId.get(jobId);
+    if (cached && cached.deviceId === deviceId && TERMINAL_PHASES.has(cached.phase)) {
+      return publicView(cached);
+    }
+    try {
+      const diskRec = readJson(deployStateFile(projectName, jobId, home));
+      if (diskRec && diskRec.jobId === jobId && diskRec.deviceId === deviceId) {
+        return publicView(diskRec);
+      }
+    } catch {
+      // Invalid jobId or missing record file.
+    }
+    if (cached && cached.deviceId === deviceId) {
+      return publicView(cached);
+    }
+    return null;
+  }
+
+  const MAINLINE_REFS = new Set(["master", "main", "origin/master", "origin/main"]);
+  const DEPLOY_APP_NAME = "VibeSquad";
+  const repoLabel = basename(resolve(repoRoot));
+
+  /** Lists recent branch refs from the exact repoRoot that startDeploy builds from. */
+  async function listRefs({ limit = 12 } = {}) {
+    const fmt = "--format=%(refname:short)%09%(objectname)%09%(committerdate:iso-strict)%09%(subject)";
+    const res = await gitExecOffLoop(
+      repoRoot,
+      ["for-each-ref", "--sort=-committerdate", fmt, "refs/heads", "refs/remotes/origin/master", "refs/remotes/origin/main"],
+      10_000,
+      { maxBuffer: 4 * 1024 * 1024 },
+    );
+    if (!res.ok) {
+      return { app: DEPLOY_APP_NAME, repo: repoLabel, options: [] };
+    }
+    const seen = new Set();
+    const mainline = [];
+    const others = [];
+    for (const line of res.out.split("\n")) {
+      if (!line) continue;
+      const [ref, _sha, updatedAt, ...subjectParts] = line.split("\t");
+      const trimmedRef = ref?.trim();
+      if (!trimmedRef || seen.has(trimmedRef)) continue;
+      seen.add(trimmedRef);
+      const rawSubject = subjectParts.join(" ").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 120);
+      const entry = {
+        ref: trimmedRef,
+        title: rawSubject || trimmedRef,
+        updatedAt: updatedAt?.trim() || "",
+        landed: MAINLINE_REFS.has(trimmedRef),
+      };
+      if (entry.landed) mainline.push(entry);
+      else others.push(entry);
+    }
+    // Keep the newest mainline first, followed by newest feature branches.
+    mainline.sort((a, b) => (b.updatedAt < a.updatedAt ? -1 : b.updatedAt > a.updatedAt ? 1 : 0));
+    const options = [...mainline.slice(0, 1), ...others].slice(0, Math.max(1, limit));
+    return { app: DEPLOY_APP_NAME, repo: repoLabel, options };
   }
 
   async function cancelDeploy(deviceId) {
     const live = activeByDevice.get(deviceId);
     if (!live || live.reserving || live.terminal) {
+      const peer = getPeerLockState(deviceId);
+      if (peer) {
+        throw new DeployError(
+          "DEPLOY_BUSY",
+          "Another VibeSquad server is running this build. Cancel it from that server.",
+          {
+            status: 409,
+            otherServer: true,
+            job: peer.rec ? publicView(peer.rec, { otherServer: true, busy: true }) : null,
+          },
+        );
+      }
       throw new DeployError("NO_ACTIVE_DEPLOY", "no deploy in progress for this device", {
         status: 409,
         job: getDeploy(deviceId),
@@ -1322,7 +1454,9 @@ export function createDeviceDeployManager({
   return {
     startDeploy,
     getDeploy,
+    getDeployStatus,
     getDeployById,
+    listRefs,
     cancelDeploy,
     reconcileOnStart,
     closeAll,
