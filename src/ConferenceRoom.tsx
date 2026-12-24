@@ -10,7 +10,7 @@ import { openDecideAt } from "./decideLink";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { plainSeatReason, roomTranscript, seatProblems, slatePoints, transcriptFileName } from "./conferenceRoomLogic";
+import { plainSeatReason, readableMarkdown, roomTranscript, seatProblems, slatePoints, transcriptFileName } from "./conferenceRoomLogic";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./ConferenceRoom.css";
@@ -151,7 +151,7 @@ export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomI
   const [newRoomOpen, setNewRoomOpen] = useState(false);
   const [error, setError] = useState("");
   const activeTitle = rooms?.find(item => item.id === selected)?.title ?? "";
-  useStationFrameTitle(inMockFrame ? (activeTitle ? `Conference: ${activeTitle}` : "Conference") : null);
+  useStationFrameTitle(inMockFrame ? (newRoomOpen ? "Conference: new" : activeTitle ? `Conference: ${activeTitle}` : "Conference") : null);
   useEffect(() => {
     const abort = new AbortController();
     setError("");
@@ -329,7 +329,7 @@ function ReplyCard({ reply, open, onToggle, mock, roundNumber }: { reply: Reply;
         <div id={id} className="conf-answer conf-mock-answer" hidden={!open}>
           {open && skippedImages(reply) && <p className="conf-img-note" data-testid="conf-images-not-sent-reason">
             <strong>Images not sent</strong> · {imageSkipText(skippedImages(reply)!.reason)}.</p>}
-          {open && (reply.status === "ok" ? <GuestMarkdown text={reply.text} /> : <p>{reply.error || replyLabels[reply.status]}</p>)}
+          {open && (reply.status === "ok" ? <GuestMarkdown text={readableMarkdown(reply.text)} /> : <p>{reply.error || replyLabels[reply.status]}</p>)}
         </div>
       </article>
     );
@@ -1437,7 +1437,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               <div id={slateId} className="conf-mock-slate-drawer" hidden={!slateOpen}>
                 {room.slateFlagged && <p className="conf-warning">The last round ended without a new Slate from {finalizerName}. Pitch again, or pick another finalizer first.</p>}
                 {slateDraft === null && <div className="conf-mock-slate-read">
-                  {room.slate.trim() ? <GuestMarkdown text={room.slate} /> : <p>The last seat writes the Slate at the end of a round. You can also write one yourself.</p>}
+                  {room.slate.trim() ? <GuestMarkdown text={readableMarkdown(room.slate)} /> : <p>The last seat writes the Slate at the end of a round. You can also write one yourself.</p>}
                   <button type="button" className="mock-b2" disabled={locked} onClick={() => setSlateDraft(room.slate)}>{room.slate.trim() ? "Edit the Slate" : "Write a Slate"}</button>
                 </div>}
                 <form className="conf-mock-slate-form" hidden={slateDraft === null} onSubmit={e => { e.preventDefault(); if (slateDraft !== null) void edit({ slate: slateDraft }); }}>

@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { plainSeatReason, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
+import { plainSeatReason, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
 import { resolveConferenceSeats } from "../src/conferenceLaunch.ts";
 
 test("slatePoints reads only the Slate's own agree/disagree sections and never guesses", () => {
@@ -36,6 +36,10 @@ test("topicTitle, transcript and file name", () => {
   assert.equal(text, "# T\n\n## Round 1\n\n### Owner\n\nGo\n\n### Alpha\n\nYes\n\n### Beta\n\n_No answer: quota_\n\n_Round stopped._\n\n## Slate\n\nFinal\n");
   assert.equal(transcriptFileName("Été: plan / v2"), "ete-plan-v2.md");
   assert.equal(transcriptFileName("???"), "conference.md");
+});
+
+test("readableMarkdown turns headings and bullets into plain marks, never inside code", () => {
+  assert.equal(readableMarkdown("## A **b**\n- one\n  * two\n```\n# x\n- y\n```\n**bold** line"), "**A b**\n• one\n  • two\n```\n# x\n- y\n```\n**bold** line");
 });
 
 test("a launch card finds a model by the last part of its id", () => {

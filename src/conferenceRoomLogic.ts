@@ -57,6 +57,18 @@ export function slatePoints(slate: string): SlatePoints | null {
   return found ? points : null;
 }
 
+/** Headings as bold lines and list marks as bullets, for the guest renderer, which knows bold and code but not those. */
+export function readableMarkdown(text: string): string {
+  let fenced = false;
+  return text.split(/\r?\n/).map(line => {
+    if (/^\s*(```|~~~)/.test(line)) { fenced = !fenced; return line; }
+    if (fenced) return line;
+    const heading = /^\s{0,3}#{1,6}\s+(.+?)\s*#*$/.exec(line)?.[1];
+    if (heading) return `**${heading.replace(/\*\*/g, "")}**`;
+    return line.replace(/^(\s*)[-*]\s+/, "$1• ");
+  }).join("\n");
+}
+
 /** A room name from the topic: its first line with words, without list or heading marks. */
 export function topicTitle(topic: string): string {
   const line = topic.split(/\r?\n/).map(l => l.replace(/^[\s#>*-]+/, "").replace(/\*\*/g, "").trim()).find(Boolean) ?? "";

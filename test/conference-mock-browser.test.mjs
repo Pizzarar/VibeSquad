@@ -416,7 +416,6 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
 });
 
 const mockInit = theme => `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}));`;
-const noOverflow = page => page.getByTestId("shell-v2-station-panel").evaluate(el => el.scrollWidth <= el.clientWidth + 1);
 
 test("Conference page: start on a topic, an unavailable seat never sticks the room, agree/disagree, pin to Inbox, archived rooms", { skip }, async t => {
   mkdirSync(shotsDir, { recursive: true });
@@ -547,9 +546,11 @@ test("Conference page: start on a topic, an unavailable seat never sticks the ro
     await page.getByTestId("shell-v2-station-ramp").getByText("Conference: Old talk").waitFor();
 
     await page.setViewportSize({ width: 320, height: 700 });
-    await page.waitForTimeout(300);
+    // Phones use their own shell; the page itself opens from its link.
+    await page.goto(`${baseUrl}/?team=vibesquad&view=conference&room=room-1`);
+    await page.getByTestId("conf-points").waitFor();
     await page.screenshot({ path: join(shotsDir, "finish-room-320.png") });
-    if (await page.getByTestId("shell-v2-station-panel").isVisible()) assert.equal(await noOverflow(page), true, "no sideways scroll at 320");
+    assert.equal(await page.getByTestId("conference-room").evaluate(el => el.scrollWidth <= innerWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1), true, "no sideways scroll at 320");
   });
 });
 
