@@ -655,3 +655,287 @@ test("H1: a done unit's own inRunningVersion verdict of true still gives live", 
     [plan("u-true-wins", "done", { feature: "Verdict", branch: "br", codeState: "found", inRunningVersion: true })],
   ), "Goal u-true-wins"), "live");
 });
+
+test("idea-3649: an open work item with no row keeps its feature from reading all built (and avoids H1/H2/L1)", () => {
+  const promises = [promise("prop-1", "Pay by card", { workIds: ["w2"] })], ref = { promiseRef: "proposal:prop-1" };
+  const done = work("w1", "done", { nextAction: "Work w1", checkpoints: [{ ts: iso(ago(2)) }], ...ref });
+  const open = (state, over = {}) => work("w2", state, { nextAction: "Work w2", ...ref, ...over });
+  const get = (items, over = {}) => build({ promises: over.promises ?? promises, work: items, ...over }).out;
+
+  // Core cases: open work item with no row joins its feature in its recorded state.
+  for (const [state, want] of [["running", "idle"], ["active", "idle"], ["queued", "notStarted"], ["parked", "frozen"]]) {
+    const g = only(get([done, open(state)]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built", "Work w2": want }, state);
+    assert.notEqual(g.statusLine, "All built, not live yet", state);
+  }
+
+  // Hidden lane work has no row; it still belongs to its feature in the state the scheduler records.
+  const lanes = [{ id: "core", name: "Core" }, { id: "back", name: "Back", hidden: true }];
+  for (const [state, want] of [["active", "idle"], ["evidence-ready", "checking"], ["queued", "notStarted"], ["held", "frozen"]]) {
+    const g = only(get([done, open(state, { lane: "back" })], { lanes }));
+    assert.equal(g.pieces.length, 2, state);
+    assert.deepEqual(stateOf(g), { "Work w1": "built", "Work w2": want }, state);
+    assert.notEqual(g.statusLine, "All built, not live yet", state);
+  }
+
+  // Two finished and one open: one piece each, no doubles.
+  const g3 = only(get([done, { ...done, workId: "w3", nextAction: "Work w3" }, open("running")]));
+  assert.deepEqual([g3.pieces.length, g3.statusLine], [3, "1 idle, 2 built"]);
+
+  // Never adds a feature, and an item with no recorded link joins none.
+  const loose = get([done, work("w9", "running", { nextAction: "Work w9" })]);
+  assert.deepEqual(loose.groups.find((x) => x.key === "promise:prop-1").pieces.map((p) => p.title), ["Work w1"]);
+
+  // Landed promise's open work item is skipped.
+  const landed = get([done, open("running")], {
+    promises: [promise("prop-1", "Pay by card", { state: "landed", landedAt: iso(ago(1)) })],
+  });
+  assert.ok([...landed.groups, ...landed.live].every((x) => x.pieces.length === 1));
+
+  // Landing recorded by workId under its own name or its branch's name: not open, no duplicate.
+  for (const name of ["w2", "br-2"]) {
+    const history = [unit(name, { workId: "w2", promiseId: "prop-1", landedAt: ago(1), landedSha: "e".repeat(40) })];
+    assert.deepEqual(only(get([done, open("running")], { history })).pieces.map((p) => p.state).sort(), ["built", "live"], name);
+  }
+
+  // H1 (off-page clashing promise): prop-2's parked hidden-lane work sharing unit id "u1" never attaches to or mutates prop-1.
+  {
+    const h1Off = build({
+      lanes,
+      promises: [promise("prop-1", "Pay by card", { workIds: ["w1"] }), promise("prop-2", "Other", { workIds: ["u1"] })],
+      work: [
+        work("w1", "done", { nextAction: "Work w1", checkpoints: [{ ts: iso(ago(2)) }], promiseRef: "proposal:prop-1" }),
+        work("u1", "parked", { lane: "back", nextAction: "Other u1", promiseRef: "proposal:prop-2" }),
+      ],
+      history: [unit("u1", { promiseId: "prop-1", builtAt: ago(2), lastEventAt: ago(2) })],
+    }).out;
+    const p1 = h1Off.groups.find((x) => x.key === "promise:prop-1");
+    assert.deepEqual(p1.pieces.map((p) => [p.key, p.state]), [["unit:u1", "built"], ["work:w1", "built"]], "H1 off-page: prop-1 built unit stays built");
+  }
+
+  // H1 (on-page clashing promise): prop-2 IS on the page and shares unit id "u1" with prop-1's built or landed byUnit draft.
+  {
+    const h1On = build({
+      lanes,
+      promises: [promise("prop-1", "Pay by card", { workIds: ["w1"] }), promise("prop-2", "Other", { workIds: ["w2", "u1"] })],
+      work: [
+        work("w1", "done", { nextAction: "Work w1", checkpoints: [{ ts: iso(ago(2)) }], promiseRef: "proposal:prop-1" }),
+        work("w2", "done", { nextAction: "Work w2", checkpoints: [{ ts: iso(ago(2)) }], promiseRef: "proposal:prop-2" }),
+        work("u1", "parked", { lane: "back", nextAction: "Other u1", promiseRef: "proposal:prop-2" }),
+      ],
+      history: [unit("u1", { promiseId: "prop-1", landedAt: ago(1), landedSha: "a".repeat(40) })],
+    }).out;
+    const p1 = h1On.groups.find((x) => x.key === "promise:prop-1");
+    const p2 = h1On.groups.find((x) => x.key === "promise:prop-2");
+    assert.deepEqual(p1.pieces.map((p) => [p.key, p.state]), [["unit:u1", "live"], ["work:w1#w1", "built"]], "H1 on-page: prop-1 stays live/built");
+    assert.deepEqual(p2.pieces.map((p) => [p.key, p.state]), [["work:u1", "frozen"], ["work:w2", "built"]], "H1 on-page: prop-2 keeps its own frozen u1");
+  }
+
+  // H2(a): a known piece already in "live" state (e.g. from finishedRows.parts) is NEVER downgraded by stale open work.
+  {
+    const defs = [{ id: "core", name: "Core" }];
+    const items = [
+      work("w1", "done", { nextAction: "Work w1", checkpoints: [{ ts: iso(ago(2)) }], ...ref }),
+      work("w2", "running", { nextAction: "Work w2", ...ref }),
+    ];
+    const feed = {
+      projectId: P, pending: [], now,
+      status: { projects: {}, work: items, promises },
+      history: { generatedAt: now, units: [] },
+      views: [{ team: { id: P, lanes: defs }, lanes: defs.map((laneDef) => ({ lane: laneDef, members: [] })) }],
+    };
+    const timing = buildFeatureTimelineTiming(feed);
+    timing.finishedRows[0].parts = [{ workId: "w1", live: false }, { workId: "w2", live: true }];
+    const out = groupFeatures(timing, feed);
+    const p1 = only(out);
+    assert.deepEqual(
+      p1.pieces.map((p) => [p.key, p.state]).sort(),
+      [["work:w1#w1", "built"], ["work:w1#w2", "live"]],
+      "H2(a): live part must never be downgraded to idle",
+    );
+  }
+
+  // H2(b): history landing matched by runId, attemptId, or landedSha (without workId) never spawns a duplicate open piece.
+  {
+    const h2Run = get([
+      done,
+      open("running", { dispatch: { attempts: [{ ts: iso(ago(2)), runId: "run-2" }] } }),
+    ], {
+      history: [unit("br-2", { runId: "run-2", promiseId: "prop-1", landedAt: ago(1), landedSha: "e".repeat(40) })],
+    });
+    assert.deepEqual(only(h2Run).pieces.map((p) => [p.key, p.state]).sort(), [["unit:br-2", "live"], ["work:w1#w1", "built"]], "H2(b) runId");
+
+    const h2Att = get([
+      done,
+      open("running", { dispatch: { attempts: [{ ts: iso(ago(2)), attemptId: "att-2" }] } }),
+    ], {
+      history: [unit("br-2", { attemptId: "att-2", promiseId: "prop-1", landedAt: ago(1), landedSha: "e".repeat(40) })],
+    });
+    assert.deepEqual(only(h2Att).pieces.map((p) => [p.key, p.state]).sort(), [["unit:br-2", "live"], ["work:w1#w1", "built"]], "H2(b) attemptId");
+
+    const h2Sha = get([
+      done,
+      open("running", { landedSha: "e".repeat(40) }),
+    ], {
+      history: [unit("br-2", { promiseId: "prop-1", landedAt: ago(1), landedSha: "e".repeat(40) })],
+    });
+    assert.deepEqual(only(h2Sha).pieces.map((p) => [p.key, p.state]).sort(), [["unit:br-2", "live"], ["work:w1#w1", "built"]], "H2(b) landedSha");
+
+    // Also when runningVersionState is unknown (landed -> built, still NOT open/idle duplicate!).
+    const defs = [{ id: "core", name: "Core" }];
+    const unkItems = [done, open("running", { dispatch: { attempts: [{ ts: iso(ago(2)), runId: "run-2" }] } })];
+    const unkHist = { generatedAt: now, runningVersionState: "unknown", units: [unit("br-2", { runId: "run-2", promiseId: "prop-1", landedAt: ago(1), landedSha: "e".repeat(40) })] };
+    const unkFeed = {
+      projectId: P, pending: [], now,
+      status: { projects: {}, work: unkItems, promises, history: unkHist },
+      history: unkHist,
+      views: [{ team: { id: P, lanes: defs }, lanes: defs.map((laneDef) => ({ lane: laneDef, members: [] })) }],
+    };
+    const unkOut = groupFeatures(buildFeatureTimelineTiming(unkFeed), unkFeed);
+    assert.deepEqual(only(unkOut).pieces.map((p) => [p.key, p.state]).sort(), [["unit:br-2", "built"], ["work:w1#w1", "built"]], "H2(b) unknown runningVersion");
+  }
+
+  // L1: mixed-case promise id in quiet placeholder row is lowercased in draft() and replaced by its real pieces.
+  {
+    const defs = [{ id: "core", name: "Core" }];
+    const mixedPromises = [promise("Prop-1", "Pay by card")];
+    const card = [
+      worker("a", { unit: "u1", "vs.promise-ref": "proposal:Prop-1" }),
+      worker("b", { unit: "u2", "vs.promise-ref": "proposal:Prop-1" }),
+    ];
+    const { timing } = build({ members: card, promises: mixedPromises });
+    timing.timeline.quiet.push({
+      ...timing.timeline.shown[0],
+      key: "work:promise:Prop-1",
+      state: "idle",
+      agentIds: [],
+      actionableItems: [],
+      workIds: ["promise:Prop-1"],
+    });
+    const out = groupFeatures(timing, {
+      projectId: P,
+      status: { projects: {}, work: [], promises: mixedPromises },
+      views: [{ team: { id: P, lanes: defs }, lanes: defs.map((laneDef) => ({ lane: laneDef, members: card })) }],
+    });
+    assert.deepEqual(brief(only(out)).states, ["building", "building"], "L1: mixed-case bare placeholder replaced");
+  }
+});
+
+test("hub488: open-work loop skips superseded/old-parked/ended items, keeps current parked, gates failed and unknown", () => {
+  const lanes = [{ id: "core", name: "Core" }, { id: "back", name: "Back", hidden: true }];
+  const promises = [promise("prop-1", "Pay by card", { workIds: ["w1", "w2"] })];
+  const ref = { promiseRef: "proposal:prop-1" };
+  const done = (id = "w1", over = {}) => work(id, "done", { nextAction: "Work w1", checkpoints: [{ ts: iso(ago(2)) }], ...ref, ...over });
+  const hidden = (id, state, over = {}) => work(id, state, { lane: "back", nextAction: `Work ${id}`, ...ref, ...over });
+  const get = (items, over = {}) => build({ lanes, promises: over.promises ?? promises, work: items, ...over }).out;
+
+  // H1a: superseded parked record (bumpUnitEpoch) beside a landed record must NOT hold the feature open.
+  {
+    const hist = [unit("w1", { workId: "w1", promiseId: "prop-1", landedAt: ago(1), landedSha: "a".repeat(40) })];
+    const res = get([done("w1"), hidden("w2", "parked", { superseded: true, parkedAt: iso(ago(1)) })], { history: hist });
+    assert.equal(res.groups.length, 0, "superseded parked leaves no open groups");
+    assert.equal(res.live.length, 1, "feature moves to live");
+    assert.deepEqual(res.live[0].pieces.map((p) => [p.key, p.state]), [["work:w1", "live"]], "superseded parked skipped beside landed item");
+    assert.equal(res.live[0].live, true);
+  }
+
+  // H1b: parked record replaced by a newer record of the same unit (waveRef+bindEpoch, or unit+createdAt) is skipped.
+  {
+    const gWave = only(get([
+      done("w2-new", { nextAction: "Work w2", waveRef: "wave:wv1:u2", bindEpoch: 1, createdAt: iso(ago(2)) }),
+      hidden("w2-old", "parked", { waveRef: "wave:wv1:u2", bindEpoch: 0, createdAt: iso(ago(5)), parkedAt: iso(ago(1)) }),
+    ]));
+    assert.deepEqual(stateOf(gWave), { "Work w2": "built" }, "older waveRef/bindEpoch parked skipped");
+    assert.equal(gWave.statusLine, "All built, not live yet");
+
+    const gUnit = only(get([
+      done("w2-new", { nextAction: "Work w2", unit: "u2", createdAt: iso(ago(2)) }),
+      hidden("w2-old", "parked", { unit: "u2", createdAt: iso(ago(5)), parkedAt: iso(ago(1)) }),
+    ]));
+    assert.deepEqual(stateOf(gUnit), { "Work w2": "built" }, "older unit record replaced by newer done record");
+    assert.equal(gUnit.statusLine, "All built, not live yet");
+
+    // Reverse: a NEWER parked record for the same unit still shows as frozen.
+    const gNewerParked = only(get([
+      done("w2-old", { nextAction: "Work w2 old", unit: "u2", createdAt: iso(ago(5)) }),
+      hidden("w2-new", "parked", { nextAction: "Work w2 new", unit: "u2", createdAt: iso(ago(1)), parkedAt: iso(ago(1)) }),
+    ]));
+    assert.deepEqual(stateOf(gNewerParked), { "Work w2 old": "built", "Work w2 new": "frozen" }, "newer parked record stays visible");
+    assert.notEqual(gNewerParked.statusLine, "All built, not live yet");
+
+    // Explicit supersedes link also skips the replaced item.
+    const gExplicit = only(get([
+      done("w2-new", { nextAction: "Work w2", supersedes: "w2-old" }),
+      hidden("w2-old", "parked", { parkedAt: iso(ago(1)) }),
+    ]));
+    assert.deepEqual(stateOf(gExplicit), { "Work w2": "built" }, "explicitly superseded record skipped");
+    assert.equal(gExplicit.statusLine, "All built, not live yet");
+  }
+
+  // H1c: genuinely parked, current item still shows as frozen.
+  {
+    const g = only(get([done(), hidden("w2", "parked", { parkedAt: iso(ago(2)) })]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built", "Work w2": "frozen" });
+    assert.notEqual(g.statusLine, "All built, not live yet");
+  }
+
+  // H1d: old parked record (> OPEN_ROW_MS) with no agent is skipped.
+  {
+    const g = only(get([done(), hidden("w2", "parked", { parkedAt: iso(ago(24 * 5)) })]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built" });
+    assert.equal(g.statusLine, "All built, not live yet");
+
+    // With a visible live agent on it, the no-agent age cutoff does not drop it.
+    const gWithAgent = only(get(
+      [done(), hidden("w2", "parked", { parkedAt: iso(ago(24 * 5)), dispatch: { attempts: [{ agentId: "live-a", ts: iso(ago(24 * 5)) }] } })],
+      { members: [worker("live-a", { unit: "w2" }, { status: "idle", updatedAt: iso(ago(24 * 5)) })] },
+    ));
+    assert.equal(stateOf(gWithAgent)["Work w2"], "frozen");
+    assert.notEqual(gWithAgent.statusLine, "All built, not live yet");
+  }
+
+  // M1a: ended states (cancelled, canceled, retired) must not hold a feature open.
+  for (const st of ["cancelled", "canceled", "retired"]) {
+    const g = only(get([done(), hidden("w2", st)]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built" }, `ended state ${st} skipped`);
+    assert.equal(g.statusLine, "All built, not live yet", `ended state ${st} allows All built`);
+  }
+
+  // M1b: failed state shows as frozen (matching pieceStateOf for errored rows) and blocks "All built".
+  {
+    const g = only(get([done(), hidden("w2", "failed")]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built", "Work w2": "frozen" });
+    assert.equal(groupCategory(g), "frozen");
+    assert.notEqual(g.statusLine, "All built, not live yet");
+  }
+
+  // M1c: unknown state shows as idle (matching pieceStateOf for unknown rows) and blocks "All built".
+  {
+    const g = only(get([done(), hidden("w2", "mystery-state")]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built", "Work w2": "idle" });
+    assert.notEqual(g.statusLine, "All built, not live yet");
+  }
+
+  // L1: history index resolves workId, unit, runId, attemptId and sha landings accurately.
+  {
+    const bySha = only(get([done(), hidden("w2", "running", { landedSha: "c".repeat(40) })], {
+      history: [unit("br-c", { promiseId: "prop-1", landedAt: ago(1), landedSha: "c".repeat(40) })],
+    }));
+    assert.deepEqual(bySha.pieces.map((p) => p.state).sort(), ["built", "live"]);
+
+    const byRun = only(get([done(), hidden("w2", "running", { dispatch: { attempts: [{ ts: iso(ago(2)), runId: "r-9" }] } })], {
+      history: [unit("br-r", { runId: "r-9", promiseId: "prop-1", landedAt: ago(1), landedSha: "d".repeat(40) })],
+    }));
+    assert.deepEqual(byRun.pieces.map((p) => p.state).sort(), ["built", "live"]);
+
+    const byAttempt = only(get([done(), hidden("w2", "running", { dispatch: { attempts: [{ ts: iso(ago(2)), attemptId: "a-9" }] } })], {
+      history: [unit("br-a", { attemptId: "a-9", promiseId: "prop-1", landedAt: ago(1), landedSha: "e".repeat(40) })],
+    }));
+    assert.deepEqual(byAttempt.pieces.map((p) => p.state).sort(), ["built", "live"]);
+
+    const byShortSha = only(get([done(), hidden("w2", "running", { landedSha: "abcdef1" })], {
+      history: [unit("br-s", { promiseId: "prop-1", landedAt: ago(1), landedSha: "abcdef1234567890" })],
+    }));
+    assert.deepEqual(byShortSha.pieces.map((p) => p.state).sort(), ["built", "live"]);
+  }
+});

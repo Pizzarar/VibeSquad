@@ -1164,3 +1164,42 @@ test("browser: 7 waiting items order oldest first, show '2 more waiting on you',
     await page.close();
   });
 });
+
+test("idea-3659: Timeline redo keeps unknown dependency targets and unknown status gated (no guess, no built-not-live claim)", () => {
+  const samples = [60, 60, 60, 60, 60].map((m, i) =>
+    work(`s-${i}`, "done", {
+      kind: "deliver",
+      nextAction: `Sample ${i}`,
+      createdAt: iso(ago((m + 10) / 60)),
+      updatedAt: iso(ago(10 / 60)),
+      publish: { state: "published", finishedAt: iso(ago(10 / 60)) },
+    }),
+  );
+  const feed = {
+    projectId: P,
+    pending: [],
+    now,
+    status: {
+      projects: {},
+      work: [
+        ...samples,
+        work("w-unk-dep", "active", { kind: "explore", nextAction: "Unknown blocker" }),
+        work("w-waiter", "queued", { kind: "deliver", nextAction: "Gated waiter", dependencies: ["w-unk-dep"] }),
+        work("w-built", "done", { nextAction: "Built piece", publish: { state: "published", sha: "a".repeat(40) } }),
+      ],
+      history: { generatedAt: now, runningVersionState: "unknown", units: [] },
+    },
+    history: { generatedAt: now, runningVersionState: "unknown", units: [] },
+    views: [{ team: { id: P, lanes: [{ id: "core", name: "Core" }] }, lanes: [{ lane: { id: "core", name: "Core" }, members: [] }] }],
+  };
+  const timing = buildFeatureTimelineTiming(feed);
+  assert.deepEqual(timing.rows["work:w-waiter"].dependsOn, ["work:w-unk-dep"]);
+  assert.equal(timing.rows["work:w-waiter"].estimate.projectedEndMs, null);
+  assert.equal(timing.rows["work:w-waiter"].estimate.label, "no guess yet");
+
+  const grouped = groupFeatures(timing, feed);
+  const model = buildCalmTimeline(grouped);
+  assert.equal(confirmedBuiltNotLivePieces(grouped.groups, timing, feed).length, 0);
+  const missingUnknown = buildCalmMissing({ gaps: timing.gaps, model, known: false, builtPieces: [{ title: "Built piece" }] });
+  assert.equal(missingUnknown.some(m => m.key === "built-not-live"), false, "unknown status must never emit built-not-live finding");
+});
