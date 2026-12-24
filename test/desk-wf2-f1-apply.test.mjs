@@ -94,7 +94,7 @@ test("owner sheet offers new and existing promises with a source preview and no 
   assert.match(read("src/App.tsx"), /deviceRole === "owner" && !localReadOnly && <ApplyToPromiseSheet/);
   const sheet = read("src/ApplyToPromiseSheet.tsx");
   assert.match(sheet, /export function openApplyToPromise/);
-  assert.match(sheet, /<blockquote[^>]+aria-label="Source excerpt"[^>]*>\{excerpt\.text\}<\/blockquote>/);
+  assert.match(sheet, /<blockquote[^>]+aria-label="Source excerpt"[^>]*>\{plain \? plainExcerptText\(excerpt\.text\) : excerpt\.text\}<\/blockquote>/);
   assert.match(sheet, /choices.map/);
   assert.match(sheet, /"Explore" : "Deliver"/);
   assert.match(sheet, /request\("\/apply"/);

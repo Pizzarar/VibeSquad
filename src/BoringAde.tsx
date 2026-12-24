@@ -993,13 +993,14 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   // R5-4: App's URL sync names the agent on screen: every way back to Overview or usage (project row, breadcrumb, drawer
   // close) drops ?agent=, and a lane's resolved Buddy/Lead or the hub fallback is named even when it is not the pane's tab.
   const backedOutTab = useBackedOutTab();
-  const stationAgent = shellV2 && resolveTabKind(activeAgentId) && activeAgentId !== backedOutTab ? activeAgentId : null;
-  const urlAgent = stationAgent ?? boringUrlAgent({
+  const isBackedOut = !!backedOutTab && activeAgentId === backedOutTab;
+  const stationAgent = shellV2 && resolveTabKind(activeAgentId) && !isBackedOut ? activeAgentId : null;
+  const urlAgent = isBackedOut ? null : (stationAgent ?? boringUrlAgent({
     rosterLoaded: !!rosterLoaded,
     landingPending: activeLandable && landedFor !== activeAgentId,
     activeAgentId,
     shownAgentId: mode === "chat" && agent ? agent.id : null,
-  });
+  }));
   useEffect(() => setBoringShownAgent(urlAgent), [urlAgent]);
   useEffect(() => () => setBoringShownAgent(undefined), []);
   // U1: the agent-less screen keys (App writes ?slot= / ?tab=; serializeUrlState drops them whenever an agent is named).

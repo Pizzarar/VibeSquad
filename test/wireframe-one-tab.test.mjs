@@ -45,6 +45,7 @@ for (const [name, rel, lang] of MODS) {
     code = code.replace(new RegExp(`from "(?:\\.\\.?/)+(?:stations/)?${dep}(?:\\.ts)?"`, "g"), `from "./${dep}.mjs"`);
   }
   code = code.replace(/from "\.\.\/ShellV2StationFrame"/g, 'from "data:text/javascript,export const useStationMockFrame=()=>false;export const useStationFrameTitle=()=>{};export const StationSubbar=()=>null"');
+  code = code.replace(/from "\.\.\/panes"/g, 'from "data:text/javascript,export const openAgent=()=>{}"');
   code = code.replace(/from "\.\.\/MockStation"/g, 'from "./MockStation.mjs"');
   writeFileSync(path.join(dir, `${name}.mjs`), code);
 }
