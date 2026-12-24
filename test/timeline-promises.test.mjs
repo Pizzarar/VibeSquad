@@ -1,0 +1,466 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
+
+import { randomBytes } from "node:crypto";
+import { getLocalToken } from "../server/auth.mjs";
+import { localTokenPath } from "../server/local-token.mjs";
+import {
+  createVibesquadMiddleware,
+  isGatedRead,
+  agentWriteAllowed,
+  testerRouteAllowed,
+  playtestRouteAllowed,
+} from "../server/vibesquad-api.mjs";
+import {
+  TIMELINE_PROMISES_PATH,
+  addTimelinePromisePiece,
+  computePartWorking,
+  importTimelinePromise,
+  listTimelinePromises,
+  setTimelinePromisePiece,
+  timelinePromisesFile,
+  validatePromiseRecord,
+} from "../server/timeline-promises.mjs";
+import { HOOK_ONLY_SPAWN_LABELS } from "../runner/runner.mjs";
+import { KNOWN_VERBS, assertPromiseCaller, commandPromise, parseArgs } from "../cli/vs.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const TEST_TMP_ROOT = path.join(os.homedir(), ".cache", "vs-test-tmp", "hub-promise-data");
+mkdirSync(TEST_TMP_ROOT, { recursive: true });
+
+function makeHome(t) {
+  const dir = mkdtempSync(path.join(TEST_TMP_ROOT, "tp-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(path.join(dir, "teams.json"), JSON.stringify({
+    teams: [
+      { id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", hub: true }, { id: "bug-chaser" }] },
+      { id: "other", name: "Other", lanes: [{ id: "other", hub: true }] },
+    ],
+  }));
+  return dir;
+}
+
+function makePromise(overrides = {}) {
+  return {
+    id: "demo",
+    title: "Demo promise",
+    detail: "Every part works.",
+    order: 2,
+    groups: [
+      { id: "g1", title: "Group one" },
+      { id: "g2", title: "Group two" },
+    ],
+    parts: [
+      {
+        id: "alpha",
+        title: "Alpha",
+        groupId: "g1",
+        image: "/ui/promise/alpha.webp",
+        pieces: [
+          { id: "a1", text: "First done piece", done: true },
+          { id: "a2", text: "Second done piece", done: true },
+        ],
+      },
+      {
+        id: "beta",
+        title: "Beta",
+        groupId: "g2",
+        image: null,
+        pieces: [
+          { id: "b1", text: "Done piece", done: true },
+          { id: "b2", text: "Still missing", done: false },
+        ],
+      },
+      {
+        id: "empty-part",
+        title: "Empty",
+        groupId: "g2",
+        image: null,
+        pieces: [],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+async function startServer(t, homeDir, agents = []) {
+  const api = createVibesquadMiddleware(REPO_ROOT, {
+    homeDir,
+    backend: { listAgents: async () => agents },
+    verifyAgent: async ({ id }) => ({ id, team: "vibesquad", lane: "bug-chaser", role: "lead" }),
+  });
+  const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+test("GET /__vibesquad/timeline-promises contract shape, sorting, ready & working, nothing derived stored", async (t) => {
+  const home = makeHome(t);
+  const inputWithDerived = makePromise({
+    parts: makePromise().parts.map((p) => ({
+      ...p,
+      ready: true, // must be stripped on save and recomputed on read
+      working: [{ agentId: "rn-fake", title: "Fake" }],
+    })),
+  });
+  importTimelinePromise("vibesquad", makePromise({ id: "first", order: 1, title: "First" }), { homeDir: home, now: () => "2026-12-24T10:00:00.000Z" });
+  const { file } = importTimelinePromise("vibesquad", inputWithDerived, { homeDir: home, now: () => "2026-12-24T11:00:00.000Z" });
+
+  // Verify derived fields are never stored on disk.
+  const rawDisk = JSON.parse(readFileSync(file, "utf8"));
+  for (const pr of rawDisk.promises) {
+    for (const part of pr.parts) {
+      assert.equal("ready" in part, false, "ready must never be stored");
+      assert.equal("working" in part, false, "working must never be stored");
+    }
+  }
+
+  const agents = [
+    { id: "rn-run-1", title: "Build beta", status: "running", labels: { team: "vibesquad", part: "demo/beta" } },
+    { id: "rn-init-1", title: "Start beta", status: "initializing", labels: { team: "VIBESQUAD", part: "demo/beta" } },
+    { id: "rn-idle-1", title: "Idle beta", status: "idle", labels: { team: "vibesquad", part: "demo/beta" } },
+    { id: "rn-closed-1", title: "Closed beta", status: "closed", labels: { team: "vibesquad", part: "demo/beta" } },
+    { id: "rn-arch-1", title: "Archived beta", status: "running", archivedAt: "2026-12-24T00:00:00Z", labels: { team: "vibesquad", part: "demo/beta" } },
+    { id: "rn-other-team", title: "Other team", status: "running", labels: { team: "other", part: "demo/beta" } },
+    { id: "rn-title-only", title: "demo/beta Alpha", status: "running", labels: { team: "vibesquad" } },
+    { id: "rn-wrong-part", title: "Wrong part", status: "running", labels: { team: "vibesquad", part: "demo/beta-2" } },
+  ];
+
+  const base = await startServer(t, home, agents);
+  const owner = { "x-vibesquad-token": getLocalToken() };
+  const res = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=vibesquad`, { headers: owner });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(Object.keys(body), ["promises"]);
+  assert.equal(body.promises.length, 2);
+  assert.equal(body.promises[0].id, "first");
+  assert.equal(body.promises[1].id, "demo");
+
+  const demo = body.promises[1];
+  assert.deepEqual(Object.keys(demo).sort(), ["detail", "groups", "id", "order", "parts", "title", "updatedAt"]);
+  assert.equal(demo.updatedAt, "2026-12-24T11:00:00.000Z");
+  assert.deepEqual(demo.groups, [{ id: "g1", title: "Group one" }, { id: "g2", title: "Group two" }]);
+
+  const [alpha, beta, emptyPart] = demo.parts;
+  assert.deepEqual(Object.keys(alpha).sort(), ["groupId", "id", "image", "pieces", "ready", "title", "working"]);
+  assert.equal(alpha.ready, true);
+  assert.deepEqual(alpha.working, []);
+  assert.equal(alpha.image, "/ui/promise/alpha.webp");
+
+  assert.equal(beta.ready, false);
+  assert.equal(beta.image, null);
+  assert.deepEqual(beta.working, [
+    { agentId: "rn-run-1", title: "Build beta" },
+    { agentId: "rn-init-1", title: "Start beta" },
+  ]);
+
+  assert.equal(emptyPart.ready, false, "empty pieces list is never ready");
+  assert.deepEqual(emptyPart.working, []);
+
+  // Unknown valid team -> { promises: [] }
+  const unknownRes = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=no-such-team`, { headers: owner });
+  assert.equal(unknownRes.status, 200);
+  assert.deepEqual(await unknownRes.json(), { promises: [] });
+
+  // Missing / invalid team -> 400
+  const missingRes = await fetch(`${base}${TIMELINE_PROMISES_PATH}`, { headers: owner });
+  assert.equal(missingRes.status, 400);
+  const badRes = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=${encodeURIComponent("../etc")}`, { headers: owner });
+  assert.equal(badRes.status, 400);
+});
+
+test("access rule matches existing Timeline read routes (owner only; testers & read-only blocked)", async (t) => {
+  const home = makeHome(t);
+  importTimelinePromise("vibesquad", makePromise(), { homeDir: home });
+  const base = await startServer(t, home, []);
+
+  assert.equal(isGatedRead(TIMELINE_PROMISES_PATH), true);
+  assert.equal(agentWriteAllowed(TIMELINE_PROMISES_PATH), false);
+  assert.equal(testerRouteAllowed("GET", TIMELINE_PROMISES_PATH), false);
+  assert.equal(playtestRouteAllowed("GET", TIMELINE_PROMISES_PATH), false);
+
+  // Read-only tab (no owner token) -> 403 readOnly
+  const readOnlyRes = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=vibesquad`);
+  assert.equal(readOnlyRes.status, 403);
+  assert.equal((await readOnlyRes.json()).readOnly, true);
+
+  // Verified agent -> 403
+  const agentRes = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=vibesquad`, {
+    headers: { "x-vs-agent-id": "rn-lead", "x-vs-agent-token": "verified" },
+  });
+  assert.equal(agentRes.status, 403);
+
+  // Non-GET by owner -> 405; by non-owner -> 403
+  const owner = { "x-vibesquad-token": getLocalToken() };
+  assert.equal((await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=vibesquad`, { method: "POST", headers: owner })).status, 405);
+  assert.equal((await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=vibesquad`, { method: "POST" })).status, 403);
+});
+
+test("corrupt store file returns 500, never empty list, and is never overwritten", async (t) => {
+  const home = makeHome(t);
+  const file = timelinePromisesFile("vibesquad", { homeDir: home });
+  mkdirSync(path.dirname(file), { recursive: true });
+  const broken = "{ not valid json";
+  writeFileSync(file, broken, "utf8");
+
+  const base = await startServer(t, home, []);
+  const owner = { "x-vibesquad-token": getLocalToken() };
+  const res = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=vibesquad`, { headers: owner });
+  assert.equal(res.status, 500);
+  const body = await res.json();
+  assert.equal(body.code, "TIMELINE_PROMISES_CORRUPT");
+  assert.equal(readFileSync(file, "utf8"), broken, "corrupt JSON must never be overwritten");
+
+  assert.throws(
+    () => importTimelinePromise("vibesquad", makePromise(), { homeDir: home }),
+    (e) => e.code === "TIMELINE_PROMISES_CORRUPT",
+  );
+  assert.equal(readFileSync(file, "utf8"), broken, "corrupt JSON must never be overwritten by import");
+
+  // Valid JSON with wrong shape also fails closed without overwriting.
+  const wrongShape = JSON.stringify({ wrong: [] });
+  writeFileSync(file, wrongShape, "utf8");
+  const res2 = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=vibesquad`, { headers: owner });
+  assert.equal(res2.status, 500);
+  assert.equal(readFileSync(file, "utf8"), wrongShape, "wrong-shape JSON must never be overwritten");
+});
+
+test("validation rejects malformed promises and duplicate/unknown references", () => {
+  assert.throws(() => validatePromiseRecord(null), /JSON object/);
+  assert.throws(() => validatePromiseRecord(makePromise({ id: "../bad" })), /invalid promise\.id/);
+  assert.throws(() => validatePromiseRecord(makePromise({ title: "" })), /promise\.title/);
+  assert.throws(() => validatePromiseRecord(makePromise({ order: "1" })), /finite number/);
+  assert.throws(() => validatePromiseRecord(makePromise({
+    groups: [{ id: "g1", title: "One" }, { id: "g1", title: "Dup" }],
+  })), /duplicate group id/);
+  assert.throws(() => validatePromiseRecord(makePromise({
+    parts: [{ id: "p1", title: "P1", groupId: "missing", image: null, pieces: [] }],
+  })), /does not match any group/);
+  assert.throws(() => validatePromiseRecord(makePromise({
+    parts: [
+      { id: "p1", title: "P1", groupId: "g1", image: null, pieces: [] },
+      { id: "p1", title: "P1b", groupId: "g1", image: null, pieces: [] },
+    ],
+  })), /duplicate part id/);
+  assert.throws(() => validatePromiseRecord(makePromise({
+    parts: [{ id: "p1", title: "P1", groupId: "g1", image: "", pieces: [] }],
+  })), /image/);
+  assert.throws(() => validatePromiseRecord(makePromise({
+    parts: [{ id: "p1", title: "P1", groupId: "g1", image: null, pieces: [{ id: "x", text: "ok", done: "yes" }] }],
+  })), /boolean/);
+  assert.throws(() => validatePromiseRecord(makePromise({
+    parts: [{
+      id: "p1", title: "P1", groupId: "g1", image: null,
+      pieces: [{ id: "x", text: "a", done: true }, { id: "x", text: "b", done: false }],
+    }],
+  })), /duplicate piece id/);
+  assert.deepEqual(computePartWorking([{ id: "rn-1", title: "a/b", status: "running", labels: { team: "t" } }], "t", "a", "b"), []);
+});
+
+test("CLI caller check enforces lead/Overlord/owner and verifies agent token", async (t) => {
+  const home = makeHome(t);
+  writeFileSync(localTokenPath(home), randomBytes(32).toString("hex") + "\n");
+  const teams = JSON.parse(readFileSync(path.join(home, "teams.json"), "utf8")).teams;
+
+  // Owner shell (no agent env + readable local token) -> allowed
+  const owner = await assertPromiseCaller("list", "vibesquad", teams, { VIBESQUAD_HOME: home });
+  assert.equal(owner.owner, true);
+
+  // Scrubbed shell (no token, no agent env) -> refused
+  await assert.rejects(
+    assertPromiseCaller("list", "vibesquad", teams, { VIBESQUAD_HOME: home }, { hasOwnerProof: () => false }),
+    /no owner proof/,
+  );
+
+  // Agent id without token -> refused
+  await assert.rejects(
+    assertPromiseCaller("import", "vibesquad", teams, { VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-abc" }),
+    /no VS_AGENT_TOKEN/,
+  );
+
+  // Agent with rejected token -> refused
+  await assert.rejects(
+    assertPromiseCaller("import", "vibesquad", teams, { VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-abc", VS_AGENT_TOKEN: "bad" }, {
+      verify: async () => { throw Object.assign(new Error("bad token"), { status: 403 }); },
+    }),
+    /token does not match/,
+  );
+
+  // Verified worker (even if VS_ROLE=lead is spoofed in env) -> refused
+  await assert.rejects(
+    assertPromiseCaller("piece", "vibesquad", teams, {
+      VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-worker", VS_AGENT_TOKEN: "ok", VS_ROLE: "lead",
+    }, {
+      verify: async ({ id }) => ({ agent: { id, role: "worker", team: "vibesquad", lane: "bug-chaser" } }),
+    }),
+    /is a worker/,
+  );
+
+  // Verified Buddy -> refused
+  await assert.rejects(
+    assertPromiseCaller("piece-add", "vibesquad", teams, {
+      VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-buddy", VS_AGENT_TOKEN: "ok",
+    }, {
+      verify: async ({ id }) => ({ agent: { id, role: "brainstorm", team: "vibesquad", lane: "bug-chaser" } }),
+    }),
+    /is a brainstorm/,
+  );
+
+  // Wrong-Squad lead -> refused
+  await assert.rejects(
+    assertPromiseCaller("import", "vibesquad", teams, {
+      VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-otherlead", VS_AGENT_TOKEN: "ok",
+    }, {
+      verify: async ({ id }) => ({ agent: { id, role: "lead", team: "other", lane: "other" } }),
+    }),
+    /cross-Squad/,
+  );
+
+  // Same-Squad lane lead -> allowed
+  const lead = await assertPromiseCaller("piece", "vibesquad", teams, {
+    VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-lead", VS_AGENT_TOKEN: "ok",
+  }, {
+    verify: async ({ id }) => ({ agent: { id, role: "lead", team: "vibesquad", lane: "bug-chaser" } }),
+  });
+  assert.equal(lead.owner, false);
+  assert.equal(lead.role, "lead");
+
+  // Same-Squad Overlord (hub lead) -> allowed
+  const overlord = await assertPromiseCaller("import", "vibesquad", teams, {
+    VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-overlord", VS_AGENT_TOKEN: "ok",
+  }, {
+    verify: async ({ id }) => ({ agent: { id, role: "lead", team: "vibesquad", lane: "vibesquad" } }),
+  });
+  assert.equal(overlord.owner, false);
+});
+
+test("CLI vs promise subcommands round-trip and vs --help lists vs promise", async (t) => {
+  assert.ok(KNOWN_VERBS.includes("promise"));
+  const helpRun = spawnSync(process.execPath, [path.join(REPO_ROOT, "cli", "vs.mjs"), "--help"], {
+    encoding: "utf8",
+    env: { ...process.env },
+  });
+  assert.equal(helpRun.status, 0);
+  assert.match(helpRun.stdout, /vs promise list/);
+  assert.match(helpRun.stdout, /vs promise import/);
+  assert.match(helpRun.stdout, /vs promise piece/);
+  assert.match(helpRun.stdout, /vs promise piece-add/);
+
+  const home = makeHome(t);
+  writeFileSync(localTokenPath(home), randomBytes(32).toString("hex") + "\n");
+  const teams = JSON.parse(readFileSync(path.join(home, "teams.json"), "utf8")).teams;
+  const importPath = path.join(home, "demo.json");
+  writeFileSync(importPath, JSON.stringify(makePromise(), null, 2));
+
+  const runCli = async (...args) => {
+    const flags = parseArgs(["promise", ...args]);
+    flags._.shift();
+    let stdout = "";
+    await commandPromise(flags, { env: { VIBESQUAD_HOME: home }, teams, out: (s) => { stdout += s; } });
+    return stdout;
+  };
+
+  // import (create), then replace
+  const impOut = await runCli("import", importPath, "--team", "vibesquad");
+  assert.match(impOut, /imported demo/);
+  const impOut2 = await runCli("import", importPath, "--team", "vibesquad");
+  assert.match(impOut2, /replaced demo/);
+
+  // piece --done / --open
+  await runCli("piece", "demo/beta/b2", "--done", "--team", "vibesquad");
+  let list = JSON.parse(await runCli("list", "--team", "vibesquad", "--json"));
+  assert.equal(list.promises[0].parts.find((p) => p.id === "beta").ready, true);
+
+  await runCli("piece", "demo/beta/b2", "--open", "--team", "vibesquad");
+  list = JSON.parse(await runCli("list", "--team", "vibesquad", "--json"));
+  assert.equal(list.promises[0].parts.find((p) => p.id === "beta").ready, false);
+
+  // Require exactly one of --done|--open
+  await assert.rejects(runCli("piece", "demo/beta/b2", "--team", "vibesquad"), /exactly one of --done or --open/);
+  await assert.rejects(runCli("piece", "demo/beta/b2", "--done", "--open", "--team", "vibesquad"), /exactly one of --done or --open/);
+
+  // piece-add generates unique kebab-case ids
+  const add1 = await runCli("piece-add", "demo/beta", "Add keyboard shortcut", "--team", "vibesquad", "--json");
+  assert.equal(JSON.parse(add1).piece.id, "add-keyboard-shortcut");
+  const add2 = await runCli("piece-add", "demo/beta", "Add keyboard shortcut", "--team", "vibesquad", "--json");
+  assert.equal(JSON.parse(add2).piece.id, "add-keyboard-shortcut-2");
+
+  // Unknown ref errors
+  assert.throws(() => setTimelinePromisePiece("vibesquad", "demo", "beta", "nope", true, { homeDir: home }), /not found/);
+  assert.throws(() => addTimelinePromisePiece("vibesquad", "demo", "nope", "Text", { homeDir: home }), /not found/);
+});
+
+test("spawn label 'part' is not stripped as hook-only or restricted", () => {
+  assert.equal(HOOK_ONLY_SPAWN_LABELS.includes("part"), false);
+  const toolsSrc = readFileSync(path.join(REPO_ROOT, "server", "mcp", "tools.mjs"), "utf8");
+  assert.doesNotMatch(toolsSrc, /delete labels\.part\b|"part"/);
+  const runnerSrc = readFileSync(path.join(REPO_ROOT, "runner", "runner.mjs"), "utf8");
+  const strippedMatch = runnerSrc.match(/STRIPPED_SPAWN_LABELS\s*=\s*new Set\(\[([^\]]+)\]\)/);
+  assert.ok(strippedMatch, "found STRIPPED_SPAWN_LABELS");
+  assert.doesNotMatch(strippedMatch[1], /'part'|"part"/);
+});
+
+test("docs/promises/vibesquad-ui.json validates and matches the required structure", (t) => {
+  const home = makeHome(t);
+  const uiFile = path.join(REPO_ROOT, "docs", "promises", "vibesquad-ui.json");
+  const raw = JSON.parse(readFileSync(uiFile, "utf8"));
+  assert.equal(raw.id, "vibesquad-ui");
+  assert.equal(raw.title, "VibeSquad's UI is complete");
+  assert.equal(raw.detail, "Every screen is made and you can open it, click around and test it. It doesn't have to be hooked up yet.");
+
+  importTimelinePromise("vibesquad", raw, { homeDir: home });
+  const [projected] = listTimelinePromises("vibesquad", { homeDir: home, agents: [] });
+
+  assert.deepEqual(projected.groups.map((g) => g.title), [
+    "Around every page",
+    "Running the work",
+    "Making things",
+    "Testing and shipping",
+  ]);
+
+  const expectedPartIds = [
+    "top-bar-and-rail", "one-chat",
+    "home", "decide", "timeline", "feature-page",
+    "conference", "wireframe", "blueprint", "darkroom", "gallery", "storybook",
+    "try", "usage", "release",
+  ];
+  assert.deepEqual(projected.parts.map((p) => p.id), expectedPartIds);
+  for (const part of projected.parts) {
+    assert.equal(part.image, `/ui/promise/${part.id}.webp`);
+    assert.ok(part.pieces.length >= 2 && part.pieces.length <= 4, `${part.id} piece count`);
+  }
+
+  const readyIds = projected.parts.filter((p) => p.ready).map((p) => p.id);
+  const openIds = projected.parts.filter((p) => !p.ready).map((p) => p.id);
+  assert.equal(readyIds.length, 9);
+  assert.deepEqual(openIds, ["timeline", "feature-page", "wireframe", "blueprint", "gallery", "try"]);
+
+  const tl = projected.parts.find((p) => p.id === "timeline");
+  assert.deepEqual(tl.pieces.filter((pc) => pc.done).map((pc) => pc.text), [
+    "Rows open to their pieces",
+    "Workers show where work is happening",
+  ]);
+  assert.deepEqual(tl.pieces.filter((pc) => !pc.done).map((pc) => pc.text), [
+    "Shows a promise and all its parts",
+  ]);
+  assert.deepEqual(projected.parts.find((p) => p.id === "try").pieces.filter((pc) => !pc.done).map((pc) => pc.text), [
+    "Live tuning",
+    "Games that run in their own window",
+  ]);
+
+  // No derived fields stored in the committed JSON file.
+  for (const part of raw.parts) {
+    assert.equal("ready" in part, false);
+    assert.equal("working" in part, false);
+  }
+});

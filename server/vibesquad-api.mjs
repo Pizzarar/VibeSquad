@@ -43,6 +43,7 @@ import { prepareQuietHoursExemption } from "./quiet-hours.mjs";
 import { withKeepBuildingTeam, foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsRegistry, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
+import { TIMELINE_PROMISES_PATH, isValidTeamId, listTimelinePromises } from "./timeline-promises.mjs";
 import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
@@ -699,6 +700,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
       : urlOrPath;
   if (STUDIO_ROUTE.test(path)) return true; // Studio working-tree content, including paired owner devices
   if (path === RETURN_PATH || path === "/__vibesquad/leave" || isSchedulerPath(path)) return true;
+  if (path === TIMELINE_PROMISES_PATH) return true; // timeline promises: same owner-only access rule as existing Timeline read routes
   if (path === "/__vibesquad/push/vapid-public-key") return true; // creates and writes vapid.json on first call
   if (path === "/__vibesquad/devices" || path === "/__vibesquad/pair/pending") return true; // X1 E4a M3: device inventory, pending pairings
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
@@ -2510,6 +2512,28 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
       return sendJson(res, e.status, { ok: false, error: String(e.message ?? e) });
     }
     return sendCaughtError(req, res, e, "commitments", { rootDir });
+  }
+}
+
+async function handleTimelinePromises(req, res, caller, rootDir, opts) {
+  if (caller.kind !== "owner") return sendJson(res, 403, { error: "timeline promises require owner" });
+  if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
+  const team = String(new URL(req.url, "http://x").searchParams.get("team") ?? "").trim();
+  if (!team) return sendJson(res, 400, { error: "team query parameter is required" });
+  if (!isValidTeamId(team)) return sendJson(res, 400, { error: "invalid team" });
+  try {
+    const backend = opts.backend ?? sharedRunnerBackend();
+    const agents = await backend.listAgents().catch(() => []);
+    const promises = listTimelinePromises(team, { homeDir: opts.homeDir, agents });
+    return sendFor(req, res, 200, { promises }, rootDir);
+  } catch (error) {
+    if (error?.code === "TIMELINE_PROMISES_CORRUPT") {
+      return sendJson(res, 500, { error: error.message, code: error.code });
+    }
+    if (error?.status >= 400 && error?.status < 500) {
+      return sendJson(res, error.status, { error: error.message, ...(error.code ? { code: error.code } : {}) });
+    }
+    return sendServerError(res, error, "timeline promises");
   }
 }
 
@@ -4638,6 +4662,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     }
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
     if (isSchedulerPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
+    if (path === TIMELINE_PROMISES_PATH) return handleTimelinePromises(req, res, caller, rootDir, opts);
     if (path === "/__vibesquad/leave") {
       if (caller.kind !== "owner") return sendJson(res, 403, { error: "leave digest requires owner" });
       if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
