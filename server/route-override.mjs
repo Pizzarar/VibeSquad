@@ -67,6 +67,7 @@ export const OVERRIDE_AUTH_REF = "vs.override-auth-ref";
 export const REVIEW_OVERRIDE_UNAUTHORIZED = "REVIEW_OVERRIDE_UNAUTHORIZED";
 export const REVIEW_DECISION_TTL_MS = 15 * 60_000;
 export const REVIEW_OVERRIDE_MAX_WINDOW_MS = 12 * 60 * 60_000;
+const UNASSIGNED_TEAM = "unassigned";
 
 const field = value => typeof value === "string" ? value.trim() : "";
 
@@ -76,7 +77,10 @@ export async function reviewOverrideGrant({ caller, team, reason, ref, authorize
   const why = field(reason);
   const reference = field(ref);
   const owner = caller?.kind === "owner";
-  const sameTeam = caller?.kind === "agent" && caller.id && team && caller.team === team;
+  const callerTeam = field(caller?.team);
+  const rawTeam = field(team);
+  const effectiveTeam = rawTeam && rawTeam !== UNASSIGNED_TEAM ? rawTeam : callerTeam;
+  const sameTeam = caller?.kind === "agent" && caller.id && effectiveTeam && effectiveTeam !== UNASSIGNED_TEAM && callerTeam === effectiveTeam;
   const id = owner ? "owner" : caller?.id || "unknown";
   let auth = "";
   let grantModel = "";
@@ -130,6 +134,7 @@ export function reviewOverrideMetric(grant, provider, model, lane = "") {
  */
 export const REVIEW_OVERRIDE_AUTH_TOKEN = "review-override-auth";
 const REVIEW_OVERRIDE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const REVIEW_OVERRIDE_LANE_ID = /^@?[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const REVIEW_OVERRIDE_LANE_GLOB = /^[A-Za-z0-9][A-Za-z0-9._:-]*\*$/;
 const REVIEW_OVERRIDE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const REVIEW_OVERRIDE_ISO_UTC = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/;
@@ -164,7 +169,7 @@ export function parseReviewOverrideAuth(text) {
   const hasWindowForm = "lanes" in out || "until" in out || "model" in out;
   if (hasCallerForm && hasWindowForm) return null;
   if (hasCallerForm) {
-    if (fields.length !== 2 || !REVIEW_OVERRIDE_ID.test(out.caller || "") || !REVIEW_OVERRIDE_ID.test(out.lane || "")) return null;
+    if (fields.length !== 2 || !REVIEW_OVERRIDE_ID.test(out.caller || "") || !REVIEW_OVERRIDE_LANE_ID.test(out.lane || "")) return null;
     return { caller: out.caller, lane: out.lane, note };
   }
   if (!("lanes" in out) || !("until" in out)) return null;
@@ -218,17 +223,27 @@ export function reviewOverrideAuthMatches(text, caller, lane) {
 /**
  * Match either a caller-bound 15-min record or a standing lane-scoped window record (max 12h cap).
  * @param {string} text
- * @param {{ caller?: string, lane?: string, model?: string, issuedAt?: number, now?: number }} [opts]
+ * @param {{ caller?: string, lane?: string, model?: string, issuedAt?: number, now?: number, canonicalizeLane?: (lane: string) => string }} [opts]
  * @returns {"" | "caller" | "window"}
  */
-export function matchReviewOverrideAuth(text, { caller = "", lane = "", model = "", issuedAt = NaN, now = Date.now() } = {}) {
+export function matchReviewOverrideAuth(text, { caller = "", lane = "", model = "", issuedAt = NaN, now = Date.now(), canonicalizeLane } = {}) {
   const rec = parseReviewOverrideAuth(text);
   if (!rec || !lane || !Number.isFinite(issuedAt) || issuedAt > now) return "";
+  const canon = (value) => {
+    const raw = String(value ?? "").trim();
+    if (!raw) return "";
+    if (typeof canonicalizeLane !== "function") return raw;
+    const resolved = String(canonicalizeLane(raw) ?? "").trim();
+    return resolved || raw;
+  };
+  const targetLane = canon(lane);
+  if (!targetLane) return "";
   if ("caller" in rec) {
-    if (!caller || rec.caller !== caller || rec.lane !== lane) return "";
+    const recLane = canon(rec.lane);
+    if (!caller || rec.caller !== caller || recLane !== targetLane) return "";
     return now - issuedAt < REVIEW_DECISION_TTL_MS ? "caller" : "";
   }
-  if (!reviewOverrideLaneMatches(rec.lanes, lane)) return "";
+  if (!reviewOverrideLaneMatches(rec.lanes, targetLane)) return "";
   const untilMs = parseIsoUtc(rec.until);
   if (!Number.isFinite(untilMs) || untilMs <= issuedAt || untilMs - issuedAt > REVIEW_OVERRIDE_MAX_WINDOW_MS) return "";
   if (now >= untilMs) return "";
@@ -269,7 +284,7 @@ export function formatReviewOverrideAuth({ caller, lane, note } = {}) {
   const c = String(caller ?? "").trim();
   const l = String(lane ?? "").trim();
   if (!REVIEW_OVERRIDE_ID.test(c)) throw new Error(`review-override-auth: invalid caller id "${c}"`);
-  if (!REVIEW_OVERRIDE_ID.test(l)) throw new Error(`review-override-auth: invalid lane id "${l}"`);
+  if (!REVIEW_OVERRIDE_LANE_ID.test(l)) throw new Error(`review-override-auth: invalid lane id "${l}"`);
   const n = String(note ?? "").trim();
   return `${REVIEW_OVERRIDE_AUTH_TOKEN} caller=${c} lane=${l}${n ? "; " + n : ""}`;
 }

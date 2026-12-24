@@ -1456,6 +1456,18 @@ async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string):
   return isLiveOverlordWinner(entries.map((e: { agent: AgentSnap }) => e.agent), loadTeams(), team, issuer);
 }
 
+// Resolve a lane @code, alias, name or id strictly within `team` so cross-team handles never collide.
+function canonicalOverrideLane(rawLane: string, teams: ReturnType<typeof loadTeams>, team: string): string {
+  const s = String(rawLane ?? "").trim();
+  if (!s) return "";
+  const teamLower = String(team ?? "").trim().toLowerCase();
+  const teamRec = teams.find((t) => String(t.id ?? "").trim().toLowerCase() === teamLower);
+  if (!teamRec) return s;
+  const hit = findLaneInRegistry(s, [teamRec], teamRec.id);
+  if (hit && !isRemovedLane(hit.lane) && hit.lane?.id) return String(hit.lane.id).trim();
+  return s;
+}
+
 // Match the exact ISO timestamp and a typed review-override-auth record (idea-2947 / idea-2992,
 // route-override.mjs matchReviewOverrideAuth): either a 15-min caller+lane record or a standing
 // lane-glob+until[+model] window (capped at 12h). A trailing "; note" is ignored, but a quoted
@@ -1468,6 +1480,8 @@ async function independentDecision(
   const now = Date.now();
   if (!Number.isFinite(issued) || new Date(issued).toISOString() !== ref || issued > now ||
       now - issued >= REVIEW_OVERRIDE_MAX_WINDOW_MS) return null;
+  const teams = loadTeams();
+  const canonicalizeLane = (value: string) => canonicalOverrideLane(value, teams, team);
   const input = fs.createReadStream(logPath(team), { encoding: "utf8" });
   try {
     for await (const line of createInterface({ input, crlfDelay: Infinity })) {
@@ -1476,13 +1490,13 @@ async function independentDecision(
       try { row = JSON.parse(line); } catch { continue; }
       if (row?.ts === ref && row.type === "decision" && typeof row.agent === "string" &&
           row.agent && row.agent !== caller) {
-        const matched = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now() });
+        const matched = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now(), canonicalizeLane });
         if (!matched) continue;
         // M1 (idea-2992): require BOTH the write-time verified authority stamp AND the live issuer check.
         const expectedAuthority = row.agent.startsWith("rn-") ? "overlord" : "owner";
         if (row.reviewOverrideAuthority !== expectedAuthority) return null;
         if (!await reviewDecisionIssuer(paseo, team, row.agent)) return null;
-        const verified = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now() });
+        const verified = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now(), canonicalizeLane });
         if (!verified) return null;
         const parsed = parseReviewOverrideAuth(row.text);
         const model = parsed && "model" in parsed ? parsed.model : "";
@@ -3354,7 +3368,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // runner-assigned team/lane.
           const assignedTeam = isAgentCaller
             ? (caller.team ? teamIdOf(caller.team, currentTeams()) : UNASSIGNED_TEAM_ID)
-            : (requestedScope?.team || UNASSIGNED_TEAM_ID);
+            : (requestedScope?.team || (caller?.team ? teamIdOf(caller.team, currentTeams()) : "") || UNASSIGNED_TEAM_ID);
           const assignedLane = isAgentCaller
             ? (caller.overlord ? (overrideLane || caller.lane || "") : (caller.lane || ""))
             : (requestedScope?.lane || "");
