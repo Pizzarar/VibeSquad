@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   buildDeployStatusAnnouncement,
   buildDeploySteps,
+  classifyDeployPollResponse,
   describeDeployFailure,
   describeDeployPhase,
   formatBuildSource,
@@ -13,6 +14,7 @@ import {
   isTerminalDeployPhase,
   isValidJobId,
   isValidProjectSlug,
+  nextDeployPollDelayMs,
   parseBranchSuggestions,
   parseDeployJob,
   parseDeployJobResponse,
@@ -185,8 +187,46 @@ test("describeDeployFailure maps MISSING_TOOLCHAIN, CANCELLED_INSTALL_IN_FLIGHT,
   assert.equal(buildFail.title, "The app could not be built");
   assert.equal(buildFail.details, "error[E0425]: cannot find value");
 
-  const authFail = describeDeployFailure({ status: 403, error: "owner only" });
-  assert.equal(authFail.title, "Access refused");
+  const auth401 = describeDeployFailure({ status: 401, error: "not signed in" });
+  assert.equal(auth401.title, "Sign in to continue");
+
+  const auth403 = describeDeployFailure({ status: 403, error: "owner only" });
+  assert.equal(auth403.title, "Access refused");
+
+  const notFound = describeDeployFailure({ code: "NOT_FOUND", status: 404, error: "job not found" });
+  assert.equal(notFound.title, "Build is no longer known");
+  assert.equal(notFound.tone, "warn");
+  assert.ok(notFound.nextStep.includes("Start it again"));
+
+  const notFoundStatusOnly = describeDeployFailure({ status: 404 });
+  assert.equal(notFoundStatusOnly.title, "Build is no longer known");
+});
+
+test("nextDeployPollDelayMs backs off and caps; classifyDeployPollResponse stops on 404/401/403 and retries only 5xx/network", () => {
+  assert.equal(nextDeployPollDelayMs(0), 1000);
+  assert.equal(nextDeployPollDelayMs(1), 2000);
+  assert.equal(nextDeployPollDelayMs(2), 4000);
+  assert.equal(nextDeployPollDelayMs(3), 8000);
+  assert.equal(nextDeployPollDelayMs(4), 15000);
+  assert.equal(nextDeployPollDelayMs(20), 15000);
+
+  assert.deepEqual(classifyDeployPollResponse({ ok: true, status: 200 }), { action: "accept" });
+  assert.deepEqual(classifyDeployPollResponse({ ok: false, status: 404, code: "NOT_FOUND" }), { action: "reconcile_not_found" });
+  assert.deepEqual(classifyDeployPollResponse({ ok: false, status: 500 }), { action: "retry_backoff" });
+  assert.deepEqual(classifyDeployPollResponse({ ok: false, status: 503 }), { action: "retry_backoff" });
+  assert.deepEqual(classifyDeployPollResponse({ ok: false, networkError: true }), { action: "retry_backoff" });
+
+  const stop401 = classifyDeployPollResponse({ ok: false, status: 401, error: "not signed in" });
+  assert.equal(stop401.action, "stop_error");
+  assert.equal(stop401.error.title, "Sign in to continue");
+
+  const stop403 = classifyDeployPollResponse({ ok: false, status: 403, error: "owner only" });
+  assert.equal(stop403.action, "stop_error");
+  assert.equal(stop403.error.title, "Access refused");
+
+  const stop400 = classifyDeployPollResponse({ ok: false, status: 400, code: "BAD_REF" });
+  assert.equal(stop400.action, "stop_error");
+  assert.equal(stop400.error.title, "Branch not found");
 });
 
 test("shouldPollDeploy and shouldAcceptDeployResponse gate polling and ignore stale device answers", () => {

@@ -16,6 +16,49 @@ export const DEPLOY_PHASES = [
 export type DeployPhase = (typeof DEPLOY_PHASES)[number];
 
 export const DEPLOY_POLL_INTERVAL_MS = 1000;
+export const DEPLOY_POLL_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
+
+/** Returns the next polling delay in ms based on consecutive transient failures (0 = normal interval). */
+export function nextDeployPollDelayMs(consecutiveFailures: number): number {
+  if (!Number.isFinite(consecutiveFailures) || consecutiveFailures <= 0) {
+    return DEPLOY_POLL_INTERVAL_MS;
+  }
+  const idx = Math.min(Math.floor(consecutiveFailures), DEPLOY_POLL_BACKOFF_MS.length - 1);
+  return DEPLOY_POLL_BACKOFF_MS[idx];
+}
+
+export type DeployPollOutcome =
+  | { action: "accept" }
+  | { action: "reconcile_not_found" }
+  | { action: "stop_error"; error: DeployErrorView }
+  | { action: "retry_backoff" };
+
+/** Classifies a GET /deploy/<jobId> poll response status so 404/401/403 stop cleanly and only 5xx/network retry. */
+export function classifyDeployPollResponse(opts: {
+  ok: boolean;
+  status?: number;
+  networkError?: boolean;
+  code?: string | null;
+  error?: string | null;
+}): DeployPollOutcome {
+  if (opts.networkError) return { action: "retry_backoff" };
+  if (opts.ok) return { action: "accept" };
+  const status = opts.status ?? 0;
+  if (status === 404) return { action: "reconcile_not_found" };
+  if (status === 401 || status === 403) {
+    return {
+      action: "stop_error",
+      error: describeDeployFailure({ code: opts.code, error: opts.error, status }),
+    };
+  }
+  if (status >= 500 || status === 0) {
+    return { action: "retry_backoff" };
+  }
+  return {
+    action: "stop_error",
+    error: describeDeployFailure({ code: opts.code, error: opts.error, status }),
+  };
+}
 const JOB_ID_RE = /^dep_[A-Za-z0-9_-]{4,64}$/;
 const HEX_COMMIT_RE = /^[0-9a-f]{7,40}$/i;
 const PROJECT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
@@ -284,8 +327,8 @@ export function describeDeployFailure(opts: {
     return {
       title: "This computer can't build Android apps yet",
       nextStep: missingItems.length > 0
-        ? "Install the missing Android tools below, then try again."
-        : "Install the Android SDK, NDK, Java, and Rust Android build support on this computer, then try again.",
+        ? "Copy this list and share it in chat or with whoever set up this computer, then try again once the tools are installed."
+        : "Ask in chat to have the Android SDK, NDK, Java, and Rust Android build tools installed on this computer, then try again.",
       missingItems,
       details,
       tone: "err",
@@ -322,13 +365,33 @@ export function describeDeployFailure(opts: {
     };
   }
 
-  if (opts.status === 401 || opts.status === 403) {
+  if (opts.status === 401) {
+    return {
+      title: "Sign in to continue",
+      nextStep: "Sign in on this computer or re-open VibeSquad, then try again.",
+      missingItems: [],
+      details,
+      tone: "err",
+    };
+  }
+
+  if (opts.status === 403) {
     return {
       title: "Access refused",
       nextStep: "Only the owner on this computer can build and install branches on a phone.",
       missingItems: [],
       details,
       tone: "err",
+    };
+  }
+
+  if (code === "NOT_FOUND" || (opts.status === 404 && !code)) {
+    return {
+      title: "Build is no longer known",
+      nextStep: "The server no longer has a record of this build. Start it again when you're ready.",
+      missingItems: [],
+      details,
+      tone: "warn",
     };
   }
 
