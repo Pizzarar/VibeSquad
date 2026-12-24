@@ -751,8 +751,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     if (land.sel && land.view) {
       if (land.view.team.id !== view?.team.id) onSelectSquad(land.view.team.id);
       if (mockSingleBar && land.sel.laneId === "_overlord") {
-        if (coldUsage.current) coldUsage.current = false;
-        else { setProjectOverview(false); setMode("project"); focusOneChat(activeAgentId); }
+        const skipForUsage = coldUsage.current && url0?.agent !== activeAgentId;
+        coldUsage.current = false;
+        if (!skipForUsage) { setProjectOverview(false); setMode("project"); focusOneChat(activeAgentId); }
         return;
       }
       setSelectedLaneId(land.sel.laneId);

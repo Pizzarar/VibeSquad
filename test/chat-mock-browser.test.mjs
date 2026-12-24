@@ -187,7 +187,7 @@ test("new look: View and Apply name the proposal by title on desktop; the phone 
     ]) {
       const read = new Set();
       const { page } = await openPage({
-        url: `${baseUrl}/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs&a3fixture=1`,
+        url: `${baseUrl}/?demo=1&riff=1&team=vibesquad&agent=demo-bs-vs&a3fixture=1`,
         routes: null,
         contextOptions: { viewport },
         initScript: 'localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.vibePicked", "1");',
@@ -505,5 +505,20 @@ test("mock desktop: Overlord link focuses One Chat instead of mounting Overlord 
     const sNo = await stateOf(pNo);
     assert.equal(sNo.chatCol, 1, "without Overlord, RiffBot link still opens chat column");
     await pNo.close();
+
+    // 6. Cold Overlord link with ?focus=usage (coldUsage set) still opens One Chat on desktop;
+    //    bare ?focus=usage without an Overlord link stays on Usage.
+    const pCold = await openWith(`/?team=vibesquad&agent=${OVERLORD}&focus=usage`);
+    const sCold = await stateOf(pCold);
+    assert.equal(sCold.cockpit, true, "cold Overlord link with focus=usage opens cockpit");
+    assert.equal(sCold.chatCol, 0, "cold Overlord link with focus=usage does not open a second chat column");
+    assert.equal(sCold.overlordChat, 1, "cold Overlord link with focus=usage mounts One Chat once");
+    assert.equal(await pCold.locator(".usage-mock-frame").count(), 0, "cold Overlord link does not stay on Usage");
+    await pCold.close();
+
+    const pUsage = await openWith(`/?team=vibesquad&focus=usage`);
+    await pUsage.locator(".usage-mock-frame").waitFor();
+    assert.equal(await pUsage.locator(".usage-mock-frame").isVisible(), true, "bare ?focus=usage stays on Usage");
+    await pUsage.close();
   });
 });
