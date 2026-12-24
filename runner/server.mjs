@@ -311,11 +311,12 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (req.method === 'GET') {
           if (url.searchParams.get('full') !== '1') return json(res, 200, { ids: runner.list() });
           const writeSeq = { boot: writes.boot, seq: writes.seq }; // taken before the scan: every write it counts is in the answer
-          const scanned = await runner.statusAllAsync(); // async: yields between slices so a full scan never stalls POST /agents
+          const wantArchived = url.searchParams.get('archived') !== '0';
+          const scanned = await runner.statusAllAsync(undefined, { includeArchived: wantArchived }); // async: yields between slices so a full scan never stalls POST /agents
           const all = isAgent ? { ...scanned, agents: scanned.agents.map(seatStatusFor) } : scanned; // @Dra M3b fix5 L1
           // archived=0: leave archived records out (most of a long-lived roster). Serialising them here and parsing them in the
           // VS server on every roster read stalled the server's event loop (unit-loop-stall). `ids` stays complete.
-          return json(res, 200, url.searchParams.get('archived') === '0' ? { ids: all.ids, agents: all.agents.filter((a) => !a.archivedAt), writeSeq } : { ...all, writeSeq });
+          return json(res, 200, wantArchived ? { ...all, writeSeq } : { ids: all.ids, agents: all.agents.filter((a) => !a.archivedAt), writeSeq });
         }
       }
       const id = parts[1];

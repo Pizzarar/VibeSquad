@@ -75,6 +75,8 @@ export function rosterCovers(read, now) {
 
 /** Roster work on the serialized live chain waits at most this long on the runner; a timeout takes the same path as a failed fetch. */
 const ROSTER_FETCH_MS = 8000;
+const ROSTER_CACHE_TTL_MS = 2000;
+const AGENT_CACHE_MAX = 40_000;
 const SEED_RETRY_BASE_MS = 1000;
 const SEED_RETRY_MAX_MS = 10_000;
 const bounded =(p, ms = ROSTER_FETCH_MS) => {
@@ -246,6 +248,19 @@ export function toAgent(rec) {
     workspaceId: null,
     backend: "runner",
   };
+}
+
+/** Cache key for toAgent() covering every field that can change without bumping lastSeq. */
+function recCacheKey(r) {
+  const ot = r.openTool;
+  const q = r.queued;
+  const p = r.pendingPermissions;
+  const u = r.usage;
+  let perms = "";
+  if (p?.length) {
+    for (let i = 0; i < p.length; i++) perms += `${i ? "," : ""}${p[i].id}:${p[i].toolName ?? ""}`;
+  }
+  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted ? 1 : 0}` : ""}`;
 }
 
 /**
@@ -1277,6 +1292,9 @@ export class RunnerBackend {
     Object.defineProperty(this, "progressCache", { value: new Map() }); // rec.id -> { lastSeq, lastPromptAt, lastProgressAt }
     Object.defineProperty(this, "whosFlights", { value: new Map() }); // lane -> { running, queued }: refreshLaneWhosHere coalescing
     Object.defineProperty(this, "rosterFlights", { value: new Map() }); // route -> { seq, p, runnerSeq }: the roster read in flight (rosterGet)
+    Object.defineProperty(this, "rosterCache", { value: new Map() }); // route -> { clientSeq, runnerSeq, recs, at }: short-lived cache while live stream invalidates
+    Object.defineProperty(this, "rosterCacheState", { value: { gen: 0 } }); // bumped on every invalidation so an in-flight read cannot repopulate stale data
+    Object.defineProperty(this, "agentCache", { value: new Map() }); // rec.id -> { key, entry }: memoized toAgent() entry keyed on lastSeq + volatile fields
     Object.defineProperty(this, "rosterSeqOf", { value: new WeakMap() }); // roster recs / listAgents() result -> the runner { boot, seq } its read saw
     Object.defineProperty(this, "live", { value: { stream: null, chain: Promise.resolve(), turn: new Map(), gen: 0, retry: { timer: null, n: 0 }, seedTimers: new Map(), seeded: new Set(), hwm: null, known: new Map(), archived: new Set(), emitted: new WeakSet(), tools: new Map() } });
   }
@@ -1621,14 +1639,31 @@ export class RunnerBackend {
     return p;
   }
 
+  /** Memoized { agent, project: null } for a runner record. Bypasses cache when lastSeq is absent (e.g. minimal test fakes). */
+  _entryFor(r) {
+    if (r?.id && Number.isFinite(r.lastSeq)) {
+      const key = recCacheKey(r);
+      const hit = this.agentCache.get(r.id);
+      if (hit && hit.key === key) return hit.entry;
+      const entry = { agent: toAgent(r), project: null };
+      if (this.agentCache.size >= AGENT_CACHE_MAX) this.agentCache.clear();
+      this.agentCache.set(r.id, { key, entry });
+      return entry;
+    }
+    return { agent: toAgent(r), project: null };
+  }
+
   async fetchAgents(opts = {}) {
     const includeArchived = opts?.filter?.includeArchived;
     const recs = await this.fetchAllRecs(undefined, { archived: !!includeArchived });
     // Archived records are dropped before toAgent (most of a long-lived roster is archived; converting them all on every
     // read was a hot spot on the server loop). Same result: toAgent's archivedAt is set exactly when rec.archivedAt is a number.
-    const entries = recs
-      .filter((r) => r && (includeArchived || !Number.isFinite(r.archivedAt)))
-      .map((r) => ({ agent: toAgent(r), project: null }));
+    const entries = [];
+    for (let i = 0; i < recs.length; i++) {
+      const r = recs[i];
+      if (!r || (!includeArchived && Number.isFinite(r.archivedAt))) continue;
+      entries.push(this._entryFor(r));
+    }
     return { entries, writeSeq: this.rosterSeqOf.get(recs) };
   }
 
@@ -1936,6 +1971,7 @@ export class RunnerBackend {
       if (!this.listeners.size && this.live.stream) {
         this.live.stream.close();
         this.live.stream = null;
+        this.invalidateRosterCache();
         clearTimeout(this.live.retry.timer);
         this.live.retry.n = 0;
         for (const t of this.live.seedTimers.values()) clearTimeout(t);
@@ -2008,6 +2044,7 @@ export class RunnerBackend {
 
   /** On (re)connect: remember every agent's status (so the first transition after it is detected) and publish the full roster. */
   async seedRoster(gen) {
+    this.invalidateRosterCache();
     let agents;
     let recs = null;
     try {
@@ -2087,6 +2124,13 @@ export class RunnerBackend {
       const probe = this.rc.runnerWriteSeq?.();
       return probe ? this.joinRosterRead(route, cur, probe) : cur.p;
     }
+    const cached = this.live.stream ? this.rosterCache.get(route) : null;
+    if (cached && seq !== undefined && cached.clientSeq === seq && Date.now() - cached.at < ROSTER_CACHE_TTL_MS) {
+      const probe = this.rc.runnerWriteSeq?.();
+      if (probe) {
+        return probe.then((now) => (rosterCovers(cached.runnerSeq, now) ? cached.recs : this.rosterRead(route)));
+      }
+    }
     return this.rosterRead(route);
   }
 
@@ -2102,21 +2146,42 @@ export class RunnerBackend {
     return this.rosterRead(route);
   }
 
+  invalidateRosterCache() {
+    this.rosterCache.clear();
+    this.rosterCacheState.gen += 1;
+  }
+
   /** Start a roster read and publish it as the in-flight read for `route`. */
   rosterRead(route) {
     const flights = this.rosterFlights;
-    const flight = { seq: this.rc.writeSeq, p: null, runnerSeq: undefined };
+    const flight = { seq: this.rc.writeSeq, cacheGen: this.rosterCacheState.gen, p: null, runnerSeq: undefined };
     flight.p = (async () => {
       const res = await this.rc.request("GET", route);
       let recs;
-      if (Array.isArray(res.agents)) recs = res.agents.filter(Boolean).map((r) => this.progressFor(r));
-      else {
+      if (Array.isArray(res.agents)) {
+        recs = [];
+        for (let i = 0; i < res.agents.length; i++) {
+          const r = res.agents[i];
+          if (!r) continue;
+          if (r.status === "starting" || r.status === "queued") this.progressFor(r);
+          recs.push(r);
+        }
+      } else {
         const one = await Promise.all((res.ids ?? []).map((id) => this.rc.request("GET", `/agents/${encodeURIComponent(id)}`).catch(() => null)));
-        recs = one.filter(Boolean).map((r) => this.progressFor(r));
+        recs = [];
+        for (let i = 0; i < one.length; i++) {
+          const r = one[i];
+          if (!r) continue;
+          if (r.status === "starting" || r.status === "queued") this.progressFor(r);
+          recs.push(r);
+        }
       }
       if (res.writeSeq) {
         flight.runnerSeq = res.writeSeq;
         this.rosterSeqOf.set(recs, res.writeSeq);
+        if (this.live.stream && flight.seq !== undefined && flight.cacheGen === this.rosterCacheState.gen) {
+          this.rosterCache.set(route, { clientSeq: flight.seq, runnerSeq: res.writeSeq, recs, at: Date.now() });
+        }
       }
       return recs;
     })();
@@ -2260,6 +2325,7 @@ export class RunnerBackend {
     // It must run before the archived gate below, or the revived worker's events (status running, turn edges) stay swallowed
     // and subscribers (the watch engine, push) keep reading it as archived with its previous turn's final message.
     if (e.type === "unarchive") {
+      this.invalidateRosterCache();
       this.live.archived.delete(id);
       const agent = (await bounded(this.fetchAgent(id)).catch(() => null))?.agent;
       if (agent) {
@@ -2289,6 +2355,7 @@ export class RunnerBackend {
       else if (fault?.kind === "binary-missing") await this.capOnProviderError(id, e); // idea-826: binary-missing on error
       return;
     }
+    this.invalidateRosterCache();
     if (e.type === "archive") {
       this.live.archived.add(id);
       if (t0 && !(t0.status === "running" || t0.status === "initializing" || t0.awaiting)) this.live.turn.delete(id); // an open turn is kept until its exit closes it
