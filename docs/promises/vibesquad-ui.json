@@ -1,0 +1,396 @@
+{
+  "id": "vibesquad-ui",
+  "title": "VibeSquad's UI is complete",
+  "detail": "Every screen is made and you can open it, click around and test it. It doesn't have to be hooked up yet.",
+  "order": 1,
+  "groups": [
+    {
+      "id": "around-every-page",
+      "title": "Around every page"
+    },
+    {
+      "id": "running-the-work",
+      "title": "Running the work"
+    },
+    {
+      "id": "making-things",
+      "title": "Making things"
+    },
+    {
+      "id": "testing-and-shipping",
+      "title": "Testing and shipping"
+    }
+  ],
+  "parts": [
+    {
+      "id": "top-bar-and-rail",
+      "title": "Top bar and rail",
+      "groupId": "around-every-page",
+      "image": "/ui/promise/top-bar-and-rail.webp",
+      "pieces": [
+        {
+          "id": "project-switcher-and-station-tabs",
+          "text": "Project switcher and station tabs",
+          "done": true
+        },
+        {
+          "id": "hold-button-with-confirm-dialog",
+          "text": "Hold button with confirm dialog",
+          "done": true
+        },
+        {
+          "id": "more-menu-with-search-and-shortcuts",
+          "text": "More menu with search and shortcuts",
+          "done": true
+        }
+      ]
+    },
+    {
+      "id": "one-chat",
+      "title": "One chat",
+      "groupId": "around-every-page",
+      "image": "/ui/promise/one-chat.webp",
+      "pieces": [
+        {
+          "id": "message-box-with-attachments",
+          "text": "Message box with file and image attachments",
+          "done": true
+        },
+        {
+          "id": "queued-message-banner",
+          "text": "Queued message banner with send now and cancel",
+          "done": true
+        },
+        {
+          "id": "dictation-and-slash-menu",
+          "text": "Dictation button and slash command menu",
+          "done": true
+        }
+      ]
+    },
+    {
+      "id": "home",
+      "title": "Home",
+      "groupId": "running-the-work",
+      "image": "/ui/promise/home.webp",
+      "pieces": [
+        {
+          "id": "status-strip",
+          "text": "Status strip for Decide, Try, working and promised",
+          "done": true
+        },
+        {
+          "id": "start-here-try-away-lists",
+          "text": "Start here, Ready to try and While you were away lists",
+          "done": true
+        },
+        {
+          "id": "limits-and-project-cards",
+          "text": "Limits panel and project cards",
+          "done": true
+        }
+      ]
+    },
+    {
+      "id": "decide",
+      "title": "Decide",
+      "groupId": "running-the-work",
+      "image": "/ui/promise/decide.webp",
+      "pieces": [
+        {
+          "id": "decision-cards-with-sources",
+          "text": "Decision cards with expandable source excerpts",
+          "done": true
+        },
+        {
+          "id": "active-review-waivers",
+          "text": "Active review waivers with revoke control",
+          "done": true
+        },
+        {
+          "id": "answer-notices-dock",
+          "text": "Answer notices dock with dismiss controls",
+          "done": true
+        }
+      ]
+    },
+    {
+      "id": "timeline",
+      "title": "Timeline",
+      "groupId": "running-the-work",
+      "image": "/ui/promise/timeline.webp",
+      "pieces": [
+        {
+          "id": "rows-open-to-their-pieces",
+          "text": "Rows open to their pieces",
+          "done": true
+        },
+        {
+          "id": "workers-show-where-work-is-happening",
+          "text": "Workers show where work is happening",
+          "done": true
+        },
+        {
+          "id": "shows-a-promise-and-all-its-parts",
+          "text": "Shows a promise and all its parts",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "feature-page",
+      "title": "Feature page",
+      "groupId": "running-the-work",
+      "image": "/ui/promise/feature-page.webp",
+      "pieces": [
+        {
+          "id": "plan-done-when-and-on-it",
+          "text": "The plan, done when, and who is on it",
+          "done": true
+        },
+        {
+          "id": "made-cost-and-touches",
+          "text": "Made so far, cost so far, and what it touches",
+          "done": true
+        },
+        {
+          "id": "ask-overlord-and-park",
+          "text": "Ask Overlord and park controls",
+          "done": true
+        },
+        {
+          "id": "the-picture-of-the-plan",
+          "text": "The picture of the plan",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "conference",
+      "title": "Conference",
+      "groupId": "making-things",
+      "image": "/ui/promise/conference.webp",
+      "pieces": [
+        {
+          "id": "squad-rooms-and-creation",
+          "text": "Squad rooms list with new room creation",
+          "done": true
+        },
+        {
+          "id": "rounds-and-seat-replies",
+          "text": "Rounds showing seat replies and image notes",
+          "done": true
+        },
+        {
+          "id": "context-panel-docs",
+          "text": "Context panel with attached and renameable docs",
+          "done": true
+        }
+      ]
+    },
+    {
+      "id": "wireframe",
+      "title": "Wireframe",
+      "groupId": "making-things",
+      "image": "/ui/promise/wireframe.webp",
+      "pieces": [
+        {
+          "id": "screen-picker-and-view-tabs",
+          "text": "Screen picker and view tabs",
+          "done": true
+        },
+        {
+          "id": "step-navigation-bar",
+          "text": "Step navigation bar for wireframe loop",
+          "done": true
+        },
+        {
+          "id": "mock-boxes-and-diff-panels",
+          "text": "Mock, boxes, and diff panels",
+          "done": true
+        },
+        {
+          "id": "accept-or-undo-after-build",
+          "text": "Accept or undo after a screen is built",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "blueprint",
+      "title": "Blueprint",
+      "groupId": "making-things",
+      "image": "/ui/promise/blueprint.webp",
+      "pieces": [
+        {
+          "id": "searchable-map-and-filters",
+          "text": "Searchable map with health filters and zoom",
+          "done": true
+        },
+        {
+          "id": "inspector-problems-buttons-links",
+          "text": "Inspector showing problems, buttons and links",
+          "done": true
+        },
+        {
+          "id": "connect-and-rewire-composer",
+          "text": "Connect and rewire composer for unwired buttons",
+          "done": true
+        },
+        {
+          "id": "opening-a-screen-from-the-map",
+          "text": "Opening a screen from the map",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "darkroom",
+      "title": "Darkroom",
+      "groupId": "making-things",
+      "image": "/ui/promise/darkroom.webp",
+      "pieces": [
+        {
+          "id": "searchable-art-board",
+          "text": "Searchable art board with status, kind and sort filters",
+          "done": true
+        },
+        {
+          "id": "zoomable-image-stage",
+          "text": "Zoomable image stage with annotations",
+          "done": true
+        },
+        {
+          "id": "request-missing-art",
+          "text": "Request missing art and track incoming takes",
+          "done": true
+        }
+      ]
+    },
+    {
+      "id": "gallery",
+      "title": "Gallery",
+      "groupId": "making-things",
+      "image": "/ui/promise/gallery.webp",
+      "pieces": [
+        {
+          "id": "theme-toggle-for-cast",
+          "text": "Dark and light theme toggle for cast preview",
+          "done": true
+        },
+        {
+          "id": "colours-art-rules-tiny-preview",
+          "text": "Colours, art rules and 16px tiny-read preview",
+          "done": true
+        },
+        {
+          "id": "project-pictures-and-mascot-cast",
+          "text": "Project pictures and agent mascot cast grids",
+          "done": true
+        },
+        {
+          "id": "picking-which-look-a-role-uses",
+          "text": "Picking which look a role uses",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "storybook",
+      "title": "Storybook",
+      "groupId": "making-things",
+      "image": "/ui/promise/storybook.webp",
+      "pieces": [
+        {
+          "id": "searchable-outline",
+          "text": "Searchable outline grouped by section",
+          "done": true
+        },
+        {
+          "id": "story-graph-and-dialogue",
+          "text": "Story graph view and dialogue scene support",
+          "done": true
+        },
+        {
+          "id": "story-card-simulator-deep-link",
+          "text": "Story card with simulator and deep link",
+          "done": true
+        }
+      ]
+    },
+    {
+      "id": "try",
+      "title": "Try",
+      "groupId": "testing-and-shipping",
+      "image": "/ui/promise/try.webp",
+      "pieces": [
+        {
+          "id": "build-picker-and-recent-list",
+          "text": "Build picker and recently finished list",
+          "done": true
+        },
+        {
+          "id": "drawing-marks-and-session-timeline",
+          "text": "Drawing marks on a build and session timeline",
+          "done": true
+        },
+        {
+          "id": "live-tuning",
+          "text": "Live tuning",
+          "done": false
+        },
+        {
+          "id": "games-in-their-own-window",
+          "text": "Games that run in their own window",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "usage",
+      "title": "Usage",
+      "groupId": "testing-and-shipping",
+      "image": "/ui/promise/usage.webp",
+      "pieces": [
+        {
+          "id": "period-switcher-and-cost-rows",
+          "text": "Period switcher and cost rows",
+          "done": true
+        },
+        {
+          "id": "limits-section-provider-rows",
+          "text": "Limits section showing provider limit rows",
+          "done": true
+        },
+        {
+          "id": "project-spending-cap-dialog",
+          "text": "Per-project spending cap dialog with review step",
+          "done": true
+        }
+      ]
+    },
+    {
+      "id": "release",
+      "title": "Release",
+      "groupId": "testing-and-shipping",
+      "image": "/ui/promise/release.webp",
+      "pieces": [
+        {
+          "id": "next-release-summary-and-request",
+          "text": "Next release summary and release request form",
+          "done": true
+        },
+        {
+          "id": "going-into-next-and-checklist",
+          "text": "Going into the next one and open checklist",
+          "done": true
+        },
+        {
+          "id": "already-out-reports-and-notes",
+          "text": "Already out history with expandable reports and notes",
+          "done": true
+        }
+      ]
+    }
+  ]
+}
