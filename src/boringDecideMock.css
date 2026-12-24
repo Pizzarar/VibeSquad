@@ -1349,3 +1349,12 @@ html[data-skin="final-mock"] .bdd-mock-lean-rationale::first-letter,
 html[data-skin="final-mock"] .bdd-mock-alt-btn .bdd-mock-q-sub::first-letter {
   text-transform: uppercase;
 }
+
+html[data-skin="final-mock"] .bdd-mock-win .ask-code {
+  padding: 0 4px;
+  background: var(--panel-hi);
+  color: inherit;
+  font-family: ui-monospace, monospace;
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}

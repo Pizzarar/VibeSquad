@@ -2751,6 +2751,31 @@ function parseMockAnsweredDecision(entry: FeedEntry): { question: string; answer
 }
 
 const proposalAskId = (r: WaitingRow) => `proposal:${r.teamId.toLowerCase()}:${r.laneId}:${r.proposal.id}`;
+/** Ask text with `code` marks drawn as code. Everything else is shown as written. */
+export function AskText({ text }: { text: string | null | undefined }) {
+  const parts = (text ?? "").split(/`([^`\n]+)`/);
+  return <>{parts.map((part, i) => i % 2 ? <code key={i} className="ask-code">{part}</code> : part)}</>;
+}
+
+/** An agent that crashed longer ago than this is history: nobody is waiting on it. An unknown time counts as recent. */
+const STOPPED_RECENT_MS = 24 * HOUR_MS;
+export const isRecentStop = (since: number, now: number) => !Number.isFinite(since) || since <= 0 || now - since < STOPPED_RECENT_MS;
+
+/** Why an agent stopped, in plain words. The provider's own text stays in the agent's chat. */
+export function plainStopReason(raw: string | null | undefined): string {
+  const text = raw ?? "";
+  if (/\b529\b|overloaded/i.test(text)) return "The AI service was too busy";
+  if (/\b429\b|rate.?limit|usage limit|quota|resource.?exhausted/i.test(text)) return "It hit a usage limit";
+  if (/\b40[13]\b|unauthori[sz]ed|authenticat|forbidden|logged out|login/i.test(text)) return "The AI service refused the sign-in";
+  if (/context (?:window|length|limit)|too long|too many tokens/i.test(text)) return "Its conversation got too long";
+  if (/timed? ?out|timeout|ETIMEDOUT/i.test(text)) return "The AI service did not answer in time";
+  if (/\b5\d\d\b|\bEOF\b|ECONN|ENOTFOUND|socket|network|fetch failed/i.test(text)) return "It lost the connection to the AI service";
+  return "It stopped with an error";
+}
+
+/** "Mod14 · go bakeoff" -> "go bakeoff": the worker number means nothing to the owner. */
+const plainWho = (who: string) => who.replace(/^[A-Za-z]+\d+\s*·\s*(?=\S)/, "");
+
 const DONE_OFFSCREEN_TEXT = "Done off-screen";
 
 type MockReceipt = { kind: "sent"; sent: SentAnswerSummary[] } | { kind: "undone"; count: number };
@@ -3370,8 +3395,9 @@ export function BoringDecisionDesk({
     [waitingInChat, visibleIds],
   );
   const visibleStoppedAgents = useMemo(
-    () => stoppedAgents.filter((r) => visibleIds.has(r.teamId.toLowerCase())),
-    [stoppedAgents, visibleIds],
+    () => stoppedAgents.filter((r) => visibleIds.has(r.teamId.toLowerCase())
+      && (!useMockLayout || isRecentStop(r.since, now) || decideTarget.askId === `attention:${r.item.id}`)),
+    [stoppedAgents, visibleIds, useMockLayout, now, decideTarget.askId],
   );
   const visibleChatAsks = useMemo(
     () => chatAsks.filter((c) => !c.projectId || visibleIds.has(c.projectId.toLowerCase()) || c.offer.id === decideTarget.askId),
@@ -4617,12 +4643,12 @@ export function BoringDecisionDesk({
             </div>
             <h2 className="bdd-mock-focus-title">
               {cardTypeLabel(item.cardType) && <span className="boring-decision-type-badge" data-testid="decision-type-badge">{cardTypeLabel(item.cardType)} </span>}
-              {item.ask}
+              <AskText text={item.ask} />
             </h2>
             <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
             {item.decides && (
               <p className="bdd-mock-decides">
-                <strong>What it decides:</strong> {item.decides}
+                <strong>What it decides:</strong> <AskText text={item.decides} />
               </p>
             )}
             {item.inferred && <p className="bdd-mock-hint" data-testid={`boring-decision-inferred-${item.id}`}>The choices below were read out of the agent&apos;s message. Show source has its own words.</p>}
@@ -4696,8 +4722,8 @@ export function BoringDecisionDesk({
                     <img className="bdd-mock-mascot" src={mascotSrc} alt="" width={64} height={64} />
                     <div className="bdd-mock-lean-content">
                       <span className="bdd-mock-lean-kicker mock-px">I&apos;d pick this</span>
-                      <span className="bdd-mock-lean-title">{leanText.label}</span>
-                      {leanText.detail && <p className="bdd-mock-lean-rationale">{leanText.detail}</p>}
+                      <span className="bdd-mock-lean-title"><AskText text={leanText.label} /></span>
+                      {leanText.detail && <p className="bdd-mock-lean-rationale"><AskText text={leanText.detail} /></p>}
                       {rationale && <p className="bdd-mock-lean-rationale">{rationale}</p>}
                       <div className="bdd-mock-lean-actions">
                         <button
@@ -4742,8 +4768,8 @@ export function BoringDecisionDesk({
                           disabled={busy(item.id)}
                           onClick={() => answerNow(item, { choice: key })}
                         >
-                          <span className="bdd-mock-alt-name">{label}</span>
-                          {detail && <span className="bdd-mock-q-sub">{detail}</span>}
+                          <span className="bdd-mock-alt-name"><AskText text={label} /></span>
+                          {detail && <span className="bdd-mock-q-sub"><AskText text={detail} /></span>}
                         </button>
                       );
                     })}
@@ -5285,7 +5311,7 @@ export function BoringDecisionDesk({
         <span>{visibleStoppedAgents.length} {visibleStoppedAgents.length === 1 ? "agent" : "agents"} stopped with an error</span>
         <span className={useMockLayout ? "bdd-mock-stopped-meta" : "boring-decision-stopped-meta"}>
           {useMockLayout
-            ? `not counted${stoppedOldestSince ? ` · oldest ${formatAge(stoppedOldestSince, now)}` : ""}`
+            ? stoppedOldestSince ? `oldest ${formatAge(stoppedOldestSince, now)}` : ""
             : `not counted${stoppedOldestSince ? ` · oldest ${formatAge(stoppedOldestSince, now)}` : ""} · Open`}
         </span>
       </summary>
@@ -5317,8 +5343,8 @@ export function BoringDecisionDesk({
                   <>
                     <span className="bdd-mock-dot is-err" aria-hidden="true" />
                     <span className="bdd-mock-q-body">
-                      <span className="bdd-mock-q-title">{row.who}</span>
-                      <span className="bdd-mock-q-sub boring-decision-stopped-reason">{row.item.reason}</span>
+                      <span className="bdd-mock-q-title">{plainWho(row.who)}</span>
+                      <span className="bdd-mock-q-sub boring-decision-stopped-reason">{plainStopReason(row.item.reason)}</span>
                     </span>
                     {row.age && <span className="bdd-mock-q-age">{row.age.replace(/\s+ago$/i, "")}</span>}
                   </>
@@ -5526,7 +5552,7 @@ export function BoringDecisionDesk({
                       <span className="bdd-mock-q-body">
                         <span className="bdd-mock-q-title">
                           {queueMark(item.id)}
-                          {item.ask}
+                          <AskText text={item.ask} />
                         </span>
                         <span className="bdd-mock-q-sub">{mockPlace(views, item)}</span>
                       </span>
@@ -5549,7 +5575,7 @@ export function BoringDecisionDesk({
                       <span className="bdd-mock-q-body">
                         <span className="bdd-mock-q-title">
                           {queueMark(item.id)}
-                          {item.ask}
+                          <AskText text={item.ask} />
                         </span>
                         <span className="bdd-mock-q-sub">{`${mockPlace(views, item)}, something to do yourself`}</span>
                       </span>
@@ -5571,7 +5597,7 @@ export function BoringDecisionDesk({
                       return (
                         <button key={key} type="button" className={`mock-row bdd-mock-q-row${resolvedMockKey === key ? " is-selected" : ""}`} data-testid={`decide-mock-q-${item.id}`} aria-current={resolvedMockKey === key ? "true" : undefined} onClick={() => setMockFocusKey(key)}>
                           <span className="bdd-mock-q-body">
-                            <span className="bdd-mock-q-title">{queueMark(item.id)}{item.ask}</span>
+                            <span className="bdd-mock-q-title">{queueMark(item.id)}<AskText text={item.ask} /></span>
                             <span className="bdd-mock-q-sub">{mockPlace(views, item)}</span>
                           </span>
                           <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
@@ -5739,8 +5765,8 @@ export function BoringDecisionDesk({
                   <div className="bdd-mock-focus-meta">
                     <span>{[selectedMockStopped.project, selectedMockStopped.lane, selectedMockStopped.age ? `stopped ${selectedMockStopped.age.replace(/\s+ago$/i, "")}` : ""].filter(Boolean).join(", ")}</span>
                   </div>
-                  <h2 className="bdd-mock-focus-title">{selectedMockStopped.who}</h2>
-                  <p className="bdd-mock-decides">{selectedMockStopped.item.reason}</p>
+                  <h2 className="bdd-mock-focus-title">{plainWho(selectedMockStopped.who)}</h2>
+                  <p className="bdd-mock-decides">{`${plainStopReason(selectedMockStopped.item.reason)}. Its chat has the full message.`}</p>
                   <div className="mock-rule" aria-hidden="true" />
                   <div className="bdd-mock-lean-actions">
                     <button type="button" className="mock-b1" onClick={() => (onOpenNeedsRow ? openNeedsYouRow(selectedMockStopped, onOpenNeedsRow) : onOpenAgent?.(selectedMockStopped.view, selectedMockStopped.item.agent.id))}>

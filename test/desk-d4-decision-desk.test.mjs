@@ -106,6 +106,7 @@ writeFileSync(join(dir, "closedMirrors.mjs"), transformSync("closedMirrors.ts", 
 writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
+  isRecentStop, plainStopReason,
   decisionEmptyState: f, unknownCopy, hiddenCopy,
   BoringDecisionDesk,
   DecisionDeskWorkspace,
@@ -2256,4 +2257,15 @@ test("m3: formatGoneChoiceSummary omits option number, keeps note and fallbacks,
   // Sent summary wording stays untouched.
   assert.equal(M.formatSentChoiceSummary(item, { choice: "alt:1" }, Infinity), 'option 2 "Blue"');
   assert.equal(M.formatSentChoiceSummary(item, { choice: "lean" }, Infinity), 'lean, option 2 "Blue"');
+});
+
+test("a stopped agent shows a plain reason, and one that crashed over a day ago is not waiting", () => {
+  assert.equal(plainStopReason("API Error: 529 overloaded_error (request req_011CQ)"), "The AI service was too busy");
+  assert.equal(plainStopReason("error: EOF, Post cloudcode-pa.googleapis.com"), "It lost the connection to the AI service");
+  assert.equal(plainStopReason("TypeError: x is not a function"), "It stopped with an error");
+  assert.equal(plainStopReason(undefined), "It stopped with an error");
+  const now = Date.parse("2026-12-24T12:00:00Z");
+  assert.equal(isRecentStop(now - 3_600_000, now), true);
+  assert.equal(isRecentStop(now - 2 * 86_400_000, now), false);
+  assert.equal(isRecentStop(0, now), true, "an unknown time is not hidden");
 });
