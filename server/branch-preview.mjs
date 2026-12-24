@@ -162,7 +162,11 @@ export function previewBadge({ project, ref, repoRoot, pinnedSha, home }) {
 
 /** What a build is called on screen: its last commit's subject without the type prefix and lane tag. */
 export function plainSubject(subject) {
-  const text = String(subject ?? "").replace(/^(?:WIP[:\s]+)?(?:[a-z]+(?:\([^)]*\))?!?:|Merge \S+:)\s*/i, "").replace(/\s*\(@[^)]*\)\s*$/, "").trim();
+  const text = String(subject ?? "")
+    .replace(/^Merge (?:pull request|(?:remote-tracking )?branch|commit)\b.*$/i, "") // names a branch, not what changed
+    .replace(/^(?:WIP[:\s]+)?(?:[a-z]+(?:\([^)]*\))?!?:|Merge \S+:)\s*/i, "")
+    .replace(/^[A-Z0-9]+(?:-[A-Z0-9]+)+:\s*/, "") // a work code such as SKILL-XP-HEADER:
+    .replace(/\s*\((?:@[^)]*|(?:#\d+|(?:idea|ny|rn|ib)-[\w-]+)(?:[,;\s]+(?:#\d+|(?:idea|ny|rn|ib)-[\w-]+))*)\)/gi, "").trim();
   return text ? (text[0].toUpperCase() + text.slice(1)).slice(0, 120) : null;
 }
 

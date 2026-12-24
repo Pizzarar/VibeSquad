@@ -37,7 +37,9 @@ test("Try loop: pick work, build it, mark a scrolled spot, and come back to it i
     git(repoRoot, "add", "-A");
   };
   git(repoRoot, "init", "-q", "-b", "master");
-  git(repoRoot, "commit", "-q", "--allow-empty", "-m", "start");
+  writeFileSync(join(repoRoot, "vite.config.ts"), "export default {};\n");
+  git(repoRoot, "add", "vite.config.ts");
+  git(repoRoot, "commit", "-q", "-m", "start");
   git(repoRoot, "checkout", "-q", "-b", "slower-roach");
   app("wind-up 400ms");
   git(repoRoot, "commit", "-q", "-m", "feat(fight): slower roach");
@@ -94,7 +96,7 @@ test("Try loop: pick work, build it, mark a scrolled spot, and come back to it i
     await monitor.getByRole("button", { name: "Try Slower roach" }).click();
     await monitor.getByText("Building now.", { exact: false }).waitFor();
     await app1.getByText("wind-up 400ms").waitFor();
-    await page.waitForFunction(() => document.body.innerText.includes("The picture holds still while you mark"));
+    await page.waitForFunction(() => document.body.innerText.includes("Holds still while you mark"));
 
     const place = () => page.frames().find(frame => frame.url().startsWith("http://127.0.0.1") && frame !== page.mainFrame());
     await place().evaluate(() => { location.hash = "#boss"; scrollTo(0, 640); });
