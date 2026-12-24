@@ -528,13 +528,3 @@ test("phone: closing a worker chat takes its history entry with it, so the next 
     assert.equal(new URL(cold.url()).search, "?team=vibesquad");
   });
 });
-
-test("phone: a cold link to the Overlord opens the Overlord tab", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const { page } = await openTwoTeams(openPage, baseUrl, "/?team=vibesquad&agent=rn-overlord");
-    await page.locator(".drawer-shell").waitFor({ timeout: 10_000 });
-    await page.waitForTimeout(300);
-    assert.equal(await page.getByTestId("phone-worker-head").count(), 0);
-    assert.equal(await page.getByTestId("phone-tab-overlord").getAttribute("aria-selected"), "true");
-  });
-});

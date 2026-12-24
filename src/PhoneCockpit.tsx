@@ -460,13 +460,22 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       params.set("agent", agentId);
       params.delete("view");
       const next = `${location.pathname}?${params.toString()}${location.hash}`;
-      history.pushState(fromDecide ? { phoneWorkerFromDecide: true } : null, "", next);
+      history.pushState({ phoneWorkerPushed: true, ...(fromDecide ? { phoneWorkerFromDecide: true } : {}) }, "", next);
     }
     if (view?.team.id !== teamId) onSquad(teamId);
     setSurface((cur) => (cur === "decide" ? "overlord" : cur));
   };
 
+  const closingWorker = useRef(false);
   const closeWorker = () => {
+    // Opened from here: step back off its own entry, or the next Back would be dead. onPop closes the chat. A cold link has no entry behind it.
+    if (closingWorker.current) return;
+    if (shellV2 && history.state?.phoneWorkerPushed) {
+      closingWorker.current = true;
+      window.addEventListener("popstate", () => { closingWorker.current = false; }, { once: true });
+      history.back();
+      return;
+    }
     const backToDecide = workerFromDecide;
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
