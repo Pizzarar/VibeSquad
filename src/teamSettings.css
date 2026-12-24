@@ -1,0 +1,80 @@
+.settings-home .modal-foot {
+  flex-wrap: wrap;
+}
+
+.team-save-error {
+  margin: 8px 0 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--pink, #f06090);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--pink, #f06090) 12%, var(--panel, #1b1826));
+  color: var(--pink-t, #ff99ba);
+  line-height: 1.4;
+}
+
+.team-removed-undo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-alt, var(--panel));
+  color: var(--text);
+}
+
+.settings-unsaved-confirm {
+  width: 100%;
+  margin: 0 0 6px;
+  background: color-mix(in srgb, var(--amber, #ffb000) 10%, var(--panel, #1b1826));
+  border-color: var(--amber, #ffb000);
+  color: var(--text);
+}
+
+.settings-unsaved-confirm .settings-unsaved-discard {
+  margin-left: 8px;
+  color: var(--pink-t, #ff99ba);
+  border-color: color-mix(in srgb, var(--pink-t, #ff99ba) 45%, var(--line));
+}
+
+:root[data-theme="light"] .team-save-error {
+  color: var(--pink-t, #9d174d);
+  border-color: color-mix(in srgb, var(--pink-t, #9d174d) 55%, var(--line));
+  background: color-mix(in srgb, var(--pink-t, #9d174d) 9%, var(--panel, #fff));
+}
+
+:root[data-theme="light"] .settings-unsaved-confirm .settings-unsaved-discard {
+  color: var(--pink-t, #9d174d);
+  border-color: color-mix(in srgb, var(--pink-t, #9d174d) 45%, var(--line));
+}
+
+.pair-revoke-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--pink, #f06090);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--pink, #f06090) 10%, var(--panel, #1b1826));
+  color: var(--text);
+}
+
+.pair-revoke-confirm > span {
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pair-revoke-confirm.current {
+  border-color: var(--pink-t, #ff99ba);
+  background: color-mix(in srgb, var(--pink, #f06090) 16%, var(--panel, #1b1826));
+}
+
+:root[data-theme="light"] .pair-revoke-confirm {
+  border-color: color-mix(in srgb, var(--pink-t, #9d174d) 55%, var(--line));
+  background: color-mix(in srgb, var(--pink-t, #9d174d) 8%, var(--panel, #fff));
+}

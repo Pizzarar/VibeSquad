@@ -269,7 +269,12 @@ export function applyControllerRevert(teamId: string, revision: string): void {
  * file (only the teams and lanes this edit touched win); its base is the live TEAMS unless the caller edited
  * an older copy, e.g. a modal open across polls, which must pass that copy as `base`.
  */
-export async function saveTeams(next: TeamDef[] | TeamsUpdater, opts: { base?: TeamsSnapshot; seedPitch?: { teamId: string; text: string } } = {}): Promise<{ disk: boolean }> {
+export type SaveTeamsResult = { disk: boolean; error?: string; status?: number };
+
+export async function saveTeams(
+  next: TeamDef[] | TeamsUpdater,
+  opts: { base?: TeamsSnapshot; seedPitch?: { teamId: string; text: string }; optimistic?: boolean } = {},
+): Promise<SaveTeamsResult> {
   if (teamsRevision === "unknown") {
     await refreshTeams();
   }
@@ -280,11 +285,14 @@ export async function saveTeams(next: TeamDef[] | TeamsUpdater, opts: { base?: T
   let teams = typeof next === "function" ? next(TEAMS) : next;
   // The revision our edit was made against: an older one makes the server answer 409 so we merge.
   let revision = opts.base?.revision ?? teamsRevision;
-  applyLocal(teams);
+  const optimistic = opts.optimistic !== false;
+  if (optimistic) applyLocal(teams);
   const headers = { "content-type": "application/json" };
   const endpoints = isRemote()
     ? ([["/api/teams", "PUT"]] as const)
     : ([["/api/teams", "PUT"], ["/__vibesquad/teams", "POST"]] as const);
+  let lastError: string | undefined;
+  let lastStatus: number | undefined;
   for (const [url, method] of endpoints) {
     try {
       let conflicts = 0;
@@ -297,33 +305,44 @@ export async function saveTeams(next: TeamDef[] | TeamsUpdater, opts: { base?: T
           if (typeof data?.revision === "string") teamsRevision = data.revision;
           registryFile = { ...registryFile, teams };
           // The server accepted this registry, so TEAMS is authoritative now.
-          const notify = !teamsSettled || exampleTeams || teamsError;
+          const notify = !optimistic || !teamsSettled || exampleTeams || teamsError;
           teamsSettled = true;
           teamsError = false;
           exampleTeams = false;
           if (settleRetry) { clearTimeout(settleRetry); settleRetry = null; }
-          if (notify) notifyTeams();
+          if (!optimistic) applyLocal(teams);
+          else if (notify) notifyTeams();
           return { disk: true };
         }
-        if (r.status !== 409) break;
-        // A second conflict in a row: show what's on disk rather than retry forever.
+        const data = await r.json().catch(() => null);
+        const serverError = typeof data?.error === "string" && data.error.trim() ? data.error.trim() : undefined;
+        lastStatus = r.status;
+        lastError = serverError ?? `HTTP ${r.status}`;
+        // Only fall back to the legacy endpoint when /api/teams itself is missing; never hide a refusal (409, 403, 500, etc.).
+        if (r.status === 404 || r.status === 405) break;
+        if (r.status !== 409) return { disk: false, status: r.status, error: lastError };
+        // A second conflict in a row: report the conflict instead of retrying forever or hiding it behind the fallback route.
         if (++conflicts > 1) {
-          void refreshTeams();
-          return { disk: false };
+          if (optimistic) void refreshTeams();
+          return { disk: false, status: 409, error: serverError ?? "Settings changed somewhere else while you were editing." };
         }
         // Someone else wrote the file: re-apply the edit to the registry the server sent back, then retry once.
-        const data = await r.json().catch(() => null);
-        if (!Array.isArray(data?.teams)) break;
+        if (!Array.isArray(data?.teams)) {
+          return { disk: false, status: 409, error: serverError ?? "Settings changed somewhere else while you were editing." };
+        }
         const { error: _error, ...file } = data;
         registryFile = file;
         teamsRevision = revision = typeof data.revision === "string" ? data.revision : "unknown";
         teams = edit(data.teams);
         saveSeq++;
-        applyLocal(teams);
+        if (optimistic) applyLocal(teams);
       }
-    } catch {}
+    } catch (e) {
+      lastError = (e as Error)?.message || "Could not reach VibeSquad.";
+      return { disk: false, status: lastStatus, error: lastError };
+    }
   }
-  return { disk: false };
+  return { disk: false, status: lastStatus, error: lastError ?? "Could not reach VibeSquad." };
 }
 
 export async function saveKeepBuilding(teamId: string, enabled: boolean): Promise<void> {

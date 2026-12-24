@@ -18,6 +18,33 @@ const pairStartInit = (role: DeviceRole, allowedTeams: string[]): RequestInit =>
   body: JSON.stringify(role === "bug-tester" ? { role, allowedTeams } : role === "owner-playtest" ? { role, allowedTeams: null } : { role: "owner" }),
 });
 
+function friendlyPairError(raw: string, action: "mint" | "approve" | "revoke", deviceName?: string): string {
+  const msg = raw.trim();
+  const lower = msg.toLowerCase();
+  const target = deviceName ? `"${deviceName}"` : "this device";
+  if (/ca missing|cert.*missing|certificate.*missing/.test(lower)) {
+    return "Could not create a pairing code because this computer's security certificate is missing. Restart VibeSquad on the host computer and try again.";
+  }
+  if (/failed to fetch|networkerror|load failed|fetch failed/.test(lower)) {
+    return action === "revoke"
+      ? `Could not remove ${target} because VibeSquad could not be reached. It is still connected. Check your connection and try again.`
+      : "Could not reach VibeSquad. Check that it is running and try again.";
+  }
+  if (/401|403|forbidden|unauthorized|not allowed|owner/.test(lower)) {
+    return action === "revoke"
+      ? `Could not remove ${target}: VibeSquad did not allow this action. Make sure you are signed in as the owner and try again.`
+      : "VibeSquad did not allow this action. Make sure you are signed in as the owner and try again.";
+  }
+  const detail = msg ? ` (${msg})` : "";
+  if (action === "revoke") {
+    return `Could not remove ${target}${detail}. It is still connected. Try again in a moment.`;
+  }
+  if (action === "approve") {
+    return `Could not update the pairing request${detail}. Try again in a moment.`;
+  }
+  return `Could not create a pairing code${detail}. Try again in a moment.`;
+}
+
 type Fingerprint = { full: string | null; short: string | null };
 
 type PairedDevice = {
@@ -251,11 +278,16 @@ export function PairDeviceModal({
   }, []);
   // idea-69: Meshnet pairs by IP (pairIpUrl / qrSvgIp) by default, not by host name.
   const [useIpMode, setUseIpMode] = useState(true);
-  const [showFullFp, setShowFullFp] = useState(true);
+  const [showFullFp, setShowFullFp] = useState(false);
   const [showWinHelp, setShowWinHelp] = useState(false);
   const [showAndroidHelp, setShowAndroidHelp] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [revokeErr, setRevokeErr] = useState("");
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const revokeCancelRef = useRef<HTMLButtonElement | null>(null);
+  const revokeTriggersRef = useRef<Map<string, HTMLButtonElement>>(new Map());
   const [copied, setCopied] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   // E6c: DEVICE ACCESS ROLE. A tester invite is never auto-minted: switching role or toggling a Squad clears the old code.
@@ -297,16 +329,16 @@ export function PairDeviceModal({
     setErr("");
     try {
       const r = await fetch("/__vibesquad/pair/start", pairStartInit(mintRole, mintTeams));
-      const data = (await r.json()) as PairStartResponse;
+      const data = (await r.json().catch(() => null)) as PairStartResponse | null;
       if (seq !== mintSeqRef.current) return;
-      if (!r.ok) {
-        setErr(data.error || `HTTP ${r.status}`);
+      if (!r.ok || !data) {
+        setErr(friendlyPairError(data?.error || `HTTP ${r.status}`, "mint"));
         return;
       }
       setPair(data);
       applyDefaultNetworkMode(data.meshnetIp, data.lanIp);
     } catch (e) {
-      if (seq === mintSeqRef.current) setErr(String(e));
+      if (seq === mintSeqRef.current) setErr(friendlyPairError(String((e as Error)?.message ?? e), "mint"));
     } finally {
       if (seq === mintSeqRef.current) setBusy(false);
     }
@@ -382,12 +414,12 @@ export function PairDeviceModal({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ pendingId, approve }),
       });
-      const data = (await r.json()) as { pending?: PendingPair[]; error?: string };
-      if (!r.ok) setErr(data.error || `HTTP ${r.status}`);
-      if (Array.isArray(data.pending)) setPending(data.pending);
+      const data = (await r.json().catch(() => null)) as { pending?: PendingPair[]; error?: string } | null;
+      if (!r.ok) setErr(friendlyPairError(data?.error || `HTTP ${r.status}`, "approve"));
+      if (Array.isArray(data?.pending)) setPending(data.pending);
       if (r.ok && approve) void loadDevices();
     } catch (e) {
-      setErr(String(e));
+      setErr(friendlyPairError(String((e as Error)?.message ?? e), "approve"));
     }
   };
 
@@ -396,19 +428,54 @@ export function PairDeviceModal({
     return () => clearInterval(id);
   }, []);
 
-  const revoke = async (id: string) => {
+  // Capture-phase Escape cancels only the inline revoke question, keeping the pairing window open.
+  useEffect(() => {
+    if (!confirmRevokeId) return;
+    revokeCancelRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const id = confirmRevokeId;
+      setConfirmRevokeId(null);
+      revokeTriggersRef.current.get(id)?.focus();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [confirmRevokeId]);
+
+  const closeRevokeConfirm = (id: string) => {
+    setConfirmRevokeId(null);
+    revokeTriggersRef.current.get(id)?.focus();
+  };
+
+  const revoke = async (device: PairedDevice) => {
+    setRevokingId(device.id);
+    setRevokeErr("");
+    setErr("");
     try {
       const r = await fetch("/__vibesquad/devices/revoke", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id }),
+        body: JSON.stringify({ id: device.id }),
       });
-      const data = await r.json();
-      if (r.ok && Array.isArray(data.devices)) {
+      const data = (await r.json().catch(() => null)) as { devices?: PairedDevice[]; error?: string } | null;
+      if (!r.ok) {
+        const msg = friendlyPairError(data?.error || `HTTP ${r.status}`, "revoke", device.name);
+        setRevokeErr(msg);
+        setErr(msg);
+        return;
+      }
+      if (Array.isArray(data?.devices)) {
         setDevices(data.devices);
       }
+      setConfirmRevokeId(null);
     } catch (e) {
-      setErr(String(e));
+      const msg = friendlyPairError(String((e as Error)?.message ?? e), "revoke", device.name);
+      setRevokeErr(msg);
+      setErr(msg);
+    } finally {
+      setRevokingId(null);
     }
   };
 
@@ -461,7 +528,7 @@ export function PairDeviceModal({
       className="pair-modal-dialog"
       footer={
         <>
-          {err && <span className="stat-alert small">{err}</span>}
+          {err && <span className="stat-alert small" role="alert" data-testid="pair-error">{err}</span>}
           <button className="btn ghost" onClick={onClose}>
             Close
           </button>
@@ -483,7 +550,7 @@ export function PairDeviceModal({
           data-testid="pair-network-mode-bar"
         >
           <div>
-            <div className="field-label">CONNECTION MODE (6-DIGIT CODE WORKS FOR BOTH)</div>
+            <div className="field-label">HOW TO CONNECT (same 6-digit code works either way)</div>
             <div className="muted small" style={{ marginTop: 2 }}>
               Use <b>Home LAN</b> on the same Wi-Fi/Ethernet ({lanIp}:{port}), or <b>NordVPN Meshnet</b> when away ({host}:{port}).
             </div>
@@ -508,11 +575,11 @@ export function PairDeviceModal({
           </div>
         </div>
 
-        {androidApkAvailable && apkUrl && (
+        {androidApkAvailable && apkUrl && !isPlaytestRole && (
           <div className="preview" style={{ marginBottom: 0 }} data-testid="android-apk-card">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
               <div>
-                <div className="field-label">🤖 ANDROID APP (SIDELOAD APK · {isLan ? "HOME LAN" : "MESHNET"})</div>
+                <div className="field-label">🤖 ANDROID APP (direct install · {isLan ? "HOME LAN" : "MESHNET"})</div>
                 <div className="muted small" style={{ marginTop: 2 }}>
                   Install the app, then scan with the in-app Scan (not the phone camera). Direct HTTPS link: <code>{apkUrl}</code>
                 </div>
@@ -537,6 +604,7 @@ export function PairDeviceModal({
 
         <div className="preview" style={{ marginBottom: 0 }} data-testid="pair-role-select">
           <div className="field-label">DEVICE ACCESS ROLE</div>
+          <div className="muted small" style={{ marginTop: 2 }}>Choose what this device can open.</div>
           <div className="seg" style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
             <button type="button" className={isOwnerRole ? "on" : ""} data-testid="pair-role-owner" onClick={() => changeRole("owner")}>
               {OWNER_ROLE_LABEL}
@@ -550,7 +618,7 @@ export function PairDeviceModal({
           </div>
           {role === "bug-tester" && (
             <div style={{ marginTop: 6 }} data-testid="pair-tester-squads">
-              <div className="muted small">Squads this tester may report bugs to:</div>
+              <div className="muted small">Projects this tester can report bugs for:</div>
               <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginTop: 4 }}>
                 {squads.map((t) => (
                   <label key={t.id} className="small" style={{ display: "flex", gap: 4, alignItems: "center" }}>
@@ -558,9 +626,9 @@ export function PairDeviceModal({
                     {t.name || t.id}
                   </label>
                 ))}
-                {squads.length === 0 && <span className="muted small">No Squads found.</span>}
+                {squads.length === 0 && <span className="muted small">No projects found.</span>}
               </div>
-              {testerBlocked && <div className="stat-alert small">Check at least one Squad to generate a tester invite.</div>}
+              {testerBlocked && <div className="stat-alert small">Pick at least one project to create a tester invite.</div>}
             </div>
           )}
         </div>
@@ -587,7 +655,7 @@ export function PairDeviceModal({
               <div className="muted small" style={{ marginTop: 2 }}>No LAN or Meshnet address detected.</div>
             )}
 
-            <div className="field-label" style={{ marginTop: 10 }}>CA SHA-256 FINGERPRINT</div>
+            <div className="field-label" style={{ marginTop: 10 }}>SECURITY FINGERPRINT (SHA-256)</div>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
               <code style={{ color: "var(--cyan-t)", fontWeight: 700 }} data-testid="playtest-fingerprint">
                 {fp?.short ?? "generating…"}
@@ -661,7 +729,7 @@ export function PairDeviceModal({
         )}
 
         {!isPlaytestRole && (
-        <div className="na-grid">
+        <div className={isOwnerRole || (pair?.relay?.link && remainingSec > 0) ? "na-grid" : undefined} style={isOwnerRole || (pair?.relay?.link && remainingSec > 0) ? undefined : { display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="na-col" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div className="preview" style={{ marginBottom: 0 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -718,12 +786,14 @@ export function PairDeviceModal({
                   <span className="muted small">
                     {busy
                       ? "Generating one-time pairing code…"
-                      : pair && remainingSec > 0 && !activePairUrl
-                        ? "No LAN or Meshnet address available for pairing."
-                        : "Pairing code expired or unavailable."}
+                      : isTesterRole && !pair
+                        ? "Pick at least one project, then create a tester invite."
+                        : pair && remainingSec > 0 && !activePairUrl
+                          ? "No LAN or Meshnet address available for pairing."
+                          : "Pairing code expired or unavailable."}
                   </span>
-                  <button className="btn ok small" disabled={busy || testerBlocked} onClick={mintCurrent}>
-                    ↻ New QR Code
+                  <button className="btn ok small" data-testid={isTesterRole && !pair ? "pair-generate" : undefined} disabled={busy || testerBlocked} onClick={mintCurrent}>
+                    {isTesterRole && !pair ? "Create tester invite" : "↻ New QR Code"}
                   </button>
                 </div>
               )}
@@ -775,14 +845,14 @@ export function PairDeviceModal({
                 </div>
               </div>
             )}
-            <div className="preview" style={{ marginBottom: 0 }}>
-              <div className="field-label">BROWSER / iPHONE (NO APK) — INSTALL ROOT CA FIRST (ONE-TIME PER DEVICE)</div>
+            {isOwnerRole && <div className="preview" style={{ marginBottom: 0 }}>
+              <div className="field-label">BROWSER OR iPHONE — TRUST THIS COMPUTER FIRST (ONE-TIME)</div>
               <div className="muted small" style={{ margin: "4px 0 8px" }}>
-                Plain HTTP on {isLan ? "Home LAN" : "Meshnet"} serves only <code>/ca.crt</code> (check its fingerprint below); the app installers download over HTTPS. If you previously installed an older CA before LAN mode, re-install <code>/ca.crt</code> once.
+                On {isLan ? "Home LAN" : "Meshnet"}, download the security certificate first so your browser trusts VibeSquad. App installers always download securely. If you installed an older certificate before LAN mode, install it again once.
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 8 }}>
                 <a className="btn ok small" href="/ca.crt" download="vibesquad-ca.crt">
-                  ⬇ Download /ca.crt
+                  ⬇ Download security certificate
                 </a>
                 <a className="btn ghost small" href={caUrl} target="_blank" rel="noreferrer" data-testid="ca-http-link">
                   {caUrl}
@@ -792,7 +862,7 @@ export function PairDeviceModal({
                 </button>
               </div>
 
-              <div className="field-label">CA SHA-256 FINGERPRINT</div>
+              <div className="field-label">SECURITY FINGERPRINT (SHA-256)</div>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
                 <code style={{ color: "var(--cyan-t)", fontWeight: 700 }}>{fp?.short ?? "generating…"}</code>
                 {fp?.full && (
@@ -839,12 +909,12 @@ export function PairDeviceModal({
                   </div>
                 )}
               </div>
-            </div>
+            </div>}
           </div>
         </div>
         )}
 
-        {!isPlaytestRole && (
+        {isOwnerRole && (
         <div
           className="preview"
           style={{
@@ -856,7 +926,7 @@ export function PairDeviceModal({
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
             <div className="field-label" style={{ color: "var(--cyan-t)" }}>
-              🖥️ WINDOWS DESKTOP APP — ZERO-CERT PAIRING (RECOMMENDED)
+              🖥️ WINDOWS DESKTOP APP (RECOMMENDED)
             </div>
             <span className="badge">Found automatically on your network</span>
           </div>
@@ -962,10 +1032,10 @@ export function PairDeviceModal({
               ) : (
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <span className="muted small">
-                    {busy ? "Generating 6-digit pairing code…" : role === "bug-tester" && !pair ? "Pick Squads, then generate a tester invite." : "Pairing code expired."}
+                    {busy ? "Generating 6-digit pairing code…" : "Pairing code expired."}
                   </span>
                   <button className="btn ok small" data-testid="pair-generate" disabled={busy || testerBlocked} onClick={mintCurrent}>
-                    {role === "bug-tester" ? "Generate tester invite" : "↻ New Code"}
+                    ↻ New Code
                   </button>
                 </div>
               )}
@@ -974,9 +1044,9 @@ export function PairDeviceModal({
         </div>
         )}
 
-        {!isPlaytestRole && (
+        {isOwnerRole && (
         <div className="preview" style={{ marginBottom: 0 }}>
-          <div className="field-label">ACTIVE SERVER ADDRESSES (HOME LAN + MESHNET)</div>
+          <div className="field-label">SERVER ADDRESSES</div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", marginTop: 4 }} data-testid="pair-server-addresses">
             {lanIp && (
               <>
@@ -1036,35 +1106,93 @@ export function PairDeviceModal({
               ↻ Refresh
             </button>
           </div>
+          {revokeErr && (
+            <div className="team-save-error small" role="alert" data-testid="pair-revoke-error">
+              {revokeErr}
+            </div>
+          )}
           {devices.length === 0 ? (
             <div className="muted small" style={{ marginTop: 6 }}>
               No paired devices yet. Enter the 6-digit code in the Desktop App or scan the QR code on your phone.
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
-              {devices.map((d) => (
-                <div
-                  key={d.id}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 10,
-                    padding: "5px 8px",
-                    background: "var(--navy)",
-                    border: "1px solid var(--line)",
-                  }}
-                >
-                  <b style={{ color: d.current ? "var(--cyan-t)" : "var(--text)" }}>{d.name}</b>
-                  {d.current && <span className="badge">THIS DEVICE</span>}
-                  {formatDeviceRoleBadge(d) && <span className="badge" data-testid="pair-role-badge">{formatDeviceRoleBadge(d)}</span>}
-                  <span className="muted small" style={{ marginLeft: "auto" }}>
-                    last seen <Ago iso={d.lastSeenAt} /> ago
-                  </span>
-                  <button className="btn warn small" onClick={() => revoke(d.id)}>
-                    Revoke
-                  </button>
-                </div>
-              ))}
+              {devices.map((d) => {
+                const asking = confirmRevokeId === d.id;
+                const removing = revokingId === d.id;
+                return (
+                  <div
+                    key={d.id}
+                    data-testid={`pair-device-row-${d.id}`}
+                    style={{
+                      padding: "5px 8px",
+                      background: "var(--navy)",
+                      border: "1px solid var(--line)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <b style={{ color: d.current ? "var(--cyan-t)" : "var(--text)" }}>{d.name}</b>
+                      {d.current && <span className="badge">THIS DEVICE</span>}
+                      {formatDeviceRoleBadge(d) && <span className="badge" data-testid="pair-role-badge">{formatDeviceRoleBadge(d)}</span>}
+                      <span className="muted small" style={{ marginLeft: "auto" }}>
+                        last seen <Ago iso={d.lastSeenAt} /> ago
+                      </span>
+                      <button
+                        type="button"
+                        className="btn warn small"
+                        data-testid={`pair-revoke-btn-${d.id}`}
+                        disabled={removing}
+                        ref={(el) => {
+                          if (el) revokeTriggersRef.current.set(d.id, el);
+                          else revokeTriggersRef.current.delete(d.id);
+                        }}
+                        onClick={() => {
+                          setRevokeErr("");
+                          setConfirmRevokeId(asking ? null : d.id);
+                        }}
+                      >
+                        Revoke
+                      </button>
+                    </div>
+                    {asking && (
+                      <div
+                        className={`pair-revoke-confirm small${d.current ? " current" : ""}`}
+                        role="alertdialog"
+                        aria-label={`Remove ${d.name}?`}
+                        data-testid="pair-revoke-confirm"
+                        data-page-question=""
+                        data-owns-escape=""
+                      >
+                        <span>
+                          <b>Remove &ldquo;{d.name}&rdquo;?</b>{" "}
+                          {d.current
+                            ? "This is the device you are using right now. Removing it signs you out immediately, and you will need a new pairing code from the host computer to get back in."
+                            : "It will be signed out right away and will need a new pairing code to connect again."}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn warn small"
+                          data-testid="pair-revoke-confirm-yes"
+                          disabled={removing}
+                          onClick={() => void revoke(d)}
+                        >
+                          {removing ? "Removing…" : d.current ? "Remove this device" : "Remove device"}
+                        </button>
+                        <button
+                          type="button"
+                          ref={revokeCancelRef}
+                          className="btn ghost small"
+                          data-testid="pair-revoke-confirm-cancel"
+                          disabled={removing}
+                          onClick={() => closeRevokeConfirm(d.id)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

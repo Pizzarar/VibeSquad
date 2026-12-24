@@ -106,12 +106,12 @@ describe("PairDeviceModal rendered APK download & gating", () => {
     assert.match(html, /href="https:\/\/100\.64\.0\.10:4180\/VibeSquad\.apk"/);
   });
 
-  test("expands the full CA SHA-256 fingerprint by default (idea-127), no toggle click needed", () => {
+  test("folds the full CA SHA-256 fingerprint by default, showing the Full hex toggle", () => {
     const pair = basePair();
     const html = renderModal(pair);
-    assert.ok(html.includes(`<code class="small">${pair.caFingerprint.full}</code>`));
-    assert.match(html, />Hide full</);
-    assert.doesNotMatch(html, />Full hex</);
+    assert.ok(!html.includes(`<code class="small">${pair.caFingerprint.full}</code>`));
+    assert.match(html, />Full hex</);
+    assert.doesNotMatch(html, />Hide full</);
   });
 
   test("hides the APK download card when androidApkAvailable=false", () => {
@@ -356,10 +356,10 @@ describe("P1 (pto v1.2b): Playtest (Godot addon) compact panel", () => {
     assert.doesNotMatch(html, /data-testid="active-pair-url"/);
   });
 
-  test("owner mode keeps the QR, /ca.crt install and desktop-app sections and renders no playtest panel", () => {
+  test("owner mode keeps the QR, security certificate install and desktop-app sections and renders no playtest panel", () => {
     const html = renderModal(basePair(), "owner");
     assert.match(html, /SCAN QR TO PAIR/);
-    assert.match(html, /INSTALL ROOT CA/);
+    assert.match(html, /TRUST THIS COMPUTER FIRST/);
     assert.match(html, /data-testid="desktop-pair-hero"/);
     assert.doesNotMatch(html, /data-testid="playtest-panel"/);
   });
@@ -385,18 +385,24 @@ describe("P1 (pto v1.2b): Playtest (Godot addon) compact panel", () => {
     assert.doesNotMatch(html, /data-testid="pairing-code-display"/);
   });
 
-  test("playtest hides the Desktop App active-addresses hint; owner and tester keep it", () => {
+  test("only owner mode shows the Desktop App active-addresses hint; playtest and tester hide it", () => {
     assert.doesNotMatch(renderModal(basePair(), "owner-playtest"), /pair-server-addresses|Type either address/);
     assert.match(renderModal(basePair(), "owner"), /data-testid="pair-server-addresses"/);
-    assert.match(renderModal(basePair(), "bug-tester"), /data-testid="pair-server-addresses"/);
+    assert.doesNotMatch(renderModal(basePair(), "bug-tester"), /data-testid="pair-server-addresses"/);
   });
 
-  test("Alpha Tester (bug-tester) render keeps QR, /ca.crt and desktop sections and no playtest panel", () => {
+  test("Alpha Tester (bug-tester) render keeps QR and hides Desktop App, Root CA, and playtest panels", () => {
     const html = renderModal(basePair(), "bug-tester");
     assert.doesNotMatch(html, /data-testid="playtest-panel"/);
-    assert.match(html, /INSTALL ROOT CA/);
-    assert.match(html, /Download \/ca\.crt/);
-    assert.match(html, /data-testid="desktop-pair-hero"/);
+    assert.doesNotMatch(html, /TRUST THIS COMPUTER FIRST|INSTALL ROOT CA/);
+    assert.doesNotMatch(html, /Download \/ca\.crt|Download security certificate/);
+    assert.doesNotMatch(html, /data-testid="desktop-pair-hero"/);
     assert.match(html, /SCAN QR TO PAIR|<svg/);
+  });
+
+  test("playtest mode hides the Android APK card", () => {
+    const html = renderModal(basePair({ androidApkAvailable: true }), "owner-playtest");
+    assert.doesNotMatch(html, /data-testid="android-apk-card"/);
+    assert.doesNotMatch(html, /data-testid="download-android-apk"/);
   });
 });
