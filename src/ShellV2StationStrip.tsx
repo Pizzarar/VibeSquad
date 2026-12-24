@@ -138,7 +138,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const skinOn = useSkin();
   const isMock = !!mockBar;
   const cockpit = !!renderCockpit;
-  const tryOpensPanel = !cockpit || skinOn;
+  const tryOpensPanel = !cockpit || skinOn || !!overview;
   const collapsed = cockpit && narrow && !isMock;
   const defaultStationOrder = isMock ? mockDefaultOrder(catalogOrder) : cockpit ? cockpitDefaultOrder(catalogOrder) : catalogOrder;
   const [order, setOrder] = useState<string[]>(() => readStationOrder(defaultStationOrder));
