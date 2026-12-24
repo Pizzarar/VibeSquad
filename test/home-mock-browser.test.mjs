@@ -258,7 +258,7 @@ const wtAgent = (unit, over = {}) => ({
 });
 function agreementCase(agents, units, laneId = "core") {
   const lane = { id: laneId, name: laneId };
-  const members = agents.map(agent => ({ agent, kind: "worker", agentType: "implement", attention: null }));
+  const members = agents.map(agent => ({ agent, kind: "worker", agentType: "implement", attention: agent.status === "error" ? { tone: "error", reason: "error" } : null }));
   const view = { team: { id: "alpha", name: "AlphaApp", paths: [], lanes: [lane] }, lanes: [{ lane, members }], members, running: 1 };
   const scheduler = { projects: {}, work: [], history: { generatedAt: NOW_FIXED, units } };
   return {
@@ -449,9 +449,9 @@ function makeRoutes({ empty = false, proposals = () => ({ json: { ok: true, item
     ? { providers: [] }
     : {
         providers: [
-          { id: "prov-a", label: "AlphaAI", status: "near cap", limits: [{ provider: "prov-a", window: "5h", usedPct: 86, resetsAt: new Date(NOW + 2 * 3600_000).toISOString(), checkedAt: new Date(NOW).toISOString() }] },
-          { id: "prov-b", label: "BetaLLM", status: "ok", limits: [{ provider: "prov-b", window: "weekly", usedPct: 62, resetsAt: new Date(NOW + 4 * 86_400_000).toISOString(), checkedAt: new Date(NOW).toISOString() }] },
-          { id: "prov-c", label: "GammaGPT", status: "ok", limits: [{ provider: "prov-c", window: "weekly", usedPct: 24, resetsAt: new Date(NOW + 6 * 86_400_000).toISOString(), checkedAt: new Date(NOW).toISOString() }] },
+          { id: "prov-a", agents: { live: 0, running: 0, total: 0 }, label: "AlphaAI", status: "near cap", limits: [{ provider: "prov-a", window: "5h", usedPct: 86, resetsAt: new Date(NOW + 2 * 3600_000).toISOString(), checkedAt: new Date(NOW).toISOString() }] },
+          { id: "prov-b", agents: { live: 0, running: 0, total: 0 }, label: "BetaLLM", status: "ok", limits: [{ provider: "prov-b", window: "weekly", usedPct: 62, resetsAt: new Date(NOW + 4 * 86_400_000).toISOString(), checkedAt: new Date(NOW).toISOString() }] },
+          { id: "prov-c", agents: { live: 0, running: 0, total: 0 }, label: "GammaGPT", status: "ok", limits: [{ provider: "prov-c", window: "weekly", usedPct: 24, resetsAt: new Date(NOW + 6 * 86_400_000).toISOString(), checkedAt: new Date(NOW).toISOString() }] },
         ],
       };
 
@@ -558,7 +558,7 @@ for (const theme of ["dark", "light"]) {
       const alphaCard = page.getByTestId("home-project-alpha");
       assert.equal(await alphaCard.locator(".home-mock-lane-list li").count(), HOME_FEATURES_VISIBLE, "AlphaApp should cap visible features at 6");
       const alphaStates = await alphaCard.locator(".home-mock-lane-state").allInnerTexts();
-      assert.deepEqual(alphaStates, ["blocked", "needs you", "try it", "checking", "ready to start", "ready to start"]);
+      assert.deepEqual(alphaStates, ["blocked", "needs you", "try it", "checking", "idle", "ready to start"]);
       assert.equal(await alphaCard.getByText("Core engine").count(), 0, "lane name must not appear as a feature");
       await alphaCard.getByRole("button", { name: "2 more features" }).waitFor();
 
@@ -742,7 +742,7 @@ test("Home final-mock at 620px, the narrowest window before the phone layout, sc
 });
 
 // A confirmed runner link with a real roster: one crashed agent on merged work, one crashed on open work, one working.
-const liveRunner = agents => `window.EventSource = class { constructor(){ setTimeout(() => { this.onopen?.(); this.onmessage?.({data:JSON.stringify({kind:"up"})}); this.onmessage?.({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); }, 0); } close(){} addEventListener(){} removeEventListener(){} };`;
+const liveRunner = agents => `window.EventSource = class { constructor(){ setTimeout(() => { this.onopen?.(); this.onmessage?.({data:JSON.stringify({kind:"connected"})}); this.onmessage?.({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); }, 0); } close(){} addEventListener(){} removeEventListener(){} };`;
 const liveAgent = (unit, status, agoMin) => ({
   id: `live-${unit}`, status, title: `Builder ${unit}`, provider: "claude", createdAt: new Date(NOW - 200 * MIN).toISOString(), updatedAt: new Date(NOW - agoMin * MIN).toISOString(),
   labels: { team: "alpha", lane: "core", role: "worker", profile: "Implement" }, cwd: `/home/x/.vibesquad/worktrees/alpha/${unit}`,
@@ -787,6 +787,9 @@ for (const [width, height] of [[1440, 900], [1920, 1040]]) test(`Home final-mock
     await page.getByRole("region", { name: "While you were away" }).getByRole("button", { name: /Folder grouping landed/ }).click();
     await page.getByTestId("boring-home-view").waitFor({ state: "detached" });
     await page.goBack();
+    // The address settles just after the page does (idea-3610: acting within that moment can be undone).
+    await page.locator(".home-mock-limit-row").first().waitFor();
+    await page.waitForTimeout(500);
     await page.getByTestId("home-limits-panel").getByRole("button", { name: "Open Usage" }).click();
     await page.getByTestId("boring-usage-view").waitFor();
   });
