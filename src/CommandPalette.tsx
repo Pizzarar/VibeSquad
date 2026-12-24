@@ -6,6 +6,7 @@ import { hubPinForSquad, isLive, isRemovedLane } from "./pins";
 import { sendMessage } from "./paseo";
 import { draftContextPrefix, draftInOneChat, oneChatOnScreen, paletteFoldOn } from "./paletteOneChat";
 import { resolveRightChatTarget } from "./skyZonesLogic";
+import { chooseFallbackChat } from "./overlordFallbackChoice";
 import { openBlueprint } from "./blueprintNavigation";
 import { openDarkroom } from "./darkroomNavigation";
 import { clampCtxMenu, rootZoom } from "./pinMenuPlace";
@@ -1232,6 +1233,8 @@ export function CommandPaletteHost(props: {
     // F13: where One Chat is on screen (fold flag on), an ask drafts into the project's One Chat and opens it.
     const draft = currentDraft();
     if (route.kind === "send" && draft) {
+      // The palette named this recipient, so a project without an Overlord shows that chat instead of its start screen.
+      chooseFallbackChat(draft.projectId, draft.agentId);
       setMode(null);
       draftInOneChat(draft.agentId, draftContextPrefix(bound.kind, bound.label) + route.text, () => openDraftProject(draft.projectId));
       return;
@@ -1246,6 +1249,7 @@ export function CommandPaletteHost(props: {
         setFeedback({ text: `No ${route.recipientName} chat to draft in here. Nothing was sent.` });
         return;
       }
+      chooseFallbackChat(chat.projectId, chat.agentId);
       prefillOverlordChat(chat.agentId, draftContextPrefix(bound.kind, bound.label) + route.text);
       if (parseUrlState(location.search).team?.toLowerCase() !== chat.projectId.toLowerCase()) {
         openDraftProject(chat.projectId);
