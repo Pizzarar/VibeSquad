@@ -305,6 +305,34 @@ export function createLocalScratch({ root = resolveManagedScratchRoot(), project
   return { host: LOCAL_HOST, project: p, unit: u, branch: rec.branch, path: dir, created };
 }
 
+/**
+ * Remove a local managed scratch unit dir (via .trash + removeTreeNoFollow) AND its registry record.
+ * Validates the path with assertManagedScratchPath so links/escapes are refused. Tolerates an already-missing dir.
+ */
+export function removeLocalScratch({ root = resolveManagedScratchRoot(), path, project = null, unit = null }) {
+  const rootR = realRoot(root);
+  let info = null;
+  let dirMissing = false;
+  if (path) {
+    try {
+      info = assertManagedScratchPath(path, rootR);
+    } catch (e) {
+      if (e?.code !== "ENOENT") throw e;
+      dirMissing = true;
+    }
+  }
+  const p = info?.project ?? (project ? scratchNameOf(project, "project") : null);
+  const u = info?.unit ?? (unit ? scratchNameOf(unit, "unit") : null);
+  let res = { action: dirMissing ? "gone" : "removed", reason: null };
+  if (info?.real) {
+    res = removeLocalUnit(info.real, rootR, info.project, info.unit);
+  }
+  if (res.action !== "kept" && p && u) {
+    dropRecord({ file: registryFile(rootR, LOCAL_HOST, p, u) });
+  }
+  return res;
+}
+
 // idea-2040 fix H1 (rn-68f81b1970ea): the remote scripts run on Windows PowerShell 5.1, where names are case-insensitive
 // ($d is $D) and a short function name can lose to a built-in alias (`Rp` is Remove-ItemProperty). Rules, enforced by the
 // static guard in test/managed-scratch-ps.test.mjs: functions are `Verb-Vs<Noun>` (no built-in alias has a dash),

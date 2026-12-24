@@ -135,7 +135,7 @@ test("Skin ON: one top bar across Timeline -> Decide -> Timeline, More actions &
       routeHandlers: makeRoutes(state, writes),
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad",
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.timeline.calm", "off"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
       defaultTimeout: 10_000,
     });
 

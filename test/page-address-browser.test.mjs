@@ -105,12 +105,34 @@ test("all 15 pages of the new look update the address and survive reload", { ski
     await page.getByTestId("boring-home-view").first().waitFor({ state: "visible" });
     assert.equal(new URL(page.url()).searchParams.get("view"), "home", "Home survives reload");
 
-    // 2. Open Usage directly from Home -> updates address and survives reload (does NOT land on Timeline).
+    // 2. Open Usage directly from Home -> keeps All projects (view=home), updates agent=, and survives reload.
     await clickStationTab(page, "usage");
     await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "station:usage");
     await assertStationOnScreen(page, "usage", "Usage from Home");
+    assert.equal(new URL(page.url()).searchParams.get("view"), "home", "Usage from Home keeps view=home");
+    assert.equal(new URL(page.url()).searchParams.get("team"), null, "Usage from Home has no team=");
+    assert.equal((await page.getByTestId("shell-v2-project").textContent())?.trim(), "All projects", "Usage from Home keeps All projects");
     await page.reload();
     await assertStationOnScreen(page, "usage", "Usage from Home after reload");
+    assert.equal(new URL(page.url()).searchParams.get("view"), "home", "Usage from Home keeps view=home after reload");
+    assert.equal((await page.getByTestId("shell-v2-project").textContent())?.trim(), "All projects", "Usage from Home keeps All projects after reload");
+
+    // 2b. Open Gallery from Home/All projects -> keeps All projects (view=home), survives reload, Back returns to Usage (All projects).
+    await clickStationTab(page, "gallery");
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "station:gallery");
+    await assertStationOnScreen(page, "gallery", "Gallery from Home");
+    assert.equal(new URL(page.url()).searchParams.get("view"), "home", "Gallery from Home keeps view=home");
+    assert.equal(new URL(page.url()).searchParams.get("team"), null, "Gallery from Home has no team=");
+    assert.equal((await page.getByTestId("shell-v2-project").textContent())?.trim(), "All projects", "Gallery from Home keeps All projects");
+    await page.reload();
+    await assertStationOnScreen(page, "gallery", "Gallery from Home after reload");
+    assert.equal(new URL(page.url()).searchParams.get("view"), "home", "Gallery from Home keeps view=home after reload");
+    assert.equal((await page.getByTestId("shell-v2-project").textContent())?.trim(), "All projects", "Gallery from Home keeps All projects after reload");
+    await page.goBack();
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "station:usage");
+    await assertStationOnScreen(page, "usage", "Back from Gallery to Usage");
+    assert.equal(new URL(page.url()).searchParams.get("view"), "home", "Back from Gallery keeps view=home");
+    assert.equal((await page.getByTestId("shell-v2-project").textContent())?.trim(), "All projects", "Back from Gallery keeps All projects");
 
     // 3. Every live station tab updates the address and survives reload.
     for (const id of STATION_PAGES) {
@@ -185,15 +207,19 @@ test("Back/Forward, pasted addresses, and dead addresses open the right page wit
     await page.goBack();
     await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "station:usage");
     await assertStationOnScreen(page, "usage", "Back to Usage");
+    assert.equal(new URL(page.url()).searchParams.get("view"), "home", "Back to Usage keeps view=home");
+    assert.equal((await page.getByTestId("shell-v2-project").textContent())?.trim(), "All projects", "Back to Usage keeps All projects");
 
     await page.goBack();
-    await page.waitForFunction(() => new URL(location.href).searchParams.get("view") === "home");
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("view") === "home" && !new URL(location.href).searchParams.has("agent"));
     await page.getByTestId("boring-home-view").first().waitFor({ state: "visible" });
 
     // Forward back through all 4 steps
     await page.goForward();
     await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "station:usage");
     await assertStationOnScreen(page, "usage", "Forward to Usage");
+    assert.equal(new URL(page.url()).searchParams.get("view"), "home", "Forward to Usage keeps view=home");
+    assert.equal((await page.getByTestId("shell-v2-project").textContent())?.trim(), "All projects", "Forward to Usage keeps All projects");
 
     await page.goForward();
     await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "station:timeline");

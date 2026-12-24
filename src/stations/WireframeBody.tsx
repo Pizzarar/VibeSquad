@@ -139,6 +139,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
   const tabRefs = useRef<Record<WireframeView, HTMLButtonElement | null>>({ mock: null, boxes: null, diff: null });
   const baseId = useId();
   const prevProps = useRef({ project: props.project, screenId: props.screenId, artifactId: props.artifactId });
+  const selfUrlRef = useRef<{ screenId?: string; artifactId?: string } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -166,6 +167,10 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     const prev = prevProps.current;
     if (prev.project === props.project && prev.screenId === props.screenId && prev.artifactId === props.artifactId) return;
     prevProps.current = { project: props.project, screenId: props.screenId, artifactId: props.artifactId };
+    // A route update triggered by our own syncWireframeUrl must not reset the active view (e.g. picking Blank from Mock).
+    const self = selfUrlRef.current;
+    selfUrlRef.current = null;
+    if (prev.project === props.project && self && self.screenId === props.screenId && self.artifactId === props.artifactId) return;
     const next = computeRoute();
     initial.current = next;
     // Another project in the same open page: pick up what we kept of it, as when the page is opened anew.
@@ -249,6 +254,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   const syncWireframeUrl = (screenId?: string, artifactId?: string) => {
     if (!inMockFrame) return;
+    selfUrlRef.current = { screenId, artifactId };
     if (screenId) openAgent(`wireframe:${screenId}`);
     else if (artifactId) openAgent(`wireframe:mock:${artifactId}`);
     else openAgent("station:wireframe");

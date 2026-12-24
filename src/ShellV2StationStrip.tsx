@@ -24,7 +24,11 @@ export function openShellStation(stationId: string) {
 
 export function initialStationSelection(): { id: string; routeId: string | null } | undefined {
   if (typeof location === "undefined") return undefined;
-  if (new URLSearchParams(location.search).get("view") !== "home") return undefined;
+  const p = new URLSearchParams(location.search);
+  if (p.get("view") !== "home") return undefined;
+  const urlAgent = p.get("agent");
+  const urlRoute = urlAgent ? resolveTabKind(urlAgent) : null;
+  if (urlRoute?.kind === "station" && urlRoute.stationId && NO_PROJECT_STATIONS.has(urlRoute.stationId)) return undefined;
   const active = readActiveTab();
   return active && resolveTabKind(active) ? { id: "__closed__", routeId: active } : undefined;
 }
@@ -138,7 +142,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const skinOn = useSkin();
   const isMock = !!mockBar;
   const cockpit = !!renderCockpit;
-  const tryOpensPanel = !cockpit || skinOn;
+  const tryOpensPanel = !cockpit || skinOn || !!overview;
   const collapsed = cockpit && narrow && !isMock;
   const defaultStationOrder = isMock ? mockDefaultOrder(catalogOrder) : cockpit ? cockpitDefaultOrder(catalogOrder) : catalogOrder;
   const [order, setOrder] = useState<string[]>(() => readStationOrder(defaultStationOrder));
@@ -218,7 +222,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     if (isMock || (openProject && stationId === "timeline")) {
       commitSelection(undefined);
       openAgent(`station:${stationId}`);
-      if (isMock) onStationOpen?.(stationId);
+      if (isMock && (project || openProject)) onStationOpen?.(stationId);
     } else {
       commitSelection({ id: stationId, routeId });
     }
@@ -230,7 +234,12 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
       if (typeof stationId !== "string" || !stationId) return;
       if (stationId === "__close__") {
-        commitSelection(routeId && resolveTabKind(routeId) ? { id: "__closed__", routeId } : undefined);
+        if (routeId && resolveTabKind(routeId)) {
+          commitSelection({ id: "__closed__", routeId });
+          setBackedOutTab(routeId);
+        } else {
+          commitSelection(undefined);
+        }
         return;
       }
       showStation(stationId);
@@ -247,9 +256,23 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       const p = new URLSearchParams(location.search);
       const view = p.get("view");
       if (view === "home" || view === "decisions" || view === "return") {
+        const urlAgent = p.get("agent");
+        const urlRoute = urlAgent ? resolveTabKind(urlAgent) : null;
+        if (view === "home" && urlRoute?.kind === "station" && urlRoute.stationId && NO_PROJECT_STATIONS.has(urlRoute.stationId)) {
+          const cur = selectionRef.current;
+          if (cur?.id === "__closed__") commitSelection(undefined);
+          setBackedOutTab(null);
+          setHiddenByDecide(false);
+          return;
+        }
         const active = readActiveTab();
-        commitSelection(active && resolveTabKind(active) ? { id: "__closed__", routeId: active } : undefined);
-        setBackedOutTab(null);
+        if (active && resolveTabKind(active)) {
+          commitSelection({ id: "__closed__", routeId: active });
+          setBackedOutTab(view === "home" ? active : null);
+        } else {
+          commitSelection(undefined);
+          setBackedOutTab(null);
+        }
         if (view === "decisions" || view === "return") setHiddenByDecide(true);
         return;
       }

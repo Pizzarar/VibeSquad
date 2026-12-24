@@ -41,8 +41,8 @@ import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, rea
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { waiverAudited } from "../server/review-waiver.mjs";
 import { formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
-import { verifyReview } from "../server/review-risk.mjs";
-import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "../server/verdict.mjs";
+import { verifyPairReview, verifyReview } from "../server/review-risk.mjs";
+import { CROSS_LABEL, evaluateVerdictGate, GATE_EXIT, parseCrossStamp, reviewTurnText } from "../server/verdict.mjs";
 import { reviewCoversTip, reviewPatchEquivalent } from "../server/review-equivalence.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
@@ -2958,19 +2958,21 @@ function planDigest(file) {
 /** Only assistant messages in the reviewer's final turn are evidence. JSON includes the gate
  * decision separately because a typed PASS can still be stale or ineligible. */
 export async function commandVerdict(flags, makeContext = createContext, { out = (s) => process.stdout.write(s), err = (s) => process.stderr.write(s), revParse = gitRevParse } = {}) {
-  const id = String(flags._[0] ?? "").trim();
+  const ids = flags._.map((x) => String(x ?? "").trim()).filter(Boolean);
+  const id = ids[0] ?? "";
   const branch = flags.branch === undefined || flags.branch === true ? "" : String(flags.branch).trim();
   const plan = typeof flags.plan === "string" ? flags.plan.trim() : "";
-  if (!id || flags._.length > 1 || (flags.plan !== undefined ? !plan || flags.branch !== undefined : !branch)) {
-    throw new Error("usage: vs verdict <reviewerAgentId> (--branch <branch> | --plan <file>) [--cwd <dir>] [--json]");
+  if (!ids.length || (flags.plan !== undefined ? ids.length > 1 || !plan || flags.branch !== undefined : !branch)) {
+    throw new Error("usage: vs verdict <reviewerAgentId> [<reviewerAgentId2> ...] (--branch <branch> | --plan <file>) [--cwd <dir>] [--json]");
   }
   if (branch.startsWith("-")) throw new Error(`--branch must name a branch or commit, got "${branch}"`);
   const identity = resolveIdentity(flags);
   const ctx = makeContext({ identity: { agentId: identity.agentId, token: identity.token, team: identity.team.id, lane: identity.lane, role: identity.role } });
-  const { agent, lastMessage, readId } = await ctx.withBackend({ id }, async (b) => {
+  const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
+  const fetchOne = async (targetId) => ctx.withBackend({ id: targetId }, async (b) => {
     // idea-1101 L2: a reviewer cut by a quota wall mid-run was resumed as another agent (labels.respawnedAs): its verdict is the
     // successor's. Follow the chain (bounded); the successor passes the same reviewer + hash checks as any other.
-    let cur = id;
+    let cur = targetId;
     let rec = await (b.fetchAgent ?? b.getAgent).call(b, cur);
     for (let hop = 0; hop < 3; hop++) {
       const next = String((rec?.agent ?? rec)?.labels?.respawnedAs ?? "").trim();
@@ -2982,7 +2984,59 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     const tl = await (b.fetchAgentTimeline ?? b.getAgentTimeline).call(b, cur, { direction: "tail", projection: "projected" }); // no limit (as the digest path): a long tool tail must not hide the verdict message
     return { agent: rec?.agent ?? rec, lastMessage: reviewTurnText(tl) ?? "", readId: cur };
   });
-  const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
+  if (ids.length >= 2) {
+    const tip = revParse(branch, cwd);
+    const fetched = [];
+    for (const targetId of ids) fetched.push(await fetchOne(targetId));
+    const readIds = fetched.map((f) => f.readId);
+    const finishPair = (code, reason, extra = {}) => {
+      const ok = code === GATE_EXIT.pass;
+      if (flags.json) {
+        out(JSON.stringify({ ok, code, reason, reviewers: readIds, target: tip, ...extra }) + "\n");
+      } else {
+        for (const r of extra.results ?? []) if (r.line) out(`${r.line}\n`);
+        if (ok) out(`vs verdict: ${reason}\n`);
+        else err(`vs verdict: REFUSED: ${reason}\n`);
+      }
+      return code;
+    };
+    if (new Set(readIds).size !== readIds.length) {
+      return finishPair(GATE_EXIT.notReviewer, "pair review requires distinct reviewer agents");
+    }
+    const results = fetched.map(({ agent, lastMessage, readId }) =>
+      evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch }),
+    );
+    const failed = results.find((r) => r.code === GATE_EXIT.fail);
+    if (failed) return finishPair(GATE_EXIT.fail, failed.reason, { results });
+    const rejected = results.find((r) => !r.ok);
+    if (rejected) return finishPair(rejected.code, rejected.reason, { results });
+    const { resolveInRepo } = await import("../server/push-guard.mjs");
+    const entries = [];
+    for (let i = 0; i < fetched.length; i++) {
+      const { sha, base } = results[i].review;
+      const reviewed = resolveInRepo({ cwd })(sha, base);
+      if (!reviewed || reviewed !== tip) {
+        return finishPair(GATE_EXIT.staleHash, "stale review: pair review requires every reviewer to pass the exact tip", { results });
+      }
+      entries.push({ id: readIds[i], agent: { id: readIds[i], ...(fetched[i].agent ?? {}) }, reviewed });
+    }
+    let pair;
+    try {
+      pair = await verifyPairReview(cwd, tip, entries, () =>
+        ctx.withBackend({ id: readIds[0] }, async (b) => {
+          const roster = await (b.listAgents ?? b.fetchAgents).call(b, { filter: { includeArchived: true, includeBackground: true } });
+          return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map((e) => e?.agent ?? e);
+        }),
+      );
+    } catch (error) {
+      return finishPair(GATE_EXIT.notReviewer, error.message, { results });
+    }
+    if (revParse(branch, cwd) !== tip) {
+      return finishPair(GATE_EXIT.staleHash, "stale review: branch moved during verification", { results });
+    }
+    return finishPair(GATE_EXIT.pass, `PASS (pair: ${pair.reviewers.join("+")}) on ${branch} tip ${tip.slice(0, 12)}`, { pair, results });
+  }
+  const { agent, lastMessage, readId } = await fetchOne(id);
   const tip = plan ? "" : revParse(branch, cwd);
   const planSha = plan ? planDigest(path.resolve(cwd, plan)) : undefined;
   // idea-2834: a review of an earlier commit still covers the tip after a fast-forward or a clean upstream merge, by the same
@@ -3019,6 +3073,9 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     }
     return code;
   };
+  if (res.ok && parseCrossStamp(agent?.labels?.[CROSS_LABEL])?.mode === "pair") {
+    return finish(GATE_EXIT.notReviewer, "pair review requires a second reviewer from another writer family (usage: vs verdict <id1> <id2> --branch <b>)");
+  }
   if (res.ok && !plan) {
     const { sha, base } = res.review;
     const reviewed = resolveInRepo({ cwd })(sha, base);
@@ -4921,30 +4978,15 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
       const reset = target === "reset-dispatch";
       if (reset ? !flags.attempt : !flags.cwd || !flags.targetBranch || (flags.retries != null && !/^[012]$/.test(flags.retries))) usage();
       if (flags.model || flags.provider) throw new Error("scheduler dispatch does not accept routing overrides");
-      if (!await hasOwnerProof(ctx)) throw new Error("scheduler dispatch requires owner proof");
-      const { dispatchUnit, getWork, resetDispatch } = await import("../server/studio-scheduler.mjs");
-      const rootDir = ctx.rootDir ?? ctx.env.VIBESQUAD_ROOT ?? LANE_SPEC_ROOT;
-      const opts = { rootDir, homeDir: ctx.env.VIBESQUAD_HOME };
-      const work = reset && getWork(value, opts);
-      const d = work && work.dispatch;
-      if (reset && !d && work.dispatchReset?.attempt === flags.attempt) {
-        if (flags.json) out(JSON.stringify({ workId: value, attempt: flags.attempt }) + "\n");
-        return 0;
+      if (reset) {
+        result = await postToVsServer(ctx, path + "/reset-dispatch", { attempt: flags.attempt });
+      } else {
+        const cwd = fs.realpathSync.native(flags.cwd);
+        const input = { cwd, targetBranch: flags.targetBranch, action: flags.action, kind: flags.kind,
+          retryCap: Number(flags.retries ?? 1), stakes: flags.stakes, stakesReason: flags.stakesReason,
+          ...(flags.runId !== undefined && { runId: String(flags.runId) }) };
+        result = await slotPool.withDispatchSlot(cwd, () => postToVsServer(ctx, path + "/dispatch", input), ctx.env);
       }
-      if (reset && d?.attempts.at(-1)?.id !== flags.attempt) throw new Error("DISPATCH_STALE");
-      const cwd = reset ? d.cwd : fs.realpathSync.native(flags.cwd);
-      const input = { cwd, targetBranch: flags.targetBranch, action: flags.action, kind: flags.kind,
-        retryCap: Number(flags.retries ?? 1), stakes: flags.stakes, stakesReason: flags.stakesReason,
-        ...(flags.runId !== undefined && { runId: String(flags.runId) }) };
-      result = await slotPool.withDispatchSlot(cwd, () => ctx.withBackend({ requireRunner: true }, async backend => {
-        if (reset) return resetDispatch(value, flags.attempt, { ...opts, backend });
-        if (!await backend.hookHost()) throw new Error("scheduler dispatch requires runner spawn guards");
-        return dispatchUnit(value, input, {
-          ...opts, backend,
-          spawnWorker: args => callTool({ ...ctx, rootDir, identity: { team: args.labels.team, lane: args.labels.lane } },
-            "spawn_worker", args),
-        });
-      }), ctx.env);
       if (flags.json) out(JSON.stringify(result) + "\n");
       return 0;
     }
@@ -4986,40 +5028,31 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
   return 0;
 }
 
-// Feature waves F1: `vs scheduler wave ...`. Owner shell only (commandScheduler's assertOwnerShell) plus owner proof for
-// every write. The owner ok is set here and nowhere else; no worker route reaches server/wave-loop.mjs.
+// Feature waves F1: `vs scheduler wave ...`. Owner shell only (commandScheduler's assertOwnerShell), routed as a
+// pure HTTP client over `/__vibesquad/scheduler/waves/...` (M2: CLI never imports studio-scheduler or wave-loop).
 async function commandSchedulerWave(flags, ctx, out) {
   const [, sub = "status", project, unit, extra] = flags._;
   const usage = () => { throw new Error("usage: vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | ok <project> <unit> --quote <owner words> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>"); };
   const withUnit = ["ok", "unok", "reset"].includes(sub);
   if (!project || extra || Boolean(unit) !== withUnit) usage();
-  const wave = await import("../server/wave-loop.mjs");
-  const rootDir = ctx.rootDir ?? ctx.env.VIBESQUAD_ROOT ?? LANE_SPEC_ROOT;
-  const opts = { rootDir, homeDir: ctx.env.VIBESQUAD_HOME, env: ctx.env };
-  if (sub !== "status" && !await hasOwnerProof(ctx)) throw new Error("vs scheduler wave requires owner proof");
+  const waveBase = "/__vibesquad/scheduler/waves/" + encodeURIComponent(project);
   let result;
-  if (sub === "status") result = wave.waveStatus(project, opts) ?? { project, wave: null };
+  if (sub === "status") result = await getFromVsServer(ctx, waveBase);
   else if (sub === "create") {
     if (!flags.file) usage();
-    result = await wave.createWave({ ...JSON.parse(fs.readFileSync(flags.file, "utf8")), project }, opts);
-  } else if (sub === "start") result = await wave.startWave(project, opts);
-  else if (sub === "remove") result = await wave.removeWave(project, opts);
+    result = await postToVsServer(ctx, waveBase + "/create", { ...JSON.parse(fs.readFileSync(flags.file, "utf8")), project });
+  } else if (sub === "start") result = await postToVsServer(ctx, waveBase + "/start", {});
+  else if (sub === "remove") result = await postToVsServer(ctx, waveBase + "/remove", {});
   else if (sub === "ok") {
     if (!flags.quote) usage();
-    result = await wave.setUnitOwnerOk(project, unit, { by: flags.by ?? "owner", quote: flags.quote }, opts);
-  } else if (sub === "unok") result = await wave.setUnitOwnerOk(project, unit, null, opts);
+    result = await postToVsServer(ctx, waveBase + "/units/" + encodeURIComponent(unit) + "/ok", { by: flags.by ?? "owner", quote: flags.quote });
+  } else if (sub === "unok") result = await postToVsServer(ctx, waveBase + "/units/" + encodeURIComponent(unit) + "/unok", {});
   else if (sub === "reset") {
     if (typeof flags.branch !== "string" || !flags.branch) usage();
-    result = await wave.resetWaveUnit(project, unit, { ...opts, branch: flags.branch });
+    result = await postToVsServer(ctx, waveBase + "/units/" + encodeURIComponent(unit) + "/reset", { branch: flags.branch });
   }
-  else if (sub === "tick") {
-    result = await ctx.withBackend({ requireRunner: true }, async backend => {
-      if (!await backend.hookHost()) throw new Error("scheduler wave tick requires runner spawn guards");
-      return wave.tick(project, { ...opts, backend,
-        spawnWorker: args => callTool({ ...ctx, rootDir, identity: { team: args.labels.team, lane: args.labels.lane } },
-          "spawn_worker", args) });
-    });
-  } else usage();
+  else if (sub === "tick") result = await postToVsServer(ctx, waveBase + "/tick", {});
+  else usage();
   if (flags.json) out(JSON.stringify(result) + "\n");
   else if (result?.units) {
     out([`${result.wave} ${result.project} -> ${result.integrationBranch} run ${result.runId ?? "none"}`,

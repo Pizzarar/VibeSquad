@@ -79,7 +79,7 @@ export function openToolEntries<T extends { item?: any; turnEnd?: boolean; owner
   if (agentStatus != null && agentStatus !== "running" && agentStatus !== "initializing") return open;
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i];
-    if (e.turnEnd || e.ownerBoundary || e.item?.type === "provider_switch") break;
+    if (e.turnEnd || e.ownerBoundary || e.item?.type === "provider_switch" || e.item?.type === "handoff_pickup") break;
     if (e.item?.type === "tool_call" && isRunningTool(e.item)) open.add(e);
   }
   return open;

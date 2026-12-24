@@ -439,7 +439,7 @@ test("Try mock: fits the narrowest desktop shell (601px; phones get PhoneCockpit
       history.pushState(null, "", `${location.pathname}?team=${new URLSearchParams(location.search).get("team")}&tab=inbox`);
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
-    // Try is the open station, so it stays on screen over the tab.
+    await page.locator("#station-tab-try").click();
     await monitor.getByRole("button", { name: "Tag a spot" }).waitFor();
     assert.equal(await page.locator(".try-mock").count(), 0);
     await monitor.getByRole("button", { name: "Refresh" }).waitFor();

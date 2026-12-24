@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { classifyRisk, effectiveStakes, reviewRisk, STAKES_VALUES } from "../server/risk-classifier.mjs";
 
 for (const [capability, floor, paths] of [
@@ -107,4 +108,10 @@ test("idea-3614: credentials stay tierA-security on every path and backend/trave
     assert.equal(r.floorStakes, floor, path);
     assert.deepEqual(r.capabilities, [capability], path);
   }
+});
+
+test("risk-classifier stays browser-safe (no node: imports; imported by client via provider-registry)", () => {
+  const src = readFileSync(new URL("../server/risk-classifier.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /\bfrom\s+["']node:/);
+  assert.doesNotMatch(src, /\bimport\s+["']node:/);
 });

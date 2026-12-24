@@ -1287,13 +1287,22 @@ test(
 );
 
 test(
-  "1782 hook fail-closed: the Gemini run left an uncommitted edit -> both families wrote it -> waits; a forged writer label cannot clear it",
+  "1782 hook fail-closed: the Gemini run left an uncommitted edit -> both families wrote it -> forged writer label cannot clear it; tierA-security waits",
   withEnv(async (env) => {
     const { repo, agents } = evFixture(env, { geminiLeftEdit: true });
     const h = harness(CODEX_CAPPED);
     try {
       await h.attachPaseo(agents);
-      for (const labels of [LABELS("Review"), LABELS("Review", { [WRITER_FAMILY_LABEL]: "claude" }), LABELS("Review", { writer: "claude", "review-base": EV_UNIT })]) {
+      // At normal stakes, both evidenced families (claude+gemini) enter mode=pair; a forged writer=claude label cannot drop gemini.
+      for (const labels of [LABELS("Review"), LABELS("Review", { [WRITER_FAMILY_LABEL]: "claude" })]) {
+        const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels });
+        assert.match(String(out.labels[CLAUDE_CROSS_LABEL] ?? ""), /\bmode=pair\b/, JSON.stringify(labels));
+        assert.deepEqual(String(out.labels["vs.review-writers"] ?? "").split("+").sort(), ["claude", "gemini"]);
+      }
+      // Delta base is ineligible for mode=pair, so it waits.
+      await assert.rejects(() => h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review", { writer: "claude", "review-base": EV_UNIT }) }), (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY");
+      // tierA-security still refuses regardless of writer labels.
+      for (const labels of [LABELS("Review", { stakes: "tierA-security" }), LABELS("Review", { stakes: "tierA-security", [WRITER_FAMILY_LABEL]: "claude" })]) {
         await assert.rejects(() => h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels }), (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY", JSON.stringify(labels));
       }
     } finally {
@@ -1303,13 +1312,18 @@ test(
 );
 
 test(
-  "1785 hook: review-base past Gemini's commit scopes a delta re-review to Claude's commits -> Gemini may review; no base -> waits",
+  "1785 hook: review-base past Gemini's commit scopes a delta re-review to Claude's commits -> Gemini may review; no base -> pair at normal, waits at tierA-security",
   withEnv(async (env) => {
     const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
     const h = harness(CODEX_CAPPED);
     try {
       await h.attachPaseo(agents);
-      await assert.rejects(() => h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") }), (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY");
+      // With no delta base at normal stakes, mixed evidenced writers enter mode=pair (full range).
+      const paired = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
+      assert.match(String(paired.labels[CLAUDE_CROSS_LABEL] ?? ""), /\bmode=pair\b/);
+      assert.deepEqual(String(paired.labels["vs.review-writers"] ?? "").split("+").sort(), ["claude", "gemini"]);
+      // At tierA-security, full-range review still waits for an independent family.
+      await assert.rejects(() => h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review", { stakes: "tierA-security" }) }), (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY");
       for (const key of ["review-base", "reviewBase", "review-range", "reviewRange"]) {
         const value = key.endsWith("ange") ? `${geminiSha.slice(0, 10)}..HEAD` : geminiSha;
         const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review", { [key]: value }) });

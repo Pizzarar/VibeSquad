@@ -277,7 +277,9 @@ test("AgentDrawer worker switches send staged settings and profile overrides to 
   const helper = drawerSrc.match(/export function providerSwitchConfig\b[^]*?\n\}/)?.[0];
   const spawn = agentSrc.match(/const spawned = await runnerSpawn\(\{[^]*?\n\s*\}\);/)?.[0];
   assert.ok(helper && spawn, "expected the provider switch helper and worker spawn");
+  const handoffUrl = JSON.stringify(new URL("../src/oneChatHandoff.ts", import.meta.url).href);
   const source = stripTypeScriptTypes(`
+    import { providerSwitchLabels } from ${handoffUrl};
     ${helper}
     export async function switchWorker(switchTarget, runnerSpawn) {
       const agent = { id: "old" }, nextLabels = {}, recentTurnsAndMessage = "resume";
@@ -290,6 +292,8 @@ test("AgentDrawer worker switches send staged settings and profile overrides to 
   await switchWorker(staged, async (opts) => { request = opts; });
   for (const [key, value] of Object.entries(staged)) assert.equal(request.config[key], value, key);
   assert.equal(request.labels["profile-override"], "1");
+  assert.equal(request.labels["vs.restart-reason"], "provider-switch");
+  assert.equal(request.labels["vs.restarted-from"], "old");
   assert.equal(request.env.VS_PROFILE_OVERRIDE, "1");
 });
 

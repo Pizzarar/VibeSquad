@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { getLocalToken } from "../server/auth.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { commandScheduler, parseArgs } from "../cli/vs.mjs";
+import { makeNo4180Fetch } from "./fixtures/no-4180-fetch.mjs";
 import { applyToProposal, assertAuthorizedPromise, authorizeProposalBuild, readLaneProposals,
   setProposalPromise, upsertProposal } from "../server/proposals.mjs";
 import { buildWorkerBrief, checkpointWork, createWork, getWork, holdHere, readSchedulerState } from "../server/studio-scheduler.mjs";
@@ -50,9 +51,10 @@ async function serve(t, opts) {
   await once(server, "listening");
   t.after(() => server.close());
   const port = server.address().port;
+  const guardedFetch = makeNo4180Fetch(port);
   return {
     async post(path, data, status = 200) {
-      const response = await fetch("http://127.0.0.1:" + port + "/__vibesquad/proposals" + path, {
+      const response = await guardedFetch("http://127.0.0.1:" + port + "/__vibesquad/proposals" + path, {
         method: "POST", headers: { "x-vibesquad-token": getLocalToken(), "content-type": "application/json" },
         body: JSON.stringify({ teamId, laneId, ...data }),
       });
@@ -65,7 +67,7 @@ async function serve(t, opts) {
       flags._.shift();
       let text = "";
       const env = { VIBESQUAD_HOME: process.env.VIBESQUAD_HOME, VIBESQUAD_PORT: port };
-      await commandScheduler(flags, { env }, s => { text += s; });
+      await commandScheduler(flags, { env, fetch: guardedFetch }, s => { text += s; });
       return text;
     },
   };

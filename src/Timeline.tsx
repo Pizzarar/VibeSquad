@@ -7,7 +7,7 @@ import { fileActionItems, usePaneGuard } from "./ChatFileActions";
 import { actionAttrs, parseHrefLiteral, parseLiteral, parseTokenLiteral } from "./literalPath";
 import { getPaseoState, retrySend, subscribePaseo } from "./paseo";
 import { DEMO } from "./demoFlag";
-import { isRunnerId, runnerFetchTimeline, runnerHandle } from "./runnerBridge";
+import { isRunnerId, runnerFetchAgent, runnerFetchTimeline, runnerHandle } from "./runnerBridge";
 import { createRefreshScheduler } from "./timelineRefresh";
 import { UtilityIcon } from "./utilityIcons";
 
@@ -62,6 +62,17 @@ import { etClock, etDateTime } from "./etTime";
 import { extractEntryOneChatAck, formatRevisionLabel, isCommitmentReadyToTry, ONE_CHAT_KIND_LABEL, ONE_CHAT_STATE_LABEL, parseOneChatAckFence, resolveSupersededBy, type OneChatAck, type OneChatCommitment } from "./oneChatAck";
 import { hydrateOneChatAck, useLiveCommitments } from "./oneChatLiveAdapter";
 import { computeBackstageRuns, formatBackstageSummary, isOwnerCalloutEntry, type BackstageRun } from "./oneChatBackstage";
+import {
+  handoffMountKey,
+  isSameLeadLane,
+  joinHandoffSegments,
+  leadPredecessorLinkOf,
+  MAX_CHAIN_LENGTH,
+  MAX_INITIAL_EMPTY_HOPS,
+  segmentHasRealConversation,
+  type HandoffAgentLike,
+} from "./oneChatHandoff";
+import { readChatSpot, restoreChatSpot, type ChatScrollSpot } from "./mockChat";
 import "./oneChat.css";
 
 const LiveCommitmentsContext = createContext<readonly OneChatCommitment[]>([]);
@@ -1360,6 +1371,20 @@ export function TimelineItem({
         </div>
       );
 
+    case "handoff_pickup": {
+      const clock = etClock(e.timestamp);
+      return (
+        <div
+          data-testid="tl-handoff-pickup"
+          className="tl tl-compaction tl-handoff-pickup"
+          role="note"
+          title={e.timestamp ? etDateTime(e.timestamp) : undefined}
+        >
+          {it.label || "Overlord picked up where it left off"}{clock ? ` · ${clock}` : ""}
+        </div>
+      );
+    }
+
     default:
       return null;
   }
@@ -1367,13 +1392,73 @@ export function TimelineItem({
 
 // ─── useTimeline ──────────────────────────────────────────────────────────────
 
-export function useTimeline(agentId: string, status: string, active = true, predecessorId?: string, switchLabel?: string) {
+type LoadedPredSegment = {
+  agentId: string;
+  entries: Entry[];
+  hasOlder: boolean;
+  earliestCursor: any;
+  startsAtBeginning: boolean;
+  isHandoffSuccessor: boolean;
+  fallbackTimestamp?: string;
+  divider: "handoff" | "provider_switch";
+  switchLabel?: string;
+};
+
+type TimelineHandoffOpts = {
+  handoffChain?: boolean;
+  currentAgent?: HandoffAgentLike;
+  switchLabelOf?: (agent: HandoffAgentLike) => string;
+};
+
+function cursorFromPage(tAny: any, fallbackEntries: Entry[]): any {
+  const startCur = tAny?.startCursor ?? tAny?.payload?.startCursor;
+  if (startCur && typeof startCur.epoch === "string" && typeof startCur.seq === "number") {
+    return startCur;
+  }
+  if (fallbackEntries.length > 0) {
+    const first = fallbackEntries[0] as any;
+    return { epoch: first.timestamp ?? "", seq: first.seqStart ?? 0 };
+  }
+  return null;
+}
+
+async function resolveSameLanePredMeta(
+  rootAgent: HandoffAgentLike,
+  id: string,
+): Promise<HandoffAgentLike | "mismatch" | null> {
+  const st = getPaseoState();
+  let cand: HandoffAgentLike | null = st.agents.get(id) ?? st.archivedAgents.get(id) ?? null;
+  if (!cand && !DEMO && isRunnerId(id)) {
+    try {
+      cand = await runnerFetchAgent(id);
+    } catch {
+      cand = null;
+    }
+  }
+  if (!cand) return null;
+  if (!isSameLeadLane(rootAgent, cand)) return "mismatch";
+  return cand;
+}
+
+function useTimelineImpl(agentId: string, status: string, active = true, predecessorId?: string, switchLabel?: string, handoffOpts?: TimelineHandoffOpts) {
+  const handoffChain = Boolean(handoffOpts?.handoffChain && handoffOpts.currentAgent);
+  const rootAgent = handoffOpts?.currentAgent;
+  const switchLabelOf = handoffOpts?.switchLabelOf;
+  const switchLabelOfRef = useRef(switchLabelOf);
+  switchLabelOfRef.current = switchLabelOf;
+  const rootKey = handoffChain && rootAgent ? handoffMountKey(rootAgent) : agentId;
+  const rootAgentRef = useRef<HandoffAgentLike | undefined>(rootAgent);
+  rootAgentRef.current = rootAgent;
+
   const [entries, setEntries] = useState<Entry[]>([]);
   const [predecessor, setPredecessor] = useState<{ entries: Entry[]; label: string } | null>(null);
+  const [predSegments, setPredSegments] = useState<LoadedPredSegment[]>([]);
+  const [nextPredId, setNextPredId] = useState<string | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [loadedAgentId, setLoadedAgentId] = useState<string | null>(null);
   const earliestCursor = useRef<any>(null);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -1381,15 +1466,161 @@ export function useTimeline(agentId: string, status: string, active = true, pred
   const lastSeq = useRef<number | null>(null);
   const reload = useRef<() => void>(() => {});
   const runnerSched = useRef<ReturnType<typeof createRefreshScheduler> | null>(null);
+  const entriesRef = useRef<Entry[]>(entries);
+  entriesRef.current = entries;
+  const hasMoreRef = useRef(hasMore);
+  hasMoreRef.current = hasMore;
+  const loadedAgentIdRef = useRef<string | null>(loadedAgentId);
+  loadedAgentIdRef.current = loadedAgentId;
+  const predSegmentsRef = useRef<LoadedPredSegment[]>(predSegments);
+  predSegmentsRef.current = predSegments;
+  const visitedPredsRef = useRef<Set<string>>(new Set());
+  const prevChainRef = useRef<{
+    rootKey: string;
+    agentId: string;
+    isHandoffSuccessor: boolean;
+    divider: "handoff" | "provider_switch";
+    switchLabel?: string;
+    createdAt?: string;
+  } | null>(null);
+  const chainGenRef = useRef(0);
+  const predFetchedForRef = useRef<string | null>(null);
+  const initialPredPendingRef = useRef(false);
+
   // Feel pass: click → transcript painted for a freshly opened agent (no-op unless perfStart ran).
   useEffect(() => {
     if (loaded && active) perfEndPainted("open-agent", agentId);
   }, [loaded, active, agentId]);
 
-  // Stitch the predecessor's tail timeline ahead of this (fresh) agent's own entries so the conversation
-  // stays continuously visible across a provider switch. Fetched once; never touched by load()/soon()/mergeLiveItem.
+  // Reset handoff chain state only when switching to a different project/lane conversation.
+  const chainRootRef = useRef(rootKey);
   useEffect(() => {
-    if (DEMO || !predecessorId || predecessorId === "start-brainstorm") {
+    if (chainRootRef.current === rootKey) return;
+    chainRootRef.current = rootKey;
+    chainGenRef.current++;
+    predFetchedForRef.current = null;
+    initialPredPendingRef.current = false;
+    visitedPredsRef.current = new Set([agentId]);
+    prevChainRef.current = null;
+    setPredSegments([]);
+    setNextPredId(undefined);
+    setEntries([]);
+    setPredecessor(null);
+    setHasMore(false);
+    setError(null);
+    setLoaded(false);
+    setLoadedAgentId(null);
+  }, [rootKey, agentId]);
+
+  // Walk backward through handoff and restart/provider-switch predecessors, quietly skipping empty/gone transcripts.
+  const fetchNextPredSegment = useCallback(async (
+    startId: string | undefined,
+    gen: number,
+    root: HandoffAgentLike,
+  ): Promise<{ segment: LoadedPredSegment | null; nextId: string | undefined; skipped: LoadedPredSegment[] }> => {
+    let cursorId = startId;
+    const skipped: LoadedPredSegment[] = [];
+    for (let hops = 0; hops < MAX_INITIAL_EMPTY_HOPS && cursorId; hops++) {
+      if (gen !== chainGenRef.current) return { segment: null, nextId: undefined, skipped };
+      if (visitedPredsRef.current.has(cursorId) || visitedPredsRef.current.size >= MAX_CHAIN_LENGTH) {
+        return { segment: null, nextId: undefined, skipped };
+      }
+      visitedPredsRef.current.add(cursorId);
+      const meta = await resolveSameLanePredMeta(root, cursorId);
+      if (gen !== chainGenRef.current) return { segment: null, nextId: undefined, skipped };
+      if (!meta || meta === "mismatch") {
+        // Hard stop on project/lane mismatch or missing metadata (can't safely follow further).
+        return { segment: null, nextId: undefined, skipped };
+      }
+      const prevLink = leadPredecessorLinkOf(meta);
+      const nextId = prevLink?.id;
+      const divider: "handoff" | "provider_switch" = prevLink?.kind === "provider_switch" ? "provider_switch" : "handoff";
+      const segSwitchLabel = divider === "provider_switch" ? switchLabelOfRef.current?.(meta) : undefined;
+      const isSucc = prevLink?.kind === "handoff";
+      try {
+        const t = await agentRef(cursorId).timeline.refetch({ direction: "tail", limit: 40, projection: "projected" });
+        if (gen !== chainGenRef.current) return { segment: null, nextId: undefined, skipped };
+        const tAny = t as any;
+        const predEntries = coalesceReplies((tAny.entries ?? []) as Entry[]).map((e) => ({ ...e, sourceAgentId: cursorId }));
+        const hasOlder = hasMoreOf(tAny, 40);
+        const startsAtBeginning = !hasOlder;
+        const earliest = cursorFromPage(tAny, predEntries);
+        if (segmentHasRealConversation(predEntries, isSucc, startsAtBeginning)) {
+          return {
+            segment: {
+              agentId: cursorId,
+              entries: predEntries,
+              hasOlder,
+              earliestCursor: earliest,
+              startsAtBeginning,
+              isHandoffSuccessor: isSucc,
+              fallbackTimestamp: meta.createdAt,
+              divider,
+              switchLabel: segSwitchLabel,
+            },
+            nextId: nextId && !visitedPredsRef.current.has(nextId) ? nextId : undefined,
+            skipped,
+          };
+        }
+        // If this predecessor has older pages of its own (e.g. tail 40 were all backstage pings),
+        // return it so the owner can still page into its real messages instead of skipping it blindly.
+        if (hasOlder) {
+          return {
+            segment: {
+              agentId: cursorId,
+              entries: predEntries,
+              hasOlder: true,
+              earliestCursor: earliest,
+              startsAtBeginning: false,
+              isHandoffSuccessor: isSucc,
+              fallbackTimestamp: meta.createdAt,
+              divider,
+              switchLabel: segSwitchLabel,
+            },
+            nextId: nextId && !visitedPredsRef.current.has(nextId) ? nextId : undefined,
+            skipped,
+          };
+        }
+      } catch {
+        // Predecessor transcript is gone / unreadable: skip it quietly and keep walking.
+      }
+      cursorId = nextId && !visitedPredsRef.current.has(nextId) ? nextId : undefined;
+    }
+    return { segment: null, nextId: cursorId, skipped };
+  }, []);
+
+  // Load the nearest real predecessor segment once the live lead's timeline has reached its start.
+  useEffect(() => {
+    if (DEMO || !handoffChain || !rootAgent || !loaded || hasMore) return;
+    const directPred = leadPredecessorLinkOf(rootAgent)?.id;
+    if (!directPred) return;
+    if (predFetchedForRef.current === agentId) return;
+    // Live handoff already preserved the previous lead's entries in predSegments.
+    if (predSegmentsRef.current.some((s) => s.agentId === directPred)) {
+      predFetchedForRef.current = agentId;
+      return;
+    }
+    if (initialPredPendingRef.current) return;
+    initialPredPendingRef.current = true;
+    predFetchedForRef.current = agentId;
+    const gen = chainGenRef.current;
+    visitedPredsRef.current.add(agentId);
+    void fetchNextPredSegment(directPred, gen, rootAgent)
+      .then(({ segment, nextId }) => {
+        if (gen !== chainGenRef.current) return;
+        if (segment) {
+          setPredSegments((prev) => (prev.some((s) => s.agentId === segment.agentId) ? prev : [segment, ...prev]));
+        }
+        setNextPredId(nextId);
+      })
+      .finally(() => {
+        if (gen === chainGenRef.current) initialPredPendingRef.current = false;
+      });
+  }, [handoffChain, rootAgent, agentId, loaded, hasMore, fetchNextPredSegment]);
+
+  // Legacy single-predecessor stitch (non-handoff provider switch / brainstorm restart).
+  useEffect(() => {
+    if (DEMO || handoffChain || !predecessorId || predecessorId === "start-brainstorm") {
       setPredecessor(null);
       return;
     }
@@ -1405,13 +1636,39 @@ export function useTimeline(agentId: string, status: string, active = true, pred
     return () => {
       alive = false;
     };
-  }, [predecessorId, switchLabel]);
+  }, [handoffChain, predecessorId, switchLabel]);
 
+  const currentLink = handoffChain && rootAgent ? leadPredecessorLinkOf(rootAgent) : undefined;
+  const currentIsHandoffSuccessor = currentLink?.kind === "handoff";
+  const currentDivider: "handoff" | "provider_switch" = currentLink?.kind === "provider_switch" ? "provider_switch" : "handoff";
+  const currentStartsAtBeginning = loadedAgentId === agentId && !hasMore;
   const combinedEntries = useMemo<Entry[]>(() => {
+    if (handoffChain) {
+      return joinHandoffSegments([
+        ...predSegments.map((s) => ({
+          agentId: s.agentId,
+          entries: s.entries,
+          isHandoffSuccessor: s.isHandoffSuccessor,
+          startsAtBeginning: s.startsAtBeginning,
+          fallbackTimestamp: s.fallbackTimestamp,
+          divider: s.divider,
+          switchLabel: s.switchLabel,
+        })),
+        {
+          agentId,
+          entries,
+          isHandoffSuccessor: currentIsHandoffSuccessor,
+          startsAtBeginning: currentStartsAtBeginning,
+          fallbackTimestamp: rootAgent?.createdAt,
+          divider: currentDivider,
+          switchLabel: currentDivider === "provider_switch" ? switchLabel : undefined,
+        },
+      ]);
+    }
     if (!predecessor) return entries;
     const divider: Entry = { item: { type: "provider_switch", label: predecessor.label }, seqStart: -1 };
     return [...predecessor.entries, divider, ...entries];
-  }, [predecessor, entries]);
+  }, [handoffChain, predSegments, agentId, entries, currentIsHandoffSuccessor, currentStartsAtBeginning, currentDivider, switchLabel, rootAgent?.createdAt, predecessor]);
 
   useEffect(() => {
     if (agentId && entries.length) {
@@ -1429,10 +1686,74 @@ export function useTimeline(agentId: string, status: string, active = true, pred
       setEntries(demoTimeline(agentId) as Entry[]);
       setHasMore(false);
       setLoaded(true);
+      setLoadedAgentId(agentId);
       return;
     }
     let alive = true;
-    setLoaded(false);
+    const prev = prevChainRef.current;
+    const isLiveHandoff = Boolean(
+      handoffChain &&
+      prev &&
+      prev.rootKey === rootKey &&
+      prev.agentId !== agentId,
+    );
+    if (isLiveHandoff && prev) {
+      // Preserve the outgoing lead's visible entries immediately with zero blank/flash.
+      const carriedEntries = entriesRef.current;
+      const carriedHasMore = hasMoreRef.current;
+      const carriedStartsAtBeginning = loadedAgentIdRef.current === prev.agentId && !carriedHasMore;
+      const carriedCursor = earliestCursor.current;
+      visitedPredsRef.current.add(prev.agentId);
+      visitedPredsRef.current.add(agentId);
+      if (carriedEntries.length > 0) {
+        setPredSegments((cur) =>
+          cur.some((s) => s.agentId === prev.agentId)
+            ? cur
+            : [
+                ...cur,
+                {
+                  agentId: prev.agentId,
+                  entries: carriedEntries.map((e) => ({ ...e, sourceAgentId: prev.agentId })),
+                  hasOlder: carriedHasMore,
+                  earliestCursor: carriedCursor,
+                  startsAtBeginning: carriedStartsAtBeginning,
+                  isHandoffSuccessor: prev.isHandoffSuccessor,
+                  fallbackTimestamp: prev.createdAt,
+                  divider: prev.divider,
+                  switchLabel: prev.switchLabel,
+                },
+              ],
+        );
+      }
+      predFetchedForRef.current = agentId;
+      setEntries([]);
+      setHasMore(false);
+      setLoadedAgentId(null);
+      earliestCursor.current = null;
+      // Keep `loaded` true so no skeleton/empty flash appears during the live handoff!
+    } else {
+      setLoaded(false);
+      setLoadedAgentId(null);
+      if (handoffChain) {
+        chainGenRef.current++;
+        predFetchedForRef.current = null;
+        initialPredPendingRef.current = false;
+        visitedPredsRef.current = new Set([agentId]);
+        setPredSegments([]);
+        setNextPredId(undefined);
+      }
+    }
+    const nextLink = handoffChain && rootAgentRef.current ? leadPredecessorLinkOf(rootAgentRef.current) : undefined;
+    const nextDivider: "handoff" | "provider_switch" = nextLink?.kind === "provider_switch" ? "provider_switch" : "handoff";
+    prevChainRef.current = {
+      rootKey,
+      agentId,
+      isHandoffSuccessor: nextLink?.kind === "handoff",
+      divider: nextDivider,
+      switchLabel: nextDivider === "provider_switch" ? switchLabel : undefined,
+      createdAt: rootAgentRef.current?.createdAt,
+    };
+
     lastSeq.current = null; // other agent's seq must not judge this stream; load() sets the baseline
     let timer: ReturnType<typeof setTimeout> | null = null;
     const handle = agentRef(agentId);
@@ -1449,13 +1770,8 @@ export function useTimeline(agentId: string, status: string, active = true, pred
           lastSeq.current = maxEntrySeq(newEntries);
           const tAny = t as any;
           setHasMore(hasMoreOf(tAny));
-          const startCur = tAny.startCursor;
-          if (startCur && typeof startCur.epoch === "string" && typeof startCur.seq === "number") {
-            earliestCursor.current = startCur;
-          } else if (newEntries.length > 0) {
-            const first = newEntries[0] as any;
-            earliestCursor.current = { epoch: first.timestamp ?? "", seq: first.seqStart ?? 0 };
-          }
+          setLoadedAgentId(agentId);
+          earliestCursor.current = cursorFromPage(tAny, newEntries);
         }
       } catch (e) {
         if (alive) setError(String(e));
@@ -1542,6 +1858,7 @@ export function useTimeline(agentId: string, status: string, active = true, pred
           lastSeq.current = maxEntrySeq(newEntries);
           const tAny = t as any;
           setHasMore(hasMoreOf(tAny));
+          setLoadedAgentId(agentId);
           const startCur = tAny.startCursor;
           if (startCur && typeof startCur.epoch === "string" && typeof startCur.seq === "number") {
             earliestCursor.current = startCur;
@@ -1566,35 +1883,99 @@ export function useTimeline(agentId: string, status: string, active = true, pred
     }
   }, [active]);
 
+  const totalHasMore = handoffChain
+    ? hasMore || predSegments.some((s) => s.hasOlder) || Boolean(nextPredId)
+    : hasMore;
+
   const loadMore = useCallback(async () => {
-    if (DEMO || loadingMore || !hasMore) return;
+    if (DEMO || loadingMore || !totalHasMore) return;
     setLoadingMore(true);
+    const gen = chainGenRef.current;
     try {
-      const cursor = earliestCursor.current;
-      const t = await runnerFetchTimeline(agentId, { direction: "before", cursor: cursor ?? undefined, limit: 60 });
-      const tAny = t as any;
-      const older = (tAny.entries ?? tAny.payload?.entries ?? []) as Entry[];
-      if (older.length > 0) {
-        setEntries((prev) => joinPages(coalesceReplies(older), prev));
-        const startCur = tAny.startCursor ?? tAny.payload?.startCursor;
-        if (startCur && typeof startCur.epoch === "string" && typeof startCur.seq === "number") {
-          earliestCursor.current = startCur;
+      // Priority 1: page older inside the live lead itself (avoids gaps before predecessors).
+      if (hasMore) {
+        const cursor = earliestCursor.current;
+        const t = await runnerFetchTimeline(agentId, { direction: "before", cursor: cursor ?? undefined, limit: 60 });
+        if (gen !== chainGenRef.current) return;
+        const tAny = t as any;
+        const older = (tAny.entries ?? tAny.payload?.entries ?? []) as Entry[];
+        if (older.length > 0) {
+          setEntries((prev) => joinPages(coalesceReplies(older), prev));
+          earliestCursor.current = cursorFromPage(tAny, older);
+          setHasMore(tAny.hasOlder ?? tAny.payload?.hasOlder ?? (older.length >= 60));
         } else {
-          const first = older[0] as any;
-          earliestCursor.current = { epoch: first.timestamp ?? "", seq: first.seqStart ?? 0 };
+          setHasMore(false);
         }
-        setHasMore(tAny.hasOlder ?? tAny.payload?.hasOlder ?? (older.length >= 60));
-      } else {
-        setHasMore(false);
+        return;
+      }
+      if (!handoffChain) return;
+      // Priority 2: page older inside the oldest loaded predecessor segment.
+      const oldest = predSegmentsRef.current[0];
+      if (oldest && oldest.hasOlder) {
+        const t = await runnerFetchTimeline(oldest.agentId, {
+          direction: "before",
+          cursor: oldest.earliestCursor ?? undefined,
+          limit: 60,
+        });
+        if (gen !== chainGenRef.current) return;
+        const tAny = t as any;
+        const older = ((tAny.entries ?? tAny.payload?.entries ?? []) as Entry[]).map((e) => ({
+          ...e,
+          sourceAgentId: oldest.agentId,
+        }));
+        if (older.length > 0) {
+          const nextCursor = cursorFromPage(tAny, older);
+          const nextHasOlder = tAny.hasOlder ?? tAny.payload?.hasOlder ?? (older.length >= 60);
+          setPredSegments((prev) =>
+            prev.map((seg, idx) =>
+              idx === 0 && seg.agentId === oldest.agentId
+                ? {
+                    ...seg,
+                    entries: joinPages(coalesceReplies(older), seg.entries),
+                    earliestCursor: nextCursor,
+                    hasOlder: nextHasOlder,
+                    startsAtBeginning: !nextHasOlder,
+                  }
+                : seg,
+            ),
+          );
+        } else {
+          setPredSegments((prev) =>
+            prev.map((seg, idx) =>
+              idx === 0 && seg.agentId === oldest.agentId
+                ? { ...seg, hasOlder: false, startsAtBeginning: true }
+                : seg,
+            ),
+          );
+        }
+        return;
+      }
+      // Priority 3: walk back to the next earlier lead in the handoff chain.
+      if (nextPredId && rootAgentRef.current) {
+        const { segment, nextId } = await fetchNextPredSegment(nextPredId, gen, rootAgentRef.current);
+        if (gen !== chainGenRef.current) return;
+        if (segment) {
+          setPredSegments((prev) => (prev.some((s) => s.agentId === segment.agentId) ? prev : [segment, ...prev]));
+        }
+        setNextPredId(nextId);
       }
     } catch (e) {
-      setError(`Failed to load older messages: ${e}`);
+      if (gen === chainGenRef.current) setError(`Failed to load older messages: ${e}`);
     } finally {
-      setLoadingMore(false);
+      if (gen === chainGenRef.current) setLoadingMore(false);
     }
-  }, [agentId, hasMore, loadingMore]);
+  }, [agentId, hasMore, loadingMore, totalHasMore, handoffChain, nextPredId, fetchNextPredSegment]);
 
+  return { entries: combinedEntries, error, hasMore: totalHasMore, loadingMore, loadMore, loaded };
+}
+
+export function useTimeline(agentId: string, status: string, active = true, predecessorId?: string, switchLabel?: string) {
+  const { entries: combinedEntries, error, hasMore, loadingMore, loadMore, loaded } = useTimelineImpl(agentId, status, active, predecessorId, switchLabel);
   return { entries: combinedEntries, error, hasMore, loadingMore, loadMore, loaded };
+}
+
+export function useHandoffTimeline(agentId: string, status: string, active = true, predecessorId?: string, switchLabel?: string, handoffOpts?: TimelineHandoffOpts) {
+  return useTimelineImpl(agentId, status, active, predecessorId, switchLabel, handoffOpts);
 }
 
 // ─── Shared ref-counted timeline feed for background chat-ask observers ──────
@@ -2026,6 +2407,8 @@ function backstageRuns(entries: Entry[], compactOverlordChat: boolean, openTools
 
 type TimelineProps = {
   agentId: string;
+  /** Stable conversation key across live lead handoffs so UI state & scroll hold without resetting. */
+  conversationKey?: string;
   backstageEnabled?: boolean;
   compactOverlordChat?: boolean;
   entries: Entry[];
@@ -2059,6 +2442,7 @@ const ReceiptLine = ({ receipt }: { receipt: OneChatReceipt }) => (
 
 export function Timeline({
   agentId,
+  conversationKey,
   entries,
   error,
   onParkText,
@@ -2073,6 +2457,7 @@ export function Timeline({
   backstageEnabled = false,
   compactOverlordChat = false,
 }: TimelineProps) {
+  const scopeKey = conversationKey || agentId;
   const timelineRef = useRef<HTMLDivElement>(null);
   const colRef = useRef<HTMLDivElement>(null);
   usePaneGuard(colRef); // file-action menus/dialogs die with this pane, including CSS-hidden split drawers
@@ -2086,11 +2471,11 @@ export function Timeline({
   }, [entries.length, cut]);
   useEffect(() => {
     setCut(null);
-  }, [agentId]);
+  }, [scopeKey]);
   const [selectedEntryKey, setSelectedEntryKey] = useState<string | null>(null);
   const [expandedRunKeys, setExpandedRunKeys] = useState<Set<string>>(() => new Set());
   const [expandedBackstage, setExpandedBackstage] = useState<Set<string>>(() => new Set());
-  useEffect(() => setExpandedBackstage(new Set()), [agentId]);
+  useEffect(() => setExpandedBackstage(new Set()), [scopeKey]);
   const [agentTrafficOpen, setAgentTrafficOpen] = useState(false);
   const mock = useContext(MockChatContext);
   const mockOn = mock !== null;
@@ -2169,7 +2554,9 @@ export function Timeline({
   const allPending = useSyncExternalStore(subscribePending, getPending);
   const pendingHere = pendingFor(allPending, agentId);
   // Drop optimistic bubbles once the daemon's own user_message entry has arrived (no duplicate).
-  const matches = reconcile(pendingHere, compactOverlordChat ? entries.filter(entry => !agentTrafficSender(entry)) : entries);
+  // Filter to the current live lead so an identical older message from a predecessor never swallows a fresh send.
+  const liveEntriesForMatch = entries.filter((entry) => (!entry.sourceAgentId || entry.sourceAgentId === agentId) && (!compactOverlordChat || !agentTrafficSender(entry)));
+  const matches = reconcile(pendingHere, liveEntriesForMatch);
   const covered = matches.map((m) => m.id);
   useEffect(() => {
     dropMatched(matches);
@@ -2193,13 +2580,58 @@ export function Timeline({
     receipts.at(-1)?.id, // not the count: that stops growing at the cap
   ].join("|");
   const seenHeight = useRef(0);
+  const pendingPrependRef = useRef<{ scrollHeight: number; scrollTop: number; firstKey: string } | null>(null);
+  const handoffSpotRef = useRef<ChatScrollSpot>(null);
+  const prevScrollAgentRef = useRef(agentId);
+  const prevScrollScopeRef = useRef(scopeKey);
+  const entryIdentity = (e: Entry | undefined, fallback: number | string = "none") =>
+    e ? (e.sourceAgentId ? `${e.sourceAgentId}:${e.seqStart ?? fallback}:${e.item?.type ?? ""}` : `${e.seqStart ?? fallback}:${e.item?.type ?? ""}`) : "none";
+  const firstEntryKey = entryIdentity(entries[0], 0);
   const stickToBottom = () => {
     const el = timelineRef.current;
     if (!el || !el.offsetParent) return;
     seenHeight.current = el.clientHeight;
+    if (pendingPrependRef.current) return;
     if (pinned.current) el.scrollTop = el.scrollHeight;
   };
-  useLayoutEffect(stickToBottom, [tailSig]);
+  useLayoutEffect(() => {
+    const el = timelineRef.current;
+    if (!el) return;
+    const prep = pendingPrependRef.current;
+    if (prep && prep.firstKey !== firstEntryKey) {
+      const delta = el.scrollHeight - prep.scrollHeight;
+      el.scrollTop = prep.scrollTop + delta;
+      pendingPrependRef.current = null;
+      return;
+    }
+    if (handoffSpotRef.current) {
+      restoreChatSpot(el, handoffSpotRef.current);
+      handoffSpotRef.current = null;
+      return;
+    }
+    stickToBottom();
+  }, [tailSig, firstEntryKey]);
+  // Live handoff within the same conversation: snapshot scroll spot before the new lead's rows settle.
+  useLayoutEffect(() => {
+    if (prevScrollScopeRef.current !== scopeKey) {
+      prevScrollScopeRef.current = scopeKey;
+      prevScrollAgentRef.current = agentId;
+      handoffSpotRef.current = null;
+      pendingPrependRef.current = null;
+      return;
+    }
+    if (prevScrollAgentRef.current !== agentId) {
+      prevScrollAgentRef.current = agentId;
+      const el = timelineRef.current;
+      if (el && !pinned.current) handoffSpotRef.current = readChatSpot(el);
+    }
+  }, [agentId, scopeKey]);
+  // Clear a pending prepend anchor if loading finishes without prepending new rows.
+  useEffect(() => {
+    if (!loadingMore && pendingPrependRef.current) {
+      pendingPrependRef.current = null;
+    }
+  }, [loadingMore]);
   // Rows grow without the entry list changing (images, expanding thoughts, markdown): follow while pinned.
   useEffect(() => {
     const el = timelineRef.current;
@@ -2222,7 +2654,7 @@ export function Timeline({
     curSeq.current = null;
     reqId.current++;
     setPendingJump(null); setSearching(false);
-  }, [agentId]);
+  }, [scopeKey]);
   // The drawer header's search button fires this.
   useEffect(() => {
     const on = (ev: Event) => {
@@ -2354,18 +2786,14 @@ export function Timeline({
 
   const handleLoadMore = () => {
     const el = timelineRef.current;
-    if (!el) {
-      loadMore();
-      return;
+    if (el) {
+      pendingPrependRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        firstKey: firstEntryKey,
+      };
     }
-    const prevScrollHeight = el.scrollHeight;
-    const prevScrollTop = el.scrollTop;
     loadMore();
-    // Restore scroll position after entries are prepended (next paint)
-    requestAnimationFrame(() => {
-      const delta = el.scrollHeight - prevScrollHeight;
-      el.scrollTop = prevScrollTop + delta;
-    });
   };
 
   const role = useDeviceRole();
@@ -2398,9 +2826,12 @@ export function Timeline({
     const run = backstage?.get(e.kind === "run" ? e.entries[0] : e.entry);
     const expanded = run ? expandedBackstage.has(run.key) : true;
     const rows = run ? backstageRows.get(run) : undefined;
+    const rowKey = e.kind === "run"
+      ? `${e.entries[0]?.sourceAgentId ?? "live"}:run-${e.entries[0]?.seqStart ?? e.startIndex}`
+      : `${e.entry.sourceAgentId ?? "live"}:${e.entry.seqStart ?? e.index}:${e.entry.item?.type ?? ""}`;
     const content = expanded && (e.kind === "run" ? (
       <ToolRunRow
-        key={`run-${e.entries[0]?.seqStart ?? e.startIndex}`}
+        key={rowKey}
         run={e}
         agentId={agentId}
         entries={base}
@@ -2422,7 +2853,7 @@ export function Timeline({
         onExpandForJump={() => setExpandedRunKeys((prev) => (isRunExpanded(e, prev) ? prev : toggleRunExpanded(e, prev, true)))}
       />
     ) : (
-      <Fragment key={e.entry.seqStart ?? e.index}>
+      <Fragment key={rowKey}>
         <i hidden data-tl-seq={e.entry.seqStart ?? e.index} />
         <TimelineErrorBoundary fallbackLabel={`item #${e.index}`}>
           <TimelineItem
@@ -2437,14 +2868,14 @@ export function Timeline({
             compactOverlordChat={compactOverlordChat}
             blip={blips.get(e.entry) ?? null}
             toolOpen={openTools.has(e.entry)}
-            selected={selectedEntryKey === String(e.entry.seqStart ?? e.index)}
-            onSelect={() => setSelectedEntryKey((k) => (k === String(e.entry.seqStart ?? e.index) ? null : String(e.entry.seqStart ?? e.index)))}
+            selected={selectedEntryKey === rowKey}
+            onSelect={() => setSelectedEntryKey((k) => (k === rowKey ? null : rowKey))}
           />
         </TimelineErrorBoundary>
       </Fragment>
     ));
     return (
-      <Fragment key={e.kind === "run" ? `g-run-${e.entries[0]?.seqStart ?? e.startIndex}` : `g-${e.entry.seqStart ?? e.index}`}>
+      <Fragment key={`g-${rowKey}`}>
         {run && rows?.first === i && (
           <div className="tl tl-compaction tl-backstage">
             <button type="button" className="tl-backstage-toggle" aria-expanded={expanded} onClick={() => {
@@ -2556,6 +2987,10 @@ export function Timeline({
           const near = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
           pinned.current = near;
           setIsPinned((p) => (p === near ? p : near));
+          // Scrolling up near the top lazily loads older pages / earlier handoff leads.
+          if (!near && el.scrollTop < 120 && el.scrollHeight > el.clientHeight + 60 && hasMore && !loadingMore) {
+            handleLoadMore();
+          }
         }}
       >
       {slowFirstLoad && <TimelineSkeleton />}

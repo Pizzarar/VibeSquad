@@ -148,11 +148,14 @@ function waitReadable(sock, timeoutMs) {
 export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name = "VS Fake Phone", refuseConnects = 0, acceptDelayMs = 0, delays = {},
   leaseRetryMs = [5, 10, 20], devices = [{ id: "dev_fakeemulator01", serial: "dev_fakeemulator01", state: "device", kind: "emulator" }] } = {}) {
   const controlLog = [];
+  const installLog = [];
+  const shellLog = [];
   const forwards = new Map(); // port -> srv
   const servers = new Set();
   const leases = new Map(); // deviceId -> lease record
   const events = new EventEmitter();
   const fail = { remove: 0, stop: 0 };
+  const deployFail = { install: 0, launch: 0, build: 0 };
   const calls = { shutdown: 0, verifyRecovery: 0, retryLeaseStop: 0, stopPasses: 0 };
   let refuse = refuseConnects;
   let nextPort = 40000;
@@ -331,9 +334,40 @@ export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name
     }
   }
   const ms = (v, d) => (Number.isInteger(v) && v > 0 && v <= 600_000 ? v : d);
+  const waitAbortable = (ms, signal) => new Promise((res, rej) => {
+    if (signal?.aborted) return rej(new FakeHostError("ABORTED", "operation aborted"));
+    if (!ms || ms <= 0) return res();
+    const t = setTimeout(() => { signal?.removeEventListener("abort", onAbort); res(); }, ms);
+    const onAbort = () => { clearTimeout(t); rej(new FakeHostError("ABORTED", "operation aborted")); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
   const host = {
-    kind: "fake", targetKey: "fake", controlLog, servers, forwards, leases, events, fail, calls,
+    kind: "fake", targetKey: "fake", controlLog, installLog, shellLog, servers, forwards, leases, events, fail, deployFail, calls,
     async listDevices() { return devices.map((d) => ({ ...d })); },
+    async install(id, apkPath, { signal = null } = {}) {
+      known(id);
+      if (typeof apkPath !== "string" || !/\.apk$/i.test(apkPath)) throw new FakeHostError("BAD_ARGS", "install needs a .apk path");
+      await waitAbortable(delays.install ?? 25, signal);
+      installLog.push({ id, apkPath, at: Date.now() });
+      if (deployFail.install > 0) {
+        deployFail.install--;
+        throw new FakeHostError("INSTALL_FAILED", "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: fake install error]");
+      }
+      events.emit("installed", { deviceId: id, apkPath });
+      return { ok: true, stageCleanup: "ok" };
+    },
+    async shell(id, argv, { signal = null } = {}) {
+      known(id);
+      if (!Array.isArray(argv) || argv.length === 0) throw new FakeHostError("BAD_ARGS", "shell needs a non-empty argv");
+      await waitAbortable(delays.launch ?? 20, signal);
+      shellLog.push({ id, argv: [...argv], at: Date.now() });
+      if (argv[0] === "am" && argv[1] === "start" && deployFail.launch > 0) {
+        deployFail.launch--;
+        return { code: 1, stdout: "", stderr: "Error: Activity class {com.vibesquad.desktop/com.vibesquad.desktop.MainActivity} does not exist (fake launch error)" };
+      }
+      events.emit("shell", { deviceId: id, argv: [...argv] });
+      return { code: 0, stdout: argv[0] === "am" ? "Starting: Intent { cmp=com.vibesquad.desktop/.MainActivity }\n" : "", stderr: "" };
+    },
     acquireStreamLease(id, opts = {}) {
       if (shutting) throw new FakeHostError("HOST_STOPPING", "device host is shutting down");
       if (leases.has(id)) throw new FakeHostError("LEASE_BUSY", "that device already has a stream lease");

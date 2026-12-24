@@ -17,7 +17,7 @@ import {
 import { ownerText, type ActionableItem, type FeatureRow } from "./featureTimelineLogic";
 import { groupCategory, groupFeatures, uniqItems, type FeatureGroup, type FeatureGroupCategory, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups";
 import {
-  buildCalmMissing, buildCalmTimeline, CALM_MAX_ROWS, calmBottomPanels, calmCategory, calmOpenFeatureLabel, calmSingleStateWord, calmSplitPieces, calmStatusLine, confirmedBuiltNotLivePieces, selectCalmRows, type CalmFilter, type CalmGroup,
+  buildCalmMissing, buildCalmTimeline, CALM_MAX_ROWS, calmBottomPanels, calmCategory, calmHiddenWaitingCount, calmOpenFeatureLabel, calmRowsThatFit, calmSingleStateWord, calmSplitPieces, calmStatusLine, confirmedBuiltNotLivePieces, frozenPieceCount, selectCalmRows, type CalmFilter, type CalmGroup,
 } from "./featureTimelineCalm";
 import { useCalmTimeline, writeCalmTimeline } from "./timelineCalmSwitch";
 // @ts-expect-error The shared JS module has no declarations.
@@ -159,10 +159,51 @@ function rowInfo(timing: FeatureTimelineTiming): Map<string, RowInfo> {
   return out;
 }
 
-/** Agents recorded as working right now. */
-function agentsWorking(extra?: FeatureGroupsExtra): Set<string> {
-  return new Set((extra?.views ?? []).flatMap(v => v.members).map(m => m.agent)
+/** Agents recorded as working right now. In Calm mode, only workers (`kind === "worker"`) count, never leads or buddies. */
+function agentsWorking(extra?: FeatureGroupsExtra, workersOnly = false): Set<string> {
+  return new Set((extra?.views ?? []).flatMap(v => v.members)
+    .filter(m => !workersOnly || m.kind === "worker")
+    .map(m => m.agent)
     .filter(a => a.status === "running" || a.status === "initializing").map(a => a.id));
+}
+
+function parseWaitMs(raw: string | null | undefined): number | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+/** Earliest recorded waiting timestamp (heldAt/parkedAt first, then row lastSignAt) for a timeline row. */
+function waitingSinceByRow(
+  infoByKey: Map<string, RowInfo>,
+  groupsExtra?: FeatureGroupsExtra,
+): Map<string, number> {
+  const workById = new Map<string, { heldAt?: string | null; parkedAt?: string | null }>();
+  for (const w of groupsExtra?.status?.work ?? []) {
+    if (w?.workId) workById.set(w.workId.trim().toLowerCase(), w);
+  }
+  const out = new Map<string, number>();
+  for (const [key, row] of infoByKey) {
+    if (row.category !== "waiting") continue;
+    const heldTimes: number[] = [];
+    const candidateWorkIds = new Set<string>();
+    if (key.startsWith("work:")) candidateWorkIds.add(key.slice(5).trim().toLowerCase());
+    if (row.actionableWorkId) candidateWorkIds.add(row.actionableWorkId.trim().toLowerCase());
+    for (const item of row.actionableItems) {
+      if (item.kind === "held-work") candidateWorkIds.add(item.id.trim().toLowerCase());
+    }
+    for (const wid of candidateWorkIds) {
+      const w = workById.get(wid);
+      const t = parseWaitMs(w?.heldAt) ?? parseWaitMs(w?.parkedAt);
+      if (t !== null) heldTimes.push(t);
+    }
+    if (heldTimes.length > 0) {
+      out.set(key, Math.min(...heldTimes));
+    } else if (typeof row.lastSignAt === "number" && Number.isFinite(row.lastSignAt) && row.lastSignAt > 0) {
+      out.set(key, row.lastSignAt);
+    }
+  }
+  return out;
 }
 
 /** The row's own words for why it stands where it does. */
@@ -273,17 +314,18 @@ export function FeatureGantt({
   const grouped = useMemo(() => groupFeatures(timing, groupsExtra), [timing, groupsExtra]);
   const { groups, live: liveGroups, counts } = grouped;
   const infoByKey = useMemo(() => rowInfo(timing), [timing]);
+  const waitingSinceMap = useMemo(() => waitingSinceByRow(infoByKey, groupsExtra), [infoByKey, groupsExtra]);
   const rowOf = (key: string | null) => (key ? infoByKey.get(key) : undefined);
   const calmModel = useMemo(
     () => buildCalmTimeline(grouped, key => {
       const r = rowOf(key);
-      return r ? { askText: r.ask?.text, reason: r.reason } : undefined;
+      return r ? { askText: r.ask?.text, reason: r.reason, waitingSince: key ? (waitingSinceMap.get(key) ?? null) : null } : undefined;
     }),
-    [grouped, infoByKey],
+    [grouped, infoByKey, waitingSinceMap],
   );
   const activeCounts = calm ? calmModel.counts : counts;
   const allGroups = useMemo(
-    () => (calm ? [...calmModel.features, ...calmModel.unmatched, ...calmModel.live] : [...groups, ...liveGroups]),
+    () => (calm ? [...calmModel.features, ...calmModel.frozenUnmatched, ...calmModel.unmatched, ...calmModel.live] : [...groups, ...liveGroups]),
     [calm, calmModel, groups, liveGroups],
   );
   const displayTitleOf = (g: FeatureGroup): string => ("displayTitle" in g ? (g as CalmGroup).displayTitle : g.title);
@@ -327,12 +369,14 @@ export function FeatureGantt({
     : classicFilter ? groups.filter(g => groupCategory(g) === classicFilter) : groups;
   const { shown, folded } = calm ? { shown: listed, folded: [] as FeatureGroup[] } : splitGroups(listed, fit, selected?.key ?? null);
   const visible = calm ? listed : (moreOpen ? listed : shown);
+  const hiddenWaiting = calm && filter === null ? calmHiddenWaitingCount(calmModel, visible) : 0;
 
   // Fit the rows to the window: the panels below stay on screen and the rest folds into one line (or caps at 5 in calm mode).
   const listedCount = calm
     ? (filter === null ? calmModel.features.filter(g => g.calmCategory === "waiting" || g.calmCategory === "moving").length : listed.length)
     : listed.length;
   const hasLiveLine = !calm && liveGroups.length > 0;
+  const waitingTotal = calmModel.counts.waiting;
   useLayoutEffect(() => {
     const scroll = scrollRef.current;
     const list = listRef.current;
@@ -344,8 +388,13 @@ export function FeatureGantt({
       const room = scroll.clientHeight - (bottom?.offsetHeight ?? 0) - detail - extraLines * LINE_HEIGHT - list.offsetTop - parseFloat(getComputedStyle(list).paddingTop);
       const rowHeight = list.querySelector<HTMLElement>(".fg-row")?.offsetHeight || ROW_HEIGHT;
       if (calm && filter === null) {
-        const fitting = Math.floor(room / rowHeight);
-        setFit(Math.min(CALM_MAX_ROWS, Math.max(1, fitting || CALM_MAX_ROWS)));
+        setFit(calmRowsThatFit({
+          measured: scroll.clientHeight > 0,
+          room,
+          rowHeight,
+          lineHeight: LINE_HEIGHT,
+          waitingCount: waitingTotal,
+        }));
       } else {
         setFit(rowsThatFit({
           total: listedCount, room, rowHeight, lineHeight: LINE_HEIGHT, min: MIN_ROWS,
@@ -357,7 +406,7 @@ export function FeatureGantt({
     const ro = new ResizeObserver(measure);
     for (const el of [scroll, list, ...(bottom ? [bottom] : [])]) ro.observe(el);
     return () => ro.disconnect();
-  }, [calm, listedCount, hasLiveLine, filter, selected?.key, allPieces, showFinishedPieces]);
+  }, [calm, listedCount, hasLiveLine, filter, selected?.key, allPieces, showFinishedPieces, waitingTotal]);
 
   // Bring a feature picked elsewhere into view; a refresh does not move the list.
   useLayoutEffect(() => {
@@ -527,9 +576,12 @@ export function FeatureGantt({
   // A row's own facts count only when all its pieces are the ones the panel is about.
   const panelRows = [...new Set(panelPieces.map(p => p.rowKey))].flatMap(key =>
     (key && piecesByRow.get(key)?.every(x => panelPieces.some(p => p.key === x.piece.key)) && rowOf(key)) || []);
-  const buildingIds = new Set(panelPieces.filter(p => p.state === "building").flatMap(p => p.agentIds));
-  const running = agentsWorking(groupsExtra);
+  const buildingPieces = panelPieces.filter(p => p.state === "building");
+  const buildingIds = new Set(buildingPieces.flatMap(p => p.agentIds));
+  const running = agentsWorking(groupsExtra, calm);
   const workersOn = [...buildingIds].filter(id => running.has(id)).length;
+  const movingProviderNames = joinGanttProviderNames(panelRows.filter(r => r.category === "moving").flatMap(r => r.providers));
+  const suppressRedundantWorkerNote = calm && workersOn > 0 && workersOn === buildingPieces.length && !movingProviderNames;
 
   /** Names of other features (or, for a picked piece, of its sisters), never a raw key. */
   const linkedNames = (pickKeys: (r: RowInfo) => string[]): string => {
@@ -552,14 +604,26 @@ export function FeatureGantt({
     if (!selected) return "";
     const urgent = speaker && (speaker.state === "waiting" || speaker.state === "frozen" || speaker.state === "neverStarted");
     if (!urgent && workersOn > 0) {
-      const names = joinGanttProviderNames(panelRows.filter(r => r.category === "moving").flatMap(r => r.providers));
+      if (suppressRedundantWorkerNote) return "";
+      const names = movingProviderNames;
+      if (calm && workersOn !== buildingPieces.length && buildingPieces.length > 0) {
+        return `${plural(workersOn, "worker")} on ${plural(buildingPieces.length, "piece")}${names ? ` (${names})` : ""}.`;
+      }
       return `${workersOn === 1 ? "1 worker is" : `${workersOn} workers are`} on this now${names ? ` (${names})` : ""}.`;
     }
     const own = speaker ? ownRow(speaker) : undefined;
     const note = own ? rowNote(own) : "";
-    if (!note) return "";
-    return selected.pieces.length > 1 && speaker && !pickedPiece ? `${speaker.title}: ${note}` : note;
+    if (note) return selected.pieces.length > 1 && speaker && !pickedPiece ? `${speaker.title}: ${note}` : note;
+    if (!calm) return "";
+    if (speaker?.state === "frozen") {
+      const fz = onlyPicked ? 1 : frozenPieceCount(selected);
+      return fz > 1 ? `${fz} pieces stopped. No reason recorded.` : fz === 1 && !onlyPicked ? "1 piece stopped. No reason recorded." : "Stopped. No reason recorded.";
+    }
+    if (speaker?.state === "neverStarted") return "Never started. No reason recorded.";
+    if (speaker?.state === "waiting") return "Waiting on you.";
+    return "";
   })();
+  const showLastActivity = lastSign > 0 && (!workersOn || suppressRedundantWorkerNote);
 
   const pieceTotal = calm ? calmModel.pieceTotal : groups.reduce((n, g) => n + g.pieces.length, 0);
   const featureCount = calm ? calmModel.namedCount : groups.length;
@@ -855,6 +919,11 @@ export function FeatureGantt({
             </button>
           )}
           {visible.map(renderGroup)}
+          {calm && filter === null && hiddenWaiting > 0 && (
+            <button type="button" className="fg-line fg-more-waiting" data-testid="fg-more-waiting" onClick={() => setFilter("waiting")}>
+              {hiddenWaiting} more waiting on you
+            </button>
+          )}
           {!calm && folded.length > 0 && (
             <button type="button" className="fg-line" data-testid="fg-more-fold" data-rows={rowKeys(folded)} aria-expanded={moreOpen} onClick={toggleMore}>
               <span aria-hidden="true">{moreOpen ? "▾" : "▸"}</span> {moreOpen ? "Show only the most urgent" : foldedLabel(folded)}
@@ -886,7 +955,7 @@ export function FeatureGantt({
                   {guess && <><dt>Time guess</dt><dd>{guess.charAt(0).toUpperCase() + guess.slice(1)}</dd></>}
                   {waitsFor && <><dt>Waits for</dt><dd title={waitsFor}>{waitsFor}</dd></>}
                   {holdsUp && <><dt>Holds up</dt><dd title={holdsUp}>{holdsUp}</dd></>}
-                  {lastSign > 0 && !workersOn && <><dt>Last activity</dt><dd>{formatAgoShort(lastSign, now)}</dd></>}
+                  {showLastActivity && <><dt>Last activity</dt><dd>{formatAgoShort(lastSign, now)}</dd></>}
                 </dl>
                 <div className="fg-sel-actions" ref={selActionsRef}>
                   {speaker && speakerRow && renderPrimaryAction(speaker, speakerRow)}
@@ -945,7 +1014,7 @@ export function FeatureGantt({
               <>
                 <div className="fg-idea-head">
                   <p className="fg-idea-count">{openIdeas.length} waiting{!calm && openIdeas.length > 2 ? ". First two:" : "."}</p>
-                  <button type="button" className="mock-t fg-view-all" onClick={() => openAgent("station:inbox")}>View all in Inbox</button>
+                  <button type="button" className="mock-t" onClick={() => openAgent("station:inbox")}>View all in Inbox</button>
                 </div>
                 {!calm && (
                   <ul className="fg-idea-list">

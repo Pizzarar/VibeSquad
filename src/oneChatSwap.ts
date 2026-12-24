@@ -71,7 +71,7 @@ export function unfinishedSwapReason(swap: OneChatSwap | undefined): string | nu
 }
 
 /** Whatever is still in the old lead's composer follows the chat to the new lead. */
-function moveComposer(from: string, to: string) {
+export function moveComposer(from: string, to: string) {
   const text = getDraft(`${from}:draft`);
   if (text) {
     const typed = getDraft(`${to}:draft`);

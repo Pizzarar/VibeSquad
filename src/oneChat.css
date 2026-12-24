@@ -523,3 +523,30 @@ html[data-vibe="boring"] .one-chat-ack-try:hover {
     justify-content: flex-start;
   }
 }
+
+/* ── Quiet handoff pickup divider (one continuous chat across handoffs) ──── */
+
+html[data-vibe="boring"] .tl-handoff-pickup {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 6px 0;
+  padding: 2px 8px;
+  border: 0;
+  background: transparent;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted, var(--text-3));
+  text-align: center;
+  opacity: 0.85;
+}
+
+html[data-vibe="boring"] .tl-handoff-pickup::before,
+html[data-vibe="boring"] .tl-handoff-pickup::after {
+  content: "";
+  flex: 1 1 24px;
+  max-width: 72px;
+  height: 1px;
+  background: var(--border-subtle, var(--line, rgba(255, 255, 255, 0.14)));
+}

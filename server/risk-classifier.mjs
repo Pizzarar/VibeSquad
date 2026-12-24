@@ -1,5 +1,3 @@
-import { posix } from "node:path";
-
 // Ordered from strongest to weakest. An absent floor leaves mechanical work alone.
 export const STAKES_VALUES = ["tierA-security", "tierA-invariant", "normal", "mechanical"];
 export function effectiveStakes(callerStakes, authMinStakes, floorStakes) {
@@ -8,13 +6,34 @@ export function effectiveStakes(callerStakes, authMinStakes, floorStakes) {
   return STAKES_VALUES.find(level => [requested, authMinStakes, floorStakes].includes(level)) ?? requested;
 }
 
+// Pure JS POSIX path normalizer (matches node:path posix.normalize) so this module stays browser-safe:
+// Vite dev serves server/provider-registry.mjs -> server/risk-classifier.mjs directly to the client.
+function normalizePosix(p) {
+  const isAbsolute = p.startsWith("/");
+  const trailingSlash = p.length > 1 && p.endsWith("/");
+  const parts = [];
+  for (const seg of p.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length && parts[parts.length - 1] !== "..") parts.pop();
+      else if (!isAbsolute) parts.push("..");
+    } else {
+      parts.push(seg);
+    }
+  }
+  let body = parts.join("/");
+  if (!body && !isAbsolute) body = ".";
+  if (body && trailingSlash) body += "/";
+  return isAbsolute ? "/" + body : body;
+}
+
 // Positive allowlist of directories narrowed out of non-credential filename rules.
 // server/, runner/, cli/, scripts/, src-tauri/, .githooks/, bare and unknown paths keep full rules.
 // `credentials` always runs unchanged on every path.
 const NARROWED_ZONE_PREFIXES = ["docs/", "test/", "src/"];
 
 function isNarrowedZone(path) {
-  const normalized = posix.normalize(path.replaceAll("\\", "/"));
+  const normalized = normalizePosix(path.replaceAll("\\", "/"));
   return NARROWED_ZONE_PREFIXES.some(prefix => normalized.startsWith(prefix));
 }
 

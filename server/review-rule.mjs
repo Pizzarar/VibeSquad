@@ -104,18 +104,43 @@ function splitWriterText(v) {
 }
 
 /**
+ * Pair cross-review eligibility (idea-3583): allowed when `writers` has 2+ distinct known families,
+ * none unresolved, and stakes is not tierA-security. Fails closed (returns null) otherwise.
+ * @param {string | string[] | null | undefined} writers
+ * @param {{stakes?: string, writersUnresolved?: boolean}} [opts]
+ * @returns {string[] | null}
+ */
+export function pairReviewWriters(writers, { stakes = "", writersUnresolved = false } = {}) {
+  if (writersUnresolved) return null;
+  if (String(stakes ?? "").trim().toLowerCase() === "tiera-security") return null;
+  const raw = writerTokensOf(writers);
+  if (raw.length < 2) return null;
+  const list = [];
+  for (const w of raw) {
+    const tok = String(w ?? "").trim();
+    const fam = canonicalFamily(tok);
+    if (!fam) return null;
+    if (!list.includes(fam)) list.push(fam);
+  }
+  return list.length >= 2 ? list : null;
+}
+
+/**
  * The reviewer pick for a writer scope.
  * @param {string | string[] | null | undefined} writers writer families (ids or aliases; a string may list several, "a+b");
  *   read by writerTokensOf: only undefined or [] is "no writer", an explicit null / "" / whitespace fails closed
- * @param {{chain?: readonly string[], ladder?: object, role?: string, routeOf?: (route: string) => string}} [opts] chain = the route families to walk (default
+ * @param {{chain?: readonly string[], ladder?: object, role?: string, routeOf?: (route: string) => string, stakes?: string, allowPair?: boolean}} [opts] chain = the route families to walk (default
  *   the registry Review chain; spawn-route passes the stored role's own list), routeOf = how a chain entry is read as a route
  *   family (spawn-route: routeProviderFamily, for stored spellings). capFamilies always come from the registry chain.
+ *   When `allowPair` is true and `stakes` is not tierA-security with 2+ known writer families, `pair` lists the writer
+ *   families that may cross-review the full range as a pair (independent families stay first in `order`).
  * @returns {{ok: boolean, reason: "" | "writer-family-unknown" | "no-other-family", writers: string[], unknown: string[],
- *   order: string[], reviewers: string[], self: {family: string, provider: string, capFamilies: string[]}[]}}
+ *   order: string[], reviewers: string[], self: {family: string, provider: string, capFamilies: string[]}[],
+ *   pair?: {family: string, provider: string, capFamilies: string[]}[]}}
  *   ok = false: the review waits (order and self empty). order = route families to walk; reviewers = their review families;
  *   self = writer families that may self-review once every capFamilies route is capped (crossLineVerdict judges the line).
  */
-export function reviewRuleFor(writers, { chain = REVIEW_CHAIN, ladder = DEFAULT_TIER_LADDER, role = "review", routeOf = (r) => r } = {}) {
+export function reviewRuleFor(writers, { chain = REVIEW_CHAIN, ladder = DEFAULT_TIER_LADDER, role = "review", routeOf = (r) => r, stakes, allowPair = false } = {}) {
   const raw = writerTokensOf(writers);
   const list = [];
   const unknown = [];
@@ -141,6 +166,10 @@ export function reviewRuleFor(writers, { chain = REVIEW_CHAIN, ladder = DEFAULT_
     for (const family of available) if (!reviewers.includes(family)) reviewers.push(family);
   }
   const self = list.filter(selfReviewCapable).map((family) => ({ family, provider: crossLineProviderOf(family), capFamilies: crossCapFamilies(family) }));
+  if (allowPair && pairReviewWriters(list, { stakes })) {
+    const pair = self.filter((s) => s.family);
+    return { ok: order.length > 0 || pair.length > 0, reason: order.length || pair.length ? "" : "no-other-family", writers: list, unknown: [], order, reviewers, self, pair };
+  }
   return { ok: order.length > 0, reason: order.length ? "" : "no-other-family", writers: list, unknown: [], order, reviewers, self };
 }
 

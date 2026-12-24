@@ -8,6 +8,17 @@
 //   POST /__vibesquad/device/<id>/reset        retry a `stuck` stream teardown (host.retryLeaseStop): 200 {state:"closed"},
 //                                              503 TEARDOWN_FAILED (still stuck), 409 LEASE_NOT_STUCK {state}; while the
 //                                              lease is `stopping` it joins that in-flight pass (idea-2868 L2, RP3).
+//   POST /__vibesquad/device/<id>/deploy       {ref, target?} -> 202 {job}: start a branch -> debug preview APK -> install ->
+//                                              launch job promptly (never holds the request open for the build).
+//                                              Errors: 400 BAD_BODY|BAD_REF|BAD_TARGET, 404 UNKNOWN_DEVICE,
+//                                              409 DEPLOY_BUSY {job}, 413 BODY_TOO_LARGE, 503 HOST_ERROR|MISSING_TOOLCHAIN.
+//   GET  /__vibesquad/device/<id>/deploy       -> 200 {job: DeployJob | null} (latest deploy for <id>; optional ?jobId=<id>
+//                                              returns 404 NOT_FOUND when absent).
+//   GET  /__vibesquad/device/<id>/deploy/<jid> -> 200 {job: DeployJob} (or 404 NOT_FOUND).
+//   POST /__vibesquad/device/<id>/deploy/cancel -> 200 {job} (cancels active deploy, kills build process group, cleans scratch;
+//                                              409 NO_ACTIVE_DEPLOY {job} when no deploy is active).
+//   DeployJob: {jobId, deviceId, project, ref, slug, sha, target, phase, reusedApk, startedAt, updatedAt, finishedAt, code, error}
+//   Phases: queued | preparing | building | installing | launching | done | failed | cancelled.
 //
 // Stream ownership (docs/PLAN_PHONE_STREAM_LEASE_1224.md): the DeviceHost's per-device StreamLease owns the scrcpy child and
 // the adb forwards. A teardown that cannot be confirmed leaves THAT lease `stuck`: only that device answers 503
@@ -46,6 +57,7 @@ import {
 import { isRelayRequest as realIsRelayRequest } from "./relay-tunnel.mjs";
 import { createDeviceHost } from "./device-host.mjs";
 import { createFakeDeviceHost } from "./device-fake.mjs";
+import { DeployError, createDeviceDeployManager } from "./device-deploy.mjs";
 import { DeviceStream, KEY_ACTION, MAX_TEXT_BYTES, MOTION, encodeKey, encodeResetVideo, encodeTouch, inputCost, retargetTouch, translateInput } from "./device-stream.mjs";
 import { acceptUpgrade, handshakeKey, rejectUpgrade } from "./device-ws.mjs";
 
@@ -55,7 +67,10 @@ export const TOKEN_PROTOCOL_PREFIX = "vs-token.";
 export const VIDEO_KIND = 1;
 export const FLAG_KEYFRAME = 0x01;
 const ID_RE = /^dev_[A-Za-z0-9_-]{4,64}$/;
+const JOB_ID_RE = /^dep_[A-Za-z0-9_-]{4,64}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{32}$/;
+const MAX_DEPLOY_BODY_BYTES = 4096;
+const DEFAULT_BODY_TIMEOUT_MS = 10_000;
 const TAURI_ORIGINS = new Set(["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"]);
 const INPUT_TYPES = new Set(["touch", "tap", "swipe", "scroll", "key", "text", "rotate"]);
 
@@ -98,11 +113,80 @@ export function deviceGate(req, a = defaultAuth) {
   return { principal: `dev:${dev.id}` };
 }
 
-function sendJson(res, status, body) {
+function sendJson(res, status, body, { closeSocket = false, req = null } = {}) {
   res.statusCode = status;
   res.setHeader("content-type", "application/json; charset=utf-8");
   res.setHeader("cache-control", "no-store");
-  res.end(JSON.stringify(body));
+  if (closeSocket) res.setHeader("connection", "close");
+  res.end(JSON.stringify(body), () => {
+    if (!closeSocket) return;
+    const sock = req?.socket ?? res.socket;
+    if (!sock || sock.destroyed) return;
+    try { sock.end(); } catch {}
+    const t = setTimeout(() => { try { if (!sock.destroyed) sock.destroy(); } catch {} }, 200);
+    t.unref?.();
+  });
+}
+
+function readJsonBody(req, { maxBytes = MAX_DEPLOY_BODY_BYTES, timeoutMs = DEFAULT_BODY_TIMEOUT_MS } = {}) {
+  return new Promise((resolveBody, rejectBody) => {
+    const cl = Number(req.headers?.["content-length"]);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      req.pause?.();
+      return rejectBody(new DeployError("BODY_TOO_LARGE", `request body exceeds ${maxBytes} bytes`, { status: 413 }));
+    }
+    const chunks = [];
+    let bytes = 0;
+    let done = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      req.off?.("data", onData);
+      req.off?.("end", onEnd);
+      req.off?.("error", onError);
+      req.off?.("aborted", onAborted);
+      req.off?.("close", onClose);
+    };
+    const fail = (err) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      req.pause?.();
+      rejectBody(err);
+    };
+    const onData = (c) => {
+      if (done) return;
+      const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      bytes += b.length;
+      if (bytes > maxBytes) {
+        return fail(new DeployError("BODY_TOO_LARGE", `request body exceeds ${maxBytes} bytes`, { status: 413 }));
+      }
+      chunks.push(b);
+    };
+    const onError = (e) => fail(new DeployError("BAD_BODY", e?.message ?? "failed reading request body", { status: 400 }));
+    const onAborted = () => fail(new DeployError("BAD_BODY", "request aborted", { status: 400 }));
+    const onClose = () => { if (!done && !req.complete) fail(new DeployError("BAD_BODY", "request closed before body completed", { status: 400 })); };
+    const onEnd = () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      let parsed;
+      try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); }
+      catch { return rejectBody(new DeployError("BAD_BODY", "request body must be valid JSON", { status: 400 })); }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return rejectBody(new DeployError("BAD_BODY", "request body must be a JSON object", { status: 400 }));
+      }
+      resolveBody(parsed);
+    };
+    const timer = setTimeout(() => {
+      fail(new DeployError("BODY_TIMEOUT", "request body timed out", { status: 408 }));
+    }, timeoutMs);
+    timer.unref?.();
+    req.on("data", onData);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+    req.on("close", onClose);
+    req.on("end", onEnd);
+  });
 }
 
 /** Binary video frame for the pane: [kind][flags][u64 pts][Annex-B]. */
@@ -128,10 +212,11 @@ const defaultStreamFactory = (host, id) => new DeviceStream(host, id, host.kind 
 export function createDeviceRoutes({
   getHost = defaultGetHost, auth = defaultAuth, streamFactory = defaultStreamFactory, now = Date.now,
   tokenTtlMs = 30_000, maxPendingTokens = 32, maxViewers = 4, maxStreams = 1, inputRatePerSec = 300, inputBurst = 300,
-  maxQueuedControl = 512, pingMs = 20_000, resetMinGapMs = 1000,
+  maxQueuedControl = 512, pingMs = 20_000, resetMinGapMs = 1000, bodyTimeoutMs = DEFAULT_BODY_TIMEOUT_MS, deployManager = null, deployOpts = {},
 } = {}) {
   const tokens = new Map(); // token -> {deviceId, principal, expiresAt}
   const sessions = new Map(); // deviceId -> Session
+  const deploy = deployManager ?? createDeviceDeployManager({ now, ...deployOpts });
   const sweepTokens = () => { const t = now(); for (const [k, v] of tokens) if (v.expiresAt <= t) tokens.delete(k); };
   // Every host getHost() actually handed out: closeAll() shuts down only these, so a restart never stops an adb server
   // (or touches a device host) that the pane never used.
@@ -180,28 +265,93 @@ export function createDeviceRoutes({
     }
   }
 
+  function sendDeployError(res, e, { closeSocket = false, req = null } = {}) {
+    const status = e instanceof DeployError ? e.status : 500;
+    const body = { error: String(e?.message ?? "deploy error"), code: e?.code ?? "DEPLOY_ERROR" };
+    if (e?.missing) body.missing = e.missing;
+    if (e?.job) body.job = e.job;
+    return sendJson(res, status, body, { closeSocket, req });
+  }
+
+  async function startDeviceDeploy(req, res, id) {
+    let body;
+    try {
+      body = await readJsonBody(req, { maxBytes: MAX_DEPLOY_BODY_BYTES, timeoutMs: bodyTimeoutMs });
+    } catch (e) {
+      const closeSocket = e?.status === 413 || e?.status === 408;
+      return sendDeployError(res, e, { closeSocket, req });
+    }
+    let h;
+    try { h = host(); } catch (e) { return sendJson(res, 503, { error: "device host unavailable", code: e?.code ?? "HOST_ERROR" }); }
+    try {
+      const job = await deploy.startDeploy({ host: h, deviceId: id, ref: body.ref, target: body.target ?? null });
+      return sendJson(res, 202, { job });
+    } catch (e) {
+      return sendDeployError(res, e);
+    }
+  }
+
+  async function cancelDeviceDeploy(res, id) {
+    try {
+      const job = await deploy.cancelDeploy(id);
+      return sendJson(res, 200, { job });
+    } catch (e) {
+      return sendDeployError(res, e);
+    }
+  }
+
   /** false = not a device route. */
   function handleHttp(req, res) {
     const raw = String(req.url ?? "");
-    const path = raw.split("?")[0];
+    const qIdx = raw.indexOf("?");
+    const path = qIdx < 0 ? raw : raw.slice(0, qIdx);
+    const query = qIdx < 0 ? "" : raw.slice(qIdx + 1);
     if (!path.startsWith(DEVICE_PREFIX)) return false;
     return (async () => {
-      req.resume?.(); // no route reads a body
       const g = deviceGate(req, auth);
-      if (!g.principal) return sendJson(res, g.status, { error: g.error });
+      if (!g.principal) { req.pause?.(); return sendJson(res, g.status, { error: g.error }, { closeSocket: true, req }); }
       const rest = path.slice(DEVICE_PREFIX.length).split("/");
       if (rest.length === 1 && rest[0] === "list") {
+        req.resume?.();
         if (req.method !== "GET" && req.method !== "HEAD") return sendJson(res, 405, { error: "method not allowed" });
         return listDevices(res);
       }
       if (rest.length === 2 && ID_RE.test(rest[0]) && rest[1] === "session") {
+        req.resume?.();
         if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
         return mintSession(res, rest[0], g.principal);
       }
       if (rest.length === 2 && ID_RE.test(rest[0]) && rest[1] === "reset") {
+        req.resume?.();
         if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
         return resetDevice(res, rest[0]);
       }
+      if (rest.length === 2 && ID_RE.test(rest[0]) && rest[1] === "deploy") {
+        if (req.method === "POST") return startDeviceDeploy(req, res, rest[0]);
+        req.resume?.();
+        if (req.method === "GET" || req.method === "HEAD") {
+          const params = new URLSearchParams(query);
+          const jobId = params.get("jobId");
+          if (jobId) {
+            const job = deploy.getDeployById(rest[0], jobId);
+            return job ? sendJson(res, 200, { job }) : sendJson(res, 404, { error: "deploy job not found", code: "NOT_FOUND" });
+          }
+          return sendJson(res, 200, { job: deploy.getDeploy(rest[0]) });
+        }
+        return sendJson(res, 405, { error: "method not allowed" });
+      }
+      if (rest.length === 3 && ID_RE.test(rest[0]) && rest[1] === "deploy" && rest[2] === "cancel") {
+        req.resume?.();
+        if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
+        return cancelDeviceDeploy(res, rest[0]);
+      }
+      if (rest.length === 3 && ID_RE.test(rest[0]) && rest[1] === "deploy" && JOB_ID_RE.test(rest[2])) {
+        req.resume?.();
+        if (req.method !== "GET" && req.method !== "HEAD") return sendJson(res, 405, { error: "method not allowed" });
+        const job = deploy.getDeployById(rest[0], rest[2]);
+        return job ? sendJson(res, 200, { job }) : sendJson(res, 404, { error: "deploy job not found", code: "NOT_FOUND" });
+      }
+      req.resume?.();
       if (rest.length === 2 && ID_RE.test(rest[0]) && rest[1] === "stream") return sendJson(res, 426, { error: "WebSocket upgrade required" });
       return sendJson(res, 404, { error: "not found" });
     })();
@@ -439,6 +589,7 @@ export function createDeviceRoutes({
    */
   const closeAll = async () => {
     tokens.clear();
+    await deploy.closeAll().catch(() => {});
     const results = await Promise.all([...sessions.values()].map((s) => s.end("SERVER_CLOSING").then((r) => ({ id: s.id, ...r }))));
     for (const h of [...usedHosts]) {
       if (typeof h?.shutdown !== "function") continue;
@@ -453,7 +604,7 @@ export function createDeviceRoutes({
     }
     return results;
   };
-  return { handleHttp, handleUpgrade, upgradeListener, sessions, closeAll, pendingTokens: () => tokens.size };
+  return { handleHttp, handleUpgrade, upgradeListener, sessions, closeAll, pendingTokens: () => tokens.size, deploy };
 }
 
 export const DEVICE_SHUTDOWN_TIMEOUT_MS = 10_000; // under restart-runtime's 30 s SIGTERM -> SIGKILL stop timeout

@@ -4,6 +4,7 @@
 // and material blockers visible in the main One Chat thread.
 
 import { hasOneChatAck } from "./oneChatAck.ts";
+import { isConversationBoundary } from "./oneChatHandoff.ts";
 
 export type BackstageCategory = "handoffs" | "restarts" | "routing" | "status";
 
@@ -71,7 +72,7 @@ function isNonOwnerEntry(entry: BackstageEntryLike): boolean {
 function isOwnerContextAt(entries: readonly BackstageEntryLike[], index: number): boolean {
   for (let i = index - 1; i >= 0; i--) {
     const e = entries[i];
-    if (e.item?.type === "provider_switch") return false;
+    if (isConversationBoundary(e)) return false;
     if (e.turnEnd || e.ownerBoundary) return false;
     // A queued input did not produce the open turn's output; keep looking for the actual owner context.
     if (e.turnOwnerQueued) continue;
@@ -85,13 +86,13 @@ function isOwnerContextAt(entries: readonly BackstageEntryLike[], index: number)
 function hasAdjacentNonOwner(entries: readonly BackstageEntryLike[], index: number): boolean {
   for (let i = index - 1; i >= 0; i--) {
     const e = entries[i];
-    if (e.item?.type === "provider_switch") break;
+    if (isConversationBoundary(e)) break;
     if (e.turnOwner) return e.turnOwner !== "owner";
     if (e.item?.type === "user_message") return isAgentTrafficItem(e.item);
   }
   for (let i = index + 1; i < entries.length; i++) {
     const e = entries[i];
-    if (e.item?.type === "provider_switch") break;
+    if (isConversationBoundary(e)) break;
     if (e.turnOwner) return e.turnOwner !== "owner";
     if (e.item?.type === "user_message") return isAgentTrafficItem(e.item);
   }
@@ -184,10 +185,18 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
   const isOpen = (entry: T) => opts.isOpenTool?.(entry) ?? false;
   const runs = new Map<T, BackstageRun>();
   let run: BackstageRun | undefined;
-  const providerSwitch = entries.findIndex((entry) => entry.item?.type === "provider_switch");
+  const lastBoundary = entries.reduce((last, entry, idx) => (isConversationBoundary(entry) ? idx : last), -1);
+  const boundaryCount = entries.reduce((n, entry) => n + (isConversationBoundary(entry) ? 1 : 0), 0);
+  let segment = 0;
 
   for (let start = 0; start < entries.length;) {
     const first = entries[start];
+    if (isConversationBoundary(first)) {
+      run = undefined;
+      segment++;
+      start++;
+      continue;
+    }
     const firstNonOwner = isNonOwnerEntry(first);
     const unownedNonOwnerStep =
       compactOverlordChat &&
@@ -198,11 +207,11 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
     const firstBackstage = isRoutineBackstageEntry(first) || unownedNonOwnerStep;
     let end = start + 1;
     while (
-      first.item?.type !== "provider_switch" &&
+      !isConversationBoundary(first) &&
       end < entries.length &&
       !(entries[end - 1].turnEnd || entries[end - 1].ownerBoundary) &&
       entries[end].item?.type !== "user_message" &&
-      entries[end].item?.type !== "provider_switch" &&
+      !isConversationBoundary(entries[end]) &&
       (entries[end].turnOwner === first.turnOwner ||
         (firstNonOwner && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)) ||
         (unownedNonOwnerStep && !entries[end].turnOwner && isInternalStepEntry(entries[end], compactOverlordChat, opts)) ||
@@ -214,6 +223,13 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
     ) {
       end++;
     }
+
+    const runKeyAt = (idx: number, entry: T) => {
+      const prefix = idx < lastBoundary ? "previous" : "current";
+      const src = typeof (entry as any).sourceAgentId === "string" && (entry as any).sourceAgentId ? `${(entry as any).sourceAgentId}:` : "";
+      const seg = !src && boundaryCount > 1 ? `s${segment}:` : "";
+      return `${prefix}:${src}${seg}${entry.seqStart ?? idx}`;
+    };
 
     if (!firstBackstage) {
       run = undefined;
@@ -236,7 +252,7 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
           if (isInternal) {
             if (!run) {
               run = {
-                key: `${start + k < providerSwitch ? "previous" : "current"}:${entry.seqStart ?? start + k}`,
+                key: runKeyAt(start + k, entry),
                 count: 0,
                 categories: [],
               };
@@ -257,7 +273,7 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
         const categories = classifyBackstageTurn(turn);
         if (!run) {
           run = {
-            key: `${start < providerSwitch ? "previous" : "current"}:${first.seqStart ?? start}`,
+            key: runKeyAt(start, first),
             count: 0,
             categories: [],
           };

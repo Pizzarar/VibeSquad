@@ -20,6 +20,7 @@ import { clearDraft, getDraft, setDraft, useDraft } from "./drafts";
 import type { OpenSuccessor } from "./handoffDraft";
 import { SHELL_NAV_SELECTOR, useChatHostSpot } from "./ShellV2ChatDock";
 import { startOneChatSwap } from "./oneChatSwap";
+import { handoffMountKey } from "./oneChatHandoff";
 import { etClock, etDateTime } from "./etTime";
 import { quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
@@ -783,7 +784,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               {noOverlord && <p className="shell-v2-right-chat-own"><button type="button" data-testid="shell-v2-back-to-start" onClick={() => chooseFallbackChat(noOverlord.team.id, null)}>Back to {noOverlord.team.name || noOverlord.team.id}</button></p>}
               {(compact || chatClosed) && <LatestReceipt chatId={overlord.id} />}
               <div className="shell-v2-right-chat" data-minimized={chatClosed || undefined}>
-                <MockChatContext.Provider value={mockChat}><AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
+                <MockChatContext.Provider value={mockChat}><AgentDrawer key={handoffMountKey(overlord)} agent={overlord} onClose={() => setChatClosed(true)}
                   chatOnly pinDecisions compactOverlordChat decisionsInRail={skinOn || !hubFallback} compactTarget={isOverlord ? undefined : target.label}
                   onSuccessor={onSuccessor ? (profileName, draft) => {
                     // A picked provider switches in place; without one, the Classic dialog asks which.
