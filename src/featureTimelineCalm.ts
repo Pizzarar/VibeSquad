@@ -6,7 +6,8 @@
 //   - A feature with both moving and frozen pieces stays in moving, reporting its frozen piece count.
 //   - A one-piece feature renders its name and a state word (no full-width bar, no "0 of 1 built").
 import { ownerText } from "./featureTimelineLogic.ts";
-import type { FeatureGroup, FeatureGroupCategory, FeatureGroups, PieceState } from "./featureGroups.ts";
+import { plainOwnerReason, type TimelineGap } from "./featureTimelineTiming.ts";
+import { groupStatusLine, type FeatureGroup, type FeatureGroupCategory, type FeatureGroups, type PieceState } from "./featureGroups.ts";
 
 export const CALM_MAX_ROWS = 5;
 
@@ -226,4 +227,143 @@ export function calmBottomPanels(opts: {
   const showMissing = opts.missingCount > 0;
   const showIdeas = (opts.inboxLoaded && opts.openIdeasCount > 0) || (!opts.inboxLoaded && opts.ideasFailed);
   return { showSelected, showMissing, showIdeas, showFooter: showSelected || showMissing || showIdeas };
+}
+
+export type CalmMissingItem = {
+  key: string;
+  title: string;
+  description: string;
+  actionLabel: string;
+  ask: string;
+};
+
+const GENERIC_STOPPED_SINGULAR = "Nobody has picked it up again.";
+const GENERIC_STOPPED_PLURAL = "Nobody has picked them up again.";
+
+function calmStoppedDesc(items: readonly TimelineGap[], many: boolean): string {
+  const reasons = items.map(g => plainOwnerReason(g.description, undefined, { askOpen: false }));
+  const first = reasons[0] ?? "";
+  if (first && reasons.every(r => r === first)) {
+    return many && first === GENERIC_STOPPED_SINGULAR ? GENERIC_STOPPED_PLURAL : first;
+  }
+  return many ? GENERIC_STOPPED_PLURAL : GENERIC_STOPPED_SINGULAR;
+}
+
+function calmStoppedAskLine(gap: TimelineGap): string {
+  const desc = plainOwnerReason(gap.description, undefined, { askOpen: false });
+  return desc && desc !== GENERIC_STOPPED_SINGULAR ? `- ${gap.title}: ${desc}` : `- ${gap.title}`;
+}
+
+/**
+ * Calm "What looks missing" list (at most 3 findings):
+ * - All stopped unnamed jobs fold into one finding with no job code names in title/subtitle.
+ * - Stopped named features fold into one finding when there is more than one.
+ * - Every action prompt lists every item folded into its finding.
+ */
+export function buildCalmMissing(opts: {
+  gaps: readonly TimelineGap[];
+  model: CalmTimeline;
+  known: boolean;
+  builtPieces: readonly { title: string }[];
+}): CalmMissingItem[] {
+  const namedRowKeys = new Set(
+    opts.model.features.filter(g => g.named).flatMap(g => g.pieces.flatMap(p => (p.rowKey ? [p.rowKey] : []))),
+  );
+  const stoppedNamed: TimelineGap[] = [];
+  const stoppedUnnamed: TimelineGap[] = [];
+  const otherGaps: TimelineGap[] = [];
+
+  for (const gap of opts.gaps) {
+    if (gap.kind === "errored-no-retry") {
+      if (gap.refId && namedRowKeys.has(gap.refId)) stoppedNamed.push(gap);
+      else stoppedUnnamed.push(gap);
+    } else {
+      otherGaps.push(gap);
+    }
+  }
+
+  const items: CalmMissingItem[] = [];
+
+  if (stoppedNamed.length === 1) {
+    const g = stoppedNamed[0];
+    const desc = plainOwnerReason(g.description, undefined, { askOpen: false });
+    items.push({
+      key: g.key,
+      title: g.title,
+      description: desc,
+      actionLabel: "Ask what happened",
+      ask: `What happened here? ${g.title}\n${desc}`,
+    });
+  } else if (stoppedNamed.length > 1) {
+    const allNotStarted = stoppedNamed.every(g => / not started$/i.test(g.title));
+    items.push({
+      key: "calm:stopped-features",
+      title: allNotStarted ? `${stoppedNamed.length} features haven't started` : `${stoppedNamed.length} features stopped`,
+      description: calmStoppedDesc(stoppedNamed, true),
+      actionLabel: "Ask what happened",
+      ask: `What happened to these ${stoppedNamed.length} features?\n${stoppedNamed.map(calmStoppedAskLine).join("\n")}`,
+    });
+  }
+
+  if (stoppedUnnamed.length > 0) {
+    const many = stoppedUnnamed.length > 1;
+    const allNotStarted = stoppedUnnamed.every(g => / not started$/i.test(g.title));
+    items.push({
+      key: "calm:stopped-old-jobs",
+      title: many
+        ? (allNotStarted ? `${stoppedUnnamed.length} old jobs haven't started` : `${stoppedUnnamed.length} old jobs stopped`)
+        : (allNotStarted ? "1 old job hasn't started" : "1 old job stopped"),
+      description: calmStoppedDesc(stoppedUnnamed, many),
+      actionLabel: "Ask what happened",
+      ask: many
+        ? `What happened to these ${stoppedUnnamed.length} old jobs?\n${stoppedUnnamed.map(calmStoppedAskLine).join("\n")}`
+        : `What happened to this old job?\n${calmStoppedAskLine(stoppedUnnamed[0])}`,
+    });
+  }
+
+  for (const gap of otherGaps) {
+    const verb = gap.actionLabel === "Plan it" ? "Plan this:" : gap.actionLabel === "Ask what happened" ? "What happened here?" : "Suggest the next feature:";
+    items.push({
+      key: gap.key,
+      title: gap.title,
+      description: plainOwnerReason(gap.description, undefined, { askOpen: false }),
+      actionLabel: gap.actionLabel,
+      ask: `${verb} ${gap.title}\n${gap.description}`,
+    });
+  }
+
+  if (!opts.known) return items.slice(0, 3);
+
+  if (opts.builtPieces.length) {
+    const n = opts.builtPieces.length;
+    items.splice(Math.min(items.length, 2), 0, {
+      key: "built-not-live",
+      title: n === 1 ? "1 built piece isn't live" : `${n} built pieces aren't live`,
+      description: "Finished and waiting to ship.",
+      actionLabel: n === 1 ? "Ask to ship it" : "Ask to ship them",
+      ask: `These pieces are built but not live. Please ship them, or say what is in the way:\n${opts.builtPieces.map(p => `- ${p.title}`).join("\n")}`,
+    });
+  }
+
+  return items.slice(0, 3);
+}
+
+/** Button label for opening the selected feature/piece in calm mode: uses "Open feature" when the piece name does not fit. */
+export function calmOpenFeatureLabel(opts: {
+  hasOnOpen: boolean;
+  hasFeatureKey: boolean;
+  opensWhole: boolean;
+  opensName: string;
+  nameFits: boolean;
+}): string {
+  if (!opts.hasOnOpen) return "Open feature (Coming soon)";
+  if (!opts.hasFeatureKey) return "Nothing to open yet";
+  if (opts.opensWhole || !opts.opensName || !opts.nameFits) return "Open feature";
+  return `Open “${opts.opensName}”`;
+}
+
+/** Status line for calm mode: omits frozen/never-started counts when the inline frozen badge already shows them. */
+export function calmStatusLine(group: Pick<FeatureGroup, "pieces" | "statusLine">, showFrozenBadge: boolean): string {
+  if (!showFrozenBadge) return group.statusLine;
+  return groupStatusLine(group.pieces.filter(p => p.state !== "frozen" && p.state !== "neverStarted"));
 }

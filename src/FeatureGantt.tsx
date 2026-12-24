@@ -17,7 +17,7 @@ import {
 import { ownerText, type ActionableItem, type FeatureRow } from "./featureTimelineLogic";
 import { groupCategory, groupFeatures, uniqItems, type FeatureGroup, type FeatureGroupCategory, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups";
 import {
-  buildCalmTimeline, CALM_MAX_ROWS, calmBottomPanels, calmCategory, calmSingleStateWord, selectCalmRows, type CalmFilter, type CalmGroup,
+  buildCalmMissing, buildCalmTimeline, CALM_MAX_ROWS, calmBottomPanels, calmCategory, calmOpenFeatureLabel, calmSingleStateWord, calmStatusLine, selectCalmRows, type CalmFilter, type CalmGroup,
 } from "./featureTimelineCalm";
 import { useCalmTimeline, writeCalmTimeline } from "./timelineCalmSwitch";
 // @ts-expect-error The shared JS module has no declarations.
@@ -250,6 +250,9 @@ export function FeatureGantt({
   const scrollRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLElement>(null);
+  const selActionsRef = useRef<HTMLDivElement>(null);
+  const openBtnRef = useRef<HTMLButtonElement>(null);
+  const [openNameFits, setOpenNameFits] = useState(true);
 
   const inboxCards = useInboxCards();
   // refreshInboxCards never rejects: still not loaded once it settles means the request failed.
@@ -571,6 +574,10 @@ export function FeatureGantt({
   ];
 
   const missing = useMemo<MissingItem[]>(() => {
+    if (calm) {
+      const built = groups.flatMap(g => g.pieces.filter(p => p.state === "built"));
+      return buildCalmMissing({ gaps: timing.gaps, model: calmModel, known, builtPieces: built });
+    }
     const gapItem = (gap: TimelineGap): MissingItem => {
       const verb = gap.actionLabel === "Plan it" ? "Plan this:" : gap.actionLabel === "Ask what happened" ? "What happened here?" : "Suggest the next feature:";
       return {
@@ -591,10 +598,10 @@ export function FeatureGantt({
       });
     }
     return items.slice(0, 3);
-  }, [timing.gaps, groups, known]);
+  }, [calm, timing.gaps, calmModel, groups, known]);
 
   const filterLabel = (f: CalmFilter): string => {
-    if (f === "unmatched") return "unmatched";
+    if (f === "unmatched") return "other jobs";
     if (f === "live") return "live";
     return kpiDefs.find(d => d.id === f)?.label ?? f;
   };
@@ -606,6 +613,7 @@ export function FeatureGantt({
     const cat = calm ? calmCategory(group) : groupCategory(group);
     const frozenCount = calm && "frozenCount" in group ? (group as CalmGroup).frozenCount : 0;
     const showFrozenBadge = calm && cat === "moving" && frozenCount > 0;
+    const statusLine = calm ? calmStatusLine(group, showFrozenBadge) : group.statusLine;
     const title = calm ? displayTitleOf(group) : group.title;
     const piecesId = piecesDomId(group.key);
     const listedPieces = allPieces ? barPieces(group.pieces) : shownPieces(group.pieces, MAX_PIECES, pickedPiece?.key);
@@ -635,7 +643,7 @@ export function FeatureGantt({
             )}
             {several && <span className="fg-caret" aria-hidden="true">{isSelected ? "▾" : "▸"}</span>}
           </span>
-          {!calmSingle && <span className="fg-row-sub" title={group.statusLine}>{group.statusLine}</span>}
+          {!calmSingle && <span className="fg-row-sub" title={statusLine}>{statusLine}</span>}
         </span>
         {calmSingle ? (
           <span className="fg-row-state" data-testid="fg-row-state" data-state={soloPiece.state}>
@@ -676,6 +684,43 @@ export function FeatureGantt({
   const selectedTitle = selected ? displayTitleOf(selected) : "";
   const opensWhole = !!selected && !onlyPicked && (selected.pieces.every(p => p.rowKey === featureKey) || openedRow?.name === selectedTitle);
   const opensName = openedRow?.name ?? opened?.title ?? "";
+  const fullOpenLabel = opensName ? `Open “${opensName}”` : "Open feature";
+  useLayoutEffect(() => {
+    if (!calm || !onOpenFeature || !featureKey || opensWhole || !opensName) {
+      setOpenNameFits(true);
+      return;
+    }
+    const actions = selActionsRef.current;
+    const btn = openBtnRef.current;
+    if (!actions || !btn) return;
+    const measure = () => {
+      const maxRoom = actions.clientWidth;
+      if (maxRoom <= 0) return;
+      const probe = document.createElement("span");
+      const cs = getComputedStyle(btn);
+      probe.style.cssText = "position:fixed;left:-9999px;top:0;visibility:hidden;white-space:nowrap;pointer-events:none;box-sizing:border-box;";
+      probe.style.font = cs.font;
+      probe.style.letterSpacing = cs.letterSpacing;
+      probe.style.paddingLeft = cs.paddingLeft;
+      probe.style.paddingRight = cs.paddingRight;
+      probe.style.borderLeftWidth = cs.borderLeftWidth;
+      probe.style.borderRightWidth = cs.borderRightWidth;
+      probe.style.borderStyle = cs.borderStyle;
+      probe.textContent = fullOpenLabel;
+      document.body.appendChild(probe);
+      const need = probe.getBoundingClientRect().width;
+      probe.remove();
+      setOpenNameFits(need <= maxRoom + 0.5);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(actions);
+    return () => ro.disconnect();
+  }, [calm, onOpenFeature, featureKey, opensWhole, opensName, fullOpenLabel]);
+  const openButtonLabel = calm
+    ? calmOpenFeatureLabel({ hasOnOpen: !!onOpenFeature, hasFeatureKey: !!featureKey, opensWhole, opensName, nameFits: openNameFits })
+    : (!onOpenFeature ? "Open feature (Coming soon)" : !featureKey ? "Nothing to open yet" : opensWhole ? "Open feature" : `Open “${opensName}”`);
   const bottom = calm
     ? calmBottomPanels({
       hasSelected: !!selected,
@@ -737,9 +782,9 @@ export function FeatureGantt({
           <span className="fg-kpi-extras">
             {calmModel.unmatched.length > 0 && (
               <button type="button" className="mock-t fg-kpi-quiet" data-cat="unmatched" data-testid="fg-kpi-unmatched"
-                aria-pressed={filter === "unmatched"} title="Show work with no named feature"
+                aria-pressed={filter === "unmatched"} title="Show other jobs with no named feature"
                 onClick={() => setFilter(filter === "unmatched" ? null : "unmatched")}>
-                {calmModel.unmatched.length} unmatched
+                {plural(calmModel.unmatched.length, "other job")}
               </button>
             )}
             {calmModel.live.length > 0 && (
@@ -754,7 +799,7 @@ export function FeatureGantt({
       </div>
 
       <div className="fg-scroll" data-testid="fg-scroll" ref={scrollRef}>
-        <div className="fg-rows" role="group" aria-label="Features" ref={listRef} data-owns-escape={selected ? "" : undefined} onKeyDown={onListKeyDown}>
+        <div className="fg-rows" role="group" aria-label={calm && filter === "unmatched" ? "Other jobs" : "Features"} ref={listRef} data-owns-escape={selected ? "" : undefined} onKeyDown={onListKeyDown}>
           {!allGroups.length && (
             <p className="fg-empty-chart" data-testid="fg-empty">
               {!known
@@ -770,8 +815,10 @@ export function FeatureGantt({
           {filter && (
             <button type="button" className="fg-line" data-testid="fg-filter-clear" onClick={() => setFilter(null)}>
               {listed.length
-                ? (calm ? `Showing ${listed.length} ${filterLabel(filter)}` : `Showing ${listed.length} of ${plural(groups.length, "feature")}`)
-                : `No feature is ${filterLabel(filter)}`} · {calm ? "Back to main view" : "Show all"}
+                ? (calm
+                  ? (filter === "unmatched" ? `Showing ${plural(listed.length, "other job")}` : `Showing ${listed.length} ${filterLabel(filter)}`)
+                  : `Showing ${listed.length} of ${plural(groups.length, "feature")}`)
+                : (filter === "unmatched" ? "No other jobs" : `No feature is ${filterLabel(filter)}`)} · {calm ? "Back to main view" : "Show all"}
             </button>
           )}
           {visible.map(renderGroup)}
@@ -808,16 +855,16 @@ export function FeatureGantt({
                   {holdsUp && <><dt>Holds up</dt><dd title={holdsUp}>{holdsUp}</dd></>}
                   {lastSign > 0 && !workersOn && <><dt>Last activity</dt><dd>{formatAgoShort(lastSign, now)}</dd></>}
                 </dl>
-                <div className="fg-sel-actions">
+                <div className="fg-sel-actions" ref={selActionsRef}>
                   {speaker && speakerRow && renderPrimaryAction(speaker, speakerRow)}
-                  <button type="button" className="mock-t" data-testid="fg-open-feature" disabled={!featureKey || !onOpenFeature}
+                  <button ref={openBtnRef} type="button" className="mock-t" data-testid="fg-open-feature" disabled={!featureKey || !onOpenFeature}
                     title={!featureKey ? "Its work has only been planned so far" : opensWhole ? undefined : `Opens ${opensName}`}
                     onClick={() => {
                       if (!featureKey || !selected) return;
                       noteOpenedFrom(featureKey, selected.key, pickedPiece?.key ?? null);
                       onOpenFeature?.(featureKey);
                     }}>
-                    {!onOpenFeature ? "Open feature (Coming soon)" : !featureKey ? "Nothing to open yet" : opensWhole ? "Open feature" : `Open “${opensName}”`}
+                    {openButtonLabel}
                   </button>
                 </div>
               </>

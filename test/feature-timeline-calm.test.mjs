@@ -4,15 +4,19 @@ import test from "node:test";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import { groupFeatures } from "../src/featureGroups.ts";
 import {
+  buildCalmMissing,
   buildCalmTimeline,
   CALM_MAX_ROWS,
   calmBottomPanels,
   calmCategory,
+  calmOpenFeatureLabel,
   calmSingleStateWord,
+  calmStatusLine,
   frozenPieceCount,
   isJobSlug,
   selectCalmRows,
 } from "../src/featureTimelineCalm.ts";
+import { plural } from "../src/featureGanttOrder.ts";
 import {
   CALM_TIMELINE_KEY,
   CALM_TIMELINE_OFF,
@@ -333,4 +337,137 @@ test("display switch defaults ON in the new look and toggles cleanly", () => {
     if (prev === undefined) delete globalThis.localStorage;
     else globalThis.localStorage = prev;
   }
+});
+
+test("follow-up 1: calm What looks missing folds stopped unnamed jobs (no job codes) and multiple stopped named features, max 3, asking about every item", () => {
+  const members = [];
+  for (let i = 1; i <= 9; i++) {
+    members.push(errorWorker(`old-${i}`, { job: `${3100 + i} lead guard` }, { cwd: wt(`old-${i}`) }, i % 2 ? "crashed" : "stopped"));
+  }
+  const { timing, calm } = build({ members });
+  const missing = buildCalmMissing({
+    gaps: timing.gaps,
+    model: calm,
+    known: true,
+    builtPieces: [{ title: "Piece A" }, { title: "Piece B" }],
+  });
+  assert.equal(missing.length, 2);
+  assert.equal(missing[0].title, "9 old jobs stopped");
+  assert.equal(missing[0].description, "Nobody has picked them up again.");
+  assert.equal(missing[0].actionLabel, "Ask what happened");
+  assert.doesNotMatch(missing[0].title, /310\d|lead guard/i);
+  assert.doesNotMatch(missing[0].description, /310\d|lead guard/i);
+  for (let i = 1; i <= 9; i++) {
+    assert.match(missing[0].ask, new RegExp(`${3100 + i} lead guard`), `ask must include job ${i}`);
+  }
+  assert.equal(missing[1].title, "2 built pieces aren't live");
+
+  // Single stopped unnamed job still avoids showing its job code name.
+  const oneUnnamed = build({
+    members: [errorWorker("q1", { job: "Quiet q1" }, { cwd: wt("quiet-q1") }, "stopped")],
+  });
+  const oneMissing = buildCalmMissing({ gaps: oneUnnamed.timing.gaps, model: oneUnnamed.calm, known: true, builtPieces: [] });
+  assert.equal(oneMissing.length, 1);
+  assert.equal(oneMissing[0].title, "1 old job stopped");
+  assert.doesNotMatch(oneMissing[0].title, /Quiet q1/i);
+  assert.match(oneMissing[0].ask, /Quiet q1/);
+
+  // Multiple stopped named features fold into 1 finding; 1 stopped named feature keeps its name.
+  const multiNamed = build({
+    members: [
+      ...Array.from({ length: 4 }, (_, i) => errorWorker(`fn-${i}`, { feature: `Named feature ${i + 1}` }, { cwd: wt(`fn-${i}`) }, "Worker stopped")),
+      errorWorker("ug-1", { job: "3109 lead guard" }, { cwd: wt("ug-1") }, "stopped"),
+      errorWorker("ug-2", { job: "56 default" }, { cwd: wt("ug-2") }, "stopped"),
+    ],
+  });
+  const multiMissing = buildCalmMissing({
+    gaps: [...multiNamed.timing.gaps, { key: "gap:hit:1", kind: "unassigned-hit", title: "Loose bug", description: "Unlinked", actionLabel: "Plan it" }],
+    model: multiNamed.calm,
+    known: true,
+    builtPieces: [{ title: "Built X" }],
+  });
+  assert.equal(multiMissing.length, 3, "at most 3 findings");
+  assert.equal(multiMissing[0].title, "4 features stopped");
+  assert.equal(multiMissing[0].actionLabel, "Ask what happened");
+  for (let i = 1; i <= 4; i++) {
+    assert.match(multiMissing[0].ask, new RegExp(`Named feature ${i}`), `ask must include feature ${i}`);
+  }
+  assert.equal(multiMissing[1].title, "2 old jobs stopped");
+  assert.match(multiMissing[1].ask, /3109 lead guard/);
+  assert.match(multiMissing[1].ask, /56 default/);
+  assert.equal(multiMissing[2].title, "1 built piece isn't live");
+
+  const oneNamed = build({
+    members: [errorWorker("solo-fn", { feature: "Checkout" }, { cwd: wt("checkout") }, "Timed out")],
+  });
+  const oneNamedMissing = buildCalmMissing({ gaps: oneNamed.timing.gaps, model: oneNamed.calm, known: true, builtPieces: [] });
+  assert.equal(oneNamedMissing.length, 1);
+  assert.equal(oneNamedMissing[0].title, "Checkout stopped");
+  assert.equal(oneNamedMissing[0].description, oneNamed.timing.gaps[0].description);
+  assert.match(oneNamedMissing[0].ask, /Checkout/);
+
+  // Single stopped named feature with a custom plain description preserves it.
+  const customNamedMissing = buildCalmMissing({
+    gaps: [{ key: "gap:errored:feat:checkout", kind: "errored-no-retry", title: "Checkout stopped", description: "Timed out", actionLabel: "Ask what happened", refId: oneNamed.timing.gaps[0].refId }],
+    model: oneNamed.calm,
+    known: true,
+    builtPieces: [],
+  });
+  assert.equal(customNamedMissing[0].description, "Timed out");
+});
+
+test("follow-up 2: calm open-feature link falls back to 'Open feature' when piece name does not fit", () => {
+  assert.equal(
+    calmOpenFeatureLabel({ hasOnOpen: true, hasFeatureKey: true, opensWhole: false, opensName: "Calmer Timeline: five features at most", nameFits: false }),
+    "Open feature",
+  );
+  assert.equal(
+    calmOpenFeatureLabel({ hasOnOpen: true, hasFeatureKey: true, opensWhole: false, opensName: "Card form", nameFits: true }),
+    "Open “Card form”",
+  );
+  assert.equal(
+    calmOpenFeatureLabel({ hasOnOpen: true, hasFeatureKey: true, opensWhole: true, opensName: "Card form", nameFits: true }),
+    "Open feature",
+  );
+  assert.equal(
+    calmOpenFeatureLabel({ hasOnOpen: true, hasFeatureKey: false, opensWhole: false, opensName: "", nameFits: false }),
+    "Nothing to open yet",
+  );
+  assert.equal(
+    calmOpenFeatureLabel({ hasOnOpen: false, hasFeatureKey: true, opensWhole: false, opensName: "", nameFits: false }),
+    "Open feature (Coming soon)",
+  );
+});
+
+test("follow-up 3: other jobs label singular and plural", () => {
+  assert.equal(plural(1, "other job"), "1 other job");
+  assert.equal(plural(9, "other job"), "9 other jobs");
+});
+
+test("follow-up 4: calm status line does not repeat frozen count when frozen badge is shown", () => {
+  const { calm } = build({
+    members: [
+      worker("ok", { feature: "Checkout" }, { cwd: wt("co-ok") }),
+      errorWorker("bad", { feature: "Checkout" }, { cwd: wt("co-bad") }, "timeout"),
+    ],
+    laneFeatureUnits: {
+      [`${P}/core`]: [plan("co-done", "done", { feature: "Checkout", goal: "Done step" })],
+    },
+  });
+  const checkout = calm.features.find((g) => g.displayTitle === "Checkout");
+  assert.ok(checkout);
+  assert.equal(checkout.frozenCount, 1);
+  assert.equal(checkout.statusLine, "1 frozen, 1 building, 1 built");
+  assert.equal(calmStatusLine(checkout, true), "1 building, 1 built");
+  assert.equal(calmStatusLine(checkout, false), "1 frozen, 1 building, 1 built");
+
+  const mixed = {
+    statusLine: "1 frozen, 1 building, 1 never started",
+    pieces: [
+      { key: "a", title: "A", state: "frozen", rowKey: null, agentIds: [], actionableItems: [] },
+      { key: "b", title: "B", state: "neverStarted", rowKey: null, agentIds: [], actionableItems: [] },
+      { key: "c", title: "C", state: "building", rowKey: null, agentIds: [], actionableItems: [] },
+    ],
+  };
+  assert.equal(calmStatusLine(mixed, true), "1 building");
 });

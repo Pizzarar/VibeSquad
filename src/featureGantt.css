@@ -565,11 +565,22 @@ html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-col-left { flex: 0.9 
 html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-col-mid { flex: 1.25 1 0; }
 html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-col-right { flex: 1.05 1 0; }
 
+html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-gap-item {
+  align-items: flex-start;
+  padding: 4px 0;
+}
+
+html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-gap-item > .mock-t {
+  flex: none;
+  white-space: nowrap;
+}
+
 html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-gap-title,
 html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-gap-desc {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: break-word;
 }
 
 html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-sel-actions .mock-t {
