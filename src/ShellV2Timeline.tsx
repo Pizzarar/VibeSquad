@@ -19,7 +19,7 @@ import { attentionItems, isCountedAttention } from "./attentionItems";
 import { dedupedLoader, listenTabReturn } from "./tabReturn";
 import { FIRST_LOAD_MS, asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
-import { prefillOverlordChat } from "./prefillOverlordChat";
+import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
 import { featureTabId, openAgent } from "./panes";
 import { ApprovalDialog, usePendingPromises } from "./ShellV2PromiseTrack";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
@@ -949,9 +949,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
       setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
     } else {
       setAskNote(null);
-      const el = document.querySelector<HTMLElement>("#shell-v2-overlord-chat textarea, #shell-v2-overlord-chat input, #shell-v2-overlord-chat [contenteditable='true'], #shell-v2-overlord-chat");
-      if (el) el.focus();
-      else prefillOverlordChat(overlord.id, "");
+      focusOneChat(); // also brings the chat forward where a narrow window shows only the page
     }
   };
   const openDecide = (target?: TimelineDecideTarget) => {

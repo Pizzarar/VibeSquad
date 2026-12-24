@@ -217,20 +217,30 @@ function recordSection(md: string, title: RegExp): string {
 }
 const isPending = (text: string) => !text || /_?pending_?|\{\{/i.test(text);
 
-const SIG_FAIL_RE = /\b(?:fail(?:ed|s|ure)?|invalid|mismatch(?:ed)?|rejected|corrupt(?:ed)?|bad signature)\b|\bnot valid\b|\b(?:does|did)(?: not|n't) (?:verify|match)\b|"ok":\s*false/i;
-const SIG_UNSURE_RE = /\b(?:not?|never|cannot|without|unverified|unsigned|unknown|skipped|waived|todo|tbd|will|should|must|to be|awaiting|if|once|when|until|needs?|expected)\b|n't\b|\?/i;
-const SIG_PASS_RE = /^(?:pass(?:ed)?|ok|valid|verified)(?:$|\s*[:(-])|^verified (?:cryptographically|against|with)\b|\b(?:signatures?|minisign|minisig|sig)\b.*\b(?:pass(?:ed)?|ok|valid|verified|verifies)\b|"ok":\s*true/i;
+const SIG_FAIL_RE = /\b(?:fail(?:ed|s|ures?)?|false|errors?|aborted|invalid|malformed|mismatch(?:ed)?|rejected|corrupt(?:ed)?|bad signature)\b|\bnot valid\b|\b(?:does|did)(?: not|n't) (?:verify|match)\b/i;
+/** The only words a statement may hold and still be read as a pass or as plain description. Any other word makes the record unclear. */
+const SIG_WORD_RE = new RegExp(`^(?:${[
+  "pass(?:ed)?|ok|valid|verified|verifies|true",
+  "signatures?|sig|minisign|minisig|ed25519|base64|cryptographically|pubkey|public|key|updater|installer|windows(?:-x86_64)?|setup",
+  "file|result|check|audit|b\\d+|equals?|the|an?|is|and|against|with|by|in|from",
+  "s|urls|https|on|repo", // "signature(s) equal .sig; urls https on updater repo", from the audit
+  "[\\w./-]*\\.(?:exe|sig|m?js|json)", // file names
+  "[a-z0-9+/]{40,}={0,2}", // the signature itself, or a checksum
+].join("|")})$`, "i");
+const SIG_PASS_RE = /\b(?:pass(?:ed)?|ok|valid|verified|verifies)\b/i;
 
-/** Reads the signature result one statement at a time. Anything short of an unmixed, plainly stated pass is not a pass. */
+/** Reads the signature result one statement at a time. Only a plainly stated pass with nothing unclear next to it is a pass. */
 function signatureResult(text: string): ReleaseRecord["signed"] {
   if (isPending(text)) return null;
   let pass = false, fail = false, unsure = false;
   for (const raw of plainText(text.replace(/\r?\n/g, "; ")).split(/;|\.(?=\s|$)/)) {
     const line = raw.replace(/^[\s|*-]+|[\s|]+$/g, "").replace(/\b(?:no|0|zero|without) (?:failures?|errors?|mismatch(?:es)?)\b/gi, "");
-    // The Android app and Windows' own certificate are other signatures than the installer's.
-    if (!line || (/\b(?:apk|android|authenticode)\b/i.test(line) && !/\b(?:setup\.exe|installer|minisign)\b/i.test(line))) continue;
-    if (SIG_FAIL_RE.test(line)) fail = true;
-    else if (SIG_UNSURE_RE.test(line)) unsure = true;
+    // The Android app and Windows' own certificate are other signatures than the installer's: their pass proves nothing here.
+    const other = /\b(?:apk|android|authenticode)\b/i.test(line) && !/\b(?:setup\.exe|installer|minisign)\b/i.test(line);
+    if (SIG_FAIL_RE.test(line)) other ? (unsure = true) : (fail = true);
+    else if (other) continue;
+    // "Check the signature is valid" is a task, not a result.
+    else if (/^(?:check|audit) (?!passed\b)/i.test(line) || !line.split(/[\s|:,(){}"']+/).every((w) => /^-*$/.test(w) || SIG_WORD_RE.test(w))) unsure = true;
     else if (SIG_PASS_RE.test(line)) pass = true;
   }
   if (fail) return pass ? "unknown" : "failed";
