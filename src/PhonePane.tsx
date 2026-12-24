@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -966,7 +967,10 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
               onKeyDown={onScreenKeyDown}
               style={
                 videoSize
-                  ? { aspectRatio: `${videoSize.width} / ${videoSize.height}` }
+                  ? ({
+                      aspectRatio: `${videoSize.width} / ${videoSize.height}`,
+                      "--pp-ar": String(videoSize.width / videoSize.height),
+                    } as CSSProperties)
                   : undefined
               }
             >
