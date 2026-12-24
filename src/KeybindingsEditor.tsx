@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { KEY_COMMANDS, comboFromEvent, findConflicts, resetBinding, setBinding } from "./keymap";
+import { KEY_COMMANDS, commandLabel, comboFromEvent, findConflicts, resetBinding, setBinding } from "./keymap";
 import { setKeyOverrides, useKeyBindings } from "./prefs";
 import { ResetConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
@@ -60,7 +60,7 @@ export function KeybindingsEditor() {
         </button>
       </p>
       {inPage && asking && anyOverride && (
-        <ResetConfirm title="Reset all keybindings?" names={Object.keys(overrides).map((id) => KEY_COMMANDS.find((c) => c.id === id)?.label ?? id)}
+        <ResetConfirm title="Reset all keybindings?" names={Object.keys(overrides).map((id) => { const c = KEY_COMMANDS.find((x) => x.id === id); return c ? commandLabel(c, true) : id; })}
           trigger={resetAll} onConfirm={() => setKeyOverrides({})} onClose={() => setAsking(false)} />
       )}
       {KEY_COMMANDS.map((c) => {
@@ -70,7 +70,7 @@ export function KeybindingsEditor() {
         return (
           <div key={c.id} className="settings-row" data-testid={`keybinding-row-${c.id}`}>
             <div className="settings-row-text">
-              <div className="settings-row-label">{c.label}</div>
+              <div className="settings-row-label">{commandLabel(c, inPage)}</div>
               {c.id in overrides && <div className="muted small">Default: {c.defaults.join(" / ") || "none"}</div>}
               {clash.map((x) => (
                 <div key={x.combo + x.with} className="dup-warning small" role="alert" data-testid="keybinding-conflict">

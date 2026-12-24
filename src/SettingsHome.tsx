@@ -604,7 +604,7 @@ function RevertOneChatSetting() {
   const team = TEAMS.find(t => t.id.toLowerCase() === selectedId.toLowerCase()) ?? TEAMS[0];
   if (!team) return null;
   const projectName = team.name || team.id;
-  const { count, enabled, title } = revertState(team, projectName);
+  const { count, enabled, title } = revertState(team, projectName, plain);
   const run = async () => {
     setConfirming(false);
     setBusy(true);
@@ -613,7 +613,7 @@ function RevertOneChatSetting() {
       const result = await revertProjectToClassic(team.id, { revision: () => snapshotTeams().revision, refresh: refreshTeams });
       if (result.ok) {
         if (result.revision) applyControllerRevert(team.id, result.revision);
-        setNote({ text: revertNote(result), error: false });
+        setNote({ text: revertNote(result, plain), error: false });
       } else {
         setNote({ text: `Revert failed: ${result.error}`, error: true });
       }
@@ -628,9 +628,9 @@ function RevertOneChatSetting() {
         <div className="settings-row-label">Revert One Chat</div>
         <div className="muted small">{plain ? "Send a project back to the older chat, with a separate chat for each area of work." : "Switch every lane of a project back to the classic lane chat controller."}</div>
         {confirming && (
-          <div className="small" style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }} role="alertdialog" aria-label={`Revert ${projectName} to the classic controller`} data-testid="settings-revert-one-chat-confirm">
-            <span>{revertConfirmText(projectName, count)}</span>
-            <button type="button" className="btn small" data-testid="settings-revert-one-chat-yes" onClick={() => void run()}>Revert to classic</button>
+          <div className="small" style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }} role="alertdialog" aria-label={plain ? `Send ${projectName} back to the older chat` : `Revert ${projectName} to the classic controller`} data-testid="settings-revert-one-chat-confirm">
+            <span>{revertConfirmText(projectName, count, plain)}</span>
+            <button type="button" className="btn small" data-testid="settings-revert-one-chat-yes" onClick={() => void run()}>{plain ? "Use the older chat" : "Revert to classic"}</button>
             <button type="button" className="btn ghost small" data-testid="settings-revert-one-chat-no" onClick={() => setConfirming(false)}>Keep as is</button>
           </div>
         )}

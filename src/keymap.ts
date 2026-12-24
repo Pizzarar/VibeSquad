@@ -15,9 +15,13 @@ export type KeyCommand = {
   /** Palette action id (CommandPalette run()) or a dispatcher-only id. */
   id: string;
   label: string;
+  /** The new look's wording, when it differs. */
+  plainLabel?: string;
   defaults: string[];
   scope?: KeyScope;
 };
+
+export const commandLabel = (c: KeyCommand, plain: boolean) => (plain && c.plainLabel) || c.label;
 
 export const KEY_COMMANDS: KeyCommand[] = [
   { id: "palette", label: "Command palette", defaults: ["Ctrl+K", "Ctrl+Shift+P"] },
@@ -26,7 +30,7 @@ export const KEY_COMMANDS: KeyCommand[] = [
   { id: "focus", label: "Toggle Focus mode", defaults: ["Ctrl+."] },
   { id: "needsYou", label: "Open the top NEEDS YOU agent", defaults: ["Ctrl+J"] },
   { id: "shortcuts", label: "Keyboard shortcuts (this sheet)", defaults: ["?"] },
-  { id: "search", label: "Search all transcripts", defaults: [] },
+  { id: "search", label: "Search all transcripts", plainLabel: "Search chats", defaults: [] },
   { id: "new", label: "New agent", defaults: [] },
   { id: "settings", label: "Settings", defaults: [] },
   { id: "reopen", label: "Reopen closed tab", defaults: [] },

@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { effectiveBindings, parseOverrides, serializeOverrides, type Bindings, type KeyOverrides } from "./keymap.ts";
 import { parseThemePref, parseVibePref, resolveTheme, type ThemePref, type VibePref } from "./theme.ts";
-import { announceSkin, applySkin } from "./skin.ts";
+import { announceSkin, applySkin, readSkin } from "./skin.ts";
 import { etClock, etDate, etDateTime } from "./etTime.ts";
 
 // App-level preferences, per device. One typed registry (PREF_DEFS) drives the store, the Settings home,
@@ -469,18 +469,19 @@ export const visiblePrefDefs = (): PrefDef[] => PREF_DEFS.filter((d) => !d.hidde
 
 /** Settings that live in rehoused components (Team, Runner, Profiles, About): searchable by label, open their section. */
 export type HomeSection = "app" | "chat" | "notifications" | "newAgent" | "keys" | "team" | "remote" | "runner" | "profiles" | "about";
-export const EXTRA_SETTINGS: { id: string; section: HomeSection; label: string; keywords?: string[] }[] = [
+// plainLabel is what the new look shows. The old label still finds the setting there.
+export const EXTRA_SETTINGS: { id: string; section: HomeSection; label: string; plainLabel?: string; keywords?: string[] }[] = [
   { id: "legacy-psycho", section: "about", label: "Legacy: Psycho mode", keywords: ["psycho", "legacy", "layout", "vibe", "normal", "corpo"] },
   { id: "ui-scale", section: "app", label: "UI scale (4K)" },
   { id: "keybindings", section: "keys", label: "Keybindings (rebind shortcuts)" },
   { id: "user-name", section: "team", label: "Your name" },
   { id: "lan", section: "team", label: "Allow other devices (LAN / Meshnet)" },
   { id: "remote-control", section: "remote", label: "Remote control & link device" },
-  { id: "teams", section: "team", label: "Teams and lanes" },
-  { id: "path-matchers", section: "team", label: "Path matchers" },
-  { id: "crunch-mode", section: "team", label: "Crunch all lanes (per-Squad auto-pilot)", keywords: ["crunch", "vibe", "auto", "lean", "autopilot", "lanes"] },
-  { id: "storybook-studio", section: "team", label: "Storybook Studio (per-Squad, replaces the EFI view)", keywords: ["storybook", "studio", "story", "narrative", "efi", "quest", "dialogue"] },
-  { id: "token-thresholds", section: "team", label: "Token thresholds" },
+  { id: "teams", section: "team", label: "Teams and lanes", plainLabel: "Projects and areas of work" },
+  { id: "path-matchers", section: "team", label: "Path matchers", plainLabel: "Project folders" },
+  { id: "crunch-mode", section: "team", label: "Crunch all lanes (per-Squad auto-pilot)", plainLabel: "Crunch mode (per project)", keywords: ["crunch", "vibe", "auto", "lean", "autopilot", "lanes"] },
+  { id: "storybook-studio", section: "team", label: "Storybook Studio (per-Squad, replaces the EFI view)", plainLabel: "Storybook Studio (per project)", keywords: ["storybook", "studio", "story", "narrative", "efi", "quest", "dialogue"] },
+  { id: "token-thresholds", section: "team", label: "Token thresholds", plainLabel: "Chat size limits (tokens)" },
   { id: "runner-providers", section: "runner", label: "Models & Providers", keywords: ["runner", "routing", "manual", "off"] },
   { id: "profiles", section: "profiles", label: "Agent profiles" },
   { id: "role-editor", section: "profiles", label: "Roles (prompt, tools, modes)", keywords: ["role", "prompt", "tools", "mcp", "mode"] },
@@ -492,12 +493,12 @@ export const EXTRA_SETTINGS: { id: string; section: HomeSection; label: string; 
   { id: "licenses", section: "about", label: "Licenses" },
 ];
 
-export type SettingHit = { id: string; section: HomeSection; label: string; pref?: PrefKey };
+export type SettingHit = { id: string; section: HomeSection; label: string; pref?: PrefKey; keywords?: string[] };
 
 export function allSettings(): SettingHit[] {
   return [
     ...visiblePrefDefs().map((d) => ({ id: d.key, section: d.section as HomeSection, label: d.label, pref: d.key })),
-    ...EXTRA_SETTINGS,
+    ...EXTRA_SETTINGS.map(({ plainLabel, ...s }) => (plainLabel && readSkin() ? { ...s, label: plainLabel, keywords: [s.label, ...(s.keywords ?? [])] } : s)),
   ];
 }
 
@@ -506,15 +507,15 @@ export function searchSettings(q: string): SettingHit[] {
   if (!terms.length) return [];
   return allSettings().filter((s) => {
     const d = s.pref ? DEF.get(s.pref) : undefined;
-    const extraKw = "keywords" in s ? ((s as { keywords?: string[] }).keywords ?? []).join(" ") : "";
+    const extraKw = (s.keywords ?? []).join(" ");
     const hay = `${s.label} ${PREF_SECTION_LABEL[s.section as PrefSection] ?? s.section} ${d?.hint ?? ""} ${(d?.options ?? []).map((o) => o.label).join(" ")} ${(d?.keywords ?? []).join(" ")} ${extraKw}`.toLowerCase();
     return terms.every((t) => hay.includes(t));
   });
 }
 
 /** One palette entry per setting: "Settings: <name>". The id after "setting:" is the SettingHit id. */
-export function settingsPaletteItems(): { id: string; label: string }[] {
-  return allSettings().map((s) => ({ id: `setting:${s.id}`, label: `Settings: ${s.label}` }));
+export function settingsPaletteItems(): { id: string; label: string; keywords?: string }[] {
+  return allSettings().map((s) => ({ id: `setting:${s.id}`, label: `Settings: ${s.label}`, keywords: s.keywords?.join(" ") }));
 }
 
 type FlashEl = {

@@ -740,11 +740,11 @@ export const revertLabel = (count: number): string =>
   `Revert One Chat (${count})`;
 
 /** What the revert control offers: enabled whenever the server has something to clear (a lane override or a one-chat default). */
-export function revertState(team: ControllerTeam | null | undefined, name: string): { count: number; enabled: boolean; title: string } {
+export function revertState(team: ControllerTeam | null | undefined, name: string, plain = false): { count: number; enabled: boolean; title: string } {
   const count = oneChatLaneIds(team).length;
   const overrides = Array.isArray(team?.lanes) ? team.lanes.filter(l => l && l.controller !== undefined).length : 0;
   const enabled = count > 0 || overrides > 0 || team?.controller === "one-chat";
-  const title = count > 0
+  const title = plain ? (enabled ? `Sends ${name} back to the older chat. Asks first.` : `${name} already uses the older chat`) : count > 0
     ? `Puts ${name} back on the classic controller: ${count} One Chat ${count === 1 ? "lane goes" : "lanes go"} classic. Asks first.`
     : enabled ? `${name} has no One Chat lanes, but its project default or lane overrides still name a controller. Reverting clears them. Asks first.`
       : `${name} is already on the classic controller`;
@@ -752,13 +752,16 @@ export function revertState(team: ControllerTeam | null | undefined, name: strin
 }
 
 /** The confirmation text: count and effect, so the owner sees what one tap changes. */
-export const revertConfirmText = (name: string, count: number): string =>
+export const revertConfirmText = (name: string, count: number, plain = false): string => plain
+  ? `Send ${name} back to the older chat? ${count === 1 ? "1 area of work gets" : `${count} areas of work get`} a separate chat again.`
+  :
   `Revert ${name} to the classic controller? ${count} One Chat ${count === 1 ? "lane goes" : "lanes go"} back to classic: the project default becomes classic and every lane override is cleared.`;
 
 export type RevertResult = { ok: true; reverted: string[]; cleared: string[]; revision: string | null } | { ok: false; error: string };
 
 /** Success copy from the server's answer: `reverted` lanes changed controller, `cleared` overrides were removed. */
-export function revertNote(result: { reverted: string[]; cleared: string[] }): string {
+export function revertNote(result: { reverted: string[]; cleared: string[] }, plain = false): string {
+  if (plain) return result.reverted.length || result.cleared.length ? "This project uses the older chat now." : "This project already used the older chat.";
   const n = (k: number, one: string, many: string) => `${k} ${k === 1 ? one : many}`;
   if (result.reverted.length) {
     const extra = result.cleared.length ? `; ${n(result.cleared.length, "lane override", "lane overrides")} cleared` : "";

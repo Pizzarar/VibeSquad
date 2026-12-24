@@ -237,6 +237,7 @@ export type TeamSettingsPart = "account" | "remote" | "update" | "scale" | "runn
 function StudioSetting({ projectId, name, enabled, onChange, "data-setting-id": settingId }: {
   projectId: string; name: string; enabled: boolean; onChange: (enabled: boolean) => void; "data-setting-id"?: string;
 }) {
+  const plain = useSkin();
   const [detected, setDetected] = useState<string | null>(null);
   useEffect(() => {
     if (!projectId) return;
@@ -251,8 +252,9 @@ function StudioSetting({ projectId, name, enabled, onChange, "data-setting-id": 
     <label className="muted small" style={{ display: "block", margin: "6px 0" }} data-setting-id={settingId}>
       <input type="checkbox" checked={enabled} aria-label={`Enable Storybook Studio for ${name}`} data-setting-focus={settingId ? "" : undefined}
         onChange={event => onChange(event.target.checked)} />{" "}
-      Enable Storybook Studio: this Squad's Storybook opens Studio instead of the EFI view. Turn it off to get the EFI view back.
-      {!enabled && detected === projectId && <span> · Recommended because this Squad has a studio/ folder.</span>}
+      {plain ? "Enable Storybook Studio: this project's Storybook page opens the Studio. Turn it off to go back to the older Storybook page."
+        : "Enable Storybook Studio: this Squad's Storybook opens Studio instead of the EFI view. Turn it off to get the EFI view back."}
+      {!enabled && detected === projectId && <span> · Recommended because this {plain ? "project" : "Squad"} has a studio/ folder.</span>}
     </label>
   );
 }

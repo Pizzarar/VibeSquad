@@ -1822,7 +1822,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         {!mockSingleBar && topbar}
         {!mockSingleBar && asleepBar}
         {opening && (
-          <div className="boring-opening" data-testid="boring-opening" role="status">Opening agent…</div>
+          <div className="boring-opening" data-testid="boring-opening" role="status">{skinOn ? "Opening…" : "Opening agent…"}</div>
         )}
         {wrapWorkspace(<>
         {!opening && homeView && (() => {
