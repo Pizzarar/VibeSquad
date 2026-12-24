@@ -153,6 +153,28 @@ export function reviewTurnText(timeline) {
   return parts.join("\n");
 }
 
+/** The final non-empty assistant message in the latest turn (same turn bounds as reviewTurnText).
+ * Used for digest snippets and NO-VERDICT reasons so mid-turn narration is never quoted instead of the final message. */
+export function lastTurnAssistantText(timeline) {
+  const entries = Array.isArray(timeline) ? timeline : timeline?.entries ?? [];
+  let start = entries.length;
+  let turnId;
+  while (start > 0) {
+    const e = entries[start - 1];
+    if ((e?.item ?? e)?.type === "user_message") break;
+    if (start < entries.length && e?.turnEnd) break;
+    if (turnId != null && e?.turnId != null && turnId !== e.turnId) break;
+    turnId ??= e?.turnId;
+    start--;
+  }
+  const turn = coalesceReplies(entries.slice(start));
+  for (let i = turn.length - 1; i >= 0; i--) {
+    const item = turn[i]?.item ?? turn[i];
+    if (item?.type === "assistant_message" && String(item.text ?? "").trim()) return String(item.text).trim();
+  }
+  return "";
+}
+
 /** Display the first FAIL, otherwise only an unambiguous PASS. */
 export function extractVerdictLine(text) {
   return effectiveVerdict(text)?.line ?? null;

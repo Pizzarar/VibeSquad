@@ -3,6 +3,7 @@ export const VERDICT_PREFIX_SRC: string;
 export const EMPHASIS_CHARS: readonly string[];
 export const VERDICT_WRITER_CAPABILITY: "attested-verdict";
 export function reviewTurnText(timeline: unknown): string | null;
+export function lastTurnAssistantText(timeline: unknown): string;
 export function extractVerdictLine(text: unknown): string | null;
 export function reportsFailure(text: unknown): boolean;
 export function failureVerdictLine(text: unknown): string | null;

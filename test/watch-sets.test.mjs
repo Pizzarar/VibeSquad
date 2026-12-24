@@ -4669,3 +4669,24 @@ test("idea-3453: a revived worker whose follow-up never runs stalls prompt-unans
     sb.cleanup();
   }
 });
+
+test("idea-3585: watch completion line skips mid-turn narration before the verdict line", async () => {
+  const sb = sandbox();
+  try {
+    const clock = { t: T0 };
+    const pass = "PASS 0/0/4 823839cd8..cef871aa2";
+    const fullTurn = `Release files are display-only. Now check the tests.\n${pass}\nAll findings resolved.`;
+    const { engine, delivered } = engineFor(sb, { clock, lastMessage: async () => fullTurn });
+    engine.onRunnerEvent(agentEv("rn-252", "running", { labels: { role: "worker", profile: "Review" } }));
+    addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "rn-252" }] }, { home: sb.home, now: clock.t });
+    clock.t += 1000;
+    engine.onRunnerEvent(agentEv("rn-252", "idle", { labels: { role: "worker", profile: "Review" } }));
+    engine.onRunnerEvent({ kind: "turn_ended", agentId: "rn-252" });
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /PASS 0\/0\/4 823839cd8\.\.cef871aa2 All findings resolved\./);
+    assert.doesNotMatch(delivered[0].text, /Release files are display-only/);
+  } finally {
+    sb.cleanup();
+  }
+});
