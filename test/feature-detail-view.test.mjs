@@ -496,7 +496,7 @@ test("B3 Feature page browser: open from Timeline, Ask Overlord prefill, no fake
     // 1. Timeline loads, click row, click Open feature -> Feature detail opens
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
-    await gantt.locator('[data-feature="work:w-layout"]').click();
+    await gantt.locator(`.fg-row[data-rows*='"work:w-layout"']`).click();
     await gantt.getByTestId("fg-open-feature").click();
 
     const detail = page.getByTestId("feature-detail");
@@ -571,7 +571,7 @@ test("B3 Feature page browser: open from Timeline, Ask Overlord prefill, no fake
     // Back to Timeline works, with the same feature picked
     assert.equal(await frame.getByTestId("fd-back").innerText(), "◀ Timeline");
     await frame.getByTestId("fd-back").click();
-    await page.locator('[data-feature="work:w-layout"][aria-pressed="true"]').waitFor({ timeout: 5_000 });
+    await page.locator(`.fg-row[data-rows*='"work:w-layout"'][data-open="true"]`).waitFor({ timeout: 5_000 });
 
     // Skin off: FeatureTimelineView does NOT show fx-open-feature
     await page.evaluate(() => {
@@ -1022,7 +1022,7 @@ for (const [how, openTimeline] of [
       await gantt.waitFor();
       await page.waitForTimeout(200);
       const atTimeline = await depth();
-      await gantt.locator('[data-feature="work:w-layout"]').click();
+      await gantt.locator(`.fg-row[data-rows*='"work:w-layout"']`).click();
       await gantt.getByTestId("fg-open-feature").click();
       await page.getByTestId("fd-title").waitFor();
       await page.waitForTimeout(200);
@@ -1098,7 +1098,7 @@ test("Feature page: hold-up links and actions work, Esc goes back, a failed refr
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByTestId("fd-back").click(); // opened by link: Back falls to the Timeline
-    await page.locator('[data-feature="work:w-stalled"]').click();
+    await page.locator(`.fg-row[data-rows*='"work:w-stalled"']`).click();
     await page.getByTestId("fg-open-feature").click();
     await page.getByTestId("fd-ask-what").click();
     await page.waitForTimeout(300);

@@ -524,6 +524,20 @@ function makePiecesFixture() {
     ] },
   };
 }
+/** The same project after its feature grew to twelve pieces, in every state a worker or a plan can leave them. */
+function makeTwelveFixture() {
+  const fixture = makePiecesFixture();
+  const like = fixture.agents.find(a => a.id === "rn-c");
+  const add = (id, job, over) => fixture.agents.push({ ...like, id, title: `Ui · ${id}`, cwd: like.cwd.replace("look-art", id), labels: { ...like.labels, unit: id, job }, ...over });
+  add("look-gallery", "Gallery shows each project's own art", { status: "running" });
+  add("look-decide", "Decide page", { status: "running" });
+  add("look-try", "Try page on real projects", { status: "running" });
+  add("look-frame", "Narrow windows", { status: "error", lastError: "Worker stopped responding" });
+  add("look-story", "Darkroom and Storybook", {});
+  const built = fixture.history.units.find(u => u.unit === "look-release");
+  for (const unit of ["look-wireframe", "look-blueprint", "look-conference"]) fixture.history.units.push({ ...built, unit });
+  return fixture;
+}
 const count = async loc => Number((await loc.innerText()).match(/\d+/)[0]);
 const KINDS = ["moving", "frozen", "waiting", "builtNotLive", "planned"];
 
@@ -604,6 +618,68 @@ test("one feature open at a time, and the button says which piece it opens", { s
     await page.keyboard.press("Escape");
     assert.equal(await look.getAttribute("aria-expanded"), "false");
     assert.equal(await look.evaluate(el => el === document.activeElement), true);
+  });
+});
+
+test("a feature of twelve pieces stays readable: every segment and scarab apart, eight pieces listed, no scrolling", { skip, timeout: 90_000 }, async t => {
+  const shot = SHOTS ? path.join(SHOTS, "timeline-example-12-pieces-1440x780-dark-open.png") : "";
+  await openFixturePage(t, makeTwelveFixture(), { width: 1440, height: 780, shot }, async ({ page }) => {
+    const gantt = page.getByTestId("feature-gantt");
+    const row = gantt.locator(".fg-row", { hasText: "New look on every page" });
+    assert.equal(await row.getAttribute("aria-expanded"), "true");
+    assert.equal(await row.locator(".fg-seg").count(), 12);
+    const boxes = sel => row.locator(sel).evaluateAll(els => els.filter(e => e.getClientRects().length).map(e => { const b = e.getBoundingClientRect(); return [b.left, b.right]; }));
+    for (const [left, right] of await boxes(".fg-seg")) assert.ok(right - left >= 24, `segment ${right - left}px wide`);
+    const marks = [...await boxes(".fg-scarab"), ...await boxes(".fg-seg-label")].sort((a, b) => a[0] - b[0]);
+    assert.ok(marks.length >= 5, "each building piece keeps its scarab");
+    marks.slice(1).forEach(([left], i) => assert.ok(left >= marks[i][1], "scarabs and labels do not overlap"));
+    assert.equal(await row.locator(".fg-row-sub").evaluate(el => el.scrollWidth <= el.clientWidth), true, "the status line is not cut off");
+    assert.equal(await gantt.getByTestId("fg-piece").count(), 8);
+    assert.match(await gantt.locator(".fg-all-pieces").innerText(), /^Show 4 more pieces$/);
+    assert.ok((await layout(page)).over <= 0, "fits without scrolling");
+  });
+});
+
+test("Back from a Feature page returns to the feature it was opened from, inside a fold or on a picked piece", { skip, timeout: 120_000 }, async t => {
+  await openFixturePage(t, makeTwelveFixture(), { width: 1440, height: 780 }, async ({ page }) => {
+    const gantt = page.getByTestId("feature-gantt");
+    const openAndReturn = async () => {
+      await gantt.getByTestId("fg-open-feature").click();
+      await page.getByTestId("feature-detail").waitFor();
+      await page.getByTestId("fd-back").click();
+      await gantt.waitFor();
+    };
+    const openRows = () => gantt.locator('.fg-row[data-open="true"]');
+    // From inside the "more" fold, which the owner then closed: it opens for now, and their choice stays saved.
+    const fold = gantt.getByTestId("fg-more-fold");
+    await fold.click();
+    const last = gantt.locator(".fg-row", { hasText: "Planned thing 14" });
+    await last.click();
+    await fold.click();
+    await openAndReturn();
+    await gantt.locator('.fg-row[data-open="true"]', { hasText: "Planned thing 14" }).waitFor({ timeout: 5_000 });
+    assert.equal(await openRows().count(), 1);
+    assert.equal(await fold.getAttribute("aria-expanded"), "true");
+    assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.more.v1")), "0");
+    assert.equal(await last.evaluate(el => { const r = el.getBoundingClientRect(), s = el.closest(".fg-scroll").getBoundingClientRect(); return r.top >= s.top && r.bottom <= s.bottom; }), true, "in view");
+    // A picked piece is picked again, also when it is past the first eight.
+    await fold.click();
+    const look = gantt.locator(".fg-row", { hasText: "New look on every page" });
+    await look.click();
+    const shown = await gantt.getByTestId("fg-piece").evaluateAll(els => els.map(e => e.dataset.piece));
+    await gantt.locator(".fg-all-pieces").click();
+    const keys = await gantt.locator(".fg-piece:not(:disabled)").evaluateAll(els => els.map(e => e.dataset.piece));
+    const hidden = keys.find(k => !shown.includes(k)) ?? keys.at(-1);
+    await gantt.locator(`[data-piece="${hidden}"]`).click();
+    await openAndReturn();
+    await gantt.locator(`[data-piece="${hidden}"][aria-pressed="true"]`).waitFor({ timeout: 5_000 });
+    assert.equal(await openRows().count(), 1);
+    // With no piece picked, only the feature opens.
+    await gantt.locator(`[data-piece="${hidden}"]`).click();
+    await openAndReturn();
+    await gantt.locator('.fg-row[data-open="true"]', { hasText: "New look on every page" }).waitFor({ timeout: 5_000 });
+    await page.waitForTimeout(300);
+    assert.equal(await gantt.locator('.fg-piece[aria-pressed="true"]').count(), 0);
   });
 });
 
@@ -699,10 +775,10 @@ test("every word reads at 4.5 to 1 in dark and light, and every width and a shor
         assert.deepEqual(await faint(page), [], theme);
       }
       assert.equal(await page.locator(".fg-row").first().evaluate(el => getComputedStyle(el).transitionDuration), "0s", "no motion when less motion is asked for");
-      for (const [width, height] of [[1024, 768], [320, 700], [1440, 480]]) {
+      for (const [width, height] of [[1024, 768], [640, 700], [1440, 480]]) {
         await page.setViewportSize({ width, height });
         await page.waitForTimeout(300);
-        if (!await page.getByTestId("feature-gantt").isVisible()) continue; // Phone widths use the phone shell.
+        assert.equal(await page.getByTestId("feature-gantt").isVisible(), true, `${width}x${height}`);
         const at = await layout(page);
         assert.deepEqual(at.wide, [], `${width}x${height}`);
         assert.equal(at.pageWide, false, `${width}x${height}`);
@@ -711,6 +787,13 @@ test("every word reads at 4.5 to 1 in dark and light, and every width and a shor
         assert.equal(await page.getByTestId("fg-ideas").isVisible(), true);
         if (SHOTS && fixture.laneNext["vibesquad/ui"].length > 5) await page.screenshot({ path: path.join(SHOTS, `timeline-example-${width}x${height}.png`) });
       }
+      // Windows 600 wide and under get the phone shell, which has no Timeline page. A pane only 320 wide still has to hold it.
+      await page.setViewportSize({ width: 760, height: 1200 });
+      await page.addStyleTag({ content: ".fg-win { width: 320px !important; flex: none !important; }" });
+      await page.waitForTimeout(300);
+      assert.deepEqual((await layout(page)).wide, [], "320 wide pane");
+      assert.equal(await page.locator(".fg-scroll").evaluate(el => el.scrollWidth <= el.clientWidth), true, "320 wide pane does not scroll sideways");
+      if (SHOTS && fixture.laneNext["vibesquad/ui"].length > 5) await page.getByTestId("feature-gantt").screenshot({ path: path.join(SHOTS, "timeline-example-320-pane.png") });
     });
   }
 });

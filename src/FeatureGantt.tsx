@@ -1,7 +1,7 @@
 // Final Mock Skin: the Timeline page. One row per feature; its bar is progress (one segment per piece), never time.
 // Rendering only: rows come from featureTimelineTiming.ts, features and pieces from featureGroups.ts.
 // Never invents starts, estimates, providers, dependencies, gaps, or counts.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import {
   formatAgoShort,
   formatEtTime,
@@ -24,6 +24,7 @@ import { openAgent } from "./panes";
 import {
   barPieces, FINISHED_FOLD_KEY, foldedLabel, leadPiece, MORE_FOLD_KEY, pieceUnit, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold,
 } from "./featureGanttOrder";
+import { noteOpenedFrom } from "./featurePageBack.ts";
 import "./featureGantt.css";
 
 type RowCategory = "moving" | "frozen" | "waiting" | "planned" | "finished";
@@ -187,6 +188,9 @@ function ProgressBar({ pieces, rowOf }: { pieces: readonly FeaturePiece[]; rowOf
   );
 }
 
+/** The timeline rows behind these features, so coming back from a Feature page can find its place (featurePageBack.ts). */
+const rowKeys = (groups: readonly FeatureGroup[]) => JSON.stringify([...new Set(groups.flatMap(g => g.pieces.flatMap(p => p.rowKey ?? [])))]);
+
 type MissingItem = { key: string; title: string; description: string; actionLabel: string; ask: string };
 
 export type TimelineDecideTarget = {
@@ -284,10 +288,10 @@ export function FeatureGantt({
     if (!selectedKey) setOpenKey(groups.find(g => g.pieces.length > 1)?.key ?? null);
   }, [known, groups, projectId, selectedKey]);
 
-  // Only a press on the Live line is remembered. Picking a live feature opens it for now.
+  // Only the owner's own press on a fold is remembered. Picking a live feature, or coming back to one, opens it for now.
   useLayoutEffect(() => { if (selectedLive) setLiveOpen(true); }, [selected?.key, selectedLive]);
-  const toggleLive = () => { writeFold(storage, FINISHED_FOLD_KEY, !liveOpen); setLiveOpen(!liveOpen); };
-  const toggleMore = () => { writeFold(storage, MORE_FOLD_KEY, !moreOpen); setMoreOpen(!moreOpen); };
+  const toggleLive = (e: MouseEvent) => { if (e.isTrusted) writeFold(storage, FINISHED_FOLD_KEY, !liveOpen); setLiveOpen(!liveOpen); };
+  const toggleMore = (e: MouseEvent) => { if (e.isTrusted) writeFold(storage, MORE_FOLD_KEY, !moreOpen); setMoreOpen(!moreOpen); };
 
   const listed = filter ? groups.filter(g => groupCategory(g) === filter) : groups;
   const { shown, folded } = splitGroups(listed, fit, selected?.key ?? null);
@@ -306,7 +310,7 @@ export function FeatureGantt({
       const extraLines = (hasLiveLine ? 1 : 0) + (filter ? 1 : 0);
       setFit(rowsThatFit({
         total: listedCount,
-        room: scroll.clientHeight - bottom.offsetHeight - detail - extraLines * LINE_HEIGHT - list.offsetTop,
+        room: scroll.clientHeight - bottom.offsetHeight - detail - extraLines * LINE_HEIGHT - list.offsetTop - parseFloat(getComputedStyle(list).paddingTop),
         rowHeight: list.querySelector<HTMLElement>(".fg-row")?.offsetHeight || ROW_HEIGHT, lineHeight: LINE_HEIGHT, min: MIN_ROWS,
       }));
     };
@@ -551,6 +555,7 @@ export function FeatureGantt({
         className="fg-row"
         data-testid="fg-row"
         data-feature={group.key}
+        data-rows={rowKeys([group])}
         data-cat={group.live ? "live" : groupCategory(group)}
         data-open={isSelected || undefined}
         aria-pressed={several ? undefined : isSelected}
@@ -589,9 +594,12 @@ export function FeatureGantt({
   };
 
   // The Feature page shows one timeline row. When that is not the whole feature, the button names what it opens.
-  const featureKey = speaker?.rowKey ?? null;
-  const opensWhole = !!selected && !onlyPicked && (selected.pieces.every(p => p.rowKey === featureKey) || speakerRow?.name === selected.title);
-  const opensName = speakerRow?.name ?? speaker?.title ?? "";
+  // A piece known only from the plan has no row yet, so a feature opens on the first of its pieces that has one.
+  const opened = speaker?.rowKey || onlyPicked ? speaker : barPieces(selected?.pieces ?? []).find(p => p.rowKey) ?? null;
+  const featureKey = opened?.rowKey ?? null;
+  const openedRow = rowOf(featureKey);
+  const opensWhole = !!selected && !onlyPicked && (selected.pieces.every(p => p.rowKey === featureKey) || openedRow?.name === selected.title);
+  const opensName = openedRow?.name ?? opened?.title ?? "";
   return (
     <section className="fg-win mock-win" data-testid="feature-gantt" aria-label="Timeline">
       <header className="mock-ramp fg-ramp">
@@ -643,12 +651,12 @@ export function FeatureGantt({
           )}
           {visible.map(renderGroup)}
           {folded.length > 0 && (
-            <button type="button" className="fg-line" data-testid="fg-more-fold" aria-expanded={moreOpen} onClick={toggleMore}>
+            <button type="button" className="fg-line" data-testid="fg-more-fold" data-rows={rowKeys(folded)} aria-expanded={moreOpen} onClick={toggleMore}>
               <span aria-hidden="true">{moreOpen ? "▾" : "▸"}</span> {moreOpen ? "Show only the most urgent" : foldedLabel(folded)}
             </button>
           )}
           {liveGroups.length > 0 && (
-            <button type="button" className="fg-line" data-testid="fg-finished-fold" aria-expanded={liveOpen}
+            <button type="button" className="fg-line" data-testid="fg-finished-fold" data-rows={rowKeys(liveGroups)} aria-expanded={liveOpen}
               aria-controls={liveOpen ? "fg-finished-rows" : undefined} onClick={toggleLive}>
               <span aria-hidden="true">{liveOpen ? "▾" : "▸"}</span> Live {liveGroups.length}
             </button>
@@ -676,9 +684,13 @@ export function FeatureGantt({
                 <div className="fg-sel-actions">
                   {speaker && speakerRow && renderPrimaryAction(speaker, speakerRow)}
                   <button type="button" className="mock-t" data-testid="fg-open-feature" disabled={!featureKey || !onOpenFeature}
-                    title={opensWhole ? undefined : `Opens ${opensName}`}
-                    onClick={() => featureKey && onOpenFeature?.(featureKey)}>
-                    {featureKey && onOpenFeature ? (opensWhole ? "Open feature" : `Open “${opensName}”`) : "Open feature (Coming soon)"}
+                    title={!featureKey ? "Its work has only been planned so far" : opensWhole ? undefined : `Opens ${opensName}`}
+                    onClick={() => {
+                      if (!featureKey || !selected) return;
+                      noteOpenedFrom(featureKey, selected.key, pickedPiece?.key ?? null);
+                      onOpenFeature?.(featureKey);
+                    }}>
+                    {!onOpenFeature ? "Open feature (Coming soon)" : !featureKey ? "Nothing to open yet" : opensWhole ? "Open feature" : `Open “${opensName}”`}
                   </button>
                 </div>
               </>
