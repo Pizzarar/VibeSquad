@@ -1741,6 +1741,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       {shellV2 && <BoringShellV2 openAttention={openNeedsYou} onStartOverlord={ownerCanEdit ? onSpinUpOverlord : undefined} overlordBusy={overlordBusy} overlordError={overlordError} onDecide={() => openOneDecide()} project={shellProject} projectViews={allViews} projectFolders={folders} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
         onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings} onSuccessor={onSuccessor}
         onHome={owner ? () => setMode("home") : undefined}
+        onNeedsProject={mockSingleBar && mode === "home" && view ? () => openProjectOverview(view.team.id) : undefined}
         onSearch={() => openOverlay("palette")}
         onSearchChats={() => openOverlay("search")}
         onShortcuts={() => openOverlay("shortcuts")}

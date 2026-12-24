@@ -2,12 +2,12 @@
 // Old links (?team=x&tab=standup) are rewritten before anything reads them, so reload and Back/Forward see one address.
 import { readSkin } from "./skin.ts";
 
-const STATION: Record<string, string> = { standup: "station:timeline", inbox: "station:inbox" };
+const STATION = new Map([["standup", "station:timeline"], ["inbox", "station:inbox"]]);
 
 /** The same address with the tab's new page in it, or null when there is nothing to rewrite. */
 export function newLookTabSearch(search: string): string | null {
   const params = new URLSearchParams(search);
-  const station = STATION[params.get("tab") ?? ""];
+  const station = STATION.get(params.get("tab") ?? "");
   if (!station || !params.get("team") || ["agent", "slot", "lane", "view"].some(key => params.get(key))) return null;
   params.delete("tab");
   params.set("agent", station);

@@ -61,6 +61,8 @@ const subscribeCompact = (onChange: () => void) => {
 };
 const readCompactOnServer = () => false;
 const catalogOrder = stationTabs.map(item => item.id);
+/** Stations that show something without a project (ShellV2StationFrame). */
+const NO_PROJECT_STATIONS = new Set(["usage", "gallery"]);
 const MOCK_MORE_ORDER = ["release", "inbox", "squad", "playtest", "phone", "dials", "sound"] as const;
 const stationIconKeys = new Set(["home", "decide", "try", "conference", "search", "projects", "timeline"]);
 const stationIconAliases: Record<string, string> = { direction: "decide" };
@@ -101,7 +103,7 @@ function stationAccent(id: string): CSSProperties {
   return { "--station-accent": `hsl(${Math.abs(hash) % 360} 82% 58%)` } as CSSProperties;
 }
 
-export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, mockBar }: {
+export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, mockBar, onNeedsProject }: {
   project: { id: string; name: string } | null;
   owner: boolean;
   direction: ReturnType<typeof useDirectionQueue>;
@@ -113,6 +115,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   hiddenByDecideState?: [boolean | undefined, (next: boolean) => void];
   /** Navigate → Project overview is on screen: the station panel stays mounted but hidden until a station button is pressed. */
   overview?: boolean;
+  /** No project is chosen (Home): opens the last used one, for a station that works on a project. */
+  onNeedsProject?: () => void;
   /** Final mock skin: renders a single 50px top bar spanning left chrome, station tabs + More, and right cluster. */
   mockBar?: MockBarChrome;
 }) {
@@ -198,7 +202,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   // The Timeline leads to Feature pages, so in the new look's cockpit it goes in the URL: Back from a feature then lands on it.
   const timelineInUrl = isMock && cockpit;
   const showStation = useCallback((stationId: string) => {
-    if (timelineInUrl && stationId === "timeline") {
+    const openProject = !project && !NO_PROJECT_STATIONS.has(stationId) ? onNeedsProject : undefined;
+    openProject?.();
+    if ((timelineInUrl || openProject) && stationId === "timeline") {
       setSelection(undefined);
       openAgent("station:timeline");
     } else {
@@ -206,7 +212,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     }
     setHiddenByDecide(false);
     setOverviewStation(true);
-  }, [timelineInUrl, routeId, setSelection, setHiddenByDecide]);
+  }, [timelineInUrl, project, onNeedsProject, routeId, setSelection, setHiddenByDecide]);
   useEffect(() => {
     const onOpenStation = (event: Event) => {
       const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
