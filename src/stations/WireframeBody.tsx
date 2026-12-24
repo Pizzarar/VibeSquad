@@ -7,6 +7,9 @@ import { listUiPackScreens } from "../mockApi";
 import type { UiPackScreen } from "../mockArtifactView";
 import {
   linkScreenMock,
+  loadLastOpen,
+  loadLiveCaptures,
+  saveLastOpen,
   linkedArtifactForScreen,
   linkedScreenForArtifact,
   loadScreenMockHistory,
@@ -54,6 +57,7 @@ type RemountState = {
   view: WireframeView;
   visitedSlots: Slot[];
   steps: Record<string, LoopStep>;
+  at: number;
 };
 
 // Preserve the active screen and view across shell remounts (e.g. BoringShellV2 switching between cockpit and portal on Project overview).
@@ -61,6 +65,7 @@ const remountCache = new Map<string, RemountState>();
 const routeKeyOf = (project: string, screenId?: string, artifactId?: string) => `${project}\0${screenId ?? ""}\0${artifactId ?? ""}`;
 
 export default function WireframeBody(props: { project: string; screenId?: string; artifactId?: string }) {
+  const inMockFrame = useStationMockFrame();
   const computeRoute = () =>
     resolveWireframeRoute({
       screenId: props.screenId,
@@ -70,7 +75,16 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     });
 
   const routeKey = routeKeyOf(props.project, props.screenId, props.artifactId);
-  const restored = useRef(remountCache.get(routeKey));
+  // Opened without a screen: go back to where the owner left off, also after a reload or a trip to take a picture.
+  const fromLast = (): RemountState | undefined => {
+    const cached = remountCache.get(routeKey);
+    const last = inMockFrame && !props.screenId && !props.artifactId ? loadLastOpen(props.project) : null;
+    if (!last || (cached && cached.at >= last.at)) return cached;
+    const slot = initialSlot(last);
+    return { activeScreenId: last.screenId, unlinkedArtifactId: last.artifactId, view: last.view, visitedSlots: [slot], steps: { ...cached?.steps, [`${props.project}\0${slot.key}`]: last.step }, at: last.at };
+  };
+  const restored = useRef<RemountState | undefined>(undefined);
+  if (restored.current === undefined) restored.current = fromLast();
   const initial = useRef(computeRoute());
   const [activeScreenId, setActiveScreenId] = useState<string | undefined>(
     restored.current ? restored.current.activeScreenId : initial.current.screenId,
@@ -94,7 +108,6 @@ export default function WireframeBody(props: { project: string; screenId?: strin
   const [uiPackError, setUiPackError] = useState<string | null>(null);
   const [pendingCaptures, setPendingCaptures] = useState<Record<string, PendingCapture | null>>({});
   const [snapshotScreens, setSnapshotScreens] = useState<Record<string, boolean>>({});
-  const inMockFrame = useStationMockFrame();
   // Final-mock loop, per project and slot: the step the owner is on, and whether that slot really has a mock on screen (a linked one can be missing).
   const [steps, setSteps] = useState<Record<string, LoopStep>>(() => restored.current?.steps ?? {});
   const [loadedSlots, setLoadedSlots] = useState<Record<string, boolean>>({});
@@ -126,7 +139,8 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     prevProps.current.artifactId === props.artifactId;
   useEffect(() => {
     if (!isRouteSynced) return;
-    remountCache.set(routeKey, { activeScreenId, unlinkedArtifactId, view, visitedSlots, steps });
+    if (inMockFrame && (activeScreenId || unlinkedArtifactId)) saveLastOpen(props.project, { screenId: activeScreenId, artifactId: unlinkedArtifactId, view, step: steps[loopKey(activeSlotKey)] ?? "riff" });
+    remountCache.set(routeKey, { activeScreenId, unlinkedArtifactId, view, visitedSlots, steps, at: Date.now() });
   }, [isRouteSynced, routeKey, activeScreenId, unlinkedArtifactId, view, visitedSlots, steps]);
 
   useEffect(() => {
@@ -149,6 +163,40 @@ export default function WireframeBody(props: { project: string; screenId?: strin
       setVisitedSlots((list) => (list.some((s) => s.key === slot.key) ? list : [...list, slot]));
     }
   }, [props.project, props.screenId, props.artifactId]);
+
+  // A picture of the running app was taken. If this page stayed mounted meanwhile, pick the result up here.
+  const [captureVersion, setCaptureVersion] = useState(0);
+  useEffect(() => {
+    const h = (e: Event) => {
+      if ((e as CustomEvent<{ project?: string }>).detail?.project !== props.project) return;
+      setCaptureVersion((n) => n + 1);
+      const last = loadLastOpen(props.project);
+      const artifact = last?.screenId ? linkedArtifactForScreen(props.project, last.screenId) : undefined;
+      if (!last?.screenId || !artifact || (last.screenId === activeScreenId && artifact === activeArtifactId)) return;
+      setLinkedOverrides((prev) => ({ ...prev, [last.screenId!]: artifact }));
+      setPendingCaptures((prev) => ({ ...prev, [last.screenId!]: null }));
+      setUnlinkedArtifactId(undefined);
+      setActiveScreenId(last.screenId);
+      ensureSlot(screenSlot(last.screenId));
+      setStep(`screen:${last.screenId}`, last.step);
+      setView(last.view);
+      setHistoryVersion((v) => v + 1);
+    };
+    window.addEventListener("vs:wireframe-open", h);
+    return () => window.removeEventListener("vs:wireframe-open", h);
+  });
+  const captures = useMemo(() => (inMockFrame ? loadLiveCaptures(props.project) : {}), [inMockFrame, props.project, captureVersion]);
+
+  // Boxes -> Mock: the drawing goes to the mock of the same screen (or the open unlinked one).
+  const [request, setRequest] = useState<{ slot: string; n: number; text: string } | null>(null);
+  const requestN = useRef(0);
+  const handleUseBoxes = (screenId: string, text: string) => {
+    const slot = unlinkedArtifactId ? unlinkedSlot(unlinkedArtifactId) : screenSlot(screenId);
+    if (!unlinkedArtifactId) setActiveScreenId(screenId);
+    ensureSlot(slot);
+    setRequest({ slot: slot.key, n: ++requestN.current, text });
+    setView("mock");
+  };
 
   const ensureSlot = (slot: Slot) => {
     setVisitedSlots((list) => (list.some((s) => s.key === slot.key) ? list : [...list, slot]));
@@ -461,6 +509,10 @@ export default function WireframeBody(props: { project: string; screenId?: strin
                   onLoaded: (on) => setSlotLoaded(slot.key, on),
                   onOpenBoxes: () => setView("boxes"),
                   onCompare: () => setView("diff"),
+                  request: request?.slot === slot.key ? request : null,
+                  onRequestTaken: () => { setRequest(null); if (loadedSlots[loopKey(slot.key)]) setStep(slot.key, "riff"); },
+                  onContinue: (sid) => { handleScreenChange(sid); setStep(`screen:${sid}`, "riff"); },
+                  captureVersion,
                 } : undefined}
               />
             </div>
@@ -482,7 +534,8 @@ export default function WireframeBody(props: { project: string; screenId?: strin
           const isCurrent = sid === activeGridScreenId;
           const isGridActive = view !== "mock" && isCurrent;
           const matchedCapture = uiPackScreens.find((s) => s.screenId === sid && s.theme === "dark") ?? uiPackScreens.find((s) => s.screenId === sid);
-          const hasCaptureMock = Boolean(snapshotScreens[sid] && matchedCapture);
+          const live = captures[sid];
+          const hasCaptureMock = Boolean(live?.regions.length || (snapshotScreens[sid] && matchedCapture));
           return (
             <div
               key={`${props.project}\u0000grid\u0000${sid}`}
@@ -500,13 +553,15 @@ export default function WireframeBody(props: { project: string; screenId?: strin
                 diffMode={view === "diff"}
                 hideScreenPicker
                 hideDiffToggle
-                captureBgUrl={matchedCapture?.pngUrl}
-                captureRegions={matchedCapture?.regions}
-                captureViewport={matchedCapture?.viewport}
+                captureBgUrl={live ? undefined : matchedCapture?.pngUrl}
+                captureRegions={live?.regions.length ? live.regions : matchedCapture?.regions}
+                captureViewport={live?.regions.length ? live.viewport : matchedCapture?.viewport}
                 hasCaptureMock={hasCaptureMock}
                 onDiffModeChange={(on) => setView(on ? "diff" : "boxes")}
                 onScreenChange={handleScreenChange}
                 onPin={handlePin}
+                onUseBoxes={inMockFrame ? (text) => handleUseBoxes(sid, text) : undefined}
+                hasMock={Boolean(unlinkedArtifactId || (artifactForScreen(sid) && loadedSlots[loopKey(`screen:${sid}`)]))}
               />
             </div>
           );
