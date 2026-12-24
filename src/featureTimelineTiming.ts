@@ -107,6 +107,10 @@ export type TimelineHistoryUnit = {
   lastEventAt: number | null;
   landedAt: number | null;
   landedSha: string | null;
+  /** Newest commit of the unit that master lacks. Absent when there is none. */
+  builtAt?: number | null;
+  /** A review or check copy: no builder ran in it and it has no commits of its own. */
+  nothingToLand?: boolean;
   /** Optional recorded attempt/revision links when emitted by a history producer. */
   workId?: string | null;
   runId?: string | null;
@@ -976,6 +980,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     reasonCode?: string | null;
     askOpen?: boolean;
     neverStarted?: boolean;
+    built?: boolean;
     workLastSignAt?: number | null;
     toolSince?: number | null;
     promiseRevs?: Map<string, Set<number | null>>;
@@ -1092,7 +1097,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       state: row.state,
       stopped: row.stopped,
       kind,
-      startedAt,
+      startedAt: startedAt ?? row.built?.startedAt ?? null,
       endedAt,
       lastSignAt,
       allCurrentWorkersStalled,
@@ -1106,8 +1111,9 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       reasonCode: row.reasonCode,
       askOpen,
       neverStarted,
-      workLastSignAt: workLastSign,
+      workLastSignAt: row.built ? Math.max(workLastSign ?? 0, row.built.lastAt) : workLastSign,
       toolSince,
+      built: !!row.built,
     });
   }
 
@@ -1630,7 +1636,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       return res;
     }
 
-    if (medianMs === null || inCycle.has(key)) {
+    if (medianMs === null || inCycle.has(key) || r.built) {
       const res: FeatureEstimate = { bucket: null, samples, medianMs, projectedEndMs: null, placedAfterMs: null, label: NO_GUESS_LABEL };
       estimateMemo.set(key, res);
       return res;

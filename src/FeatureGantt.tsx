@@ -21,7 +21,7 @@ import {
   type FeatureTimelineTiming,
   type TimelineGap,
 } from "./featureTimelineTiming";
-import { finishedSubLabel, type ActionableItem, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
+import { BUILT_REASON, finishedSubLabel, type ActionableItem, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
 // @ts-expect-error The shared JS module has no declarations.
 import { PROVIDERS, familyLabel } from "../server/provider-registry.mjs";
 import { isInboxLoadedOnce, refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
@@ -149,6 +149,7 @@ function subLabelFor(cat: GanttCategory, opts: {
   awaitingOwnerOk?: boolean;
   isReadyToTry?: boolean;
   isIdle?: boolean;
+  isBuilt?: boolean;
   neverStarted?: boolean;
   frozenMs: number | null;
 }): string {
@@ -171,6 +172,7 @@ function subLabelFor(cat: GanttCategory, opts: {
   }
   if (cat === "waiting") {
     if (opts.isIdle) {
+      if (opts.isBuilt) return BUILT_REASON;
       if (opts.lastSignAt !== null && opts.lastSignAt < windowStartMs) {
         return `Idle, last active ${formatEtDateTimeShort(opts.lastSignAt, opts.todayStartEtMs)} ET`;
       }
@@ -223,6 +225,7 @@ function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
         awaitingOwnerOk: false,
         isReadyToTry,
         isIdle,
+        isBuilt: !!row.built,
         neverStarted,
         frozenMs: t?.frozenMs ?? null,
       }),

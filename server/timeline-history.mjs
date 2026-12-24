@@ -340,32 +340,41 @@ export function parseArrivals(stdout) {
   return arrivals;
 }
 
-/** Commits made on each branch itself, from its reflog. Where a branch was cut or fast-forwarded to is not its own work. */
+/** Commits made on each branch itself, from its reflog (null without one); `merge` marks the ones that only joined other work in.
+ *  Where a branch was cut or fast-forwarded to is not its own work. */
 async function readOwnCommits(git, repoDir, units) {
-  const own = new Map(units.map(u => [u, []]));
+  const own = new Map(units.map(u => [u, null]));
   const stdout = await git(repoDir, ["log", "-g", "--ignore-missing", "--format=%gD%x00%H%x00%ct%x00%gs", ...units.map(u => `refs/heads/${u}`), "--"]);
   for (const line of stdout.split("\n")) {
     const [selector, sha, ct, ...rest] = line.split("\0");
-    const list = own.get(selector.replace(/^refs\/heads\//, "").replace(/@\{[^}]*\}$/, ""));
-    if (!list || !SHA_RE.test(sha ?? "")) continue;
+    const unit = selector.replace(/^refs\/heads\//, "").replace(/@\{[^}]*\}$/, "");
+    if (!own.has(unit) || !SHA_RE.test(sha ?? "")) continue;
+    const list = own.get(unit) ?? [];
+    own.set(unit, list);
     const msg = rest.join("\0");
     const onto = /^rebase.*\(finish\): .* onto ([0-9a-f]+)$/.exec(msg);
-    if (onto ? !sha.startsWith(onto[1]) : reflogHasOwnCommit(`\t${msg}`)) list.push({ sha, ts: Number(ct) * 1000 });
+    if (onto ? !sha.startsWith(onto[1]) : reflogHasOwnCommit(`\t${msg}`)) {
+      list.push({ sha, ts: Number(ct) * 1000, merge: /^(?:merge|pull)\b/.test(msg) });
+    }
   }
   return own;
 }
 
 /**
- * Units whose branch is wholly in master, with the time master received their own commits. This finds work merged through a join
+ * What each unit's branch says about master.
+ * landed: units whose branch is wholly in master, with the time master received their own commits. This finds work merged through a join
  * branch, which leaves no "Merge <unit>" of its own on master. A branch without commits of its own, or with one master lacks, has no
- * landing here. Quiet scans cost one ref listing: the walk of master reruns when master moves, a reflog read when a branch moves.
+ * landing here.
+ * built: units with commits master lacks, and the time of the newest one.
+ * empty: units with no branch, or no commits on it but merges, so they have nothing to land.
+ * Quiet scans cost one ref listing: the walk of master reruns when master moves, a reflog read when a branch moves.
  */
-async function loadBranchLandings({ repoDir, projectKey }, ref, units, sinceMs, windowMs, cache, git = defaultGit) {
+async function loadBranchStates({ repoDir, projectKey }, ref, units, sinceMs, windowMs, cache, git = defaultGit) {
   cache.landings ??= new Map();
   const key = `${projectKey}\0${repoDir}`;
   let entry = cache.landings.get(key);
   if (!entry) {
-    entry = { masterSha: null, arrivals: new Map(), own: new Map(), landed: new Map() };
+    entry = { masterSha: null, arrivals: new Map(), own: new Map(), read: { landed: new Map(), built: new Map(), empty: new Set() } };
     cache.landings.set(key, entry);
   }
   try {
@@ -373,35 +382,46 @@ async function loadBranchLandings({ repoDir, projectKey }, ref, units, sinceMs, 
     const refs = new Map((await git(repoDir, ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads", masterRef]))
       .split("\n").filter(Boolean).map(l => l.split("\0")));
     const masterSha = refs.get(masterRef);
-    if (!masterSha) return new Map();
+    if (!masterSha) return entry.read;
     if (entry.masterSha !== masterSha) {
       // Twice the window: a unit that landed inside it may have older commits.
       entry.arrivals = parseArrivals(await git(repoDir, ["log", "--topo-order", `--since=@${Math.floor((sinceMs - windowMs) / 1000)}`, "--format=%H%x00%ct%x00%P", masterSha]));
       entry.masterSha = masterSha;
     }
     const tipOf = u => refs.get(`refs/heads/${u}`);
-    const inMaster = units.filter(u => u !== "master" && entry.arrivals.has(tipOf(u)));
-    const unread = inMaster.filter(u => entry.own.get(u)?.tip !== tipOf(u));
+    const branches = units.filter(u => u !== "master" && tipOf(u));
+    const unread = branches.filter(u => entry.own.get(u)?.tip !== tipOf(u));
     if (unread.length) {
       for (const [u, commits] of await readOwnCommits(git, repoDir, unread)) entry.own.set(u, { tip: tipOf(u), commits });
     }
     const landed = new Map();
-    for (const u of inMaster) {
+    const built = new Map();
+    const empty = new Set(units.filter(u => !tipOf(u)));
+    for (const u of branches) {
+      const commits = entry.own.get(u).commits;
+      if (!commits) continue;
+      if (commits.every(c => c.merge)) empty.add(u);
+      if (!entry.arrivals.has(tipOf(u))) {
+        // The walk says nothing about commits older than it reaches.
+        const missing = commits.filter(c => !c.merge && c.ts >= sinceMs - windowMs && !entry.arrivals.has(c.sha)).map(c => c.ts);
+        if (missing.length) built.set(u, Math.max(...missing));
+        continue;
+      }
       const byArrival = new Map();
-      for (const c of entry.own.get(u).commits) {
+      for (const c of commits) {
         const by = entry.arrivals.get(c.sha);
         if (by) byArrival.set(by.sha, { ...by, workedAt: Math.max(c.ts, byArrival.get(by.sha)?.workedAt ?? 0) });
       }
       if (byArrival.size) landed.set(u, [...byArrival.values()]);
     }
     // A branch deleted after we saw it landed is still landed.
-    for (const u of units) if (!tipOf(u) && entry.landed.has(u)) landed.set(u, entry.landed.get(u));
+    for (const u of units) if (!tipOf(u) && entry.read.landed.has(u)) landed.set(u, entry.read.landed.get(u));
     for (const u of entry.own.keys()) if (!tipOf(u)) entry.own.delete(u);
-    entry.landed = landed;
+    entry.read = { landed, built, empty };
   } catch {
     // Keep what the last good read found.
   }
-  return entry.landed;
+  return entry.read;
 }
 
 /** Adds the branch landings to the recorded merges. The sha is the unit's own merge when that covers the work, else null: the merge
@@ -590,7 +610,7 @@ function labelOnlyAgents(records, scope, mergesByUnit) {
     .sort((a, b) => a.agentId.localeCompare(b.agentId));
 }
 
-function aggregateUnits(records, scope, mergesByUnit) {
+function aggregateUnits(records, scope, mergesByUnit, branches = null) {
   const byUnit = new Map();
   for (const r of records) {
     if (!inScope(r, scope)) continue;
@@ -672,6 +692,11 @@ function aggregateUnits(records, scope, mergesByUnit) {
       }
     }
 
+    // Commits master lacks belong to the latest writer run that started before the newest of them.
+    const builtAt = writers.length ? branches?.built.get(unit) ?? null : null;
+    const builder = builtAt === null ? null : startedGroups.filter(g => g.writerStartAt <= builtAt).at(-1) ?? groups[0];
+    const nothingToLand = !writers.length && branches?.empty.has(unit) === true;
+
     for (const agg of groups) {
       const workId = singleValue(agg.writerWorkIds);
       const runId = singleValue(agg.writerRunIds);
@@ -698,6 +723,8 @@ function aggregateUnits(records, scope, mergesByUnit) {
         lastEventAt: agg.lastEventAt,
         landedAt: agg.landedAt,
         landedSha: agg.landedSha,
+        ...(agg === builder ? { builtAt } : {}),
+        ...(nothingToLand ? { nothingToLand } : {}),
       });
     }
   }
@@ -814,12 +841,13 @@ async function scanTimelineHistoryInternal(opts = {}) {
   const records = await getDirRecords(scope.agentsDir, cache, now, maxAgeMs, opts);
   const mergesResult = await mergesPromise;
   if (mergesResult === null) return null;
+  let branches = null;
   if (mergesResult.ref) {
     const wanted = [...new Set(records.filter(r => inScope(r, scope)).map(r => r.unit))];
-    const branchLandings = await loadBranchLandings(scope, mergesResult.ref, wanted, now - maxAgeMs, maxAgeMs, cache, opts.gitFn);
-    addBranchLandings(mergesResult.byUnit, branchLandings, now - maxAgeMs);
+    branches = await loadBranchStates(scope, mergesResult.ref, wanted, now - maxAgeMs, maxAgeMs, cache, opts.gitFn);
+    addBranchLandings(mergesResult.byUnit, branches.landed, now - maxAgeMs);
   }
-  const units = aggregateUnits(records, scope, mergesResult.byUnit);
+  const units = aggregateUnits(records, scope, mergesResult.byUnit, branches);
   const labelOnly = labelOnlyAgents(records, scope, mergesResult.byUnit);
   const generatedAt = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
   return { snapshot: { generatedAt, units, ...(labelOnly.length ? { labelOnly } : {}) }, mergesLoaded: mergesResult.mergesLoaded };

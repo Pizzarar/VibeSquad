@@ -1,8 +1,9 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildFeatureTimeline } from "../src/featureTimelineLogic.ts";
+import { buildFeatureTimeline, OPEN_ROW_MS } from "../src/featureTimelineLogic.ts";
 import { buildFeatureTimelineTiming, HOUR_MS } from "../src/featureTimelineTiming.ts";
+import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
 
 // Dec 23: "Onechat pilot dryrun" showed "Frozen 122h" though its branch had merged. One crashed reviewer (server status "error") was
 // never archived, and the page ignored the recorded landing of any row that was not already done.
@@ -186,4 +187,64 @@ test("a feature whose units landed through a join is finished once, and a narrow
   assert.deepEqual(doneOf(build(agents, units)), ["feat:pilot"]);
   assert.deepEqual(doneOf(build(agents, units, { promises: [promise()] })), ["feat:pilot"], "the promise covers one unit of two");
   assert.deepEqual(doneOf(build(agents, [units[0], unit({ unit: "pilot-b", feature: "Pilot", landedAt: null, landedSha: null })])), []);
+});
+
+// Dec 23, 10:23 PM ET: nine page workers had just finished and were archived, and their features vanished from the page.
+const BUILT = NOW - 2 * HOUR_MS;
+const waiting = (over = {}) => unit({ unit: "page-a", feature: "Page A", writerStartAt: BUILT - HOUR_MS, lastEventAt: BUILT + 60_000, landedAt: null, landedSha: null, builtAt: BUILT, ...over });
+const quietOf = r => r.t.timeline.quiet.map(x => [x.key, x.state, x.reason]);
+const BUILT_ROW = [["feat:page a", "idle", "Built, not live yet"]];
+test("built work that is not live keeps its row after its agents are archived, with its real worked time", () => {
+  const r = build([], [waiting()]);
+  assert.deepEqual([quietOf(r), doneOf(r), r.t.timeline.shown], [BUILT_ROW, [], []]);
+  const row = r.t.rows["feat:page a"];
+  assert.deepEqual([row.startedAt, row.lastSignAt, row.endedAt, row.frozenMs], [BUILT - HOUR_MS, BUILT + 60_000, null, null]);
+  assert.equal(r.t.finishedToday, 0);
+  assert.deepEqual(r.t.gaps, []);
+  assert.deepEqual(quietOf(build([], [waiting({ builtAt: null })])), [], "nothing committed: nothing to show");
+  assert.deepEqual(quietOf(build([], [waiting({ feature: null })])), [], "no recorded feature name");
+  const live = build([], [waiting({ builtAt: undefined, landedAt: NOW - HOUR_MS })]);
+  assert.deepEqual([quietOf(live), doneOf(live)], [[], ["unit:page-a"]], "live: it moves to the finished rows");
+});
+
+test("built work stays past midnight and leaves three days after its last activity", () => {
+  const old = ms => waiting({ writerStartAt: NOW - ms - HOUR_MS, lastEventAt: NOW - ms, builtAt: NOW - ms });
+  assert.deepEqual(quietOf(build([], [old(OPEN_ROW_MS)])), BUILT_ROW);
+  assert.deepEqual(quietOf(build([], [old(OPEN_ROW_MS + 1)])), []);
+  const landedToo = build([], [unit({ unit: "page-b", feature: "Page A", landedAt: NOW - 30 * HOUR_MS, lastEventAt: NOW - 31 * HOUR_MS }), old(OPEN_ROW_MS + 1)]);
+  assert.deepEqual([quietOf(landedToo), doneOf(landedToo)], [BUILT_ROW, []], "the feature's last activity counts, not only the open unit's");
+});
+
+test("work committed after a landing opens the feature again, with only the new work as its bar", () => {
+  const before = unit({ unit: "page-a", feature: "Page A", writerStartAt: NOW - 20 * HOUR_MS, lastEventAt: NOW - 11 * HOUR_MS, landedAt: NOW - 10 * HOUR_MS });
+  const r = build([], [before, waiting()]);
+  assert.deepEqual([quietOf(r), doneOf(r), r.t.rows["feat:page a"].startedAt], [BUILT_ROW, [], BUILT - HOUR_MS]);
+  const lead = build([], [{ ...before, builtAt: BUILT }]);
+  assert.deepEqual([quietOf(lead), doneOf(lead)], [BUILT_ROW, []], "a commit no agent event covers");
+});
+
+test("built work that is still being worked on, or stopped, shows once as that", () => {
+  const labels = { role: "worker", profile: "Implement", feature: "Page A" };
+  const at = (status, updatedAt) => crashed({ status, labels, cwd: wt("page-a"), createdAt: iso(BUILT - HOUR_MS), updatedAt: iso(updatedAt) });
+  assert.deepEqual(rowsOf(build([at("running", NOW)], [waiting()])), ["feat:page a running"]);
+  assert.deepEqual(rowsOf(build([at("error", BUILT)], [waiting()])), ["feat:page a errored"]);
+  assert.deepEqual(quietOf(build([at("idle", BUILT)], [waiting()])), BUILT_ROW);
+});
+
+test("a stopped review copy with nothing to land does not hold its feature open", () => {
+  const landed = unit({ feature: "Pilot", landedAt: NOW - HOUR_MS, lastEventAt: NOW - 2 * HOUR_MS });
+  const copy = over => unit({ unit: "copy", feature: "Pilot", writerStartAt: null, landedAt: null, landedSha: null, nothingToLand: true, ...over });
+  const reviewer = status => crashed({ status, labels: FEAT, cwd: wt("copy") });
+  assert.deepEqual(doneOf(build([], [landed, copy()])), ["unit:pilot-dryrun"]);
+  assert.deepEqual(doneOf(build([reviewer("error")], [landed, copy()])), ["feat:pilot"]);
+  assert.deepEqual(doneOf(build([reviewer("running")], [landed, copy()])), []);
+  assert.deepEqual(doneOf(build([], [landed, copy({ nothingToLand: undefined })])), [], "a copy we know nothing about still holds it");
+  assert.deepEqual(rowsOf(build([reviewer("error")], [copy()])), ["feat:pilot errored"], "nothing landed: nothing is finished");
+});
+
+test("the status reader passes on what is built and what has nothing to land", () => {
+  const units = [waiting(), unit({ nothingToLand: true })];
+  const parse = u => parseSchedulerStatus({ projects: {}, work: [], history: { generatedAt: NOW, units: u } }).history.units;
+  assert.deepEqual(parse(units).map(u => [u.builtAt, u.nothingToLand]), [[BUILT, undefined], [undefined, true]]);
+  assert.deepEqual(parse([{ ...units[0], builtAt: "soon", nothingToLand: "yes" }]).map(u => ["builtAt" in u, "nothingToLand" in u]), [[false, false]]);
 });

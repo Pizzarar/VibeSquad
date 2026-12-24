@@ -11,7 +11,7 @@
 // Name order: work title (only when short), promise, proposal, unit goal / unit id, labels.feature, worktree name (lane prefix and -rN dropped), writer's job, short head of a long work title, helper's job, lane.
 // A lead or Buddy never makes a row when its lane already has one.
 // done window: counts.done = work rows the scheduler still lists as landed for this project (doneWindow says so); it is not "today".
-import { startOfTodayEtMs, type TimelineHistory } from "./featureTimelineTiming.ts";
+import type { TimelineHistory } from "./featureTimelineTiming.ts";
 import { openToolOf, kindOfAttention, errorRoutedToLead } from "./attentionItems.ts";
 import type { PaseoAgent } from "./agentTypes";
 import { foldQuiet, routesToOwner, type WorkState } from "./quietFold.ts";
@@ -56,6 +56,8 @@ export type FeatureRow = {
   actionableItems?: ActionableItem[];
   /** Exact held work id to target when unambiguous (sole actionable item is held-work); null when multiple or non-work (additive). */
   actionableWorkId?: string | null;
+  /** Set on an idle row whose feature has commits that are not live yet: when that work ran, from history. */
+  built?: { startedAt: number | null; lastAt: number };
 };
 export type AgentError = { id: string; reason: string; name: string };
 export type ComingRow = { key: string; name: string; source: "promise" | "work" | "proposal" | "laneNext"; state: string; awaitingOwnerOk: boolean; laneId: string };
@@ -78,7 +80,7 @@ export type FeatureTimeline = {
   doneWindow: string;
   /** Rows left out of shown/quiet because everything they name has a recorded landing later than its last activity. */
   landed?: LandedRow[];
-  /** titleKey names of features that landed a part today but are not finished: another of their units has not landed. Never a finished row. */
+  /** titleKey names of features with work that has not landed, whether or not a part of them has. Never a finished row. */
   partlyLanded?: string[];
 };
 export type LandedRow = { row: FeatureRow; landedAt: number; shas: string[]; units: string[]; /** A unit landed through a join branch and has no SHA of its own, so `shas` is not the whole row. */ shasPartial?: boolean };
@@ -92,6 +94,9 @@ export type FeatureTimelineInput = {
   history?: TimelineHistory | null;
 };
 
+/** Unfinished work with no agents left stays on the page this long after its last activity. */
+export const OPEN_ROW_MS = 3 * 24 * 60 * 60 * 1000;
+export const BUILT_REASON = "Built, not live yet";
 export const DONE_WINDOW = "every landed work row the scheduler still lists for this project";
 const NAME_MAX = 80;
 export const NO_REASON = "No reason recorded";
@@ -1004,12 +1009,18 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     const mine = (id: unknown) => { const k = low(clean(id)); return !workIds?.size || !k || workIds.has(k); };
     const recs = historyUnits.filter(u => unitOf(u) === unit && mine(u.workId));
     const hit = recs.filter(u => Number.isFinite(u.landedAt) && u.landedAt! <= now).sort((a, b) => b.landedAt! - a.landedAt!)[0];
-    if (!hit) return null;
+    if (!hit || recs.some(u => typeof u.builtAt === "number" && u.builtAt > hit.landedAt!)) return null;
     const last = [
       ...recs.flatMap(u => [u.writerStartAt, u.lastEventAt]).filter((t): t is number => typeof t === "number"),
       ...everyone.filter(m => wtOf(m)?.unit === unit && mine(labelsOf(m.agent)["vs.work-id"])).flatMap(signsOf),
     ];
     return last.every(t => t < hit.landedAt! || (sameInstantOk && t === hit.landedAt)) ? { at: hit.landedAt!, sha: low(clean(hit.landedSha)) } : null;
+  };
+  /** A review or check copy with nothing to land, whose agent has stopped: it holds no feature open. */
+  const holdsNothing = (unit: string): boolean => {
+    const recs = historyUnits.filter(u => unitOf(u) === unit);
+    return !units.has(unit) && recs.length > 0 && recs.every(u => u.nothingToLand === true)
+      && !everyone.some(m => wtOf(m)?.unit === unit && m.kind === "worker" && (m.agent.status === "running" || m.agent.status === "initializing"));
   };
   /** One landing per unit of the work item (named by work id, or by the attempt that ran it), or null when any is missing. */
   const landingsOfWork = (w: SchedulerWork): Landing[] | null => {
@@ -1021,7 +1032,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     const names = new Set(historyUnits.filter(u => {
       const uw = low(clean(u.workId));
       return uw ? uw === id : unitOf(u) === id || [u.agentId, u.runId, u.attemptId].some(v => runs.has(low(clean(v))));
-    }).map(unitOf));
+    }).map(unitOf).filter(unit => !holdsNothing(unit)));
     const landings = [...names].map(unit => landingOfUnit(unit, new Set([id])));
     if (!landings.length || !landings.every((l): l is Landing => l !== null)) return null;
     // The record and any attempt outside a worktree belong to no single unit: they only have to be older than the last landing.
@@ -1071,9 +1082,10 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     if (!rowUnits.size && !rowWorks.length) return null;
     const rowWorkIds = new Set(rowWorks.map(w => low(w.workId)));
     const landings: Landing[] = [];
-    for (const found of [...[...rowUnits].map(unit => [landingOfUnit(unit, rowWorkIds)]), ...rowWorks.map(landingsOfWork)]) {
+    for (const found of [...[...rowUnits].filter(unit => !holdsNothing(unit)).map(unit => [landingOfUnit(unit, rowWorkIds)]), ...rowWorks.map(landingsOfWork)]) {
       for (const l of found ?? [null]) { if (!l) return null; landings.push(l); }
     }
+    if (!landings.length) return null;
     const landedAt = Math.max(...landings.map(l => l.at));
     if (!loose.every(t => t < landedAt)) return null;
     return {
@@ -1167,21 +1179,24 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       .push({ key: i.key, name: text, source: i.source as ComingRow["source"], state: i.state ?? "", awaitingOwnerOk: i.awaitingOwnerOk === true, laneId });
   }
 
-  // A feature that landed a part today while another of its units has not: an idle row, unless the page already shows it.
+  // A feature with work that has not landed (committed and not in master, or a part landed and another not) keeps an idle row after its
+  // agents are archived, until OPEN_ROW_MS after its last activity, unless the page already shows it.
   const partlyLanded = new Set<string>();
   if (known && historyUnits.length) {
-    const since = startOfTodayEtMs(now);
+    const since = now - OPEN_ROW_MS;
+    const isBuilt = (u: (typeof historyUnits)[number]) => typeof u.builtAt === "number" && u.builtAt <= now;
+    const activityOf = (u: (typeof historyUnits)[number]) => Math.max(0, ...[u.writerStartAt, u.lastEventAt, u.landedAt, u.builtAt].filter((t): t is number => typeof t === "number" && t <= now));
     // Landings the scheduler or a promise records itself are finished rows of their own.
     const doneWorkIds = new Set(work.filter(isLandedWork).map(w => low(w.workId)));
     const donePromises = projectPromises.filter(p => p.state === "landed");
     const donePromiseIds = new Set(donePromises.map(p => low(clean(p.proposalId))));
     const doneShas = new Set([...donePromises.map(p => p.landedSha), ...work.filter(w => doneWorkIds.has(low(w.workId))).map(w => w.publish?.sha)].map(v => low(clean(v))).filter(Boolean));
-    const seeds = historyUnits.filter(u => titleKey(featureName(u.feature)) && typeof u.landedAt === "number" && u.landedAt >= since && u.landedAt <= now
+    const seeds = historyUnits.filter(u => titleKey(featureName(u.feature)) && ((typeof u.landedAt === "number" && u.landedAt <= now) || isBuilt(u)) && activityOf(u) >= since
       && !doneWorkIds.has(low(clean(u.workId))) && !donePromiseIds.has(low(clean(u.promiseId))) && !(clean(u.landedSha) && shaSetHas(doneShas, low(clean(u.landedSha)))))
-      .sort((a, b) => b.landedAt! - a.landedAt!);
+      .sort((a, b) => activityOf(b) - activityOf(a));
     const activeOpen = activeRows.filter(r => !landedKeys.has(r.key));
-    const shownNames = new Set([projectId, clean(view?.team.name), ...activeOpen.map(r => r.name), ...activeOpen.filter(r => r.key.startsWith("feat:")).map(r => r.key.slice(5)),
-      ...donePromises.map(p => featureName(p.title))].map(titleKey));
+    const shownNames = new Set([projectId, clean(view?.team.name), ...activeOpen.map(r => r.name), ...activeOpen.filter(r => r.key.startsWith("feat:")).map(r => r.key.slice(5))].map(titleKey));
+    const donePromiseNames = new Set(donePromises.map(p => titleKey(featureName(p.title))));
     const rowUnitsShown = new Set(activeOpen.flatMap(r => [
       r.key.replace(/^(?:unit:|wt:[^/]+\/)/, ""), ...(r.workIds ?? []).map(low), ...r.agentIds.map(id => { const m = rosterById.get(id); return m ? wtOf(m)?.unit ?? "" : ""; }),
     ]));
@@ -1191,14 +1206,19 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       if (partlyLanded.has(key)) continue;
       const names = new Set([...seeds.filter(u => unitOf(u) === unitOf(seed)).map(u => titleKey(featureName(u.feature))), key]);
       const covered = new Set(historyUnits.filter(u => unitOf(u) === unitOf(seed) || names.has(titleKey(featureName(u.feature)))).map(unitOf));
-      const open = [...covered].filter(unit => !landingOfUnit(unit, undefined, true)); // No agent row is being closed here, so a tie is not activity after the landing.
+      const open = [...covered].filter(unit => !holdsNothing(unit) && !landingOfUnit(unit, undefined, true)); // No agent row is being closed here, so a tie is not activity after the landing.
       if (!open.length) continue;
       names.forEach(n => partlyLanded.add(n));
       const rowKey = `feat:${featureOfUnit(seed)}`;
-      if ([...names].some(n => shownNames.has(n)) || landedKeys.has(rowKey) || open.every(unit => rowUnitsShown.has(unit))) continue;
+      const builtUnits = historyUnits.filter(u => open.includes(unitOf(u)) && isBuilt(u));
+      const starts = builtUnits.map(u => u.writerStartAt).filter((t): t is number => typeof t === "number" && t <= now);
+      const built = builtUnits.length ? { startedAt: starts.length ? Math.min(...starts) : null, lastAt: Math.max(...builtUnits.map(activityOf)) } : null;
+      const onPage = quiet.find(r => r.state === "idle" && (r.key === rowKey || names.has(titleKey(r.name))));
+      if (built && onPage) Object.assign(onPage, { built, reason: BUILT_REASON });
+      if ([...names].some(n => shownNames.has(n) || (!built && donePromiseNames.has(n))) || landedKeys.has(rowKey) || open.every(unit => rowUnitsShown.has(unit))) continue;
       quiet.push({
-        key: rowKey, name: featureName(seed.feature), nameSource: "job", state: "idle", next: null, reason: IDLE_PROMISE_REASON, reasonCode: null, ask: null, tool: null,
-        agentIds: [], laneIds: [], dismissAgent: null, errors: [], onlyErrors: false, stopped: false,
+        key: rowKey, name: featureName(seed.feature), nameSource: "job", state: "idle", next: null, reason: built ? BUILT_REASON : IDLE_PROMISE_REASON, reasonCode: null, ask: null, tool: null,
+        agentIds: [], laneIds: [], dismissAgent: null, errors: [], onlyErrors: false, stopped: false, ...(built ? { built } : {}),
       });
     }
   }

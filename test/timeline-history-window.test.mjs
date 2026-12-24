@@ -91,8 +91,11 @@ function repo(t) {
   const landings = async (over = {}) => {
     calls.length = 0;
     const { units } = await scanTimelineHistory({ homeDir: box.root, rootDir: box.root, repoDir: box.repoDir, project: "vibesquad", nowFn: () => NOW, cache, gitFn, ...over });
+    r.scanned = units;
     return Object.fromEntries(units.map(u => [u.unit, [u.landedAt, u.landedSha]]));
   };
+  /** What the last scan said about work that is not in master: the time of the newest such commit, or null. */
+  const built = () => Object.fromEntries(r.scanned.map(u => [u.unit, u.builtAt ?? null]));
   const units = (...names) => names.forEach(n => agent(box.agentsDir, `rn-${n}`, n, at(1), [parked(at(3))]));
   /** `unit` has a commit, went into `join` under a subject that does not name it, and the join went into master at minute 30. */
   const viaJoin = () => {
@@ -102,7 +105,8 @@ function repo(t) {
     merge("join", "unit", 10, "merge: decide mock pass");
   };
   const landJoin = () => merge("master", "join", 30, "Merge join: the new look");
-  return { git, commit, merge, landings, units, viaJoin, landJoin, calls, cache };
+  const r = { git, commit, merge, landings, units, viaJoin, landJoin, calls, cache, built, agentsDir: box.agentsDir };
+  return r;
 }
 const NONE = [null, null];
 const LANDED = [sec(at(30)), null];
@@ -197,4 +201,36 @@ test("a quiet scan costs one ref listing, and a failed git read keeps the last l
   assert.deepEqual((await r.landings(broken)).unit, LANDED);
   const first = { ...broken, cache: { filesByDir: new Map(), dirs: new Map(), projects: new Map() } };
   assert.deepEqual((await r.landings(first)).unit, NONE);
+});
+
+test("a unit with commits master lacks reports the newest one until master has it", async t => {
+  const r = repo(t);
+  r.units("unit", "empty");
+  r.git(["branch", "empty"]);
+  r.viaJoin();
+  await r.landings();
+  assert.deepEqual(r.built(), { unit: sec(at(2)), empty: null });
+  r.landJoin();
+  await r.landings();
+  assert.deepEqual(r.built(), { unit: null, empty: null });
+  r.commit("unit", 40);
+  await r.landings();
+  assert.deepEqual(r.built(), { unit: sec(at(40)), empty: null });
+  assert.equal(r.scanned.find(u => u.unit === "empty").nothingToLand, undefined, "a builder without commits yet is not a review copy");
+});
+
+test("only a review copy without work of its own has nothing to land", async t => {
+  const r = repo(t);
+  for (const unit of ["copy", "joined", "gone", "wrote"]) agent(r.agentsDir, `rn-${unit}`, unit, at(1), [parked(at(3))], "Review");
+  r.viaJoin();
+  for (const unit of ["copy", "joined", "wrote"]) r.git(["branch", unit, "master"]);
+  r.commit("joined", 4);
+  r.git(["reset", "-q", "--hard", "master"]);
+  r.git(["reflog", "expire", "--expire=all", "refs/heads/joined"]); // Leaves no record of what was made here.
+  r.commit("wrote", 5);
+  const nothing = async () => { await r.landings(); return Object.fromEntries(r.scanned.map(u => [u.unit, u.nothingToLand === true])); };
+  assert.deepEqual(await nothing(), { copy: true, joined: false, gone: true, wrote: false });
+  r.merge("copy", "unit", 6, "merge the work to test it");
+  assert.equal((await nothing()).copy, true, "a merge made only to check the work is not its own work");
+  assert.deepEqual(r.built().wrote, null, "a reviewer's notes are not a feature waiting to go live");
 });
