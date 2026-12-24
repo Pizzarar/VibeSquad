@@ -5,6 +5,7 @@ import { activeTabId, getPanes, openAgent, resolveTabKind, subscribePanes } from
 import { useBoringDecisionView } from "./BoringDecisionDesk";
 import { SHOW_DECIDE_EVENT } from "./decideLink";
 import { useSkin } from "./useSkin";
+import { pageQuestionOpen } from "./ResetConfirm";
 import type { NeedsYouRow } from "./BoringInbox";
 import type { useDirectionQueue } from "./ShellV2DirectionQueue";
 import { ShellV2StationFrame } from "./ShellV2StationFrame";
@@ -460,7 +461,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     if ((!open || panelHidden) && !collapsed && !cockpit) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
-      if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
+      if (document.querySelector("dialog[open], [role='dialog'], .modal-back") || pageQuestionOpen()) return;
       if (event.target instanceof Element && event.target.closest(".shell-v2-cockpit-menu[open]")) return;
       // A station view with an open inner pane (Timeline feature detail) closes that pane on Esc itself; the next Esc comes here.
       if (event.target instanceof Element && event.target.closest("[data-owns-escape]")) return;

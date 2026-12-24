@@ -340,6 +340,7 @@ html[data-theme="dark"] .conference, html[data-theme="dark"] .conf-composer {
 }
 .conf-round-status[data-status="interrupted"] { color: var(--st-attn, #b45309); font-weight: 600; }
 .conf-mark-interrupted { font-size: 12px; opacity: .85; }
+.conf-ask { width: 100%; box-sizing: border-box; margin: 0 0 8px; flex: none; }
 
 /* F2: Stop / Mark interrupted live in the Relay Chat header, beside the h2 */
 .conf-relay-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
@@ -926,7 +927,7 @@ html[data-skin="final-mock"] .conf-mock-relay {
 }
 html[data-skin="final-mock"] .conf-mock-relay > .conf-relay-head {
   position: relative;
-  min-height: 0;
+  flex: none; /* a squeezed row let its button sit on top of the line below */
 }
 html[data-skin="final-mock"] .conf-mock-relay > .conf-relay-head h2 {
   position: absolute;

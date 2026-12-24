@@ -201,6 +201,50 @@ test("dismissing the last notice closes the panel and keeps keyboard focus on th
   });
 });
 
+test("Wake project: a failure stays in sight beside the button, a success closes the panel", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    for (const theme of ["dark", "light"]) {
+      const registry = structuredClone(TEAMS_REGISTRY);
+      registry.folders = [{ name: "Resting", asleep: true }];
+      const team = registry.teams.find(x => x.id === "vibesquad");
+      team.folder = "Resting";
+      let fail = true;
+      let patches = 0;
+      let boxes = 0;
+      const { page } = await openPage({
+        routeHandlers: [
+          ["**/api/teams**", route => {
+            if (route.request().method() === "GET") return route.fulfill({ json: { ...registry, revision: "rev-1" } });
+            patches++;
+            if (fail) return route.fulfill({ status: 500, json: { ok: false, error: "disk is full" } });
+            delete team.folder;
+            return route.fulfill({ json: { ok: true, ...registry, revision: "rev-2" } });
+          }],
+          ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, role: "owner", localAccess: "owner", exposedIps: [] } })],
+        ],
+        url: baseUrl + "/?riff=1&team=vibesquad", initScript: init({ shell: "v2", theme }), defaultTimeout: 10_000,
+        contextOptions: { viewport: { width: 1280, height: 720 }, colorScheme: theme },
+      });
+      page.on("dialog", d => { boxes++; void d.dismiss(); });
+      const chip = page.getByTestId("shell-v2-notices");
+      const panel = page.getByTestId("shell-v2-notices-panel");
+      await chip.click();
+      await panel.getByTestId("boring-asleep-wake-btn").click();
+      await panel.getByRole("alert").getByText("Could not wake VibeSquad: ").waitFor();
+      await page.waitForTimeout(300);
+      assert.equal(await panel.getByRole("alert").isVisible(), true, `${theme}: the failure stays with no extra click`);
+      assert.equal(patches, 1);
+      if (process.env.VS_TEST_WALK_SHOTS) await panel.screenshot({ path: join(process.env.VS_TEST_WALK_SHOTS, `wake-error-${theme}.png`) });
+      fail = false;
+      await panel.getByTestId("boring-asleep-wake-btn").click();
+      await panel.waitFor({ state: "hidden" });
+      assert.equal(patches, 2);
+      assert.equal(await page.getByTestId("boring-asleep-bar").count(), 0, `${theme}: the project is awake`);
+      assert.equal(boxes, 0, "no browser box");
+    }
+  });
+});
+
 test("menus and scrolling still work inside the new page windows", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({

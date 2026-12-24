@@ -1370,7 +1370,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   /** B13c: Overlord + RiffBot + Bugs as a 3-tile mascot grid in the always-visible Desk card, separate from the feature lanes. */
   const folderOp = async (op: FolderOp) => {
     const r = await patchTeamsFolder(op);
-    if (skinOn) setWakeError(r.ok ? null : { teamId: view?.team.id ?? "", text: `Not woken: ${r.error ?? "unknown error"}` });
+    if (skinOn) setWakeError(r.ok ? null : { teamId: view?.team.id ?? "", text: `Could not wake ${view?.team.name ?? "the project"}: ${r.error ?? "unknown error"}` });
     else if (!r.ok) window.alert(`Folder change failed: ${r.error ?? "unknown error"}`);
     return r.ok;
   };

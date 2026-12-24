@@ -1424,7 +1424,7 @@ html[data-vibe="boring"] dialog.cfa-dialog .btn.ok:disabled { opacity: 1; backgr
 .na-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .spawn-defaults { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 10px; }
 .def-badge { border: 1px solid var(--violet); color: var(--violet-t); padding: 1px 6px; font-size: 11px; background: var(--violet-dim); }
-.def-badge b { color: var(--muted); font-weight: normal; margin-right: 3px; }
+.def-badge b { color: inherit; font-weight: 600; margin-right: 3px; }
 .preview { border: 1px dashed var(--line); padding: 8px 10px; margin-bottom: 10px; }
 .preview-title { color: var(--cyan-t); font-size: 14px; margin: 2px 0; word-break: break-word; }
 .qr-box { width: 148px; height: 148px; flex: none; background: #fff; padding: 4px; border: 2px solid var(--cyan); }
@@ -4384,7 +4384,7 @@ button.file-chip { cursor: pointer; font: inherit; }
 .settings-pane h2 { font-family: var(--arcade); color: var(--cyan-t); font-size: 13px; letter-spacing: 1px; margin: 0 0 10px; font-weight: 400; display: flex; align-items: center; gap: 8px; }
 .settings-pane h2 .btn { margin-left: auto; }
 .settings-reset-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; padding: 10px; border: 1px solid var(--line); border-radius: 6px; }
-.settings-reset-confirm > span { flex: 1 1 240px; }
+.settings-reset-confirm > span { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
 .settings-row { display: flex; align-items: center; gap: 12px; padding: 8px 6px; border-bottom: 1px solid var(--line); }
 .settings-pane [data-flash] { outline: 1px solid var(--cyan); background: var(--cyan-dim); }
 .settings-row-text { flex: 1; min-width: 0; }
