@@ -181,14 +181,14 @@ function hashSourceText(text) {
 }
 
 /**
- * Stable collision id for a reused clientMsgId carrying distinct text (`c:<id>#<hash12>`),
- * capped to MAX_REF_LENGTH so retries of the same (clientMsgId, text) always resolve to it.
+ * Stable collision id for a reused clientMsgId carrying distinct text (`c:#<hash32>`),
+ * hashing the full sourceMsgId and sourceText so long ids sharing a prefix never collapse
+ * and the result always fits within MAX_REF_LENGTH.
  */
 export function clientCollisionSourceId(sourceMsgId, sourceText) {
   const base = normalizeText(sourceMsgId, "sourceMsgId", MAX_REF_LENGTH, { required: true });
-  const suffix = `#${hashSourceText(sourceText).slice(0, 12)}`;
-  const maxBase = MAX_REF_LENGTH - suffix.length;
-  return `${base.length > maxBase ? base.slice(0, maxBase) : base}${suffix}`;
+  const hash = createHash("sha256").update(`${base}\0${String(sourceText)}`).digest("hex").slice(0, 32);
+  return `c:#${hash}`;
 }
 
 function sourceMsgIdVariants(id) {
@@ -198,7 +198,38 @@ function sourceMsgIdVariants(id) {
     const bare = s.slice(2);
     return bare ? [s, bare] : [s];
   }
-  return [s, `c:${s}`, `r:${s}`];
+  return [s];
+}
+
+function collisionCandidatesFor(sourceMsgId, { sourceText, title, fallbackSourceMsgId, receiptReply } = {}) {
+  const out = [];
+  if (fallbackSourceMsgId) out.push(fallbackSourceMsgId);
+  if (typeof sourceMsgId === "string" && sourceMsgId.startsWith("c:") && !sourceMsgId.startsWith("c:#")) {
+    if (typeof sourceText === "string" && sourceText.length > 0) {
+      out.push(clientCollisionSourceId(sourceMsgId, sourceText));
+    }
+    if (typeof title === "string" && title.length > 0) {
+      out.push(clientCollisionSourceId(sourceMsgId, title));
+    }
+    if (
+      receiptReply
+      && typeof receiptReply.clientMsgId === "string"
+      && `c:${receiptReply.clientMsgId}` === sourceMsgId
+      && typeof receiptReply.text === "string"
+      && receiptReply.text.trim()
+    ) {
+      const receiptTrimmed = receiptReply.text.trim();
+      const matchesReceipt = sourceText === undefined
+        && (title === undefined || title === receiptTrimmed || title === formatAutoIntakeTitle(receiptTrimmed));
+      if (matchesReceipt) {
+        out.push(clientCollisionSourceId(sourceMsgId, receiptTrimmed));
+        if (typeof receiptReply.sourceMsgId === "string" && receiptReply.sourceMsgId !== sourceMsgId) {
+          out.push(receiptReply.sourceMsgId);
+        }
+      }
+    }
+  }
+  return out;
 }
 
 function hasSourceMsgIdVariant(set, id) {
@@ -1396,7 +1427,13 @@ export async function reconcileCommitments(scope, opts = {}) {
         fail("Invalid commitment sourceTextHash");
       }
     }
-    return { ...item, title, sourceMsgId };
+    if (item.sourceText !== undefined && typeof item.sourceText !== "string") {
+      fail("sourceText must be a string");
+    }
+    const fallbackSourceMsgId = item.fallbackSourceMsgId !== undefined
+      ? normalizeText(item.fallbackSourceMsgId, "fallbackSourceMsgId", MAX_REF_LENGTH, { required: true })
+      : undefined;
+    return { ...item, title, sourceMsgId, ...(fallbackSourceMsgId !== undefined ? { fallbackSourceMsgId } : {}) };
   });
 
   const acceptedIds = new Set();
@@ -1412,14 +1449,17 @@ export async function reconcileCommitments(scope, opts = {}) {
 
   const pendingReply = receipt?.pending?.reply;
   const pendingSourceMsgIds = new Set();
+  const addPending = (id) => {
+    for (const v of sourceMsgIdVariants(id)) pendingSourceMsgIds.add(v);
+  };
   if (typeof pendingReply?.sourceMsgId === "string" && pendingReply.sourceMsgId.trim()) {
-    pendingSourceMsgIds.add(pendingReply.sourceMsgId.trim());
+    addPending(pendingReply.sourceMsgId.trim());
   }
   if (typeof pendingReply?.replySourceMsgId === "string" && pendingReply.replySourceMsgId.trim()) {
-    pendingSourceMsgIds.add(pendingReply.replySourceMsgId.trim());
+    addPending(pendingReply.replySourceMsgId.trim());
   }
   if (Number.isSafeInteger(pendingReply?.seq)) {
-    pendingSourceMsgIds.add(receipt?.gen ? `r:${receipt.gen}:${pendingReply.seq}` : `r:${pendingReply.seq}`);
+    addPending(receipt?.gen ? `r:${receipt.gen}:${pendingReply.seq}` : `r:${pendingReply.seq}`);
   }
   const isPendingSourceMsgId = (id) => hasSourceMsgIdVariant(pendingSourceMsgIds, id);
   for (const id of [...acceptedIds]) {
@@ -1449,9 +1489,16 @@ export async function reconcileCommitments(scope, opts = {}) {
     const unrecordedSourceMsgIds = new Set();
     const added = [];
 
+    const isRecordedIn = (set, id, meta) =>
+      hasSourceMsgIdVariant(set, id)
+      || collisionCandidatesFor(id, meta).some((cid) => hasSourceMsgIdVariant(set, cid));
+
     for (const sourceMsgId of acceptedIds) {
-      if (hasSourceMsgIdVariant(preExistingSourceMsgIds, sourceMsgId)) dedupedSourceMsgIds.add(sourceMsgId);
-      else unrecordedSourceMsgIds.add(sourceMsgId);
+      if (isRecordedIn(preExistingSourceMsgIds, sourceMsgId, { receiptReply: receipt?.reply })) {
+        dedupedSourceMsgIds.add(sourceMsgId);
+      } else {
+        unrecordedSourceMsgIds.add(sourceMsgId);
+      }
     }
 
     const existingIds = new Set(doc.commitments.map((c) => c.id));
@@ -1459,12 +1506,19 @@ export async function reconcileCommitments(scope, opts = {}) {
       if (isPendingSourceMsgId(item.sourceMsgId)) {
         continue;
       }
-      if (hasSourceMsgIdVariant(preExistingSourceMsgIds, item.sourceMsgId)) {
+      const meta = {
+        sourceText: item.sourceText,
+        title: item.title,
+        fallbackSourceMsgId: item.fallbackSourceMsgId,
+        receiptReply: receipt?.reply,
+      };
+      if (isRecordedIn(preExistingSourceMsgIds, item.sourceMsgId, meta)) {
         dedupedSourceMsgIds.add(item.sourceMsgId);
         continue;
       }
+      const candidates = [item.sourceMsgId, ...collisionCandidatesFor(item.sourceMsgId, meta)];
       const dupInBatch = doc.commitments.some(
-        (c) => sourceMsgIdMatches(c.sourceMsgId, item.sourceMsgId) && c.sourceIndex === item.sourceIndex,
+        (c) => c.sourceIndex === item.sourceIndex && candidates.some((id) => sourceMsgIdMatches(c.sourceMsgId, id)),
       );
       if (dupInBatch) {
         dedupedSourceMsgIds.add(item.sourceMsgId);

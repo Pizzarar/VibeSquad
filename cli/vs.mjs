@@ -765,7 +765,7 @@ Usage:
   vs scheduler work reaction <id> --reaction <text> [--note <text>]
   vs scheduler work spend <id> [--units N] [--tokens N] [--usd N] [--minutes N]
   All scheduler writes accept --idempotency-key <key> and --json.
-  vs commitment add "<title>" --kind <ask|feedback|bug|idea|work> --source-msg-id <id> [--source-index <n>] [--work-id <id>] [--ref <ref>] [--sha <sha>] [--preview-ref <ref>] [--wait-reason <text>] [--wait-next <text>] [--team <t>] [--lane <l>] [--json]
+  vs commitment add "<title>" --kind <feedback|bug|idea|work> --source-msg-id <id> [--source-index <n>] [--work-id <id>] [--ref <ref>] [--sha <sha>] [--preview-ref <ref>] [--wait-reason <text>] [--wait-next <text>] [--team <t>] [--lane <l>] [--json]
   vs commitment set <id> [--state <s>] [--title <t>] [--kind <k>] [--wait-reason <text>] [--wait-next <text>] [--work-id <id>] [--ref <ref>] [--sha <sha>] [--preview-ref <ref>] [--expected-revision <n>] [--build-revision <n>] [--stamp-commit <sha>] [--by <id>] [--team <t>] [--lane <l>] [--json]
   vs commitment split <id> "<title>" --kind <k> ["<title2>" --kind <k2> ...] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
   vs commitment list [--state <s1,s2>] [--kind <k1,k2>] [--source-msg-id <id>] [--work-id <id>] [--open|--closed] [--limit <n>] [--team <t>] [--lane <l>] [--json]
@@ -5091,6 +5091,9 @@ export async function commandCommitment(flags, ctx = createContext(), out = s =>
     const title = flags.title ?? first;
     if (!title || !String(title).trim()) throw new Error('usage: vs commitment add "<title>" --kind <feedback|bug|idea|work> --source-msg-id <id> [--source-index <n>]');
     if (!flags.kind) throw new Error("commitment add requires --kind <feedback|bug|idea|work>");
+    if (String(flags.kind).trim() === "ask") {
+      throw new Error("commitment add cannot use --kind ask (asks are created by owner intake only)");
+    }
     if (!flags.sourceMsgId) throw new Error("commitment add requires --source-msg-id <id>");
     const sourceIndex = flags.sourceIndex !== undefined ? parseNonNegInt(flags.sourceIndex, "--source-index") : 0;
     result = await postToVsServer(ctx, route, {

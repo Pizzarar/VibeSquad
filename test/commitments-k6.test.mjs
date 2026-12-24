@@ -11,6 +11,7 @@ import { getLocalToken } from "../server/auth.mjs";
 import { STAMP_FILE } from "../server/stale-runtime.mjs";
 import { withFileLock } from "../server/file-lock.mjs";
 import {
+  clientCollisionSourceId,
   commitmentLedgerPath,
   formatAutoIntakeTitle,
   listCommitments,
@@ -829,12 +830,12 @@ test("L2 (rn-b476abc6195f): namespaced sourceMsgId, true-retry vs reused clientM
   const first = listCommitments(scope, {}, { rootDir: homeDir })[0];
   assert.equal(first.sourceMsgId, "c:reuse-id");
 
-  // 3. Reused clientMsgId with DIFFERENT text -> must NOT drop; creates new ask keyed on c:<clientMsgId>#<hash12>
+  // 3. Reused clientMsgId with DIFFERENT text -> must NOT drop; creates new ask keyed on c:#<hash32>
   assert.equal((await sendInput("rn-lead-mod", { text: "Second distinct ask with same clientMsgId", clientMsgId: "reuse-id" })).status, 200);
   const afterReuse = listCommitments(scope, {}, { rootDir: homeDir });
   assert.equal(afterReuse.length, 2, "distinct message reusing clientMsgId must create a new ask");
   const second = afterReuse.find((c) => c.id !== first.id);
-  assert.match(second.sourceMsgId, /^c:reuse-id#[0-9a-f]{12}$/);
+  assert.match(second.sourceMsgId, /^c:#[0-9a-f]{32}$/);
   assert.equal(second.title, "Second distinct ask with same clientMsgId");
   assert.equal(second.origin, "owner-intake");
 
@@ -859,7 +860,8 @@ test("L2 (rn-b476abc6195f): namespaced sourceMsgId, true-retry vs reused clientM
     sourceIndex: 0,
   });
 
-  // 6. K3 reconcile dedupes both namespaced forms (c: and r:) and legacy unprefixed forms in both directions
+  // 6. K3 reconcile dedupes namespaced forms (c: and r:) and namespaced replays of legacy unprefixed rows,
+  // while bare X lookups match ONLY legacy unprefixed X (not c:X or r:X).
   const bareThird = third.sourceMsgId.slice(2);
   const rec = await reconcileCommitments(scope, {
     rootDir: homeDir,
@@ -869,26 +871,29 @@ test("L2 (rn-b476abc6195f): namespaced sourceMsgId, true-retry vs reused clientM
       { kind: "ask", title: "Replay c:", sourceMsgId: "c:reuse-id", sourceIndex: 0 },
       { kind: "ask", title: "Replay c:#hash", sourceMsgId: second.sourceMsgId, sourceIndex: 0 },
       { kind: "ask", title: "Replay r:", sourceMsgId: third.sourceMsgId, sourceIndex: 0 },
-      // Legacy unprefixed replays matching namespaced ledger rows
-      { kind: "ask", title: "Legacy replay for c:", sourceMsgId: "reuse-id", sourceIndex: 0 },
-      { kind: "ask", title: "Legacy replay for r:", sourceMsgId: bareThird, sourceIndex: 0 },
       // Namespaced replays matching legacy unprefixed ledger rows
       { kind: "ask", title: "c: replay for legacy", sourceMsgId: "c:legacy-client-1", sourceIndex: 0 },
       { kind: "ask", title: "r: replay for legacy", sourceMsgId: "r:11111111-1111-1111-1111-111111111111:7", sourceIndex: 0 },
+      // Exact bare replay matching legacy unprefixed row
+      { kind: "ask", title: "Bare replay for legacy", sourceMsgId: "legacy-client-1", sourceIndex: 0 },
       // Cross-namespace id (r:reuse-id vs stored c:reuse-id) must NOT falsely collide
       { kind: "ask", title: "Distinct r: namespace", sourceMsgId: "r:reuse-id", sourceIndex: 0 },
+      // Bare X must NOT match namespaced c:X or r:X (L1)
+      { kind: "ask", title: "Bare replay does not match c:", sourceMsgId: "reuse-id", sourceIndex: 0 },
+      { kind: "ask", title: "Bare replay does not match r:", sourceMsgId: bareThird, sourceIndex: 0 },
     ],
   });
-  assert.equal(rec.added.length, 1);
-  assert.equal(rec.added[0].sourceMsgId, "r:reuse-id");
+  assert.deepEqual(
+    rec.added.map((c) => c.sourceMsgId).sort(),
+    ["r:reuse-id", "reuse-id", bareThird].sort(),
+  );
   for (const id of [
     "c:reuse-id",
     second.sourceMsgId,
     third.sourceMsgId,
-    "reuse-id",
-    bareThird,
     "c:legacy-client-1",
     "r:11111111-1111-1111-1111-111111111111:7",
+    "legacy-client-1",
   ]) {
     assert.ok(rec.dedupedSourceMsgIds.includes(id), `expected ${id} to be deduped`);
   }
@@ -912,19 +917,18 @@ test("M1/L1/L3 (rn-acac40c14870): stable collision key on retry, legacy variant 
   assert.ok(askA, "Ask A stored under c:dup-x");
   assert.equal(askA.title, "Ask A text");
   assert.ok(askB, "Ask B stored under collision id");
-  assert.match(askB.sourceMsgId, /^c:dup-x#[0-9a-f]{12}$/);
+  assert.match(askB.sourceMsgId, /^c:#[0-9a-f]{32}$/);
   assert.equal(askB.title, "Ask B text");
 
-  // Long 198-char clientMsgId still produces a valid <=200-char collision id and dedupes retries
+  // L3: pilot intake rejects clientMsgId > 64 chars or containing '#' (falls back to r:<gen>:<seq>)
   const longId = "x".repeat(198);
   assert.equal((await sendInput("rn-lead-mod", { text: "Long A", clientMsgId: longId })).status, 200);
-  assert.equal((await sendInput("rn-lead-mod", { text: "Long B", clientMsgId: longId })).status, 200);
-  assert.equal((await sendInput("rn-lead-mod", { text: "Long B", clientMsgId: longId })).status, 200);
-  const longRows = listCommitments(scope, {}, { rootDir: homeDir }).filter((c) => c.title.startsWith("Long "));
-  assert.equal(longRows.length, 2);
-  const longB = longRows.find((c) => c.title === "Long B");
-  assert.ok(longB.sourceMsgId.length <= 200);
-  assert.match(longB.sourceMsgId, /^c:x+#[0-9a-f]{12}$/);
+  assert.equal((await sendInput("rn-lead-mod", { text: "Hash id ask", clientMsgId: "bad#id" })).status, 200);
+  const rejectedRows = listCommitments(scope, {}, { rootDir: homeDir }).filter((c) => c.title === "Long A" || c.title === "Hash id ask");
+  assert.equal(rejectedRows.length, 2);
+  for (const row of rejectedRows) {
+    assert.match(row.sourceMsgId, /^r:[a-f0-9-]+:\d+$/, `invalid clientMsgId must fall back to r:, got ${row.sourceMsgId}`);
+  }
 
   // L1: retry after upgrade with c:<legacyId> matches legacy unprefixed row
   const legacyAdded = await ledger.add({
@@ -1039,4 +1043,176 @@ test("L1 (rn-b476abc6195f): oneChat.css defines ask kind pill and answered state
   assert.match(css, /html\[data-vibe="boring"\]\[data-theme="light"\]\s+\.one-chat-kind-ask\s*\{/);
   assert.match(css, /html\[data-vibe="boring"\]\s+\.one-chat-state-answered\s*\{/);
   assert.match(css, /html\[data-vibe="boring"\]\[data-theme="light"\]\s+\.one-chat-state-answered\s*\{/);
+});
+
+test("idea-3641 M2: API/CLI add refuses kind=ask; legacy origin-less ask listed; live owner ask never hidden", async (t) => {
+  const { postCommitments, agentHeaders, runCli } = await startK6Server(t);
+
+  // Coordinator HTTP add --kind ask refused with 400
+  const coordRes = await postCommitments(
+    { action: "add", team: "vibesquad", lane: "mod", kind: "ask", title: "Spoofed ask", sourceMsgId: "spoof-1", sourceIndex: 0 },
+    agentHeaders("rn-lead-mod"),
+  );
+  assert.equal(coordRes.status, 400);
+  const coordJson = await coordRes.json();
+  assert.equal(coordJson.ok, false);
+  assert.equal(coordJson.code, "COMMITMENT_INVALID");
+  assert.match(coordJson.error, /ask/i);
+
+  // Owner HTTP add --kind ask also refused with 400
+  const ownerRes = await postCommitments({
+    action: "add", team: "vibesquad", lane: "mod", kind: "ask", title: "Owner manual ask", sourceMsgId: "spoof-2", sourceIndex: 0,
+  });
+  assert.equal(ownerRes.status, 400);
+
+  // CLI add --kind ask refused
+  await assert.rejects(
+    () => runCli(["add", "Spoofed CLI ask", "--kind", "ask", "--source-msg-id", "spoof-cli", "--team", "vibesquad", "--lane", "mod"]),
+    /cannot use --kind ask/i,
+  );
+
+  // CLI help no longer lists `ask` in `vs commitment add --kind`
+  const vsSrc = readFileSync(new URL("../cli/vs.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(vsSrc, /vs commitment add "<title>" --kind <ask\|/);
+
+  // Legacy origin-less ask (no stamped rows in ledger) is still listed
+  const legacyOnly = buildContextChips({
+    laneId: "mod",
+    commitments: [
+      {
+        id: "cmt_legacy_000001",
+        kind: "ask",
+        title: "Legacy pre-stamp ask",
+        state: "noted",
+        revision: 1,
+        sourceMsgId: "legacy-only-1",
+        sourceIndex: 0,
+        buildRevision: 0,
+        createdAt: "2026-12-20T10:00:00.000Z",
+        updatedAt: "2026-12-20T10:00:00.000Z",
+      },
+    ],
+  });
+  assert.match(legacyOnly, /cmt_legacy_000001/);
+
+  // Live owner ask is NEVER hidden by a later origin-less kind=ask row
+  const liveNotHidden = buildContextChips({
+    laneId: "mod",
+    commitments: [
+      {
+        id: "cmt_legacy_000001",
+        kind: "ask",
+        title: "Old legacy ask",
+        state: "noted",
+        revision: 1,
+        sourceMsgId: "legacy-old",
+        sourceIndex: 0,
+        buildRevision: 0,
+        createdAt: "2026-12-20T10:00:00.000Z",
+        updatedAt: "2026-12-20T10:00:00.000Z",
+      },
+      {
+        id: "cmt_live_000002",
+        kind: "ask",
+        title: "Live stamped owner ask",
+        state: "noted",
+        revision: 1,
+        sourceMsgId: "c:live-1",
+        sourceIndex: 0,
+        buildRevision: 0,
+        origin: "owner-intake",
+        createdAt: "2026-12-24T12:00:00.000Z",
+        updatedAt: "2026-12-24T12:00:00.000Z",
+      },
+      {
+        id: "cmt_spoof_000003",
+        kind: "ask",
+        title: "Post-stamping origin-less ask",
+        state: "noted",
+        revision: 1,
+        sourceMsgId: "manual-ask",
+        sourceIndex: 0,
+        buildRevision: 0,
+        createdAt: "2026-12-24T12:05:00.000Z",
+        updatedAt: "2026-12-24T12:05:00.000Z",
+      },
+    ],
+  });
+  assert.match(liveNotHidden, /cmt_live_000002/, "live owner ask must remain visible");
+  assert.doesNotMatch(liveNotHidden, /cmt_spoof_000003/, "post-stamping origin-less ask must not take over chips");
+  assert.doesNotMatch(liveNotHidden, /cmt_legacy_000001/, "older legacy ask must remain hidden");
+});
+
+test("idea-3641 M1/L1/L2/L3: long prefix-sharing collision ids -> 2 asks, bare X lookup strictness, and collision receipt replay", async (t) => {
+  const { homeDir, sendInput } = await startK6Server(t, { stampCommit: "aaaaaaa1111111" });
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: homeDir });
+
+  // M1: two 198-char ids sharing 185+ chars produce distinct collision keys and 2 asks
+  const prefix = "a".repeat(185);
+  const longId1 = `c:${prefix}${"1".repeat(11)}`;
+  const longId2 = `c:${prefix}${"2".repeat(11)}`;
+  assert.equal(longId1.length, 198);
+  assert.equal(longId2.length, 198);
+  const coll1 = clientCollisionSourceId(longId1, "Same collision payload");
+  const coll2 = clientCollisionSourceId(longId2, "Same collision payload");
+  assert.notEqual(coll1, coll2, "distinct long ids sharing 185-char prefix must not collapse");
+  assert.ok(coll1.length <= 200 && coll2.length <= 200);
+  assert.match(coll1, /^c:#[0-9a-f]{24,}$/);
+  assert.match(coll2, /^c:#[0-9a-f]{24,}$/);
+
+  // Seed initial rows at longId1 and longId2 so both collide onto their fallback keys
+  await ledger.add({ kind: "ask", title: "Base 1", sourceMsgId: longId1, sourceText: "Base 1", sourceIndex: 0, origin: "owner-intake" });
+  await ledger.add({ kind: "ask", title: "Base 2", sourceMsgId: longId2, sourceText: "Base 2", sourceIndex: 0, origin: "owner-intake" });
+  const c1 = await ledger.add({
+    kind: "ask", title: "Same collision payload", sourceMsgId: longId1, fallbackSourceMsgId: coll1,
+    sourceText: "Same collision payload", sourceIndex: 0, origin: "owner-intake",
+  });
+  const c2 = await ledger.add({
+    kind: "ask", title: "Same collision payload", sourceMsgId: longId2, fallbackSourceMsgId: coll2,
+    sourceText: "Same collision payload", sourceIndex: 0, origin: "owner-intake",
+  });
+  assert.equal(c1.created, true);
+  assert.equal(c2.created, true);
+  assert.notEqual(c1.commitment.id, c2.commitment.id);
+  const collisionAsks = listCommitments(scope, {}, { rootDir: homeDir }).filter((c) => c.title === "Same collision payload");
+  assert.equal(collisionAsks.length, 2, "two 198-char ids sharing 185 chars must produce 2 asks");
+
+  // L1: bare X lookup in addCommitment matches ONLY legacy unprefixed X, not c:X or r:X
+  await ledger.add({ kind: "work", title: "Client X", sourceMsgId: "c:bare-test", sourceText: "Client X", sourceIndex: 0 });
+  await ledger.add({ kind: "work", title: "Reply X", sourceMsgId: "r:bare-test", sourceText: "Reply X", sourceIndex: 0 });
+  const bareAdd = await ledger.add({ kind: "work", title: "Bare X", sourceMsgId: "bare-test", sourceText: "Bare X", sourceIndex: 0 });
+  assert.equal(bareAdd.created, true, "bare X must not collide with c:X or r:X");
+  assert.equal(bareAdd.commitment.sourceMsgId, "bare-test");
+
+  // L2: A gone, B under collision id, replay receipt -> no duplicate
+  const l2Scope = { teamId: "vibesquad", laneId: "mod" };
+  assert.equal((await sendInput("rn-lead-mod", { text: "L2 Ask A", clientMsgId: "l2-dup" })).status, 200);
+  assert.equal((await sendInput("rn-lead-mod", { text: "L2 Ask B", clientMsgId: "l2-dup" })).status, 200);
+
+  const receiptAfterB = readReplyReceipt({ ...l2Scope, baseHome: homeDir });
+  const askB = listCommitments(l2Scope, {}, { rootDir: homeDir }).find((c) => c.title === "L2 Ask B");
+  assert.ok(askB, "Ask B must exist");
+  assert.match(askB.sourceMsgId, /^c:#[0-9a-f]{32}$/);
+  assert.equal(receiptAfterB?.reply?.sourceMsgId, askB.sourceMsgId, "receipt must carry the collision sourceMsgId used for B");
+
+  // Remove A from the ledger so only B (under collision id) remains
+  const ledgerFile = commitmentLedgerPath(l2Scope, { rootDir: homeDir });
+  const doc = JSON.parse(readFileSync(ledgerFile, "utf8"));
+  doc.commitments = doc.commitments.filter((c) => c.title !== "L2 Ask A");
+  writeFileSync(ledgerFile, JSON.stringify(doc, null, 2) + "\n", "utf8");
+
+  // Replay using receipt's sourceMsgId AND using raw c:l2-dup (e.g. if crash occurred before receipt stamp)
+  const rec = await reconcileCommitments(l2Scope, {
+    rootDir: homeDir,
+    currentStampCommit: "aaaaaaa1111111",
+    replayedItems: [
+      { kind: "ask", title: "L2 Ask B", sourceMsgId: receiptAfterB.reply.sourceMsgId, sourceIndex: 0 },
+      { kind: "ask", title: "L2 Ask B", sourceMsgId: "c:l2-dup", sourceIndex: 0 },
+    ],
+  });
+  assert.equal(rec.added.length, 0, "replaying B must never add a duplicate when A is gone");
+  assert.equal(rec.unrecordedSourceMsgIds.length, 0, "receipt for B must be recognized as recorded");
+  const bCount = listCommitments(l2Scope, {}, { rootDir: homeDir }).filter((c) => c.title === "L2 Ask B").length;
+  assert.equal(bCount, 1);
 });

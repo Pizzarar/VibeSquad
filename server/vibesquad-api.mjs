@@ -2241,6 +2241,13 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
       const action = String(body.action ?? "").trim();
 
       if (action === "add") {
+        if (String(body.kind ?? "").trim() === "ask") {
+          return sendJson(res, 400, {
+            ok: false,
+            code: "COMMITMENT_INVALID",
+            error: "kind=ask is reserved for owner intake and cannot be created via add",
+          });
+        }
         const input = {
           kind: body.kind,
           title: body.title,

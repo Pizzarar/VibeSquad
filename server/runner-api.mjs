@@ -12,6 +12,8 @@ import { hasPilotLanes, isPilotLead, sendPilotChat } from "./lead-handoff.mjs";
 import { ownerReviewWaiver } from "./review-waiver.mjs";
 import { SEAT_OWNER_READ, isSeatTranscript, redactSeatStreamEvent, redactSeatTimeline, seatOfStreamEvent } from "../runner/seat-transcript.mjs";
 import { addCommitment, clientCollisionSourceId, formatAutoIntakeTitle, onCommitmentChange } from "./commitments.mjs";
+import { recordReplySourceMsgId } from "./owner-replies.mjs";
+import { isClientMsgId } from "../runner/runner.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
 import { chatGrantPostSink, handleChatGrantOwnerInput, hasPendingChatGrantFor } from "./chat-grant.mjs";
 
@@ -193,11 +195,11 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
               const replyFallback = r.replySourceMsgId || `r:${r.seq}`;
               const rawClientMsgId = typeof body?.clientMsgId === "string" ? body.clientMsgId.trim() : "";
               const sourceMsgId = r.sourceMsgId
-                || (rawClientMsgId && rawClientMsgId.length <= 198 ? `c:${rawClientMsgId}` : replyFallback);
+                || (isClientMsgId(rawClientMsgId) ? `c:${rawClientMsgId}` : replyFallback);
               const fallbackSourceMsgId = sourceMsgId.startsWith("c:")
                 ? clientCollisionSourceId(sourceMsgId, trimmedInput)
                 : undefined;
-              await addCommitment(
+              const added = await addCommitment(
                 r.scope,
                 {
                   kind: "ask",
@@ -210,6 +212,17 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
                 },
                 homeDir ? { rootDir: homeDir } : {},
               );
+              if (
+                added?.commitment?.sourceMsgId
+                && added.commitment.sourceMsgId !== sourceMsgId
+                && Number.isSafeInteger(r.seq)
+              ) {
+                await recordReplySourceMsgId(
+                  { ...r.scope, ...(homeDir ? { baseHome: homeDir } : {}) },
+                  r.seq,
+                  added.commitment.sourceMsgId,
+                );
+              }
             } catch (err) {
               console.warn(`[vibesquad] auto-intake commitment failed for ${id}: ${err?.message ?? err}`);
             }
