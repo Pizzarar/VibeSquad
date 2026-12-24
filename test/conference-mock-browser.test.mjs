@@ -359,9 +359,9 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     assert.equal(await pitchText.locator("ol > li").count(), 3);
     assert.equal(await pitchText.locator("li strong").first().innerText(), "Premise:");
     assert.equal((await pitchText.innerText()).includes("**"), false);
-    assert.equal(await page.getByTestId("conf-free-seats").innerText().then(text => /^5\s+seats free\. Click a model to sit it down\.$/.test(text)), true);
+    assert.equal(await page.getByTestId("conf-free-seats").innerText().then(text => /^5\s+more can join\. Click a model to add it\.$/.test(text)), true);
     // The next-round note counts the seats and claims no token figure when no doc will be sent (doc-1 already went in round 1).
-    assert.match(await page.getByTestId("conf-mock-token-note").innerText(), /^Next round: 3 seats(?!, context)/);
+    assert.match(await page.getByTestId("conf-mock-token-note").innerText(), /^Next round: 3 models(?!, context)/);
     // An empty box sends nothing: the button only puts the cursor in it.
     await page.getByRole("button", { name: "Pitch to Conference", exact: true }).click();
     assert.equal(await page.getByLabel("Pitch").evaluate(el => el === document.activeElement), true);
@@ -372,7 +372,7 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     assert.equal(await page.getByText("Unavailable One").isVisible(), true);
 
     // 2. Seat reorder (Move seat 3 earlier) & Finalizer change
-    await page.getByRole("button", { name: "Move seat 3 earlier" }).click();
+    await page.getByRole("button", { name: "Move Model Delta earlier" }).click();
     await page.waitForTimeout(100);
     assert.equal(state.roomPatches.length >= 1, true, "moving seat must patch room lineup");
     assert.equal(state.room.lineup[1].model, "codex-d");
@@ -382,12 +382,12 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     await page.getByTestId("conf-pin-banner").waitFor();
     await page.getByTestId("conf-lineup-seat").first().click();
     await page.getByTestId("conf-pinned-tag").waitFor();
-    assert.match(await page.getByTestId("conf-pinned-tag").innerText(), /Seat 1, Model Alpha/);
+    assert.match(await page.getByTestId("conf-pinned-tag").innerText(), /Model 1, Model Alpha/);
     // Ask Overlord only fills the chat draft with the pinned spot.
     await page.getByTestId("conf-pinned-tag").getByRole("button", { name: "Ask Overlord" }).click();
     await page.getByTestId("conf-action-notice").waitFor();
     assert.match(await page.getByTestId("conf-action-notice").innerText(), /Nothing was sent/);
-    assert.match(await page.locator("#shell-v2-overlord-chat textarea").inputValue(), /Looking at: Seat 1, Model Alpha/);
+    assert.match(await page.locator("#shell-v2-overlord-chat textarea").inputValue(), /Looking at: Model 1, Model Alpha/);
 
     // 4. Pitch to Conference sends round (and enabled button stays readable)
     await page.getByLabel("Pitch").fill("Follow-up pitch text");
@@ -402,7 +402,7 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     await page.waitForTimeout(250);
     assert.equal(state.vsLogPosts.length, 1, "Take to Decide must file via /__vibesquad/vs-log");
     assert.equal(state.vsLogPosts[0].type, "needs-you");
-    assert.match(state.vsLogPosts[0].summary, /Conference Slate: Premise Review/);
+    assert.match(state.vsLogPosts[0].summary, /conference outcome: Premise Review/);
     assert.equal(state.vsLogPosts[0].text.includes("Keep the core loop"), false, "must not copy raw untrusted Slate body into decision card");
 
     // Same unchanged Slate again: reopens its card, never files a second one
@@ -481,10 +481,10 @@ test("Conference page: start on a topic, an unavailable seat never sticks the ro
 
     // The Slate reads as text and is edited only on purpose.
     await page.locator(".conf-mock-slate-head").click();
-    await page.getByRole("button", { name: "Edit the Slate" }).waitFor();
+    await page.getByRole("button", { name: "Edit the outcome" }).waitFor();
     await page.screenshot({ path: join(shotsDir, "finish-slate-1440.png") });
-    await page.getByRole("button", { name: "Edit the Slate" }).click();
-    assert.equal(await page.getByRole("textbox", { name: "Room Slate" }).inputValue(), state.room.slate);
+    await page.getByRole("button", { name: "Edit the outcome" }).click();
+    assert.equal(await page.getByRole("textbox", { name: "Outcome text" }).inputValue(), state.room.slate);
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.locator(".conf-mock-slate-head").click();
 
@@ -500,7 +500,7 @@ test("Conference page: start on a topic, an unavailable seat never sticks the ro
     await assertContrast(page, "problem", [".conf-mock-problem > span", ".conf-mock-seat-role[data-problem]", ".conf-points h3", ".conf-points li"], "rgb(33, 22, 61)");
     const lineupPatches = () => state.roomPatches.filter(p => p.lineup).length;
     const patches = lineupPatches();
-    await page.getByRole("button", { name: "Move seat 3 earlier" }).click();
+    await page.getByRole("button", { name: "Move Model Delta earlier" }).click();
     await page.getByText("Take Model Gamma out first").waitFor();
     assert.equal(lineupPatches(), patches, "an edit the server would refuse is not sent");
     await page.getByRole("button", { name: "Take it out" }).click();
@@ -517,11 +517,13 @@ test("Conference page: start on a topic, an unavailable seat never sticks the ro
     const start = page.getByTestId("conf-start");
     const go = start.getByRole("button", { name: "Start conference" });
     await start.getByTestId("conf-start-unavailable").waitFor();
-    assert.match(await start.getByTestId("conf-start-unavailable").innerText(), /Model Gamma: usage limit reached/);
+    assert.equal(await start.getByTestId("conf-start-unavailable").innerText(), "3 models can’t join: mostly usage limit reached", "one line until opened");
+    await start.getByTestId("conf-start-unavailable").locator("summary").click();
+    assert.match(await start.getByTestId("conf-start-unavailable").innerText(), /usage limit reached: Model Gamma/i);
     assert.equal(await go.isDisabled(), true, "no topic yet");
     await start.getByRole("textbox").fill("Should rivals exist?\nThink about pace.");
     // The last room's models are preselected, without the one that can't answer now.
-    assert.deepEqual(await start.locator("[aria-pressed=true]").evaluateAll(els => els.map(el => el.textContent)), ["1Model Alpha", "2Model Deltawrites the Slate"]);
+    assert.deepEqual(await start.locator("[aria-pressed=true]").evaluateAll(els => els.map(el => el.textContent)), ["1Model Alpha", "2Model Deltawrites the outcome"]);
     await start.getByRole("button", { name: /Model Beta/ }).click();
     await page.screenshot({ path: join(shotsDir, "finish-start-1440.png") });
     await assertContrast(page, "start", [".conf-start-label", ".conf-start-seat", ".conf-start-unavail", ".conf-start-hint"], "rgb(33, 22, 61)");
@@ -532,7 +534,7 @@ test("Conference page: start on a topic, an unavailable seat never sticks the ro
     await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
     // Refused at the start: one room, opened with its topic kept and the reason shown.
     await go.dblclick();
-    await page.getByText("The first round did not start: seat unavailable (capped)").waitFor();
+    await page.getByText("The first round did not start: one of the models can’t answer right now (usage limit reached).").waitFor();
     assert.equal(creates.length, 1, "a double press makes one room");
     assert.equal(creates[0].title, "Should rivals exist?");
     assert.deepEqual(creates[0].lineup.map(s => s.label), ["Model Alpha", "Model Delta", "Model Beta"]);
@@ -586,6 +588,8 @@ test("Conference page: no rooms opens the start form; a failed load can retry; a
     await openConference(page);
     await page.getByTestId("conf-orphaned").waitFor();
     assert.equal(await page.locator(".conf-thinking").count(), 0, "nobody is shown as thinking");
+    assert.equal(await page.getByTestId("conf-stop").count(), 0, "nothing is running, so there is nothing to stop");
+    await page.getByText("Cut off by a restart").waitFor();
     assert.equal(await page.getByRole("button", { name: "Mark interrupted" }).isVisible(), true);
     await page.screenshot({ path: join(shotsDir, "finish-orphaned-1440.png") });
   });

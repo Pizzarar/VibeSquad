@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { hasWebSearch } from "./councilAsk";
 import { conference, MAX_LINEUP, type Room, type RoomSummary, type Seat, type TraySeat } from "./conferenceRoomClient";
-import { plainSeatReason, topicTitle } from "./conferenceRoomLogic";
+import { modelName, plainRoomError, topicTitle, unavailableGroups, unavailableLine } from "./conferenceRoomLogic";
 import { watchSeats } from "./seatWatch";
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+const errorText = (error: unknown) => plainRoomError(error instanceof Error ? error.message : String(error));
 const seatKey = (seat: Pick<Seat, "provider" | "model">) => `${seat.provider}/${seat.model}`;
 
 /** Start a conference from one page: a topic, the models that answer it in order, then Start. */
@@ -83,7 +83,7 @@ export function ConferenceStartForm({ squad, lastLineup, onCreated, onCancel }: 
       <textarea id="conf-start-topic" ref={topicBox} className="mock-well" autoFocus rows={5} value={topic} disabled={busy}
         placeholder="Write the question or idea. The first line becomes the room name." onChange={e => setTopic(e.target.value)} />
       <fieldset disabled={busy}>
-        <legend className="conf-start-label">Who answers? They speak in the order you pick them, and the last one writes the Slate.</legend>
+        <legend className="conf-start-label">Who answers? They speak in the order you pick them, and the last one writes the outcome.</legend>
         {!seats && !seatsError && <p role="status">Checking which models can answer…</p>}
         {seatsError && <p className="conf-warning" role="alert">{seatsError}{" "}
           <button type="button" className="mock-t" onClick={() => setAttempt(n => n + 1)}>Check again</button></p>}
@@ -94,22 +94,22 @@ export function ConferenceStartForm({ squad, lastLineup, onCreated, onCancel }: 
               <button key={seatKey(seat)} type="button" className="conf-start-seat" data-testid="conf-start-seat" aria-pressed={at >= 0}
                 disabled={busy || (at < 0 && lineup.length >= MAX_LINEUP)} onClick={() => toggle(seat)}>
                 <span className="conf-start-num" aria-hidden="true">{at >= 0 ? at + 1 : "+"}</span>
-                {seat.label}
-                {hasWebSearch(seat.toolsAllowed) && <small>web</small>}
-                {at >= 0 && at === lineup.length - 1 && <small>writes the Slate</small>}
+                <span title={seat.label}>{modelName(seat)}</span>
+                {hasWebSearch(seat.toolsAllowed) && <small>web search</small>}
+                {at >= 0 && at === lineup.length - 1 && <small>writes the outcome</small>}
               </button>
             );
           })}
-          {pending.map(seat => <span key={seatKey(seat)} className="conf-start-off" role="status">{seat.label}: checking…</span>)}
+          {pending.map(seat => <span key={seatKey(seat)} className="conf-start-off" role="status">{modelName(seat)}: checking…</span>)}
         </div>
         {seats && !ready.length && !pending.length && (
           <p className="conf-warning" role="status" data-testid="conf-start-none">No model can answer right now. You can save the topic and start it later.</p>
         )}
         {unavailable.length > 0 && (
-          <div className="conf-start-unavail" data-testid="conf-start-unavailable">
-            <strong>Can’t answer now</strong>
-            <ul>{unavailable.map(seat => <li key={seatKey(seat)} title={seat.reason}>{seat.label}: {plainSeatReason(seat.reason)}</li>)}</ul>
-          </div>
+          <details className="conf-start-unavail" data-testid="conf-start-unavailable">
+            <summary>{unavailableLine(unavailable)}</summary>
+            <ul>{unavailableGroups(unavailable).map(({ reason, names }) => <li key={reason}><strong>{reason}:</strong> {names.join(", ")}</li>)}</ul>
+          </details>
         )}
       </fieldset>
       {error && <p className="conf-warning" role="alert">{error}</p>}

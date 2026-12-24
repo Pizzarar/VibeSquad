@@ -6,11 +6,87 @@ export function plainSeatReason(reason?: string): string {
   if (!text) return "unavailable right now";
   if (/^capped\b/i.test(text)) return "usage limit reached";
   if (/^disabled\b/i.test(text)) return "switched off";
-  if (/no isolated auth/i.test(text)) return "its sign-in can't be kept separate for a conference";
+  if (/no isolated auth/i.test(text)) return "its sign-in doesn't work in conferences yet";
   if (/tools-off mode|not covered by the tools-off probe/i.test(text)) return "not set up for conferences";
   if (/not the tools-off-probed version/i.test(text)) return "its app was updated and needs a safety check first";
   if (/could not read|no recognizable version|launcher script|changed while/i.test(text)) return "its app didn't answer the check";
   return text;
+}
+
+/** Why a model gave no answer, in one plain clause. The full message stays in the opened reply. */
+export function plainReplyError(error?: string): string {
+  const text = error?.trim() ?? "";
+  if (/quota|usage limit|rate.?limit|\b429\b|\bcapped\b/i.test(text)) return "usage limit reached";
+  if (/\b401\b|unauthori[sz]ed|not (?:logged|signed) in|sign-?in|authenticat/i.test(text)) return "it needs to be signed in again";
+  if (/guest runner unavailable|ENOENT|spawn /i.test(text)) return "it could not be started";
+  return text.split(/\r?\n/)[0].replace(/^(?:error:\s*)+/i, "").trim();
+}
+
+/** Server refusals the owner can meet, in plain words. Anything else passes through unchanged. */
+export function plainRoomError(message: string): string {
+  const seat = /^seat unavailable \((.*)\)$/.exec(message)?.[1];
+  if (seat !== undefined) return `one of the models can’t answer right now (${plainSeatReason(seat)}).`;
+  if (/^no live RiffBot/i.test(message)) return "RiffBot is not running for this project. Use Ask Overlord instead.";
+  if (message === "round in progress") return "A round is still running. Wait for it to finish or press Stop.";
+  if (message === "room slate is empty") return "There is no outcome yet.";
+  return message;
+}
+
+/** One line of model Markdown as plain text: no heading, list, bold or code marks. */
+export const plainLine = (line: string): string => line.trim()
+  .replace(/^(?:#{1,6}\s+|>\s*|[-*]\s+)+/, "").replace(/\s+#+$/, "")
+  .replace(/\*\*(.+?)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").trim();
+
+const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" });
+
+/** The start of a reply for its closed row: whole sentences until it says something, not just "Agreed." */
+export function replyPreview(text: string): string {
+  const line = text.split(/\r?\n/).filter(raw => !/^\s*(?:```|~~~|\|)/.test(raw)).map(plainLine).filter(raw => /[\p{L}\p{N}]/u.test(raw)).join(" ").slice(0, 600);
+  let out = "";
+  for (const { segment } of sentences.segment(line)) {
+    out += segment;
+    if (out.trim().length >= 60) break;
+  }
+  return out.trim();
+}
+
+const NAME_PARTS: Record<string, string> = { gpt: "GPT", glm: "GLM", deepseek: "DeepSeek", minimax: "MiniMax" };
+
+/** A model's name for people: "opencode-go/deepseek-v4.1-flash" reads "DeepSeek V4.1 Flash". A label that is already a name stays. */
+export function modelName(seat: Pick<Seat, "label">): string {
+  const label = seat.label.trim();
+  if (!label || /[\sA-Z]/.test(label)) return label;
+  const name = label.slice(label.lastIndexOf("/") + 1)
+    .replace(/(^|-)(\d+)-(\d+)(?=-|$)/g, "$1$2.$3")
+    .split(/[-:]/).filter(Boolean)
+    .map(part => NAME_PARTS[part] ?? (/^\d+b$/.test(part) ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
+    .join(" ");
+  return name || label;
+}
+
+/** The models' own text with this room's raw model labels swapped for their names, whole labels only. */
+export function withModelNames(text: string, lineup: readonly Pick<Seat, "label">[]): string {
+  const names = new Map(lineup.map(seat => [seat.label, modelName(seat)]).filter(([label, name]) => label && label !== name) as [string, string][]);
+  if (!names.size) return text;
+  const labels = [...names.keys()].sort((a, b) => b.length - a.length).map(label => label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return text.replace(new RegExp(`(?<![\\w/.-])(?:${labels.join("|")})(?![\\w/-]|\\.\\w)`, "g"), label => names.get(label) ?? label);
+}
+
+/** Models that cannot answer, grouped by plain reason, the most common reason first. */
+export function unavailableGroups(seats: readonly TraySeat[]): { reason: string; names: string[] }[] {
+  const groups = new Map<string, string[]>();
+  for (const seat of seats) {
+    const reason = plainSeatReason(seat.reason);
+    groups.set(reason, [...groups.get(reason) ?? [], modelName(seat)]);
+  }
+  return [...groups].map(([reason, names]) => ({ reason, names })).sort((a, b) => b.names.length - a.names.length);
+}
+
+/** The one line that stands in for every model that cannot answer. */
+export function unavailableLine(seats: readonly TraySeat[]): string {
+  const groups = unavailableGroups(seats);
+  const count = `${seats.length} ${seats.length === 1 ? "model" : "models"} can’t join`;
+  return groups.length ? `${count}: ${groups.length > 1 ? "mostly " : ""}${groups[0].reason}` : count;
 }
 
 export type SeatProblem = { index: number; label: string; reason: string; detail: string };
@@ -21,7 +97,7 @@ export function seatProblems(lineup: readonly Seat[], seats: readonly TraySeat[]
   return lineup.flatMap((seat, index) => {
     const live = seats.find(s => s.provider === seat.provider && s.model === seat.model);
     if (live?.available || live?.pending) return [];
-    return [{ index, label: seat.label, detail: live?.reason ?? "", reason: live ? plainSeatReason(live.reason) : "no longer offered" }];
+    return [{ index, label: modelName(seat), detail: live?.reason ?? "", reason: live ? plainSeatReason(live.reason) : "no longer offered" }];
   });
 }
 
@@ -64,7 +140,8 @@ export function readableMarkdown(text: string): string {
     if (/^\s*(```|~~~)/.test(line)) { fenced = !fenced; return line; }
     if (fenced) return line;
     const heading = /^\s{0,3}#{1,6}\s+(.+?)\s*#*$/.exec(line)?.[1];
-    if (heading) return `**${heading.replace(/\*\*/g, "")}**`;
+    // Older outcomes carry the server's own heading, which calls the models seats.
+    if (heading) return `**${heading.replace(/\*\*/g, "").replace(/^Where the seats (agree|disagree)$/i, "Where the models $1")}**`;
     return line.replace(/^(\s*)[-*]\s+/, "$1• ");
   }).join("\n");
 }
@@ -83,12 +160,12 @@ export function roomTranscript(room: Room): string {
     out.push(`## Round ${i + 1}`, "### Owner", round.owner);
     if (round.images?.length) out.push(`Images: ${round.images.map(image => image.name).join(", ")}`);
     for (const reply of round.replies) {
-      out.push(`### ${reply.seat.label}`, reply.status === "ok" ? reply.text
+      out.push(`### ${modelName(reply.seat)}`, reply.status === "ok" ? reply.text
         : `_No answer: ${reply.error || (reply.status === "timeout" ? "timed out" : "failed")}_`);
     }
     if (round.status !== "done") out.push(`_Round ${round.status === "running" ? "still running" : round.status}._`);
   });
-  if (room.slate.trim()) out.push("## Slate", room.slate);
+  if (room.slate.trim()) out.push("## Outcome", room.slate);
   return out.join("\n\n") + "\n";
 }
 

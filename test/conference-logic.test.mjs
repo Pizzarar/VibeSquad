@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { plainSeatReason, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
+import { modelName, plainReplyError, plainRoomError, replyPreview, withModelNames, plainSeatReason, unavailableGroups, unavailableLine, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
 import { resolveConferenceSeats } from "../src/conferenceLaunch.ts";
 
 test("slatePoints reads only the Slate's own agree/disagree sections and never guesses", () => {
@@ -33,7 +33,7 @@ test("topicTitle, transcript and file name", () => {
   const s = { label: "Alpha" };
   const text = roomTranscript({ title: "T", slate: "Final", rounds: [{ owner: "Go", status: "stopped", replies: [
     { seat: s, status: "ok", text: "Yes" }, { seat: { label: "Beta" }, status: "error", text: "", error: "quota" }] }] });
-  assert.equal(text, "# T\n\n## Round 1\n\n### Owner\n\nGo\n\n### Alpha\n\nYes\n\n### Beta\n\n_No answer: quota_\n\n_Round stopped._\n\n## Slate\n\nFinal\n");
+  assert.equal(text, "# T\n\n## Round 1\n\n### Owner\n\nGo\n\n### Alpha\n\nYes\n\n### Beta\n\n_No answer: quota_\n\n_Round stopped._\n\n## Outcome\n\nFinal\n");
   assert.equal(transcriptFileName("Été: plan / v2"), "ete-plan-v2.md");
   assert.equal(transcriptFileName("???"), "conference.md");
 });
@@ -45,4 +45,42 @@ test("readableMarkdown turns headings and bullets into plain marks, never inside
 test("a launch card finds a model by the last part of its id", () => {
   const grok = { label: "Grok", model: "grok-sub/grok-4.7", available: true };
   assert.deepEqual(resolveConferenceSeats(["grok-4.7", "4.7"], [grok]), { resolved: [grok], unknown: ["4.7"], unavailable: [], pending: [] });
+});
+
+test("model names read as names, and a label that is already one stays", () => {
+  const names = { "gpt-6.2-sol": "GPT 6.2 Sol", "opencode-go/deepseek-v4.1-flash": "DeepSeek V4.1 Flash", "ollama/qwen3-coder:30b": "Qwen3 Coder 30B",
+    "grok-sub/grok-4.7": "Grok 4.7", "gemini-4-carbon": "Gemini 4 Carbon", "claude-opus-5-5-high": "Claude Opus 5.5 High", "Fable 5.2": "Fable 5.2", "": "", "x/": "x/" };
+  for (const [label, name] of Object.entries(names)) assert.equal(modelName({ label }), name);
+});
+
+test("models that can't join fold into one line, grouped by reason", () => {
+  const off = (label, reason) => ({ provider: "p", model: label, family: "f", label, available: false, reason });
+  const seats = [off("gpt-6-sol", "capped"), off("glm-5.3", "unavailable: no tools-off mode"), off("gpt-5.4", "unavailable: no tools-off mode")];
+  assert.equal(unavailableLine(seats), "3 models can’t join: mostly not set up for conferences");
+  assert.equal(unavailableLine(seats.slice(0, 1)), "1 model can’t join: usage limit reached");
+  assert.equal(unavailableLine([]), "0 models can’t join");
+  assert.deepEqual(unavailableGroups(seats), [
+    { reason: "not set up for conferences", names: ["GLM 5.3", "GPT 5.4"] }, { reason: "usage limit reached", names: ["GPT 6 Sol"] }]);
+});
+
+test("a failed reply and a refused start say why in plain words", () => {
+  assert.equal(plainReplyError("error: Individual quota reached. Please upgrade your subscription.\nAGY_ERROR"), "usage limit reached");
+  assert.equal(plainReplyError("error: socket closed\nstack"), "socket closed");
+  assert.equal(plainReplyError(undefined), "");
+  assert.equal(plainRoomError("seat unavailable (capped)"), "one of the models can’t answer right now (usage limit reached).");
+  assert.equal(plainRoomError("anything else"), "anything else");
+});
+
+test("a closed reply shows plain text and more than a one-word sentence", () => {
+  assert.equal(replyPreview("## Premise\n**The town remembers what you built.** Every shortcut comes back."), "Premise The town remembers what you built. Every shortcut comes back.");
+  assert.equal(replyPreview("Agreed. One dense town is the right call for this game, and I would drop the crane. More."), "Agreed. One dense town is the right call for this game, and I would drop the crane.");
+  assert.equal(replyPreview("```\n```"), "");
+  assert.equal(replyPreview(""), "");
+});
+
+test("raw model labels in the outcome read as names, whole labels only", () => {
+  const lineup = [{ label: "gpt-6.3-astra" }, { label: "grok-sub/grok-4.7" }, { label: "Fable 5.2" }];
+  assert.equal(withModelNames("gpt-6.3-astra and grok-sub/grok-4.7. Not gpt-6.3-astra-mini; Fable 5.2 agrees with gpt-6.3-astra.", lineup),
+    "GPT 6.3 Astra and Grok 4.7. Not gpt-6.3-astra-mini; Fable 5.2 agrees with GPT 6.3 Astra.");
+  assert.equal(withModelNames("same", []), "same");
 });

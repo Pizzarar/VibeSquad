@@ -1062,12 +1062,6 @@ html[data-skin="final-mock"] .conf-mock-reply-act {
   flex: none;
   font-size: 13px;
   color: var(--text);
-  visibility: hidden;
-}
-html[data-skin="final-mock"] .conf-mock-reply-row:hover .conf-mock-reply-act,
-html[data-skin="final-mock"] .conf-mock-reply-row:focus-visible .conf-mock-reply-act,
-html[data-skin="final-mock"] .conf-mock-reply-row[aria-expanded="true"] .conf-mock-reply-act {
-  visibility: visible;
 }
 html[data-skin="final-mock"] .conf-mock-answer {
   margin: 2px 8px 8px 52px;
@@ -1271,9 +1265,11 @@ html[data-skin="final-mock"] .conf-start-unavail ul {
   margin: 4px 0 0;
   padding: 0;
   list-style: none;
-  columns: 2 260px;
 }
-html[data-skin="final-mock"] .conf-start-unavail li { break-inside: avoid; padding: 2px 0; }
+html[data-skin="final-mock"] .conf-start-unavail li { padding: 2px 0; overflow-wrap: anywhere; }
+html[data-skin="final-mock"] .conf-start-unavail li strong { display: inline-block; font-weight: 600; }
+html[data-skin="final-mock"] .conf-start-unavail li strong::first-letter { text-transform: uppercase; }
+html[data-skin="final-mock"] .conf-start-unavail summary { width: fit-content; cursor: pointer; }
 html[data-skin="final-mock"] .conf-start-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 6px; }
 html[data-skin="final-mock"] .conf-start-actions .mock-b1:disabled {
   border-image-source: none;
@@ -1321,6 +1317,23 @@ html[data-skin="final-mock"] .conf-points p { margin: 0; }
 html[data-skin="final-mock"] .conf-points > p, html[data-skin="final-mock"] .conf-points div > p { color: var(--mock-body); }
 
 html[data-skin="final-mock"] .conf-mock-slate-drawer { max-height: 42vh; overflow: auto; }
+/* The open outcome takes the portraits' room, so the rounds and the question box stay in view. */
+html[data-skin="final-mock"] .conf-mock-main:has(.conf-mock-slate-drawer:not([hidden])) .conf-mock-sun { display: none; }
+html[data-skin="final-mock"] .conf-mock-main:has(.conf-mock-slate-drawer:not([hidden])) .conf-mock-lineup { min-height: 0; }
+/* It shrinks before it pushes the question box off the page. */
+html[data-skin="final-mock"] .conf-mock-main > .conf-mock-slate:has(.conf-mock-slate-drawer:not([hidden])) {
+  flex: 0 1 auto;
+  min-height: 160px;
+  display: flex;
+  flex-direction: column;
+}
+html[data-skin="final-mock"] .conf-mock-main > .conf-mock-slate .conf-mock-slate-bar { flex: none; }
+/* Narrow windows: four models fit side by side instead of cutting the last one. */
+@media (max-width: 1240px) {
+  html[data-skin="final-mock"] .conf-mock-seat, html[data-skin="final-mock"] .conf-mock-win button.conf-mock-seat-card { width: 144px; }
+  html[data-skin="final-mock"] .conf-mock-seat-title { max-width: 144px; white-space: normal; text-align: center; }
+  html[data-skin="final-mock"] .conf-mock-seats:has(> li:nth-child(4)) + .conf-mock-free { display: none; }
+}
 html[data-skin="final-mock"] .conf-mock-slate-form[hidden] { display: none; }
 html[data-skin="final-mock"] .conf-mock-slate-read { display: grid; gap: 10px; justify-items: start; max-width: 90ch; font-size: 14px; }
 html[data-skin="final-mock"] .conf-mock-slate-read .tl-guest-md { color: var(--text); }
@@ -1349,3 +1362,5 @@ html[data-skin="final-mock"] .conf-mock-relay > .conf-relay-head {
   html[data-skin="final-mock"] .conf-mock-token-note { flex-wrap: wrap; }
   html[data-skin="final-mock"] .conf-mock-empty-wrap { padding: 14px; }
 }
+
+html[data-skin="final-mock"] div.conf-mock-reply-row[data-testid="conf-closed-reply"] { cursor: pointer; }
