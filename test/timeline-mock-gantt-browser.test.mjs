@@ -621,6 +621,27 @@ test("one feature open at a time, and the button says which piece it opens", { s
   });
 });
 
+test("a piece on a shared row offers only its own next step, never its sister's", { skip, timeout: 90_000 }, async t => {
+  const fixture = makePiecesFixture();
+  const held = (workId, nextAction, blockReason) => ({ workId, project: "vibesquad", lane: "ui", state: "held", nextAction, blockReason, heldAt: iso(DEMO_NOW - HR), updatedAt: iso(DEMO_NOW - HR) });
+  fixture.work = [held("pay-form", "Card form", "Ready for you to try"), held("pay-colour", "Button colour", "Pick a colour")];
+  fixture.promises = [{ project: "vibesquad", lane: "ui", proposalId: "prop-pay", title: "Pay by card", revision: 1, state: "in-progress", workIds: ["pay-form", "pay-colour"] }];
+  await openFixturePage(t, fixture, { width: 1440, height: 780 }, async ({ page }) => {
+    const gantt = page.getByTestId("feature-gantt");
+    const row = gantt.locator(".fg-row", { hasText: "Pay by card" });
+    if (await row.getAttribute("aria-expanded") !== "true") await row.click();
+    const sel = gantt.getByTestId("fg-selected");
+    const buttons = async () => (await sel.locator(".mock-b1").allInnerTexts()).map(s => s.trim());
+    assert.deepEqual((await buttons()).sort(), ["Go to Decide: Pick a colour", "Go to Decide: Ready for you to try"], "nothing picked: every ask of the open feature");
+    await gantt.getByTestId("fg-piece").filter({ hasText: "Card form" }).click();
+    assert.deepEqual(await buttons(), ["Try it"]);
+    assert.doesNotMatch(await sel.innerText(), /Waits for/);
+    await gantt.getByTestId("fg-piece").filter({ hasText: "Button colour" }).click();
+    assert.deepEqual(await buttons(), ["Go to Decide"]);
+    assert.match(await sel.innerText(), /Waits for\s+You/);
+  });
+});
+
 test("a feature of twelve pieces stays readable: every segment and scarab apart, eight pieces listed, no scrolling", { skip, timeout: 90_000 }, async t => {
   const shot = SHOTS ? path.join(SHOTS, "timeline-example-12-pieces-1440x780-dark-open.png") : "";
   await openFixturePage(t, makeTwelveFixture(), { width: 1440, height: 780, shot }, async ({ page }) => {

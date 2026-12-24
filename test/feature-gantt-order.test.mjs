@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { barPieces, FINISHED_FOLD_KEY, foldedLabel, leadPiece, MORE_FOLD_KEY, pieceUnit, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold } from "../src/featureGanttOrder.ts";
+import { barPieces, FINISHED_FOLD_KEY, foldedLabel, leadPiece, MORE_FOLD_KEY, pieceUnit, piecesDomId, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold } from "../src/featureGanttOrder.ts";
 import { groupCategory } from "../src/featureGroups.ts";
 
 const pieces = (...states) => states.map((state, i) => ({ key: `p${i}`, state }));
@@ -92,4 +92,11 @@ test("folds: closed until opened, remembered apart, and a blocked store changes 
   const blocked = () => { throw new Error("SecurityError"); };
   assert.equal(readFold(blocked, MORE_FOLD_KEY), false);
   assert.doesNotThrow(() => writeFold(blocked, MORE_FOLD_KEY, true));
+});
+
+test("piecesDomId: no spaces or colons, and no two keys share one", () => {
+  const all = ["feature:new look", "feature:new_look", "feature:new-look", "feature:new_20_look", "promise:új é", "feature:"];
+  const ids = all.map(piecesDomId);
+  for (const id of ids) assert.match(id, /^fg-pieces-[A-Za-z0-9_]*$/);
+  assert.equal(new Set(ids).size, all.length);
 });

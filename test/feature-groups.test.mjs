@@ -252,3 +252,71 @@ test("one id in two lanes stays two units, and a hidden lane's units join a feat
   assert.equal(only(two.out).pieces.length, 3);
   assert.equal(build({ lanes, laneNext: { [`${P}/back`]: [plan("h", "todo")] } }).out.groups.length, 0);
 });
+
+test("finished work is live only when its landing is recorded: finished only, live only, and both in one feature", () => {
+  const done = (id, over = {}) => work(id, "done", { nextAction: `Work ${id}`, updatedAt: iso(ago(2)), ...over });
+  const shipped = { publish: { state: "published", sha: "a".repeat(40), at: iso(ago(1)) } };
+  const get = (...items) => build({ work: items }).out;
+
+  const finished = get(done("w1"));
+  assert.deepEqual(brief(only(finished)).states, ["built"]);
+  assert.equal(finished.groups[0].statusLine, "All built, not live yet");
+  assert.deepEqual([finished.live.length, finished.counts.builtNotLive], [0, 1]);
+
+  const live = get(done("w2", shipped));
+  assert.deepEqual([live.groups.length, live.live.map((g) => g.statusLine), live.counts.builtNotLive], [0, ["Live"], 0]);
+
+  const both = build({ laneFeatureUnits: lane(plan("w1", "done"), plan("w2", "done")), work: [done("w1"), done("w2", shipped)] }).out;
+  assert.deepEqual(stateOf(only(both)), { "Goal w1": "built", "Goal w2": "live" });
+  assert.deepEqual([both.live.length, both.counts.builtNotLive], [0, 1]);
+});
+
+test("finished work whose landing history records only under its branch is live", () => {
+  const { out } = build({ work: [work("w1", "done", { nextAction: "Work w1", updatedAt: iso(ago(2)) })],
+    laneNext: lane(plan("w1", "running", { feature: undefined, branch: "br-1" })),
+    history: [unit("br-1", { landedAt: ago(1), landedSha: "c".repeat(40) })] });
+  assert.deepEqual([...out.groups, ...out.live].flatMap((g) => g.pieces.map((p) => p.state)), ["live"]);
+});
+
+test("each piece carries its own asks, and an ask no piece owns gets a piece of its own", () => {
+  const asks = (id, unit, reason) => ({ ...worker(id, { feature: "Shop" }, { cwd: wt(unit), status: "idle" }), attention: { tone: "permission", reason } });
+  const members = [asks("a", "s1", "Pick a colour"), asks("b", "s2", "Pick a size"), worker("c", { feature: "Shop" }, { cwd: wt("s3") })];
+  const { timing, out } = build({ members });
+  const idsOf = (g) => Object.fromEntries(g.pieces.map((p) => [p.key.split("#")[1] ?? "row", p.actionableItems.map((i) => i.id)]));
+  assert.deepEqual(idsOf(only(out)), { s1: ["a"], s2: ["b"], s3: [] });
+
+  const row = timing.timeline.shown[0];
+  row.agentIds.push("lead");
+  row.actionableItems.push({ kind: "ask-agent", id: "lead", text: "Which page first?" });
+  const defs = [{ id: "core", name: "Core" }];
+  const again = groupFeatures(timing, { projectId: P, views: [{ team: { id: P, lanes: defs }, lanes: [{ lane: defs[0], members }] }] });
+  assert.deepEqual(idsOf(only(again)), { s1: ["a"], s2: ["b"], s3: [], row: ["lead"] });
+  assert.equal(only(again).pieces.find((p) => p.agentIds.includes("lead")).state, "waiting");
+
+  const single = build({ members: members.slice(0, 1) }).out;
+  assert.deepEqual(only(single).pieces.map((p) => p.actionableItems.map((i) => i.id)), [["a"]]);
+});
+
+test("held work items of one promise each keep their own ask", () => {
+  const held = (id, blockReason) => work(id, "held", { heldAt: iso(ago(1)), nextAction: `Work ${id}`, blockReason });
+  const { out } = build({ promises: [promise("prop-1", "Pay by card", { workIds: ["w1", "w2"] })], work: [held("w1", "Ready for you to try"), held("w2", "Pick a colour")] });
+  assert.deepEqual(only(out).pieces.map((p) => [p.state, p.actionableItems.map((i) => [i.id, i.text])]),
+    [["waiting", [["w1", "Ready for you to try"]]], ["waiting", [["w2", "Pick a colour"]]]]);
+});
+
+test("a work item of a shared row with no agent reads as its record says: finished, live, not started or idle", () => {
+  const items = [
+    work("w-run", "running", { nextAction: "Run" }), work("w-done", "done", { nextAction: "Done" }), work("w-queued", "queued", { nextAction: "Queued" }),
+    work("w-live", "done", { nextAction: "Shipped", publish: { state: "published", sha: "a".repeat(40) } }),
+    work("w-landed", "done", { nextAction: "Landed" }), work("w-review", "evidence-ready", { nextAction: "Review" }),
+  ];
+  const history = [unit("w-landed", { landedAt: ago(1), landedSha: "d".repeat(40) })];
+  const members = [worker("a", { unit: "w-run" })], defs = [{ id: "core", name: "Core" }];
+  const { timing } = build({ members, work: items, history });
+  const row = timing.timeline.shown.find((r) => r.agentIds.includes("a"));
+  row.workIds = items.map((w) => w.workId);
+  const out = groupFeatures(timing, { projectId: P, status: { projects: {}, work: items }, history: { generatedAt: now, units: history },
+    views: [{ team: { id: P, lanes: defs }, lanes: [{ lane: defs[0], members }] }] });
+  const states = Object.fromEntries([...out.groups, ...out.live].flatMap((g) => g.pieces).filter((p) => p.key.startsWith(`${row.key}#`)).map((p) => [p.key.split("#")[1], p.state]));
+  assert.deepEqual(states, { "w-run": "building", "w-done": "built", "w-queued": "notStarted", "w-live": "live", "w-landed": "live", "w-review": "idle" });
+});

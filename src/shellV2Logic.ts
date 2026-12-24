@@ -150,7 +150,7 @@ export type TimelineHistory = { generatedAt: number; units: TimelineHistoryUnit[
 export type SchedulerStatus = {
   projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
   laneNext?: Record<string, SchedulerLaneNextUnit[]>;
-  /** Finished and blocked units that name a feature, keyed like laneNext. Not work to do: only a feature's pieces read them. */
+  /** Units that name a feature and are not in laneNext: next-up past its cap, blocked, finished. Keyed like laneNext; only a feature's pieces read them. */
   laneFeatureUnits?: Record<string, SchedulerLaneNextUnit[]>;
   laneBlocked?: Record<string, SchedulerLaneBlockedUnit[]>;
   laneBlockedTotal?: Record<string, number>;

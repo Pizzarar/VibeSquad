@@ -66,3 +66,6 @@ export function foldedLabel(folded: readonly Pick<FeatureGroup, "pieces">[], cat
 }
 
 export const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
+
+/** A DOM id for a feature's piece list. Keys hold spaces and colons, which aria-controls cannot name; two keys never share an id. */
+export const piecesDomId = (key: string): string => `fg-pieces-${key.replace(/[^A-Za-z0-9]/g, c => `_${c.charCodeAt(0).toString(16)}_`)}`;

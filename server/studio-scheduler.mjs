@@ -307,15 +307,15 @@ function listPromises(cfg, work, opts) {
 }
 
 // Units per lane from docs/lanes/<lane>/TASKS.json, keyed `<project>/<lane>`.
-// laneNext: next-up units. It is a short "what is next" list, so units without a feature stop at 5; the ones that name a feature are pieces
-// of a Timeline row, and a missing piece would make its bar wrong, so they get a bound of their own (100 per lane, over both lists).
-// laneFeatureUnits: the finished and blocked units of features. Kept apart because every laneNext reader shows its entries as still to do.
+// laneNext: next-up units. Every reader shows it as a short "what is next" list, so it stops at 5, with or without a feature.
+// laneFeatureUnits: the other units that name a feature (next-up past the 5, blocked, finished), at most 100 a lane. Only a feature's pieces
+// read them: a missing one would make its Timeline bar wrong.
 const LANE_NEXT_CAP = 5;
 const LANE_FEATURE_CAP = 100;
 const LINK_MAX = 200;
 const linkText = v => (typeof v === "string" ? v.trim().slice(0, LINK_MAX) : "");
-function laneUnitRow(u) {
-  const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter(d => typeof d === "string" && d.trim()).map(d => d.trim()) : [];
+function laneUnitRow(u, withDeps) {
+  const dependsOn = withDeps && Array.isArray(u.dependsOn) ? u.dependsOn.filter(d => typeof d === "string" && d.trim()).map(d => d.trim()) : [];
   const feature = linkText(u.feature), branch = linkText(u.branch);
   return {
     id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo"),
@@ -329,7 +329,7 @@ function listLaneUnits(cfg, opts) {
       const dir = String(l.id || "vibesquad").trim().replace(/[^A-Za-z0-9_-]+/g, "-") || "vibesquad";
       const all = readOpenUnitsSync(join(base, "docs", "lanes", dir, "TASKS.json"), base, doc => (Array.isArray(doc?.units) ? doc.units : []));
       const { next, rest } = timelineUnitsOf(all, LANE_NEXT_CAP, LANE_FEATURE_CAP);
-      const key = `${t.id}/${l.id}`, nextRows = next.map(laneUnitRow), restRows = rest.map(laneUnitRow);
+      const key = `${t.id}/${l.id}`, nextRows = next.map(u => laneUnitRow(u, true)), restRows = rest.map(u => laneUnitRow(u, false));
       if (nextRows.length) laneNext[key] = nextRows;
       if (restRows.length) laneFeatureUnits[key] = restRows;
     } catch { /* bad lane path: omitted */ }

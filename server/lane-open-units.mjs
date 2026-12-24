@@ -20,18 +20,16 @@ export const nextUnitsOf = (doc) => openUnitsOf(doc).filter(u => NEXT_UNIT.has(S
 const featureOf = (u) => (typeof u?.feature === "string" ? u.feature.trim() : "");
 const statusOf = (u) => String(u?.status ?? "todo").trim().toLowerCase();
 /**
- * What the Timeline gets from one lane's units. `next`: the first `nextCap` next-up units, plus every next-up unit that names a feature.
- * `rest`: the finished and blocked units that name a feature, so a feature's bar counts all of its pieces. Dropped or superseded units are
- * no piece. Units with a feature stop at `featureCap` over both lists; unfinished ones go first, then the newest finished ones.
+ * What the Timeline gets from one lane's units. `next`: the first `nextCap` next-up units, with or without a feature.
+ * `rest`: every other unit that names a feature, so a feature's bar counts all of its pieces: next-up ones past the cap first, then blocked,
+ * then the newest finished, `featureCap` at most. Dropped or superseded units are no piece.
  */
 export function timelineUnitsOf(units, nextCap, featureCap) {
-  let plain = 0, left = featureCap;
-  const next = nextUnitsOf({ units }).filter(u => (featureOf(u) ? left-- > 0 : plain++ < nextCap));
-  left = Math.max(0, left);
+  const open = nextUnitsOf({ units }), next = open.slice(0, nextCap);
   const named = (status) => units.filter(u => u && typeof u === "object" && featureOf(u) && statusOf(u) === status);
-  const blocked = named("blocked").slice(0, left);
-  const room = left - blocked.length;
-  return { next, rest: [...blocked, ...(room ? named("done").slice(-room) : [])] };
+  const unfinished = [...open.slice(nextCap).filter(featureOf), ...named("blocked")].slice(0, featureCap);
+  const room = featureCap - unfinished.length;
+  return { next, rest: [...unfinished, ...(room > 0 ? named("done").slice(-room) : [])] };
 }
 
 /**

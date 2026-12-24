@@ -54,26 +54,29 @@ test("cap 5 per lane; same-named lanes in different projects stay separate", () 
   assert.equal(laneNext["other/art"].length, 5);
 });
 
-test("a unit's feature and branch are sent; feature units pass the cap of 5, finished and blocked ones go in their own list", () => {
+test("a unit's feature and branch are sent; the cap of 5 holds for feature units too, and those past it go in their own list with blocked and finished ones", () => {
   const f = (id, status, over = {}) => ({ ...u(id, status), feature: " New look ", branch: `br-${id}`, ...over });
   const opts = setup({ web: { units: [f("done1", "done"), f("gone", "superseded"), u("plainDone", "done"), f("stuck", "blocked"),
-    ...Array.from({ length: 7 }, (_, i) => u(`p${i}`, "todo")), ...Array.from({ length: 11 }, (_, i) => f(`f${i}`, "running")), f("bad", "todo", { feature: 7, branch: null })] } });
+    ...Array.from({ length: 7 }, (_, i) => u(`p${i}`, "todo")), ...Array.from({ length: 11 }, (_, i) => f(`f${i}`, "running")), f("bad", "todo", { feature: 7, branch: null })] },
+    art: { units: Array.from({ length: 7 }, (_, i) => f(`a${i}`, "running", { dependsOn: ["x"] })) } });
   const st = scheduler.schedulerStatus({ ...opts, project: "site" });
   const next = st.laneNext["site/web"];
-  assert.deepEqual(next.map(x => x.id), [...Array.from({ length: 5 }, (_, i) => `p${i}`), ...Array.from({ length: 11 }, (_, i) => `f${i}`)]);
-  assert.deepEqual(next.at(-1), { id: "f10", goal: "goal f10", status: "running", feature: "New look", branch: "br-f10" });
-  assert.deepEqual(st.laneFeatureUnits["site/web"].map(x => [x.id, x.status, x.feature]), [["stuck", "blocked", "New look"], ["done1", "done", "New look"]]);
+  assert.deepEqual(next.map(x => x.id), ["p0", "p1", "p2", "p3", "p4"]);
+  assert.deepEqual(st.laneFeatureUnits["site/web"].map(x => [x.id, x.status]), [...Array.from({ length: 11 }, (_, i) => [`f${i}`, "running"]), ["stuck", "blocked"], ["done1", "done"]]);
+  assert.deepEqual(st.laneNext["site/art"].map(x => x.id), ["a0", "a1", "a2", "a3", "a4"]);
+  assert.deepEqual(st.laneNext["site/art"][0].dependsOn, ["x"]);
+  assert.deepEqual(st.laneFeatureUnits["site/art"], ["a5", "a6"].map(id => ({ id, goal: `goal ${id}`, status: "running", feature: "New look", branch: `br-${id}` })));
   const plain = scheduler.schedulerStatus({ ...setup({ web: { units: [u("a", "todo"), u("b", "done")] } }), project: "site" });
   assert.equal("laneFeatureUnits" in plain, false);
 });
 
-test("feature units stay bounded at 100 a lane: unfinished first, then the newest finished", () => {
+test("feature units past the first five stay bounded at 100 a lane: unfinished first, then the newest finished", () => {
   const many = (n, status, p) => Array.from({ length: n }, (_, i) => ({ ...u(`${p}${i}`, status), feature: "F" }));
   const get = units => { const st = scheduler.schedulerStatus({ ...setup({ web: { units } }), project: "site" }); return [st.laneNext["site/web"] ?? [], st.laneFeatureUnits?.["site/web"] ?? []]; };
   const [next, rest] = get([...many(300, "done", "d"), ...many(60, "running", "r")]);
-  assert.deepEqual([next.length, rest.length, rest.at(-1).id], [60, 40, "d299"]);
+  assert.deepEqual([next.length, rest.length, rest.at(-1).id], [5, 100, "d299"]);
   const [full, none] = get([...many(300, "todo", "t"), ...many(5, "done", "d")]);
-  assert.deepEqual([full.length, none.length], [100, 0]);
+  assert.deepEqual([full.length, none.length, none.at(-1).id], [5, 100, "t104"]);
 });
 
 test("the page reads feature, branch and laneFeatureUnits, dropping wrong types", () => {

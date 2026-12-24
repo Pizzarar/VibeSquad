@@ -15,14 +15,14 @@ import {
   type TimelineGap,
 } from "./featureTimelineTiming";
 import { ownerText, type ActionableItem, type FeatureRow } from "./featureTimelineLogic";
-import { groupCategory, groupFeatures, type FeatureGroup, type FeatureGroupCategory, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups";
+import { groupCategory, groupFeatures, uniqItems, type FeatureGroup, type FeatureGroupCategory, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups";
 // @ts-expect-error The shared JS module has no declarations.
 import { PROVIDERS, familyLabel } from "../server/provider-registry.mjs";
 import { isInboxLoadedOnce, refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
 import type { InboxCard } from "./types";
 import { openAgent } from "./panes";
 import {
-  barPieces, FINISHED_FOLD_KEY, foldedLabel, leadPiece, MORE_FOLD_KEY, pieceUnit, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold,
+  barPieces, FINISHED_FOLD_KEY, foldedLabel, leadPiece, MORE_FOLD_KEY, pieceUnit, piecesDomId, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold,
 } from "./featureGanttOrder";
 import { noteOpenedFrom } from "./featurePageBack.ts";
 import "./featureGantt.css";
@@ -36,6 +36,7 @@ const ROW_HEIGHT = 42;
 const LINE_HEIGHT = 28;
 const MAX_PIECES = 8;
 const storage = () => localStorage;
+const READY_TO_TRY = /ready for you to try/i;
 
 const STATE_WORD: Record<PieceState, string> = {
   built: "Built", building: "Building", idle: "Idle", notStarted: "Not started",
@@ -144,7 +145,7 @@ function rowInfo(timing: FeatureTimelineTiming): Map<string, RowInfo> {
     const isIdle = row.state === "idle" && category === "waiting";
     add(row.key, row.name, category, {
       isIdle,
-      isReadyToTry: category === "waiting" && !isIdle && /ready for you to try/i.test(row.ask?.text ?? row.reason ?? ""),
+      isReadyToTry: category === "waiting" && !isIdle && READY_TO_TRY.test(row.ask?.text ?? row.reason ?? ""),
       reason: row.reason, reasonCode: row.reasonCode, next: row.next, ask: row.ask,
       actionableItems: row.actionableItems ?? [], actionableWorkId: row.actionableWorkId ?? null,
     });
@@ -405,17 +406,31 @@ export function FeatureGantt({
     return label.length > 28 ? `${label.slice(0, 27).trimEnd()}…` : label;
   };
 
+  /** What the owner is asked for here: the picked piece's own items, or with none picked those of the open feature's pieces on this row. */
+  const itemsFor = (piece: FeaturePiece, row: RowInfo): ActionableItem[] => {
+    const mine = pickedPiece ? piece.actionableItems
+      : uniqItems((selected?.pieces ?? []).filter(p => p.rowKey === row.key && p.state === "waiting").flatMap(p => p.actionableItems));
+    return mine.length || !ownRow(piece) ? mine : row.actionableItems;
+  };
+  /** A row shared with other pieces may be ready because of a sister, so there the items themselves must say it. */
+  const readyToTry = (piece: FeaturePiece, row: RowInfo): boolean => {
+    if (ownRow(piece)) return row.isReadyToTry;
+    const items = itemsFor(piece, row);
+    return items.length > 0 && items.every(item => READY_TO_TRY.test(item.text));
+  };
+
   const renderPrimaryAction = (piece: FeaturePiece, row: RowInfo): ReactNode => {
     if (piece.state === "waiting") {
       if (row.isIdle) return null;
-      if (row.isReadyToTry && onOpenTry) {
+      if (readyToTry(piece, row) && onOpenTry) {
         return <button type="button" className="mock-b1" onClick={onOpenTry}>Try it</button>;
       }
       if (onOpenDecide) {
-        if (row.actionableItems.length > 1) {
+        const items = itemsFor(piece, row);
+        if (items.length > 1) {
           return (
             <>
-              {row.actionableItems.map(item => (
+              {items.map(item => (
                 <button
                   key={`${item.kind}:${item.id}`}
                   type="button"
@@ -431,13 +446,15 @@ export function FeatureGantt({
             </>
           );
         }
-        if (row.actionableItems.length === 1) {
+        if (items.length === 1) {
           return (
-            <button type="button" className="mock-b1" onClick={() => onOpenDecide(targetForActionable(row, row.actionableItems[0]))}>
+            <button type="button" className="mock-b1" onClick={() => onOpenDecide(targetForActionable(row, items[0]))}>
               Go to Decide
             </button>
           );
         }
+        // The row's own ask may be a sister's: open the page without pointing at one.
+        if (!ownRow(piece)) return <button type="button" className="mock-b1" onClick={() => onOpenDecide()}>Go to Decide</button>;
         return (
           <button
             type="button"
@@ -458,7 +475,7 @@ export function FeatureGantt({
       const why = ownRow(piece)?.reason ?? "";
       return <button type="button" className="mock-b1" onClick={() => onAskOverlord(`What happened with "${piece.title}"? ${why}`.trim())}>Ask what happened</button>;
     }
-    if (row.category === "planned" && row.awaitingOwnerOk && onOpenDecide) {
+    if (row.category === "planned" && row.awaitingOwnerOk && onOpenDecide && panelRows.includes(row)) {
       return <button type="button" className="mock-b1" onClick={() => onOpenDecide({ kind: "proposal", askId: row.key, key: row.key })}>Go to Decide</button>;
     }
     return null;
@@ -484,7 +501,7 @@ export function FeatureGantt({
     }));
     return [...new Set(names)].join(", ");
   };
-  const waitsFor = [speaker?.state === "waiting" && speakerRow && !speakerRow.isReadyToTry ? "You" : "", linkedNames(r => r.dependsOn)].filter(Boolean).join(", ");
+  const waitsFor = [speaker?.state === "waiting" && speakerRow && !readyToTry(speaker, speakerRow) ? "You" : "", linkedNames(r => r.dependsOn)].filter(Boolean).join(", ");
   const holdsUp = linkedNames(r => r.holdsUp);
   const lastSign = Math.max(0, ...panelRows.map(r => r.lastSignAt ?? 0));
   // One guess for a whole feature only when every unfinished piece has one; the last to finish decides it.
@@ -545,7 +562,7 @@ export function FeatureGantt({
   const renderGroup = (group: FeatureGroup): ReactNode => {
     const isSelected = selected?.key === group.key;
     const several = group.pieces.length > 1;
-    const piecesId = `fg-pieces-${group.key}`;
+    const piecesId = piecesDomId(group.key);
     const listedPieces = allPieces ? barPieces(group.pieces) : shownPieces(group.pieces, MAX_PIECES, pickedPiece?.key);
     const hiddenPieces = group.pieces.length - listedPieces.length;
     return [
