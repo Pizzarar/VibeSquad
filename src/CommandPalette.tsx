@@ -666,13 +666,14 @@ export function shortcutRows(b: Bindings, plain = false): [string, string, strin
 }
 
 function ShortcutSheet({ onClose, bindings, onEdit }: { onClose: () => void; bindings: Bindings; onEdit: () => void }) {
+  const plain = useSkin();
   return (
     <div className="modal-back" onMouseDown={onClose}>
       <div className="shortcut-modal" data-testid="shortcut-cheat-sheet" role="dialog" aria-label="Keyboard shortcuts" onMouseDown={(e) => e.stopPropagation()}>
         <h3>Keyboard shortcuts</h3>
         <table>
           <tbody>
-            {shortcutRows(bindings, useSkin()).map(([id, k, d]) => (
+            {shortcutRows(bindings, plain).map(([id, k, d]) => (
               <tr key={id}>
                 <td>
                   <kbd>{k}</kbd>
