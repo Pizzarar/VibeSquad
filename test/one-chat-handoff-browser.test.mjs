@@ -263,3 +263,419 @@ test("One Chat shows real exchanges across handoffs, hides packet, folds backsta
     assert.doesNotMatch(otherText, /Earliest answer from ord0/);
   });
 });
+
+test("restarted-from lead shows predecessor, enforces team+lane isolation, and mixed handoff -> provider switch (with stale handoff-from) -> handoff keeps order", { skip }, async (t) => {
+  const m0 = {
+    id: "rn-mix-0", title: "(old) Mix0", status: "closed", archivedAt: "2026-12-24T18:00:00Z",
+    model: "gemini-3-pro", cwd: "/workspace/VibeSquad", provider: "gemini",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "former-lead", ord: "0" },
+  };
+  const m1 = {
+    id: "rn-mix-1", title: "(old) Mix1", status: "closed", archivedAt: "2026-12-24T18:10:00Z",
+    model: "claude-opus-4-6", cwd: "/workspace/VibeSquad", provider: "claude",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "former-lead", ord: "1", "vs.handoff-from": "rn-mix-0" },
+  };
+  const m2 = {
+    id: "rn-mix-2", title: "(old) Mix2", status: "closed", archivedAt: "2026-12-24T18:20:00Z",
+    model: "gpt-5.4", cwd: "/workspace/VibeSquad", provider: "codex",
+    // Persisted provider-switch lead with stale inherited vs.handoff-from: rn-mix-0.
+    labels: {
+      team: "vibesquad", lane: "vibesquad", role: "former-lead", ord: "2",
+      "vs.handoff-from": "rn-mix-0",
+      "vs.restarted-from": "rn-mix-1",
+      "vs.restart-reason": "provider-switch",
+    },
+  };
+  const m3 = {
+    id: "rn-mix-3", title: "★ MIX ord3", status: "idle",
+    model: "claude-opus-4-6", cwd: "/workspace/VibeSquad", provider: "claude",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", "vs.handoff-from": "rn-mix-2" },
+  };
+  const restartOnlyLead = {
+    id: "rn-rst-1", title: "★ OTH rst1", status: "idle",
+    model: "gpt-5.4", cwd: "/workspace/OtherProj", provider: "codex",
+    labels: { team: "otherproj", lane: "otherproj", role: "lead", ord: "2", "vs.restarted-from": "rn-rst-0" },
+  };
+  const restartOnlyPred = {
+    id: "rn-rst-0", title: "(old) Oth0", status: "closed", archivedAt: "2026-12-24T18:05:00Z",
+    model: "claude-opus-4-6", cwd: "/workspace/OtherProj", provider: "claude",
+    labels: { team: "otherproj", lane: "otherproj", role: "former-lead", ord: "1" },
+  };
+  const crossTeamLead = {
+    id: "rn-cross-1", title: "★ OTH cross1", status: "idle",
+    model: "gpt-5.4", cwd: "/workspace/OtherProj", provider: "codex",
+    labels: { team: "otherproj", lane: "otherproj", role: "lead", ord: "3", "vs.restarted-from": "rn-mix-0" },
+  };
+
+  const mixAgents = {
+    "rn-mix-0": m0, "rn-mix-1": m1, "rn-mix-2": m2, "rn-mix-3": m3,
+    "rn-rst-0": restartOnlyPred, "rn-rst-1": restartOnlyLead, "rn-cross-1": crossTeamLead,
+  };
+  const mixTimelines = {
+    "rn-mix-0": mkTimeline("2026-12-24T18:00:00Z", [
+      { type: "input", owner: true, text: "Mix zero ask" },
+      { type: "output", text: "Mix zero reply" },
+      { type: "turn_done" },
+    ]),
+    "rn-mix-1": mkTimeline("2026-12-24T18:10:00Z", [
+      { type: "input", text: "Hidden mix1 boot prompt" },
+      { type: "output", text: "Mix one reply" },
+      { type: "turn_done" },
+    ]),
+    "rn-mix-2": mkTimeline("2026-12-24T18:20:00Z", [
+      { type: "input", text: "Mix two switch ask" },
+      { type: "output", text: "Mix two reply" },
+      { type: "turn_done" },
+    ]),
+    "rn-mix-3": mkTimeline("2026-12-24T18:30:00Z", [
+      { type: "input", text: "Hidden mix3 boot prompt" },
+      { type: "output", text: "Mix three reply" },
+      { type: "turn_done" },
+    ]),
+    "rn-rst-0": mkTimeline("2026-12-24T18:05:00Z", [
+      { type: "input", owner: true, text: "Restart pred ask" },
+      { type: "output", text: "Restart pred reply" },
+      { type: "turn_done" },
+    ]),
+    "rn-rst-1": mkTimeline("2026-12-24T18:15:00Z", [
+      { type: "input", owner: true, text: "Restart live ask" },
+      { type: "output", text: "Restart live reply" },
+      { type: "turn_done" },
+    ]),
+    "rn-cross-1": mkTimeline("2026-12-24T18:25:00Z", [
+      { type: "input", owner: true, text: "Cross live ask" },
+      { type: "output", text: "Cross live reply" },
+      { type: "turn_done" },
+    ]),
+  };
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    let liveRoster = [m3, restartOnlyLead];
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 1600, height: 900 }, colorScheme: "dark" },
+      defaultTimeout: 10_000,
+      initScript: `
+        for (const [k, v] of [["vs.vibePicked", "1"], ["vs.shell", "v2"], ["vs.firstRunDone", "1"], ["vs.skin", "final-mock"]]) localStorage.setItem(k, v);
+        window.EventSource = class {
+          constructor() {
+            window.__emitRunner = ev => this.onmessage?.({ data: JSON.stringify(ev) });
+            setTimeout(() => {
+              this.onopen?.();
+              window.__emitRunner({ kind: "roster", agents: ${JSON.stringify(liveRoster)} });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
+        [/\/__vibesquad\//, async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          const { pathname } = url;
+          const tlMatch = pathname.match(/\/runner\/agents\/([^/]+)\/timeline$/);
+          if (tlMatch) {
+            const id = decodeURIComponent(tlMatch[1]);
+            return route.fulfill({ json: { entries: mixTimelines[id] ?? [], hasOlder: false } });
+          }
+          const agMatch = pathname.match(/\/runner\/agents\/([^/]+)$/);
+          if (agMatch) {
+            const id = decodeURIComponent(agMatch[1]);
+            if (mixAgents[id]) return route.fulfill({ json: { agent: mixAgents[id], project: null } });
+            return route.fulfill({ status: 404, json: { error: "no such agent" } });
+          }
+          if (pathname.endsWith("/runner/agents")) {
+            const archived = url.searchParams.get("archived") === "1";
+            return route.fulfill({ json: { enabled: true, agents: archived ? [m0, m1, m2, restartOnlyPred] : liveRoster } });
+          }
+          if (pathname.endsWith("/health")) return route.fulfill({ json: { ok: true, role: "owner", lanEnabled: false, exposedIps: [] } });
+          if (pathname.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true } });
+          if (pathname.endsWith("/first-run/status")) return route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } });
+          if (pathname.endsWith("/log")) return route.fulfill({ json: [] });
+          if (pathname.endsWith("/decisions") || pathname.endsWith("/proposals/find")) return route.fulfill({ json: { ok: true, items: [] } });
+          if (pathname.endsWith("/proposals/stages")) return route.fulfill({ json: { ok: true, stages: {} } });
+          if (pathname.includes("/scheduler/")) return route.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
+          if (pathname.endsWith("/leave")) return route.fulfill({ json: { ok: true, projects: [] } });
+          if (pathname.includes("/conference/")) return route.fulfill({ json: { ok: true, rooms: [] } });
+          return route.fulfill({ json: { ok: true } });
+        }],
+      ],
+    });
+
+    // 1. Mixed chain: rn-mix-3 (handoff-from rn-mix-2) -> rn-mix-2 (provider-switch from rn-mix-1, stale handoff-from rn-mix-0) -> rn-mix-1 -> rn-mix-0.
+    await page.goto(`${baseUrl}/?team=vibesquad`);
+    const chat = page.locator("#shell-v2-overlord-chat");
+    await chat.getByText("Mix three reply").waitFor();
+    await chat.getByText("Mix two reply").waitFor();
+    assert.equal(await chat.getByTestId("tl-load-older-btn").count(), 1);
+    await chat.getByTestId("tl-load-older-btn").click();
+    await chat.getByText("Mix one reply").waitFor();
+    await chat.getByTestId("tl-load-older-btn").click();
+    await chat.getByText("Mix zero reply").waitFor();
+
+    const text = await chat.innerText();
+    assert.doesNotMatch(text, /Hidden mix1 boot prompt/);
+    assert.doesNotMatch(text, /Hidden mix3 boot prompt/);
+    const idx0 = text.indexOf("Mix zero reply");
+    const idx1 = text.indexOf("Mix one reply");
+    const idx2 = text.indexOf("Mix two reply");
+    const idx3 = text.indexOf("Mix three reply");
+    assert.ok(idx0 >= 0 && idx0 < idx1 && idx1 < idx2 && idx2 < idx3, `expected order 0<1<2<3, got ${[idx0, idx1, idx2, idx3]}`);
+    assert.equal(text.split("Mix zero reply").length - 1, 1, "rn-mix-0 must not appear twice");
+    assert.equal(text.split("Mix one reply").length - 1, 1, "rn-mix-1 must not appear twice");
+    assert.equal(text.split("Mix two reply").length - 1, 1, "rn-mix-2 must not appear twice");
+    assert.equal(await chat.getByTestId("tl-provider-switch-row").count(), 1);
+
+    // 2. Lead with vs.restarted-from and NO vs.handoff-from shows its predecessor chat.
+    await page.goto(`${baseUrl}/?team=otherproj`);
+    await chat.getByText("Restart live reply").waitFor();
+    await chat.getByText("Restart pred reply").waitFor();
+    const rstText = await chat.innerText();
+    assert.ok(rstText.indexOf("Restart pred reply") < rstText.indexOf("Restart live reply"));
+
+    // 3. Same team+lane isolation still holds for vs.restarted-from pointing to another team.
+    await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [m3, crossTeamLead]);
+    await chat.getByText("Cross live reply").waitFor();
+    assert.doesNotMatch(await chat.innerText(), /Mix zero reply/);
+  });
+});
+
+test("tail page on a handoff successor never hides a real older plain user message", { skip }, async (t) => {
+  const tailPred = {
+    id: "rn-tail-1", title: "(old) Tail1", status: "closed", archivedAt: "2026-12-24T19:00:00Z",
+    model: "claude-opus-4-6", cwd: "/workspace/VibeSquad", provider: "claude",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "former-lead", ord: "1", "vs.handoff-from": "rn-tail-0" },
+  };
+  const tailLive = {
+    id: "rn-tail-2", title: "★ TAIL ord2", status: "idle",
+    model: "gpt-5.4", cwd: "/workspace/VibeSquad", provider: "codex",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "2", "vs.handoff-from": "rn-tail-1" },
+  };
+  const tailEntries = mkTimeline("2026-12-24T18:50:00Z", [
+    { type: "input", text: "TAIL_PAGE_FIRST_REAL_MESSAGE_MUST_STAY_VISIBLE" },
+    { type: "output", text: "TAIL_PAGE_REPLY" },
+    { type: "turn_done" },
+  ]);
+  const liveEntries = mkTimeline("2026-12-24T19:10:00Z", [
+    { type: "input", text: "Hidden tail live boot prompt" },
+    { type: "output", text: "Tail live ready." },
+    { type: "turn_done" },
+  ]);
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 1600, height: 900 }, colorScheme: "dark" },
+      defaultTimeout: 10_000,
+      initScript: `
+        for (const [k, v] of [["vs.vibePicked", "1"], ["vs.shell", "v2"], ["vs.firstRunDone", "1"], ["vs.skin", "final-mock"]]) localStorage.setItem(k, v);
+        window.EventSource = class {
+          constructor() {
+            window.__emitRunner = ev => this.onmessage?.({ data: JSON.stringify(ev) });
+            setTimeout(() => {
+              this.onopen?.();
+              window.__emitRunner({ kind: "roster", agents: ${JSON.stringify([tailLive])} });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
+        [/\/__vibesquad\//, async (route) => {
+          const url = new URL(route.request().url());
+          const { pathname } = url;
+          const tlMatch = pathname.match(/\/runner\/agents\/([^/]+)\/timeline$/);
+          if (tlMatch) {
+            const id = decodeURIComponent(tlMatch[1]);
+            if (id === "rn-tail-1") return route.fulfill({ json: { entries: tailEntries, hasOlder: true, startCursor: { epoch: "2026-12-24T18:50:00.000Z", seq: 40 } } });
+            if (id === "rn-tail-2") return route.fulfill({ json: { entries: liveEntries, hasOlder: false } });
+            return route.fulfill({ json: { entries: [], hasOlder: false } });
+          }
+          const agMatch = pathname.match(/\/runner\/agents\/([^/]+)$/);
+          if (agMatch) {
+            const id = decodeURIComponent(agMatch[1]);
+            if (id === "rn-tail-1") return route.fulfill({ json: { agent: tailPred, project: null } });
+            if (id === "rn-tail-2") return route.fulfill({ json: { agent: tailLive, project: null } });
+            return route.fulfill({ status: 404, json: { error: "no such agent" } });
+          }
+          if (pathname.endsWith("/runner/agents")) {
+            const archived = url.searchParams.get("archived") === "1";
+            return route.fulfill({ json: { enabled: true, agents: archived ? [tailPred] : [tailLive] } });
+          }
+          if (pathname.endsWith("/health")) return route.fulfill({ json: { ok: true, role: "owner", lanEnabled: false, exposedIps: [] } });
+          if (pathname.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true } });
+          if (pathname.endsWith("/first-run/status")) return route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } });
+          if (pathname.endsWith("/log")) return route.fulfill({ json: [] });
+          if (pathname.endsWith("/decisions") || pathname.endsWith("/proposals/find")) return route.fulfill({ json: { ok: true, items: [] } });
+          if (pathname.endsWith("/proposals/stages")) return route.fulfill({ json: { ok: true, stages: {} } });
+          if (pathname.includes("/scheduler/")) return route.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
+          if (pathname.endsWith("/leave")) return route.fulfill({ json: { ok: true, projects: [] } });
+          if (pathname.includes("/conference/")) return route.fulfill({ json: { ok: true, rooms: [] } });
+          return route.fulfill({ json: { ok: true } });
+        }],
+      ],
+    });
+
+    await page.goto(`${baseUrl}/?team=vibesquad`);
+    const chat = page.locator("#shell-v2-overlord-chat");
+    await chat.getByText("Tail live ready.").waitFor();
+    await chat.getByText("TAIL_PAGE_REPLY").waitFor();
+    const text = await chat.innerText();
+    assert.match(text, /TAIL_PAGE_FIRST_REAL_MESSAGE_MUST_STAY_VISIBLE/);
+    assert.doesNotMatch(text, /Hidden tail live boot prompt/);
+  });
+});
+
+test("live handoff resets sendError, busy, and lastSteered without losing draft, and ignores late failed reply from old lead", { skip }, async (t) => {
+  const s1 = {
+    id: "rn-st-1", title: "★ ST ord1", status: "idle",
+    model: "claude-opus-4-6", cwd: "/workspace/VibeSquad", provider: "claude",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1" },
+  };
+  const s2 = {
+    id: "rn-st-2", title: "★ ST ord2", status: "running",
+    model: "gpt-5.4", cwd: "/workspace/VibeSquad", provider: "codex",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "2", "vs.handoff-from": "rn-st-1" },
+  };
+  const s3 = {
+    id: "rn-st-3", title: "★ ST ord3", status: "running",
+    model: "claude-opus-4-6", cwd: "/workspace/VibeSquad", provider: "claude",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", "vs.handoff-from": "rn-st-2" },
+  };
+  const s4 = {
+    id: "rn-st-4", title: "★ ST ord4", status: "idle",
+    model: "gpt-5.4", cwd: "/workspace/VibeSquad", provider: "codex",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "4", "vs.handoff-from": "rn-st-3" },
+  };
+  const stAgents = { "rn-st-1": s1, "rn-st-2": s2, "rn-st-3": s3, "rn-st-4": s4 };
+  const stTimelines = {
+    "rn-st-1": mkTimeline("2026-12-24T19:00:00Z", [{ type: "output", text: "State one ready." }, { type: "turn_done" }]),
+    "rn-st-2": mkTimeline("2026-12-24T19:05:00Z", [{ type: "input", text: "boot2" }, { type: "output", text: "State two ready." }, { type: "turn_done" }]),
+    "rn-st-3": mkTimeline("2026-12-24T19:10:00Z", [{ type: "input", text: "boot3" }, { type: "output", text: "State three ready." }, { type: "turn_done" }]),
+    "rn-st-4": mkTimeline("2026-12-24T19:15:00Z", [{ type: "input", text: "boot4" }, { type: "output", text: "State four ready." }, { type: "turn_done" }]),
+  };
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    let releaseSt3Send;
+    let markSt3Started;
+    const st3Started = new Promise((r) => { markSt3Started = r; });
+    const sent = [];
+
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 1600, height: 900 }, colorScheme: "dark" },
+      defaultTimeout: 10_000,
+      initScript: `
+        for (const [k, v] of [["vs.vibePicked", "1"], ["vs.shell", "v2"], ["vs.firstRunDone", "1"], ["vs.skin", "final-mock"]]) localStorage.setItem(k, v);
+        window.EventSource = class {
+          constructor() {
+            window.__emitRunner = ev => this.onmessage?.({ data: JSON.stringify(ev) });
+            setTimeout(() => {
+              this.onopen?.();
+              window.__emitRunner({ kind: "roster", agents: ${JSON.stringify([s1])} });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
+        [/\/__vibesquad\//, async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          const { pathname } = url;
+          const inputMatch = pathname.match(/\/runner\/agents\/([^/]+)\/input$/);
+          if (inputMatch && req.method() === "POST") {
+            const id = decodeURIComponent(inputMatch[1]);
+            const body = req.postDataJSON();
+            sent.push({ id, text: body?.text });
+            if (id === "rn-st-1") return route.fulfill({ status: 500, json: { error: "old lead failed" } });
+            if (id === "rn-st-2") return route.fulfill({ json: { ok: true } });
+            if (id === "rn-st-3") {
+              markSt3Started();
+              await new Promise((r) => { releaseSt3Send = r; });
+              return route.fulfill({ status: 500, json: { error: "late old lead error" } });
+            }
+            return route.fulfill({ json: { ok: true } });
+          }
+          const tlMatch = pathname.match(/\/runner\/agents\/([^/]+)\/timeline$/);
+          if (tlMatch) {
+            const id = decodeURIComponent(tlMatch[1]);
+            return route.fulfill({ json: { entries: stTimelines[id] ?? [], hasOlder: false } });
+          }
+          const agMatch = pathname.match(/\/runner\/agents\/([^/]+)$/);
+          if (agMatch) {
+            const id = decodeURIComponent(agMatch[1]);
+            if (stAgents[id]) return route.fulfill({ json: { agent: stAgents[id], project: null } });
+            return route.fulfill({ status: 404, json: { error: "no such agent" } });
+          }
+          if (pathname.endsWith("/runner/agents")) {
+            return route.fulfill({ json: { enabled: true, agents: [] } });
+          }
+          if (pathname.endsWith("/health")) return route.fulfill({ json: { ok: true, role: "owner", lanEnabled: false, exposedIps: [] } });
+          if (pathname.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true } });
+          if (pathname.endsWith("/first-run/status")) return route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } });
+          if (pathname.endsWith("/log")) return route.fulfill({ json: [] });
+          if (pathname.endsWith("/decisions") || pathname.endsWith("/proposals/find")) return route.fulfill({ json: { ok: true, items: [] } });
+          if (pathname.endsWith("/proposals/stages")) return route.fulfill({ json: { ok: true, stages: {} } });
+          if (pathname.includes("/scheduler/")) return route.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
+          if (pathname.endsWith("/leave")) return route.fulfill({ json: { ok: true, projects: [] } });
+          if (pathname.includes("/conference/")) return route.fulfill({ json: { ok: true, rooms: [] } });
+          return route.fulfill({ json: { ok: true } });
+        }],
+      ],
+    });
+
+    await page.goto(`${baseUrl}/?team=vibesquad`);
+    const chat = page.locator("#shell-v2-overlord-chat");
+    await chat.getByText("State one ready.").waitFor();
+    const box = chat.getByRole("textbox", { name: /Message Overlord/i });
+
+    // 1. Trigger sendError on rn-st-1, keep draft, hand off to rn-st-2: sendError clears, draft survives.
+    await box.fill("Fail on st1");
+    await chat.getByRole("button", { name: "Send", exact: true }).click();
+    await chat.getByTestId("send-error").waitFor();
+    await box.fill("Draft surviving st1->st2");
+    await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [s2]);
+    await chat.getByText("State two ready.").waitFor();
+    assert.equal(await chat.getByTestId("send-error").count(), 0, "sendError must clear on handoff");
+    assert.equal(await box.inputValue(), "Draft surviving st1->st2");
+
+    // 2. Steer on running rn-st-2 (queue -> Send this now) -> steered-chip appears;
+    //    hand off to ALSO-running rn-st-3 -> steered-chip clears.
+    await chat.getByRole("button", { name: "Send", exact: true }).click();
+    await chat.getByTestId("composer-send-now-btn").click();
+    await chat.getByTestId("steered-chip").waitFor();
+    await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [s3]);
+    await chat.getByText("State three ready.").waitFor();
+    assert.equal(await chat.getByTestId("steered-chip").count(), 0, "lastSteered must reset on handoff even when new lead is running");
+
+    // 3. In-flight send on rn-st-3 (busy=true); hand off to rn-st-4 with an unsent draft;
+    //    late failure of rn-st-3 must NOT set sendError, restore old text, or leave rn-st-4 busy.
+    await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [{ ...s3, status: "idle" }]);
+    await box.fill("In-flight to st3");
+    await chat.getByRole("button", { name: "Send", exact: true }).click();
+    await st3Started;
+    await box.fill("Draft on st4");
+    await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [s4]);
+    await chat.getByText("State four ready.").waitFor();
+    assert.equal(await box.inputValue(), "Draft on st4");
+    const sendBtn = chat.getByRole("button", { name: "Send", exact: true });
+    assert.equal(await sendBtn.isDisabled(), false, "busy must reset on handoff");
+
+    // Now fail the old rn-st-3 request late.
+    releaseSt3Send();
+    await page.waitForTimeout(200);
+    assert.equal(await chat.getByTestId("send-error").count(), 0, "late error from old lead must not leak to new lead");
+    assert.equal(await box.inputValue(), "Draft on st4", "late restore from old lead must not overwrite new lead draft");
+
+    // Sending now goes cleanly to rn-st-4.
+    const send4 = page.waitForRequest((req) => req.method() === "POST" && /\/runner\/agents\/rn-st-4\/input$/.test(new URL(req.url()).pathname));
+    await sendBtn.click();
+    await send4;
+    assert.equal(sent.at(-1)?.id, "rn-st-4");
+    assert.equal(sent.at(-1)?.text, "Draft on st4");
+  });
+});

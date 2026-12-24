@@ -8,8 +8,11 @@ import {
   isConversationBoundary,
   isHandoffBootEntry,
   isHandoffBootPromptText,
+  isLeadAgentRole,
   isSameLeadLane,
   joinHandoffSegments,
+  leadPredecessorLinkOf,
+  providerSwitchLabels,
   segmentHasRealConversation,
   stripHandoffBootEntries,
 } from "../src/oneChatHandoff.ts";
@@ -286,4 +289,155 @@ test("backstage folding works independently per lead across a 3-lead chain with 
   assert.ok(pingRuns[0].key.startsWith("previous:rn-lead-0:"), pingRuns[0].key);
   assert.ok(pingRuns[1].key.startsWith("previous:rn-lead-1:"), pingRuns[1].key);
   assert.ok(pingRuns[2].key.startsWith("current:rn-lead-2:"), pingRuns[2].key);
+});
+
+test("leadPredecessorLinkOf handles restarted-from, handoff-from, and stale inherited handoff-from on provider switch", () => {
+  // No predecessor labels -> undefined (behaves like pre-branch chat).
+  assert.equal(leadPredecessorLinkOf({ id: "rn-0", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }), undefined);
+  assert.equal(isLeadAgentRole("lead"), true);
+  assert.equal(isLeadAgentRole("former-lead"), true);
+  assert.equal(isLeadAgentRole("brainstorm"), false);
+
+  // Lead with vs.restarted-from only (no vs.handoff-from).
+  assert.deepEqual(
+    leadPredecessorLinkOf({ id: "rn-1", labels: { role: "lead", "vs.restarted-from": "rn-0" } }),
+    { id: "rn-0", kind: "provider_switch" },
+  );
+
+  // Lead with vs.handoff-from only.
+  assert.deepEqual(
+    leadPredecessorLinkOf({ id: "rn-1", labels: { role: "lead", "vs.handoff-from": "rn-0" } }),
+    { id: "rn-0", kind: "handoff" },
+  );
+
+  // Existing persisted provider-switch lead carrying stale inherited vs.handoff-from MUST follow vs.restarted-from.
+  assert.deepEqual(
+    leadPredecessorLinkOf({
+      id: "rn-2",
+      labels: {
+        role: "lead",
+        "vs.handoff-from": "rn-0",
+        "vs.restarted-from": "rn-1",
+        "vs.restart-reason": "provider-switch",
+      },
+    }),
+    { id: "rn-1", kind: "provider_switch" },
+  );
+});
+
+test("providerSwitchLabels drops stale vs.handoff-from and stamps vs.restarted-from on the new agent", () => {
+  const next = providerSwitchLabels(
+    {
+      team: "vibesquad",
+      lane: "vibesquad",
+      role: "lead",
+      profile: "Lead - Codex",
+      "vs.handoff-from": "rn-lead-0",
+      "vs.restarted-from": "rn-lead-old",
+    },
+    "rn-lead-1",
+  );
+  assert.equal("vs.handoff-from" in next, false);
+  assert.equal(next["vs.restarted-from"], "rn-lead-1");
+  assert.equal(next["vs.restart-reason"], "provider-switch");
+  assert.equal(next["profile-override"], "1");
+  assert.equal(next.profile, "Lead - Codex");
+  assert.equal(next.team, "vibesquad");
+  assert.equal(next.lane, "vibesquad");
+  // The freshly spawned provider-switch lead resolves cleanly to rn-lead-1.
+  assert.deepEqual(leadPredecessorLinkOf({ id: "rn-lead-2", labels: next }), { id: "rn-lead-1", kind: "provider_switch" });
+});
+
+test("joinHandoffSegments preserves order and dividers across mixed handoff -> provider switch -> handoff chain", () => {
+  const joined = joinHandoffSegments([
+    {
+      agentId: "rn-lead-0",
+      isHandoffSuccessor: false,
+      startsAtBeginning: true,
+      divider: "handoff",
+      entries: [
+        { item: { type: "user_message", owner: true, text: "Msg 0" }, timestamp: "2026-12-24T18:00:00.000Z", seqStart: 0 },
+      ],
+    },
+    {
+      agentId: "rn-lead-1",
+      isHandoffSuccessor: true,
+      startsAtBeginning: true,
+      divider: "handoff",
+      entries: [
+        { item: { type: "user_message", text: "Custom handoff boot prompt" }, timestamp: "2026-12-24T18:10:00.000Z", seqStart: 0 },
+        { item: { type: "assistant_message", text: "Reply 1" }, timestamp: "2026-12-24T18:10:05.000Z", seqStart: 1 },
+      ],
+    },
+    {
+      agentId: "rn-lead-2",
+      isHandoffSuccessor: false,
+      startsAtBeginning: true,
+      divider: "provider_switch",
+      switchLabel: "Codex (gpt-5.4)",
+      entries: [
+        { item: { type: "user_message", text: "After switch question" }, timestamp: "2026-12-24T18:20:00.000Z", seqStart: 0 },
+        { item: { type: "assistant_message", text: "Reply 2" }, timestamp: "2026-12-24T18:20:05.000Z", seqStart: 1 },
+      ],
+    },
+    {
+      agentId: "rn-lead-3",
+      isHandoffSuccessor: true,
+      startsAtBeginning: true,
+      divider: "handoff",
+      entries: [
+        { item: { type: "user_message", text: "Custom handoff boot 3" }, timestamp: "2026-12-24T18:30:00.000Z", seqStart: 0 },
+        { item: { type: "assistant_message", text: "Reply 3" }, timestamp: "2026-12-24T18:30:05.000Z", seqStart: 1 },
+      ],
+    },
+  ]);
+
+  assert.deepEqual(
+    joined.map((e) => (e.item.type === "handoff_pickup" ? `HANDOFF:${e.sourceAgentId}` : e.item.type === "provider_switch" ? `SWITCH:${e.sourceAgentId}:${e.item.label}` : `${e.sourceAgentId}:${e.item.text}`)),
+    [
+      "rn-lead-0:Msg 0",
+      "HANDOFF:rn-lead-1",
+      "rn-lead-1:Reply 1",
+      "SWITCH:rn-lead-2:Codex (gpt-5.4)",
+      "rn-lead-2:After switch question",
+      "rn-lead-2:Reply 2",
+      "HANDOFF:rn-lead-3",
+      "rn-lead-3:Reply 3",
+    ],
+  );
+});
+
+test("first-user-message boot hiding never runs on a tail page (startsAtBeginning false or unknown)", () => {
+  const realOlderMsg = { item: { type: "user_message", text: "Real older question on a tail page" }, timestamp: "2026-12-24T18:05:00.000Z", seqStart: 40 };
+  const reply = { item: { type: "assistant_message", text: "Answer to older question" }, timestamp: "2026-12-24T18:05:05.000Z", seqStart: 41 };
+
+  // Direct isHandoffBootEntry with startsAtBeginning: false never hides a plain message.
+  assert.equal(
+    isHandoffBootEntry(realOlderMsg, { agentIsHandoffSuccessor: true, isFirstUserMessage: true, startsAtBeginning: false }),
+    false,
+  );
+  // Explicit legacy boot packet text still hides even on a tail page.
+  assert.equal(
+    isHandoffBootEntry({ item: { type: "user_message", text: SERVER_BOOT_PROMPT } }, { agentIsHandoffSuccessor: true, isFirstUserMessage: true, startsAtBeginning: false }),
+    true,
+  );
+
+  // stripHandoffBootEntries: false and omitted both keep the real older message.
+  assert.equal(stripHandoffBootEntries([realOlderMsg, reply], { agentId: "rn-2", agentIsHandoffSuccessor: true, startsAtBeginning: false }).entries.length, 2);
+  assert.equal(stripHandoffBootEntries([realOlderMsg, reply], { agentId: "rn-2", agentIsHandoffSuccessor: true }).entries.length, 2);
+  // When known to start at beginning, the first plain message on a handoff successor IS hidden.
+  const full = stripHandoffBootEntries([realOlderMsg, reply], { agentId: "rn-2", agentIsHandoffSuccessor: true, startsAtBeginning: true });
+  assert.equal(full.entries.length, 1);
+  assert.equal(full.entries[0].item.text, "Answer to older question");
+  assert.equal(full.pickupTimestamp, realOlderMsg.timestamp);
+
+  // segmentHasRealConversation: tail page with plain user message counts as real conversation.
+  assert.equal(segmentHasRealConversation([realOlderMsg], true, false), true);
+  assert.equal(segmentHasRealConversation([realOlderMsg], true, true), false);
+
+  // joinHandoffSegments: tail page keeps the first plain user message visible.
+  const joined = joinHandoffSegments([
+    { agentId: "rn-2", isHandoffSuccessor: true, startsAtBeginning: false, entries: [realOlderMsg, reply] },
+  ]);
+  assert.deepEqual(joined.map((e) => e.item.text), ["Real older question on a tail page", "Answer to older question"]);
 });

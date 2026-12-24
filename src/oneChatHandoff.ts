@@ -28,10 +28,17 @@ export type HandoffSegment<T extends HandoffEntryLike = HandoffEntryLike> = {
   agentId: string;
   entries: T[];
   isHandoffSuccessor?: boolean;
+  /** True only when `entries` is known to start at the beginning of the agent's transcript (no older pages). */
+  startsAtBeginning?: boolean;
   fallbackTimestamp?: string;
-  /** Default "handoff" (quiet pickup line). Use "provider_switch" for non-lead restarts. */
+  /** Default "handoff" (quiet pickup line). Use "provider_switch" for non-handoff restarts / provider switches. */
   divider?: "handoff" | "provider_switch";
   switchLabel?: string;
+};
+
+export type LeadPredecessorLink = {
+  id: string;
+  kind: "handoff" | "provider_switch";
 };
 
 export const HANDOFF_PICKUP_LABEL = "Overlord picked up where it left off";
@@ -66,12 +73,55 @@ export function handoffPredecessorIdOf(agent: HandoffAgentLike | null | undefine
   return from;
 }
 
+export function isLeadAgentRole(role: string | undefined): boolean {
+  return LEAD_ROLES.has((role ?? "").trim().toLowerCase());
+}
+
 /** Also supports non-handoff provider switches / brainstorm restarts stamped with vs.restarted-from. */
 export function restartPredecessorIdOf(agent: HandoffAgentLike | null | undefined): string | undefined {
   if (!agent) return undefined;
   const from = (labelsOf(agent)["vs.restarted-from"] ?? "").trim();
   if (!from || from === "start-brainstorm" || from === agent.id) return undefined;
   return from;
+}
+
+/**
+ * Resolve a lead's immediate predecessor across handoffs (`vs.handoff-from`) and restarts /
+ * provider switches (`vs.restarted-from`).
+ * - A provider switch (`vs.restart-reason === "provider-switch"`) with `vs.restarted-from` wins
+ *   over any stale inherited `vs.handoff-from` copied from the previous lead.
+ * - Otherwise prefer `vs.handoff-from`, falling back to `vs.restarted-from`.
+ */
+export function leadPredecessorLinkOf(agent: HandoffAgentLike | null | undefined): LeadPredecessorLink | undefined {
+  if (!agent) return undefined;
+  const labels = labelsOf(agent);
+  const restarted = restartPredecessorIdOf(agent);
+  const handoff = handoffPredecessorIdOf(agent);
+  if (restarted && labels["vs.restart-reason"] === "provider-switch") {
+    return { id: restarted, kind: "provider_switch" };
+  }
+  if (handoff) return { id: handoff, kind: "handoff" };
+  if (restarted) return { id: restarted, kind: "provider_switch" };
+  return undefined;
+}
+
+/**
+ * Labels for a provider-switch successor: drops any stale inherited `vs.handoff-from`
+ * so `vs.restarted-from` (the agent actually replaced) stays authoritative.
+ */
+export function providerSwitchLabels(
+  nextLabels: Record<string, string | undefined>,
+  replacedAgentId: string,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(nextLabels)) {
+    if (k === "vs.handoff-from" || typeof v !== "string") continue;
+    out[k] = v;
+  }
+  out["vs.restarted-from"] = replacedAgentId;
+  out["vs.restart-reason"] = "provider-switch";
+  out["profile-override"] = "1";
+  return out;
 }
 
 /** True when `candidate` is a lead from the exact same team and lane as `current`. Never crosses projects. */
@@ -154,13 +204,13 @@ export function isHandoffBootPromptText(text: string): boolean {
  */
 export function isHandoffBootEntry(
   entry: HandoffEntryLike | null | undefined,
-  opts: { agentIsHandoffSuccessor?: boolean; isFirstUserMessage?: boolean } = {},
+  opts: { agentIsHandoffSuccessor?: boolean; isFirstUserMessage?: boolean; startsAtBeginning?: boolean } = {},
 ): boolean {
   const it = entry?.item;
   if (!it || typeof it !== "object" || it.type !== "user_message") return false;
   if (it.owner === true) return false;
   if (isTrafficItem(it)) return false;
-  if (opts.agentIsHandoffSuccessor && opts.isFirstUserMessage) {
+  if (opts.agentIsHandoffSuccessor && opts.isFirstUserMessage && opts.startsAtBeginning !== false) {
     return true;
   }
   return typeof it.text === "string" && isHandoffBootPromptText(it.text);
@@ -169,7 +219,7 @@ export function isHandoffBootEntry(
 /** True when an entry is a real owner message or a visible Overlord reply (not backstage/boot/divider). */
 export function isRealConversationEntry(
   entry: HandoffEntryLike | null | undefined,
-  opts: { agentIsHandoffSuccessor?: boolean; isFirstUserMessage?: boolean } = {},
+  opts: { agentIsHandoffSuccessor?: boolean; isFirstUserMessage?: boolean; startsAtBeginning?: boolean } = {},
 ): boolean {
   const it = entry?.item;
   if (!it || typeof it !== "object") return false;
@@ -192,13 +242,15 @@ export function isRealConversationEntry(
 export function segmentHasRealConversation(
   entries: readonly HandoffEntryLike[],
   agentIsHandoffSuccessor = false,
+  startsAtBeginning = false,
 ): boolean {
   let seenUser = false;
+  const atStart = startsAtBeginning === true;
   for (const e of entries) {
     const isUser = e.item?.type === "user_message";
-    const isFirstUserMessage = isUser && !seenUser;
+    const isFirstUserMessage = atStart && isUser && !seenUser;
     if (isUser) seenUser = true;
-    if (isRealConversationEntry(e, { agentIsHandoffSuccessor, isFirstUserMessage })) return true;
+    if (isRealConversationEntry(e, { agentIsHandoffSuccessor, isFirstUserMessage, startsAtBeginning: atStart })) return true;
   }
   return false;
 }
@@ -209,16 +261,17 @@ export function segmentHasRealConversation(
  */
 export function stripHandoffBootEntries<T extends HandoffEntryLike>(
   entries: readonly T[],
-  opts: { agentId?: string; agentIsHandoffSuccessor?: boolean } = {},
+  opts: { agentId?: string; agentIsHandoffSuccessor?: boolean; startsAtBeginning?: boolean } = {},
 ): { entries: T[]; pickupTimestamp?: string } {
   const out: T[] = [];
   let seenUser = false;
   let pickupTimestamp: string | undefined;
+  const atStart = opts.startsAtBeginning === true;
   for (const entry of entries) {
     const isUser = entry.item?.type === "user_message";
-    const isFirstUserMessage = isUser && !seenUser;
+    const isFirstUserMessage = atStart && isUser && !seenUser;
     if (isUser) seenUser = true;
-    if (isHandoffBootEntry(entry, { agentIsHandoffSuccessor: opts.agentIsHandoffSuccessor, isFirstUserMessage })) {
+    if (isHandoffBootEntry(entry, { agentIsHandoffSuccessor: opts.agentIsHandoffSuccessor, isFirstUserMessage, startsAtBeginning: atStart })) {
       if (!pickupTimestamp && typeof entry.timestamp === "string" && entry.timestamp) {
         pickupTimestamp = entry.timestamp;
       }
@@ -271,6 +324,7 @@ export function joinHandoffSegments<T extends HandoffEntryLike>(
     const { entries: cleaned, pickupTimestamp } = stripHandoffBootEntries(seg.entries, {
       agentId: seg.agentId,
       agentIsHandoffSuccessor: seg.isHandoffSuccessor,
+      startsAtBeginning: seg.startsAtBeginning === true,
     });
     const isLatest = i === segments.length - 1;
     // Skip empty/gone predecessors quietly so we never render orphan or stacked dividers.
