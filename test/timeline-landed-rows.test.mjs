@@ -1,0 +1,91 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { buildFeatureTimeline } from "../src/featureTimelineLogic.ts";
+import { buildFeatureTimelineTiming, HOUR_MS } from "../src/featureTimelineTiming.ts";
+
+// Dec 23: "Onechat pilot dryrun" showed "Frozen 122h" though its branch had merged. One crashed reviewer (server status "error") was
+// never archived, and the page ignored the recorded landing of any row that was not already done.
+const P = "site";
+const NOW = Date.parse("2026-12-24T02:13:00Z");
+const LANDED = NOW - 122 * HOUR_MS;
+const iso = ms => new Date(ms).toISOString();
+const wt = unit => `/home/x/.vibesquad/worktrees/Site/${unit}`;
+const crashed = (over = {}) => ({
+  id: "rev", status: "error", title: "Stu9 · Review pilot dryrun", createdAt: iso(LANDED - HOUR_MS), updatedAt: iso(LANDED - 60_000),
+  labels: { role: "worker", profile: "Review" }, cwd: wt("pilot-dryrun"), ...over,
+});
+const unit = (over = {}) => ({
+  unit: "pilot-dryrun", feature: null, kind: null, writerStartAt: LANDED - 2 * HOUR_MS, lastEventAt: LANDED - 30_000,
+  landedAt: LANDED, landedSha: "abc1234", ...over,
+});
+function build(agents, units, statusOver = {}) {
+  const members = agents.map(agent => ({
+    agent, kind: agent.labels.role === "lead" ? "lead" : "worker", agentType: agent.labels.profile === "Review" ? "review" : "implement",
+    attention: agent.status === "error" ? { tone: "error", reason: "error" } : null,
+  }));
+  const lane = { id: "core", name: "core" };
+  const views = [{ team: { id: P, lanes: [lane] }, lanes: [{ lane, members }], members }];
+  const status = { projects: {}, work: [], history: { generatedAt: NOW, units }, ...statusOver };
+  const input = { status, projectId: P, pending: [], views, now: NOW };
+  return { base: buildFeatureTimeline(input), t: buildFeatureTimelineTiming({ ...input, history: status.history }) };
+}
+const KEY = "wt:site/pilot-dryrun";
+const open = r => [...r.shown, ...r.quiet].find(x => x.key === KEY);
+
+test("a crashed reviewer on work that has since merged is a finished row, not a frozen one", () => {
+  const { base, t } = build([crashed()], [unit()]);
+  assert.equal(open(base), undefined, "the pages that read the plain feed agree");
+  assert.equal(open(t.timeline), undefined);
+  const row = t.finishedRows.find(r => r.key === KEY);
+  assert.equal(row?.endedAt, LANDED);
+  assert.equal(row?.liveWord, "Live since");
+  assert.equal(t.rows[KEY].frozenMs, null);
+  assert.equal(t.rows[KEY].startedAt, LANDED - 2 * HOUR_MS);
+  assert.deepEqual(t.gaps, [], "no '… stopped' note for shipped work");
+});
+
+const staysOpen = (name, agents, units, state = "errored", over) => test(name, () => {
+  const { base, t } = build(agents, units, over);
+  assert.equal(open(base)?.state, state);
+  assert.equal(open(t.timeline)?.state, state);
+  assert.equal(t.finishedRows.some(r => r.key === KEY), false);
+  if (state === "errored") assert.ok(t.rows[KEY].frozenMs > 0, "a real freeze keeps showing");
+});
+staysOpen("no landing recorded: still frozen", [crashed()], [unit({ landedAt: null, landedSha: null })]);
+staysOpen("no history at all: still frozen", [crashed()], [], "errored", { history: null });
+staysOpen("another unit's landing proves nothing", [crashed()], [unit({ unit: "pilot-dryrun-2" })]);
+staysOpen("a landing at the same instant as the last activity is not later", [crashed({ updatedAt: iso(LANDED) })], [unit()]);
+staysOpen("the crash came after the merge: still frozen", [crashed({ updatedAt: iso(LANDED + HOUR_MS) })], [unit()]);
+staysOpen("work that resumed after the merge stays live", [crashed(), crashed({ id: "w2", status: "running", updatedAt: iso(NOW), labels: { role: "worker", profile: "Implement" } })], [unit()], "running");
+staysOpen("an idle worker in the same worktree was active after the merge", [crashed(), crashed({ id: "w2", status: "idle", updatedAt: iso(LANDED + HOUR_MS), labels: { role: "worker", profile: "Implement" } })], [unit()]);
+staysOpen("a later run of the same unit has not landed", [crashed()], [unit(), unit({ writerStartAt: LANDED + HOUR_MS, lastEventAt: LANDED + 2 * HOUR_MS, landedAt: null, landedSha: null })]);
+test("an agent with no recorded activity cannot be judged, so its row stays", () => {
+  assert.equal(open(build([crashed({ updatedAt: null })], [unit()]).base)?.state, "errored");
+});
+
+test("a feature row waits for every worktree of the feature to land", () => {
+  const labels = { role: "worker", profile: "Implement", feature: "Pilot" };
+  const agents = [crashed({ labels }), crashed({ id: "w2", status: "idle", labels, cwd: wt("pilot-b") })];
+  const find = r => [...r.base.shown, ...r.base.quiet].find(x => x.key === "feat:pilot");
+  assert.equal(find(build(agents, [unit()]))?.state, "errored");
+  const both = build(agents, [unit(), unit({ unit: "pilot-b", landedAt: LANDED + 1000, landedSha: "def5678" })]);
+  assert.equal(find(both), undefined);
+  assert.equal(both.t.finishedRows.find(r => r.key === "feat:pilot")?.endedAt, LANDED + 1000);
+});
+
+test("a stopped work row finishes only on its own work id", () => {
+  const work = [{ workId: "w-1", project: P, lane: "core", state: "parked", nextAction: "Ship the pilot", updatedAt: iso(LANDED - HOUR_MS), retired: { outcome: "failed", reason: "crashed", ts: iso(LANDED - HOUR_MS) } }];
+  const has = r => [...r.base.shown, ...r.base.quiet].some(x => x.key === "work:w-1");
+  assert.equal(has(build([], [unit()], { work })), true);
+  const done = build([], [unit({ workId: "w-1" })], { work });
+  assert.equal(has(done), false);
+  assert.equal(done.t.finishedRows.filter(r => r.key === "work:w-1").length, 1);
+});
+
+test("a feature that landed today shows once", () => {
+  const at = NOW - HOUR_MS;
+  const { t } = build([crashed({ createdAt: iso(at - HOUR_MS), updatedAt: iso(at - 60_000) })], [unit({ feature: "Pilot, long name", landedAt: at, lastEventAt: at - 1 })]);
+  assert.equal(t.finishedRows.length + t.landedTodayRows.length, 1);
+  assert.equal(t.finishedToday, 1);
+});
