@@ -65,6 +65,22 @@ test("computePromisedProgress counts a promise whose recorded work went live, no
   assert.deepEqual(computePromisedProgress(status, units), { pct: 50, done: 2, total: 4 });
 });
 
+test("computePromisedProgress never counts a part-built promise as built", () => {
+  const doneOf = (promise, units, work = []) => computePromisedProgress(
+    { projects: {}, work, promises: [{ project: "Alpha", lane: "a", proposalId: "prop-1", state: "awaiting-start", ...promise }] },
+    new Map([["alpha", units]]),
+  ).done;
+  const live = { unit: "u1", feature: "Usage page", landedAt: 1, promiseId: "prop-1" };
+  assert.equal(doneOf({ title: "Usage page" }, [live]), 1);
+  assert.equal(doneOf({ title: "Usage page" }, [live, { unit: "u2", feature: "Usage page polish", landedAt: null, promiseId: "prop-1" }]), 0, "open work under the same promise, other title");
+  assert.equal(doneOf({ title: "Usage page" }, [{ ...live, feature: "Other" }, { unit: "u2", feature: "Usage page", landedAt: null }]), 0, "open work under the title, no promise id");
+  const work = (state) => [{ workId: "w1", project: "alpha", lane: "a", state: "done" }, { workId: "w2", project: "alpha", lane: "a", state }];
+  assert.equal(doneOf({ title: "Usage page", workIds: ["w1", "w2"] }, [live], work("in-progress")), 0, "linked work unfinished");
+  assert.equal(doneOf({ title: "Usage page", workIds: ["w1", "w2"] }, [live], work("done")), 1);
+  assert.equal(doneOf({ title: "?!" }, [{ unit: "u3", feature: null, landedAt: 1 }]), 0, "a title of only punctuation matches nothing");
+  assert.equal(doneOf({ title: "?!" }, [live, { unit: "u3", feature: null, landedAt: null }]), 1, "nor does it match open unnamed work");
+});
+
 test("computePortfolioSpend sums recorded work spend and falls back to agentSpend or null", () => {
   assert.equal(computePortfolioSpend(null), null);
   assert.equal(computePortfolioSpend({ projects: {}, work: [{ workId: "w1", project: "a", lane: "a", state: "active" }] }), null);
@@ -135,6 +151,17 @@ test("Home names builds and merges in plain words, never by branch, commit or re
   const { active } = buildHomePortfolio(digest, [], {}, Date.parse("2026-12-22T13:00:00Z"), undefined, byProject);
   assert.equal(active.length, 1);
   assert.match(active[0].id, /"b"/, "the newest build of a feature is the one to try");
+  const otherCase = new Map([["Alpha", units]]);
+  assert.equal(recentAwayEntries(digest, 5, otherCase)[0].text, "Try page finished", "project ids match in any letter case");
+  assert.equal(buildHomePortfolio(digest, [], {}, Date.parse("2026-12-22T13:00:00Z"), undefined, otherCase).active[0].label, "Try page finished");
+});
+
+test("two builds without a name of their own both stay in Ready to try", () => {
+  const v = (label, createdAt) => ({ kind: "version", versionId: label, label, status: "ready", createdAt, href: `http://x/${label}`, contextRefs: [], evidence: [], verdicts: [] });
+  const digest = { since: "2026-12-22T00:00:00Z", projects: [{ projectId: "alpha", name: "Alpha", status: {}, changes: [],
+    playable: [v("pv_aaa111", "2026-12-22T10:00:00Z"), v("pv_bbb222", "2026-12-22T12:00:00Z"), v("5ef55b7f", "2026-12-22T11:00:00Z")] }] };
+  const { active } = buildHomePortfolio(digest, [], {}, Date.parse("2026-12-22T13:00:00Z"));
+  assert.deepEqual(active.map(row => [row.label, row.href]), [["New build", "http://x/pv_aaa111"], ["New build", "http://x/pv_bbb222"], ["New build", "http://x/5ef55b7f"]]);
 });
 
 test("formatWaitingDuration formats valid elapsed waits and returns null for invalid input", () => {

@@ -87,6 +87,12 @@ export function rememberUndatedResults(digest: ReturnDigest, history: TryHistory
 /** Each project's recorded work units, keyed by project id. */
 export type HomeUnits = ReadonlyMap<string, readonly TimelineHistoryUnit[]>;
 
+/** A project's units. Ids match in any letter case. */
+function unitsOf(units: HomeUnits, projectId: string): readonly TimelineHistoryUnit[] {
+  const id = projectId.toLowerCase();
+  return units.get(projectId) ?? [...units].find(([key]) => key.toLowerCase() === id)?.[1] ?? [];
+}
+
 /** The feature a branch was built for, else the branch in plain words ("hub-fin-try" -> "Fin try"). */
 function branchWords(branch: string, units: readonly TimelineHistoryUnit[] = []): string {
   const id = branch.trim().toLowerCase();
@@ -97,12 +103,15 @@ function branchWords(branch: string, units: readonly TimelineHistoryUnit[] = [])
   return featureName(kept.join("-")) || featureName(kept.join(" "));
 }
 
+/** Said of a build nobody named: it does not tell two builds apart. */
+const UNNAMED_BUILD = "New build";
+
 /** A build's name in plain words. Labels like "preview my-branch@5ef55b7f" name the feature; anything a person wrote is kept. */
 export function homeTryLabel(item: ReturnPlayable, units: readonly TimelineHistoryUnit[] = []): string {
   if (item.kind !== "version") return item.label;
   const auto = /^(?:preview\s+)?(\S+?)\s*@\s*[0-9a-f]{7,40}$/i.exec(item.label.trim());
-  if (auto) return branchWords(auto[1], units) || "New build";
-  return /^(?:pv_\w+|[0-9a-f]{7,40})$/i.test(item.label.trim()) ? "New build" : item.label;
+  if (auto) return branchWords(auto[1], units) || UNNAMED_BUILD;
+  return /^(?:pv_\w+|[0-9a-f]{7,40})$/i.test(item.label.trim()) ? UNNAMED_BUILD : item.label;
 }
 
 export type HomeTryRow = {
@@ -129,16 +138,18 @@ export function buildHomePortfolio(
     const { projectId, name, status } = project;
     const running = Boolean(status.running) || runningProjects.has(projectId);
     if (running || status.held) watch.push({ projectId, name, running, held: status.held });
-    // Several previews of one feature: only the newest is worth trying.
+    // Several previews of one feature: only the newest is worth trying. Builds without a name may be different features.
     const madeAt = (item: ReturnPlayable) => item.kind === "version" ? Date.parse(item.createdAt) || 0 : 0;
     const newest = new Map<string, ReturnPlayable>();
-    const plain = project.playable.filter(item => item.href).map(item => ({ item, label: homeTryLabel(item, units.get(projectId)) }));
+    const projectUnits = unitsOf(units, projectId);
+    const plain = project.playable.filter(item => item.href).map(item => ({ item, label: homeTryLabel(item, projectUnits) }));
+    const grouped = (item: ReturnPlayable, label: string) => label !== item.label && label !== UNNAMED_BUILD;
     for (const { item, label } of plain) {
       const held = newest.get(label);
-      if (label !== item.label && (!held || madeAt(item) > madeAt(held))) newest.set(label, item);
+      if (grouped(item, label) && (!held || madeAt(item) > madeAt(held))) newest.set(label, item);
     }
     for (const { item, label } of plain) {
-      if (!item.href || (label !== item.label && newest.get(label) !== item)) continue;
+      if (!item.href || (grouped(item, label) && newest.get(label) !== item)) continue;
       const id = homeTryId(projectId, item);
       const visit = history[id];
       if (Number.isFinite(visit?.openedAt)) continue;
@@ -166,6 +177,7 @@ export function computePromisedProgress(scheduler: SchedulerStatus | null, units
   }
   const landedIds = new Set<string>();
   const landedNames = new Set<string>();
+  const openIds = new Set<string>();
   const openNames = new Set<string>();
   for (const [projectId, list] of units) {
     const pid = projectId.toLowerCase();
@@ -176,7 +188,7 @@ export function computePromisedProgress(scheduler: SchedulerStatus | null, units
         if (unit.promiseId) landedIds.add(`${pid}/${unit.promiseId.toLowerCase()}`);
       } else if (!unit.nothingToLand) {
         openNames.add(name);
-        if (unit.promiseId) openNames.add(`${pid}/${unit.promiseId.toLowerCase()}`);
+        if (unit.promiseId) openIds.add(`${pid}/${unit.promiseId.toLowerCase()}`);
       }
     }
   }
@@ -186,12 +198,14 @@ export function computePromisedProgress(scheduler: SchedulerStatus | null, units
   for (const p of promises) {
     const landing = typeof p.landing === "string" ? p.landing.toLowerCase() : "";
     const state = typeof p.state === "string" ? p.state.toLowerCase() : "";
-    const linkedDone = Array.isArray(p.workIds) && p.workIds.length > 0
-      && p.workIds.every(id => DONE_STATES.has(workState.get(id) ?? ""));
+    const linked = Array.isArray(p.workIds) && p.workIds.length > 0;
+    const linkedDone = linked && p.workIds!.every(id => DONE_STATES.has(workState.get(id) ?? ""));
     const id = `${p.project.toLowerCase()}/${p.proposalId.toLowerCase()}`;
-    const name = `${p.project.toLowerCase()}/${normalizeFeatureName(p.title ?? "")}`;
+    const title = normalizeFeatureName(p.title ?? "");
+    const name = `${p.project.toLowerCase()}/${title}`;
     // Part of it live with more still open is not built.
-    const wentLive = (landedIds.has(id) && !openNames.has(id)) || (Boolean(p.title) && landedNames.has(name) && !openNames.has(name));
+    const stillOpen = openIds.has(id) || (title !== "" && openNames.has(name)) || (linked && !linkedDone);
+    const wentLive = !stillOpen && (landedIds.has(id) || (title !== "" && landedNames.has(name)));
     if (landing === "landed" || DONE_STATES.has(state) || linkedDone || (landing !== "part-landed" && wentLive)) done += 1;
   }
   return { pct: Math.round((done / promises.length) * 100), done, total: promises.length };
@@ -255,7 +269,7 @@ export function recentAwayEntries(digest: ReturnDigest | null, limit = 5, units:
   const since = Date.parse(digest.since) || 0;
   const rows: (HomeAwayRow & { ts: number })[] = [];
   for (const project of digest.projects) {
-    const projectUnits = units.get(project.projectId) ?? [];
+    const projectUnits = unitsOf(units, project.projectId);
     const add = (text: string, ts: number) => {
       if (text) rows.push({ key: `${project.projectId}:${normalizeFeatureName(text)}`, projectId: project.projectId, projectName: project.name, text, what: "went live", ts });
     };
