@@ -124,6 +124,35 @@ test("old tab links: Standup opens the Timeline, Inbox the Inbox page; Back, For
   });
 });
 
+test("with the Inbox open, Back and Forward to an old Inbox link stay on the Inbox", { skip }, async t => {
+  // Starting on the project, the page tabs listen for Back before the app does, so they must not see the old address.
+  await visit(t, { path: "/?team=vibesquad" }, async (page, at) => {
+    const inbox = page.getByTestId("station-inbox-body");
+    await at.timeline();
+    const lands = async step => {
+      await page.waitForFunction(() => location.search === "?team=vibesquad&agent=station%3Ainbox");
+      await page.waitForTimeout(300);
+      assert.equal(await inbox.count(), 1, step);
+      assert.equal(await page.locator("#station-tab-timeline[aria-pressed=true]").count(), 0, step);
+      assert.equal(await at.old(), 0, step);
+    };
+    // Entries the old page left on both sides of the current one, each still holding its old address.
+    await page.evaluate(() => {
+      history.pushState(null, "", "?team=vibesquad&tab=inbox");
+      history.pushState(null, "", "?team=vibesquad&agent=station%3Ainbox");
+      history.pushState(null, "", "?team=vibesquad&tab=inbox");
+      history.go(-1);
+    });
+    await inbox.waitFor();
+    await lands("between them");
+    await page.goForward();
+    await lands("Forward");
+    await page.goBack();
+    await page.goBack();
+    await lands("Back");
+  });
+});
+
 test("the Inbox page shows a view-only visitor the ideas without the buttons that change them", { skip }, async t => {
   for (const access of ["owner", "read-only"]) await visit(t, { access, path: "/?team=vibesquad&tab=inbox" }, async page => {
     const inbox = page.getByTestId("station-inbox-body");
