@@ -106,7 +106,7 @@ writeFileSync(join(dir, "closedMirrors.mjs"), transformSync("closedMirrors.ts", 
 writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
-  isRecentStop, plainStopReason, plainBlockedWork,
+  isRecentStop, plainStopReason, plainBlockedWork, blockedWorkFullText,
   decisionEmptyState: f, unknownCopy, hiddenCopy,
   BoringDecisionDesk,
   DecisionDeskWorkspace,
@@ -2285,4 +2285,19 @@ test("blocked work reads in plain words: no file path, record id or internal rea
   assert.equal(row("Panel export", undefined, "Release only after the owner chooses a channel").why, "Stuck: Release only after the owner chooses a channel. Open it to ask what it needs.");
   assert.equal(row("Panel export", undefined, "proposal:p-stuck").why, "Stuck, and no reason was recorded. Open it to ask what it needs.");
   assert.equal(row("Panel export", "docs/PLAN.md").why, "Stuck, and no reason was recorded. Open it to ask what it needs.");
+});
+
+test("blocked work: words the plain row leaves out stay available, ids and stock text do not", () => {
+  const full = (title, blockReason, reason = "Promise blocked — owner action required", blockDetail) => blockedWorkFullText({ id: "blocked:wrk_1a2b", title, blockReason, reason, blockDetail });
+  assert.deepEqual(full("Panel export"), []);
+  assert.deepEqual(full("Panel export", undefined, "proposal:p-stuck"), []);
+  assert.deepEqual(full(""), []);
+  assert.deepEqual(full("Smaller cards: src/Cards.tsx, src/cards.css"), [], "only paths left the title");
+  assert.deepEqual(full("Panel export", "The shared branch moved outside this run."), [], "already shown whole");
+  const two = "The build failed on step two. Then the retry ran out of disk.";
+  assert.deepEqual(full("Panel export", two), [two]);
+  assert.deepEqual(full("Panel export", "Waiting on the build", "Release only after the owner chooses a channel"), ["Release only after the owner chooses a channel"]);
+  assert.deepEqual(full("Panel export", "There are unsaved changes in its folder.", undefined, "DIRTY_CHECKOUT · src/a.ts is changed"), ["DIRTY_CHECKOUT · src/a.ts is changed"]);
+  const long = `Rework ${"every panel ".repeat(20)}now`;
+  assert.deepEqual(full(long), [long]);
 });
