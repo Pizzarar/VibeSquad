@@ -590,7 +590,7 @@ export function FeatureGantt({
 
   // The Feature page shows one timeline row. When that is not the whole feature, the button names what it opens.
   const featureKey = speaker?.rowKey ?? null;
-  const opensWhole = !!selected && selected.pieces.every(p => p.rowKey === featureKey);
+  const opensWhole = !!selected && !onlyPicked && (selected.pieces.every(p => p.rowKey === featureKey) || speakerRow?.name === selected.title);
   const opensName = speakerRow?.name ?? speaker?.title ?? "";
   return (
     <section className="fg-win mock-win" data-testid="feature-gantt" aria-label="Timeline">
@@ -628,7 +628,7 @@ export function FeatureGantt({
       </div>
 
       <div className="fg-scroll" data-testid="fg-scroll" ref={scrollRef}>
-        <div className="fg-rows" role="group" aria-label="Features" ref={listRef} onKeyDown={onListKeyDown}>
+        <div className="fg-rows" role="group" aria-label="Features" ref={listRef} data-owns-escape={selected ? "" : undefined} onKeyDown={onListKeyDown}>
           {!groups.length && !liveGroups.length && (
             <p className="fg-empty-chart" data-testid="fg-empty">
               {!known

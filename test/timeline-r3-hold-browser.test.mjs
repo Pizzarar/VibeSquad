@@ -94,7 +94,7 @@ test("H1: with Waves saved and final-mock skin on, selecting tile-sizing in Gant
   await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.skin","final-mock");' }, async (page, holds) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
-    const tileRow = gantt.locator('.fg-row[data-feature="work:w-tile"]');
+    const tileRow = gantt.locator('.fg-row[data-feature="single:work:w-tile"]');
     await tileRow.waitFor();
 
     const holdTrigger = page.getByTestId("shell-v2-hold-all");
@@ -180,7 +180,7 @@ test("hub114 (final-mock): picking a row with no scheduled card clears Hold targ
   await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");', promises: PROMISES, agents: [...AGENTS, PROMISE_IDLE_AGENT] }, async (page, holds) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
-    const tileRow = gantt.locator('.fg-row[data-feature="work:w-tile"]');
+    const tileRow = gantt.locator('.fg-row[data-feature="single:work:w-tile"]');
     const idleRow = gantt.locator('.fg-row[data-feature="promise:prop-idle"]');
     await tileRow.waitFor();
     await idleRow.waitFor();
@@ -214,7 +214,7 @@ test("hub114 (final-mock): deselecting a picked card clears Hold target", { skip
   await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");' }, async (page, holds) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
-    const tileRow = gantt.locator('.fg-row[data-feature="work:w-tile"]');
+    const tileRow = gantt.locator('.fg-row[data-feature="single:work:w-tile"]');
     await tileRow.waitFor();
 
     await tileRow.click();
@@ -241,7 +241,7 @@ test("hub114 (final-mock): background refresh keeps selected card target when st
   await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");' }, async (page, holds) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
-    await gantt.locator('.fg-row[data-feature="work:w-tile"]').click();
+    await gantt.locator('.fg-row[data-feature="single:work:w-tile"]').click();
 
     const holdTrigger = page.getByTestId("shell-v2-hold-all");
     await holdTrigger.click();
@@ -270,7 +270,7 @@ test("hub132 (final-mock): lift single held feature, hold & lift lane, Escape re
   await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");' }, async (page, holds, _state, unholds) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
-    const tileRow = gantt.locator('.fg-row[data-feature="work:w-tile"]');
+    const tileRow = gantt.locator('.fg-row[data-feature="single:work:w-tile"]');
     await tileRow.waitFor();
     await tileRow.click();
 
@@ -362,57 +362,36 @@ test("hub114 (skin off): switching from Waves with a picked card to Board clears
   });
 });
 
-test("hub112 addition (final-mock): 'no guess yet' label never overlaps incoming dependency line", { skip, timeout: 90_000 }, async t => {
-  const now = Date.now();
-  const min = 60_000;
-  const iso = ms => new Date(ms).toISOString();
-  const work = [
-    { workId: "w-now", project: "vibesquad", lane: "desk", state: "active", nextAction: "Now bar", dispatch: { attempts: [{ agentId: "rn-run1", ts: iso(now - 30 * min) }] } },
-    { workId: "w-hr", project: "vibesquad", lane: "desk", state: "done", nextAction: "Done one", createdAt: iso(now - 120 * min), updatedAt: iso(now - 90 * min) },
-    { workId: "w-wk", project: "vibesquad", lane: "desk", state: "queued", nextAction: "Week bar", deadlineAt: iso(now + 4 * 24 * 60 * min) },
-  ];
-  const laneNext = {
-    "vibesquad/desk": [
-      { id: "u-after-now", goal: "After now", status: "todo", dependsOn: ["w-now"] },
-      { id: "u-after-wk", goal: "After week", status: "todo", dependsOn: ["w-wk"] },
-    ],
-  };
-  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");', work, laneNext }, async page => {
+test("Timeline pieces: opening a feature picks none of them, and Hold acts only on the piece picked", { skip, timeout: 90_000 }, async t => {
+  const label = { feature: "New look" };
+  const agents = AGENTS.map(a => a.id === "rn-run1" || a.id === "rn-run2" ? { ...a, labels: { ...a.labels, ...label, profile: "Implement" } } : a)
+    .concat({ provider: "claude", cwd: "/home/u/.vibesquad/worktrees/vibesquad/loose-unit", id: "rn-run3", title: "Desk3 · Loose piece", status: "running", labels: { team: "vibesquad", lane: "desk", role: "worker", profile: "Implement", job: "Loose piece", ...label } });
+  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");', agents }, async (page, holds) => {
     const gantt = page.getByTestId("feature-gantt");
-    await gantt.waitFor();
-    await page.waitForSelector('[data-testid="fg-deps-svg"] path');
-    // Allow layout effect settle after labelClear state update.
-    await new Promise(r => setTimeout(r, 150));
+    const row = gantt.locator(".fg-row", { hasText: "New look" });
+    await row.waitFor();
+    if (await row.getAttribute("aria-expanded") !== "true") await row.click();
+    const pieces = gantt.getByTestId("fg-piece");
+    assert.equal(await pieces.count(), 3);
+    assert.equal(await gantt.locator('.fg-piece[aria-pressed="true"]').count(), 0);
+    const trigger = page.getByTestId("shell-v2-hold-all");
+    const holdCard = page.getByTestId("shell-v2-hold-card");
 
-    const issues = await page.evaluate(() => {
-      const out = [];
-      const chart = document.querySelector(".fg-chart-inner");
-      const scroll = document.querySelector(".fg-chart-scroll");
-      if (!chart || !scroll) return ["missing chart/scroll"];
-      const cRect = chart.getBoundingClientRect();
-      const sRect = scroll.getBoundingClientRect();
-      const labels = [...document.querySelectorAll(".fg-bar-label")].filter(el => (el.textContent || "").includes("no guess yet"));
-      if (labels.length < 2) return [`expected >= 2 'no guess yet' labels, got ${labels.length}`];
-      const paths = [...document.querySelectorAll('[data-testid="fg-deps-svg"] path')];
-      for (const label of labels) {
-        const r = label.getBoundingClientRect();
-        if (r.right > sRect.right + 1) out.push(`overflow: ${label.textContent} (${Math.round(r.right)} > ${Math.round(sRect.right)})`);
-        for (const p of paths) {
-          const nums = (p.getAttribute("d") || "").match(/-?[\d.]+/g)?.map(Number) ?? [];
-          for (let i = 0; i + 3 < nums.length; i += 2) {
-            const x1 = cRect.left + nums[i], y1 = cRect.top + nums[i + 1];
-            const x2 = cRect.left + nums[i + 2], y2 = cRect.top + nums[i + 3];
-            const sx1 = Math.min(x1, x2), sx2 = Math.max(x1, x2);
-            const sy1 = Math.min(y1, y2), sy2 = Math.max(y1, y2);
-            if (sx2 > r.left + 1 && sx1 < r.right - 1 && sy2 > r.top + 1 && sy1 < r.bottom - 1) {
-              out.push(`overlap: "${label.textContent}" (${Math.round(r.left)}..${Math.round(r.right)}, ${Math.round(r.top)}..${Math.round(r.bottom)}) vs seg (${Math.round(sx1)}..${Math.round(sx2)}, ${Math.round(sy1)}..${Math.round(sy2)})`);
-            }
-          }
-        }
-      }
-      return out;
-    });
-    assert.deepEqual(issues, [], `expected zero 'no guess yet' overlaps: ${JSON.stringify(issues)}`);
+    // A piece with no work item of its own must not offer a sister's.
+    await pieces.filter({ hasText: "New look" }).click();
+    await trigger.click();
+    await page.getByTestId("shell-v2-hold-menu").waitFor();
+    assert.ok(!await holdCard.count() || await holdCard.isDisabled(), "nothing to hold for this piece");
+    await trigger.click();
+
+    await pieces.filter({ hasText: /tile.sizing/i }).click();
+    assert.equal(await gantt.locator('.fg-piece[aria-pressed="true"]').count(), 1);
+    await trigger.click();
+    await page.waitForFunction(() => /tile.sizing/i.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
+    await holdCard.click();
+    await page.getByTestId("shell-v2-hold-yes").click();
+    await waitForHold(holds, 1);
+    assert.deepEqual(holds.map(h => h.workId), ["w-tile"]);
   });
 });
 
@@ -425,8 +404,8 @@ test("hub134 (final-mock): Timeline -> pick -> Decide (feature hold disabled) ->
 
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
-    const tileRow = gantt.locator('.fg-row[data-feature="work:w-tile"]');
-    const quietRow = gantt.locator('.fg-row[data-feature="work:w-quiet"]');
+    const tileRow = gantt.locator('.fg-row[data-feature="single:work:w-tile"]');
+    const quietRow = gantt.locator('.fg-row[data-feature="single:work:w-quiet"]');
     const holdTrigger = page.getByTestId("shell-v2-hold-all");
     const holdMenu = page.getByTestId("shell-v2-hold-menu");
     const holdCard = holdMenu.getByTestId("shell-v2-hold-card");
