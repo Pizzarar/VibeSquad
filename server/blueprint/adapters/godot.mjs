@@ -70,6 +70,93 @@ function projectData(source) {
   return { main, autoloads };
 }
 
+const lookup = /\$(?:"[^"\n]+"|'[^'\n]+'|[%\w/]+)|%(?:"[^"\n]+"|'[^'\n]+'|[A-Za-z_]\w*)|\b(get_node(?:_or_null)?|find_child)\(\s*(?:"[^"\n]+"|'[^'\n]+')\s*(?:,[^()\n]*)?\)/g;
+const lookupPath = (text) => {
+  const path = /["']([^"']+)["']/.exec(text)?.[1] ?? text.replace(/^[$%]/, "");
+  return text.startsWith("%") ? "%" + path : path;
+};
+// Setting or reading a property, or calling one of these, does not make a button do anything.
+const idleCall = /^(?:has_focus|(?:set|is|has|add_theme|remove_theme)_(?!button_group|script)\w+)$/;
+function idleUse(after) {
+  const [, member, call] = /^(?:\s+as\s+\w+\s*\))?\s*\.\s*(\w+)(\s*\()?/.exec(after) ?? [];
+  if (!member) return false;
+  return call ? NATIVE_GODOT_METHODS.has(member) || idleCall.test(member)
+    : !controlSignals.has(member) && !["button_group", "gui_input"].includes(member);
+}
+
+/**
+ * How a script may reach a button other than through `button.pressed.connect(...)`: handed to a function,
+ * put in a list, found through its parent, or looked up by a name built while running.
+ */
+function reachData(body, code) {
+  // `paths` are scene lookups to resolve per scene, `names` are node names, `parents` hold children the script goes through.
+  const reach = { paths: new Set(), names: new Set(), parents: new Set(), any: false };
+  // Only a little text around each match is read, so one very long line stays cheap.
+  const before = (index) => body.slice(Math.max(0, index - 200), index).split("\n").at(-1);
+  const after = (index, text = code) => text.slice(index, index + 200).split("\n", 1)[0];
+
+  // Variables the script does something with, beyond setting their properties.
+  const busy = new Set();
+  for (const { 0: name, index } of code.matchAll(/(?<![\w$%/])[A-Za-z_]\w*/g)) {
+    const front = before(index);
+    if (/\.\s*$/.test(front) && !/\bself\s*\.\s*$/.test(front)) continue;
+    const rest = after(index + name.length);
+    if (/\b(?:var|const|for)\s+$/.test(front) || /^\s*(?::\s*\w+\s*)?:?=(?!=)/.test(rest) || idleUse(rest)) continue;
+    if (/\b(?:if|elif|not)\s+$/.test(front) && /^\s*(?::|$|[!=]=\s*null\b)/.test(rest)) continue;
+    busy.add(name);
+  }
+
+  const aliases = new Map();
+  const lookups = [];
+  for (const { 0: text, 1: call, index } of body.matchAll(lookup)) {
+    if (!code[index].trim()) continue;
+    const front = before(index);
+    // `"%d" % count` and `total %count` are arithmetic, not a node.
+    if (text.startsWith("%") && /[\w)\]"']\s*$/.test(front) && !/\b(?:return|in|and|or|not|if|elif|else)\s*$/.test(front)) continue;
+    const path = lookupPath(text);
+    const from = /([\w)\]"']+)\s*\.\s*$/.exec(front)?.[1];
+    // Looked up from some other node, or anywhere below one: only the name is known.
+    const known = call !== "find_child" && (!from || from === "self");
+    const name = path.split("/").at(-1).replace(/^%/, "");
+    const rest = after(index + text.length, body);
+    const alias = /^(?:\s+as\s+\w+)?\s*(?:;|$)/.test(rest) &&
+      /(?:^|[\s;])(?:self\.)?(\w+)\s*(?::\s*\w+\s*)?:?=\s*$/.exec(front)?.[1];
+    if (alias && known) aliases.set(alias, path);
+    if (alias ? busy.has(alias) : !idleUse(rest)) (known ? reach.paths : reach.names).add(known ? path : name);
+    lookups.push([index, index + text.length]);
+  }
+
+  // A name in a string can be handed to a helper that looks the node up. Text shown on screen is not a name.
+  let at = 0;
+  for (const { 0: text, index } of body.matchAll(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g)) {
+    while (lookups[at]?.[1] <= index) at++;
+    if (lookups[at]?.[0] <= index) continue;
+    if (/\b(?:text|tooltip_text|title|placeholder_text)\s*\+?=\s*(?:tr\(\s*)?$|\b(?:set_text|print|push_error|push_warning)\(\s*(?:tr\(\s*)?$/.test(before(index))) continue;
+    const name = text.slice(1, -1).split("/").at(-1).replace(/^%/, "");
+    if (name) reach.names.add(name);
+  }
+
+  for (const { 0: text, 1: call, index } of code.matchAll(/\b(get_children|get_child|find_children|get_node(?:_or_null)?|find_child)\s*\(/g)) {
+    const front = before(index);
+    if (/\bfunc\s+$/.test(front)) continue;
+    const rest = after(index + text.length, body);
+    if (/^(?:get_node|find_child$)/.test(call)) {
+      if (!/^\s*(?:"[^"]+"|'[^']+')\s*[,)]/.test(rest)) reach.any = true;
+      continue;
+    }
+    const receiver = /((?:[$%](?:"[^"]+"|[%\w/]+)|get_node(?:_or_null)?\(\s*"[^"]+"\s*\)|[\w)\]]+)\s*\.\s*)?$/.exec(front);
+    const each = /\bfor\s+(\w+)(?:\s*:\s*\w+)?\s+in\s+$/.exec(front.slice(0, receiver.index))?.[1];
+    const result = /^[^()]*\)(.*)$/.exec(rest)?.[1] ?? "";
+    if (each && /^\s*:/.test(result) ? !busy.has(each) : call === "get_child" ? idleUse(result) : /^\s*\.\s*(?:size|is_empty)\s*\(/.test(result)) continue;
+    const from = receiver[0].replace(/\s*\.\s*$/, "");
+    if (!from || from === "self") reach.parents.add(".");
+    else if (/^(?:[$%]|get_node)/.test(from)) reach.parents.add(lookupPath(from));
+    else if (aliases.has(from)) reach.parents.add(aliases.get(from));
+    else reach.any = true;
+  }
+  return reach;
+}
+
 function scriptData(source) {
   const body = lines(source, /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|#.*$/g)
     .map(({ text }) => text).join("\n");
@@ -130,19 +217,18 @@ function scriptData(source) {
   // A path in a constant or a menu table: the scene is opened later, from a variable.
   const mentions = [];
   body.split("\n").forEach((text, index) => {
-    for (const [, path] of text.matchAll(/["']((?:res|uid):\/\/[^"']+)["']/g)) {
-      const titles = [...text.matchAll(/["'](?:label|title|name|display_name)["']\s*:\s*(?:tr\(\s*)?["']([^"']+)["']/g)];
-      // One path and one name on a line belong together; more than that would be a guess.
-      const alone = titles.length === 1 && text.match(/(?:res|uid):\/\//g).length === 1;
+    const paths = [...text.matchAll(/["']((?:res|uid):\/\/[^"']+)["']/g)];
+    if (!paths.length) return;
+    const titles = [...text.matchAll(/["'](?:label|title|name|display_name)["']\s*:\s*(?:tr\(\s*)?["']([^"']+)["']/g)];
+    // One path and one name on a line belong together; more than that would be a guess.
+    const alone = titles.length === 1 && text.match(/(?:res|uid):\/\//g).length === 1;
+    for (const [, path] of paths) {
       mentions.push({ path, line: index + 1, title: alone ? titles[0][1].trim() : undefined });
     }
   });
   const words = new Set((body.match(strings) ?? []).flatMap((text) => text.match(/\w+/g) ?? []));
   const buildsPaths = (body.match(strings) ?? []).some((text) => /\.tscn/.test(text) && !/^.(?:res|uid):\/\/[^%{]*$/.test(text.slice(0, -1)));
-  // Buttons the script reaches some other way than `button.pressed.connect(...)`: from a list, or through their parent.
-  const nodeNames = new Set(body.match(/\w+/g) ?? []);
-  const reaches = (name) => nodeNames.has("get_children") || nodeNames.has("find_children") || nodeNames.has(name);
-  return { transitions, connections, methods, mentions, words, buildsPaths, reaches };
+  return { transitions, connections, methods, mentions, words, buildsPaths, reach: reachData(body, code) };
 }
 
 function receiverPath(receiver, attached, nodes) {
@@ -154,6 +240,33 @@ function receiverPath(receiver, attached, nodes) {
   if (unique) return [...nodes.values()].find(({ name }) => name === target)?.path;
   if (target === ".") return attached;
   return posix.join(attached, target);
+}
+
+/** Whether one of the scene's scripts may reach a button some way the scan does not follow. */
+function reachIn({ nodes }, scripts) {
+  const names = new Set();
+  const paths = new Set();
+  const parents = new Set();
+  const unique = new Map([...nodes.values()].map(({ name, path }) => [name, path]));
+  let any = false;
+  for (const { reach, path: attached } of scripts) {
+    any ||= reach.any;
+    for (const name of reach.names) names.add(name);
+    for (const [list, found] of [[reach.paths, paths], [reach.parents, parents]]) for (const path of list) {
+      const [first, ...rest] = path.split("/");
+      const base = first.startsWith("%") ? unique.get(first.slice(1)) : attached;
+      const full = base && posix.join(base, first.startsWith("%") ? rest.join("/") : path);
+      if (full && !/^(?:\/|\.\.)/.test(path) && !full.startsWith("..")) found.add(full);
+      else if (found === paths) names.add(path.split("/").at(-1).replace(/^%/, ""));
+      else any = true;
+    }
+  }
+  return ({ name, path }) => {
+    if (any || names.has(name) || paths.has(path) || parents.has(".")) return true;
+    if (!parents.size) return false;
+    for (let up = posix.dirname(path); up !== "."; up = posix.dirname(up)) if (parents.has(up)) return true;
+    return false;
+  };
 }
 
 export function scanGodot(files, truncated) {
@@ -172,7 +285,6 @@ export function scanGodot(files, truncated) {
     const path = resPath(value);
     return path === undefined ? uids.get(JSON.stringify([projectRoot(file), value])) : posix.join(projectRoot(file), path);
   };
-  const allControls = [];
   const wired = new Set();
   const missingHandlers = new Map();
   const autoloads = [];
@@ -211,7 +323,6 @@ export function scanGodot(files, truncated) {
       if (buttonTypes.has(item.type)) {
         const button = graph.node("control", item.name, file, item.line, { parentId: scene.node.id }, [file, path]);
         controls.set(path, button);
-        allControls.push(button);
       }
       const script = resolvePath(file, resources.get(item.script));
       if (scripts.has(script)) {
@@ -254,13 +365,18 @@ export function scanGodot(files, truncated) {
     }
   }
   if (!truncated) {
-    for (const button of allControls) {
-      if (wired.has(button.id)) continue;
-      const missing = missingHandlers.get(button.id);
-      const scene = scenes.get(button.file);
-      const reached = [...scene.nodes.values()].some(({ script }) => scripts.get(resolvePath(button.file, scene.resources.get(script)))?.reaches(button.label));
-      if (!missing && reached) continue;
-      graph.issue(button, "unwired-control", [], missing && `Missing handler "${missing}"`);
+    for (const [file, scene] of scenes) {
+      if (!scene.controls.size) continue;
+      const reached = reachIn(scene, [...scene.nodes.values()].flatMap(({ script, path }) => {
+        const found = scripts.get(resolvePath(file, scene.resources.get(script)));
+        return found ? [{ reach: found.reach, path }] : [];
+      }));
+      for (const [path, button] of scene.controls) {
+        if (wired.has(button.id)) continue;
+        const missing = missingHandlers.get(button.id);
+        if (!missing && reached({ name: button.label, path })) button.meta = { ...button.meta, unsure: true };
+        else graph.issue(button, "unwired-control", [], missing && `Missing handler "${missing}"`);
+      }
     }
   }
   graph.duplicates([...scenes.values()].map(({ node }) => node), ({ label }) => label.toLowerCase());
