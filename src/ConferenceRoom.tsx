@@ -10,7 +10,7 @@ import { openDecideAt } from "./decideLink";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { modelName, plainReplyError, plainRoomError, plainSeatReason, readableMarkdown, roomTranscript, seatProblems, slatePoints, transcriptFileName } from "./conferenceRoomLogic";
+import { modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, readableMarkdown, replyPreview, roomTranscript, seatProblems, slatePoints, transcriptFileName } from "./conferenceRoomLogic";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./ConferenceRoom.css";
@@ -23,8 +23,8 @@ function slateSummaryLines(slate: string): { title: string; subtitle: string } {
   const lines = slate.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   if (!lines.length) return { title: "", subtitle: "" };
   return {
-    title: lines[0].slice(0, 80),
-    subtitle: lines[1]?.replace(/^status:\s*/i, "").slice(0, 120) || "Design direction for owner consideration. No build or team decisions.",
+    title: plainLine(lines[0]).slice(0, 80),
+    subtitle: plainLine(lines[1] ?? "").replace(/^status:\s*/i, "").slice(0, 120),
   };
 }
 
@@ -291,8 +291,8 @@ function ReplySummary({ reply, mock }: { reply: Reply; mock?: boolean }) {
         <GuestFace family={reply.seat.family} size={32} />
         <span className="mock-px conf-mock-reply-name" title={reply.seat.label}>{modelName(reply.seat)}</span>
         <span className="conf-preview conf-seat-excerpt conf-mock-reply-excerpt" data-failed={reply.status !== "ok" || undefined}>
-          {reply.status === "ok" ? preview || replyLabels.ok : noAnswer(reply)}</span>
-        {hasWebSearch(reply.toolsAllowed ?? reply.seat.toolsAllowed) && <span className="conf-mock-web-note">web search</span>}
+          {reply.status === "ok" ? replyPreview(reply.text) || replyLabels.ok : noAnswer(reply)}</span>
+        {reply.status === "ok" && hasWebSearch(reply.toolsAllowed ?? reply.seat.toolsAllowed) && <span className="conf-mock-web-note">web search</span>}
         {skippedImages(reply) &&
           <span className="conf-img-badge" data-testid="conf-images-not-sent" title={`Images not sent: ${imageSkipText(skippedImages(reply)!.reason)}.`}>🖼 not sent</span>}
       </>
@@ -419,6 +419,7 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat,
   const id = useId();
   const [override, setOverride] = useState<{ current: boolean; open: boolean }>();
   const relaying = round.status === "running";
+  const unanswered = round.replies.filter(reply => reply.status !== "ok").length;
   const open = relaying || (override?.current === current ? override.open : current);
 
   function toggleRound() {
@@ -434,7 +435,7 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat,
           aria-disabled={relaying || undefined} onClick={toggleRound}>
           <span className="mock-px conf-mock-round-title">Round {number}</span>
           <span className="mock-rule" aria-hidden="true" />
-          <span className="conf-round-status conf-mock-round-status" data-status={round.status}>{ROUND_STATUS_LABELS[round.status]}</span>
+          <span className="conf-round-status conf-mock-round-status" data-status={round.status}>{ROUND_STATUS_LABELS[round.status]}{round.status === "done" && unanswered > 0 ? `, ${unanswered} gave no answer` : ""}</span>
         </button>
         <div id={id} className="conf-mock-round-body">
           {open && (

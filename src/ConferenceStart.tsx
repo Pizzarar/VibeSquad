@@ -95,7 +95,7 @@ export function ConferenceStartForm({ squad, lastLineup, onCreated, onCancel }: 
                 disabled={busy || (at < 0 && lineup.length >= MAX_LINEUP)} onClick={() => toggle(seat)}>
                 <span className="conf-start-num" aria-hidden="true">{at >= 0 ? at + 1 : "+"}</span>
                 <span title={seat.label}>{modelName(seat)}</span>
-                {hasWebSearch(seat.toolsAllowed) && <small>web</small>}
+                {hasWebSearch(seat.toolsAllowed) && <small>web search</small>}
                 {at >= 0 && at === lineup.length - 1 && <small>writes the outcome</small>}
               </button>
             );

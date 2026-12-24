@@ -32,6 +32,24 @@ export function plainRoomError(message: string): string {
   return message;
 }
 
+/** One line of model Markdown as plain text: no heading, list, bold or code marks. */
+export const plainLine = (line: string): string => line.trim()
+  .replace(/^(?:#{1,6}\s+|>\s*|[-*]\s+)+/, "").replace(/\s+#+$/, "")
+  .replace(/\*\*(.+?)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").trim();
+
+const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" });
+
+/** The start of a reply for its closed row: whole sentences until it says something, not just "Agreed." */
+export function replyPreview(text: string): string {
+  const line = text.split(/\r?\n/).filter(raw => !/^\s*(?:```|~~~|\|)/.test(raw)).map(plainLine).filter(raw => /[\p{L}\p{N}]/u.test(raw)).join(" ").slice(0, 600);
+  let out = "";
+  for (const { segment } of sentences.segment(line)) {
+    out += segment;
+    if (out.trim().length >= 60) break;
+  }
+  return out.trim();
+}
+
 const NAME_PARTS: Record<string, string> = { gpt: "GPT", glm: "GLM", deepseek: "DeepSeek", minimax: "MiniMax" };
 
 /** A model's name for people: "opencode-go/deepseek-v4.1-flash" reads "DeepSeek V4.1 Flash". A label that is already a name stays. */
@@ -43,7 +61,7 @@ export function modelName(seat: Pick<Seat, "label">): string {
     .split(/[-:]/).filter(Boolean)
     .map(part => NAME_PARTS[part] ?? (/^\d+b$/.test(part) ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
     .join(" ");
-  return label.startsWith("ollama/") ? `${name} (local)` : name || label;
+  return name || label;
 }
 
 /** Models that cannot answer, grouped by plain reason, the most common reason first. */

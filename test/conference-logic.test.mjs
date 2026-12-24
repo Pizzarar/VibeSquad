@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { modelName, plainReplyError, plainRoomError, plainSeatReason, unavailableGroups, unavailableLine, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
+import { modelName, plainReplyError, plainRoomError, replyPreview, plainSeatReason, unavailableGroups, unavailableLine, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
 import { resolveConferenceSeats } from "../src/conferenceLaunch.ts";
 
 test("slatePoints reads only the Slate's own agree/disagree sections and never guesses", () => {
@@ -48,7 +48,7 @@ test("a launch card finds a model by the last part of its id", () => {
 });
 
 test("model names read as names, and a label that is already one stays", () => {
-  const names = { "gpt-6.2-sol": "GPT 6.2 Sol", "opencode-go/deepseek-v4.1-flash": "DeepSeek V4.1 Flash", "ollama/qwen3-coder:30b": "Qwen3 Coder 30B (local)",
+  const names = { "gpt-6.2-sol": "GPT 6.2 Sol", "opencode-go/deepseek-v4.1-flash": "DeepSeek V4.1 Flash", "ollama/qwen3-coder:30b": "Qwen3 Coder 30B",
     "grok-sub/grok-4.7": "Grok 4.7", "gemini-4-carbon": "Gemini 4 Carbon", "claude-opus-5-5-high": "Claude Opus 5.5 High", "Fable 5.2": "Fable 5.2", "": "", "x/": "x/" };
   for (const [label, name] of Object.entries(names)) assert.equal(modelName({ label }), name);
 });
@@ -69,4 +69,11 @@ test("a failed reply and a refused start say why in plain words", () => {
   assert.equal(plainReplyError(undefined), "");
   assert.equal(plainRoomError("seat unavailable (capped)"), "one of the models can’t answer right now (usage limit reached).");
   assert.equal(plainRoomError("anything else"), "anything else");
+});
+
+test("a closed reply shows plain text and more than a one-word sentence", () => {
+  assert.equal(replyPreview("## Premise\n**The town remembers what you built.** Every shortcut comes back."), "Premise The town remembers what you built. Every shortcut comes back.");
+  assert.equal(replyPreview("Agreed. One dense town is the right call for this game, and I would drop the crane. More."), "Agreed. One dense town is the right call for this game, and I would drop the crane.");
+  assert.equal(replyPreview("```\n```"), "");
+  assert.equal(replyPreview(""), "");
 });
