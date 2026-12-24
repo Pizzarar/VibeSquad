@@ -6,7 +6,7 @@ import { computeDecideCounts, formatDecideCount } from "./decideCounts";
 import { useProposalCounts } from "./proposalCounts";
 import {
   buildHomePortfolio, buildProjectFeatureRows, computePortfolioSpend, computePromisedProgress,
-  formatWaitingDuration, HOME_FEATURES_VISIBLE, homeLimitsRows, readTryHistory, recentAwayEntries,
+  formatWaitingDuration, HOME_FEATURES_VISIBLE, homeLimitsRows, onlyOldCrashes, readTryHistory, recentAwayEntries,
   recordTryVisit, rememberUndatedResults, resolveProjectStatusLine, saveTryHistory, type HomeTryRow,
 } from "./homePortfolio";
 import { fetchReturnDigest, type ReturnDigest } from "./returnDigest";
@@ -847,7 +847,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
       });
       const hasBuildingWork = featureRows.some(row => row.state === "building" || row.state === "checking");
       const statusLine = resolveProjectStatusLine({
-        projectErr: Boolean(projectErr),
+        projectErr: Boolean(projectErr) && !onlyOldCrashes(view, now),
         isHeld,
         runningAgents: view.running,
         hasBuildingWork,

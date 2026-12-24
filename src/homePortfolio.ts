@@ -490,6 +490,14 @@ export function buildProjectFeatureRows({
   return rows.map(({ order: _order, ...row }) => row);
 }
 
+/** A crash older than this is history: it no longer makes a project need attention. */
+const CRASH_RECENT_MS = 24 * 60 * 60 * 1000;
+/** True when every crashed agent in the project stopped over a day ago. An unknown time counts as recent. */
+export function onlyOldCrashes(view: Pick<TeamView, "members">, nowMs: number): boolean {
+  const crashed = view.members.filter(member => member.agent.status === "error" || member.attention?.tone === "error");
+  return crashed.length > 0 && crashed.every(({ agent }) => nowMs - Date.parse(agent.updatedAt ?? "") >= CRASH_RECENT_MS);
+}
+
 export type ProjectStatusLine = {
   state: "error" | "held" | "running" | "idle" | "unknown";
   lead: string;
@@ -519,7 +527,6 @@ export function resolveProjectStatusLine({
   runnerKnown?: boolean;
 }): ProjectStatusLine {
   const safeNeed = Math.max(0, decideCount);
-  if (projectErr) return { state: "error", lead: "Needs attention", needComma: false, needCount: safeNeed };
   if (isHeld) return { state: "held", lead: "On hold", needComma: false, needCount: safeNeed };
   if (!runnerKnown && !asleep) return { state: "unknown", lead: "Status unknown", needComma: false, needCount: safeNeed };
   if (runningAgents > 0) {
@@ -533,5 +540,7 @@ export function resolveProjectStatusLine({
       needCount: safeNeed,
     };
   }
+  // Work that is moving comes first; a crash is the headline only when nothing else is running.
+  if (projectErr) return { state: "error", lead: "Needs attention", needComma: false, needCount: safeNeed };
   return { state: "idle", lead: asleep ? "Asleep" : "Idle", needComma: false, needCount: safeNeed };
 }

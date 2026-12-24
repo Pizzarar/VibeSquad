@@ -14,6 +14,7 @@ import {
   homeLimitsRows,
   recentAwayEntries,
   plainMergeText,
+  onlyOldCrashes,
   buildHomePortfolio,
   homeTryLabel,
   resolveProjectStatusLine,
@@ -248,6 +249,17 @@ test("buildProjectFeatureRows lists a waiting plan as needs your ok, with the id
     ["Verify drawer focus", "checking", "mint", undefined],
   ]);
   assert.ok(buildProjectFeatureRows({ projectId: "Alpha", scheduler, view, now }).every(r => r.state !== "needs your ok" && !r.decideId));
+});
+
+test("an old crash does not make a project need attention, and running work comes before a crash", () => {
+  const now = Date.parse("2026-12-24T12:00:00Z");
+  const crash = ago => ({ agent: { status: "error", updatedAt: new Date(now - ago).toISOString() } });
+  assert.equal(onlyOldCrashes({ members: [crash(3 * 86_400_000)] }, now), true);
+  assert.equal(onlyOldCrashes({ members: [crash(3 * 86_400_000), crash(60_000)] }, now), false);
+  assert.equal(onlyOldCrashes({ members: [{ agent: { status: "error" } }] }, now), false, "an unknown time is not hidden");
+  const base = { projectErr: true, isHeld: false, hasBuildingWork: true, decideCount: 2 };
+  assert.equal(resolveProjectStatusLine({ ...base, runningAgents: 3 }).lead, "Building");
+  assert.equal(resolveProjectStatusLine({ ...base, runningAgents: 0 }).lead, "Needs attention");
 });
 
 test("resolveProjectStatusLine never says Building when 0 agents are working", () => {
