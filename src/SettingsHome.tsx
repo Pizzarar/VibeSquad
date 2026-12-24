@@ -112,7 +112,10 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
       const ok = await editor.save();
       setAskClose(false);
       if (ok) props.onClose();
-      else go("team");
+      else {
+        go("team");
+        requestAnimationFrame(() => editor.scrollToError());
+      }
     } finally {
       setSavingClose(false);
     }

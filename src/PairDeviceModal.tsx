@@ -221,11 +221,11 @@ function ArtifactSha({ label, sha, testId }: { label: string; sha?: Fingerprint 
   const [showFull, setShowFull] = useState(false);
   return (
     <div className="muted small" data-testid={testId} style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
-      <span>{label} SHA-256:</span>
+      <span>{label} file check code:</span>
       <code style={{ color: "var(--cyan-t)", fontWeight: 700 }}>{sha?.short ?? "not available yet"}</code>
       {sha?.full && (
         <button type="button" className="btn ghost small" onClick={() => setShowFull((v) => !v)}>
-          {showFull ? "Hide full" : "Full hex"}
+          {showFull ? "Hide full code" : "Show full code"}
         </button>
       )}
       {showFull && sha?.full && <code className="small" style={{ wordBreak: "break-all", flexBasis: "100%" }}>{sha.full}</code>}
@@ -555,7 +555,7 @@ export function PairDeviceModal({
               Use <b>Home LAN</b> on the same Wi-Fi/Ethernet ({lanIp}:{port}), or <b>NordVPN Meshnet</b> when away ({host}:{port}).
             </div>
           </div>
-          <div className="seg" style={{ display: "flex", gap: 4 }}>
+          <div className="seg" style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
             <button
               type="button"
               className={isLan ? "on" : ""}
@@ -655,14 +655,14 @@ export function PairDeviceModal({
               <div className="muted small" style={{ marginTop: 2 }}>No LAN or Meshnet address detected.</div>
             )}
 
-            <div className="field-label" style={{ marginTop: 10 }}>SECURITY FINGERPRINT (SHA-256)</div>
+            <div className="field-label" style={{ marginTop: 10 }}>SECURITY CODE</div>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
               <code style={{ color: "var(--cyan-t)", fontWeight: 700 }} data-testid="playtest-fingerprint">
                 {fp?.short ?? "generating…"}
               </code>
               {fp?.full && (
                 <button type="button" className="btn ghost small" onClick={() => setShowFullFp((v) => !v)}>
-                  {showFullFp ? "Hide full" : "Full hex"}
+                  {showFullFp ? "Hide full code" : "Show full code"}
                 </button>
               )}
             </div>
@@ -749,7 +749,7 @@ export function PairDeviceModal({
               </div>
 
               {pair && remainingSec > 0 && activePairUrl ? (
-                <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 8 }}>
+                <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
                   <div
                     style={{ width: 148, height: 148, flex: "none", background: "#fff", padding: 4, border: "2px solid var(--cyan)" }}
                     dangerouslySetInnerHTML={{ __html: activeQrSvg }}
@@ -782,7 +782,7 @@ export function PairDeviceModal({
                   </div>
                 </div>
               ) : (
-                <div style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
                   <span className="muted small">
                     {busy
                       ? "Generating one-time pairing code…"
@@ -862,12 +862,12 @@ export function PairDeviceModal({
                 </button>
               </div>
 
-              <div className="field-label">SECURITY FINGERPRINT (SHA-256)</div>
+              <div className="field-label">SECURITY CODE</div>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
                 <code style={{ color: "var(--cyan-t)", fontWeight: 700 }}>{fp?.short ?? "generating…"}</code>
                 {fp?.full && (
                   <button className="btn ghost small" onClick={() => setShowFullFp((v) => !v)}>
-                    {showFullFp ? "Hide full" : "Full hex"}
+                    {showFullFp ? "Hide full code" : "Show full code"}
                   </button>
                 )}
               </div>
@@ -948,7 +948,7 @@ export function PairDeviceModal({
               <div>
                 <div className="field-label">1. DOWNLOAD VIBESQUAD DESKTOP APP (WINDOWS)</div>
                 <div className="muted small" style={{ marginTop: 4 }}>
-                  One-file NSIS installer with built-in Root CA (LAN + Meshnet), system tray badge, and native notifications.
+                  Single installer file with the security certificate built in (Home LAN + Meshnet), tray icon, and notifications.
                 </div>
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
@@ -999,6 +999,7 @@ export function PairDeviceModal({
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
+                      flexWrap: "wrap",
                       gap: 12,
                       padding: "8px 12px",
                       background: "var(--well)",
@@ -1030,7 +1031,7 @@ export function PairDeviceModal({
                   </div>
                 </>
               ) : (
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
                   <span className="muted small">
                     {busy ? "Generating 6-digit pairing code…" : "Pairing code expired."}
                   </span>
@@ -1100,7 +1101,7 @@ export function PairDeviceModal({
         )}
 
         <div className="preview" style={{ marginBottom: 0 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
             <span className="field-label">PAIRED DEVICES ({devices.length})</span>
             <button className="btn ghost small" onClick={loadDevices}>
               ↻ Refresh
@@ -1130,7 +1131,7 @@ export function PairDeviceModal({
                       border: "1px solid var(--line)",
                     }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "6px 10px" }}>
                       <b style={{ color: d.current ? "var(--cyan-t)" : "var(--text)" }}>{d.name}</b>
                       {d.current && <span className="badge">THIS DEVICE</span>}
                       {formatDeviceRoleBadge(d) && <span className="badge" data-testid="pair-role-badge">{formatDeviceRoleBadge(d)}</span>}
@@ -1151,7 +1152,7 @@ export function PairDeviceModal({
                           setConfirmRevokeId(asking ? null : d.id);
                         }}
                       >
-                        Revoke
+                        Remove
                       </button>
                     </div>
                     {asking && (

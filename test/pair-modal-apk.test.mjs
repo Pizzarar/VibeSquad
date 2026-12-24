@@ -106,12 +106,12 @@ describe("PairDeviceModal rendered APK download & gating", () => {
     assert.match(html, /href="https:\/\/100\.64\.0\.10:4180\/VibeSquad\.apk"/);
   });
 
-  test("folds the full CA SHA-256 fingerprint by default, showing the Full hex toggle", () => {
+  test("folds the full CA SHA-256 fingerprint by default, showing the Show full code toggle", () => {
     const pair = basePair();
     const html = renderModal(pair);
     assert.ok(!html.includes(`<code class="small">${pair.caFingerprint.full}</code>`));
-    assert.match(html, />Full hex</);
-    assert.doesNotMatch(html, />Hide full</);
+    assert.match(html, />Show full code</);
+    assert.doesNotMatch(html, />Hide full code</);
   });
 
   test("hides the APK download card when androidApkAvailable=false", () => {

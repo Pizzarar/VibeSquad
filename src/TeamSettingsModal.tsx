@@ -264,7 +264,16 @@ export type TeamEditorHandle = {
   isDirty: () => boolean;
   save: () => Promise<boolean>;
   discard: () => void;
+  scrollToError: () => void;
 };
+
+function describeTeamSaveShortError(r: SaveTeamsResult): string {
+  if (r.status === 409) return "Not saved — changed elsewhere";
+  if (r.status === 401 || r.status === 403) return "Not saved — not allowed";
+  if (r.status === 400 || r.status === 422) return "Not saved — check settings";
+  if (r.status && r.status >= 500) return "Not saved — server problem";
+  return "Not saved — can't reach VibeSquad";
+}
 
 function describeTeamSaveError(r: SaveTeamsResult): string {
   const detail = r.error?.trim();
@@ -305,7 +314,9 @@ export function TeamSettingsModal({
   const [base, setBase] = useState(snapshotTeams);
   const [teams, setTeams] = useState<TeamDef[]>(() => JSON.parse(JSON.stringify(base.teams)));
   const [removedUndo, setRemovedUndo] = useState<{ team: TeamDef; index: number } | null>(null);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<{ short: string; full: string; seq: number } | null>(null);
+  const saveErrorRef = useRef<HTMLDivElement>(null);
+  const saveErrorSeqRef = useRef(0);
   const teamDirty = useMemo(() => JSON.stringify(teams) !== JSON.stringify(base.teams), [teams, base.teams]);
   // Settings search "Crunch mode" lands on the current Squad's checkbox (first Squad when the current one is not listed).
   const crunchTargetId = (teams.some((x) => x.id === getCurrentSquadId()) ? getCurrentSquadId() : teams[0]?.id) ?? null;
@@ -473,8 +484,13 @@ export function TeamSettingsModal({
     }));
     const r = await saveTeams(clean, { base, optimistic: false });
     if (!r.disk) {
+      saveErrorSeqRef.current += 1;
       setMsg("");
-      setSaveError(describeTeamSaveError(r));
+      setSaveError({
+        short: describeTeamSaveShortError(r),
+        full: describeTeamSaveError(r),
+        seq: saveErrorSeqRef.current,
+      });
       return false;
     }
     // Keep editing from what was saved (including anything merged in), not the old snapshot.
@@ -487,18 +503,30 @@ export function TeamSettingsModal({
     return true;
   };
 
+  const scrollToError = () => {
+    saveErrorRef.current?.scrollIntoView({ block: "nearest" });
+  };
+
+  useEffect(() => {
+    if (!saveError) return;
+    scrollToError();
+  }, [saveError?.seq]);
+
   const dirtyRef = useRef(teamDirty);
   const saveRef = useRef(save);
   const discardRef = useRef(discardTeamEdits);
+  const scrollToErrorRef = useRef(scrollToError);
   dirtyRef.current = teamDirty;
   saveRef.current = save;
   discardRef.current = discardTeamEdits;
+  scrollToErrorRef.current = scrollToError;
   useEffect(() => {
     if (!editorRef || !show("teams")) return;
     const handle: TeamEditorHandle = {
       isDirty: () => dirtyRef.current,
       save: () => saveRef.current(),
       discard: () => discardRef.current(),
+      scrollToError: () => scrollToErrorRef.current(),
     };
     editorRef.current = handle;
     return () => {
@@ -508,7 +536,13 @@ export function TeamSettingsModal({
 
   const footer = (
         <>
-          <span className="muted small" data-testid="team-save-msg">{msg || (teamDirty && !saveError ? "Unsaved changes" : "")}</span>
+          <span
+            className={saveError && !msg ? "team-save-footer-error small" : "muted small"}
+            role={saveError && !msg ? "alert" : undefined}
+            data-testid="team-save-msg"
+          >
+            {msg || (saveError ? saveError.short : teamDirty ? "Unsaved changes" : "")}
+          </span>
           <button
             className="btn ghost"
             onClick={() => {
@@ -1014,6 +1048,11 @@ export function TeamSettingsModal({
         </LegacyWrap>
       </section>}
       {show("teams") && <>
+      {saveError && (
+        <div ref={saveErrorRef} className="team-save-error small" role="alert" data-testid="team-save-error">
+          {saveError.full}
+        </div>
+      )}
       {teams.map((t, i) => (
         // Settings-home jump anchors go on the first team only, so each id stays unique.
         <section key={i} className="ts-team" style={{ borderLeftColor: t.color }} data-setting-id={i === 0 ? "teams" : undefined}>
@@ -1178,11 +1217,6 @@ export function TeamSettingsModal({
           >
             Undo
           </button>
-        </div>
-      )}
-      {saveError && (
-        <div className="team-save-error small" role="alert" data-testid="team-save-error">
-          {saveError}
         </div>
       )}
       <details className="cast-panel">
