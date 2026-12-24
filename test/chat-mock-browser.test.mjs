@@ -323,17 +323,15 @@ for (const theme of ["dark", "light"]) {
       assert.match(await names.first().innerText(), /^Feature Lead/);
       assert.equal((await names.allInnerTexts()).some(text => text.includes("rn-")), false);
 
-      await chat.getByTestId("composer-secret-btn").evaluate(el => el.click());
+      await chat.getByRole("button", { name: /^More composer controls/ }).click();
+      await page.getByTestId("composer-secret-btn").click();
       const secret = await page.getByTestId("secret-input-popover").innerText();
       assert.match(secret, /Saved in a private file/);
       assert.doesNotMatch(secret, /0600|\.vibesquad/);
 
       await page.getByTestId("secret-cancel-btn").click();
-      await page.goto(`${baseUrl}/?team=vibesquad&settings=1`);
-      if (!await page.locator(".settings-row").count()) {
-        await page.getByTestId("shell-v2-more").click().catch(() => {});
-        await page.getByRole("button", { name: /Settings/ }).last().click();
-      }
+      await page.getByTestId("shell-v2-mock-more-trigger").click();
+      await page.getByRole("button", { name: "Settings" }).last().click();
       const done = page.getByRole("button", { name: "Done", exact: true });
       await done.waitFor();
       for (const state of ["rest", "hover"]) {
@@ -341,11 +339,11 @@ for (const theme of ["dark", "light"]) {
         const ratio = await textContrast(done);
         assert.ok(ratio >= 4.5, `Done, ${state}, is ${ratio.toFixed(2)} to 1`);
       }
-      await page.getByRole("dialog").last().getByText("Team", { exact: true }).first().click();
+      await page.getByTestId("settings-nav-team").click();
       await page.getByRole("button", { name: "Copy settings as text", exact: true }).waitFor();
       await page.getByRole("button", { name: "Add an area", exact: true }).first().waitFor();
       await page.getByRole("checkbox", { name: "Crunch mode", exact: true }).first().waitFor();
-      await page.getByRole("dialog").last().getByText("About", { exact: true }).first().click();
+      await page.getByTestId("settings-nav-about").click();
       await page.getByRole("button", { name: "Restart agent service", exact: true }).waitFor();
       assert.match(await page.getByTestId("settings-unstick").innerText(), /including ones that are not part of VibeSquad/);
     });

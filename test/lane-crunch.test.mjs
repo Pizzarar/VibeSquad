@@ -104,6 +104,7 @@ export const resetTeamsToDisk = () => {};`,
     .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
     .replace(/from "react"/, `from ${JSON.stringify(hooksData)}`)
     .replace(/from "\.\/crunchMode"/, `from ${JSON.stringify(cmUrl)}`)
+    .replace(/from "\.\/useSkin"/, `from "data:text/javascript,export const useSkin = () => false;"`)
     .replace(/from "\.\/teams"/, `from ${JSON.stringify(teamsData)}`);
   const { CrunchToggle } = await import(`data:text/javascript;base64,${Buffer.from(ctCode).toString("base64")}`);
 

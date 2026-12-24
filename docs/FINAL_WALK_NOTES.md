@@ -52,15 +52,13 @@ Already labelled "Coming soon": Try > Live tuning; Blueprint > Open screen.
 Every top bar, More and rail control did something in dark and light. Walked at 1440x900 with the topbar and chat test data.
 Known false alarms here: pressing the page or section already open; Retry when the test data fails again; Changes in the chat tools draws an error because the test data has no list.
 Changed and tested (test/station-send-to-browser.test.mjs is new): Send to opens and says why it cannot send; "Crunch mode" in More; the network warning, Before you leave, While you were away and two Settings rows in plain words.
+Also fixed and tested in test/chat-mock-browser.test.mjs (dark and light): Settings > Done has dark text in light; a tool line under the pointer is readable (its words kept a muted colour on violet); Agent traffic shows names, or "Another agent" when the sender is not in the list; plain words in Secure input, Settings > Team and Settings > About.
 Left:
-- Settings, light | Done is 3.00 to 1 | src/boring.css:435 | dark text on it in the new look only
-- Chat | a tool line under the pointer is 1.57 to 1 in dark, 2.72 in light | src/shellV2Chat.css:993 turns the row violet, but the words keep their own colour from src/boring.css:922 | let the words take the row's dark colour
-- Chat | Agent traffic names a sender by id (rn-...) | src/Timeline.tsx:2591 | show the agent's name
-- Chat | Secure input says "0600 local file" and a folder path | src/SecretInputPopover.tsx:117 | plain words in the new look
-- Settings, Team | "Crunch all lanes", "+ lane", "Copy JSON" | not located | plain words in the new look
-- Settings, About | "Kills stray node processes", "Restart runner" | src/SettingsHome.tsx UnstickButton, RestartRunnerButton | same
+- Chat | the Secure input menu item's tooltip still says "0600 temp file" | src/Composer.tsx:945, src/BoringComposerBar.tsx:48 | plain words in the new look (test/secret-input.test.mjs pins the Composer one)
+- Settings, Team | "Reset to disk" and the id, path and token fields are still technical | src/TeamSettingsModal.tsx | plain words in the new look
+- Settings, About | Unstick closes every other Node program on the computer, not only VibeSquad's; the text now says so | server/unstick.mjs:87 | decide whether it should ask first
 - Project rail | Delete folder uses the browser's own box | src/ShellV2ProjectRail.tsx | in-page confirm
-- Not checked by hand: Apply to Promise (shows on hover, the script could not reach it), Search chats
+- Not walked: the rail on Home, the rail with folders, controls inside the other Settings sections, Apply to Promise in chat (shows on hover, the script could not reach it), Search chats
 
 ## Old cards
 - idea-3607 Darkroom "Make the N missing": the button, the list and the confirm step work. The Painting state was not checked.
