@@ -9,11 +9,13 @@ import { fetchLog } from "../TeamFeed";
 import { saveTeamDirection } from "../teams";
 import { getDeviceRole, useLocalReadOnly } from "../userName";
 import { useSkin } from "../useSkin";
-import { useStationProject } from "./project";
+import { useStationProject, useStationProjects } from "./project";
+import { skyZonesFor } from "../skyZonesLogic";
+import { useFinishedFeatures } from "./releaseFinished";
 import { ReleaseInfoView, ReleaseMockView, releaseRowKey } from "./ReleaseView";
 import {
-  findChannelAsk, formatReleaseEtTime, nextReleaseRecord, parsePublishedReleases, recentReleaseLines, releaseCheckRows, releaseMeta,
-  releasesOut, reportsSince, type ChannelAsk, type ReleaseRecord,
+  findChannelAsk, finishedSince, formatReleaseEtTime, nextReleaseRecord, parsePublishedReleases, recentReleaseLines, releaseCheckRows, releaseMeta, releaseRequestDraft,
+  releasesOut, reportsSince, type ChannelAsk, type ReleaseRecord, type RequestChannel,
 } from "./releaseLogic";
 import { fetchReleaseRecords } from "./releaseRecords";
 import type { FeedEntry } from "../demo";
@@ -34,6 +36,7 @@ function readTheme(): "dark" | "light" {
 export function ReleaseStationBody({ project }: { project: string; screenId?: string; artifactId?: string }) {
   const view = useStationProject(project);
   const team = view?.team;
+  const views = useStationProjects();
   const finalMock = useSkin();
   const theme = useSyncExternalStore<"dark" | "light">(subscribeTheme, readTheme, () => "dark");
   const readOnly = useLocalReadOnly();
@@ -48,6 +51,8 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
   const [bugsError, setBugsError] = useState<string | null>(null);
   const [bugsRev, setBugsRev] = useState(0);
 
+  const finished = useFinishedFeatures(finalMock && !DEMO, team?.id, views);
+  const [requestOpen, setRequestOpen] = useState(false);
   const [freezeOpen, setFreezeOpen] = useState(false);
   const [freezeBusy, setFreezeBusy] = useState(false);
   const [freezeError, setFreezeError] = useState<string | null>(null);
@@ -130,9 +135,10 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
   const channelItem = useMemo(() => (team?.id ? findChannelAsk(openDecisions, team.id) : null), [openDecisions, team?.id]);
   // A question already in hand stays usable while a later refresh fails; an empty list only counts when the read worked.
   const channelAsk: ChannelAsk = channelItem ? "open" : decisionsKnown ? "none" : "unknown";
-  const checks = useMemo(() => releaseCheckRows(meta, channelAsk), [meta, channelAsk]);
+  const checks = useMemo(() => releaseCheckRows(meta, channelAsk, nextRecord), [meta, channelAsk, nextRecord]);
   const freezeEtLabel = useMemo(() => formatReleaseEtTime(meta.at), [meta.at]);
   const latestTs = published[0]?.ts;
+  const finishedItems = useMemo(() => finishedSince(finished.items, latestTs), [finished.items, latestTs]);
   const sinceHits = useMemo<BugsHits | null>(() => {
     if (!bugsHits) return null;
     const hits = reportsSince(bugsHits.hits, latestTs);
@@ -168,8 +174,18 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
     }
   }
 
+  const overlordId = view ? skyZonesFor(view).overlord.member?.agent.id : undefined;
+  const chatTarget = () => overlordId ?? document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId;
+
+  function handleRequest(channel: RequestChannel) {
+    const id = chatTarget();
+    if (!id) return;
+    prefillOverlordChat(id, releaseRequestDraft(team!.name, channel, meta, checks));
+    setRequestOpen(false);
+  }
+
   function handleAskOverlord() {
-    const id = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId;
+    const id = chatTarget();
     if (!id) return;
     const spot = [`Project: ${team!.name}`, "Station: Release", meta.release ? `Release: ${meta.release}` : "", meta.commit ? `Frozen commit: ${meta.commit}` : ""].filter(Boolean).join("\n");
     prefillOverlordChat(id, `${spot}\n`);
@@ -182,6 +198,13 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
       lines={lines}
       published={published}
       checks={checks}
+      finished={finishedItems}
+      finishedLoading={finished.loading}
+      finishedError={finished.error}
+      canChat={Boolean(chatTarget())}
+      requestOpen={requestOpen}
+      onToggleRequest={() => { setFreezeOpen(false); setRequestOpen((o) => !o); }}
+      onRequest={handleRequest}
       nextRecord={nextRecord}
       recordsLoading={recordsLoading}
       recordsError={recordsError}
@@ -200,7 +223,7 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
       freezeError={freezeError}
       expandedReportKey={expandedReportKey}
       onToggleReport={setExpandedReportKey}
-      onToggleFreeze={() => { setFreezeError(null); setFreezeOpen((o) => !o); }}
+      onToggleFreeze={() => { setFreezeError(null); setRequestOpen(false); setFreezeOpen((o) => !o); }}
       onCloseFreeze={() => { setFreezeError(null); setFreezeOpen(false); }}
       onFreezeSubmit={(payload) => void runFreeze(payload)}
       onUnfreezeConfirm={() => void runFreeze()}
