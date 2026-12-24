@@ -17,6 +17,8 @@ export type CalmFilter = FeatureGroupCategory | "unmatched" | "live";
 export type CalmRowMeta = {
   askText?: string | null;
   reason?: string | null;
+  /** Earliest recorded timestamp (epoch ms) when a waiting row began waiting; null/undefined when unknown. */
+  waitingSince?: number | null;
 };
 
 export type CalmGroup = FeatureGroup & {
@@ -26,16 +28,19 @@ export type CalmGroup = FeatureGroup & {
   isDecision: boolean;
   singlePiece: boolean;
   displayTitle: string;
+  waitingSince: number | null;
 };
 
 export type CalmTimeline = {
   /** Named features plus any owner decisions (whether named or not), ordered waiting -> moving -> frozen -> builtNotLive -> planned. */
   features: CalmGroup[];
-  /** Work with no named feature (or a job id / slug) that is not waiting on the owner. */
+  /** Stopped/stalled jobs with no named feature (counted in `counts.frozen` and opened by the frozen filter). */
+  frozenUnmatched: CalmGroup[];
+  /** Non-frozen work with no named feature (or a job id / slug) that is not waiting on the owner. */
   unmatched: CalmGroup[];
   /** Live features, kept reachable from the top strip instead of a fold line. */
   live: CalmGroup[];
-  /** Counts for the 5 top strip buckets, computed over `features` using calmCategory. */
+  /** Counts for the 5 top strip buckets. `frozen` includes `frozenUnmatched` so KPI, opened list, and finding agree. */
   counts: { moving: number; frozen: number; waiting: number; builtNotLive: number; planned: number };
   /** Total pieces across named features + decisions. */
   pieceTotal: number;
@@ -115,6 +120,16 @@ export function decisionTitleOf(group: FeatureGroup, rowMeta?: (key: string | nu
   return fallback && !isGenericDecisionText(fallback) ? fallback : "Decision waiting on you";
 }
 
+function waitingSinceOf(group: FeatureGroup, rowMeta?: (key: string | null) => CalmRowMeta | undefined): number | null {
+  const times: number[] = [];
+  for (const p of group.pieces) {
+    if (p.state !== "waiting") continue;
+    const t = rowMeta?.(p.rowKey)?.waitingSince;
+    if (typeof t === "number" && Number.isFinite(t) && t > 0) times.push(t);
+  }
+  return times.length ? Math.min(...times) : null;
+}
+
 function toCalmGroup(group: FeatureGroup, rowMeta?: (key: string | null) => CalmRowMeta | undefined): CalmGroup {
   const isDecision = group.pieces.some(p => p.state === "waiting");
   const named = isNamedFeatureGroup(group);
@@ -127,6 +142,7 @@ function toCalmGroup(group: FeatureGroup, rowMeta?: (key: string | null) => Calm
     isDecision,
     singlePiece: group.pieces.length === 1,
     displayTitle: isDecision && !named ? decisionTitleOf(group, rowMeta) : group.title,
+    waitingSince: category === "waiting" ? waitingSinceOf(group, rowMeta) : null,
   };
 }
 
@@ -138,36 +154,55 @@ const CALM_TIER: Record<FeatureGroupCategory, number> = {
   planned: 4,
 };
 
+function compareCalmAlpha(a: CalmGroup, b: CalmGroup): number {
+  return a.displayTitle.localeCompare(b.displayTitle, "en") || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+}
+
 /** Transform grouped features into the calm Timeline model. */
 export function buildCalmTimeline(
   grouped: FeatureGroups,
   rowMeta?: (key: string | null) => CalmRowMeta | undefined,
 ): CalmTimeline {
   const features: CalmGroup[] = [];
+  const frozenUnmatched: CalmGroup[] = [];
   const unmatched: CalmGroup[] = [];
 
   for (const raw of grouped.groups) {
     const g = toCalmGroup(raw, rowMeta);
     if (g.named || g.isDecision) features.push(g);
+    else if (g.calmCategory === "frozen") frozenUnmatched.push(g);
     else unmatched.push(g);
   }
 
   features.sort((a, b) => {
     const dt = CALM_TIER[a.calmCategory] - CALM_TIER[b.calmCategory];
     if (dt !== 0) return dt;
-    // Unnamed decisions rise above waiting features only if both are waiting; otherwise alphabetical keeps refreshes calm.
-    return a.displayTitle.localeCompare(b.displayTitle, "en") || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+    // Waiting items sort oldest first when their waiting time is known; unknown times stay in alphabetical order.
+    if (a.calmCategory === "waiting") {
+      const ta = a.waitingSince;
+      const tb = b.waitingSince;
+      if (ta !== null && tb !== null) {
+        if (ta !== tb) return ta - tb;
+      } else if (ta !== null) {
+        return -1;
+      } else if (tb !== null) {
+        return 1;
+      }
+    }
+    return compareCalmAlpha(a, b);
   });
+  frozenUnmatched.sort(compareCalmAlpha);
 
   const live = grouped.live.map(raw => toCalmGroup(raw, rowMeta));
   const count = (cat: FeatureGroupCategory) => features.filter(g => g.calmCategory === cat).length;
   return {
     features,
+    frozenUnmatched,
     unmatched,
     live,
     counts: {
       moving: count("moving"),
-      frozen: count("frozen"),
+      frozen: count("frozen") + frozenUnmatched.length,
       waiting: count("waiting"),
       builtNotLive: count("builtNotLive"),
       planned: count("planned"),
@@ -180,7 +215,8 @@ export function buildCalmTimeline(
 /**
  * Select the rows to show in Calm mode.
  *   - No filter (default): waiting first, then moving, capped at min(CALM_MAX_ROWS, fit). A selected feature stays in view.
- *   - Any filter ("moving" | "frozen" | "waiting" | "builtNotLive" | "planned" | "unmatched" | "live"): that bucket's rows.
+ *   - "frozen": named frozen features together with stopped/stalled jobs that have no named feature.
+ *   - Any other filter: that bucket's rows.
  */
 export function selectCalmRows(
   model: CalmTimeline,
@@ -190,6 +226,7 @@ export function selectCalmRows(
 ): CalmGroup[] {
   if (filter === "unmatched") return model.unmatched;
   if (filter === "live") return model.live;
+  if (filter === "frozen") return [...model.features.filter(g => g.calmCategory === "frozen"), ...model.frozenUnmatched];
   if (filter !== null) return model.features.filter(g => g.calmCategory === filter);
 
   const candidates = model.features.filter(g => g.calmCategory === "waiting" || g.calmCategory === "moving");
@@ -199,6 +236,30 @@ export function selectCalmRows(
   const at = selectedKey === null ? -1 : candidates.findIndex(g => g.key === selectedKey);
   if (at >= cap) return [...candidates.slice(0, cap - 1), candidates[at]];
   return candidates.slice(0, cap);
+}
+
+/** Count of waiting items hidden behind the calm first-screen row cap. */
+export function calmHiddenWaitingCount(model: CalmTimeline, shown: readonly Pick<CalmGroup, "key">[]): number {
+  const shownKeys = new Set(shown.map(g => g.key));
+  return model.features.filter(g => g.calmCategory === "waiting" && !shownKeys.has(g.key)).length;
+}
+
+/** Number of rows that fit in Calm default view, reserving one line when waiting items exceed the fit. */
+export function calmRowsThatFit(opts: {
+  measured: boolean;
+  room: number;
+  rowHeight: number;
+  lineHeight: number;
+  waitingCount: number;
+}): number {
+  if (!opts.measured) return CALM_MAX_ROWS;
+  const rowHeight = opts.rowHeight > 0 ? opts.rowHeight : 42;
+  const fitting = Math.floor(opts.room / rowHeight);
+  if (opts.waitingCount > Math.min(CALM_MAX_ROWS, fitting)) {
+    const withLine = Math.floor((opts.room - opts.lineHeight) / rowHeight);
+    return Math.min(CALM_MAX_ROWS, Math.max(1, withLine));
+  }
+  return Math.min(CALM_MAX_ROWS, Math.max(1, fitting));
 }
 
 /** Calm state word for a single-piece feature row (never "0 of 1 built"). */
@@ -240,9 +301,11 @@ export type CalmMissingItem = {
 
 const GENERIC_STOPPED_SINGULAR = "Nobody has picked it up again.";
 const GENERIC_STOPPED_PLURAL = "Nobody has picked them up again.";
+const STALLED_DESC = "No recent activity.";
 
-function calmStoppedDesc(items: readonly TimelineGap[], many: boolean): string {
-  const reasons = items.map(g => plainOwnerReason(g.description, undefined, { askOpen: false }));
+function calmStoppedDesc(items: readonly (TimelineGap & { stalled?: boolean })[], many: boolean): string {
+  if (items.length > 0 && items.every(g => g.stalled)) return STALLED_DESC;
+  const reasons = items.map(g => (g.stalled ? STALLED_DESC : plainOwnerReason(g.description, undefined, { askOpen: false })));
   const first = reasons[0] ?? "";
   if (first && reasons.every(r => r === first)) {
     return many && first === GENERIC_STOPPED_SINGULAR ? GENERIC_STOPPED_PLURAL : first;
@@ -257,7 +320,8 @@ function calmStoppedAskLine(gap: TimelineGap): string {
 
 /**
  * Calm "What looks missing" list (at most 3 findings):
- * - All stopped unnamed jobs and stopped named features fold into at most ONE stopped finding (no job code names in title/subtitle).
+ * - All stopped/stalled unnamed jobs and stopped/stalled named features fold into at most ONE finding (no job code names in title/subtitle).
+ * - Includes stalled frozen groups missing from `errored-no-retry` gaps so the finding matches the frozen KPI and list.
  * - Every action prompt lists every item folded into its finding.
  */
 export function buildCalmMissing(opts: {
@@ -269,12 +333,15 @@ export function buildCalmMissing(opts: {
   const namedRowKeys = new Set(
     opts.model.features.filter(g => g.named).flatMap(g => g.pieces.flatMap(p => (p.rowKey ? [p.rowKey] : []))),
   );
-  const stoppedNamed: TimelineGap[] = [];
-  const stoppedUnnamed: TimelineGap[] = [];
+  type StoppedEntry = TimelineGap & { stalled?: boolean };
+  const stoppedNamed: StoppedEntry[] = [];
+  const stoppedUnnamed: StoppedEntry[] = [];
   const otherGaps: TimelineGap[] = [];
+  const coveredRowKeys = new Set<string>();
 
   for (const gap of opts.gaps) {
     if (gap.kind === "errored-no-retry") {
+      if (gap.refId) coveredRowKeys.add(gap.refId);
       if (gap.refId && namedRowKeys.has(gap.refId)) stoppedNamed.push(gap);
       else stoppedUnnamed.push(gap);
     } else {
@@ -282,12 +349,46 @@ export function buildCalmMissing(opts: {
     }
   }
 
+  for (const g of opts.model.features) {
+    if (g.calmCategory !== "frozen") continue;
+    if (g.pieces.some(p => p.rowKey && coveredRowKeys.has(p.rowKey))) continue;
+    stoppedNamed.push({
+      key: `calm:stalled:${g.key}`,
+      kind: "errored-no-retry",
+      title: `${g.displayTitle} stalled`,
+      description: STALLED_DESC,
+      actionLabel: "Ask what happened",
+      refId: g.pieces.find(p => p.rowKey)?.rowKey ?? undefined,
+      stalled: true,
+    });
+  }
+  for (const g of opts.model.frozenUnmatched) {
+    if (g.pieces.some(p => p.rowKey && coveredRowKeys.has(p.rowKey))) continue;
+    stoppedUnnamed.push({
+      key: `calm:stalled:${g.key}`,
+      kind: "errored-no-retry",
+      title: `${g.displayTitle} stalled`,
+      description: STALLED_DESC,
+      actionLabel: "Ask what happened",
+      refId: g.pieces.find(p => p.rowKey)?.rowKey ?? undefined,
+      stalled: true,
+    });
+  }
+
   const items: CalmMissingItem[] = [];
   const allStopped = [...stoppedNamed, ...stoppedUnnamed];
+  const anyStalled = allStopped.some(g => g.stalled);
+  const allStalled = allStopped.length > 0 && allStopped.every(g => g.stalled);
+  const verbPhrase = (allNotStarted: boolean, singular: boolean) => {
+    if (allNotStarted) return singular ? "hasn't started" : "haven't started";
+    if (allStalled) return "stalled";
+    if (anyStalled) return "stopped or stalled";
+    return "stopped";
+  };
 
   if (stoppedNamed.length === 1 && stoppedUnnamed.length === 0) {
     const g = stoppedNamed[0];
-    const desc = plainOwnerReason(g.description, undefined, { askOpen: false });
+    const desc = g.stalled ? STALLED_DESC : plainOwnerReason(g.description, undefined, { askOpen: false });
     items.push({
       key: g.key,
       title: g.title,
@@ -301,15 +402,15 @@ export function buildCalmMissing(opts: {
     let title: string;
     let askHeader: string;
     if (stoppedNamed.length > 0 && stoppedUnnamed.length > 0) {
-      title = `${plural(stoppedNamed.length, "feature")} and ${plural(stoppedUnnamed.length, "old job")} ${allNotStarted ? "haven't started" : "stopped"}`;
+      title = `${plural(stoppedNamed.length, "feature")} and ${plural(stoppedUnnamed.length, "old job")} ${verbPhrase(allNotStarted, false)}`;
       askHeader = `What happened to these ${plural(stoppedNamed.length, "feature")} and ${plural(stoppedUnnamed.length, "old job")}?`;
     } else if (stoppedNamed.length > 1) {
-      title = allNotStarted ? `${stoppedNamed.length} features haven't started` : `${stoppedNamed.length} features stopped`;
+      title = `${stoppedNamed.length} features ${verbPhrase(allNotStarted, false)}`;
       askHeader = `What happened to these ${stoppedNamed.length} features?`;
     } else {
       title = stoppedUnnamed.length > 1
-        ? (allNotStarted ? `${stoppedUnnamed.length} old jobs haven't started` : `${stoppedUnnamed.length} old jobs stopped`)
-        : (allNotStarted ? "1 old job hasn't started" : "1 old job stopped");
+        ? `${stoppedUnnamed.length} old jobs ${verbPhrase(allNotStarted, false)}`
+        : `1 old job ${verbPhrase(allNotStarted, true)}`;
       askHeader = stoppedUnnamed.length > 1
         ? `What happened to these ${stoppedUnnamed.length} old jobs?`
         : "What happened to this old job?";

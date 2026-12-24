@@ -10,7 +10,9 @@ import {
   CALM_MAX_ROWS,
   calmBottomPanels,
   calmCategory,
+  calmHiddenWaitingCount,
   calmOpenFeatureLabel,
+  calmRowsThatFit,
   calmSingleStateWord,
   calmSplitPieces,
   calmStatusLine,
@@ -305,9 +307,10 @@ test("messy fixture: 20 features, 10 frozen, unnamed jobs, 1 unnamed decision", 
 
   assert.equal(calm.counts.waiting, 1);
   assert.equal(calm.counts.moving, 4);
-  assert.equal(calm.counts.frozen, 10);
+  assert.equal(calm.counts.frozen, 12, "10 named frozen features + 2 stopped unnamed jobs");
   assert.equal(calm.counts.planned, 6);
-  assert.equal(calm.unmatched.length, 4);
+  assert.equal(calm.frozenUnmatched.length, 2);
+  assert.equal(calm.unmatched.length, 2, "only non-frozen unmatched jobs stay in other jobs");
 
   const first = selectCalmRows(calm, null, 5);
   assert.equal(first.length, 5);
@@ -629,6 +632,113 @@ test("follow-up 5: calmSplitPieces keeps every non-finished state visible", () =
   );
 });
 
+test("followup 1: stopped and stalled jobs with no feature count in frozen, open with frozen features, match finding, and leave other jobs consistent", () => {
+  const { timing, calm } = build({
+    members: [
+      errorWorker("fz-named", { feature: "Checkout" }, { cwd: wt("checkout") }, "stopped"),
+      errorWorker("slug-err-1", { job: "3109 lead guard" }, { cwd: wt("3109-lead-guard") }, "stopped"),
+      errorWorker("slug-err-2", { job: "56 default" }, { cwd: wt("56-default") }, "stopped"),
+      worker("slug-stalled", { job: "Quiet q1" }, { cwd: wt("quiet-q1"), updatedAt: iso(ago(0.4)) }),
+      worker("slug-moving", { job: "Active helper" }, { cwd: wt("active-helper"), updatedAt: iso(now) }),
+      worker("slug-idle", { job: "Onechat model swap", unit: "slug-idle" }, { cwd: wt("onechat-swap"), status: "idle", updatedAt: iso(now) }),
+    ],
+  });
+  assert.equal(calm.counts.frozen, 4, "1 named + 2 errored unnamed + 1 stalled unnamed");
+  assert.equal(calm.frozenUnmatched.length, 3);
+  assert.deepEqual(
+    selectCalmRows(calm, "frozen", 10).map((g) => g.displayTitle),
+    ["Checkout", "3109 lead guard", "56 default", "Quiet q1"],
+  );
+  assert.deepEqual(
+    selectCalmRows(calm, "unmatched", 10).map((g) => g.displayTitle),
+    ["Active helper", "Onechat model swap"],
+  );
+  const missing = buildCalmMissing({ gaps: timing.gaps, model: calm, known: true, builtPieces: [] });
+  assert.equal(missing.length, 1);
+  assert.equal(missing[0].title, "1 feature and 3 old jobs stopped or stalled");
+  assert.match(missing[0].ask, /Checkout/);
+  assert.match(missing[0].ask, /3109 lead guard/);
+  assert.match(missing[0].ask, /56 default/);
+  assert.match(missing[0].ask, /Quiet q1/);
+
+  // Only unnamed stopped jobs (real-day shape: 0 named frozen, 4 stopped old jobs).
+  const realLike = build({
+    members: [
+      errorWorker("r-1", { job: "3109 lead guard" }, { cwd: wt("r-1") }, "stopped"),
+      errorWorker("r-2", { job: "56 default" }, { cwd: wt("r-2") }, "stopped"),
+      errorWorker("r-3", { job: "Quiet q1" }, { cwd: wt("r-3") }, "stopped"),
+      errorWorker("r-4", { job: "99 cleanup" }, { cwd: wt("r-4") }, "stopped"),
+      worker("r-live", { job: "Live job" }, { cwd: wt("r-live"), updatedAt: iso(now) }),
+    ],
+  });
+  assert.equal(realLike.calm.counts.frozen, 4);
+  assert.equal(selectCalmRows(realLike.calm, "frozen", 10).length, 4);
+  assert.equal(realLike.calm.unmatched.length, 1);
+  const realMissing = buildCalmMissing({ gaps: realLike.timing.gaps, model: realLike.calm, known: true, builtPieces: [] });
+  assert.equal(realMissing[0].title, "4 old jobs stopped");
+});
+
+test("followup 3: hidden waiting count and short window fit reserve one line for waiting only", () => {
+  const waiting = Array.from({ length: 7 }, (_, i) => ({
+    ...worker(`w-${i}`, { feature: `Wait ${i + 1}` }, { cwd: wt(`w-${i}`), status: "idle" }),
+    attention: { tone: "permission", reason: `Approve ${i + 1}?` },
+  }));
+  const { calm } = build({ members: waiting });
+  assert.equal(calm.counts.waiting, 7);
+
+  // Normal window caps at 5, leaving 2 hidden waiting.
+  const normalFit = calmRowsThatFit({ measured: true, room: 300, rowHeight: 42, lineHeight: 28, waitingCount: 7 });
+  assert.equal(normalFit, 5);
+  const normalRows = selectCalmRows(calm, null, normalFit);
+  assert.equal(normalRows.length, 5);
+  assert.equal(calmHiddenWaitingCount(calm, normalRows), 2);
+
+  // Short window leaving room for 1 row shows 1 waiting row and 6 hidden.
+  const shortFit = calmRowsThatFit({ measured: true, room: 50, rowHeight: 42, lineHeight: 28, waitingCount: 7 });
+  assert.equal(shortFit, 1);
+  const shortRows = selectCalmRows(calm, null, shortFit);
+  assert.equal(shortRows.length, 1);
+  assert.equal(calmHiddenWaitingCount(calm, shortRows), 6);
+
+  // Tiny window with room=0 still returns 1, never jumping back to 5.
+  assert.equal(calmRowsThatFit({ measured: true, room: 0, rowHeight: 42, lineHeight: 28, waitingCount: 2 }), 1);
+
+  // Moving overflow does NOT produce a hidden waiting count.
+  const movingOnly = build({
+    members: Array.from({ length: 7 }, (_, i) => worker(`m-${i}`, { feature: `Move ${i + 1}` }, { cwd: wt(`m-${i}`) })),
+  });
+  const mvRows = selectCalmRows(movingOnly.calm, null, 5);
+  assert.equal(calmHiddenWaitingCount(movingOnly.calm, mvRows), 0);
+});
+
+test("followup 5: waiting items sort oldest first, keeping current order when waiting time is unknown", () => {
+  const members = [
+    { ...worker("w-new", { feature: "Alpha newest" }, { cwd: wt("w-new"), status: "idle" }), attention: { tone: "permission", reason: "Newest?" } },
+    { ...worker("w-old", { feature: "Zeta oldest" }, { cwd: wt("w-old"), status: "idle" }), attention: { tone: "permission", reason: "Oldest?" } },
+    { ...worker("w-mid", { feature: "Middle wait" }, { cwd: wt("w-mid"), status: "idle" }), attention: { tone: "permission", reason: "Middle?" } },
+    { ...worker("w-unk-b", { feature: "Bravo unknown" }, { cwd: wt("w-unk-b"), status: "idle" }), attention: { tone: "permission", reason: "Unknown B?" } },
+    { ...worker("w-unk-a", { feature: "Able unknown" }, { cwd: wt("w-unk-a"), status: "idle" }), attention: { tone: "permission", reason: "Unknown A?" } },
+  ];
+  const { grouped } = build({ members });
+  const times = new Map([
+    ["feat:zeta oldest", ago(5)],
+    ["feat:middle wait", ago(2)],
+    ["feat:alpha newest", ago(0.5)],
+  ]);
+  const sorted = buildCalmTimeline(grouped, (key) => ({ waitingSince: key ? (times.get(key) ?? null) : null }));
+  assert.deepEqual(
+    sorted.features.filter((g) => g.calmCategory === "waiting").map((g) => g.displayTitle),
+    ["Zeta oldest", "Middle wait", "Alpha newest", "Able unknown", "Bravo unknown"],
+  );
+
+  // All unknown -> alphabetical order preserved.
+  const unknownAll = buildCalmTimeline(grouped, () => ({ waitingSince: null }));
+  assert.deepEqual(
+    unknownAll.features.filter((g) => g.calmCategory === "waiting").map((g) => g.displayTitle),
+    ["Able unknown", "Alpha newest", "Bravo unknown", "Middle wait", "Zeta oldest"],
+  );
+});
+
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const browserSkip = browserSkipReason({ pw, exe });
@@ -652,6 +762,8 @@ test("browser: calm view opens a feature, toggles finished pieces, filters count
     { id: "fz-2", status: "error", title: "Frozen two", lastError: "Worker stopped", createdAt: tIso(tAgo(3)), updatedAt: tIso(tAgo(1)), labels: { team: P, lane: "core", role: "worker", profile: "Implement", feature: "Frozen feature 2", unit: "fz-2" }, cwd: wt("fz-2") },
     { id: "slug-1", status: "error", title: "3109 lead guard", lastError: "Stopped", createdAt: tIso(tAgo(3)), updatedAt: tIso(tAgo(0.5)), labels: { team: P, lane: "core", role: "worker", profile: "Implement", job: "3109 lead guard", unit: "slug-1" }, cwd: wt("slug-1") },
     { id: "slug-2", status: "error", title: "56 default", lastError: "Stopped", createdAt: tIso(tAgo(3)), updatedAt: tIso(tAgo(0.5)), labels: { team: P, lane: "core", role: "worker", profile: "Implement", job: "56 default", unit: "slug-2" }, cwd: wt("slug-2") },
+    { id: "slug-3", status: "running", title: "Quiet q1", createdAt: tIso(tAgo(1)), updatedAt: tIso(tNow), labels: { team: P, lane: "core", role: "worker", profile: "Implement", job: "Quiet q1", unit: "slug-3" }, cwd: wt("slug-3") },
+    { id: "slug-4", status: "idle", title: "Onechat model swap", createdAt: tIso(tAgo(1)), updatedAt: tIso(tNow), labels: { team: P, lane: "core", role: "worker", profile: "Implement", job: "Onechat model swap", unit: "slug-4" }, cwd: wt("slug-4") },
   ];
   const laneFeatureUnits = {
     [`${P}/core`]: [
@@ -759,10 +871,11 @@ test("browser: calm view opens a feature, toggles finished pieces, filters count
     await toggleFinished.click();
     assert.equal(await gantt.getByTestId("fg-piece").count(), 2, "back to 2 open pieces after hiding finished");
 
-    // Top count filter switches the list and comes back.
+    // Top count filter switches the list (2 named frozen + 2 stopped old jobs = 4 frozen) and comes back.
     await gantt.getByTestId("fg-kpi-frozen").click();
     assert.equal(await gantt.getByTestId("fg-kpi-frozen").getAttribute("aria-pressed"), "true");
-    assert.equal(await gantt.getByTestId("fg-row").count(), 2);
+    assert.equal(await gantt.getByTestId("fg-row").count(), 4);
+    assert.match(await gantt.getByTestId("fg-kpi-frozen").innerText(), /4\s*frozen/);
     await gantt.getByTestId("fg-filter-clear").click();
     assert.equal(await gantt.getByTestId("fg-kpi-frozen").getAttribute("aria-pressed"), "false");
 
@@ -801,6 +914,138 @@ test("browser: calm view opens a feature, toggles finished pieces, filters count
     await page.reload();
     await gantt.waitFor({ timeout: 15_000 });
     assert.equal(await gantt.getAttribute("data-calm"), "true", "Calm view must survive reload");
+
+    // 1024x768 with finished pieces open: zero horizontal overflow and finished piece titles may wrap.
+    await page.setViewportSize({ width: 1024, height: 768 });
+    const nlRow = gantt.locator(".fg-row", { hasText: "New look" });
+    if (await nlRow.getAttribute("aria-expanded") !== "true") await nlRow.click();
+    const tf = gantt.getByTestId("fg-toggle-finished-pieces");
+    if (/^Show /.test((await tf.innerText()).trim())) await tf.click();
+    await page.waitForTimeout(200);
+    const over1024 = await page.evaluate(() => {
+      const g = document.querySelector('[data-testid="feature-gantt"]');
+      const s = document.querySelector(".fg-scroll");
+      return {
+        body: document.body.scrollWidth - document.body.clientWidth,
+        gantt: g ? g.scrollWidth - g.clientWidth : 0,
+        scroll: s ? s.scrollWidth - s.clientWidth : 0,
+        clamp: getComputedStyle(document.querySelector('.fg-piece[data-state="built"] .fg-piece-title')).webkitLineClamp,
+      };
+    });
+    assert.ok(over1024.body <= 0, `body overflow at 1024: ${over1024.body}`);
+    assert.ok(over1024.gantt <= 0, `gantt overflow at 1024: ${over1024.gantt}`);
+    assert.ok(over1024.scroll <= 0, `scroll overflow at 1024: ${over1024.scroll}`);
+    assert.equal(over1024.clamp, "2", "finished piece titles wrap up to 2 lines");
+
+    await page.close();
+  });
+});
+
+test("browser: 7 waiting items order oldest first, show '2 more waiting on you', and '6 more waiting on you' in a short window", { skip: browserSkip, timeout: 90_000 }, async (t) => {
+  const teams = [{
+    id: P,
+    name: "VibeSquad",
+    color: "#b07cf5",
+    lanes: [{ id: "core", name: "Core", hub: true, paths: ["VibeSquad"] }],
+    paths: ["VibeSquad"],
+  }];
+  const tNow = Date.now();
+  const tAgo = (h) => tNow - h * 3_600_000;
+  const tIso = (ms) => new Date(ms).toISOString();
+  const agents = [
+    { id: "overlord-w", status: "running", title: "Overlord", createdAt: tIso(tAgo(6)), updatedAt: tIso(tNow), labels: { team: P, lane: "core", role: "lead", profile: "Lead" }, cwd: "/x" },
+  ];
+  // 7 held decisions with distinct heldAt timestamps (oldest = #1 at 7h ago, newest = #7 at 1h ago).
+  const heldWork = [7, 2, 5, 1, 6, 3, 4].map((hrs) => ({
+    workId: `held-${hrs}`,
+    project: P,
+    lane: "core",
+    state: "held",
+    heldAt: tIso(tAgo(hrs)),
+    nextAction: `Decision ${hrs}`,
+    blockReason: `Approve change from ${hrs}h ago`,
+  }));
+  const status = {
+    ok: true,
+    projects: { [P]: { waveNumber: 1 } },
+    work: heldWork,
+    laneNext: {},
+    laneFeatureUnits: {},
+    promises: [],
+    history: { generatedAt: tNow, units: [] },
+  };
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 780 }, colorScheme: "dark", reducedMotion: "reduce" },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.firstRunDone", "1");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.skin", "final-mock");
+        localStorage.setItem("vs.timeline.calm", "on");
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen && this.onopen();
+              this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+              this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(agents)} }) });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", (r) => r.fulfill({ json: { teams, folders: [] } })],
+        [/\/__vibesquad\/log(?:\?|$)/, (r) => r.fulfill({ json: [] })],
+        ["**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: [P] } })],
+        ["**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } })],
+        [/\/__vibesquad\/scheduler\/status(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, ...status } })],
+        [/\/__vibesquad\/bugs\/hits(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+        [/\/__vibesquad\/leave(?:\?|$)/, (r) => r.fulfill({ json: { projects: [{ id: P, keepBuilding: false }] } })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/decisions", (r) => r.fulfill({ json: { items: [] } })],
+        [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, items: [], proposals: [] } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: [], hasOlder: false } })],
+      ],
+      url: `${baseUrl}/?team=${P}&agent=station%3Atimeline`,
+    });
+
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor({ timeout: 15_000 });
+    await page.waitForTimeout(500);
+
+    // 5 oldest rows shown (7h, 6h, 5h, 4h, 3h), plus "2 more waiting on you".
+    const titles = await gantt.getByTestId("fg-row").locator(".fg-row-name").allInnerTexts();
+    assert.deepEqual(titles, [
+      "Approve change from 7h ago",
+      "Approve change from 6h ago",
+      "Approve change from 5h ago",
+      "Approve change from 4h ago",
+      "Approve change from 3h ago",
+    ]);
+    const moreWait = gantt.getByTestId("fg-more-waiting");
+    assert.equal((await moreWait.innerText()).trim(), "2 more waiting on you");
+    await moreWait.click();
+    assert.equal(await gantt.getByTestId("fg-row").count(), 7, "clicking opens all 7 waiting items");
+    await gantt.getByTestId("fg-filter-clear").click();
+
+    // Select the first waiting item so the bottom card renders; add a realistic short window check.
+    // Force .fg-scroll to a short height that leaves room for only 1 waiting row (+ the "more waiting" line).
+    await page.evaluate(() => {
+      const s = document.querySelector(".fg-scroll");
+      if (s) {
+        s.style.flex = "none";
+        s.style.height = "80px";
+      }
+    });
+    await page.waitForTimeout(300);
+    assert.equal(await gantt.getByTestId("fg-row").count(), 1);
+    assert.equal((await gantt.getByTestId("fg-more-waiting").innerText()).trim(), "6 more waiting on you");
+    await gantt.getByTestId("fg-more-waiting").click();
+    assert.equal(await gantt.getByTestId("fg-row").count(), 7);
 
     await page.close();
   });
