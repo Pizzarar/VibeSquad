@@ -4,7 +4,7 @@ import {
   revertState, SHELL_EVENT, writePlain, writeShell,
 } from "./shellV2Logic";
 import { writeSkin } from "./skin";
-import { useSkinChoice } from "./useSkin";
+import { useSkin, useSkinChoice } from "./useSkin";
 import { getCurrentSquadId } from "./currentSquad";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams } from "./teams";
 import { Modal } from "./TeamActions";
@@ -446,6 +446,7 @@ function LookToggle() {
 }
 
 function ShellModeToggle() {
+  const plain = useSkin();
   const shell = useSyncExternalStore(
     (notify) => {
       window.addEventListener(SHELL_EVENT, notify);
@@ -461,8 +462,8 @@ function ShellModeToggle() {
   return (
     <div className="settings-row" data-setting-id="shell-mode">
       <div className="settings-row-text">
-        <div className="settings-row-label">Shell frame</div>
-        <div className="muted small">Switch the old look between Shell v2 and Classic. The new look has its own single top bar, so this has no effect there.</div>
+        <div className="settings-row-label">{plain ? "Old look layout" : "Shell frame"}</div>
+        <div className="muted small">{plain ? "Only changes the old look. You will see it after you switch back to the old look." : "Switch the old look between Shell v2 and Classic. The new look has its own single top bar, so this has no effect there."}</div>
       </div>
       <div className="settings-row-control" data-testid="settings-shell-toggle" role="group" aria-label="Shell frame" style={{ display: "flex", gap: 6 }}>
         <button type="button" className={`btn small ${shell === "classic" ? "on" : "ghost"}`} aria-pressed={shell === "classic"} data-testid="settings-shell-back-classic" onClick={() => writeShell("classic")}>
@@ -508,6 +509,7 @@ function PlainModeToggle() {
 }
 
 function RevertOneChatSetting() {
+  const plain = useSkin();
   useTeams();
   const [selectedId, setSelectedId] = useState(() => {
     const cur = getCurrentSquadId();
@@ -542,7 +544,7 @@ function RevertOneChatSetting() {
     <div className="settings-row" data-setting-id="revert-one-chat" data-testid="settings-revert-one-chat">
       <div className="settings-row-text">
         <div className="settings-row-label">Revert One Chat</div>
-        <div className="muted small">Switch every lane of a project back to the classic lane chat controller.</div>
+        <div className="muted small">{plain ? "Send a project back to the older chat, with a separate chat for each area of work." : "Switch every lane of a project back to the classic lane chat controller."}</div>
         {confirming && (
           <div className="small" style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }} role="alertdialog" aria-label={`Revert ${projectName} to the classic controller`} data-testid="settings-revert-one-chat-confirm">
             <span>{revertConfirmText(projectName, count)}</span>

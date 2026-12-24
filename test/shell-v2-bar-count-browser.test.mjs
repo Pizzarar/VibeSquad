@@ -140,7 +140,7 @@ test("each chip opens its full text and its actions work", { skip }, async t => 
     await network.click();
     const details = page.getByTestId("exposed-network-details");
     await details.waitFor();
-    assert.match(await details.innerText(), /EXPOSED ON 192\.168\.1\.20 — LAN\/meshnet access enabled/);
+    assert.match(await details.innerText(), /Other devices on your network can open VibeSquad at 192\.168\.1\.20\./);
     await page.keyboard.press("Escape");
     await details.waitFor({ state: "hidden" });
 

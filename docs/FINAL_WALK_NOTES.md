@@ -51,7 +51,16 @@ Already labelled "Coming soon": Try > Live tuning; Blueprint > Open screen.
 ### Third walk: top bar, More menu, project rail, Settings, chat column (branch hub-walk-frame)
 Every top bar, More and rail control did something in dark and light. Walked at 1440x900 with the topbar and chat test data.
 Known false alarms here: pressing the page or section already open; Retry when the test data fails again; Changes in the chat tools draws an error because the test data has no list.
-To fix: Send to with no reason; "Crunch all lanes"; the leave and return boxes; Settings words and Done (3.00 to 1, light); faint tool line in the chat (1.57 dark, 2.72 light).
+Changed, browser tests still to write and run: Send to opens and says why it cannot send; "Crunch mode" in More; the network warning, Before you leave, While you were away and two Settings rows in plain words.
+Left:
+- Settings, light | Done is 3.00 to 1 | src/boring.css:435 | dark text on it in the new look only
+- Chat | an opened tool line is 1.57 to 1 in dark, 2.72 in light | src/shellV2Chat.css:977, src/boring.css:922 | find which rule fades it, then use the readable text colour
+- Chat | Agent traffic names a sender by id (rn-...) | src/Timeline.tsx:2591 | show the agent's name
+- Chat | Secure input says "0600 local file" and a folder path | src/SecretInputPopover.tsx:117 | plain words in the new look
+- Settings, Team | "Crunch all lanes", "+ lane", "Copy JSON" | not located | plain words in the new look
+- Settings, About | "Kills stray node processes", "Restart runner" | src/SettingsHome.tsx UnstickButton, RestartRunnerButton | same
+- Project rail | Delete folder uses the browser's own box | src/ShellV2ProjectRail.tsx | in-page confirm
+- Not checked by hand: Apply to Promise (shows on hover, the script could not reach it), Search chats
 
 ## Old cards
 - idea-3607 Darkroom "Make the N missing": the button, the list and the confirm step work. The Painting state was not checked.

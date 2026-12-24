@@ -4,6 +4,7 @@
 // through these helpers, so one click flips it and the others update via useTeams().
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createCrunchSetter, createLaneCrunchSetter, createTeamWriteQueue, crunchOverrideCount, crunchOverrideSuffix, patchLaneCrunch } from "./crunchMode";
+import { useSkin } from "./useSkin";
 import { getTeams, resetTeamsToDisk, saveTeams, useTeams } from "./teams";
 
 export const CRUNCH_LABEL = "Crunch all lanes";
@@ -58,15 +59,21 @@ export function useCrunchFlip(teamId: string) {
 
 export function CrunchToggle({ teamId, variant, showSquad = false }: { teamId: string; variant: "boring" | "psycho" | "phone"; showSquad?: boolean }) {
   const { on, busy, failed, flip } = useCrunchFlip(teamId);
+  const skinOn = useSkin();
   const team = getTeams().find((t) => t.id === teamId);
   if (!team) return null; // Unassigned/hub pseudo-teams have no registry row to save to
   const state = on ? "on" : "off";
   const over = crunchOverrideSuffix(crunchOverrideCount(team));
   const overPart = over ? ` ${over}` : "";
-  const label = `${CRUNCH_LABEL} ${state}${overPart}`;
+  const plain = skinOn && variant === "boring";
+  const name = plain ? "Crunch mode" : CRUNCH_LABEL;
+  const copy = plain
+    ? "Agents go with their best choice until there is a build to try. They still stop for deletes, releases, money and anything sent outside."
+    : CRUNCH_COPY;
+  const label = `${name} ${state}${plain ? "" : overPart}`;
   const title = failed
-    ? `Couldn't save ${CRUNCH_LABEL}, try again.`
-    : `${CRUNCH_LABEL}${overPart} · ${team.name}: ${CRUNCH_COPY} Click to turn ${on ? "off" : "on"} for ${team.name}.`;
+    ? `Couldn't save ${name}, try again.`
+    : `${name}${plain ? "" : overPart} · ${team.name}: ${copy} Click to turn ${on ? "off" : "on"} for ${team.name}.`;
   const common = { "data-testid": "crunch-toggle", "aria-pressed": on, "aria-busy": busy, "data-failed": failed || undefined, disabled: busy, title, "aria-label": failed ? title : `${label} · ${team.name}`, onClick: () => void flip() } as const;
   if (variant === "psycho") {
     return <button {...common} className={`tchip${on ? " on" : ""}`}>{failed ? "Crunch: save failed" : label}</button>;
