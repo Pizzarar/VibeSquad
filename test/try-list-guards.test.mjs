@@ -19,7 +19,9 @@ function fixture(t) {
   for (const dir of [repoRoot, join(home, "branch-previews", project), join(home, "preview-hits")]) mkdirSync(dir, { recursive: true });
   t.after(() => rmSync(base, { recursive: true, force: true }));
   git(repoRoot, "init", "-q", "-b", "master");
-  git(repoRoot, "commit", "-q", "--allow-empty", "-m", "one");
+  writeFileSync(join(repoRoot, "vite.config.js"), "export default {};\n"); // Only a web project has things to try.
+  git(repoRoot, "add", "-A");
+  git(repoRoot, "commit", "-q", "-m", "one");
   return { repoRoot, home, sha: git(repoRoot, "rev-parse", "HEAD"), previews: join(home, "branch-previews", project), hits: join(home, "preview-hits", `${project}.json`) };
 }
 

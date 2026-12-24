@@ -58,7 +58,7 @@ const fakes = skin => `if (window.top === window) {
   };
 }`;
 
-async function withTry(t, run, { cards = [], skin = true, query = "&station=try", viewport = { width: 1920, height: 1040 } } = {}) {
+async function withTry(t, run, { cards = [], skin = true, empty = false, query = "&station=try", viewport = { width: 1920, height: 1040 } } = {}) {
   mkdirSync(shotsDir, { recursive: true });
   const now = new Date().toISOString();
   const agents = [{
@@ -70,6 +70,7 @@ async function withTry(t, run, { cards = [], skin = true, query = "&station=try"
     const state = {
       cards, reports: [], keeps: [], triage: [], thread: [], loads: {}, reportStatus: 200, stillAttached: true, digestFails: false,
       builds: [buildRow(42, "2026-12-23T18:00:00Z", baseUrl), buildRow(41, "2026-12-23T12:00:00Z", baseUrl)],
+      ...(empty && { builds: [] }),
       addBuild(n, at) { this.builds.unshift(buildRow(n, at, baseUrl)); },
     };
     const changes = [{ label: "Try", entries: [
@@ -450,4 +451,16 @@ test("Try mock: loading with the skin off from the start opens the plain monitor
     assert.equal(await page.evaluate(() => document.documentElement.dataset.skin), undefined);
     assert.equal(await page.locator(".try-mock").count(), 0);
   }, { skin: false, query: "&tab=inbox" });
+});
+
+test("Try mock: a project with nothing to open says so in plain words and asks for a browser version in chat", { skip }, async t => {
+  await withTry(t, async ({ page, monitor, state }) => {
+    await monitor.getByText("There is nothing to open here yet.").waitFor();
+    await monitor.getByText("Softer landing sound").waitFor();
+    assert.doesNotMatch(await monitor.innerText(), /HEAD|Branch|checkout|vs version|diagnostics/i);
+    await monitor.getByRole("button", { name: "Ask Overlord for a browser version" }).click();
+    await monitor.getByText("Added to the chat. Nothing was sent.").waitFor();
+    assert.match(await page.locator("#shell-v2-overlord-chat textarea").inputValue(), /open in the browser/);
+    assert.deepEqual(state.reports, []);
+  }, { empty: true });
 });

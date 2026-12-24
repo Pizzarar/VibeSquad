@@ -1,7 +1,7 @@
 // The Try page's list of things to try: the project's recent unfinished branches, each served from its own port by
 // branch-preview.mjs. Starting one never touches the live server.
 import { execFileSync } from "node:child_process";
-import { checkRef, listPreviews, plainSubject, startPreview } from "./branch-preview.mjs";
+import { checkRef, getPreviewBuildHook, listPreviews, plainSubject, startPreview } from "./branch-preview.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { listHits } from "./preview-hits.mjs";
 
@@ -40,24 +40,49 @@ async function git(repoRoot, args) {
   return result.out;
 }
 
+const MAINLINES = ["refs/heads/master", "refs/heads/main", "refs/remotes/origin/master", "refs/remotes/origin/main"];
+const isMainline = ref => MAINLINES.includes(`refs/heads/${ref}`) || MAINLINES.includes(`refs/remotes/${ref}`);
+const ROW = "--format=%(refname:short)%09%(objectname)%09%(committerdate:iso-strict)%09%(subject)";
+/** A branch name read as words, for work whose last commit says nothing. */
+const spoken = ref => {
+  const words = ref.split("/").pop().replace(/[-_]+/g, " ").trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : ref;
+};
+
+/** Only a web project can be opened here, so a game made in an engine is not offered a build that must fail. */
+async function opensInBrowser(project, repoRoot, ref) {
+  return Boolean(getPreviewBuildHook(project)) || (await git(repoRoot, ["ls-tree", "--name-only", ref])).split("\n").some(name => /^vite\.config\.[cm]?[jt]s$/.test(name));
+}
+
+/** Everything finished so far comes first, then work already started here, then unfinished work, newest first. */
 export async function listTryOptions({ project, repoRoot, home }) {
-  const format = "--format=%(refname:short)%09%(committerdate:iso-strict)%09%(objectname)%09%(subject)";
-  const rows = text => text.split("\n").filter(Boolean).map(line => {
-    const [ref, updatedAt, tip, ...subject] = line.split("\t");
-    return { ref, updatedAt, tip, title: plainSubject(subject.join(" ")) ?? ref };
+  const rows = async args => (await git(repoRoot, ["for-each-ref", "--sort=-committerdate", ROW, ...args])).split("\n").filter(Boolean).map(line => {
+    const [ref, sha, updatedAt, ...subject] = line.split("\t");
+    return { ref, sha, updatedAt, title: plainSubject(subject.join(" ")) ?? spoken(ref) };
   });
   const previews = new Map(listPreviews(project, { home }).map(preview => [preview.ref, preview]));
-  const bases = rows(await git(repoRoot, ["for-each-ref", format, "refs/heads/master", "refs/heads/main"]));
-  const base = bases[0];
-  const open = rows(await git(repoRoot, ["for-each-ref", "--sort=-committerdate", `--count=${SHOWN}`, ...(base ? [`--no-merged=${base.ref}`] : []), format, "refs/heads"]));
-  const seen = new Set([...open, ...(base ? [base] : [])].map(item => item.ref));
-  const started = [...previews.keys()].filter(ref => !seen.has(ref));
-  const older = started.length ? rows(await git(repoRoot, ["for-each-ref", format, ...started.map(ref => `refs/heads/${ref}`)])) : [];
-  const items = [...older, ...open, ...(base ? [{ ...base, landed: true }] : [])];
+  // This computer's own main branch can be weeks behind the one finished work goes to, so the newest of them wins.
+  const base = (await rows(MAINLINES))[0];
+  const web = Boolean(base) && await opensInBrowser(project, repoRoot, base.ref);
+  const unfinished = web ? await rows([`--no-merged=${base.ref}`, "refs/heads"]) : [];
+  const newest = new Map();
+  // Several branches often hold the same work. Show the newest of them, and any already started.
+  const open = unfinished.filter(item => {
+    if (isMainline(item.ref)) return false;
+    const repeat = newest.has(item.sha) || newest.has(item.title);
+    newest.set(item.sha).set(item.title);
+    return !repeat || previews.has(item.ref);
+  }).slice(0, SHOWN);
+  const landed = web ? [{ ...base, landed: true }] : [];
+  const seen = new Set([...open, ...landed].map(item => item.ref));
+  // An older copy of the main branch is worth a row only while it is running.
+  const started = [...previews.keys()].filter(ref => !seen.has(ref) && (!isMainline(ref) || previews.get(ref).running));
+  const older = started.length ? await rows(started.flatMap(ref => [`refs/heads/${ref}`, `refs/remotes/${ref}`])) : [];
+  const items = [...landed, ...older, ...open];
   // Counted off the server's own thread: the page asks again every few seconds.
-  const behindBy = new Map(await Promise.all(items.filter(item => previews.get(item.ref)?.running).map(async ({ ref, tip }) =>
-    [ref, Number(await git(repoRoot, ["rev-list", "--count", `${previews.get(ref).pinnedSha}..${tip}`]).catch(() => 0))])));
-  return items.map(({ tip, ...item }) => {
+  const behindBy = new Map(await Promise.all(items.filter(item => previews.get(item.ref)?.running).map(async ({ ref, sha }) =>
+    [ref, Number(await git(repoRoot, ["rev-list", "--count", `${previews.get(ref).pinnedSha}..${sha}`]).catch(() => 0))])));
+  return items.map(({ sha, ...item }) => {
     const preview = previews.get(item.ref);
     const job = jobs.get(`${project}:${item.ref}`);
     const state = job?.state === "building" ? "building" : preview?.running ? "running" : job?.state ?? "ready";
@@ -65,7 +90,7 @@ export async function listTryOptions({ project, repoRoot, home }) {
     return {
       ...item, state, ...(state === "failed" && { error: job.error }),
       ...(preview?.running && { versionId: preview.versionId }),
-      ...(behind > 0 && { behind, nextFixes: fixedCards(project, tip, repoRoot, { home }) }),
+      ...(behind > 0 && { behind, nextFixes: fixedCards(project, sha, repoRoot, { home }) }),
     };
   });
 }
@@ -86,7 +111,8 @@ export async function startTryBuild({ project, repoRoot, home, ref, refresh = fa
     throw Object.assign(new Error("Two builds are already being made. Try again when one is done."), { status: 429 });
   }
   jobs.set(key, { state: "building" });
-  if (!(await git(repoRoot, ["for-each-ref", "--format=%(refname)", `refs/heads/${ref}`]).catch(() => "")).split("\n").includes(`refs/heads/${ref}`)) {
+  const exact = [`refs/heads/${ref}`, ...MAINLINES.filter(name => name === `refs/remotes/${ref}`)];
+  if (!(await git(repoRoot, ["for-each-ref", "--format=%(refname)", ...exact]).catch(() => "")).split("\n").some(name => exact.includes(name))) {
     jobs.delete(key);
     throw Object.assign(new Error("That work is no longer there."), { status: 404 });
   }

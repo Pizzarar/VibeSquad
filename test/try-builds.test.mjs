@@ -25,7 +25,9 @@ test("a branch goes from the list to a running build, a recorded fix shows on th
     rmSync(base, { recursive: true, force: true });
   });
   git(repoRoot, "init", "-q", "-b", "master");
-  git(repoRoot, "commit", "-q", "--allow-empty", "-m", "feat(core): first look (@demo x)");
+  writeFileSync(join(repoRoot, "vite.config.ts"), "export default {};\n");
+  git(repoRoot, "add", "vite.config.ts");
+  git(repoRoot, "commit", "-q", "-m", "feat(core): first look (@demo x)");
   git(repoRoot, "branch", "already-landed");
   git(repoRoot, "checkout", "-q", "-b", "slower-roach");
   git(repoRoot, "commit", "-q", "--allow-empty", "-m", "feat(fight): slower roach (@demo slower-roach)");
@@ -33,8 +35,8 @@ test("a branch goes from the list to a running build, a recorded fix shows on th
 
   const options = await listTryOptions(scope);
   assert.deepEqual(options.map(({ ref, title, state, landed }) => ({ ref, title, state, landed })), [
-    { ref: "slower-roach", title: "Slower roach", state: "ready", landed: undefined },
     { ref: "master", title: "First look", state: "ready", landed: true },
+    { ref: "slower-roach", title: "Slower roach", state: "ready", landed: undefined },
   ], "merged branches are not offered twice");
 
   await assert.rejects(startTryBuild({ ...start, ref: "--upload-pack=x" }), { code: "BAD_REF" });
@@ -42,9 +44,9 @@ test("a branch goes from the list to a running build, a recorded fix shows on th
   const first = await startTryBuild(start);
   assert.equal(first.state, "building");
   assert.equal((await startTryBuild(start)).done, undefined, "a double press starts one build");
-  assert.equal((await listTryOptions(scope))[0].state, "building");
+  assert.equal((await listTryOptions(scope))[1].state, "building");
   await first.done;
-  const [running] = await listTryOptions(scope);
+  const [, running] = await listTryOptions(scope);
   assert.equal(running.state, "running");
   assert.equal(running.behind, undefined);
 
@@ -61,9 +63,9 @@ test("a branch goes from the list to a running build, a recorded fix shows on th
   const hit = await addHit({ project, ref: "slower-roach", sha: seen, text: "too fast", meta: { reportId: "idea-7" }, home });
   git(repoRoot, "commit", "-q", "--allow-empty", "-m", "fix: wind-up");
   const fix = git(repoRoot, "rev-parse", "HEAD");
-  assert.deepEqual((await listTryOptions(scope))[0].nextFixes, [], "a newer commit alone fixes nothing");
+  assert.deepEqual((await listTryOptions(scope))[1].nextFixes, [], "a newer commit alone fixes nothing");
   await resolveHit({ project, id: hit.id, resolvedSha: fix, home, log: () => {} });
-  const [behind] = await listTryOptions(scope);
+  const [, behind] = await listTryOptions(scope);
   assert.deepEqual([behind.behind, behind.nextFixes, behind.versionId], [1, ["idea-7"], running.versionId]);
   const blocking = [];
   for (const name of ["execFileSync", "spawnSync"]) {
@@ -72,7 +74,7 @@ test("a branch goes from the list to a running build, a recorded fix shows on th
   }
   syncBuiltinESMExports();
   try {
-    assert.deepEqual((await listTryOptions(scope))[0], behind);
+    assert.deepEqual((await listTryOptions(scope))[1], behind);
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
@@ -107,4 +109,45 @@ test("a build is named by what its last commit did", () => {
   assert.equal(plainSubject("Merge hub-x: coming work on top (@vibesquad hub-x)"), "Coming work on top");
   assert.equal(plainSubject("WIP fix(try)!: hold still"), "Hold still");
   assert.equal(plainSubject("(@a b)"), null);
+  assert.equal(plainSubject("SKILL-XP-HEADER: Skills header per level (idea-2092) (#1976)"), "Skills header per level");
+  assert.equal(plainSubject("Offline cap is 36 h (ny-fcac2239)"), "Offline cap is 36 h");
+  assert.equal(plainSubject("Merge pull request #1972 from Some-Org/art-harbor"), null);
+  assert.equal(plainSubject("fix: hold (press E) longer"), "Hold (press E) longer");
+});
+
+test("finished work comes from the newest main branch, and the same work is listed once", async t => {
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-")), repoRoot = join(base, "repo"), root = join(base, "scratch"), home = join(base, "home"), project = "stale";
+  for (const dir of [repoRoot, root, home]) mkdirSync(dir);
+  t.after(async () => {
+    for (const preview of listPreviews(project, { home })) await stopPreview({ project, ref: preview.ref, repoRoot, root, home }).catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  });
+  let day = 1;
+  const commit = message => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", message],
+    { cwd: repoRoot, env: { ...process.env, GIT_COMMITTER_DATE: `2026-01-${String(day++).padStart(2, "0")}T00:00:00Z` } });
+  const scope = { project, repoRoot, home };
+  git(repoRoot, "init", "-q", "-b", "master");
+  assert.deepEqual(await listTryOptions(scope), [], "a project with no commits has nothing to try");
+  commit("feat: engine only");
+  git(repoRoot, "branch", "engine-work");
+  assert.deepEqual(await listTryOptions(scope), [], "a project that is not a web page offers no build that must fail");
+  writeFileSync(join(repoRoot, "vite.config.js"), "export default {};\n");
+  git(repoRoot, "add", "vite.config.js");
+  commit("feat: first page");
+  git(repoRoot, "checkout", "-q", "-b", "landed-work");
+  commit("Merge landed-work: second page (@demo landed-work)");
+  git(repoRoot, "update-ref", "refs/remotes/origin/master", "HEAD");
+  git(repoRoot, "branch", "landed-work-copy");
+  git(repoRoot, "checkout", "-q", "-b", "open-work");
+  commit("Merge pull request #7 from Org/open-work");
+  git(repoRoot, "branch", "open-work-copy");
+  const titles = (await listTryOptions(scope)).map(({ ref, title, landed }) => [ref, title, landed]);
+  assert.deepEqual(titles[0], ["origin/master", "Second page", true]);
+  assert.equal(titles.length, 2, "two branches on one commit are one row");
+  assert.match(titles[1][1], /^Open work/);
+
+  await (await startTryBuild({ ...scope, root, build, ref: "origin/master", refresh: true })).done;
+  assert.deepEqual((await listTryOptions(scope)).map(({ ref, state }) => [ref, state])[0], ["origin/master", "running"]);
+  await assert.rejects(startTryBuild({ ...scope, root, build, ref: "origin/open-work" }), { status: 404 });
 });

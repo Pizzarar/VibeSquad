@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildKeepRef, defaultMarkText, fetchTryMarks, formatPlayed, keepTry, landedInBuild, listTryBuilds, markKeepRef, readTryMarks,
-  reopenTryMark, sendTryHit, shapeFromDrag, shapeSpot, stillCrop, tagTryPoint, tryMarkStatus, fixesText, opensHere, placeHref, readTryPlace
+  reopenTryMark, sendTryHit, shapeFromDrag, shapeSpot, stillCrop, tagTryPoint, tryMarkStatus, fixesText, opensHere, placeHref, plainLanding, previousBuild, readTryPlace
 } from "../src/shellV2TryMonitorLogic.ts";
 
 const version = {
@@ -41,8 +41,24 @@ test("landed work is only what merged between two known builds", () => {
     entry("pass", "2026-12-22T19:00:00Z", "a review"), entry("merge", "2026-12-23T10:00:00Z", "second"),
     entry("merge", "2026-12-23T13:00:00Z", "after the build"),
   ] }];
-  assert.deepEqual(landedInBuild(changes, now, before), ["second", "first"]);
+  assert.deepEqual(landedInBuild(changes, now, before), ["Second", "First"]);
   assert.deepEqual(landedInBuild(changes, now, undefined), []);
+});
+
+test("a build is compared only with the last one of the same work", () => {
+  const at = (versionId, branch) => ({ versionId, branch });
+  const builds = [at("a2", "a"), at("b1", "b"), at("a1", "a"), at("p2", null), at("p1", null)];
+  assert.equal(previousBuild(builds, builds[0]).versionId, "a1");
+  assert.equal(previousBuild(builds, builds[1]), undefined, "another feature is not the last build of this one");
+  assert.equal(previousBuild(builds, builds[3]).versionId, "p1");
+  assert.equal(previousBuild(builds, at("gone", "a")), undefined);
+});
+
+test("finished work reads without work names, ids or commit codes", () => {
+  assert.equal(plainLanding("PASS: Merged hub-fin-join2: page update 2, steady chat (@vibesquad hub-fin-join2)\nmore"), "Page update 2, steady chat");
+  assert.equal(plainLanding("merge @bug-chaser 3c0201c25 a yes counts only after the ask is posted (idea-3586)"), "A yes counts only after the ask is posted");
+  assert.equal(plainLanding("Merged @uip idea-3520"), null);
+  assert.equal(plainLanding("Softer landing (hold to glide) at 1234567 points"), "Softer landing (hold to glide) at 1234567 points");
 });
 
 test("a drag draws the shape, a click gets a default size, and nothing leaves the stage", () => {
