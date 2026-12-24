@@ -619,12 +619,14 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const laneStages = useLaneStages(shellV2);
   const ownerName = useUserName();
   const [decisionProject, setDecisionProject] = useState<string | null>(url0?.decisionProject ?? null);
-  const [mode, setMode] = useState<Mode>(() => {
+  const [askedMode, setMode] = useState<Mode>(() => {
     if (takeColdUsageFocus()) return "usage";
     if (owner && (url0?.view === "home" || (url0 && !url0.view && !url0.team && !url0.agent))) return "home";
     if (owner && url0?.view === "return") return "return";
     return urlKeys0?.slot || urlLane0 ? "chat" : "project";
   });
+  // Home and "While you were away" are the owner's. In the new look a view-only visitor asking for them gets the first project's Timeline.
+  const mode: Mode = mockSingleBar && !owner && (askedMode === "home" || askedMode === "return") ? "project" : askedMode;
   const coldUsage = useRef(mode === "usage"); // cold ?focus=usage: the first agent-landing must not override it
   const theme = useTheme(); // B13e: light theme shows the -light busts
   useEffect(() => {
@@ -687,7 +689,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   useEffect(() => {
     if (focusedInboxCard) {
       setMode("project");
-      setOverviewTab("inbox");
+      if (mockSingleBar) {
+        setProjectOverview(false);
+        openAgent("station:inbox");
+      } else setOverviewTab("inbox");
     }
   }, [focusedInboxCard]);
   const [projectLogs, setProjectLogs] = useState<Record<string, FeedEntry[]>>({});
