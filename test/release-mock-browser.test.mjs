@@ -593,6 +593,15 @@ test("Release actions: Pick the channel opens Decide; Hold releases reuses freez
     assert.equal(await page.getByTestId("release-hold-btn").isDisabled(), true);
     assert.equal(directionPuts.length, 0);
   });
+
+  // View-only: asking for a release is off too, and says why
+  await openReleasePage(t, makeFixture({ frozen: false, decisions: [] }), { skin: true, theme: "dark", localAccess: "read-only" }, async ({ page, mutatingRequests }) => {
+    const ask = page.getByTestId("release-request-btn");
+    assert.equal(await ask.isDisabled(), true);
+    assert.equal(await ask.getAttribute("title"), "Only the owner can ask for a release.");
+    assert.equal(await page.getByTestId("release-request-panel").count(), 0);
+    assert.deepEqual(mutatingRequests, []);
+  });
 });
 
 test("releaseLogic: checks come from the record, finished work is dated, the request only drafts words", () => {

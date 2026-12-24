@@ -181,7 +181,7 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
 
   function handleRequest(channel: RequestChannel) {
     const id = chatTarget();
-    if (!id) return;
+    if (!id || !ownerCanEdit) return;
     prefillOverlordChat(id, releaseRequestDraft(team!.name, channel, meta, checks));
     setRequestOpen(false);
   }
@@ -205,7 +205,7 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
       finishedLoading={finished.loading}
       finishedError={finished.error}
       canChat={Boolean(chatTarget())}
-      requestOpen={requestOpen}
+      requestOpen={requestOpen && ownerCanEdit}
       onToggleRequest={() => { setFreezeOpen(false); setRequestOpen((o) => !o); }}
       onRequest={handleRequest}
       nextRecord={nextRecord}
