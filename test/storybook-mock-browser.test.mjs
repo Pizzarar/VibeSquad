@@ -670,3 +670,16 @@ test("B10 Storybook station: Esc closes the Views menu, then returns to the stor
     assert.deepEqual(pageErrors, []);
   });
 });
+
+test("B10 Storybook station: a Refresh error replaces an older chat note", { skip }, async t => {
+  await openStorybookPage(t, {}, async ({ page }) => {
+    await page.route("**/api/storybook/*/refresh", r => r.fulfill({ status: 500, json: { error: "The story folder is locked." } }));
+    await page.getByTestId("sb-mock-map").waitFor();
+    await page.getByTestId("sb-mock-riff").click();
+    const note = page.getByTestId("sb-mock-notice");
+    await note.filter({ hasText: "Nothing was sent." }).waitFor();
+    await page.getByTestId("sb-refresh").click();
+    await note.filter({ hasText: "The story folder is locked." }).waitFor();
+    assert.doesNotMatch(await note.textContent() || "", /Nothing was sent/);
+  });
+});

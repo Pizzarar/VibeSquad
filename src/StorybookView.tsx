@@ -2049,6 +2049,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     const my = ++seq.current;
     setBusy(true);
     setNotice(null);
+    setMockChatNote(null); // it shows in place of the notice, so an older one would hide this refresh's result
     try {
       const r = await call(`${api(projectId)}/refresh`, { method: "POST" });
       if (seq.current !== my) return;
