@@ -10,6 +10,7 @@ const src = readFileSync(new URL("../src/ProposalApplyCard.tsx", import.meta.url
 const { code } = transformSync("c.tsx", src, { lang: "tsx", jsx: { runtime: "automatic" } });
 const { ProposalApplyView } = await import(moduleUrl(code.replace(/from "([^"]+)"/g, (_, s) => `from ${JSON.stringify(({
   "./userName": moduleUrl("export const useDeviceRole = () => 'owner';"),
+  "./useSkin": moduleUrl("export const useSkin = () => false;"),
   "./pinActions": moduleUrl("export const openBriefEditor = () => {};"),
   "./proposalApplyLogic": new URL("../src/proposalApplyLogic.ts", import.meta.url).href,
 })[s] ?? import.meta.resolve(s))}`)));

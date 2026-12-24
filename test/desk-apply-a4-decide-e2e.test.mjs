@@ -85,9 +85,9 @@ before(async () => {
 });
 after(async () => { await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]); });
 
-async function open(viewport, query = "", { waitProposals = true } = {}) {
+async function open(viewport, query = "", { waitProposals = true, skin = "off", theme } = {}) {
   const context = await browser.newContext({ viewport });
-  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "${skin}"); localStorage.setItem("vs.vibePicked","1"); ${theme ? `localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "${theme}" }));` : ""} }catch{}`);
   const page = await context.newPage();
   page.setDefaultTimeout(30_000);
   await page.goto(`${baseUrl}/?demo=&view=decisions${query}`, { waitUntil: "domcontentloaded" });
@@ -411,3 +411,57 @@ test("BoringProposalsWaiting aborts in-flight proposals/find on unmount", { time
     assert.deepEqual(pageErrors, []);
   } finally { await context.close(); }
 });
+
+// Contrast of the text against what is really painted behind it (the new look's buttons are images, so CSS colours alone say nothing).
+async function paintedContrast(page, locator) {
+  await page.mouse.move(0, 0);
+  const png = (await locator.screenshot()).toString("base64");
+  const color = await locator.evaluate((e) => getComputedStyle(e).color);
+  return page.evaluate(async ({ png, color }) => {
+    const img = new Image(); img.src = `data:image/png;base64,${png}`; await img.decode();
+    const c = Object.assign(document.createElement("canvas"), { width: img.width, height: img.height }).getContext("2d", { willReadFrequently: true });
+    c.drawImage(img, 0, 0);
+    // The most common pixel in the middle band is the button face behind the words.
+    const seen = new Map(), d = c.getImageData(8, Math.floor(img.height * 0.3), img.width - 16, Math.max(1, Math.floor(img.height * 0.4))).data;
+    for (let i = 0; i < d.length; i += 4) { const k = `${d[i]},${d[i + 1]},${d[i + 2]}`; seen.set(k, (seen.get(k) ?? 0) + 1); }
+    const face = [...seen].sort((a, b) => b[1] - a[1])[0][0].split(",").map(Number);
+    c.clearRect(0, 0, 1, 1); c.fillStyle = color; c.fillRect(0, 0, 1, 1);
+    const ink = [...c.getImageData(0, 0, 1, 1).data].slice(0, 3);
+    const lum = (rgb) => rgb.map((v) => v / 255).map((v) => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const [hi, lo] = [lum(face), lum(ink)].sort((a, b) => b - a);
+    return (hi + 0.05) / (lo + 0.05);
+  }, { png, color });
+}
+
+for (const theme of ["dark", "light"]) {
+  test(`new look (${theme}): the card reads in plain words, its buttons are readable, and approving sends the same request`, { timeout: 120_000 }, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    reset();
+    const { context, page } = await open({ width: 1440, height: 900 }, "", { skin: "final-mock", theme, waitProposals: false });
+    try {
+      assert.equal(await page.locator("html").getAttribute("data-skin"), "final-mock");
+      assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
+      await page.locator(".bdd-mock-q-row").filter({ hasText: "Fixture prop-aaaa0001" }).click();
+      const card = page.locator('[data-testid="proposal-apply-card"][data-proposal-id="prop-aaaa0001"]');
+      const main = card.getByTestId("proposal-apply-btn");
+      await main.waitFor();
+      assert.equal(await main.textContent(), "Go ahead");
+      const readable = async (id) => {
+        const ratio = await paintedContrast(page, card.getByTestId(id));
+        t.diagnostic(`${theme} ${id} ${ratio.toFixed(2)}:1`);
+        assert.ok(ratio >= 4.5, `${id} ${ratio.toFixed(2)}:1`);
+      };
+      for (const id of ["proposal-apply-btn", "proposal-apply-open", "proposal-apply-notnow"]) await readable(id);
+      await main.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: path.join(SHOTS, `plain-decide-${theme}.png`) });
+      await card.screenshot({ path: path.join(SHOTS, `plain-card-${theme}.png`) });
+      await main.click();
+      await readable("proposal-apply-undo");
+      await card.screenshot({ path: path.join(SHOTS, `plain-card-waiting-${theme}.png`) });
+      await page.getByTestId("boring-proposals-authorized-heading").waitFor({ timeout: 25_000 });
+      assert.match(await page.getByTestId("boring-proposals-authorized-heading").textContent(), /^You just approved/);
+      await readable("proposal-apply-revoke");
+      assert.deepEqual(state.authorizeCalls, [{ lane: "main-game", team: "efi", proposalId: "prop-aaaa0001", revision: 2 }]);
+    } finally { await context.close(); }
+  });
+}

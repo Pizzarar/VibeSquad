@@ -1,9 +1,10 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useDeviceRole } from "./userName";
+import { useSkin } from "./useSkin";
 import { openBriefEditor } from "./pinActions";
 import {
-  applyControls, buildAuthorizeRequest, buildRevokeRequest, capsText, clip, createApplyWindow, createLatest, directionTruncated, isStaleReview, laneMismatchNote, promiseDirection, promiseTerms, revisionDiff, APPLY_DELAY_MS,
+  applyControls, buildAuthorizeRequest, buildRevokeRequest, capsText, clip, createApplyWindow, createLatest, directionTruncated, isStaleReview, laneMismatchNote, plainCapLabel, plainPromiseTerms, plainStateLabel, promiseDirection, promiseTerms, revisionDiff, APPLY_DELAY_MS,
   type ApplyItem, type ApplyProposal,
 } from "./proposalApplyLogic";
 
@@ -33,6 +34,8 @@ export type ProposalApplyViewProps = {
   error?: string;
   callerLane?: string;
   phoneApproval?: PhoneApproval | null;
+  /** New look on a wide screen: everyday words, no id, revision or lane. Wording and button style only. */
+  plain?: boolean;
   /** The revision the owner reviewed, when it differs from item.proposal.revision. */
   reviewed?: ApplyProposal;
   onApply?: () => void;
@@ -49,28 +52,37 @@ const FIELD_LABEL: Record<string, string> = {
   deadline: "Deadline", corrections: "Corrections", assumptions: "Assumptions", comparisons: "Comparisons", dissents: "Dissents", refs: "Refs",
   other: "Other records (outside the promise)",
 };
+const PLAIN_FIELD_LABEL: Record<string, string> = {
+  ...FIELD_LABEL, target: "Exact code version", kind: "Type", direction: "What will be done", curiosity: "What to find out",
+  accountableLead: "Who answers for it", acceptanceScene: "What you should see", completionCondition: "Done when", experiment: "What to try",
+  comparisons: "Before and after", dissents: "Objections", refs: "Links", other: "Other notes (not part of what you approve)",
+};
+const plainFieldLabel = (f: string) => f.startsWith("cap:") ? plainCapLabel(f.slice(4)) : PLAIN_FIELD_LABEL[f] ?? f;
 const fieldLabel = (f: string) => f.startsWith("cap:") ? `Cap ${f.slice(4)}` : FIELD_LABEL[f] ?? f;
 
 /** Presentational card: all states render from props so they can be tested with fixtures. */
 export function ProposalApplyView(props: ProposalApplyViewProps) {
-  const { item, owner, phase = "idle", remainingSec = 0, error, reviewed, phoneApproval } = props;
+  const { item, owner, phase = "idle", remainingSec = 0, error, reviewed, phoneApproval, plain = false } = props;
   const { proposal, authorizationState: state } = item;
-  const laneNote = laneMismatchNote(props.callerLane, item);
+  const laneNote = plain ? "" : laneMismatchNote(props.callerLane, item);
   const stale = isStaleReview(reviewed, proposal);
   const controls = applyControls({
-    owner, status: proposal.status, state, hasPromise: !!proposal.promise, needsReview: stale,
+    owner, status: proposal.status, state, hasPromise: !!proposal.promise, needsReview: stale, plain,
   });
-  const caps = capsText(proposal.promise);
+  const caps = capsText(proposal.promise, plain);
   const direction = promiseDirection(proposal.promise);
   const cut = directionTruncated(proposal.promise);
-  const terms = promiseTerms(proposal);
+  const terms = plain ? plainPromiseTerms(proposal) : promiseTerms(proposal);
+  const labelOf = plain ? plainFieldLabel : fieldLabel;
+  const main = plain ? "mock-b1" : "btn ok";
+  const second = plain ? "mock-b2" : "btn ghost";
   const changes = stale && reviewed ? revisionDiff(reviewed, proposal) : [];
   const waiting = phase === "waiting";
   const busy = phase === "waiting" || phase === "sending";
   const phoneConfirm = phoneApproval && controls.apply && !busy && !cut;
-  const undo = <button type="button" className="btn warn proposal-apply-undo" data-testid="proposal-apply-undo" onClick={props.onUndo}>Undo</button>;
+  const undo = <button type="button" className={`${plain ? "mock-b2" : "btn warn"} proposal-apply-undo`} data-testid="proposal-apply-undo" onClick={props.onUndo}>Undo</button>;
   const undoStatus = <p role="status" className="proposal-apply-wait" data-testid="proposal-apply-wait">
-    Authorizing {proposal.id} r{proposal.revision} in {remainingSec}s. Undo, or closing this tab, sends nothing.
+    {plain ? <>Going ahead in {remainingSec}s.</> : <>Authorizing {proposal.id} r{proposal.revision} in {remainingSec}s.</>} Undo, or closing this tab, sends nothing.
   </p>;
   const toastHost = owner && waiting ? phoneApproval?.undoHost : null;
   const stateLabel = state === "authorized" ? `Authorized r${proposal.buildAuthorization?.revision ?? proposal.revision} ✓`
@@ -78,28 +90,31 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
     : state === "revoked" ? "Revoked" : "Not authorized";
   return (
     <section className={`proposal-apply-card state-${stale ? "stale" : state}`} data-testid="proposal-apply-card" data-proposal-id={proposal.id}
-      data-revision={proposal.revision} aria-label={`Proposal ${proposal.id} revision ${proposal.revision}`}>
+      data-revision={proposal.revision} aria-label={plain ? `Proposal: ${proposal.title}` : `Proposal ${proposal.id} revision ${proposal.revision}`}>
       <header className="proposal-apply-head">
         <h4 className="proposal-apply-title">{proposal.title}</h4>
-        <code className="proposal-apply-id" data-testid="proposal-apply-id">{proposal.id} r{proposal.revision}</code>
+        {!plain && <code className="proposal-apply-id" data-testid="proposal-apply-id">{proposal.id} r{proposal.revision}</code>}
       </header>
-      <p className="proposal-apply-meta muted">{proposal.status} · <span data-testid="proposal-apply-state">{stateLabel}</span> · lane {item.laneId}</p>
+      {plain ? <p className="proposal-apply-meta muted"><span data-testid="proposal-apply-state">{plainStateLabel(proposal.status, state)}</span></p>
+        : <p className="proposal-apply-meta muted">{proposal.status} · <span data-testid="proposal-apply-state">{stateLabel}</span> · lane {item.laneId}</p>}
       {laneNote && <p className="proposal-apply-lane-note muted" data-testid="proposal-apply-lane-note">{laneNote}</p>}
       {proposal.summary && <p className="proposal-apply-summary muted" data-testid="proposal-apply-summary">{proposal.summary}</p>}
       {direction && <p className="proposal-apply-direction" data-testid="proposal-apply-direction">{direction}</p>}
-      {cut && <p className="proposal-apply-error" role="alert" data-testid="proposal-apply-cut">Direction is too long to show in full. Open it in Proposals to read the whole text before applying.</p>}
-      {caps.length > 0 && <p className="proposal-apply-caps" data-testid="proposal-apply-caps">Caps: {caps.join(" · ")}</p>}
+      {cut && <p className="proposal-apply-error" role="alert" data-testid="proposal-apply-cut">{plain ? "This is too long to show in full here. Open it in Proposals and read the whole text before you go ahead."
+        : "Direction is too long to show in full. Open it in Proposals to read the whole text before applying."}</p>}
+      {caps.length > 0 && <p className="proposal-apply-caps" data-testid="proposal-apply-caps">{plain ? "Limits" : "Caps"}: {caps.join(" · ")}</p>}
       {terms.length > 0 && (
         <dl className="proposal-apply-terms" data-testid="proposal-apply-terms">
-          {terms.map((t) => <div key={t.label}><dt>{t.label}</dt><dd>{t.value}</dd></div>)}
+          {terms.map((t, i) => <div key={`${i}:${t.label}`}><dt>{t.label}</dt><dd>{t.value}</dd></div>)}
         </dl>
       )}
       {stale && (
         <div className="proposal-apply-diff" role="alert" data-testid="proposal-apply-diff">
-          <strong>Changed to r{proposal.revision}, review again (you saw r{reviewed!.revision}{(reviewed!.targetSha ?? "") !== (proposal.targetSha ?? "") ? `, target ${reviewed!.targetSha?.slice(0, 12) ?? "none"} → ${proposal.targetSha?.slice(0, 12) ?? "none"}` : reviewed!.targetSha ? `, target ${reviewed!.targetSha.slice(0, 12)}` : ""}).</strong>
+          {plain ? <strong>This changed after you opened it. Read what changed first.</strong>
+            : <strong>Changed to r{proposal.revision}, review again (you saw r{reviewed!.revision}{(reviewed!.targetSha ?? "") !== (proposal.targetSha ?? "") ? `, target ${reviewed!.targetSha?.slice(0, 12) ?? "none"} → ${proposal.targetSha?.slice(0, 12) ?? "none"}` : reviewed!.targetSha ? `, target ${reviewed!.targetSha.slice(0, 12)}` : ""}).</strong>}
           {changes.length > 0 ? (
             <ul>{changes.map((c) => (
-              <li key={c.field}>{fieldLabel(c.field)}:
+              <li key={c.field}>{labelOf(c.field)}:
                 {c.hunks.map((h, i) => (
                   <div key={i} className="proposal-apply-hunk" data-testid="proposal-apply-hunk">
                     {h.label && <strong className="proposal-apply-hunk-label">{h.label}: </strong>}
@@ -110,13 +125,13 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
                   </div>
                 ))}
                 {!c.complete && <details className="proposal-apply-full" data-testid="proposal-apply-full">
-                  <summary>Show full {fieldLabel(c.field)} comparison</summary>
+                  <summary>Show full {labelOf(c.field)} comparison</summary>
                   <p><strong>Old:</strong> <span className="proposal-apply-full-old">{c.fullBefore || "(empty)"}</span></p>
                   <p><strong>New:</strong> <span className="proposal-apply-full-new">{c.fullAfter || "(empty)"}</span></p>
                 </details>}
               </li>
             ))}</ul>
-          ) : <p className="muted" data-testid="proposal-apply-rev-only">Only the revision number changed.</p>}
+          ) : <p className="muted" data-testid="proposal-apply-rev-only">{plain ? "It was saved again, but nothing you read here changed." : "Only the revision number changed."}</p>}
         </div>
       )}
       {controls.reason && <p className="proposal-apply-reason muted" data-testid="proposal-apply-reason">{controls.reason}</p>}
@@ -126,7 +141,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
           {undoStatus}{undo}
         </div>, toastHost)}
       {phase === "sending" && <p role="status" className="muted">Sending…</p>}
-      {phase === "done" && <p role="status" className="proposal-apply-ok">Authorized r{proposal.revision} ✓</p>}
+      {phase === "done" && <p role="status" className="proposal-apply-ok">{plain ? "Approved ✓" : <>Authorized r{proposal.revision} ✓</>}</p>}
       {phase === "error" && error && <p role="alert" className="proposal-apply-error">{clip(error, 200)}</p>}
       {owner && (
         <div className="proposal-apply-actions">
@@ -137,16 +152,16 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
                   {phoneApproval.renderConfirm(`${proposal.id} r${proposal.revision}`, props.onApply, props.onNotNow)}
                 </div>
               )}
-              {!phoneApproval && controls.apply && <button type="button" className="btn ok" data-testid="proposal-apply-btn" disabled={busy || cut}
-                onClick={props.onApply}>Apply · {proposal.id} r{proposal.revision}</button>}
-              {controls.review && <button type="button" className="btn ok" data-testid="proposal-apply-review"
-                onClick={props.onReview}>Review r{proposal.revision}</button>}
-              {controls.revoke && <button type="button" className="btn ghost" data-testid="proposal-apply-revoke" disabled={busy}
-                onClick={props.onRevoke}>Revoke</button>}
+              {!phoneApproval && controls.apply && <button type="button" className={main} data-testid="proposal-apply-btn" disabled={busy || cut}
+                onClick={props.onApply}>{plain ? "Go ahead" : <>Apply · {proposal.id} r{proposal.revision}</>}</button>}
+              {controls.review && <button type="button" className={main} data-testid="proposal-apply-review"
+                onClick={props.onReview}>{plain ? "I have read the changes" : <>Review r{proposal.revision}</>}</button>}
+              {controls.revoke && <button type="button" className={second} data-testid="proposal-apply-revoke" disabled={busy}
+                onClick={props.onRevoke}>{plain ? "Take it back" : "Revoke"}</button>}
             </>
           )}
-          {!waiting && <button type="button" className="btn ghost" data-testid="proposal-apply-open" onClick={props.onOpen}>Open in Proposals</button>}
-          {!waiting && controls.apply && !phoneConfirm && <button type="button" className="btn ghost" data-testid="proposal-apply-notnow" onClick={props.onNotNow}>Not now</button>}
+          {!waiting && <button type="button" className={plain ? "mock-t" : "btn ghost"} data-testid="proposal-apply-open" onClick={props.onOpen}>Open in Proposals</button>}
+          {!waiting && controls.apply && !phoneConfirm && <button type="button" className={second} data-testid="proposal-apply-notnow" onClick={props.onNotNow}>Not now</button>}
         </div>
       )}
     </section>
@@ -160,6 +175,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
 }) {
   const owner = useDeviceRole() === "owner";
   const phoneApproval = useContext(PhoneProposalApprovalContext);
+  const plain = useSkin() && !phoneApproval;
   const [item, setItem] = useState<ApplyItem>();
   const [reviewed, setReviewed] = useState<ApplyProposal>();
   const [phase, setPhase] = useState<ApplyPhase>("idle");
@@ -175,6 +191,8 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     const query = new URLSearchParams({ teamId, proposalId });
     const value = await request<ApplyItem>(`proposals/find?${query}`);
     if (!live()) return undefined;
+    // A reply without the proposal (a list, or an older server) would crash the render below.
+    if (!value?.proposal) throw new Error("Could not load this proposal");
     setItem(value);
     return value;
   }, [teamId, proposalId]);
@@ -192,7 +210,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
 
   if (dismissed) return null;
   if (!item) return <section className="proposal-apply-card" data-testid="proposal-apply-card" data-proposal-id={proposalId} aria-busy={!error}>
-    {error ? <p role="alert" className="proposal-apply-error">{clip(error, 200)}</p> : <p className="muted" role="status">Loading {proposalId}…</p>}
+    {error ? <p role="alert" className="proposal-apply-error">{clip(error, 200)}</p> : <p className="muted" role="status">{plain ? "Loading this proposal…" : <>Loading {proposalId}…</>}</p>}
   </section>;
 
   const apply = () => {
@@ -225,7 +243,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     try { await load(); } catch { /* revoked; the view refreshes on next load */ }
   };
   return (
-    <ProposalApplyView item={item} owner={owner} phase={phase} remainingSec={remaining} error={error} reviewed={reviewed} callerLane={laneId} phoneApproval={phoneApproval}
+    <ProposalApplyView item={item} owner={owner} phase={phase} remainingSec={remaining} error={error} reviewed={reviewed} callerLane={laneId} phoneApproval={phoneApproval} plain={plain}
       onApply={apply}
       onUndo={() => { if (win.current?.undo()) setPhase("idle"); }}
       onReview={() => { setReviewed(item.proposal); setPhase("idle"); setError(""); }}

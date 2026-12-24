@@ -13,6 +13,7 @@ function componentUrl(name, imports = {}) {
 }
 const { ProposalApplyView } = await import(componentUrl("ProposalApplyCard", {
   "./userName": moduleUrl("export const useDeviceRole = () => 'owner';"),
+  "./useSkin": moduleUrl("export const useSkin = () => false;"),
   "./pinActions": moduleUrl("export const openBriefEditor = () => {};"),
   "./proposalApplyLogic": new URL("../src/proposalApplyLogic.ts", import.meta.url).href,
 }));
@@ -234,7 +235,7 @@ test("id-switch race: A's late response cannot overwrite B", async () => {
 
 test("card guards setItem with the latest-wins check and revoke reload failure is not a revoke error", () => {
   const card = readFileSync(new URL("../src/ProposalApplyCard.tsx", import.meta.url), "utf8");
-  assert.match(card, /if \(!live\(\)\) return undefined;\s*setItem\(value\)/);
+  assert.match(card, /if \(!live\(\)\) return undefined;\s*(\/\/[^\n]*\s*)?if \(!value\?\.proposal\) throw [^;]*;\s*setItem\(value\)/);
   const revoke = card.slice(card.indexOf("const revoke = async"), card.indexOf("return (", card.indexOf("const revoke = async")));
   assert.match(revoke, /catch \(e\) \{[^}]*setError[^}]*return;/);
   assert.match(revoke, /try \{ await load\(\); \} catch/);
@@ -505,4 +506,56 @@ test("idea-3597: spending caps render once in plain words; unknown keys remain v
   const zero = html({ item: item("none", { promise: { ...deliver, spendingLimit: { maxUsd: 0 } } }) });
   assert.doesNotMatch(zero, /data-testid="proposal-apply-caps"/);
   assert.match(zero, /Cap maxUsd<\/dt><dd>0<\/dd>/);
+});
+
+// New look: everyday words. The old-look assertions above stay as they are.
+const plainHtml = (props) => html({ plain: true, callerLane: "other-lane", ...props });
+const fullPromise = { kind: "deliver", direction: "Ship the fixture", accountableLead: "Robin", acceptanceScene: "The list opens", completionCondition: "Tests are green",
+  deadlineAt: "2026-12-24T13:00:00.000Z", spendingLimit: { maxUnits: 1, maxUsd: 600, maxTokens: 2e6, maxMinutes: 5, maxWidgets: 7 } };
+
+test("plain: no id, revision or lane in any state, and the test ids stay", () => {
+  const cases = [
+    [{ item: item("none") }, "proposal-apply-btn", /class="mock-b1" data-testid="proposal-apply-btn"[^>]*>Go ahead</],
+    [{ item: item("none"), phase: "waiting", remainingSec: 8 }, "proposal-apply-undo", /Going ahead in 8s\. Undo, or closing this tab, sends nothing\./],
+    [{ item: item("authorized", { buildAuthorization: { revision: 2 } }), phase: "done" }, "proposal-apply-revoke", />Take it back</],
+    [{ item: item("stale", { buildAuthorization: { revision: 1 } }) }, "proposal-apply-btn", /Approved, but it has changed since/],
+    [{ item: item("revoked") }, "proposal-apply-btn", /Approval taken back/],
+    [{ item: item("none", { revision: 3, title: "New title" }), reviewed: prop() }, "proposal-apply-review", />I have read the changes</],
+  ];
+  for (const [props, id, words] of cases) {
+    const out = plainHtml(props);
+    assert.match(out, new RegExp(`data-testid="${id}"`));
+    assert.match(out, words);
+    const seen = out.replace(/ data-[a-z-]+="[^"]*"/g, "");  // what is read on screen or aloud, not the hooks
+    assert.doesNotMatch(seen, /prop-fixture1|\br[123]\b|fixture-lane|other-lane|Authoriz|Revoke|class="btn/);
+  }
+});
+
+test("plain: every term stays, under everyday labels; only the repeated direction is left out", () => {
+  const targetSha = "c".repeat(40);
+  const out = plainHtml({ item: item("none", { targetSha, promise: fullPromise, corrections: [{ revision: 1, text: "Only the list" }, { revision: 2, text: "Not the menu" }] }) });
+  for (const [label, value] of [["Type", "Build it"], ["What you should see", "The list opens"], ["Done when", "Tests are green"], ["Who answers for it", "Robin"],
+    ["Deadline", "Dec 24, 2026, 8:00 AM ET"], ["Exact code version", targetSha], ["Limit: maxWidgets", "7"], ["Correction 1", "Only the list"], ["Correction 2", "Not the menu"]]) {
+    assert.ok(out.includes(`<dt>${label}</dt><dd>${value}</dd>`), label);
+  }
+  assert.match(out, /Limits: 1 piece of work · up to \$600 · 2M tokens · 5 minutes/);
+  assert.equal(out.split("Ship the fixture").length - 1, 1);
+});
+
+test("plain: a direction that is not the text already shown is kept, even when it differs by a space", () => {
+  const explore = plainHtml({ item: item("none", { promise: { kind: "explore", curiosity: "Try it", direction: "Try it ", experiment: "One page" } }) });
+  assert.match(explore, /<dt>What will be done<\/dt><dd>Try it <\/dd>/);
+  assert.doesNotMatch(explore, /What to find out/);
+  assert.match(explore, /<dt>What to try<\/dt><dd>One page<\/dd>/);
+  // An unknown kind, a bare date and a zero limit are shown as stored, never dropped.
+  const odd = plainHtml({ item: item("none", { promise: { kind: "toString", direction: "D", deadlineAt: "2026-12-24", spendingLimit: { maxUsd: 0 } } }) });
+  for (const [label, value] of [["Type", "toString"], ["Deadline", "2026-12-24"], ["Limit: dollars", "0"]]) assert.ok(odd.includes(`<dt>${label}</dt><dd>${value}</dd>`), label);
+});
+
+test("plain: a closed proposal says so and offers nothing", () => {
+  for (const [status, words] of [["rejected", "Turned down"], ["superseded", "Replaced by a newer proposal"]]) {
+    const out = plainHtml({ item: item("none", { status }) });
+    assert.ok(out.includes(words));
+    assert.doesNotMatch(out, /proposal-apply-btn|proposal-apply-revoke|proposal-apply-notnow/);
+  }
 });

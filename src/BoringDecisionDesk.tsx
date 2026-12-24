@@ -4184,7 +4184,12 @@ export function BoringDecisionDesk({
   }, [wide, stripGroups.length, stripLaneCount, quietOpen]);
   const leadStateLabel = (l: StatusLaneLine) => {
     const s = l.leadState;
-    if (l.openDecisions > 0 && (s === "idle" || s === "none" || s === "running")) return `waiting · ${l.openDecisions}`;
+    const asks = l.openDecisions > 0 && (s === "idle" || s === "none" || s === "running");
+    if (useMockLayout) {
+      if (asks) return `${l.openDecisions} ${l.openDecisions === 1 ? "question" : "questions"}`;
+      return s === "running" ? "working" : s === "needs-you" ? "needs you" : s === "error" ? "stopped with an error" : s === "idle" ? "not working" : "nobody on it";
+    }
+    if (asks) return `waiting · ${l.openDecisions}`;
     return leadStateLabelRaw(s);
   };
   const leadStateLabelRaw = (s: StatusLaneLine["leadState"]) =>
@@ -4457,14 +4462,14 @@ export function BoringDecisionDesk({
   const liveStatusSection = (
     <section
       ref={stripRef}
-      className={`boring-decision-strip${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
+      className={`boring-decision-strip${useMockLayout ? " is-plain" : ""}${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
       data-testid="boring-decision-strip"
       data-scroll-more={!wide && stripScrollMore ? "true" : undefined}
       onScroll={updateStripScroll}
-      aria-label="Squad status"
+      aria-label={useMockLayout ? "Who is working now" : "Squad status"}
     >
       <div className="boring-decision-section-head">
-        <h2 className="boring-decision-section-title">Live Status</h2>
+        <h2 className="boring-decision-section-title">{useMockLayout ? "Who is working now" : "Live Status"}</h2>
         <span className="boring-decision-section-meta">{totalStatusLanes} {totalStatusLanes === 1 ? "area" : "areas"}</span>
       </div>
       <div className="boring-decision-strip-groups">
@@ -4492,17 +4497,17 @@ export function BoringDecisionDesk({
                           onClick={() => (lane.openAgentId && onOpenAgent ? onOpenAgent(g.view, lane.openAgentId) : onOpenProject?.(g.squadId))}
                         >
                           <span className={`boring-decision-dot st-${stClass}`} aria-hidden="true" />
-                          <span className="boring-decision-strip-lane-name">{lane.label}</span>
-                          <span className="boring-decision-code-slot">{lane.code ? <code className="boring-decision-code" title={lane.code}>{lane.code}</code> : null}</span>
+                          <span className="boring-decision-strip-lane-name">{useMockLayout && lane.laneId === "_desk" ? "Overlord" : lane.label}</span>
+                          {!useMockLayout && <span className="boring-decision-code-slot">{lane.code ? <code className="boring-decision-code" title={lane.code}>{lane.code}</code> : null}</span>}
                           <span className={`boring-decision-strip-state st-${stClass}`}>{leadStateLabel(lane)}</span>
                           <span className="boring-decision-strip-event" title={lane.lastEvent || undefined}>
                             {lane.lastEvent ? (
                               <>
-                                {lane.lastEventType && <span className="boring-decision-ev-tag">{lane.lastEventType}</span>}
+                                {!useMockLayout && lane.lastEventType && <span className="boring-decision-ev-tag">{lane.lastEventType}</span>}
                                 <span>{lane.lastEvent}</span>
                               </>
                             ) : (
-                              <span className="boring-decision-muted">No recent done/decision</span>
+                              <span className="boring-decision-muted">{useMockLayout ? "Nothing finished lately" : "No recent done/decision"}</span>
                             )}
                           </span>
                           {lane.age && <span className="boring-decision-age">{lane.age}</span>}
@@ -4515,10 +4520,11 @@ export function BoringDecisionDesk({
                         className="boring-decision-quiet-btn"
                         data-testid={`boring-decision-strip-quiet-${g.squadId}`}
                         aria-expanded={open}
-                        title={open ? "Fold quiet lanes" : `${quiet.map((q) => q.label).join(", ")}: idle, no event in the last 2h`}
+                        title={useMockLayout ? (open ? "Hide the areas with nothing going on" : `${quiet.map((q) => q.label).join(", ")}: nothing in the last 2 hours`)
+                          : open ? "Fold quiet lanes" : `${quiet.map((q) => q.label).join(", ")}: idle, no event in the last 2h`}
                         onClick={() => setQuietOpen((cur) => ({ ...cur, [g.squadId]: !cur[g.squadId] }))}
                       >
-                        {open ? `− hide ${quiet.length} quiet` : `+${quiet.length} quiet`}
+                        {useMockLayout ? (open ? `Hide ${quiet.length} quiet` : `Show ${quiet.length} quiet`) : open ? `− hide ${quiet.length} quiet` : `+${quiet.length} quiet`}
                       </button>
                     )}
                   </>
@@ -5507,7 +5513,7 @@ export function BoringDecisionDesk({
                   disabled={sending || Boolean(pending)}
                   onClick={startGoWithAllLeans}
                 >
-                  {goWithAllLeanIds.length === 1 ? "Go with the 1 pick" : `Go with all ${goWithAllLeanIds.length} picks`}
+                  {goWithAllLeanIds.length === 1 ? "Go with this pick" : `Go with all ${goWithAllLeanIds.length} picks`}
                 </button>
               )}
 
