@@ -347,6 +347,27 @@ test("vs task set then vs task list round-trips and merges", () => {
   }
 });
 
+test("vs task add @<lane> --feature records the feature; set changes, keeps and clears it", () => {
+  const env = makeCliEnv();
+  const unit = () => JSON.parse(env.run(["task", "@feat-x", "list", "--json", "--team", "squad"]).stdout).units[0];
+  try {
+    const add = env.run(["task", "@feat-x", "add", "u1", "--goal", "build", "--branch", "br", "--feature", " New look ", "--team", "squad"]);
+    assert.equal(add.status, 0, add.stderr);
+    assert.equal(add.stdout, '- u1 [todo] goal="build" files=[] doneCheck="" feature="New look"\n');
+    const again = env.run(["task", "@feat-x", "add", "u1", "--goal", "lost", "--team", "squad"]);
+    assert.notEqual(again.status, 0);
+    assert.match(again.stderr, /already exists/);
+    assert.equal(env.run(["task", "set", "u1", "--status", "done", "--team", "squad", "--lane", "feat-x"]).status, 0);
+    assert.deepEqual([unit().goal, unit().status, unit().feature, unit().branch], ["build", "done", "New look", "br"]);
+    assert.equal(env.run(["task", "@feat-x", "set", "u1", "--feature", "Other", "--team", "squad"]).status, 0);
+    assert.equal(unit().feature, "Other");
+    assert.equal(env.run(["task", "@feat-x", "set", "u1", "--feature", "", "--team", "squad"]).status, 0);
+    assert.equal("feature" in unit(), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
 test("installed vs task set never falls back to runtime if the project lookup stops resolving", (t) => {
   const env = makeCliEnv();
   t.after(env.cleanup);

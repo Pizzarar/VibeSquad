@@ -11,7 +11,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { assertAuthorizedPromise, currentLanding, isTargetSha, readLaneProposals } from "./proposals.mjs";
-import { readOpenUnitsSync, nextUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
+import { readOpenUnitsSync, timelineUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { getTimelineHistory } from "./timeline-history.mjs";
 import { workStoppedOf } from "./work-stopped.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
@@ -306,25 +306,35 @@ function listPromises(cfg, work, opts) {
   return out;
 }
 
-// Next-up units per lane: docs/lanes/<lane>/TASKS.json open units, cap 5, keyed `<project>/<lane>`.
+// Units per lane from docs/lanes/<lane>/TASKS.json, keyed `<project>/<lane>`.
+// laneNext: next-up units. It is a short "what is next" list, so units without a feature stop at 5; the ones that name a feature are pieces
+// of a Timeline row, and a missing piece would make its bar wrong, so they get a bound of their own (100 per lane, over both lists).
+// laneFeatureUnits: the finished and blocked units of features. Kept apart because every laneNext reader shows its entries as still to do.
 const LANE_NEXT_CAP = 5;
-function listLaneNext(cfg, opts) {
-  const out = {};
+const LANE_FEATURE_CAP = 100;
+const LINK_MAX = 200;
+const linkText = v => (typeof v === "string" ? v.trim().slice(0, LINK_MAX) : "");
+function laneUnitRow(u) {
+  const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter(d => typeof d === "string" && d.trim()).map(d => d.trim()) : [];
+  const feature = linkText(u.feature), branch = linkText(u.branch);
+  return {
+    id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo"),
+    ...(dependsOn.length ? { dependsOn } : {}), ...(feature ? { feature } : {}), ...(branch ? { branch } : {}),
+  };
+}
+function listLaneUnits(cfg, opts) {
+  const laneNext = {}, laneFeatureUnits = {};
   for (const { team: t, lane: l, base } of resolveScoped(cfg, opts)) {
     try {
       const dir = String(l.id || "vibesquad").trim().replace(/[^A-Za-z0-9_-]+/g, "-") || "vibesquad";
-      const units = readOpenUnitsSync(join(base, "docs", "lanes", dir, "TASKS.json"), base, nextUnitsOf).slice(0, LANE_NEXT_CAP)
-        .map(u => {
-          const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter(d => typeof d === "string" && d.trim()).map(d => d.trim()) : [];
-          return {
-            id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo"),
-            ...(dependsOn.length ? { dependsOn } : {}),
-          };
-        });
-      if (units.length) out[`${t.id}/${l.id}`] = units;
+      const all = readOpenUnitsSync(join(base, "docs", "lanes", dir, "TASKS.json"), base, doc => (Array.isArray(doc?.units) ? doc.units : []));
+      const { next, rest } = timelineUnitsOf(all, LANE_NEXT_CAP, LANE_FEATURE_CAP);
+      const key = `${t.id}/${l.id}`, nextRows = next.map(laneUnitRow), restRows = rest.map(laneUnitRow);
+      if (nextRows.length) laneNext[key] = nextRows;
+      if (restRows.length) laneFeatureUnits[key] = restRows;
     } catch { /* bad lane path: omitted */ }
   }
-  return out;
+  return { laneNext, ...(Object.keys(laneFeatureUnits).length ? { laneFeatureUnits } : {}) };
 }
 const safely = (fn, empty) => { try { return fn(); } catch { return empty; } };
 const SHA_HEX_RE = /^[0-9a-f]{7,40}$/i;
@@ -409,7 +419,7 @@ export function schedulerStatus(opts = {}) {
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
     work: Object.values(work).filter(w => !opts.project || same(w.project, opts.project)),
     promises: safely(() => listPromises(cfg, Object.values(work), opts), []),
-    laneNext: safely(() => listLaneNext(cfg, opts), {}),
+    ...safely(() => listLaneUnits(cfg, opts), { laneNext: {} }),
     ...(opts.project && workStoppedOf(opts.project) && { workStopped: workStoppedOf(opts.project) }),
     history: safely(() => resolveHistoryWorkKinds(getTimelineHistory({ ...opts, teamsConfig: cfg }), Object.values(work), opts.project), null),
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,

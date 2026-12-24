@@ -1,13 +1,16 @@
 // Groups the Timeline's rows into features, each cut into pieces of work. Pure: it only reads the feed the timing was built from.
 //
-// Grouping rule, recorded links only. The first link a piece has wins when two disagree:
+// Grouping rule, recorded links only. A worker belongs to a planned unit when its unit label, its branch label or its managed worktree is that
+// unit's id or recorded branch (a branch two units share names neither). The first link a piece has wins when two disagree:
 //   1. promise: its work item's or row's promise, a worker's vs.promise-ref, or a history unit's promiseId (revisions are one feature);
-//   2. feature: labels.feature, trimmed and case-insensitive, never by similar wording. A label that exactly equals one promise's title, or that
-//      other pieces recorded under exactly one promise carry, is that promise's feature;
+//   2. feature: the planned unit's own `feature` (TASKS.json), else labels.feature, trimmed and case-insensitive, never by similar wording. A
+//      title that exactly equals one promise's title, or that other pieces recorded under exactly one promise carry, is that promise's feature;
 //   3. plan: a unit listed in a lane's plan joins its workers and history. A lane is plumbing: units of one lane are not a feature;
 //   4. anything else is a feature of one piece.
 // A piece is one recorded unit: labels.unit, else the managed worktree, else the work item. A worker and its work item, or a writer, a
-// reviewer and a replacement on one unit, are one piece. Two feature labels on one unit are two pieces.
+// reviewer and a replacement on one unit, are one piece. Two feature labels on one unit are two pieces, unless the plan names its feature.
+// Every planned unit with a feature is a piece, worker or not: todo is not started, running with nobody on it is idle, blocked is frozen, done is
+// built, or live when history has its landing. Finished units, and units of a hidden lane, join a feature on the page and never add one.
 import { featureName, managedWorktree, OPEN_ROW_MS, workerWrites, type FeatureRow, type FeatureTimelineInput } from "./featureTimelineLogic.ts";
 import type { FeatureRowTiming, FeatureTimelineTiming } from "./featureTimelineTiming.ts";
 import { isHiddenLane, type Member } from "./teams.ts";
@@ -80,9 +83,11 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
   const view = extra.views?.find(v => low(v.team.id) === project);
   const workers = new Map<string, Member>();
   const visible = new Set<string>();
+  const hiddenLanes = new Set<string>();
   for (const lane of view?.lanes ?? []) {
     const def = view!.team.lanes.find(d => low(d.id) === low(lane.lane.id)) ?? lane.lane;
     const hidden = lane.lane.id !== "_other" && (def.state === "removed" || isHiddenLane(view!.team, def));
+    if (hidden) hiddenLanes.add(low(lane.lane.id));
     for (const m of lane.members) {
       if (m.kind !== "worker") continue;
       workers.set(m.agent.id, m);
@@ -98,8 +103,42 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const wt = worktreeOf(m), unit = low(labels(m).unit);
     if (wt && unit) unitsOfWorktree.set(wt, (unitsOfWorktree.get(wt) ?? new Set()).add(unit));
   }
-  const canonical = (unit: string) => { const named = unitsOfWorktree.get(unit); return named?.size === 1 ? [...named][0] : unit; };
-  const unitOf = (m: Member) => low(labels(m).unit) || canonical(worktreeOf(m));
+  type Planned = { key: string; id: string; status: string; goal: string; feature: string; featureTitle: string; hidden: boolean };
+  const plan: Planned[] = [];
+  const planIds = new Set<string>();
+  const unitsOfBranch = new Map<string, Set<string>>();
+  for (const src of [status?.laneNext, status?.laneFeatureUnits]) {
+    for (const [k, units] of Object.entries(src ?? {})) {
+      const lane = low(k).slice(project.length + 1);
+      if (!lane || !low(k).startsWith(`${project}/`)) continue;
+      for (const u of units ?? []) {
+        const id = low(u?.id), branch = low(u?.branch);
+        if (!id) continue;
+        planIds.add(id);
+        if (branch) unitsOfBranch.set(branch, (unitsOfBranch.get(branch) ?? new Set()).add(id));
+        plan.push({ key: `next:${lane}:${u.id}`, id, status: low(u.status), goal: featureName(u.goal), feature: featureKey(u.feature),
+          featureTitle: featureName(u.feature), hidden: hiddenLanes.has(lane) });
+      }
+    }
+  }
+  /** The planned unit a recorded unit or branch name stands for, or "". */
+  const planUnit = (name: string): string => (planIds.has(name) ? name : unitsOfBranch.get(name)?.size === 1 ? [...unitsOfBranch.get(name)!][0] : "");
+  const canonical = (unit: string) => {
+    const named = unitsOfWorktree.get(unit), one = named?.size === 1 ? [...named][0] : unit;
+    return planUnit(unit) || planUnit(one) || one;
+  };
+  const unitOf = (m: Member) => {
+    const unit = low(labels(m).unit), branch = low(labels(m).branch), wt = worktreeOf(m);
+    return planUnit(unit) || planUnit(branch) || planUnit(wt) || unit || canonical(wt);
+  };
+  const planByKey = new Map(plan.map(p => [p.key, p]));
+  /** The feature the plan records for a piece. An id that two lanes give to different features names neither. */
+  const planFeature = (d: { key: string; unit: string }): Planned | undefined => {
+    const own = planByKey.get(d.key);
+    if (own) return own.feature ? own : undefined;
+    const hits = d.unit ? plan.filter(p => p.id === d.unit) : [];
+    return hits.length && hits.every(p => p.feature && p.feature === hits[0].feature) ? hits[0] : undefined;
+  };
 
   const promises = (status?.promises ?? []).filter(p => low(p.project) === project && promiseKey(p.proposalId));
   const promiseTitle = new Map<string, string>();
@@ -117,7 +156,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
   const works = new Map((status?.work ?? []).filter(w => low(w.project) === project).map(w => [low(w.workId), w]));
   for (const [id, w] of works) if (!promiseOfWork.has(id) && promiseKey(w.promiseRef)) promiseOfWork.set(id, promiseKey(w.promiseRef));
   const planned = new Map<string, string>();
-  for (const src of [status?.laneBlocked, status?.laneNext]) {
+  for (const src of [status?.laneBlocked, status?.laneNext, status?.laneFeatureUnits]) {
     for (const [lane, units] of Object.entries(src ?? {})) {
       if (low(lane).startsWith(`${project}/`)) for (const u of units ?? []) if (low(u?.id) && !planned.has(low(u.id))) planned.set(low(u.id), featureName(u.goal));
     }
@@ -126,8 +165,13 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
   // --- Pieces -----------------------------------------------------------------------------------------------------------------------
   const drafts: Draft[] = [];
   const clash = (a: Draft, b: Draft) => (a.promise && b.promise ? a.promise !== b.promise : !!a.feature && !!b.feature && a.feature !== b.feature);
+  const isPlanKey = (key: string) => key.startsWith("next:");
   const put = (d: Draft): void => {
-    const same = drafts.find(x => x.key === d.key) ?? (d.unit ? drafts.find(x => x.unit === d.unit && !clash(x, d)) : undefined);
+    const planOf = planFeature(d);
+    if (planOf) { d.feature = planOf.feature; d.featureTitle = planOf.featureTitle; d.title = planOf.goal || d.title; }
+    // Two lanes can give two units the same id: two plan entries are never one piece.
+    const same = drafts.find(x => x.key === d.key)
+      ?? (d.unit ? drafts.find(x => x.unit === d.unit && !clash(x, d) && !(isPlanKey(x.key) && isPlanKey(d.key))) : undefined);
     if (!same) { drafts.push(d); return; }
     same.state = moreUrgent(same.state, d.state);
     same.agentIds = uniq([...same.agentIds, ...d.agentIds]);
@@ -150,7 +194,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
   const addRow = (key: string, name: string, state: PieceState, row?: FeatureRow) => {
     const agentIds = row?.agentIds ?? [];
     const own = key.startsWith("feat:") ? key.slice(5) : "";
-    const keyUnit = low(/^(?:unit:|wt:[^/]+\/|work:|next:[^:]*:)(.+)$/.exec(key)?.[1]);
+    const keyUnit = canonical(low(/^(?:unit:|wt:[^/]+\/|work:|next:[^:]*:)(.+)$/.exec(key)?.[1]));
     const keyPromise = /^(?:work:)?promise:(.+)$/.exec(key)?.[1];
     const rowPromise = promiseKey(row?.promiseIds?.[0] ?? row?.promiseGroups?.[0] ?? keyPromise) || (promiseOfWork.get(keyUnit) ?? "");
     const draft = (k: string, title: string, st: PieceState, unit: string, ids: string[]): Draft => {
@@ -170,8 +214,8 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     for (const m of [...rest.filter(writes), ...rest.filter(m => !writes(m))]) {
       const unit = unitOf(m);
       if (units.has(unit)) units.get(unit)!.push(m.agent.id);
-      else if (unit && writes(m)) units.set(unit, [m.agent.id]);
-      else loose.push(m.agent.id); // A check with no writer beside it, or a worker with no unit: no separate piece is recorded.
+      else if (unit && (writes(m) || planIds.has(unit))) units.set(unit, [m.agent.id]);
+      else loose.push(m.agent.id); // A check of an unplanned unit with no writer beside it, or a worker with no unit: no separate piece is recorded.
     }
     if (units.size < 2) {
       put(draft(key, name, state, [...units.keys()][0] ?? (keyPromise ? "" : keyUnit), [...agentIds]));
@@ -226,6 +270,36 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     d.promise ||= l.promise;
     if (!d.feature) { d.feature = l.feature; d.featureTitle = l.featureTitle; }
   }
+  /** A finished unit is live only when history has its landing and nothing newer waits to land. */
+  const landedUnit = (id: string) => {
+    const recs = byUnit.get(id) ?? [], landedAt = Math.max(0, ...recs.map(u => u.landedAt ?? 0));
+    return landedAt > 0 && landedAt >= Math.max(0, ...recs.map(u => u.builtAt ?? 0));
+  };
+  const putPlanned = (p: Planned) => {
+    const done: PieceState = landedUnit(p.id) ? "live" : "built";
+    const state: PieceState = p.status === "done" ? done : p.status === "blocked" ? "frozen" : p.status === "running" ? "idle" : "notStarted";
+    const l = linkOfUnit(byUnit.get(p.id) ?? []);
+    const worked = p.status === "done" ? drafts.find(d => d.unit === p.id && !isPlanKey(d.key)) : undefined;
+    if (worked) { // The record says finished: a parked worker does not undo that, a working or stuck one does.
+      if (worked.state === "idle" || worked.state === "notStarted") worked.state = done;
+      return;
+    }
+    put({ key: p.key, title: p.goal || featureName(p.id) || p.id, state, rowKey: null, agentIds: [], unit: p.id, summary: false,
+      promise: (promiseOfWork.get(p.id) ?? "") || l.promise, feature: p.feature, featureTitle: p.featureTitle });
+  };
+  const featured = plan.filter(p => p.feature);
+  const opens = (p: Planned) => p.status !== "done" && !p.hidden;
+  featured.filter(opens).forEach(putPlanned);
+  const onPage = new Set(drafts.flatMap(d => [d.feature, featureKey(promiseTitle.get(d.promise))]).filter(Boolean));
+  featured.filter(p => !opens(p) && (onPage.has(p.feature) || drafts.some(d => d.unit === p.id))).forEach(putPlanned);
+  // A row that history names by its own feature label, while every unit behind it is planned under another feature, is those units' row.
+  for (const d of drafts.filter(x => x.summary && !x.promise && x.feature)) {
+    const units = [...byUnit].filter(([, recs]) => recs.some(u => featureKey(u.feature) === d.feature)).map(([unit]) => unit);
+    const own = units.map(unit => drafts.find(x => x !== d && x.unit === unit && x.feature !== d.feature && planFeature(x)));
+    if (!own.length || own.some(x => !x)) continue;
+    for (const x of own) x!.rowKey ??= d.rowKey;
+    drafts.splice(drafts.indexOf(d), 1);
+  }
   const openSince = timing.todayStartEtMs - OPEN_ROW_MS;
   const seenPromises = new Set(drafts.map(d => d.promise).filter(Boolean)), seenFeatures = new Set(drafts.map(d => d.feature).filter(Boolean));
   for (const [unit, recs] of byUnit) {
@@ -245,7 +319,8 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const l = linksOf([id]);
     if (shownAgents.has(id) || m.agent.status !== "idle" || !writes(m) || !(low(labels(m).unit) || l.feature)) continue;
     const unit = unitOf(m);
-    const mine = unit ? drafts.find(d => d.unit === unit && !clash(d, { ...d, ...l })) : undefined;
+    const byPlan = !!planFeature({ key: "", unit });
+    const mine = unit ? drafts.find(d => d.unit === unit && (byPlan || !clash(d, { ...d, ...l }))) : undefined;
     if (mine) {
       mine.agentIds.push(id);
       if (mine.state === "notStarted") mine.state = "idle";

@@ -17,6 +17,23 @@ export const openUnitsOf = (doc) => (Array.isArray(doc?.units) ? doc.units : [])
 /** Next-up units of a parsed TASKS.json doc (todo/running/ready), in file order. */
 export const nextUnitsOf = (doc) => openUnitsOf(doc).filter(u => NEXT_UNIT.has(String(u.status ?? "todo").toLowerCase()));
 
+const featureOf = (u) => (typeof u?.feature === "string" ? u.feature.trim() : "");
+const statusOf = (u) => String(u?.status ?? "todo").trim().toLowerCase();
+/**
+ * What the Timeline gets from one lane's units. `next`: the first `nextCap` next-up units, plus every next-up unit that names a feature.
+ * `rest`: the finished and blocked units that name a feature, so a feature's bar counts all of its pieces. Dropped or superseded units are
+ * no piece. Units with a feature stop at `featureCap` over both lists; unfinished ones go first, then the newest finished ones.
+ */
+export function timelineUnitsOf(units, nextCap, featureCap) {
+  let plain = 0, left = featureCap;
+  const next = nextUnitsOf({ units }).filter(u => (featureOf(u) ? left-- > 0 : plain++ < nextCap));
+  left = Math.max(0, left);
+  const named = (status) => units.filter(u => u && typeof u === "object" && featureOf(u) && statusOf(u) === status);
+  const blocked = named("blocked").slice(0, left);
+  const room = left - blocked.length;
+  return { next, rest: [...blocked, ...(room ? named("done").slice(-room) : [])] };
+}
+
 /**
  * Sync read of open units from `tasksPath`, which must be a regular file inside `boundary` (the selected checkout).
  * Missing/unreadable/malformed/non-regular/escaping -> []. Never throws, never blocks (a FIFO is opened O_NONBLOCK and refused).

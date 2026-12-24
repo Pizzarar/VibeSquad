@@ -147,8 +147,8 @@ export function readLaneTasks(teamId, laneId, rootDir, baseDir) {
   return { laneId: safeLane, path: `docs/lanes/${safeLane}/TASKS.json`, fullPath, exists, units, updatedAt, unreadable };
 }
 
-/** Merges or appends one unit, writes TASKS.json (2-space indent), and returns the unit + full list. */
-export function upsertLaneTask(teamId, laneId, unitPatch, rootDir, baseDir) {
+/** Merges or appends one unit, writes TASKS.json (2-space indent), and returns the unit + full list. `create`: refuse an id that exists. */
+export function upsertLaneTask(teamId, laneId, unitPatch, rootDir, baseDir, { create = false } = {}) {
   const safeLane = safeLaneId(laneId);
   const id = String(unitPatch?.id ?? "").trim();
   if (!id) throw new Error("task set needs a unit id");
@@ -166,6 +166,7 @@ export function upsertLaneTask(teamId, laneId, unitPatch, rootDir, baseDir) {
       units = Array.isArray(data?.units) ? data.units.slice() : [];
       const idx = units.findIndex((u) => String(u?.id) === id);
       const existing = idx >= 0 ? units[idx] : null;
+      if (create && existing) throw new Error(`unit "${id}" already exists; change it with vs task set ${id}`);
 
       const has = (key) => unitPatch && Object.prototype.hasOwnProperty.call(unitPatch, key) && unitPatch[key] !== undefined;
       const val = (key, fallback) => (has(key) ? unitPatch[key] : fallback);
@@ -180,9 +181,10 @@ export function upsertLaneTask(teamId, laneId, unitPatch, rootDir, baseDir) {
       merged.status = UNIT_STATUSES.has(status) ? status : "todo";
       if (has("dependsOn")) merged.dependsOn = Array.isArray(unitPatch.dependsOn) ? unitPatch.dependsOn.map(String) : [];
       else if (existing?.dependsOn !== undefined) merged.dependsOn = existing.dependsOn;
-      for (const opt of ["branch", "worktreePath", "commit", "agentId"]) {
+      for (const opt of ["feature", "branch", "worktreePath", "commit", "agentId"]) {
         const v = val(opt, existing?.[opt]);
-        if (v !== undefined && v !== "") merged[opt] = String(v);
+        const text = opt === "feature" && v !== undefined ? String(v ?? "").trim() : v; // "" clears it
+        if (text !== undefined && text !== "") merged[opt] = String(text);
       }
 
       if (idx >= 0) units[idx] = merged;
@@ -221,7 +223,7 @@ export function renderLaneArtifactBlock(teamId, laneId, rootDir) {
   } else {
     for (const u of open) {
       const files = Array.isArray(u.files) ? u.files.map(String).join(", ") : "";
-      lines.push(`- ${u.id} [${u.status}] goal="${u.goal ?? ""}" files=[${files}] doneCheck="${u.doneCheck ?? ""}"`);
+      lines.push(`- ${u.id} [${u.status}] goal="${u.goal ?? ""}" files=[${files}] doneCheck="${u.doneCheck ?? ""}"${u.feature ? ` feature="${u.feature}"` : ""}`);
     }
   }
   if (doneCount > 0) lines.push(`${doneCount} done units (full list: docs/lanes/${safeLane}/TASKS.json)`);

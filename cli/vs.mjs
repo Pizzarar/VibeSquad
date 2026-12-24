@@ -336,6 +336,7 @@ export function parseArgs(argv) {
     "goal",
     "files",
     "doneCheck",
+    "feature",
     "branch",
     "commit",
     "projectsDir",
@@ -780,7 +781,11 @@ Usage:
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [--lane <lane>] [--json]
-  vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>]
+  vs task add <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
+    A new unit; refuses an id that exists.
+  vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
+    --feature: the feature this unit is a piece of. Units with the same title share one Timeline row. --feature "" clears it.
+    vs task @<lane> list|add|set ... is short for --lane <lane>.
   vs pref list [--team <team>] [--scope effective|studio|project] [--json]
   vs pref show <key> [--team <team>] [--json]
   vs pref set <key> --category <cat> --value <val> [--mode auto|ask-first|require-owner] [--scope project|studio] [--team <team>] [--json]
@@ -3272,7 +3277,7 @@ async function commandHostKey(flags) {
 
 function specLine(unit) {
   const files = Array.isArray(unit.files) ? unit.files.map(String).join(", ") : "";
-  return `- ${unit.id} [${unit.status}] goal="${unit.goal ?? ""}" files=[${files}] doneCheck="${unit.doneCheck ?? ""}"`;
+  return `- ${unit.id} [${unit.status}] goal="${unit.goal ?? ""}" files=[${files}] doneCheck="${unit.doneCheck ?? ""}"${unit.feature ? ` feature="${unit.feature}"` : ""}`;
 }
 
 export function laneArtifactBase(identity, rootDir, cwd = process.cwd()) {
@@ -3313,6 +3318,8 @@ function commandSpec(flags) {
 }
 
 function commandTask(flags) {
+  const [handle, ...rest] = flags._;
+  if (/^@./.test(handle ?? "")) flags = { ...flags, _: rest, lane: flags.lane ?? handle };
   const identity = resolveIdentity(flags);
   const rootDir = LANE_SPEC_ROOT;
   const baseDir = laneArtifactBase(identity, rootDir);
@@ -3332,9 +3339,9 @@ function commandTask(flags) {
     return 0;
   }
 
-  if (sub === "set") {
+  if (sub === "set" || sub === "add") {
     const id = String(flags._[1] ?? "").trim();
-    if (!id) throw new Error("task set needs a unit id: vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>]");
+    if (!id) throw new Error(`task ${sub} needs a unit id: vs task ${sub} <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]`);
     const status = flags.status !== undefined ? String(flags.status) : undefined;
     if (status && !["todo", "running", "done", "blocked"].includes(status)) {
       throw new Error(`--status must be todo|running|done|blocked (got "${status}")`);
@@ -3346,8 +3353,9 @@ function commandTask(flags) {
     if (status !== undefined) patch.status = status;
     if (flags.branch !== undefined) patch.branch = String(flags.branch);
     if (flags.commit !== undefined) patch.commit = String(flags.commit);
+    if (flags.feature !== undefined) patch.feature = String(flags.feature);
 
-    const res = upsertLaneTask(identity.team.id, identity.lane, patch, rootDir, baseDir);
+    const res = upsertLaneTask(identity.team.id, identity.lane, patch, rootDir, baseDir, { create: sub === "add" });
     if (flags.json) {
       process.stdout.write(JSON.stringify(res.unit, null, 2) + "\n");
       return 0;
@@ -3357,7 +3365,7 @@ function commandTask(flags) {
     return 0;
   }
 
-  throw new Error(`unknown task subcommand "${sub}". Use: vs task list | set`);
+  throw new Error(`unknown task subcommand "${sub}". Use: vs task list | add | set`);
 }
 
 async function commandPref(flags) {
