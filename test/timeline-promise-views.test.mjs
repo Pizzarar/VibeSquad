@@ -6,6 +6,8 @@ import {
   countDonePieces,
   countReadyParts,
   defaultSelectedPartId,
+  DONUT_LIST_THRESHOLD,
+  donutUsesListLabels,
   formatPartsCount,
   groupStatusLabel,
   missingPiecesText,
@@ -17,6 +19,7 @@ import {
   promiseGroupsWithParts,
   readPromiseViewMode,
   safePartImageUrl,
+  workerNamesText,
   writePromiseViewMode,
 } from "../src/timelinePromiseLogic.ts";
 
@@ -113,6 +116,43 @@ test("parseTimelinePromisesResponse handles ok, sorting, empty, absent, and erro
   assert.equal(errWrongShape.kind, "error");
 });
 
+test("parseTimelinePromisesResponse returns error for malformed 200 items instead of empty", () => {
+  const cases = [
+    // Missing or non-string id / title
+    { promises: [{ title: "No id", groups: [], parts: [] }] },
+    { promises: [{ id: 123, title: "Numeric id", groups: [], parts: [] }] },
+    { promises: [{ id: "p1", title: 42, groups: [], parts: [] }] },
+    { promises: [{ id: "p1", title: "   ", groups: [], parts: [] }] },
+    { promises: [null] },
+    { promises: ["bad"] },
+    // Wrong type for groups / parts / pieces / working
+    { promises: [{ id: "p1", title: "Bad groups", groups: "oops", parts: [] }] },
+    { promises: [{ id: "p1", title: "Null groups", groups: null, parts: [] }] },
+    { promises: [{ id: "p1", title: "Missing groups", parts: [] }] },
+    { promises: [{ id: "p1", title: "Bad parts", groups: [], parts: {} }] },
+    { promises: [{ id: "p1", title: "Null parts", groups: [], parts: null }] },
+    { promises: [{ id: "p1", title: "Bad group entry", groups: ["g"], parts: [] }] },
+    { promises: [{ id: "p1", title: "Bad part entry", groups: [], parts: [null] }] },
+    { promises: [{ id: "p1", title: "Bad pieces", groups: [], parts: [{ id: "a", title: "A", pieces: "x", working: [] }] }] },
+    { promises: [{ id: "p1", title: "Bad working", groups: [], parts: [{ id: "a", title: "A", pieces: [], working: {} }] }] },
+    { promises: [{ id: "p1", title: "Bad piece item", groups: [], parts: [{ id: "a", title: "A", pieces: [{ text: "" }], working: [] }] }] },
+    { promises: [{ id: "p1", title: "Bad worker item", groups: [], parts: [{ id: "a", title: "A", pieces: [], working: [42] }] }] },
+    // Mix of valid and unusable item must fail the whole reply
+    { promises: [{ id: "good", title: "Good", groups: [], parts: [] }, { id: "", title: "Bad", groups: [], parts: [] }] },
+  ];
+  for (const payload of cases) {
+    const res = parseTimelinePromisesResponse(200, "application/json", JSON.stringify(payload));
+    assert.equal(res.kind, "error", `Expected error for ${JSON.stringify(payload)}`);
+    assert.match(res.message, /could not load/i);
+  }
+
+  // Genuinely empty list stays ok/empty
+  assert.deepEqual(
+    parseTimelinePromisesResponse(200, "application/json", JSON.stringify({ promises: [] })),
+    { kind: "ok", promises: [] },
+  );
+});
+
 test("counts, shares, missing text, and accessible labels", () => {
   const parts = sampleParts();
   assert.deepEqual(countReadyParts(parts), { ready: 1, total: 3 });
@@ -139,6 +179,9 @@ test("counts, shares, missing text, and accessible labels", () => {
   assert.match(label, /Not ready/);
   assert.match(label, /2 of 3 pieces done/);
   assert.match(label, /1 agent working/);
+  assert.match(label, /Hub UI/);
+  assert.equal(workerNamesText(parts[1]), "Working: Hub UI");
+  assert.equal(workerNamesText(parts[0]), "");
   assert.match(partAccessibleLabel(parts[0]), /Ready to check/);
 });
 
@@ -174,7 +217,10 @@ test("promiseGroupsWithParts preserves order and buckets orphans into Other", ()
   assert.equal(groups[2].parts[0].id, "wireframe");
 });
 
-test("buildDonutSlices produces valid paths and handles zero share and single slice", () => {
+test("buildDonutSlices handles zero, one, and 40+ parts and switches to list labels past threshold", () => {
+  const zero = buildDonutSlices([], { cx: 300, cy: 250, rInner: 80, rOuter: 150, labelRadius: 180 });
+  assert.deepEqual(zero, []);
+
   const parts = [
     { id: "a", title: "A", groupId: "g", image: null, pieces: [{ id: "1", text: "x", done: false }], ready: false, working: [] },
     { id: "b", title: "B", groupId: "g", image: null, pieces: [{ id: "1", text: "x", done: true }], ready: true, working: [] },
@@ -188,13 +234,46 @@ test("buildDonutSlices produces valid paths and handles zero share and single sl
   const single = buildDonutSlices([parts[1]], { cx: 300, cy: 250, rInner: 80, rOuter: 150, labelRadius: 180 });
   assert.equal(single.length, 1);
   assert.match(single[0].outerPath, /A 150 150 0 1 1/);
+
+  const many = Array.from({ length: 42 }, (_, i) => ({
+    id: `p-${i}`,
+    title: `Part ${i + 1}`,
+    groupId: "g",
+    image: null,
+    pieces: [{ id: "1", text: "x", done: i % 2 === 0 }],
+    ready: i % 2 === 0,
+    working: [],
+  }));
+  const manySlices = buildDonutSlices(many, { cx: 350, cy: 250, rInner: 94, rOuter: 172, labelRadius: 202, gapRad: 0.025 });
+  assert.equal(manySlices.length, 42);
+  assert.ok(manySlices.every((s) => s.outerPath.startsWith("M ")));
+  assert.equal(donutUsesListLabels(15), false);
+  assert.equal(donutUsesListLabels(DONUT_LIST_THRESHOLD), false);
+  assert.equal(donutUsesListLabels(42), true);
 });
 
-test("safePartImageUrl allows root-relative and http(s) only, and otherPromisesOf excludes active", () => {
+test("safePartImageUrl accepts only /ui/promise/<safe-name> and rejects everything else", () => {
   assert.equal(safePartImageUrl("/ui/promise/home.webp"), "/ui/promise/home.webp");
-  assert.equal(safePartImageUrl("https://example.com/a.webp"), "https://example.com/a.webp");
+  assert.equal(safePartImageUrl("/ui/promise/top-bar_v2.PNG"), "/ui/promise/top-bar_v2.PNG");
+  assert.equal(safePartImageUrl("  /ui/promise/timeline.webp  "), "/ui/promise/timeline.webp");
+
+  // Reject protocol-relative, http(s), dot-only, traversal, query/hash, other paths, dangerous schemes
+  assert.equal(safePartImageUrl("//evil.example/a.webp"), null);
+  assert.equal(safePartImageUrl("//ui/promise/a.webp"), null);
+  assert.equal(safePartImageUrl("http://example.com/a.webp"), null);
+  assert.equal(safePartImageUrl("https://example.com/a.webp"), null);
+  assert.equal(safePartImageUrl("/ui/promise/."), null);
+  assert.equal(safePartImageUrl("/ui/promise/.."), null);
+  assert.equal(safePartImageUrl("/ui/promise/..."), null);
+  assert.equal(safePartImageUrl("/ui/promise/../secret.png"), null);
+  assert.equal(safePartImageUrl("/ui/promise/sub/a.webp"), null);
+  assert.equal(safePartImageUrl("/ui/promise/a.webp?x=1"), null);
+  assert.equal(safePartImageUrl("/ui/promise/a.webp#hash"), null);
+  assert.equal(safePartImageUrl("/ui/other/a.webp"), null);
+  assert.equal(safePartImageUrl("/a.webp"), null);
   assert.equal(safePartImageUrl("javascript:alert(1)"), null);
   assert.equal(safePartImageUrl("data:image/png;base64,abc"), null);
+  assert.equal(safePartImageUrl(""), null);
   assert.equal(safePartImageUrl(null), null);
 
   const others = otherPromisesOf([

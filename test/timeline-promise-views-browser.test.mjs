@@ -142,6 +142,12 @@ const DEMO_TEAMS = [
       { id: "ui", name: "UI" },
     ],
   },
+  {
+    id: "playlab",
+    name: "PlayLab",
+    color: "#61e8b3",
+    lanes: [{ id: "hub", name: "Hub", hub: true }],
+  },
 ];
 
 const DEMO_AGENTS = [
@@ -152,6 +158,14 @@ const DEMO_AGENTS = [
     status: "idle",
     cwd: "/workspace/project",
     labels: { team: "vibesquad", lane: "hub", role: "lead" },
+  },
+  {
+    id: "pl-overlord",
+    provider: "gemini",
+    title: "Overlord",
+    status: "idle",
+    cwd: "/workspace/playlab",
+    labels: { team: "playlab", lane: "hub", role: "lead" },
   },
 ];
 
@@ -230,17 +244,24 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       assert.equal(await page.getByTestId("pv-map-worker-timeline").count(), 1);
       assert.equal(await page.getByTestId("pv-map-worker-home").count(), 0);
 
-      // Clicking a map part opens drawer without moving the map
+      // Clicking a map part opens drawer without moving the map, and moves focus into drawer
       const timelineBtn = page.getByTestId("pv-map-part-timeline");
       const beforeBox = await timelineBtn.boundingBox();
       await timelineBtn.click();
       await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-detail-close");
       const afterBox = await timelineBtn.boundingBox();
       assert.deepEqual(beforeBox, afterBox, "Opening Map detail drawer must not move the map");
 
-      // Escape closes drawer
+      // L1 + U3: Escape closes drawer even when focus is on Ask Overlord in the subbar, without closing station, and returns focus
+      await page.getByRole("button", { name: "Ask Overlord" }).focus();
       await page.keyboard.press("Escape");
       await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
+      assert.equal(await page.getByTestId("shell-v2-timeline").isVisible(), true, "Escape must not close Timeline station");
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-map-part-timeline");
+
+      // Worker sprite has worker name in title/alt
+      assert.match((await page.getByTestId("pv-map-worker-timeline").getAttribute("title")) ?? "", /Hub UI builder/);
 
       // Switch to Donut; first selection is working part ("timeline")
       await page.getByTestId("pv-switch-donut").click();
@@ -248,6 +269,17 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       assert.match(await page.getByTestId("pv-donut-center").innerText(), /9 of 15/);
       assert.equal(await page.getByTestId("pv-donut-label-timeline").getAttribute("aria-pressed"), "true");
       assert.match(await page.getByTestId("pv-detail").innerText(), /Timeline/);
+
+      // U1: Still open list shows every not-ready part and what is missing without clicking
+      const stillOpen = page.getByTestId("pv-donut-still-open");
+      await stillOpen.waitFor({ state: "visible" });
+      const stillOpenText = await stillOpen.innerText();
+      assert.match(stillOpenText, /Still open \(6\)/);
+      assert.match(stillOpenText, /Showing a promise and all its parts/);
+      assert.match(stillOpenText, /Accept or undo after a screen is built/);
+      assert.match(stillOpenText, /Opening a screen from the map/);
+      assert.match(stillOpenText, /Picking which look a role uses/);
+      assert.match(stillOpenText, /Live tuning/);
 
       // Clicking another slice/label updates detail
       await page.getByTestId("pv-donut-label-wireframe").click();
@@ -270,21 +302,32 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       await context.close();
     }
 
-    // 2. Empty promises -> bar view, NO switch
+    // 2. Empty promises -> bar view, NO switch, and NO flash of Map or Timeline during slow load
     {
+      let release;
+      const gate = new Promise((res) => { release = res; });
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
         initScript: makeInitScript(`localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)});`),
-        routeHandlers: makeRoutes((r) => r.fulfill({ json: { promises: [] } })),
+        routeHandlers: makeRoutes(async (r) => {
+          await gate;
+          await r.fulfill({ json: { promises: [] } });
+        }),
         url,
       });
+      // L2: During initial load, quiet placeholder shows — neither FeatureGantt nor Map view flashes
+      await page.getByTestId("pv-loading-placeholder").waitFor({ state: "visible", timeout: 20_000 });
+      assert.equal(await page.getByTestId("feature-gantt").count(), 0);
+      assert.equal(await page.getByTestId("pv-map-view").count(), 0);
+      assert.equal(await page.getByTestId("pv-switch").count(), 0);
+      release();
       await page.getByTestId("feature-gantt").waitFor({ state: "visible", timeout: 20_000 });
-      await page.waitForTimeout(300);
+      await page.waitForTimeout(250);
       assert.equal(await page.getByTestId("pv-switch").count(), 0);
       await context.close();
     }
 
-    // 3. Error state -> says could not load, never "0 of 0"
+    // 3. Error state (500) -> says could not load, never "0 of 0"
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
@@ -296,6 +339,183 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       const errText = await page.getByTestId("pv-error").innerText();
       assert.match(errText, /could not load/i);
       assert.doesNotMatch(errText, /0 of 0/);
+      await context.close();
+    }
+
+    // 4. Malformed 200 -> says could not load (never plain Timeline or "0 of 0")
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)});`),
+        routeHandlers: makeRoutes((r) => r.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ promises: [{ id: "bad", title: "Bad", groups: "not-array", parts: [] }] }),
+        })),
+        url,
+      });
+      await page.getByTestId("pv-error").waitFor({ state: "visible", timeout: 20_000 });
+      assert.equal(await page.getByTestId("feature-gantt").count(), 0);
+      assert.match(await page.getByTestId("pv-error").innerText(), /could not load/i);
+      await context.close();
+    }
+
+    // 5. Zero parts, single part, and 40+ parts Donut scrollable list mode
+    {
+      const makePartsPromise = (id, title, count) => ({
+        promises: [{
+          id,
+          title,
+          detail: "Count test",
+          order: 1,
+          updatedAt: "2026-12-24T20:00:00Z",
+          groups: [{ id: "g1", title: "Group 1" }],
+          parts: Array.from({ length: count }, (_, i) => ({
+            id: `p-${i + 1}`,
+            title: `Part ${i + 1}`,
+            groupId: "g1",
+            image: null,
+            pieces: [{ id: "c1", text: `Open piece ${i + 1}`, done: i % 2 === 0 }],
+            ready: i % 2 === 0,
+            working: [],
+          })),
+        }],
+      });
+
+      // Zero parts
+      {
+        const { page, context } = await openPage({
+          contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+          routeHandlers: makeRoutes((r) => r.fulfill({ json: makePartsPromise("zero", "Zero parts", 0) })),
+          url,
+        });
+        await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
+        assert.match(await page.getByTestId("pv-donut-center").innerText(), /0 of 0/);
+        assert.equal(await page.getByTestId("pv-donut-still-open").count(), 0);
+        await context.close();
+      }
+
+      // Single part
+      {
+        const { page, context } = await openPage({
+          contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+          routeHandlers: makeRoutes((r) => r.fulfill({ json: makePartsPromise("one", "One part", 1) })),
+          url,
+        });
+        await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
+        assert.match(await page.getByTestId("pv-donut-center").innerText(), /1 of 1/);
+        assert.equal(await page.getByTestId("pv-donut-label-p-1").isVisible(), true);
+        await context.close();
+      }
+
+      // 42 parts -> scrollable list beside ring, all clickable
+      {
+        const { page, context } = await openPage({
+          contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+          routeHandlers: makeRoutes((r) => r.fulfill({ json: makePartsPromise("many", "Many parts", 42) })),
+          url,
+        });
+        await page.getByTestId("pv-donut-part-list").waitFor({ state: "visible", timeout: 20_000 });
+        assert.equal(await page.getByTestId("pv-donut-view").getAttribute("data-label-layout"), "list");
+        const lastBtn = page.getByTestId("pv-donut-label-p-42");
+        await lastBtn.scrollIntoViewIfNeeded();
+        await lastBtn.click();
+        assert.equal(await lastBtn.getAttribute("aria-pressed"), "true");
+        assert.match(await page.getByTestId("pv-detail").innerText(), /Part 42/);
+        await context.close();
+      }
+    }
+
+    // 6. Project switch resets active promise and never leaks old project's promises
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => {
+          const team = new URL(r.request().url()).searchParams.get("team");
+          if (team === "playlab") {
+            return r.fulfill({
+              json: {
+                promises: [{
+                  id: "pl-promise",
+                  title: "PlayLab ships",
+                  detail: "PlayLab specific promise",
+                  order: 1,
+                  updatedAt: "2026-12-24T20:00:00Z",
+                  groups: [{ id: "g1", title: "Core" }],
+                  parts: [{ id: "pl-1", title: "Game loop", groupId: "g1", image: null, pieces: [{ id: "c1", text: "Runs", done: true }], ready: true, working: [] }],
+                }],
+              },
+            });
+          }
+          return r.fulfill({ json: makeDemoPromisesPayload() });
+        }),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      assert.match(await page.getByTestId("pv-promise-count").innerText(), /9 of 15/);
+      await page.goto(`${baseUrl}/?team=playlab&focus=1&agent=station%3Atimeline`, { waitUntil: "domcontentloaded" });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      assert.match(await page.getByTestId("pv-promise-count").innerText(), /1 of 1/);
+      assert.match(await page.getByTestId("pv-map-view").innerText(), /PlayLab ships/);
+      assert.doesNotMatch(await page.getByTestId("pv-map-view").innerText(), /VibeSquad's UI is complete/);
+      await context.close();
+    }
+
+    // 7. Phone backdrop closes drawer (U6), wrapped Other promises (U5), donut detail scrollIntoView (U4)
+    {
+      const phoneInit = makeInitScript(`
+        localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+        Object.defineProperty(window, "innerWidth", { get: () => 1200, configurable: true });
+      `);
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: "dark" },
+        initScript: phoneInit,
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: makeDemoPromisesPayload() })),
+        url,
+      });
+      await page.addStyleTag({ content: ".pv-win { position: fixed !important; inset: 0 !important; z-index: 9999 !important; height: 100vh !important; }" });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.getByTestId("pv-map-part-timeline").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      await page.getByTestId("pv-map-backdrop").waitFor({ state: "visible" });
+      // Tap upper area of dimmed backdrop above bottom sheet
+      await page.getByTestId("pv-map-backdrop").click({ position: { x: 20, y: 20 } });
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
+
+      // U5: Other promises titles wrap instead of single-line ellipsis
+      const whiteSpace = await page.evaluate(() => {
+        const el = document.querySelector(".pv-other-name");
+        return el ? getComputedStyle(el).whiteSpace : null;
+      });
+      assert.equal(whiteSpace, "normal");
+      await context.close();
+    }
+
+    // Wide desktop: no page scroll for 15 sample parts at 2560x1440 and 3840x2160
+    for (const vp of [{ width: 2560, height: 1440 }, { width: 3840, height: 2160 }]) {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: vp, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: makeDemoPromisesPayload() })),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      const mapOverflow = await page.evaluate(() => {
+        const el = document.querySelector(".pv-map-scroll");
+        return el ? el.scrollHeight - el.clientHeight : 999;
+      });
+      assert.ok(mapOverflow <= 2, `Map scrolled by ${mapOverflow}px at ${vp.width}x${vp.height}`);
+      await page.getByTestId("pv-switch-donut").click();
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+      const donutOverflow = await page.evaluate(() => {
+        const el = document.querySelector(".pv-donut-wrap");
+        return el ? el.scrollHeight - el.clientHeight : 999;
+      });
+      assert.ok(donutOverflow <= 2, `Donut scrolled by ${donutOverflow}px at ${vp.width}x${vp.height}`);
       await context.close();
     }
   });

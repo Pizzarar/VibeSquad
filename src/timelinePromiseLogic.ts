@@ -75,75 +75,94 @@ function asFiniteNumber(v: unknown, fallback = 0): number {
   return typeof v === "number" && Number.isFinite(v) ? v : fallback;
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
 function normalizePiece(raw: unknown, idx: number): PromisePiece | null {
-  if (!raw || typeof raw !== "object") return null;
-  const r = raw as Record<string, unknown>;
-  const id = asString(r.id).trim() || `piece-${idx}`;
-  const text = asString(r.text).trim();
+  if (!isPlainObject(raw)) return null;
+  if (raw.text !== undefined && typeof raw.text !== "string") return null;
+  const text = asString(raw.text).trim();
   if (!text) return null;
-  return { id, text, done: Boolean(r.done) };
+  const id = asString(raw.id).trim() || `piece-${idx}`;
+  return { id, text, done: Boolean(raw.done) };
 }
 
 function normalizeWorker(raw: unknown, idx: number): PromiseWorker | null {
-  if (!raw || typeof raw !== "object") return null;
-  const r = raw as Record<string, unknown>;
-  const agentId = asString(r.agentId).trim() || `worker-${idx}`;
-  const title = asString(r.title).trim() || agentId;
+  if (!isPlainObject(raw)) return null;
+  if (raw.agentId !== undefined && typeof raw.agentId !== "string") return null;
+  if (raw.title !== undefined && typeof raw.title !== "string") return null;
+  const agentId = asString(raw.agentId).trim() || `worker-${idx}`;
+  const title = asString(raw.title).trim() || agentId;
   return { agentId, title };
 }
 
 function normalizePart(raw: unknown, idx: number): PromisePart | null {
-  if (!raw || typeof raw !== "object") return null;
-  const r = raw as Record<string, unknown>;
-  const id = asString(r.id).trim() || `part-${idx}`;
-  const title = asString(r.title).trim() || id;
-  const groupId = asString(r.groupId).trim();
-  const image = typeof r.image === "string" && r.image.trim() ? r.image.trim() : null;
-  const pieces = Array.isArray(r.pieces)
-    ? r.pieces.map((p, i) => normalizePiece(p, i)).filter((p): p is PromisePiece => p !== null)
-    : [];
-  const working = Array.isArray(r.working)
-    ? r.working.map((w, i) => normalizeWorker(w, i)).filter((w): w is PromiseWorker => w !== null)
-    : [];
+  if (!isPlainObject(raw)) return null;
+  if (!Array.isArray(raw.pieces) || !Array.isArray(raw.working)) return null;
+  const pieces: PromisePiece[] = [];
+  for (let i = 0; i < raw.pieces.length; i += 1) {
+    const piece = normalizePiece(raw.pieces[i], i);
+    if (!piece) return null;
+    pieces.push(piece);
+  }
+  const working: PromiseWorker[] = [];
+  for (let i = 0; i < raw.working.length; i += 1) {
+    const worker = normalizeWorker(raw.working[i], i);
+    if (!worker) return null;
+    working.push(worker);
+  }
+  const id = asString(raw.id).trim() || `part-${idx}`;
+  const title = asString(raw.title).trim() || id;
+  const groupId = asString(raw.groupId).trim();
+  const image = typeof raw.image === "string" && raw.image.trim() ? raw.image.trim() : null;
   return {
     id,
     title,
     groupId,
     image,
     pieces,
-    ready: Boolean(r.ready),
+    ready: Boolean(raw.ready),
     working,
   };
 }
 
 function normalizeGroup(raw: unknown, idx: number): PromiseGroup | null {
-  if (!raw || typeof raw !== "object") return null;
-  const r = raw as Record<string, unknown>;
-  const id = asString(r.id).trim() || `group-${idx}`;
-  const title = asString(r.title).trim() || id;
+  if (!isPlainObject(raw)) return null;
+  if (raw.id !== undefined && typeof raw.id !== "string") return null;
+  if (raw.title !== undefined && typeof raw.title !== "string") return null;
+  const id = asString(raw.id).trim() || `group-${idx}`;
+  const title = asString(raw.title).trim() || id;
   return { id, title };
 }
 
 function normalizePromise(raw: unknown, idx: number): TimelinePromise | null {
-  if (!raw || typeof raw !== "object") return null;
-  const r = raw as Record<string, unknown>;
-  const id = asString(r.id).trim();
-  const title = asString(r.title).trim();
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.id !== "string" || typeof raw.title !== "string") return null;
+  const id = raw.id.trim();
+  const title = raw.title.trim();
   if (!id || !title) return null;
-  const groups = Array.isArray(r.groups)
-    ? r.groups.map((g, i) => normalizeGroup(g, i)).filter((g): g is PromiseGroup => g !== null)
-    : [];
-  const parts = Array.isArray(r.parts)
-    ? r.parts.map((p, i) => normalizePart(p, i)).filter((p): p is PromisePart => p !== null)
-    : [];
+  if (!Array.isArray(raw.groups) || !Array.isArray(raw.parts)) return null;
+  const groups: PromiseGroup[] = [];
+  for (let i = 0; i < raw.groups.length; i += 1) {
+    const group = normalizeGroup(raw.groups[i], i);
+    if (!group) return null;
+    groups.push(group);
+  }
+  const parts: PromisePart[] = [];
+  for (let i = 0; i < raw.parts.length; i += 1) {
+    const part = normalizePart(raw.parts[i], i);
+    if (!part) return null;
+    parts.push(part);
+  }
   return {
     id,
     title,
-    detail: asString(r.detail).trim(),
-    order: asFiniteNumber(r.order, idx),
+    detail: asString(raw.detail).trim(),
+    order: asFiniteNumber(raw.order, idx),
     groups,
     parts,
-    updatedAt: asString(r.updatedAt),
+    updatedAt: asString(raw.updatedAt),
   };
 }
 
@@ -167,13 +186,19 @@ export function parseTimelinePromisesResponse(
   } catch {
     return { kind: "error", message: "Could not load promises." };
   }
-  if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { promises?: unknown }).promises)) {
+  if (!isPlainObject(parsed) || !Array.isArray(parsed.promises)) {
     return { kind: "error", message: "Could not load promises." };
   }
-  const rawList = (parsed as { promises: unknown[] }).promises;
-  const promises = rawList
-    .map((item, i) => ({ item: normalizePromise(item, i), i }))
-    .filter((x): x is { item: TimelinePromise; i: number } => x.item !== null)
+  const rawList = parsed.promises;
+  const normalized: { item: TimelinePromise; i: number }[] = [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const item = normalizePromise(rawList[i], i);
+    if (!item) {
+      return { kind: "error", message: "Could not load promises." };
+    }
+    normalized.push({ item, i });
+  }
+  const promises = normalized
     .sort((a, b) => a.item.order - b.item.order || a.i - b.i)
     .map((x) => x.item);
   return { kind: "ok", promises };
@@ -220,12 +245,17 @@ export function groupStatusLabel(parts: readonly PromisePart[]): { text: string;
   return { text: `${ready} of ${total} ready`, allReady: false };
 }
 
+export function workerNamesText(part: Pick<PromisePart, "working">): string {
+  if (!part.working.length) return "";
+  return `Working: ${part.working.map((w) => w.title).join(", ")}`;
+}
+
 export function partAccessibleLabel(part: PromisePart): string {
   const { done, total } = countDonePieces(part.pieces);
   const state = part.ready ? "Ready to check" : `Not ready, ${missingPiecesText(part)}`;
   const pieceText = total > 0 ? `${done} of ${total} pieces done` : "no pieces listed";
   const workingText = part.working.length > 0
-    ? `, ${part.working.length} ${part.working.length === 1 ? "agent" : "agents"} working`
+    ? `, ${part.working.length} ${part.working.length === 1 ? "agent" : "agents"} working (${part.working.map((w) => w.title).join(", ")})`
     : "";
   return `${part.title}, ${state}, ${pieceText}${workingText}`;
 }
@@ -273,14 +303,24 @@ export function promiseGroupsWithParts(promise: TimelinePromise): PromiseGroupWi
   return result;
 }
 
-/** Safe thumbnail URL: keeps root-relative or http(s) URLs; rejects javascript:/data: etc. */
+const PART_IMAGE_PATH_RE = /^\/ui\/promise\/([A-Za-z0-9._-]+)$/;
+
+/** Safe thumbnail URL: accepts only same-origin /ui/promise/<[A-Za-z0-9._-]+> paths (rejecting dot-only names). */
 export function safePartImageUrl(image: string | null | undefined): string | null {
   if (!image) return null;
   const trimmed = image.trim();
   if (!trimmed) return null;
-  if (trimmed.startsWith("/")) return trimmed;
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return null;
+  const match = PART_IMAGE_PATH_RE.exec(trimmed);
+  if (!match) return null;
+  const filename = match[1];
+  if (/^\.+$/.test(filename)) return null;
+  return trimmed;
+}
+
+export const DONUT_LIST_THRESHOLD = 18;
+
+export function donutUsesListLabels(partCount: number): boolean {
+  return partCount > DONUT_LIST_THRESHOLD;
 }
 
 export type DonutSliceGeometry = {

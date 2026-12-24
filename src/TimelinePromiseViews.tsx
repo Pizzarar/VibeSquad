@@ -1,17 +1,27 @@
 // Timeline Promise views: Map and Donut (built from the owner's mock-2-map.png and mock-3-donut.png).
 // Pure rendering over the GET /__vibesquad/timeline-promises contract; logic lives in timelinePromiseLogic.ts.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from "react";
 import {
   buildDonutSlices,
   countDonePieces,
   countReadyParts,
   defaultSelectedPartId,
+  donutUsesListLabels,
   formatPartsCount,
   missingPiecesText,
   otherPromisesOf,
   partAccessibleLabel,
   promiseGroupsWithParts,
   safePartImageUrl,
+  workerNamesText,
   type PromisePart,
   type TimelinePromise,
   type TimelinePromiseViewMode,
@@ -84,6 +94,7 @@ function PartThumbnail({
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const showImg = !!src && failedSrc !== src;
   const working = part.working.length > 0;
+  const workerTitle = workerNamesText(part);
   return (
     <span className={`pv-thumb pv-thumb-${size}`} data-missing={!showImg || undefined}>
       {showImg ? (
@@ -97,14 +108,17 @@ function PartThumbnail({
       ) : (
         <span className="pv-thumb-placeholder" aria-hidden="true">
           <span className="pv-thumb-ph-grid" />
-          <span className="pv-thumb-ph-label">{size === "lg" ? part.title : "No preview"}</span>
+          <span className="pv-thumb-ph-label" title={part.title}>
+            {size === "lg" ? part.title : "No preview"}
+          </span>
         </span>
       )}
       {working && size === "lg" && (
         <img
           className="pv-worker-sprite pv-worker-sprite-lg"
           src={workerSpriteSrc(light)}
-          alt=""
+          alt={workerTitle}
+          title={workerTitle}
           width={48}
           height={48}
           data-testid="pv-worker-sprite"
@@ -130,15 +144,18 @@ export function PromisePartDetail({
   light,
   onClose,
   headingId,
+  closeButtonRef,
 }: {
   part: PromisePart;
   light: boolean;
   onClose?: () => void;
   headingId?: string;
+  closeButtonRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const { done, total } = countDonePieces(part.pieces);
   const stateLabel = part.ready ? "Ready to check" : "Not ready yet";
   const pieceSummary = total > 0 ? `${done} of ${total} pieces done` : null;
+  const workerTitle = workerNamesText(part);
 
   return (
     <div
@@ -149,6 +166,7 @@ export function PromisePartDetail({
     >
       {onClose && (
         <button
+          ref={closeButtonRef}
           type="button"
           className="pv-detail-close"
           onClick={onClose}
@@ -175,10 +193,11 @@ export function PromisePartDetail({
             className="pv-worker-sprite pv-worker-sprite-inline"
             src={workerSpriteSrc(light)}
             alt=""
+            title={workerTitle}
             width={18}
             height={18}
           />
-          <span>Working: {part.working.map((w) => w.title).join(", ")}</span>
+          <span>{workerTitle}</span>
         </p>
       )}
       {part.pieces.length > 0 ? (
@@ -335,9 +354,10 @@ function OtherPromisesBar({
             type="button"
             className="pv-other-btn"
             data-testid={`pv-other-${p.id}`}
+            title={p.title}
             onClick={() => onPick(p.id)}
           >
-            <span className="pv-other-name">{p.title}</span>
+            <span className="pv-other-name" title={p.title}>{p.title}</span>
             <span className="pv-other-count">{formatPartsCount(p.parts)}</span>
           </button>
         ))}
@@ -362,15 +382,17 @@ export function PromiseMapView({
   onCloseDetail: () => void;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const drawerRef = useRef<HTMLElement | null>(null);
   const [canvasEl, setCanvasEl] = useState<HTMLDivElement | null>(null);
   const lastTriggerRef = useRef<string | null>(null);
+  const wasOpenRef = useRef(false);
   const groups = useMemo(() => promiseGroupsWithParts(promise), [promise]);
   const { ready, total } = countReadyParts(promise.parts);
   const selectedPart = detailOpen && selectedPartId ? promise.parts.find((p) => p.id === selectedPartId) ?? null : null;
 
-  const handleClose = () => {
+  const restoreFocus = () => {
     const id = lastTriggerRef.current;
-    onCloseDetail();
     if (id) {
       window.requestAnimationFrame(() => {
         wrapRef.current?.querySelector<HTMLButtonElement>(`[data-pv-part-btn="${CSS.escape(id)}"]`)?.focus();
@@ -378,13 +400,48 @@ export function PromiseMapView({
     }
   };
 
-  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "Escape" && detailOpen) {
-      e.preventDefault();
-      e.stopPropagation();
-      handleClose();
-    }
+  const handleClose = () => {
+    onCloseDetail();
+    restoreFocus();
   };
+
+  // Move focus into the drawer when opening a part (U3).
+  useEffect(() => {
+    const isOpen = Boolean(selectedPart);
+    if (isOpen && !wasOpenRef.current) {
+      window.requestAnimationFrame(() => {
+        if (closeBtnRef.current) {
+          closeBtnRef.current.focus();
+        } else {
+          drawerRef.current?.focus();
+        }
+      });
+    }
+    wasOpenRef.current = isOpen;
+  }, [selectedPart]);
+
+  // L1: Escape closes the map drawer wherever focus is in the Timeline, without closing the station.
+  useEffect(() => {
+    if (!detailOpen) return;
+    const onDocKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
+      const stationRoot = wrapRef.current?.closest(".shell-v2-timeline");
+      const target = e.target;
+      const insideTimeline =
+        target instanceof Node && stationRoot
+          ? stationRoot.contains(target)
+          : target === document.body || target === document.documentElement;
+      if (!insideTimeline) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      e.stopPropagation();
+      onCloseDetail();
+      restoreFocus();
+    };
+    document.addEventListener("keydown", onDocKeyDown);
+    return () => document.removeEventListener("keydown", onDocKeyDown);
+  }, [detailOpen, onCloseDetail]);
 
   return (
     <div
@@ -392,7 +449,6 @@ export function PromiseMapView({
       ref={wrapRef}
       data-testid="pv-map-view"
       data-owns-escape={detailOpen ? "detail" : undefined}
-      onKeyDown={handleKeyDown}
     >
       <div className="pv-map-scroll">
         <div className="pv-map-canvas" ref={setCanvasEl}>
@@ -436,6 +492,7 @@ export function PromiseMapView({
                     const isSelected = detailOpen && selectedPartId === part.id;
                     const missingText = missingPiecesText(part);
                     const working = part.working.length > 0;
+                    const workerTitle = workerNamesText(part);
                     return (
                       <button
                         key={part.id}
@@ -459,12 +516,13 @@ export function PromiseMapView({
                           data-selected={isSelected || undefined}
                         >
                           <PartThumbnail part={part} size="sm" light={light} />
-                          <span className="pv-part-name">{part.title}</span>
+                          <span className="pv-part-name" title={part.title}>{part.title}</span>
                           {working && (
                             <img
                               className="pv-worker-sprite pv-worker-sprite-sm"
                               src={workerSpriteSrc(light)}
-                              alt=""
+                              alt={workerTitle}
+                              title={workerTitle}
                               width={28}
                               height={28}
                               data-testid={`pv-map-worker-${part.id}`}
@@ -473,7 +531,7 @@ export function PromiseMapView({
                         </span>
                         <span className="pv-part-meta">
                           <PieceSquares part={part} />
-                          <span className="pv-part-status" data-ready={part.ready || undefined}>
+                          <span className="pv-part-status" data-ready={part.ready || undefined} title={missingText}>
                             {missingText}
                           </span>
                         </span>
@@ -488,19 +546,30 @@ export function PromiseMapView({
       </div>
 
       {selectedPart && (
-        <aside
-          className="pv-map-drawer"
-          role="region"
-          aria-labelledby="pv-map-detail-heading"
-          data-testid="pv-map-drawer"
-        >
-          <PromisePartDetail
-            part={selectedPart}
-            light={light}
-            onClose={handleClose}
-            headingId="pv-map-detail-heading"
+        <>
+          <div
+            className="pv-map-backdrop"
+            data-testid="pv-map-backdrop"
+            aria-hidden="true"
+            onClick={handleClose}
           />
-        </aside>
+          <aside
+            ref={drawerRef}
+            tabIndex={-1}
+            className="pv-map-drawer"
+            role="region"
+            aria-labelledby="pv-map-detail-heading"
+            data-testid="pv-map-drawer"
+          >
+            <PromisePartDetail
+              part={selectedPart}
+              light={light}
+              onClose={handleClose}
+              headingId="pv-map-detail-heading"
+              closeButtonRef={closeBtnRef}
+            />
+          </aside>
+        </>
       )}
     </div>
   );
@@ -525,7 +594,10 @@ export function PromiseDonutView({
   selectedPartId: string | null;
   onSelectPart: (partId: string) => void;
 }) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const detailRef = useRef<HTMLElement | null>(null);
   const { ready, total } = countReadyParts(promise.parts);
+  const useListLabels = donutUsesListLabels(promise.parts.length);
   const slices = useMemo(
     () =>
       buildDonutSlices(promise.parts, {
@@ -534,33 +606,66 @@ export function PromiseDonutView({
         rInner: DONUT_R_IN,
         rOuter: DONUT_R_OUT,
         labelRadius: DONUT_LABEL_R,
+        gapRad: promise.parts.length > 28 ? 0.025 : undefined,
       }),
     [promise.parts],
   );
+  const openParts = useMemo(() => promise.parts.filter((p) => !p.ready), [promise.parts]);
   const selectedPart =
     (selectedPartId ? promise.parts.find((p) => p.id === selectedPartId) : null) ??
     promise.parts[0] ??
     null;
 
+  const spriteSize = promise.parts.length > 24 ? 22 : 40;
+
+  // U4: On phone/narrow stacked layout, tapping a part brings its detail into view.
+  const handlePickPart = (partId: string) => {
+    onSelectPart(partId);
+    const isNarrow =
+      (typeof window !== "undefined" && window.matchMedia?.("(max-width: 740px)").matches) ||
+      (wrapRef.current?.clientWidth ?? 9999) <= 740;
+    if (isNarrow && detailRef.current) {
+      const reduced =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      window.requestAnimationFrame(() => {
+        detailRef.current?.scrollIntoView({
+          behavior: reduced ? "auto" : "smooth",
+          block: "start",
+        });
+      });
+    }
+  };
+
   return (
-    <div className="pv-donut-wrap" data-testid="pv-donut-view">
+    <div
+      className="pv-donut-wrap"
+      ref={wrapRef}
+      data-testid="pv-donut-view"
+      data-label-layout={useListLabels ? "list" : "radial"}
+    >
       <div className="pv-donut-header">
         <span className="pv-eyebrow">The promise</span>
         <h1 className="pv-donut-title">{promise.title}</h1>
         {promise.detail && <p className="pv-donut-detail">{promise.detail}</p>}
       </div>
 
-      <div className="pv-donut-body">
+      <div className="pv-donut-body" data-list-labels={useListLabels || undefined}>
         <div className="pv-donut-stage">
-          <div className="pv-donut-box">
+          <div className="pv-donut-box" data-list-labels={useListLabels || undefined}>
             <svg
               className="pv-donut-svg"
-              viewBox={`0 0 ${DONUT_VB_W} ${DONUT_VB_H}`}
+              viewBox={
+                useListLabels
+                  ? `${DONUT_CX - 186} ${DONUT_CY - 186} 372 372`
+                  : `0 0 ${DONUT_VB_W} ${DONUT_VB_H}`
+              }
               role="presentation"
             >
               {slices.map((s) => {
                 const isSelected = selectedPart?.id === s.part.id;
                 const working = s.part.working.length > 0;
+                const workerTitle = workerNamesText(s.part);
                 return (
                   <g
                     key={s.part.id}
@@ -569,8 +674,9 @@ export function PromiseDonutView({
                     data-ready={s.part.ready || undefined}
                     data-selected={isSelected || undefined}
                     data-working={working || undefined}
-                    onClick={() => onSelectPart(s.part.id)}
+                    onClick={() => handlePickPart(s.part.id)}
                   >
+                    <title>{s.part.ready ? `${s.part.title} — Ready to check` : `${s.part.title} — ${missingPiecesText(s.part)}`}</title>
                     <path className="pv-slice-track" d={s.outerPath} />
                     {s.fillPath && <path className="pv-slice-fill" d={s.fillPath} />}
                     <path className="pv-slice-edge" d={s.outerPath} />
@@ -578,12 +684,15 @@ export function PromiseDonutView({
                       <image
                         className="pv-slice-sprite"
                         href={workerSpriteSrc(light)}
-                        x={s.spriteX - 20}
-                        y={s.spriteY - 22}
-                        width={40}
-                        height={40}
+                        x={s.spriteX - spriteSize / 2}
+                        y={s.spriteY - spriteSize / 2 - 2}
+                        width={spriteSize}
+                        height={spriteSize}
+                        aria-label={workerTitle}
                         data-testid={`pv-donut-worker-${s.part.id}`}
-                      />
+                      >
+                        <title>{workerTitle}</title>
+                      </image>
                     )}
                   </g>
                 );
@@ -595,44 +704,121 @@ export function PromiseDonutView({
               <span className="pv-kpi-sub">parts ready<br />to check</span>
             </div>
 
-            <div className="pv-donut-labels" role="group" aria-label={`Parts of ${promise.title}`}>
+            {!useListLabels && (
+              <div className="pv-donut-labels" role="group" aria-label={`Parts of ${promise.title}`}>
+                {slices.map((s) => {
+                  const isSelected = selectedPart?.id === s.part.id;
+                  const leftPct = (s.labelX / DONUT_VB_W) * 100;
+                  const topPct = (s.labelY / DONUT_VB_H) * 100;
+                  const tx =
+                    s.labelAlign === "left" ? "0%" : s.labelAlign === "right" ? "-100%" : "-50%";
+                  const style: CSSProperties = {
+                    left: `${leftPct.toFixed(2)}%`,
+                    top: `${topPct.toFixed(2)}%`,
+                    transform: `translate(${tx}, -50%)`,
+                  };
+                  const missing = s.part.ready ? "" : ` — ${missingPiecesText(s.part)}`;
+                  return (
+                    <button
+                      key={s.part.id}
+                      type="button"
+                      className="pv-donut-label"
+                      style={style}
+                      data-testid={`pv-donut-label-${s.part.id}`}
+                      data-ready={s.part.ready || undefined}
+                      data-selected={isSelected || undefined}
+                      aria-pressed={isSelected}
+                      aria-label={partAccessibleLabel(s.part)}
+                      title={`${s.part.title}${missing}`}
+                      onClick={() => handlePickPart(s.part.id)}
+                    >
+                      {s.part.title}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {useListLabels && (
+          <nav
+            className="pv-donut-part-list"
+            aria-label={`Parts of ${promise.title}`}
+            data-testid="pv-donut-part-list"
+          >
+            <div className="pv-donut-list-head">
+              <span>All parts ({slices.length})</span>
+            </div>
+            <div className="pv-donut-list-scroll">
               {slices.map((s) => {
                 const isSelected = selectedPart?.id === s.part.id;
-                const leftPct = (s.labelX / DONUT_VB_W) * 100;
-                const topPct = (s.labelY / DONUT_VB_H) * 100;
-                const tx =
-                  s.labelAlign === "left" ? "0%" : s.labelAlign === "right" ? "-100%" : "-50%";
-                const style: CSSProperties = {
-                  left: `${leftPct.toFixed(2)}%`,
-                  top: `${topPct.toFixed(2)}%`,
-                  transform: `translate(${tx}, -50%)`,
-                };
+                const missing = missingPiecesText(s.part);
                 return (
                   <button
                     key={s.part.id}
                     type="button"
-                    className="pv-donut-label"
-                    style={style}
+                    className="pv-donut-list-item"
                     data-testid={`pv-donut-label-${s.part.id}`}
                     data-ready={s.part.ready || undefined}
                     data-selected={isSelected || undefined}
                     aria-pressed={isSelected}
                     aria-label={partAccessibleLabel(s.part)}
-                    onClick={() => onSelectPart(s.part.id)}
+                    title={s.part.ready ? s.part.title : `${s.part.title} — ${missing}`}
+                    onClick={() => handlePickPart(s.part.id)}
                   >
-                    {s.part.title}
+                    <span className="pv-donut-list-top">
+                      <span className="pv-state-glyph" aria-hidden="true">{s.part.ready ? "✓" : "○"}</span>
+                      <span className="pv-donut-list-name">{s.part.title}</span>
+                    </span>
+                    {!s.part.ready && (
+                      <span className="pv-donut-list-missing" title={missing}>
+                        {missing}
+                      </span>
+                    )}
                   </button>
                 );
               })}
             </div>
-          </div>
-        </div>
+          </nav>
+        )}
 
-        <aside className="pv-donut-detail-col" aria-label="Selected part">
+        <aside className="pv-donut-detail-col" ref={detailRef} aria-label="Selected part">
           {selectedPart ? (
             <PromisePartDetail part={selectedPart} light={light} />
           ) : (
             <p className="pv-detail-empty">No parts listed for this promise.</p>
+          )}
+
+          {openParts.length > 0 && (
+            <section
+              className="pv-still-open"
+              aria-label="Still open parts"
+              data-testid="pv-donut-still-open"
+            >
+              <h2 className="pv-still-open-head">Still open ({openParts.length})</h2>
+              <ul className="pv-still-open-list">
+                {openParts.map((part) => {
+                  const missing = missingPiecesText(part);
+                  const isSelected = selectedPart?.id === part.id;
+                  return (
+                    <li key={part.id}>
+                      <button
+                        type="button"
+                        className="pv-still-open-item"
+                        data-selected={isSelected || undefined}
+                        data-testid={`pv-still-open-${part.id}`}
+                        title={`${part.title} — ${missing}`}
+                        onClick={() => handlePickPart(part.id)}
+                      >
+                        <span className="pv-still-open-name">{part.title}</span>
+                        <span className="pv-still-open-missing">{missing}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
           )}
         </aside>
       </div>
@@ -706,12 +892,14 @@ export function TimelinePromiseView({
   const countLabel = promises.length
     ? `${promises.length} ${promises.length === 1 ? "promise" : "promises"}`
     : "";
+  const ownsMapEscape = !error && Boolean(activePromise) && mode === "map" && mapDetailOpen;
 
   return (
     <section
       className="pv-win mock-win"
       data-testid="promise-view"
       data-mode={mode}
+      data-owns-escape={ownsMapEscape ? "detail" : undefined}
       aria-label="Timeline promises"
     >
       <header className="mock-ramp fg-ramp">
@@ -755,7 +943,7 @@ export function TimelinePromiseView({
       )}
 
       {!error && activePromise && (
-        <>
+        <div className="pv-body-scroll">
           <div className="pv-main">
             {mode === "map" ? (
               <PromiseMapView
@@ -783,8 +971,41 @@ export function TimelinePromiseView({
             )}
           </div>
           <OtherPromisesBar promises={others} onPick={handlePickPromise} />
-        </>
+        </div>
       )}
+    </section>
+  );
+}
+
+/** Quiet placeholder during initial promise fetch so neither Timeline nor Map flashes (L2). */
+export function TimelinePromisePlaceholder({
+  projectName,
+  slow,
+}: {
+  projectName: string;
+  slow: boolean;
+}) {
+  return (
+    <section
+      className="pv-win mock-win pv-placeholder"
+      role="status"
+      aria-busy="true"
+      aria-live="polite"
+      data-testid="pv-loading-placeholder"
+    >
+      <header className="mock-ramp fg-ramp">
+        <span className="mock-px fg-ramp-title">
+          {projectName ? `Timeline: ${projectName}` : "Timeline"}
+        </span>
+        <span className="mock-win-btns" aria-hidden="true">
+          <i className="mock-win-btn-min" />
+          <i className="mock-win-btn-max" />
+          <i className="mock-win-btn-close" />
+        </span>
+      </header>
+      <div className="pv-placeholder-body">
+        {slow && <span className="pv-placeholder-text">Loading promises…</span>}
+      </div>
     </section>
   );
 }
