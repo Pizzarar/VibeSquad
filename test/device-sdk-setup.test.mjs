@@ -1,3 +1,4 @@
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { execFileSync } from "node:child_process";
@@ -194,7 +195,7 @@ function sshCtx({ scrcpyInstalled = false, hashFail = false, calls = [], scrcpyE
   const tools = (p) => p.endsWith("scrcpy.exe") ? installed : true;
   const ps = async (script) => {
     calls.push(script);
-    if (script.startsWith("Write-Output $env:USERPROFILE")) return ok("C:\\Users\\Fugma\n\nC:\\Users\\Fugma\\AppData\\Local\\Android\\Sdk\n");
+    if (script.startsWith("Write-Output $env:USERPROFILE")) return ok("C:\\Users\\alice\n\nC:\\Users\\alice\\AppData\\Local\\Android\\Sdk\n");
     if (script.startsWith("Test-Path")) return ok(tools(/'(.*)'/.exec(script)[1]) ? "True\n" : "False\n");
     if (script.includes("Invoke-WebRequest")) {
       if (hashFail) return ok("", "SHA256_MISMATCH got deadbeef", 1);
@@ -213,10 +214,10 @@ function sshCtx({ scrcpyInstalled = false, hashFail = false, calls = [], scrcpyE
 test("ssh: probe resolves profile + Android Studio SDK, reports typed data", async () => {
   const r = await probe(sshCtx({ scrcpyInstalled: true }));
   assert.equal(r.host, "ssh:mediapp");
-  assert.equal(r.sdkRoot, "C:\\Users\\Fugma\\AppData\\Local\\Android\\Sdk");
+  assert.equal(r.sdkRoot, "C:\\Users\\alice\\AppData\\Local\\Android\\Sdk");
   assert.deepEqual(r.avds, ["Pixel_10a", "Pixel_10_Pro_XL"]);
   assert.equal(r.accel.usable, true);
-  assert.equal(r.scrcpy.path, "C:\\Users\\Fugma\\.vibesquad\\tools\\scrcpy\\scrcpy-win64-v5.1\\scrcpy.exe");
+  assert.equal(r.scrcpy.path, "C:\\Users\\alice\\.vibesquad\\tools\\scrcpy\\scrcpy-win64-v5.1\\scrcpy.exe");
 });
 
 test("ssh: installScrcpy script pins url + sha256, checks hash before extracting, cleans up; then reports installed", async () => {
@@ -228,7 +229,7 @@ test("ssh: installScrcpy script pins url + sha256, checks hash before extracting
   assert.ok(script.includes(PINS.scrcpy.win64.url) && script.includes(PINS.scrcpy.win64.sha256));
   assert.ok(script.indexOf("Get-FileHash") < script.indexOf("Expand-Archive"));
   assert.ok(script.includes("finally{Remove-Item"));
-  assert.ok(script.includes("C:\\Users\\Fugma\\.vibesquad\\tools\\scrcpy"));
+  assert.ok(script.includes("C:\\Users\\alice\\.vibesquad\\tools\\scrcpy"));
   assert.ok(!/\/tmp|\$env:TEMP/i.test(script));
   assert.equal(r.probe.scrcpy.matchesPin, true);
   // second run: already pinned -> no download

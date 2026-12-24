@@ -63,7 +63,7 @@ The remote shell is Windows (cmd or PowerShell, unknown), and their quoting rule
 - **Remote adb client outliving a lost ssh connection (confirmed live, P1b):** sshd does NOT tear down a remote adb client when the ssh client is killed abruptly (the `shell sleep 90` client kept running). A delayed `adb forward` could therefore land after our `kill-server`. Bounded: it talks only to our loopback-only server, rollback re-checks after a settle, and the next call re-verifies loopback before any forward is used. No remote guard yet; a candidate is a remote-side `timeout`/Job Object wrapper, deferred.
 
 ## P1b: SDK setup + live results (mediapp, 2026-12-19)
-`VS_DEVICE_HOST=ssh:mediapp node server/device-sdk-setup.mjs probe|install`. mediapp REUSES Android Studio's SDK (`C:\Users\Fugma\AppData\Local\Android\Sdk`) and its AVDs; install adds only scrcpy v5.1 (sha256 `c605b06a...78d4`, matches upstream SHA256SUMS.txt, verified on the remote before Expand-Archive) under `%USERPROFILE%\.vibesquad\tools\scrcpy`. Local/forge layout (JDK 17, cmdline-tools, platform-tools, emulator, one system image, AVD `vs_pixel_x86_64`, scrcpy) is implemented but NOT live-run. Re-running install is a no-op (`changed:false`, verified).
+`VS_DEVICE_HOST=ssh:mediapp node server/device-sdk-setup.mjs probe|install`. mediapp REUSES Android Studio's SDK (`C:\Users\alice\AppData\Local\Android\Sdk`) and its AVDs; install adds only scrcpy v5.1 (sha256 `c605b06a...78d4`, matches upstream SHA256SUMS.txt, verified on the remote before Expand-Archive) under `%USERPROFILE%\.vibesquad\tools\scrcpy`. Local/forge layout (JDK 17, cmdline-tools, platform-tools, emulator, one system image, AVD `vs_pixel_x86_64`, scrcpy) is implemented but NOT live-run. Re-running install is a no-op (`changed:false`, verified).
 
 Live probe (raw): adb 1.0.41, emulator 37.3.10.0, scrcpy 5.1 (matchesPin), AVDs `Pixel_10_Pro_XL, Pixel_10a, Wear_OS_Large_Round, drat_test`, `accel: {usable:true, kind:"WHPX", code:0, detail:"WHPX(10.0.26300) is installed and usable."}` (WHPX is already usable, so boot is NOT pending WHPX).
 
@@ -84,7 +84,7 @@ Cleanup verified after the run: no `adb`/`qemu`/`emulator` process and no listen
 Raw output (`VS_SMOKE_AVD=drat_test VS_DEVICE_HOST=ssh:mediapp node scripts/device-live-smoke.mjs`, the probe line is truncated to 400 chars):
 ```
 [   0.0s] host=ssh:mediapp adbPort=5137
-[   2.4s] probe: {"host":"ssh:mediapp","sdkRoot":"C:\\Users\\Fugma\\AppData\\Local\\Android\\Sdk","sdkPresent":true,"adb":{"path":"C:\\Users\\Fugma\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe","found":true,"version":"1.0.41"},"emulator":{"path":"C:\\Users\\Fugma\\AppData\\Local\\Android\\Sdk\\emulator\\emulator.exe","found":true,"version":"37.3.10.0"},"scrcpy":{"path":"C:\\Users\\Fugma\
+[   2.4s] probe: {"host":"ssh:mediapp","sdkRoot":"C:\\Users\\alice\\AppData\\Local\\Android\\Sdk","sdkPresent":true,"adb":{"path":"C:\\Users\\alice\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe","found":true,"version":"1.0.41"},"emulator":{"path":"C:\\Users\\alice\\AppData\\Local\\Android\\Sdk\\emulator\\emulator.exe","found":true,"version":"37.3.10.0"},"scrcpy":{"path":"C:\\Users\\alice\
 [   2.4s] PASS probe: sdk present
 [   2.4s] PASS probe: scrcpy at pin -- version=5.1
 [   8.0s] host.listDevices(): []
@@ -100,18 +100,18 @@ Raw output (`VS_SMOKE_AVD=drat_test VS_DEVICE_HOST=ssh:mediapp node scripts/devi
 [  37.5s] PASS forward removed
 [  41.8s] adb.exe processes while the ssh client is alive:
 18620 adb -L tcp:5137 fork-server server --reply-fd 256
-30340 "C:\Users\Fugma\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
+30340 "C:\Users\alice\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
 [  41.8s] SIGKILLed the local ssh client of the long-lived remote adb shell
 [  58.7s] adb.exe processes ~2s after the kill:
 18620 adb -L tcp:5137 fork-server server --reply-fd 256
-30340 "C:\Users\Fugma\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
+30340 "C:\Users\alice\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
 [  58.7s] adb.exe processes ~8s after the kill:
 18620 adb -L tcp:5137 fork-server server --reply-fd 256
-30340 "C:\Users\Fugma\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
+30340 "C:\Users\alice\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
 [  58.7s] adb.exe processes ~15s after the kill:
 18620 adb -L tcp:5137 fork-server server --reply-fd 256
-30340 "C:\Users\Fugma\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
-[  58.7s] FAIL sshd tears down the remote adb client after the ssh client dies (no lingering `adb -s .. shell sleep` client) -- LINGERING: 30340 "C:\Users\Fugma\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
+30340 "C:\Users\alice\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
+[  58.7s] FAIL sshd tears down the remote adb client after the ssh client dies (no lingering `adb -s .. shell sleep` client) -- LINGERING: 30340 "C:\Users\alice\AppData\Local\Android\Sdk\platform-tools\adb.exe" -P 5137 -s emulator-5554 shell sleep 90
 [  64.0s] listener on :41257 4s after killing the ssh client mid-forward: {"code":0,"addrs":[]}
 [  64.0s] (a forward the adb SERVER holds is expected to survive a killed client if it completed; it must be loopback-only and removable)
 [  64.0s] PASS mid-forward ssh kill leaves no non-loopback listener -- no listener
