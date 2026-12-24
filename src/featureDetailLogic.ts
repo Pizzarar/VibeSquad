@@ -13,7 +13,7 @@ import {
   type FeatureFinishedRow,
   type FeatureRowTiming,
 } from "./featureTimelineTiming.ts";
-import { formatTokens, formatUsd, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
+import { formatTokens, formatUsd, type SchedulerPromise, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
 import type { Member, TeamView } from "./teams.ts";
 
 export const FEATURE_STAGES = [
@@ -42,6 +42,22 @@ export type FeatureWorkerItem = {
   activity: string;
 };
 
+/** Another feature named on this page, for a link to it. */
+export type FeatureLinkRef = { key: string; name: string };
+
+/** What stands in the way right now. Null while nothing does. */
+export type FeatureHoldUp = {
+  kind: "you" | "parked" | "stopped" | "waits";
+  /** One plain sentence that adds to the line under the title. */
+  text: string;
+  waitsFor: FeatureLinkRef[];
+  /** Which question to open on the Decide page (kind "you" only). */
+  decide: { askId: string | null; key: string; workId: string | null; kind?: "held-work" | "blocked-work" | "proposal"; ambiguous: boolean } | null;
+};
+
+/** Something this feature has already turned out. `change` is the short id of the recorded change. */
+export type FeatureOutput = { text: string; timeLabel: string | null; change: string | null };
+
 export type FeatureDetailModel = {
   found: boolean;
   key: string;
@@ -58,6 +74,10 @@ export type FeatureDetailModel = {
   events: FeatureTimelineEvent[];
   spend: { usd: number | null; tokens: number | null; usdLabel: string | null; tokensLabel: string | null } | null;
   touches: { lanes: string[]; waitsFor: string[]; holdsUp: string[] } | null;
+  waitsFor: FeatureLinkRef[];
+  holdsUp: FeatureLinkRef[];
+  holdUp: FeatureHoldUp | null;
+  outputs: FeatureOutput[];
   /** `touches` as plain sentences. */
   touchesText: string | null;
   /** Scheduler work behind this feature: what Park would hold. */
@@ -90,10 +110,20 @@ function formatEventTime(ts: number, todayStartMs: number): string {
 
 /** Hold controls elsewhere in the app record their own button name; say what happened instead. */
 function plainCheckpoint(summary: string, actor: string | undefined): string {
+  const wave = /^wave unit ([a-z-]+)(?:\s+([A-Z][A-Z0-9_]+))?$/.exec(summary);
+  if (wave) return plainOutcome(wave[1], wave[2]);
   if (actor !== "scheduler") return summary;
   if (/^(hold|hold (card|lane|all) \(Shell v2\))$/i.test(summary)) return "Put on hold";
   if (/^park$/i.test(summary)) return "Parked";
   return summary;
+}
+
+/** The scheduler closes a work item with one outcome word and sometimes a code. */
+function plainOutcome(outcome: string, code?: string | null): string {
+  if (/^(landed|done|merged)$/i.test(outcome)) return "Finished";
+  if (code) return `Stopped: ${plainOwnerReason(code, code, { askOpen: false })}`;
+  if (/^needs-owner$/i.test(outcome)) return "Stopped, needs you";
+  return outcome ? `Stopped (${outcome.replace(/[-_]+/g, " ")})` : "Stopped";
 }
 
 function sentenceList(names: readonly string[]): string {
@@ -106,6 +136,15 @@ function touchesSentences(t: { lanes: string[]; waitsFor: string[]; holdsUp: str
     t.waitsFor.length ? `Waits for ${sentenceList(t.waitsFor)}.` : "",
     t.holdsUp.length ? `${sentenceList(t.holdsUp)} ${t.holdsUp.length > 1 ? "wait" : "waits"} for this one.` : "",
   ].filter(Boolean).join(" ");
+}
+
+/** Lists cut long names at 80 characters. The page has room for the whole recorded name. */
+function fullName(name: string, recorded: readonly (string | null | undefined)[]): string {
+  if (!name.endsWith("…")) return name;
+  const start = name.slice(0, -1).trimEnd();
+  const whole = recorded.map(raw => (raw ?? "").trim().replace(/\s+/g, " "))
+    .find(raw => raw.length <= 240 && raw.toLowerCase().startsWith(start.toLowerCase()));
+  return whole ? whole.charAt(0).toUpperCase() + whole.slice(1) : name;
 }
 
 const proposalIdOf = (raw: string | null | undefined) => (raw ?? "").trim().replace(/^proposal:/i, "").toLowerCase();
@@ -122,6 +161,9 @@ function proposalIdsFor(featureKey: string, linkedWork: readonly SchedulerWork[]
   }
   return [...ids];
 }
+
+/** The page shows the newest few and opens the rest on request. */
+const MAX_EVENTS = 200;
 
 function buildEventsForWork(
   workRows: readonly SchedulerWork[],
@@ -176,7 +218,7 @@ function buildEventsForWork(
     if (w.publish?.finishedAt) push(parseMs(w.publish.finishedAt), "Published");
     if (w.retired?.ts) {
       const outcome = (w.retired.outcome ?? "").trim().toLowerCase();
-      push(parseMs(w.retired.ts), outcome === "landed" || outcome === "done" ? "Finished" : outcome ? `Stopped (${outcome})` : "Stopped");
+      push(parseMs(w.retired.ts), plainOutcome(outcome, w.retired.reason && /^[A-Z][A-Z0-9_]+$/.test(w.retired.reason) ? w.retired.reason : null));
     }
   }
 
@@ -186,7 +228,7 @@ function buildEventsForWork(
   }
 
   raw.sort((a, b) => b.ts - a.ts);
-  return raw.slice(0, 12).map(ev => ({
+  return raw.slice(0, MAX_EVENTS).map(ev => ({
     ts: ev.ts,
     timeLabel: formatEventTime(ev.ts, todayStart),
     text: ev.text,
@@ -212,7 +254,7 @@ function buildWorkerItems(
     else if (badge.role === "reviewer" || timing?.isChecking) activity = "Reviewing the build";
     else if (agent?.pendingPermissions?.length) activity = "Waiting for your OK";
     else if (status === "running" || status === "busy" || status === "working" || status === "starting") activity = "Building";
-    else if (status === "idle") activity = "Idle";
+    else if (status === "idle") activity = "Waiting for its next step";
     return {
       id: badge.id,
       role: badge.role,
@@ -247,6 +289,92 @@ function computeSpend(workRows: readonly SchedulerWork[]): FeatureDetailModel["s
     usdLabel: hasUsd ? formatUsd(usd) : null,
     tokensLabel: hasTokens && tokens > 0 ? formatTokens(tokens) : null,
   };
+}
+
+const shortSha = (sha: string | null | undefined) => (/^[0-9a-f]{7,40}$/i.test((sha ?? "").trim()) ? (sha ?? "").trim().slice(0, 7).toLowerCase() : null);
+
+/** What this feature has turned out so far, newest first, from recorded changes only. */
+function buildOutputs(input: {
+  featureKey: string;
+  linkedWork: readonly SchedulerWork[];
+  promises: readonly SchedulerPromise[];
+  status: SchedulerStatus | null;
+  finishedRow: FeatureFinishedRow | null;
+  now: number;
+}): FeatureOutput[] {
+  const { featureKey, linkedWork, promises, status, finishedRow, now } = input;
+  const today = startOfTodayEtMs(now);
+  const merged = new Map<string, { ts: number | null; text: string }>();
+  // One change is often recorded twice (the work row and the merge history): it is one result, with the first time known.
+  const add = (sha: string | null | undefined, ts: number | null, text: string) => {
+    const change = shortSha(sha);
+    if (!change) return;
+    const had = merged.get(change);
+    if (!had) merged.set(change, { ts, text });
+    else if (had.ts === null) had.ts = ts;
+  };
+  for (const w of linkedWork) if (w.publish?.state === "published") add(w.publish.sha, parseMs(w.publish.finishedAt), "Went live");
+  for (const p of promises) if (p.landedSha) add(p.landedSha, parseMs(p.landedAt), p.landing === "part-landed" ? "Part of it was added to the project" : "Added to the project");
+  const workIds = new Set(linkedWork.map(w => w.workId.toLowerCase()));
+  const promiseIds = new Set(promises.map(p => proposalIdOf(p.proposalId)));
+  const key = featureKey.toLowerCase();
+  for (const u of status?.history?.units ?? []) {
+    if (!u.landedSha || !u.landedAt) continue;
+    const mine = key === `unit:${u.unit?.toLowerCase()}` || key === `sha:${u.landedSha.toLowerCase()}` || (!!u.runId && key === `run:${u.runId.toLowerCase()}`)
+      || (!!u.workId && workIds.has(u.workId.toLowerCase())) || (!!u.promiseId && promiseIds.has(proposalIdOf(u.promiseId)))
+      || merged.has(shortSha(u.landedSha) ?? "");
+    if (mine) add(u.landedSha, u.landedAt, "Added to the project");
+  }
+  const out: (FeatureOutput & { ts: number })[] = [...merged].map(([change, { ts, text }]) =>
+    ({ text, change, ts: ts ?? 0, timeLabel: ts === null ? null : formatEventTime(ts, today) }));
+  // Written but not merged yet.
+  const written = new Map<string, string>();
+  for (const w of linkedWork) for (const p of w.writerProvenance ?? []) {
+    const change = shortSha(p.sha);
+    if (change && !merged.has(change)) written.set(change, formatProviderName(p.family));
+  }
+  if (written.size && !finishedRow) {
+    const names = [...new Set([...written.values()].filter(Boolean))];
+    const count = `${written.size} ${written.size === 1 ? "change" : "changes"}`;
+    out.push({ ts: 0, timeLabel: null, change: written.size === 1 ? [...written.keys()][0] : null,
+      text: `${names.length ? `${sentenceList(names)} wrote ${count}` : `${count} written`}${merged.size ? "" : ", not in the project yet"}` });
+  }
+  return out.sort((a, b) => b.ts - a.ts).map(({ text, timeLabel, change }) => ({ text, timeLabel, change }));
+}
+
+function buildHoldUp(input: {
+  activeRow: FeatureRow | null;
+  comingRow: ComingRow | null;
+  stageId: FeatureStageId;
+  stageTone: FeatureStageTone;
+  linkedWork: readonly SchedulerWork[];
+  waitsFor: FeatureLinkRef[];
+  lastSignAt: number | null;
+  now: number;
+}): FeatureHoldUp | null {
+  const { activeRow, comingRow, stageId, stageTone, linkedWork, waitsFor, lastSignAt, now } = input;
+  const make = (kind: FeatureHoldUp["kind"], text: string, decide: FeatureHoldUp["decide"] = null): FeatureHoldUp => ({ kind, text, waitsFor, decide });
+  if (stageId === "live") return null;
+  if (comingRow?.awaitingOwnerOk) {
+    return make("you", "It starts once you say yes.", { askId: comingRow.key, key: comingRow.key, workId: null, kind: "proposal", ambiguous: false });
+  }
+  const heldAt = linkedWork.map(w => parseMs(w.heldAt) ?? parseMs(w.parkedAt)).filter((x): x is number => x !== null);
+  const since = heldAt.length ? ` since ${formatEventTime(Math.max(...heldAt), startOfTodayEtMs(now))}` : "";
+  if (linkedWork.length && linkedWork.every(w => w.state === "held" || (w.state === "parked" && !w.retired))) return make("parked", `On hold${since}.`);
+  if (stageTone === "bad") {
+    return make("stopped", lastSignAt === null ? "Nobody is moving it forward." : `Nobody is moving it forward. Last sign of work: ${formatEventTime(lastSignAt, startOfTodayEtMs(now))}.`);
+  }
+  if (activeRow?.state === "needs-owner" && stageId !== "try-it") {
+    const items = activeRow.actionableItems ?? [];
+    const one = items.length === 1 ? items[0] : null;
+    const workId = one && one.kind !== "ask-agent" ? one.id : activeRow.actionableWorkId ?? null;
+    return make("you", items.length > 1 ? `${items.length} questions wait for your answer.` : "It moves again once you answer.", {
+      askId: one?.kind === "held-work" ? `held:${one.id}` : one?.kind === "blocked-unit" ? `blocked:${one.id}` : one?.id ?? activeRow.ask?.id ?? null,
+      key: activeRow.key, workId, ambiguous: items.length > 1,
+      ...(one?.kind === "blocked-unit" ? { kind: "blocked-work" as const } : one?.kind === "held-work" || (!one && workId) ? { kind: "held-work" as const } : {}),
+    });
+  }
+  return waitsFor.length ? make("waits", "Another feature has to finish first.") : null;
 }
 
 /**
@@ -356,13 +484,15 @@ export function buildFeatureDetailModel(input: {
     const c = comingByKey.get(k);
     if (c) return c.name;
     const f = timingData.finishedRows.find(item => item.key === k);
-    if (f) return f.name;
-    return k;
+    return f?.name ?? "";
   };
+  const linkTo = (k: string): FeatureLinkRef => ({ key: k, name: nameForKey(k) });
 
   const laneName = (laneId: string): string => {
     const lane = view?.team.lanes.find(l => same(l.id, laneId));
-    return lane?.name || laneId;
+    const name = (lane?.name ?? "").trim();
+    // A bare handle ("hub-ui", "@ui") says nothing to the owner.
+    return /^@|^[a-z0-9]+(?:[-_][a-z0-9]+)+$/.test(name) ? "" : name;
   };
 
   const agentById = new Map<string, Member["agent"]>();
@@ -392,6 +522,10 @@ export function buildFeatureDetailModel(input: {
       events: [],
       spend: null,
       touches: null,
+      waitsFor: [],
+      holdsUp: [],
+      holdUp: null,
+      outputs: [],
       touchesText: null,
       workIds: [],
       proposalId: null,
@@ -409,7 +543,9 @@ export function buildFeatureDetailModel(input: {
   const workWave = linkedWork.map(w => w.waveNumber).find((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0);
   const waveNumber = workWave ?? (typeof projectWave === "number" && Number.isSafeInteger(projectWave) && projectWave > 0 ? projectWave : null);
 
-  const title = activeRow?.name ?? comingRow?.name ?? finishedRow?.name ?? "Feature";
+
+  const listName = activeRow?.name ?? comingRow?.name ?? finishedRow?.name ?? "Feature";
+  const title = fullName(listName, [...linkedWork.map(w => w.nextAction), ...(status?.promises ?? []).filter(p => same(p.project, projectId)).map(p => p.title)]);
 
   const { stageIndex, stageId, stageTone, subtitle } = featureStageFor({ activeRow, comingRow, finishedRow, timing, linkedWork, live });
   const canTryEarly = stageIndex >= 2;
@@ -437,8 +573,12 @@ export function buildFeatureDetailModel(input: {
       ? [comingRow.laneId]
       : [...new Set(linkedWork.map(w => w.lane).filter(Boolean))];
   const lanes = [...new Set(laneIds.map(laneName).filter(Boolean))];
-  const waitsFor = (timing?.dependsOn ?? []).map(nameForKey).filter(Boolean);
-  const holdsUp = (timing?.holdsUp ?? []).map(nameForKey).filter(Boolean);
+  // A finished feature holds nothing up any more.
+  const unfinished = (k: string) => rowByKey.has(k) || comingByKey.has(k);
+  const waitsForRefs = (timing?.dependsOn ?? []).filter(unfinished).map(linkTo).filter(x => x.name);
+  const holdsUpRefs = finishedRow && !activeRow ? [] : (timing?.holdsUp ?? []).filter(unfinished).map(linkTo).filter(x => x.name);
+  const waitsFor = waitsForRefs.map(x => x.name);
+  const holdsUp = holdsUpRefs.map(x => x.name);
   const touches = (lanes.length > 0 || waitsFor.length > 0 || holdsUp.length > 0)
     ? { lanes, waitsFor, holdsUp }
     : null;
@@ -459,6 +599,10 @@ export function buildFeatureDetailModel(input: {
     events,
     spend,
     touches,
+    waitsFor: waitsForRefs,
+    holdsUp: holdsUpRefs,
+    holdUp: buildHoldUp({ activeRow, comingRow, stageId, stageTone, linkedWork, waitsFor: waitsForRefs, lastSignAt: timing?.lastSignAt ?? null, now }),
+    outputs: buildOutputs({ featureKey, linkedWork, promises: proposalId ? proposalPromises : [], status, finishedRow, now }),
     touchesText: touches ? touchesSentences(touches) : null,
     workIds: linkedWork.map(w => w.workId),
     proposalId,

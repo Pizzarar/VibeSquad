@@ -8,6 +8,7 @@ import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrows
 import { featureTabId, resolveTabKind } from "../src/panes.ts";
 import { buildFeatureDetailModel } from "../src/featureDetailLogic.ts";
 import { parkControl, planFromProposal, sendParkRequests } from "../src/featurePageActions.ts";
+import { originFor, screenLabel } from "../src/featurePageBack.ts";
 import { etWallTimeToUtcMs } from "../src/featureTimelineTiming.ts";
 
 const pw = resolvePlaywright({ npx: false });
@@ -352,6 +353,59 @@ test("planFromProposal: keeps the recorded wording, and is null without a promis
   assert.equal(planFromProposal(undefined), null);
 });
 
+function modelFor(featureKey, edit = () => {}) {
+  const fixture = makeFixture();
+  edit(fixture);
+  return buildFeatureDetailModel({
+    featureKey, projectId: "vibesquad", pending: [], view: makeTeamView(fixture), now: DEMO_NOW, live: true,
+    status: { projects: { vibesquad: { waveNumber: 4 } }, work: fixture.work, laneNext: fixture.laneNext, promises: fixture.promises, history: fixture.history },
+  });
+}
+
+test("holdUp: names what is in the way, and is null when nothing is", () => {
+  assert.equal(modelFor("work:w-layout").holdUp, null);
+  const waits = modelFor("work:w-blocked-dep").holdUp;
+  assert.equal(waits.kind, "waits");
+  assert.deepEqual(waits.waitsFor.map(x => x.key), ["work:w-layout"]);
+  const held = modelFor("work:w-layout", f => { f.agents.length = 1; Object.assign(f.work[0], { state: "held", heldAt: iso(DEMO_NOW - 10 * MIN), dispatch: undefined }); });
+  assert.equal(held.holdUp.kind, "parked");
+  assert.match(held.holdUp.text, /^On hold since 8:26 PM ET\.$/);
+  assert.equal(modelFor("work:w-stalled").stageTone, "bad");
+  assert.equal(modelFor("work:w-stalled").holdUp.kind, "stopped");
+});
+
+test("outputs: recorded changes only, one line per change, nothing when none is recorded", () => {
+  assert.deepEqual(modelFor("work:w-layout").outputs, []);
+  const sha = "abcdef1234567890abcdef1234567890abcdef12";
+  const written = modelFor("work:w-layout", f => { f.work[0].writerProvenance = [{ sha, family: "claude" }]; }).outputs;
+  assert.deepEqual(written, [{ text: "Claude wrote 1 change, not in the project yet", timeLabel: null, change: "abcdef1" }]);
+  const landed = modelFor("unit:header-row", f => { f.history = { generatedAt: DEMO_NOW, units: [{ unit: "header-row", feature: "Header row", kind: "ui", writerStartAt: DEMO_NOW - 60 * MIN, lastEventAt: DEMO_NOW - 9 * MIN, landedAt: DEMO_NOW - 6 * MIN, landedSha: sha }] }; });
+  assert.equal(landed.stageId, "live");
+  assert.equal(landed.holdUp, null);
+  assert.deepEqual(landed.outputs, [{ text: "Added to the project", timeLabel: "8:30 PM ET", change: "abcdef1" }]);
+});
+
+test("so far: scheduler codes read as plain words, and a long name is not cut", () => {
+  const long = "Show every finished feature with the day it went live and the change that brought it into the project";
+  const model = modelFor("work:w-stalled", f => {
+    Object.assign(f.work[2], { nextAction: long, retired: undefined });
+    f.work[2].checkpoints = [{ ts: iso(DEMO_NOW - 40 * MIN), summary: "wave unit needs-owner PROMISE_UNAUTHORIZED", actor: "wave-loop" }];
+  });
+  const said = model.events.map(e => e.text).join("|");
+  assert.match(said, /Stopped: No approved Promise covered this start/);
+  assert.doesNotMatch(said, /wave unit|_/);
+  assert.doesNotMatch(model.title, /…$/);
+});
+
+test("Back: names the screen before the page, and nothing after a reload or direct link", () => {
+  assert.equal(screenLabel("?team=a&view=decisions"), "Decide");
+  assert.equal(screenLabel("?view=home"), "Home");
+  assert.equal(screenLabel("?team=a&agent=station%3Atimeline"), "Timeline");
+  assert.equal(screenLabel("?team=a&agent=rn-1"), "Back");
+  assert.equal(originFor("?team=a&agent=feature%3Awork%3Aw-1", "work:w-1"), null);
+  assert.deepEqual(originFor("?agent=feature%3Awork%3Aw-2", "work:w-1"), { label: "Back" });
+});
+
 test("no mock sample strings shipped in FeatureDetailView or featureDetail.css", () => {
   const tsx = fs.readFileSync(path.resolve("src/FeatureDetailView.tsx"), "utf8");
   const css = fs.readFileSync(path.resolve("src/featureDetail.css"), "utf8");
@@ -505,9 +559,10 @@ test("B3 Feature page browser: open from Timeline, Ask Overlord prefill, no fake
     const draftVal = await page.locator("#shell-v2-overlord-chat .composer textarea").inputValue();
     assert.match(draftVal, /About "/, "Ask Overlord should prefill chat composer");
 
-    // Back to Timeline works
+    // Back to Timeline works, with the same feature picked
+    assert.equal(await frame.getByTestId("fd-back").innerText(), "◀ Timeline");
     await frame.getByTestId("fd-back").click();
-    await page.getByTestId("feature-gantt").waitFor();
+    await page.locator('[data-feature="work:w-layout"][aria-pressed="true"]').waitFor({ timeout: 5_000 });
 
     // Skin off: FeatureTimelineView does NOT show fx-open-feature
     await page.evaluate(() => {
@@ -995,3 +1050,68 @@ for (const [how, openTimeline] of [
     });
   });
 }
+
+test("Feature page: hold-up links and actions work, Esc goes back, a failed refresh says so, and it fits 320px", { skip, timeout: 90_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+    let down = false;
+    const { page } = await openFixture(session, {
+      search: "/?team=vibesquad&focus=1&agent=" + encodeURIComponent("feature:work:w-blocked-dep"),
+      scheduler: (r, status) => (down ? r.fulfill({ status: 500, json: { ok: false } }) : r.fulfill({ json: status })),
+    });
+    const shot = async name => { if (SHOTS) { fs.mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: path.join(SHOTS, `${name}.png`) }); } };
+    const title = page.getByTestId("fd-title");
+    const hold = page.getByTestId("fd-holdup");
+    await hold.getByText("Another feature has to finish first").waitFor();
+    const first = await title.innerText();
+    // The feature it waits for opens, and Esc returns to this one.
+    await hold.locator(".fd-link").click();
+    await page.waitForFunction(was => document.querySelector('[data-testid="fd-title"]')?.textContent !== was, first);
+    assert.equal(await page.getByTestId("feature-detail").getAttribute("data-feature-key"), "work:w-layout");
+    await page.waitForTimeout(300);
+    await page.keyboard.press("Escape");
+    await page.locator('[data-feature-key="work:w-blocked-dep"]').waitFor({ timeout: 5_000 });
+
+    down = true;
+    await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+    await page.getByTestId("fd-stale").waitFor();
+    assert.equal(await title.innerText(), first, "the last known page stays");
+    down = false;
+    await page.getByTestId("fd-stale").getByRole("button").click();
+    await page.getByTestId("fd-stale").waitFor({ state: "detached" });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByTestId("fd-back").click(); // opened by link: Back falls to the Timeline
+    await page.locator('[data-feature="work:w-stalled"]').click();
+    await page.getByTestId("fg-open-feature").click();
+    await page.getByTestId("fd-ask-what").click();
+    await page.waitForTimeout(300);
+    assert.match(await page.locator("#shell-v2-overlord-chat .composer textarea").inputValue(), /What happened with "/);
+    await page.keyboard.press("Escape"); // the keyboard is in the chat now: the page stays
+    await page.waitForTimeout(200);
+    assert.equal(await page.getByTestId("feature-detail").count(), 1);
+    await shot("feature-stopped-1440");
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.waitForTimeout(300);
+    await shot("feature-stopped-320");
+    const over = await page.evaluate(() => { const b = document.querySelector(".fd-body"); return b ? b.scrollWidth - b.clientWidth : 0; });
+    assert.ok(over <= 0, `page scrolls sideways by ${over}px at 320`);
+  });
+});
+
+test("Feature page: Go to Decide opens Decide, and Back returns to the feature", { skip, timeout: 60_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+    const { page } = await openFixture(session, {
+      search: FEATURE_SEARCH,
+      scheduler: (r, status) => r.fulfill({ json: { ...status, work: status.work.map(w => (w.workId === "w-layout" ? { ...w, state: "needs-owner", dispatch: undefined } : w)) } }),
+    });
+    await page.getByTestId("fd-title").waitFor();
+    if (await page.getByTestId("fd-go-decide").count()) {
+      await page.getByTestId("fd-go-decide").click();
+      await page.getByTestId("feature-detail").waitFor({ state: "detached", timeout: 5_000 });
+      await page.waitForTimeout(400);
+      assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions");
+      await page.goBack();
+      await page.getByTestId("fd-title").waitFor({ timeout: 5_000 });
+    } else assert.fail("no Go to Decide: " + await page.getByTestId("feature-detail").innerText());
+  });
+});

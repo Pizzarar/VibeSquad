@@ -418,6 +418,95 @@ html[data-skin="final-mock"] .fd-park-error:empty {
   margin: 0;
 }
 
+/* What's holding it up */
+html[data-skin="final-mock"] .fd-holdup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 20px;
+  margin-bottom: 28px;
+  padding: 12px 16px;
+  background: var(--panel-hi, #33255c);
+  border-left: 4px solid var(--planned, #b896f5);
+}
+
+html[data-skin="final-mock"] .fd-holdup[data-kind="you"] {
+  border-left-color: var(--amber, #ffc46c);
+}
+
+html[data-skin="final-mock"] .fd-holdup[data-kind="stopped"] {
+  border-left-color: var(--hot-pink, #ff68a8);
+}
+
+html[data-skin="final-mock"] .fd-holdup-copy {
+  flex: 1 1 280px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+html[data-skin="final-mock"] .fd-holdup h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+html[data-skin="final-mock"] .fd-holdup p {
+  margin: 0;
+  color: var(--text, #f7f0ff);
+}
+
+html[data-skin="final-mock"] .fd-link {
+  display: inline;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  font-size: inherit;
+  color: var(--cyan-t, #4fd6cf);
+  text-align: left;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+html[data-skin="final-mock"] .fd-stale {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: var(--amber-t, #ffc46c);
+}
+
+html[data-skin="final-mock"] .fd-stale .fd-link {
+  margin-left: 8px;
+}
+
+html[data-skin="final-mock"] .fd-more {
+  margin-top: 10px;
+}
+
+/* Made so far */
+html[data-skin="final-mock"] .fd-made {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 14px;
+}
+
+html[data-skin="final-mock"] .fd-made li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 16px;
+}
+
+html[data-skin="final-mock"] .fd-made-when {
+  color: var(--muted, #b5a5d8);
+}
+
+html[data-skin="final-mock"] :is(.fd-title, .fd-subtitle, .fd-prose, .fd-event span) {
+  overflow-wrap: anywhere;
+}
+
 /* Light theme (Pastel Morning) overrides for 4.5:1 contrast */
 html[data-skin="final-mock"][data-theme="light"] .fd-prose,
 html[data-skin="final-mock"][data-theme="light"] .fd-subtitle,
@@ -438,6 +527,16 @@ html[data-skin="final-mock"][data-theme="light"] .fd-stage[data-tone="bad"] .fd-
 html[data-skin="final-mock"][data-plain="1"] .fd-stage-bar {
   border: 1px solid var(--line);
   box-sizing: border-box;
+}
+
+@media (max-width: 480px) {
+  html[data-skin="final-mock"] .fd-title {
+    font-size: 24px;
+  }
+
+  html[data-skin="final-mock"] .fd-stage-label {
+    font-size: 11px;
+  }
 }
 
 @media (max-width: 960px) {

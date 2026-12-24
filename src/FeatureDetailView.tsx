@@ -3,10 +3,16 @@
 // Strictly reuses featureDetailLogic + featureTimelineLogic + featureTimelineTiming + SchedulerStatus — no new server fields.
 // The plan, "Done when" and Park / Resume come from featurePageActions.ts. Sections without real data (diagram, per-line
 // passed/checking words, cost split) are omitted.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { buildFeatureDetailModel, FEATURE_STAGES } from "./featureDetailLogic.ts";
-import { parkControl, useFeaturePlan, useParkAction, type ParkControl } from "./featurePageActions.ts";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { buildFeatureDetailModel, FEATURE_STAGES, type FeatureLinkRef } from "./featureDetailLogic.ts";
+import { parkControl, useFeaturePlan, useTryBuild, useParkAction, type ParkControl } from "./featurePageActions.ts";
 import type { FeatureAgentBadge } from "./featureTimelineTiming.ts";
+import { cancelPick, noteOrigin, pickOnTimeline } from "./featurePageBack.ts";
+import { useOpenDecisions } from "./BoringDecisionDesk.tsx";
+import { openDecideAt } from "./decideLink.ts";
+import { formatEtTime } from "./featureTimelineTiming.ts";
+import { featureTabId, openAgent } from "./panes.ts";
+import { resolveTimelineDecideTarget } from "./ShellV2Timeline.tsx";
 import { usePendingPromises } from "./ShellV2PromiseTrack.tsx";
 import { useDeviceRole } from "./userName.ts";
 import { useRunnerLink } from "./WorkingSignal.tsx";
@@ -98,6 +104,19 @@ function useFeatureScheduler(projectId: string, active: boolean) {
   return { ...state, reload };
 }
 
+const EVENTS_SHOWN = 8;
+const WORKERS_SHOWN = 4;
+
+/** "A, B and C", each opening its own Feature page. */
+function FeatureLinks({ items }: { items: readonly FeatureLinkRef[] }) {
+  return <>{items.map((item, i) => (
+    <span key={item.key}>
+      {i > 0 && (i === items.length - 1 ? " and " : ", ")}
+      <button type="button" className="fd-link" onClick={() => openAgent(featureTabId(item.key))}>{item.name}</button>
+    </span>
+  ))}</>;
+}
+
 export function FeatureDetailView({
   project,
   projectName,
@@ -163,6 +182,60 @@ export function FeatureDetailView({
   const closeAsk = () => { setAsked(null); parkBtnRef.current?.focus(); };
   const parkWord = control?.action === "resume" ? "Resume" : "Park";
 
+  const openDecisions = useOpenDecisions();
+  const tryBuild = useTryBuild(project, owner && model.canTryEarly);
+  // "Try it early" with nothing built opens an empty page, so it is shown switched off instead. "Ready to try" always keeps its button.
+  const showTry = model.canTryEarly && !!onOpenTry && (tryBuild.build !== null || !tryBuild.known || model.stageId === "try-it");
+
+  // Several lists can be opened in full; each choice belongs to the feature on screen.
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  const isOpen = (list: string) => opened.has(`${featureKey}|${list}`);
+  const toggleList = (list: string) => setOpened(prev => {
+    const next = new Set(prev);
+    if (!next.delete(`${featureKey}|${list}`)) next.add(`${featureKey}|${list}`);
+    return next;
+  });
+  const moreButton = (list: string, total: number, shown: number) => total > shown && (
+    <button type="button" className="mock-t fd-more" data-testid={`fd-more-${list}`} aria-expanded={isOpen(list)} onClick={() => toggleList(list)}>
+      {isOpen(list) ? "Show fewer" : `Show all ${total}`}
+    </button>
+  );
+
+  // Read during the first draw for this feature: the app writes the page's own address right after it.
+  const origin = useMemo(() => noteOrigin(featureKey), [featureKey]);
+  const goBack = () => { if (origin) window.history.back(); else onBack(); };
+  const backLabel = origin?.label ?? "Timeline";
+  const backText = backLabel === "Back" ? "Go back" : `Back to ${backLabel}`;
+  useEffect(() => {
+    cancelPick();
+    return () => pickOnTimeline(featureKey);
+  }, [featureKey]);
+  const goBackRef = useRef(goBack);
+  goBackRef.current = goBack;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.repeat) return;
+      const at = document.activeElement;
+      // Only while the keyboard is on this page or nowhere: Esc in the chat, a menu or a dialog is theirs.
+      if (at && at !== document.body && !at.closest('[data-testid="feature-detail"], [data-testid="feature-detail-frame"]')) return;
+      if (document.querySelector('dialog[open], [role="dialog"], [role="menu"], details.shell-v2-cockpit-menu[open]')) return;
+      e.preventDefault();
+      goBackRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+
+  const openDecide = () => {
+    const target = model.holdUp?.decide;
+    openDecideAt(target ? resolveTimelineDecideTarget(target, {
+      project, openDecisions, pending: pending.rows, work: scheduler.status?.work ?? [], view: view ?? undefined, now,
+    }) : undefined);
+  };
+  const askWhatHappened = () => {
+    if (overlord) prefillOverlordChat(overlord.id, `What happened with "${model.title}"? ${model.subtitle}`.trim());
+  };
+
   const askOverlord = () => {
     if (!overlord) return;
     prefillOverlordChat(overlord.id, model.askContext);
@@ -199,7 +272,7 @@ export function FeatureDetailView({
         <span className="mock-rule" aria-hidden="true" />
       </div>
       <ul className="fd-workers">
-        {model.workers.map(w => (
+        {(isOpen("workers") ? model.workers : model.workers.slice(0, WORKERS_SHOWN)).map(w => (
           <li key={w.id} className="fd-worker">
             <img
               className="fd-mascot"
@@ -222,6 +295,26 @@ export function FeatureDetailView({
           </li>
         ))}
       </ul>
+      {moreButton("workers", model.workers.length, WORKERS_SHOWN)}
+    </section>
+  ) : null;
+
+  const madeSection = model.outputs.length > 0 ? (
+    <section key="made" className="fd-section" aria-labelledby="fd-sec-made" data-testid="fd-made">
+      <div className="fd-sec-head">
+        <h2 id="fd-sec-made" className="mock-px">Made so far</h2>
+        <span className="mock-rule" aria-hidden="true" />
+      </div>
+      <ul className="fd-made">
+        {model.outputs.map((out, i) => (
+          <li key={i}>
+            <span>{out.text}</span>
+            {(out.timeLabel || out.change) && (
+              <span className="fd-made-when">{[out.timeLabel, out.change && `change ${out.change}`].filter(Boolean).join(", ")}</span>
+            )}
+          </li>
+        ))}
+      </ul>
     </section>
   ) : null;
 
@@ -232,13 +325,14 @@ export function FeatureDetailView({
         <span className="mock-rule" aria-hidden="true" />
       </div>
       <ol className="fd-events">
-        {model.events.map((ev, i) => (
+        {(isOpen("events") ? model.events : model.events.slice(0, EVENTS_SHOWN)).map((ev, i) => (
           <li key={`${ev.ts}-${i}`} className="fd-event">
             <time dateTime={new Date(ev.ts).toISOString()}>{ev.timeLabel}</time>
             <span>{ev.text}</span>
           </li>
         ))}
       </ol>
+      {moreButton("events", model.events.length, EVENTS_SHOWN)}
     </section>
   ) : null;
 
@@ -263,24 +357,32 @@ export function FeatureDetailView({
         <h2 id="fd-sec-touches" className="mock-px">What it touches</h2>
         <span className="mock-rule" aria-hidden="true" />
       </div>
-      <p className="fd-prose fd-touches-text">{model.touchesText}</p>
+      <p className="fd-prose fd-touches-text">
+        {[
+          model.touches.lanes.length > 0 && <span key="part">Part of {model.touches.lanes.join(", ")}.</span>,
+          model.waitsFor.length > 0 && <span key="waits">Waits for <FeatureLinks items={model.waitsFor} />.</span>,
+          model.holdsUp.length > 0 && <span key="holds"><FeatureLinks items={model.holdsUp} /> {model.holdsUp.length > 1 ? "wait" : "waits"} for this one.</span>,
+        ].filter(Boolean).flatMap((part, i) => (i ? [" ", part] : [part]))}
+      </p>
     </section>
   ) : null;
 
-  const leftSections = [];
-  const rightSections = [];
+  const leftSections: ReactNode[] = [];
+  const rightSections: ReactNode[] = [];
   if (planSection || doneSection) {
     if (planSection) leftSections.push(planSection);
     if (doneSection) leftSections.push(doneSection);
+    if (madeSection) leftSections.push(madeSection);
     if (onItSection) rightSections.push(onItSection);
     if (soFarSection) rightSections.push(soFarSection);
     if (costSection) rightSections.push(costSection);
     if (touchesSection) rightSections.push(touchesSection);
   } else {
-    const rest = [onItSection, soFarSection, costSection, touchesSection].filter((s) => s !== null);
+    const rest = [madeSection, onItSection, soFarSection, costSection, touchesSection].filter((s) => s !== null);
     if (rest.length <= 1) {
       leftSections.push(...rest);
     } else if (soFarSection) {
+      if (madeSection) leftSections.push(madeSection);
       leftSections.push(soFarSection);
       if (onItSection) rightSections.push(onItSection);
       if (costSection) rightSections.push(costSection);
@@ -307,16 +409,17 @@ export function FeatureDetailView({
             type="button"
             className="mock-t"
             data-testid="fd-back"
-            onClick={onBack}
+            title={backText}
+            onClick={goBack}
           >
-            ◀ Timeline
+            ◀ {backLabel}
           </button>
           <button
             type="button"
             className="mock-t"
             data-testid="fd-ask-overlord"
             disabled={!overlord}
-            title={overlord ? "Prefill Overlord chat (does not send)" : "Start Overlord to ask in chat"}
+            title={overlord ? "Starts a message about this feature in the chat. You send it." : "Start Overlord to ask in chat"}
             onClick={askOverlord}
           >
             Ask Overlord
@@ -369,7 +472,7 @@ export function FeatureDetailView({
         {!owner ? (
           <div className="fd-empty" data-testid="fd-unavailable">
             <p>This feature is unavailable on this device. Only the owner's device can open it.</p>
-            <button type="button" className="mock-b2" onClick={onBack}>Back to Timeline</button>
+            <button type="button" className="mock-b2" onClick={goBack}>{backText}</button>
           </div>
         ) : !model.found && scheduler.error && !scheduler.status ? (
           <div className="fd-empty" data-testid="fd-load-error">
@@ -391,7 +494,7 @@ export function FeatureDetailView({
         ) : !model.found ? (
           <div className="fd-empty" data-testid="fd-not-found">
             <p>This feature is no longer in the timeline.</p>
-            <button type="button" className="mock-b2" onClick={onBack}>Back to Timeline</button>
+            <button type="button" className="mock-b2" onClick={goBack}>{backText}</button>
           </div>
         ) : (
           <>
@@ -399,12 +502,23 @@ export function FeatureDetailView({
               <div className="fd-hero-copy">
                 <h1 className="fd-title" data-testid="fd-title">{model.title}</h1>
                 <p className="fd-subtitle" data-testid="fd-subtitle">{model.subtitle}</p>
+                {scheduler.error && (
+                  <p className="fd-stale" role="status" data-testid="fd-stale">
+                    Couldn't refresh.{scheduler.loadedAt ? ` This is from ${formatEtTime(scheduler.loadedAt)} ET.` : ""}
+                    <button type="button" className="fd-link" aria-disabled={scheduler.loading || undefined}
+                      onClick={() => { if (!scheduler.loading) scheduler.reload(); }}>{scheduler.loading ? "Checking…" : "Check again"}</button>
+                  </p>
+                )}
               </div>
-              {model.canTryEarly && onOpenTry && (
+              {model.canTryEarly && onOpenTry && !showTry && (
+                <button type="button" className="mock-b2 fd-try-btn" data-testid="fd-try-none" disabled>No build to try yet</button>
+              )}
+              {showTry && (
                 <button
                   type="button"
                   className="mock-b1 fd-try-btn"
                   data-testid="fd-try-btn"
+                  title={tryBuild.build ? `Opens the newest build: ${tryBuild.build.label}` : undefined}
                   onClick={onOpenTry}
                 >
                   {model.tryLabel}
@@ -457,6 +571,29 @@ export function FeatureDetailView({
                 );
               })}
             </div>
+
+            {model.holdUp && (
+              <section className="fd-holdup" data-kind={model.holdUp.kind} aria-labelledby="fd-sec-holdup" data-testid="fd-holdup">
+                <div className="fd-holdup-copy">
+                  <h2 id="fd-sec-holdup">What's holding it up</h2>
+                  <p>
+                    {model.holdUp.text}
+                    {model.holdUp.kind === "parked" && control?.action === "resume" && control.reason ? ` ${control.reason}` : ""}
+                    {model.holdUp.waitsFor.length > 0 && <> Waits for <FeatureLinks items={model.holdUp.waitsFor} />.</>}
+                  </p>
+                </div>
+                {model.holdUp.kind === "you" && (
+                  <button type="button" className="mock-b1" data-testid="fd-go-decide" onClick={openDecide}>Go to Decide</button>
+                )}
+                {model.holdUp.kind === "stopped" && overlord && (
+                  <button type="button" className="mock-b1" data-testid="fd-ask-what" onClick={askWhatHappened}>Ask what happened</button>
+                )}
+                {model.holdUp.kind === "parked" && control?.action === "resume" && !asking && (
+                  <button type="button" className="mock-b1" data-testid="fd-holdup-resume" aria-disabled={park.busy || undefined}
+                    onClick={() => { if (!park.busy) setAsked({ key: featureKey, control }); }}>Resume</button>
+                )}
+              </section>
+            )}
 
             {(hasLeft || hasRight) && (
               <div className={`fd-grid${hasLeft && hasRight ? "" : " fd-grid-single"}`} data-testid="fd-grid">
