@@ -411,3 +411,19 @@ test("P2: the Setup Checklist has no Paseo item", () => {
   assert.doesNotMatch(fr, /Paseo|paseo/);
   assert.match(fr, /checklist-row-|<Row id="claude"/);
 });
+
+test("resetting a section leaves its hidden settings as they are", () => {
+  fresh();
+  const hidden = { "app.vibe": "fun", "layout.rightDockOpen": P.PREF_DEFAULTS["layout.rightDockOpen"] !== true, "layout.rightDockTab": "files", "keys.bindings": JSON.stringify({ search: ["Ctrl+Alt+S"] }) };
+  for (const [k, v] of Object.entries(hidden)) {
+    assert.equal(P.setPref(k, v), true, k);
+    assert.notEqual(P.getPref(k), P.PREF_DEFAULTS[k], `${k} differs from its default`);
+  }
+  P.setPref("app.density", "compact");
+  for (const section of ["app", "layout", "keys"]) {
+    const reset = P.resetSection(section);
+    assert.deepEqual(reset.filter((k) => P.prefDef(k).hidden), []);
+  }
+  assert.equal(P.getPref("app.density"), "comfortable");
+  for (const [k, v] of Object.entries(hidden)) assert.equal(P.getPref(k), v, k);
+});

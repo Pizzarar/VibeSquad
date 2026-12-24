@@ -10,7 +10,15 @@ export function resetNames(names: string[]): string {
   return shown.length > 1 ? `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}` : shown[0] ?? "";
 }
 
-/** Asks in the page instead of in a browser box. Focus starts on Cancel and returns to the button that asked. Escape answers this question only. */
+const QUESTION = "[data-page-question]";
+const ESCAPE_OWNERS = "dialog, [role='dialog'], details[open], [data-owns-escape]";
+
+/** A question is on screen, so Escape is its answer and not a way out of the page behind it. */
+export const pageQuestionOpen = () =>
+  [...document.querySelectorAll(QUESTION)].some(el => el.checkVisibility?.({ visibilityProperty: true }) !== false);
+
+/** Asks in the page instead of in a browser box. Focus starts on Cancel and returns to the button that asked.
+ *  Escape answers this question only, also when focus has moved elsewhere; an open menu or box holding the focus goes first. */
 export function InPageConfirm({ title, yes, trigger, onConfirm, onClose, testId, className = "", children }: {
   title: string;
   yes: string;
@@ -23,10 +31,31 @@ export function InPageConfirm({ title, yes, trigger, onConfirm, onClose, testId,
 }) {
   const cancel = useRef<HTMLButtonElement>(null);
   useEffect(() => { cancel.current?.focus(); }, []);
-  const close = () => { onClose(); trigger.current?.focus(); };
+  const root = useRef<HTMLDivElement>(null);
+  const close = () => {
+    const at = document.activeElement;
+    const mine = !at || at === document.body || root.current?.contains(at); // someone typing elsewhere keeps their place
+    onClose();
+    if (mine) trigger.current?.focus();
+  };
+  const escape = useRef(close);
+  escape.current = close;
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const el = root.current;
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || !el) return;
+      if (el.checkVisibility?.({ visibilityProperty: true }) === false) return;
+      const owner = event.target instanceof Element ? event.target.closest(ESCAPE_OWNERS) : null;
+      if (owner && !owner.contains(el)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      escape.current();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
   return (
-    <div className={`settings-reset-confirm small ${className}`.trim()} role="alertdialog" aria-label={title} data-testid={testId} data-owns-escape=""
-      onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); } }}>
+    <div ref={root} className={`settings-reset-confirm small ${className}`.trim()} role="alertdialog" aria-label={title} data-testid={testId} data-page-question="" data-owns-escape="">
       <span><b>{title}</b> {children}</span>
       <button type="button" className="btn small" data-testid={`${testId}-yes`} onClick={() => { onConfirm(); onClose(); }}>{yes}</button>
       <button type="button" ref={cancel} className="btn ghost small" onClick={close}>Cancel</button>

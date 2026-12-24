@@ -1099,6 +1099,7 @@ html[data-vibe="boring"][data-theme="light"] .boring-badge:not(.muted) { color: 
 
 /* R1 UX R31 M1: styles.css `:is(.badge, .def-badge, ...)` forces the pastel ink (#07040f) on every .def-badge; on the dark Normal panel that is 1.4:1. */
 html[data-vibe="boring"] .def-badge.def-badge { color: var(--text-1) !important; background: var(--surface-2); border: 1px solid var(--border); border-image: none; } /* flat fill: the pastel chip art under light text was unreadable; doubled class: beats the (0,3,0) :is/:not rule at styles.css:6163 */
+html[data-vibe="boring"] .settings-pane .pill.diag { color: var(--text-1) !important; } /* same pastel ink on the "available" pill beside the models */
 html[data-vibe="boring"] .def-badge.def-badge-warn { border-color: var(--pink-t); }
 
 /* Desk R2 Unit 2: Needs you = 2-line rows, hover menu, Done recently (src/BoringInbox.tsx); worker reason tint (src/BoringAde.tsx). */
@@ -2806,6 +2807,9 @@ html[data-vibe="boring"] .cmd-key-hint { color: var(--text-3); }
 html[data-vibe="boring"] .boring-palette-toast { color: var(--st-ok); }
 html[data-vibe="boring"] .boring-palette-toast[data-error] { color: var(--st-err); }
 html[data-vibe="boring"] .cmd-kind { min-width: 64px; color: var(--text-3); opacity: 1; }
+html[data-vibe="boring"] .cmd-chat-search .cmd-item .muted { color: var(--text-2); } /* the muted ink is under 4.5:1 here */
+html[data-vibe="boring"] .cmd-chat-search .cmd-empty .btn, html[data-vibe="boring"] .settings-reset-confirm .btn { background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; color: var(--text-1); }
+html[data-vibe="boring"] .cmd-chat-search .cmd-empty .btn:hover, html[data-vibe="boring"] .settings-reset-confirm .btn:hover { background: var(--surface-3); }
 
 /* @desk D4 r2 (UX R37): lean opt-in, quiet-lane fold, wide right rail, slim header */
 html[data-vibe="boring"] .boring-decision-head { align-items: center; }

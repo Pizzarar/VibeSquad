@@ -791,7 +791,7 @@ function TranscriptSearch({ members, onPick, onClose }: { members: Member[]; onP
   const box = <input ref={input} autoFocus data-testid="transcript-search-input" value={q} placeholder={plain ? "Search chats…" : "Search all transcripts…"} aria-label={plain ? "Search chats" : undefined} onChange={(e) => setQ(e.target.value)} />;
   return (
     <div className="modal-back" onMouseDown={onClose}>
-      <div className="cmd-palette" data-testid="transcript-search" role={plain ? "dialog" : undefined} aria-label={plain ? "Search chats" : undefined} onMouseDown={(e) => e.stopPropagation()}>
+      <div className="cmd-palette cmd-chat-search" data-testid="transcript-search" role={plain ? "dialog" : undefined} aria-label={plain ? "Search chats" : undefined} onMouseDown={(e) => e.stopPropagation()}>
         {plain ? <div className="boring-palette-input">{box}</div> : box}
         <div className="cmd-list">
           {busy && <div className="cmd-empty muted">Searching…</div>}
