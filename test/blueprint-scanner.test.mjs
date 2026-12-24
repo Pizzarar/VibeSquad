@@ -514,6 +514,36 @@ test("React reads a full-size file of openings that never close in one pass", ()
   }
 });
 
+test("React reads a full-size file of tab tables nested in each other in one pass", () => {
+  // Small first: slow code fails here in seconds instead of holding the suite for minutes.
+  for (const [size, limit] of [[128 * 1024, 1500], [1024 * 1024, 8000]]) {
+    for (const [open, close] of [
+      ['{title:"x",body:', "}"], ['{id:"x",label:"x",Body:', "}"], ['{label:"x",Body:', ',id:"x"}'], ['{id:"x",label:"x",Body:[', "]}"],
+      ['{id:"x",label:"x",Body(){return ', "}}"], ["{id(){return ", "}}"], ['{id:"x",label:"x",Body:[A,{id:"y",label:"y",Body:B},', "]}"],
+    ]) {
+      const depth = Math.floor(size / (open.length + close.length));
+      const source = "const A = 1, B = 2;" + open.repeat(depth) + "A" + close.repeat(depth);
+      const start = performance.now();
+      scanReact(new Map([["src/App.tsx", source]]), false);
+      const took = performance.now() - start;
+      assert.ok(took < limit, open + " at " + size + " bytes took " + Math.round(took) + " ms");
+    }
+  }
+});
+
+test("React finds the screen of a tab whose body holds other components and tabs of its own", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", 'import { Row } from "ui";\nimport { UsageView } from "./UsageView";\nimport { SpendView } from "./SpendView";\nimport { Plain } from "./Plain";\n' +
+    'const tabs = [\n  { id: "usage", label: "Usage", Body: () => <Row>' + "<Row />".repeat(300) + "<Plain /><UsageView /></Row> },\n" +
+    '  { id: "money", label: "Money", tabs: [{ id: "spend", label: "Spend", Body: SpendView }] },\n  { id: "none", label: "None", Body: Row },\n];\n' +
+    "export default function App() { return tabs; }");
+  put("src/Plain.tsx", "export function Plain() { return <p>Plain</p>; }");
+  put("src/UsageView.tsx", "export function UsageView() { return <p>Usage</p>; }");
+  put("src/SpendView.tsx", "export function SpendView() { return <p>Spend</p>; }");
+  assert.deepEqual(scanBlueprint(root).nodes.filter(({ kind }) => kind === "screen").map((node) => [node.label, node.meta?.title]).sort(),
+    [["App", undefined], ["SpendView", "Spend"], ["UsageView", "Usage"]]);
+});
+
 test("React reads past comments and regular expressions inside a template", (t) => {
   for (const part of ["cap // use `here\n", "cap.replace(/`/g, '')", "cap.replace(/[}/`]/g, '')", 'cap === "\\"`"', "cap /* ` */"]) {
     const { root, put } = fixture(t);

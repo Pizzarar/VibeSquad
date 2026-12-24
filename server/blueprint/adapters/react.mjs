@@ -270,14 +270,16 @@ function routeObject(tokens, index) {
   const close = tokens[index].close;
   if (close == null || !["path", "index", "id", "element", "Component", "children", "loader"].includes(
     literal(rawAt(tokens, index + 1)) ?? rawAt(tokens, index + 1))) return;
+  // Only how a value starts is ever read. Keeping all of it, or looking inside it, would read nested objects once per level.
   const props = new Map();
-  for (let i = index + 1; i < close; i++) {
+  for (let i = index + 1; i < close; i = (tokens[i].close ?? i) + 1) {
     const name = literal(tokens[i].raw) ?? tokens[i].raw;
     if (rawAt(tokens, i + 1) === ":") {
       const start = i + 2;
       i = start;
       while (i < close && rawAt(tokens, i) !== ",") i = (tokens[i].close ?? i) + 1;
-      props.set(name, tokens.slice(start, i));
+      props.set(name, tokens.slice(start, Math.min(i, start + 2)));
+      if (i >= close) break;
     }
   }
   if ((props.has("path") || props.has("index")) && (props.has("element") || props.has("Component") || props.has("children"))) return props;
@@ -388,7 +390,10 @@ function sourceModule(file, source) {
     if (declaration.name === defaultBinding) declaration.defaultExport = true;
     if (declaration.defaultExport || namedExports.has(declaration.name)) declaration.exported = true;
   }
-  return { file, source, tokens, imports, declarations, tags, routes, calls, screens: new Map(), bindings: new Map() };
+  const declared = new Map();
+  for (const declaration of declarations) if (!declared.has(declaration.name)) declared.set(declaration.name, declaration);
+  const defaultDeclaration = declarations.find(({ defaultExport }) => defaultExport);
+  return { file, source, tokens, imports, declarations, declared, defaultDeclaration, tags, routes, calls, screens: new Map(), bindings: new Map() };
 }
 
 const stem = (file) => posix.basename(file).replace(/\.[^.]+$/, "");
@@ -487,9 +492,23 @@ const idKeys = new Set(["id", "key", "path", "value"]);
 const titleKeys = new Set(["label", "title", "name"]);
 const bodyKeys = new Set(["Body", "body", "Component", "component", "element", "render", "view", "screen", "content"]);
 
-/** `{ label: "Usage", Body: UsageDashboard }`: an entry in a menu or tab table names the screen it opens. */
-function namedScreens(module) {
+// An entry opens one of the first components its body names. Tables nested in tables share their contents, so
+// reading every body to its end would read the innermost one once per level.
+const bodyLimit = 64;
+
+/**
+ * `{ label: "Usage", Body: UsageDashboard }`: an entry in a menu or tab table names the screen it opens.
+ * `canOpen` tells which names could be a screen at all; the others do not count towards the limit.
+ */
+function namedScreens(module, canOpen) {
   const { tokens } = module;
+  const names = [];
+  const before = new Uint32Array(tokens.length + 1); // How many of `names` come before each token.
+  tokens.forEach(({ raw }, i) => {
+    before[i] = names.length;
+    if (capitalized.test(raw) && ![".", "?."].includes(rawAt(tokens, i - 1)) && canOpen(raw)) names.push(raw);
+  });
+  before[tokens.length] = names.length;
   const found = [];
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i].raw !== "{" || tokens[i].close == null) continue;
@@ -511,8 +530,10 @@ function namedScreens(module) {
       while (end < tokens[i].close && tokens[end].raw !== ",") end = (tokens[end].close ?? end) + 1;
       body = { start: at + 2, end };
     }
-    if (title?.trim() && body) found.push({ title: title.trim(), id, line: tokens[i].line, names: [...new Set(tokens.slice(body.start, body.end)
-      .filter(({ raw }, n) => capitalized.test(raw) && ![".", "?."].includes(rawAt(tokens, body.start + n - 1))).map(({ raw }) => raw))] });
+    if (!title?.trim() || !body) continue;
+    const from = before[Math.min(body.start, body.end)];
+    found.push({ title: title.trim(), id, line: tokens[i].line,
+      names: [...new Set(names.slice(from, Math.min(before[body.end], from + bodyLimit)))] });
   }
   return found;
 }
@@ -637,7 +658,7 @@ export function scanReact(files, truncated) {
     const target = binding ? binding.target : module;
     if (!target || crashCatcher.test(name)) return;
     const declared = binding?.imported === "default"
-      ? target.declarations.find(({ defaultExport }) => defaultExport) : target.declarations.find((decl) => decl.name === (binding?.imported ?? name));
+      ? target.defaultDeclaration : target.declared.get(binding?.imported ?? name);
     const resolved = declared?.name ?? (binding?.imported === "default" ? stem(target.file) : binding?.imported ?? name);
     return target.screens.get(resolved) ?? (binding?.imported === "default" && target.screens.size === 1
       ? target.screens.values().next().value : undefined) ??
@@ -674,7 +695,9 @@ export function scanReact(files, truncated) {
   }
 
   for (const module of modules.values()) {
-    for (const { title, id, names, line } of namedScreens(module)) {
+    const canOpen = (name) => !crashCatcher.test(name) && (module.bindings.has(name)
+      ? Boolean(module.bindings.get(name).target) : module.screens.has(name) || module.declared.has(name));
+    for (const { title, id, names, line } of namedScreens(module, canOpen)) {
       const known = names.map((name) => component(module, name)).find(Boolean);
       const screen = known ?? (id ? names.map((name) => component(module, name, true)).find(Boolean) : undefined);
       if (!screen) continue;
