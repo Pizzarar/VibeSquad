@@ -22,7 +22,7 @@ import { isInboxLoadedOnce, refreshInboxCards, triageInbox, useInboxCards } from
 import type { InboxCard } from "./types";
 import { openAgent } from "./panes";
 import {
-  barPieces, FINISHED_FOLD_KEY, foldedLabel, leadPiece, MORE_FOLD_KEY, pieceUnit, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold,
+  barPieces, FINISHED_FOLD_KEY, foldedLabel, leadPiece, MORE_FOLD_KEY, pieceUnit, piecesDomId, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold,
 } from "./featureGanttOrder";
 import { noteOpenedFrom } from "./featurePageBack.ts";
 import "./featureGantt.css";
@@ -562,7 +562,7 @@ export function FeatureGantt({
   const renderGroup = (group: FeatureGroup): ReactNode => {
     const isSelected = selected?.key === group.key;
     const several = group.pieces.length > 1;
-    const piecesId = `fg-pieces-${group.key}`;
+    const piecesId = piecesDomId(group.key);
     const listedPieces = allPieces ? barPieces(group.pieces) : shownPieces(group.pieces, MAX_PIECES, pickedPiece?.key);
     const hiddenPieces = group.pieces.length - listedPieces.length;
     return [

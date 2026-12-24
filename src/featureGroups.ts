@@ -13,6 +13,7 @@
 // built, or live when history has its landing. Finished units, and units of a hidden lane, join a feature on the page and never add one.
 import { featureName, managedWorktree, OPEN_ROW_MS, workerWrites, type ActionableItem, type FeatureRow, type FeatureTimelineInput } from "./featureTimelineLogic.ts";
 import type { FeatureRowTiming, FeatureTimelineTiming } from "./featureTimelineTiming.ts";
+import type { SchedulerWork } from "./shellV2Logic.ts";
 import { isHiddenLane, type Member } from "./teams.ts";
 
 export type PieceState = "built" | "building" | "idle" | "notStarted" | "neverStarted" | "frozen" | "waiting" | "live";
@@ -232,13 +233,18 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       if (st === "error" || badges.get(id)?.frozen || row!.errors.some(e => e.id === id)) return "frozen";
       return st === "running" || st === "initializing" ? "building" : "idle";
     };
+    // With no agent to go by, the work item's own record speaks. A landing only history knows is added below.
+    const recordedState = (w: SchedulerWork | undefined): PieceState => {
+      if (w?.publish?.state === "published" || w?.retired?.outcome === "merged") return "live";
+      return low(w?.state) === "done" ? "built" : low(w?.state) === "queued" ? "notStarted" : "idle";
+    };
     const split = [...units].map(([unit, ids]) => {
       const w = works.get(unit);
       const mine = items.filter(a => (a.kind === "ask-agent" ? ids.includes(a.id) : low(a.id) === unit));
       const states = ids.map(stateOfAgent);
       if (mine.some(a => a.kind !== "ask-agent")) states.push("waiting");
       else if (w && ["blocked", "parked", "held"].includes(low(w.state))) states.push("frozen");
-      return draft(`${key}#${unit}`, titleOf(unit, ids) || name, states.length ? states.reduce(moreUrgent) : "idle", unit, ids, mine);
+      return draft(`${key}#${unit}`, titleOf(unit, ids) || name, states.length ? states.reduce(moreUrgent) : recordedState(w), unit, ids, mine);
     });
     // A check that names no unit here, a lead's question or a stop that belongs to no single unit still shows, under the row's own name.
     const left = [...loose, ...agentIds.filter(id => !workers.has(id))];

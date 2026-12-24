@@ -303,3 +303,20 @@ test("held work items of one promise each keep their own ask", () => {
   assert.deepEqual(only(out).pieces.map((p) => [p.state, p.actionableItems.map((i) => [i.id, i.text])]),
     [["waiting", [["w1", "Ready for you to try"]]], ["waiting", [["w2", "Pick a colour"]]]]);
 });
+
+test("a work item of a shared row with no agent reads as its record says: finished, live, not started or idle", () => {
+  const items = [
+    work("w-run", "running", { nextAction: "Run" }), work("w-done", "done", { nextAction: "Done" }), work("w-queued", "queued", { nextAction: "Queued" }),
+    work("w-live", "done", { nextAction: "Shipped", publish: { state: "published", sha: "a".repeat(40) } }),
+    work("w-landed", "done", { nextAction: "Landed" }), work("w-review", "evidence-ready", { nextAction: "Review" }),
+  ];
+  const history = [unit("w-landed", { landedAt: ago(1), landedSha: "d".repeat(40) })];
+  const members = [worker("a", { unit: "w-run" })], defs = [{ id: "core", name: "Core" }];
+  const { timing } = build({ members, work: items, history });
+  const row = timing.timeline.shown.find((r) => r.agentIds.includes("a"));
+  row.workIds = items.map((w) => w.workId);
+  const out = groupFeatures(timing, { projectId: P, status: { projects: {}, work: items }, history: { generatedAt: now, units: history },
+    views: [{ team: { id: P, lanes: defs }, lanes: [{ lane: defs[0], members }] }] });
+  const states = Object.fromEntries([...out.groups, ...out.live].flatMap((g) => g.pieces).filter((p) => p.key.startsWith(`${row.key}#`)).map((p) => [p.key.split("#")[1], p.state]));
+  assert.deepEqual(states, { "w-run": "building", "w-done": "built", "w-queued": "notStarted", "w-live": "live", "w-landed": "live", "w-review": "idle" });
+});

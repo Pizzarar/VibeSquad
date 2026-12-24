@@ -369,8 +369,11 @@ test("Timeline pieces: opening a feature picks none of them, and Hold acts only 
   await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");', agents }, async (page, holds) => {
     const gantt = page.getByTestId("feature-gantt");
     const row = gantt.locator(".fg-row", { hasText: "New look" });
-    await row.waitFor();
+    // Rows show before the status is in, and the first feature opens itself only once it is: pressing earlier would close it again.
+    await page.waitForFunction(() => /in \d+ feature/.test(document.querySelector('[data-testid="fg-asof"]')?.textContent ?? "")
+      && [...document.querySelectorAll(".fg-row")].some(r => /New look/.test(r.textContent ?? "") && r.querySelectorAll(".fg-seg").length === 3));
     if (await row.getAttribute("aria-expanded") !== "true") await row.click();
+    await gantt.locator('.fg-row[aria-expanded="true"]', { hasText: "New look" }).waitFor();
     const pieces = gantt.getByTestId("fg-piece");
     assert.equal(await pieces.count(), 3);
     assert.equal(await gantt.locator('.fg-piece[aria-pressed="true"]').count(), 0);
