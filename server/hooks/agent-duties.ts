@@ -42,6 +42,7 @@ import {
   formatDisplayTitle,
   isRetiredRole,
   laneCodeFor,
+  laneCodesForTeam,
   laneLeadMismatch,
   matchPathInRegistry,
   normalizeRoleLabel,
@@ -720,7 +721,7 @@ interface TeamDef {
   name?: string;
   vibeMode?: boolean;
   studioEnabled?: boolean;
-  lanes?: { id: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
+  lanes?: { id: string; name?: string; code?: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
   paths?: string[];
 }
 
@@ -1470,17 +1471,27 @@ async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string):
 }
 
 // Resolve a lane @code, alias, name or id strictly within `team` so cross-team handles never collide.
-// Fail closed ("") when the team is missing/ambiguous, the lane is removed, or lookup misses/is ambiguous.
+// Fail closed ("") when the team is missing/ambiguous, the lane is removed, or more than one live lane
+// in the team matches the handle by id, alias, name or code (stored or generated).
 function canonicalOverrideLane(rawLane: string, teams: ReturnType<typeof loadTeams>, team: string): string {
-  const s = String(rawLane ?? "").trim();
-  if (!s) return "";
+  const q = String(rawLane ?? "").trim().replace(/^@+/, "").trim().toLowerCase();
+  if (!q) return "";
   const teamLower = String(team ?? "").trim().toLowerCase();
   const matches = teams.filter((t) => String(t.id ?? "").trim().toLowerCase() === teamLower);
   if (matches.length !== 1) return "";
   const teamRec = matches[0];
-  const hit = findLaneInRegistry(s, [teamRec], teamRec.id);
-  if (hit && !isRemovedLane(hit.lane) && hit.lane?.id) return String(hit.lane.id).trim();
-  return "";
+  const liveLanes = (teamRec.lanes || []).filter((l) => !isRemovedLane(l));
+  const codes = laneCodesForTeam(teamRec);
+  const hits = liveLanes.filter((l) => {
+    if (String(l?.id ?? "").trim().toLowerCase() === q) return true;
+    if (Array.isArray(l?.aliases) && l.aliases.some((a) => String(a ?? "").trim().toLowerCase() === q)) return true;
+    if (String(l?.name ?? "").trim().toLowerCase() === q) return true;
+    const storedCode = String(l?.code ?? "").trim().toLowerCase();
+    const computedCode = l?.id != null ? String(codes[l.id] ?? "").trim().toLowerCase() : "";
+    return storedCode === q || computedCode === q;
+  });
+  if (hits.length !== 1) return "";
+  return String(hits[0]?.id ?? "").trim();
 }
 
 type IndependentDecisionResult =
@@ -1501,7 +1512,7 @@ async function independentDecision(
   const issued = Date.parse(ref);
   const now = Date.now();
   if (!Number.isFinite(issued) || new Date(issued).toISOString() !== ref) {
-    return { ok: false, detail: `invalid overrideAuthRef timestamp "${ref}"` };
+    return { ok: false, detail: `invalid overrideAuthRef timestamp (expected ISO UTC YYYY-MM-DDTHH:MM:SS.sssZ)` };
   }
   if (issued > now) return { ok: false, detail: `decision ${ref} is in the future` };
   if (now - issued >= REVIEW_OVERRIDE_MAX_WINDOW_MS) {

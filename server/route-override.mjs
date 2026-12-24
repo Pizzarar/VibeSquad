@@ -1,6 +1,7 @@
 // H1 (PLAN_PER_ROLES_LADDER_1125 R1 fix, idea-974): the label that carries a caller's own provider/model on a role-name
 // spawn from spawn_worker (server/mcp/tools.mjs) to the spawn hook (server/hooks/agent-duties.ts). Kept light: tools.mjs
 // loads it eagerly and must stay instant on `initialize` / `tools/list`. Routing itself: spawn-route.mjs roleSpawnProfile.
+import { UNASSIGNED_TEAM_ID } from "./identity.mjs";
 import { routeProviderFamily } from "./stakes-ladder.mjs";
 import { lineageOfModel, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel } from "./model-ids.mjs";
@@ -68,6 +69,7 @@ export const REVIEW_OVERRIDE_UNAUTHORIZED = "REVIEW_OVERRIDE_UNAUTHORIZED";
 export const REVIEW_DECISION_TTL_MS = 15 * 60_000;
 export const REVIEW_OVERRIDE_MAX_WINDOW_MS = 12 * 60 * 60_000;
 const UNASSIGNED_TEAM = "unassigned";
+const isUnassignedTeam = value => !value || value === UNASSIGNED_TEAM || value === UNASSIGNED_TEAM_ID;
 
 const field = value => typeof value === "string" ? value.trim() : "";
 
@@ -79,8 +81,8 @@ export async function reviewOverrideGrant({ caller, team, reason, ref, authorize
   const owner = caller?.kind === "owner";
   const callerTeam = field(caller?.team);
   const rawTeam = field(team);
-  const effectiveTeam = rawTeam && rawTeam !== UNASSIGNED_TEAM ? rawTeam : callerTeam;
-  const sameTeam = caller?.kind === "agent" && caller.id && effectiveTeam && effectiveTeam !== UNASSIGNED_TEAM && callerTeam === effectiveTeam;
+  const effectiveTeam = rawTeam && !isUnassignedTeam(rawTeam) ? rawTeam : callerTeam;
+  const sameTeam = caller?.kind === "agent" && caller.id && !isUnassignedTeam(effectiveTeam) && callerTeam === effectiveTeam;
   const id = owner ? "owner" : caller?.id || "unknown";
   let auth = "";
   let grantModel = "";
@@ -106,13 +108,13 @@ export async function reviewOverrideGrant({ caller, team, reason, ref, authorize
   } else if (cause === "missing-auth") {
     if (!caller) detail = "caller identity could not be verified";
     else if (caller.kind !== "agent" || !caller.id) detail = "caller is not owner or a verified agent";
-    else if (!effectiveTeam || effectiveTeam === UNASSIGNED_TEAM) detail = `caller ${caller.id} has no Squad team`;
+    else if (isUnassignedTeam(effectiveTeam)) detail = `caller ${caller.id} has no Squad team`;
     else if (callerTeam !== effectiveTeam) detail = `caller ${caller.id} team ${callerTeam || "none"} does not match target team ${effectiveTeam}`;
     else detail = `caller ${caller.id} (role=${caller.role || "unknown"}) is not owner/Overlord and supplied no overrideAuthRef`;
   } else if (cause === "invalid-decision") {
     if (decisionDetail) detail = decisionDetail;
     else if (!caller) detail = "caller identity could not be verified";
-    else if (!effectiveTeam || effectiveTeam === UNASSIGNED_TEAM) detail = `caller ${caller.id || "unknown"} has no Squad team`;
+    else if (isUnassignedTeam(effectiveTeam)) detail = `caller ${caller.id || "unknown"} has no Squad team`;
     else if (callerTeam !== effectiveTeam) detail = `caller ${caller.id} team ${callerTeam || "none"} does not match target team ${effectiveTeam}`;
     else detail = `decision ${reference} did not match a valid override-auth record`;
   }
