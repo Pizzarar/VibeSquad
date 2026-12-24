@@ -4921,31 +4921,15 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
       const reset = target === "reset-dispatch";
       if (reset ? !flags.attempt : !flags.cwd || !flags.targetBranch || (flags.retries != null && !/^[012]$/.test(flags.retries))) usage();
       if (flags.model || flags.provider) throw new Error("scheduler dispatch does not accept routing overrides");
-      if (!await hasOwnerProof(ctx)) throw new Error("scheduler dispatch requires owner proof");
-      const { dispatchUnit, getWork, resetDispatch } = await import("../server/studio-scheduler.mjs");
-      const { withWaveMutex } = await import("../server/wave-loop.mjs");
-      const rootDir = ctx.rootDir ?? ctx.env.VIBESQUAD_ROOT ?? LANE_SPEC_ROOT;
-      const opts = { rootDir, homeDir: ctx.env.VIBESQUAD_HOME };
-      const work = reset && getWork(value, opts);
-      const d = work && work.dispatch;
-      if (reset && !d && work.dispatchReset?.attempt === flags.attempt) {
-        if (flags.json) out(JSON.stringify({ workId: value, attempt: flags.attempt }) + "\n");
-        return 0;
+      if (reset) {
+        result = await postToVsServer(ctx, path + "/reset-dispatch", { attempt: flags.attempt });
+      } else {
+        const cwd = fs.realpathSync.native(flags.cwd);
+        const input = { cwd, targetBranch: flags.targetBranch, action: flags.action, kind: flags.kind,
+          retryCap: Number(flags.retries ?? 1), stakes: flags.stakes, stakesReason: flags.stakesReason,
+          ...(flags.runId !== undefined && { runId: String(flags.runId) }) };
+        result = await slotPool.withDispatchSlot(cwd, () => postToVsServer(ctx, path + "/dispatch", input), ctx.env);
       }
-      if (reset && d?.attempts.at(-1)?.id !== flags.attempt) throw new Error("DISPATCH_STALE");
-      const cwd = reset ? d.cwd : fs.realpathSync.native(flags.cwd);
-      const input = { cwd, targetBranch: flags.targetBranch, action: flags.action, kind: flags.kind,
-        retryCap: Number(flags.retries ?? 1), stakes: flags.stakes, stakesReason: flags.stakesReason,
-        ...(flags.runId !== undefined && { runId: String(flags.runId) }) };
-      result = await slotPool.withDispatchSlot(cwd, () => ctx.withBackend({ requireRunner: true }, async backend => {
-        if (reset) return resetDispatch(value, flags.attempt, { ...opts, backend });
-        if (!await backend.hookHost()) throw new Error("scheduler dispatch requires runner spawn guards");
-        return dispatchUnit(value, input, {
-          ...opts, backend, withWaveMutex,
-          spawnWorker: args => callTool({ ...ctx, rootDir, identity: { team: args.labels.team, lane: args.labels.lane } },
-            "spawn_worker", args),
-        });
-      }), ctx.env);
       if (flags.json) out(JSON.stringify(result) + "\n");
       return 0;
     }
@@ -4987,40 +4971,31 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
   return 0;
 }
 
-// Feature waves F1: `vs scheduler wave ...`. Owner shell only (commandScheduler's assertOwnerShell) plus owner proof for
-// every write. The owner ok is set here and nowhere else; no worker route reaches server/wave-loop.mjs.
+// Feature waves F1: `vs scheduler wave ...`. Owner shell only (commandScheduler's assertOwnerShell), routed as a
+// pure HTTP client over `/__vibesquad/scheduler/waves/...` (M2: CLI never imports studio-scheduler or wave-loop).
 async function commandSchedulerWave(flags, ctx, out) {
   const [, sub = "status", project, unit, extra] = flags._;
   const usage = () => { throw new Error("usage: vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | ok <project> <unit> --quote <owner words> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>"); };
   const withUnit = ["ok", "unok", "reset"].includes(sub);
   if (!project || extra || Boolean(unit) !== withUnit) usage();
-  const wave = await import("../server/wave-loop.mjs");
-  const rootDir = ctx.rootDir ?? ctx.env.VIBESQUAD_ROOT ?? LANE_SPEC_ROOT;
-  const opts = { rootDir, homeDir: ctx.env.VIBESQUAD_HOME, env: ctx.env };
-  if (sub !== "status" && !await hasOwnerProof(ctx)) throw new Error("vs scheduler wave requires owner proof");
+  const waveBase = "/__vibesquad/scheduler/waves/" + encodeURIComponent(project);
   let result;
-  if (sub === "status") result = wave.waveStatus(project, opts) ?? { project, wave: null };
+  if (sub === "status") result = await getFromVsServer(ctx, waveBase);
   else if (sub === "create") {
     if (!flags.file) usage();
-    result = await wave.createWave({ ...JSON.parse(fs.readFileSync(flags.file, "utf8")), project }, opts);
-  } else if (sub === "start") result = await wave.startWave(project, opts);
-  else if (sub === "remove") result = await wave.removeWave(project, opts);
+    result = await postToVsServer(ctx, waveBase + "/create", { ...JSON.parse(fs.readFileSync(flags.file, "utf8")), project });
+  } else if (sub === "start") result = await postToVsServer(ctx, waveBase + "/start", {});
+  else if (sub === "remove") result = await postToVsServer(ctx, waveBase + "/remove", {});
   else if (sub === "ok") {
     if (!flags.quote) usage();
-    result = await wave.setUnitOwnerOk(project, unit, { by: flags.by ?? "owner", quote: flags.quote }, opts);
-  } else if (sub === "unok") result = await wave.setUnitOwnerOk(project, unit, null, opts);
+    result = await postToVsServer(ctx, waveBase + "/units/" + encodeURIComponent(unit) + "/ok", { by: flags.by ?? "owner", quote: flags.quote });
+  } else if (sub === "unok") result = await postToVsServer(ctx, waveBase + "/units/" + encodeURIComponent(unit) + "/unok", {});
   else if (sub === "reset") {
     if (typeof flags.branch !== "string" || !flags.branch) usage();
-    result = await wave.resetWaveUnit(project, unit, { ...opts, branch: flags.branch });
+    result = await postToVsServer(ctx, waveBase + "/units/" + encodeURIComponent(unit) + "/reset", { branch: flags.branch });
   }
-  else if (sub === "tick") {
-    result = await ctx.withBackend({ requireRunner: true }, async backend => {
-      if (!await backend.hookHost()) throw new Error("scheduler wave tick requires runner spawn guards");
-      return wave.tick(project, { ...opts, backend,
-        spawnWorker: args => callTool({ ...ctx, rootDir, identity: { team: args.labels.team, lane: args.labels.lane } },
-          "spawn_worker", args) });
-    });
-  } else usage();
+  else if (sub === "tick") result = await postToVsServer(ctx, waveBase + "/tick", {});
+  else usage();
   if (flags.json) out(JSON.stringify(result) + "\n");
   else if (result?.units) {
     out([`${result.wave} ${result.project} -> ${result.integrationBranch} run ${result.runId ?? "none"}`,

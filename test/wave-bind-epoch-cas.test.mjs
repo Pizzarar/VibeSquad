@@ -199,13 +199,11 @@ function makeNonReentrantMutex() {
 test("ok, unok, rebind, and reset bump bindEpoch++ and mark old workId superseded in one mutate; grant, hook, and merge refuse superseded", async (t) => {
   const { dir, repoDir, baseSha, unitCwd, opts } = makeFixture(t);
   const { runId, work: w1 } = await seedWaveAndUnit(opts, baseSha, { bindEpoch: 1 });
-  // Create a unit commit on u1-branch and an integration worktree so mergeUnit reaches the CAS check.
+  // Create a unit commit on u1-branch so mergeUnit reaches the CAS check.
   writeFileSync(path.join(unitCwd, "u1.txt"), "u1 change\n");
   git(unitCwd, "add", "u1.txt");
   git(unitCwd, "commit", "-m", "u1 commit");
   const unitTip = git(unitCwd, "rev-parse", "HEAD");
-  const intWt = path.join(dir, "wt-int");
-  git(repoDir, "worktree", "add", intWt, INTEGRATION);
 
   // Helper to verify grant, hook, and merge ALL refuse a superseded row with WAVE_WORK_SUPERSEDED (409).
   const assertAllThreeRefuse = async (oldWorkId, expectedCode = "WAVE_WORK_SUPERSEDED") => {
@@ -241,13 +239,7 @@ test("ok, unok, rebind, and reset bump bindEpoch++ and mark old workId supersede
     const wave = state.waves[PROJECT];
     const uSnap = { ...wave.units[0], workId: oldWorkId, base: baseSha, branch: "u1-branch" };
     const receipt = { ok: true, workId: oldWorkId, branch: "u1-branch", targetBranch: INTEGRATION, base: baseSha, tip: unitTip };
-    const mergeRes = await mergeUnit(wave, uSnap, receipt, {
-      opts,
-      wb: {
-        integrationWorktree: async () => ({ path: intWt }),
-        mergeFastForward: () => { throw new Error("mergeFastForward must not run for superseded work"); },
-      },
-    });
+    const mergeRes = await mergeUnit(wave, uSnap, receipt, { opts });
     assert.equal(mergeRes?.stop, expectedCode, `mergeUnit must refuse ${oldWorkId} with ${expectedCode}`);
     assert.equal(mergeRes?.at, "merge");
     assert.equal(git(repoDir, "rev-parse", INTEGRATION), baseSha, "integration ref must stay unchanged");
@@ -1113,8 +1105,6 @@ test("M2/H1: crash at each migration step (before state write, between write and
     // Start wave, give fresh owner ok (clearing ownerOkStale), and drive tick -> dispatch -> merge.
     await startWave("VibeSquad", opts);
     await setUnitOwnerOk("VibeSquad", targetUnit.id, { by: "owner", quote: "ship imported unit" }, opts);
-    const intWt = path.join(homeDir, "wt-int");
-    git(repoDir, "worktree", "add", intWt, snapshot.integrationBranch);
     let unitTip = null;
     const tickRes = await tick("VibeSquad", {
       ...opts,
@@ -1125,7 +1115,6 @@ test("M2/H1: crash at each migration step (before state write, between write and
           git(repoDir, "worktree", "add", "-b", branch, wt, base);
           return { path: wt };
         },
-        integrationWorktree: () => ({ path: intWt }),
         dispatch: async (workId, input) => {
           writeFileSync(path.join(input.cwd, "imported.txt"), "done\n");
           git(input.cwd, "add", "imported.txt");

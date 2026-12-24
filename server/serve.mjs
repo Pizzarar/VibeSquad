@@ -13,6 +13,7 @@ import { loadTeamsRegistry } from "./identity.mjs";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { REAP_GUARD_STALE_MS, isLockStale, processStart, reapStaleLock } from "./file-lock.mjs";
 import { migrateWaveState } from "./studio-scheduler.mjs";
+import { reconcileWavesOnBoot } from "./wave-loop.mjs";
 import { pidAlive, readLock, tryCreateLock } from "../runner/lock.mjs";
 import {
   createVibesquadMiddleware,
@@ -645,6 +646,14 @@ if (isMain) {
     }
   } catch (err) {
     console.error("migrateWaveState failed (wave subsystem failed closed):", err?.message ?? err);
+  }
+  try {
+    const rec = await reconcileWavesOnBoot({ homeDir: vsHome(), rootDir, bootId: serverLock.bootId, backend: sharedRunnerBackend() });
+    if (rec?.errors?.length) {
+      console.error("reconcileWavesOnBoot flagged unsettled wave items:", JSON.stringify(rec.errors));
+    }
+  } catch (err) {
+    console.error("reconcileWavesOnBoot failed (server continues booting):", err?.message ?? err);
   }
   getApi();
   server.listen(port, "127.0.0.1", async () => {

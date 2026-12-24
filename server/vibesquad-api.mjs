@@ -53,6 +53,7 @@ import { vsHome } from "./schedules.mjs";
 import { readLeaveDigest } from "./leave-digest.mjs";
 import * as scheduler from "./studio-scheduler.mjs";
 import * as allocator from "./studio-allocator.mjs";
+import * as waveLoop from "./wave-loop.mjs";
 import {
   PreviewError,
   flipBackCommitment,
@@ -2533,19 +2534,132 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
         return sendJson(res, 409, { ok: false, code: "WAVE_MIGRATION_REQUIRED", error: `Legacy wave file for ${projectKey} has not been migrated yet` });
       }
     }
+    const makeServerSpawnWorker = (backend) => opts.spawnWorker ?? (async (args) => {
+      const { VS_TOOLS } = await import("./mcp/tools.mjs");
+      return VS_TOOLS.spawn_worker.run({
+        backend,
+        rootDir,
+        env: process.env,
+        cwd: args.cwd ?? rootDir,
+        identity: { team: args.labels?.team, lane: args.labels?.lane },
+      }, args);
+    });
+    const waveOpts = {
+      ...storage,
+      env: {},
+      ...(opts.teamsConfig ? { teamsConfig: opts.teamsConfig } : {}),
+      ...(opts.authorizePromiseFn ? { authorizePromiseFn: opts.authorizePromiseFn } : {}),
+      ...(opts.waveBackend ? { waveBackend: opts.waveBackend } : {}),
+      ...(opts.bootId !== undefined ? { bootId: opts.bootId } : {}),
+      appendLog: opts.appendLog ?? appendVsLogEntry,
+    };
     if (req.method === "GET") {
       const params = new URL(req.url, "http://x").searchParams;
       const filter = { ...storage, project: params.get("project"), lane: params.get("lane") };
       if (route === "/slots") return ok(allocator.studioSlots(storage));
       if (route === "/status") return ok(scheduler.schedulerStatus(filter));
       if (route === "/work") return ok({ work: scheduler.listWork(filter) });
+      const waveStatusMatch = route.match(/^\/waves\/([^/]+)$/);
+      if (waveStatusMatch) {
+        const project = decodeURIComponent(waveStatusMatch[1]);
+        const st = waveLoop.waveStatus(project, waveOpts) ?? { project, wave: null };
+        return sendFor(req, res, 200, st, rootDir);
+      }
       const match = route.match(/^\/work\/([^/]+)$/);
       if (match) return ok({ work: scheduler.getWork(match[1], storage) });
     } else if (req.method === "POST") {
       const body = await readCleanBody(req);
       if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "expected object" });
-      const deps = { ...storage, manageSlots: true, authorizePromiseFn: opts.authorizePromiseFn, backend: opts.backend ?? sharedRunnerBackend(), releaseWorkersFn: opts.releaseWorkersFn,
+      const backend = opts.backend ?? sharedRunnerBackend();
+      const deps = { ...storage, manageSlots: true, authorizePromiseFn: opts.authorizePromiseFn, backend, releaseWorkersFn: opts.releaseWorkersFn,
         appendLog: opts.appendLog ?? appendVsLogEntry };
+      const waveUnitMatch = route.match(/^\/waves\/([^/]+)\/units\/([^/]+)\/(ok|unok|reset)$/);
+      if (waveUnitMatch) {
+        const project = decodeURIComponent(waveUnitMatch[1]);
+        const unit = decodeURIComponent(waveUnitMatch[2]);
+        const action = waveUnitMatch[3];
+        if (action === "ok") {
+          const r = await waveLoop.setUnitOwnerOk(project, unit, { by: body.by ?? "owner", quote: body.quote, ...(body.at ? { at: body.at } : {}) }, waveOpts);
+          return sendFor(req, res, 200, r, rootDir);
+        }
+        if (action === "unok") {
+          const r = await waveLoop.setUnitOwnerOk(project, unit, null, waveOpts);
+          return sendFor(req, res, 200, r, rootDir);
+        }
+        if (action === "reset") {
+          const r = await waveLoop.resetWaveUnit(project, unit, { ...waveOpts, branch: body.branch });
+          return sendFor(req, res, 200, r, rootDir);
+        }
+      }
+      const waveActionMatch = route.match(/^\/waves\/([^/]+)\/(create|start|remove|tick)$/);
+      if (waveActionMatch) {
+        const project = decodeURIComponent(waveActionMatch[1]);
+        const action = waveActionMatch[2];
+        if (action === "create") {
+          const r = await waveLoop.createWave({ ...body, project }, waveOpts);
+          return sendFor(req, res, 200, r, rootDir);
+        }
+        if (action === "start") {
+          const r = await waveLoop.startWave(project, waveOpts);
+          return sendFor(req, res, 200, r, rootDir);
+        }
+        if (action === "remove") {
+          const r = await waveLoop.removeWave(project, waveOpts);
+          return sendFor(req, res, 200, r, rootDir);
+        }
+        if (action === "tick") {
+          if (!opts.waveBackend?.dispatch && typeof backend?.hookHost === "function" && !(await backend.hookHost())) {
+            return sendJson(res, 409, { ok: false, code: "HOOK_HOST_REQUIRED", error: "scheduler wave tick requires runner spawn guards" });
+          }
+          const r = await waveLoop.tick(project, {
+            ...waveOpts,
+            backend,
+            spawnWorker: makeServerSpawnWorker(backend),
+            ...(body.maxUnits != null ? { maxUnits: body.maxUnits } : {}),
+          });
+          return sendFor(req, res, 200, r, rootDir);
+        }
+      }
+      const workDispatchMatch = route.match(/^\/work\/([^/]+)\/(dispatch|reset-dispatch)$/);
+      if (workDispatchMatch) {
+        const workId = decodeURIComponent(workDispatchMatch[1]);
+        const action = workDispatchMatch[2];
+        if (action === "reset-dispatch") {
+          if (!body.attempt) return sendJson(res, 400, { ok: false, error: "attempt is required" });
+          const work = scheduler.getWork(workId, storage);
+          const d = work?.dispatch;
+          if (!d && work?.dispatchReset?.attempt === body.attempt) {
+            return sendFor(req, res, 200, { workId, attempt: body.attempt }, rootDir);
+          }
+          if (d?.attempts?.at(-1)?.id !== body.attempt) {
+            return sendJson(res, 409, { ok: false, code: "DISPATCH_STALE", error: "DISPATCH_STALE" });
+          }
+          const r = await scheduler.resetDispatch(workId, body.attempt, deps);
+          return sendFor(req, res, 200, r, rootDir);
+        }
+        if (body.model || body.provider) return sendJson(res, 400, { ok: false, error: "scheduler dispatch does not accept routing overrides" });
+        if (!body.cwd || !body.targetBranch) return sendJson(res, 400, { ok: false, error: "cwd and targetBranch are required" });
+        if (typeof backend?.hookHost === "function" && !(await backend.hookHost())) {
+          return sendJson(res, 409, { ok: false, code: "HOOK_HOST_REQUIRED", error: "scheduler dispatch requires runner spawn guards" });
+        }
+        const input = {
+          cwd: body.cwd,
+          targetBranch: body.targetBranch,
+          action: body.action,
+          kind: body.kind,
+          retryCap: Number(body.retryCap ?? 1),
+          stakes: body.stakes,
+          stakesReason: body.stakesReason,
+          ...(body.runId !== undefined ? { runId: String(body.runId) } : {}),
+          ...(opts.bootId !== undefined ? { bootId: opts.bootId } : {}),
+        };
+        const r = await scheduler.dispatchUnit(workId, input, {
+          ...deps,
+          withWaveMutex: waveLoop.withWaveMutex,
+          spawnWorker: makeServerSpawnWorker(backend),
+        });
+        return sendFor(req, res, 200, r, rootDir);
+      }
       if (route === "/allocate") return ok(await allocator.allocateSlots(body, deps));
       if (route === "/caps") return ok(await allocator.setStudioCaps(body, deps));
       if (route === "/work") return ok({ work: await scheduler.createWork(body, deps) });

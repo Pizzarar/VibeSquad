@@ -5,13 +5,13 @@
 // (`waiting-merge`); a unit that fails twice is parked, one that needs a decision goes to needs-owner, and the loop moves
 // on. Authority is the project's controller-run id (F2): a missing or replaced id stops the tick (CONTROLLER_STALE).
 import { execFileSync } from "node:child_process";
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { writeFileAtomic } from "./brief-write.mjs";
-import { FILE_LOCK_STALE_MS, isFileLockError, LOCK_TIMEOUT, withFileLock } from "./file-lock.mjs";
+import { FILE_LOCK_STALE_MS, isFileLockError, LOCK_TIMEOUT, processStart, withFileLock } from "./file-lock.mjs";
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
-import { requiresSeparateAuthority } from "./studio-allocator.mjs";
+import { recordWorkSpend, requiresSeparateAuthority } from "./studio-allocator.mjs";
 import {
   assertRunId, assertWaveStoreReady, assertWaveWorkPromise, checkWaveStoreReady, createWork, dispatchUnit,
   getWaveMigrationStatus, getWork, listWork, mutateWave, mutateWaveUnitOk, privateTeamsFile, projectPause,
@@ -52,7 +52,9 @@ const NEEDS_OWNER = new Set(["STALE_BRANCH", "AUTHORITY_REQUIRED", "OUTSIDE_REPO
 // `vs scheduler wave start` opens it, never a tick.
 const STOP_TICK = new Set(["CONTROLLER_STALE", "CONTROLLER_CHANGED", "LANE_NOT_OPEN", "SPEND_CAP",
   "WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_SPAWN_UNSETTLED",
-  "WAVE_MIGRATION_FAILED", "WAVE_STORE_CONFLICT", "WAVE_MIGRATION_REQUIRED"]);
+  "WAVE_MIGRATION_FAILED", "WAVE_STORE_CONFLICT", "WAVE_MIGRATION_REQUIRED",
+  "INTEGRATION_BRANCH_CHECKED_OUT", "MERGE_GUARD_COLLISION", "MERGE_IN_PROGRESS",
+  "INTEGRATION_FOREIGN", "INTEGRATION_REF_UNREADABLE", "MERGE_AUTHORITY_MOVED", "MERGE_TXN_ABORTED"]);
 /** Owner-facing hint per tick stop reason (status / CLI rendering). */
 export const STOP_HINTS = Object.freeze({
   LANE_NOT_OPEN: "the wave lane was never opened; run vs scheduler wave start <project>",
@@ -62,7 +64,16 @@ export const STOP_HINTS = Object.freeze({
   WAVE_STORE_CONFLICT: "legacy waves/<project>.json disagrees with state.waves; resolve the conflict before resuming",
   WAVE_MIGRATION_REQUIRED: "legacy waves/<project>.json has not been migrated yet; boot the server to migrate it first",
   WAVE_SPAWN_UNSETTLED: "a late or unsettled wave agent is still pending cancel; retry tick once the agent is cancelled or gone",
+  INTEGRATION_BRANCH_CHECKED_OUT: "the integration branch is checked out in a worktree; switch or remove that worktree before merging",
+  MERGE_GUARD_COLLISION: "merge guard commit collided with a previous or active guard; retry merge",
+  MERGE_IN_PROGRESS: "a mergeIntent is still open for this unit; reconcile or inspect before retrying",
+  INTEGRATION_FOREIGN: "integration branch moved to an unexpected commit outside this wave; inspect before resuming",
+  INTEGRATION_REF_UNREADABLE: "integration branch ref could not be read; inspect repository state before resuming",
+  MERGE_AUTHORITY_MOVED: "integration ref moved to unit tip while authority moved; inspect and reset or re-ok",
 });
+
+export const WAVE_GUARD_REF_PREFIX = "refs/vibesquad/wave-guard/";
+export const waveGuardRef = project => WAVE_GUARD_REF_PREFIX + keyOf(project);
 
 const home = opts => resolve(opts.homeDir || vibesquadHome());
 const wavesDir = opts => join(home(opts), "studio-scheduler", "waves");
@@ -585,6 +596,73 @@ function worktreeOf(git, branch) {
   return hit ? hit.split("\n")[0].slice("worktree ".length) : null;
 }
 
+function fullRefSha(git, fullRef) {
+  const line = git("for-each-ref", "--format=%(objectname)", fullRef);
+  if (!line || line.includes("\n")) return null;
+  return SHA_RE.test(line) ? line : null;
+}
+function deleteGuardRef(git, guardRef) {
+  try { git("update-ref", "-d", guardRef); return true; }
+  catch { return false; }
+}
+/**
+ * H1: create a unique empty-tree guard commit whose message embeds mergeIntent.id and bootId.
+ */
+export function createGuardCommit(cwd, { project, mergeIntentId, bootId }) {
+  const emptyTree = execFileSync("git", ["mktree"], {
+    cwd, input: "", encoding: "utf8", timeout: MERGE_GIT_TIMEOUT_MS, stdio: ["pipe", "pipe", "pipe"],
+  }).trim();
+  const msg = `wave-guard ${keyOf(project)} ${mergeIntentId} ${bootId ?? "no-boot"}`;
+  return execFileSync("git", [
+    "-c", "user.name=VibeSquad",
+    "-c", "user.email=wave-loop@vibesquad.local",
+    "-c", "commit.gpgsign=false",
+    "commit-tree", emptyTree, "-m", msg,
+  ], { cwd, encoding: "utf8", timeout: MERGE_GIT_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+/**
+ * H3: build the single atomic `git update-ref --stdin` transaction:
+ * start / update integration with expected-old / delete guard with expected-old (verifies guardSha atomically) / prepare / commit.
+ * Note: git update-ref --stdin forbids both `verify` and `delete` on the same ref in one transaction;
+ * `delete <guardRef> <guardSha>` atomically verifies `guardRef === guardSha` and deletes it at `prepare`/`commit`.
+ */
+export function buildMergeUpdateRefTxn({ guardRef, guardSha, integrationBranch, fromSha, toSha }) {
+  assertIntegrationBranch(integrationBranch);
+  if (!SHA_RE.test(guardSha ?? "") || !SHA_RE.test(fromSha ?? "") || !SHA_RE.test(toSha ?? "")) {
+    waveFail("invalid sha in merge update-ref transaction", "INVALID_WAVE", 400);
+  }
+  return [
+    "start",
+    `update refs/heads/${integrationBranch} ${toSha} ${fromSha}`,
+    `delete ${guardRef} ${guardSha}`,
+    "prepare",
+    "commit",
+    "",
+  ].join("\n");
+}
+export function execMergeUpdateRefTxn(cwd, txn, timeout = MERGE_GIT_TIMEOUT_MS) {
+  execFileSync("git", ["update-ref", "--stdin"], {
+    cwd, input: txn, encoding: "utf8", timeout, stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+export function readRunnerInstance(opts = {}) {
+  if (typeof opts.readRunnerInfo === "function") return opts.readRunnerInfo();
+  try {
+    const raw = readFileSync(join(home(opts), "runner.json"), "utf8");
+    const j = JSON.parse(raw);
+    if (!j || typeof j.pid !== "number") return null;
+    const pStart = (opts.getProcessStart ?? processStart)(j.pid);
+    return {
+      pid: j.pid,
+      startedAt: j.startedAt ?? null,
+      lockStartedAt: j.lockStartedAt ?? null,
+      ...(pStart ? { processStart: pStart } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function projectRepo(project, opts) {
   const hit = resolveTeam(teams(opts), project);
   const team = hit.kind === "found" ? hit.team : null;
@@ -609,24 +687,11 @@ function checkoutFault(path, branch, sha) {
 export const defaultWaveBackend = {
   /** `vs worktree create <branch> --base <sha>`: same managed sanctuary path and checks. */
   createWorktree: ({ repoRoot: repo, branch, base }) => createManagedWorktree(repo, branch, { baseRef: base }),
-  /** The integration branch's existing worktree, else a managed one checked out as-is. */
-  integrationWorktree: ({ repoRoot: repo, branch }) => ({ path: worktreeOf(gitIn(repo), branch) ?? createManagedWorktree(repo, branch).path }),
   createWork: (input, opts) => createWork(input, opts),
   getWork: (workId, opts) => getWork(workId, opts),
   listWork: (filter, opts) => listWork({ ...opts, ...filter }),
   retireWork: (workId, input, opts) => retireWork(workId, input, opts),
   dispatch: (workId, input, opts) => dispatchUnit(workId, input, { ...opts, withWaveMutex: opts.withWaveMutex ?? withWaveMutex }),
-  /** Fast-forward only, in the clean integration worktree. Never a merge commit, never forced. */
-  mergeFastForward: ({ cwd, branch, tip }) => {
-    const git = gitIn(cwd, MERGE_GIT_TIMEOUT_MS);
-    // Never a merge into anything but the checked-out integration branch (never master/main).
-    assertIntegrationBranch(branch);
-    if (git("symbolic-ref", "-q", "HEAD") !== "refs/heads/" + branch)
-      waveFail(`integration worktree is not on ${branch}`, "INTEGRATION_STALE_BRANCH", 409);
-    try { git("merge", "--ff-only", "--no-edit", tip); }
-    catch (e) { throw Object.assign(new Error("integration merge is not a fast-forward"), { code: "NON_FF", cause: e }); }
-    return git("rev-parse", "HEAD");
-  },
 };
 
 // --- tick -----------------------------------------------------------------------------------------------------------
@@ -778,6 +843,8 @@ async function runTick(project, opts) {
     }
     if (next.waiting) await saveUnit(next.id, { waiting: null });
     if (next.spawnClaim?.cancelPending) return stop("WAVE_SPAWN_UNSETTLED", { unit: next.id, at: "dispatch" });
+    if (next.spawnClaim?.reconcileError) return stop(next.spawnClaim.reconcileError, { unit: next.id, at: "dispatch" });
+    if (next.mergeIntent) return stop(next.mergeIntent.reconcileError ?? "MERGE_IN_PROGRESS", { unit: next.id, at: "merge" });
     ran++;
     const out = await runUnit(wave, next, intTip, { repo, git, wb, opts, log, saveUnit, retire });
     if (out?.stop) return stop(out.stop, { unit: next.id, at: out.at });
@@ -875,8 +942,10 @@ async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit, re
     catch (e) { return { stop: e.code ?? "CONTROLLER_STALE", at }; }
     let receipt = null, error = null;
     try {
+      const runnerInstance = opts.runnerInstance ?? readRunnerInstance(opts);
       receipt = await wb.dispatch(u.workId, { cwd: u.worktree, targetBranch: target, retryCap: wave.retryCap ?? 1,
-        stakes: wave.stakes ?? "normal", stakesReason: wave.stakesReason ?? undefined, runId: wave.runId },
+        stakes: wave.stakes ?? "normal", stakesReason: wave.stakesReason ?? undefined, runId: wave.runId,
+        bootId: opts.bootId ?? null, runnerInstance },
       { ...opts, backend: opts.backend, spawnWorker: opts.spawnWorker, withWaveMutex: opts.withWaveMutex ?? withWaveMutex });
     } catch (e) { error = e; }
     if (error && STOP_TICK.has(error.code)) return { stop: error.code, at };
@@ -893,64 +962,478 @@ async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit, re
 
 export async function mergeUnit(wave, u, receipt, ctx = {}) {
   const opts = ctx.opts ?? {};
-  const git = ctx.git ?? gitIn(projectRepo(wave.project, opts));
+  const repo = projectRepo(wave.project, opts);
+  const git = ctx.git ?? gitIn(repo);
   const wb = ctx.wb ?? { ...defaultWaveBackend, ...opts.waveBackend };
   const log = ctx.log ?? (async () => {});
   const saveUnit = ctx.saveUnit ?? (async () => {});
   const toOwner = ctx.toOwner ?? (async (status, code) => ({ status, code }));
   const retire = ctx.retire ?? (async () => true);
   const { project, integrationBranch: target } = wave;
+  assertIntegrationBranch(target);
   const tip = refSha(git, u.branch);
   if (receipt.branch !== u.branch || receipt.targetBranch !== target || receipt.base !== u.base || receipt.tip !== tip ||
       receipt.workId !== u.workId) return toOwner("needs-owner", "RECEIPT_MISMATCH");
   if (refSha(git, target) !== u.base) return toOwner("needs-owner", "STALE_BRANCH");
   if (!isAncestor(git, u.base, tip)) return toOwner("needs-owner", "NON_FF");
-  let path;
-  try { ({ path } = await wb.integrationWorktree({ repoRoot: projectRepo(project, opts), branch: target })); }
-  catch (e) { return { stop: "INTEGRATION_WORKTREE", at: "merge" }; }
-  const fault = checkoutFault(path, target, u.base);
-  if (fault) return { stop: "INTEGRATION_" + fault, at: "merge" };
-  // The merge runs under the scheduler state lock, right after the run-id check on a state read inside that same lock:
-  // a re-flip or revert-all (setControllerRun takes this lock) either lands before the check (stale: no merge) or waits
-  // until the ref has moved. That is why the git call must sit inside the lock. Kept short: one sync `merge --ff-only` in
-  // an already clean worktree (MERGE_GIT_TIMEOUT_MS per git call, well under FILE_LOCK_STALE_MS), no network, nothing
-  // else under the lock. Ownership is re-checked after the merge (r1 M3): a holder reaped mid-merge has moved the ref
-  // without the lock, so that is needs-owner MERGE_LOCK_LOST, never a success.
-  // Lock order: the tick lock (held by the caller) -> withWaveMutex(project) -> the state lock. Nothing under the state
-  // lock takes withWaveMutex or the tick lock, and dispatchUnit (which takes withWaveMutex and the state lock itself) never
-  // runs inside it.
-  let merged;
-  try {
-    merged = await (opts.withWaveMutex ?? withWaveMutex)(keyOf(project), () => withFileLock(stateFile(opts), lock => {
-      const state = readSchedulerState(opts);
-      requireRun(project, wave, state);
-      assertWaveWorkPromise(state, state.work?.[u.workId], undefined, { stage: "merge", targetBranch: target, homeDir: opts.homeDir });
-      lock.assertOwned();
-      const sha = wb.mergeFastForward({ cwd: realpathSync.native(path), branch: target, base: u.base, tip });
-      if (!lock.stillOwned())
-        throw Object.assign(new Error("scheduler state lock lost during the integration merge"), { code: "MERGE_LOCK_LOST", sha });
-      return sha;
-    }));
-  } catch (e) {
-    if (e?.code === "MERGE_LOCK_LOST") {
-      await saveUnit(u.id, { tip: refSha(git, target) });
-      return toOwner("needs-owner", "MERGE_LOCK_LOST");
+
+  const projectKey = keyOf(project);
+  const guardRef = waveGuardRef(project);
+  const bootId = opts.bootId ?? null;
+  const mutex = opts.withWaveMutex ?? withWaveMutex;
+
+  return mutex(projectKey, async () => {
+    // 1. Pre-check authority, promise binding, ancestry, and worktree checkout (H2).
+    const preState = readSchedulerState(opts);
+    try {
+      requireRun(project, wave, preState);
+      assertWaveWorkPromise(preState, preState.work?.[u.workId], undefined, { stage: "merge", targetBranch: target, homeDir: opts.homeDir });
+    } catch (e) {
+      if (["WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_EPOCH_MISSING", "WAVE_SPAWN_UNSETTLED", "WAVE_WORK_MISSING"].includes(e?.code)) {
+        return { stop: e.code, at: "merge" };
+      }
+      if (e?.code === "PROMISE_STALE") return toOwner("needs-owner", "PROMISE_STALE");
+      if (e?.code === "CONTROLLER_STALE") return { stop: "CONTROLLER_STALE", at: "merge" };
+      throw e;
     }
-    if (["WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_EPOCH_MISSING", "WAVE_SPAWN_UNSETTLED", "WAVE_WORK_MISSING"].includes(e?.code)) {
-      return { stop: e.code, at: "merge" };
+    const curUnit = preState.waves?.[projectKey]?.units?.find(x => x.id === u.id);
+    if (curUnit?.mergeIntent) return { stop: "MERGE_IN_PROGRESS", at: "merge" };
+    if (refSha(git, target) !== u.base) return toOwner("needs-owner", "STALE_BRANCH");
+    if (!isAncestor(git, u.base, tip)) return toOwner("needs-owner", "NON_FF");
+    if (worktreeOf(git, target)) {
+      return { stop: "INTEGRATION_BRANCH_CHECKED_OUT", at: "merge" };
     }
-    if (e?.code === "PROMISE_STALE") return toOwner("needs-owner", "PROMISE_STALE");
-    if (e?.code === "CONTROLLER_STALE") return { stop: "CONTROLLER_STALE", at: "merge" };
-    if (isFileLockError(e)) return { stop: "STATE_BUSY", at: "merge" };
-    if (e?.code === "AUTHORITY_REQUIRED" || String(e?.code ?? "").startsWith("INTEGRATION_")) return { stop: e.code, at: "merge" };
-    if (e?.code === "NON_FF") return toOwner("needs-owner", "NON_FF");
-    throw e;
+
+    // 2. H1: Create unique guard commit carrying mergeIntent.id and bootId; refuse any reused/colliding guardSha.
+    const mergeIntentId = opts.mergeIntentId ?? randomUUID();
+    const createGuard = opts.waveHooks?.createGuardCommit ?? createGuardCommit;
+    const guardSha = await createGuard(repo, { project, mergeIntentId, bootId });
+    const existingGuardSha = fullRefSha(git, guardRef);
+    if (!SHA_RE.test(guardSha ?? "") || guardSha === curUnit?.lastGuardSha || (existingGuardSha && existingGuardSha === guardSha)) {
+      return { stop: "MERGE_GUARD_COLLISION", at: "merge" };
+    }
+    git("update-ref", guardRef, guardSha);
+    await opts.waveHooks?.afterGuardWritten?.({ guardRef, guardSha, mergeIntentId, bootId });
+
+    // 3. Persist mergeIntent inside mutateWave (re-verifying authority + CAS under the state lock).
+    let mergeIntent = null;
+    try {
+      await updateWaveState(project, "wave-merge-open", opts, (w, state) => {
+        if (!w) waveFail("no wave for project", "NO_WAVE", 404);
+        requireRun(project, w, state);
+        const { unit } = assertWaveWorkPromise(state, state.work?.[u.workId], undefined, { stage: "merge", targetBranch: target, homeDir: opts.homeDir });
+        if (unit.mergeIntent) waveFail("merge already in progress", "MERGE_IN_PROGRESS", 409);
+        mergeIntent = {
+          id: mergeIntentId,
+          workId: u.workId,
+          epoch: unit.bindEpoch,
+          bootId,
+          runId: w.runId,
+          fromSha: u.base,
+          toSha: tip,
+          guardSha,
+          branch: target,
+          openedAt: now(opts),
+        };
+        unit.mergeIntent = mergeIntent;
+        unit.lastGuardSha = guardSha;
+        return w;
+      });
+    } catch (e) {
+      deleteGuardRef(git, guardRef);
+      if (["WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_EPOCH_MISSING", "WAVE_SPAWN_UNSETTLED", "WAVE_WORK_MISSING", "MERGE_IN_PROGRESS"].includes(e?.code)) {
+        return { stop: e.code, at: "merge" };
+      }
+      if (e?.code === "PROMISE_STALE") return toOwner("needs-owner", "PROMISE_STALE");
+      if (e?.code === "CONTROLLER_STALE") return { stop: "CONTROLLER_STALE", at: "merge" };
+      if (isFileLockError(e)) return { stop: "STATE_BUSY", at: "merge" };
+      throw e;
+    }
+    await opts.waveHooks?.afterMergeIntentPersisted?.({ mergeIntent, guardRef, guardSha });
+
+    // 4. H3: Single atomic `git update-ref --stdin` transaction.
+    const txn = buildMergeUpdateRefTxn({ guardRef, guardSha, integrationBranch: target, fromSha: u.base, toSha: tip });
+    await opts.waveHooks?.beforeUpdateRefTxn?.({ txn, guardRef, guardSha, mergeIntent });
+    const runTxn = opts.waveHooks?.execUpdateRefTxn ?? execMergeUpdateRefTxn;
+    try {
+      await runTxn(repo, txn, MERGE_GIT_TIMEOUT_MS);
+    } catch (e) {
+      deleteGuardRef(git, guardRef);
+      const afterSha = refSha(git, target);
+      if (afterSha === u.base) {
+        await updateWaveState(project, "wave-merge-abort", opts, w => {
+          const unit = w?.units?.find(x => x.id === u.id);
+          if (unit?.mergeIntent?.id === mergeIntentId) unit.mergeIntent = null;
+          return w;
+        });
+        return { stop: "MERGE_TXN_ABORTED", at: "merge" };
+      }
+      if (afterSha !== tip) {
+        return toOwner("needs-owner", "STALE_BRANCH");
+      }
+    }
+    await opts.waveHooks?.afterUpdateRefTxn?.({ mergeIntent, guardRef, guardSha });
+
+    if (refSha(git, target) !== tip) {
+      deleteGuardRef(git, guardRef);
+      return toOwner("needs-owner", "NON_FF");
+    }
+
+    // 5. H2 Post-check: re-check `git worktree list --porcelain` after the move.
+    // If the branch was checked out in between: keep the new tip, clear mergeIntent, set visible needs-owner
+    // INTEGRATION_BRANCH_CHECKED_OUT, retire work parked, do NOT report clean success, and NEVER reset that tree.
+    const racedWorktree = worktreeOf(git, target);
+    if (racedWorktree) {
+      await updateWaveState(project, "wave-merge-checked-out", opts, w => {
+        const unit = w?.units?.find(x => x.id === u.id);
+        if (unit) {
+          unit.mergeIntent = null;
+          unit.tip = tip;
+          unit.status = "needs-owner";
+          unit.reason = "INTEGRATION_BRANCH_CHECKED_OUT";
+          unit.needsOwner = true;
+          unit.updatedAt = now(opts);
+        }
+        return w;
+      });
+      Object.assign(u, { status: "needs-owner", tip, reason: "INTEGRATION_BRANCH_CHECKED_OUT", needsOwner: true, mergeIntent: null });
+      await log({ event: "needs-owner", unit: u.id, code: "INTEGRATION_BRANCH_CHECKED_OUT", workId: u.workId, worktree: racedWorktree });
+      try { await wb.retireWork(u.workId, { outcome: "parked", reason: "INTEGRATION_BRANCH_CHECKED_OUT" }, opts); }
+      catch (err) { console.warn(`wave-loop: retire ${u.workId} failed after raced checkout: ${err?.message}`); }
+      return { stop: "INTEGRATION_BRANCH_CHECKED_OUT", at: "merge" };
+    }
+
+    // 6. Clean completion.
+    await updateWaveState(project, "wave-merge-complete", opts, w => {
+      const unit = w?.units?.find(x => x.id === u.id);
+      if (unit) {
+        unit.mergeIntent = null;
+        unit.status = "merged";
+        unit.tip = tip;
+        unit.mergedAt = now(opts);
+        unit.reason = null;
+        unit.needsOwner = false;
+        unit.updatedAt = now(opts);
+      }
+      return w;
+    });
+    Object.assign(u, { status: "merged", tip, reason: null, mergeIntent: null });
+    await log({ event: "merged", unit: u.id, workId: u.workId });
+    if (!(await retire(u))) return { stop: "RETIRE_FAILED", at: "retire" };
+  });
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return e?.code === "EPERM"; }
+}
+
+function isRunnerProvenDead(oldRunner, curRunner, opts = {}) {
+  if (!oldRunner || typeof oldRunner.pid !== "number") return false;
+  const aliveFn = opts.isPidAlive ?? pidAlive;
+  const pStartFn = opts.getProcessStart ?? processStart;
+  const pidDead = !aliveFn(oldRunner.pid);
+  let startMismatch = false;
+  if (!pidDead && oldRunner.processStart) {
+    const curStart = pStartFn(oldRunner.pid);
+    if (curStart && curStart !== oldRunner.processStart) startMismatch = true;
   }
-  if (merged !== tip || refSha(git, target) !== tip) return toOwner("needs-owner", "NON_FF");
-  await saveUnit(u.id, { status: "merged", tip, mergedAt: now(opts), reason: null });
-  Object.assign(u, { status: "merged", tip, reason: null });
-  await log({ event: "merged", unit: u.id, workId: u.workId });
-  if (!(await retire(u))) return { stop: "RETIRE_FAILED", at: "retire" };
+  if (!pidDead && !startMismatch) return false;
+  if (curRunner && curRunner.pid === oldRunner.pid &&
+      (!oldRunner.lockStartedAt || curRunner.lockStartedAt === oldRunner.lockStartedAt)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Boot reconcile (C1-C13, H-2, H-3, H-4): runs once at server boot after server.lock is acquired and wave migration
+ * completes. Leaves current-boot (bootId === currentBootId) claims/intents untouched (C1), settles older-boot
+ * spawnClaims against live runner roster + runner liveness (C2-C4), deletes orphan guard refs (C5), and aborts or
+ * completes older-boot mergeIntents (C6-C13).
+ */
+export async function reconcileWavesOnBoot(opts = {}) {
+  const currentBootId = opts.bootId ?? null;
+  const state = readSchedulerState(opts);
+  const waves = state.waves ?? {};
+  const report = { ok: true, bootId: currentBootId, actions: [], errors: [] };
+
+  let rosterFetched = false;
+  let roster = null;
+  let rosterError = null;
+  const getRoster = async () => {
+    if (rosterFetched) return { roster, error: rosterError };
+    rosterFetched = true;
+    if (!opts.backend || typeof opts.backend.listAgents !== "function") {
+      rosterError = new Error("runner backend unavailable");
+      return { roster: null, error: rosterError };
+    }
+    try {
+      const list = await opts.backend.listAgents();
+      roster = Array.isArray(list) ? list : [];
+    } catch (e) {
+      rosterError = e;
+    }
+    return { roster, error: rosterError };
+  };
+
+  for (const [projectKey, wave] of Object.entries(waves)) {
+    if (!wave || !Array.isArray(wave.units)) continue;
+    const project = wave.project ?? projectKey;
+    await (opts.withWaveMutex ?? withWaveMutex)(projectKey, async () => {
+      let repo = null;
+      let git = null;
+      try {
+        repo = projectRepo(project, opts);
+        git = gitIn(repo);
+      } catch {
+        repo = null;
+        git = null;
+      }
+
+      // C5: delete orphan refs/vibesquad/wave-guard/* when no matching open mergeIntent exists.
+      if (git) {
+        const hasOpenMergeIntent = wave.units.some(u => Boolean(u.mergeIntent));
+        const guardRef = waveGuardRef(project);
+        if (!hasOpenMergeIntent && fullRefSha(git, guardRef)) {
+          deleteGuardRef(git, guardRef);
+          report.actions.push({ project, code: "C5_ORPHAN_GUARD_DELETED", guardRef });
+        }
+        // Also sweep any other orphan wave-guard refs in the same repo that have no open mergeIntent in state.waves.
+        try {
+          const allGuards = git("for-each-ref", "--format=%(refname)", WAVE_GUARD_REF_PREFIX).split("\n").filter(Boolean);
+          for (const ref of allGuards) {
+            const pKey = ref.slice(WAVE_GUARD_REF_PREFIX.length).toLowerCase();
+            const pWave = state.waves?.[pKey];
+            const pHasIntent = Boolean(pWave?.units?.some(u => Boolean(u.mergeIntent)));
+            if (!pHasIntent) {
+              deleteGuardRef(git, ref);
+              if (ref !== guardRef) report.actions.push({ project: pKey, code: "C5_ORPHAN_GUARD_DELETED", guardRef: ref });
+            }
+          }
+        } catch {}
+      }
+
+      for (const unitSnap of wave.units) {
+        // --- Reconcile spawnClaim (C1, C2, C3, C4) ---
+        if (unitSnap.spawnClaim && !unitSnap.spawnClaim.cancelPending) {
+          const claim = unitSnap.spawnClaim;
+          if (currentBootId && claim.bootId === currentBootId) {
+            // C1: current-boot claim is owned by an active task; leave untouched.
+            report.actions.push({ project, unit: unitSnap.id, code: "C1_CURRENT_BOOT_SPAWN_KEPT", claimId: claim.id });
+          } else {
+            const { roster: agents, error: rErr } = await getRoster();
+            const match = !rErr && Array.isArray(agents)
+              ? agents.find(a => a?.labels?.["vs.scheduler-attempt"] === claim.id)
+              : null;
+            if (match?.id) {
+              // C2: roster has matching agent -> bind step.agentId and clear spawnClaim.
+              await updateWaveState(project, "wave-reconcile-spawn-bind", opts, (w, st) => {
+                const u = w?.units?.find(x => x.id === unitSnap.id);
+                if (!u || u.spawnClaim?.id !== claim.id) return w;
+                const row = st.work?.[claim.workId];
+                const step = row?.dispatch?.attempts?.find(a => a.id === claim.id);
+                if (step && !step.agentId) step.agentId = match.id;
+                u.lastClearedSpawnClaim = { ...claim, clearedAt: now(opts), reason: "boot-reconcile-bound", agentId: match.id };
+                u.spawnClaim = null;
+                return w;
+              });
+              report.actions.push({ project, unit: unitSnap.id, code: "C2_SPAWN_BOUND", claimId: claim.id, agentId: match.id });
+            } else if (!rErr && isRunnerProvenDead(claim.runnerInstance, readRunnerInstance(opts), opts)) {
+              // C3: empty roster + creator runner proven dead -> pop unsettled step and clear spawnClaim.
+              await updateWaveState(project, "wave-reconcile-spawn-pop", opts, (w, st) => {
+                const u = w?.units?.find(x => x.id === unitSnap.id);
+                if (!u || u.spawnClaim?.id !== claim.id) return w;
+                const row = st.work?.[claim.workId];
+                if (row?.dispatch?.attempts?.length) {
+                  const last = row.dispatch.attempts.at(-1);
+                  if (last?.id === claim.id && !last.agentId) {
+                    row.dispatch.attempts.pop();
+                    if (!row.dispatch.attempts.length) delete row.dispatch;
+                  }
+                }
+                u.lastClearedSpawnClaim = { ...claim, clearedAt: now(opts), reason: "boot-reconcile-dead-runner" };
+                u.spawnClaim = null;
+                return w;
+              });
+              report.actions.push({ project, unit: unitSnap.id, code: "C3_SPAWN_POPPED", claimId: claim.id });
+            } else {
+              // C4: same runner still alive or roster unreachable -> refuse visibly WAVE_SPAWN_UNSETTLED; keep spawnClaim.
+              await updateWaveState(project, "wave-reconcile-spawn-unsettled", opts, w => {
+                const u = w?.units?.find(x => x.id === unitSnap.id);
+                if (u?.spawnClaim?.id === claim.id) {
+                  u.spawnClaim.reconcileError = "WAVE_SPAWN_UNSETTLED";
+                  u.spawnClaim.reconcileCheckedAt = now(opts);
+                }
+                return w;
+              });
+              report.ok = false;
+              report.errors.push({ project, unit: unitSnap.id, code: "WAVE_SPAWN_UNSETTLED", status: 409, claimId: claim.id });
+            }
+          }
+        }
+
+        // --- Reconcile mergeIntent (C1, C6-C13) ---
+        if (unitSnap.mergeIntent) {
+          const intent = unitSnap.mergeIntent;
+          if (currentBootId && intent.bootId === currentBootId) {
+            // C1: current-boot mergeIntent is owned by an active task; leave untouched.
+            report.actions.push({ project, unit: unitSnap.id, code: "C1_CURRENT_BOOT_MERGE_KEPT", mergeIntentId: intent.id });
+            continue;
+          }
+          const guardRef = waveGuardRef(project);
+          // H-2 boot abort: delete guard ref FIRST before reading refs/heads/<integrationBranch>.
+          if (git) deleteGuardRef(git, guardRef);
+
+          let curSha = null;
+          let readFailed = false;
+          if (!git) {
+            readFailed = true;
+          } else {
+            try {
+              const readRef = opts.waveHooks?.readIntegrationRef ?? ((g, b) => refSha(g, b));
+              curSha = readRef(git, intent.branch);
+              if (!SHA_RE.test(curSha ?? "")) readFailed = true;
+            } catch {
+              readFailed = true;
+            }
+          }
+
+          if (readFailed) {
+            // C12 (unreadable): refuse INTEGRATION_REF_UNREADABLE (409) and keep mergeIntent.
+            await updateWaveState(project, "wave-reconcile-merge-unreadable", opts, w => {
+              const u = w?.units?.find(x => x.id === unitSnap.id);
+              if (u?.mergeIntent?.id === intent.id) {
+                u.mergeIntent.reconcileError = "INTEGRATION_REF_UNREADABLE";
+                u.mergeIntent.reconcileCheckedAt = now(opts);
+              }
+              return w;
+            });
+            report.ok = false;
+            report.errors.push({ project, unit: unitSnap.id, code: "INTEGRATION_REF_UNREADABLE", status: 409, mergeIntentId: intent.id });
+            continue;
+          }
+
+          if (curSha === intent.fromSha) {
+            // C6 / C7 / C8: guard deleted and ref is still at fromSha -> clear mergeIntent, keep unit running.
+            await updateWaveState(project, "wave-reconcile-merge-aborted", opts, w => {
+              const u = w?.units?.find(x => x.id === unitSnap.id);
+              if (u?.mergeIntent?.id === intent.id) {
+                u.mergeIntent = null;
+                if (u.status !== "merged") u.status = "running";
+                u.updatedAt = now(opts);
+              }
+              return w;
+            });
+            report.actions.push({ project, unit: unitSnap.id, code: "C6_C7_MERGE_ABORTED", mergeIntentId: intent.id });
+            continue;
+          }
+
+          if (curSha === intent.toSha) {
+            // C13: post-move worktree check.
+            const checkedOut = worktreeOf(git, intent.branch);
+            if (checkedOut) {
+              await updateWaveState(project, "wave-reconcile-merge-checked-out", opts, w => {
+                const u = w?.units?.find(x => x.id === unitSnap.id);
+                if (u?.mergeIntent?.id === intent.id) {
+                  u.mergeIntent = null;
+                  u.tip = intent.toSha;
+                  u.status = "needs-owner";
+                  u.reason = "INTEGRATION_BRANCH_CHECKED_OUT";
+                  u.needsOwner = true;
+                  u.updatedAt = now(opts);
+                }
+                return w;
+              });
+              if (intent.workId) {
+                try { await retireWork(intent.workId, { outcome: "parked", reason: "INTEGRATION_BRANCH_CHECKED_OUT" }, opts); } catch {}
+              }
+              report.ok = false;
+              report.errors.push({ project, unit: unitSnap.id, code: "INTEGRATION_BRANCH_CHECKED_OUT", status: 409, mergeIntentId: intent.id, worktree: checkedOut });
+              continue;
+            }
+
+            // C10 vs C11: check runId + ownerOkValid + epoch.
+            const freshState = readSchedulerState(opts);
+            const freshWave = freshState.waves?.[projectKey];
+            const freshUnit = freshWave?.units?.find(x => x.id === unitSnap.id);
+            const workRow = intent.workId ? freshState.work?.[intent.workId] : null;
+            const authorityIntact = Boolean(
+              freshWave &&
+              freshUnit &&
+              intent.runId &&
+              storedRunId(freshState, project) === intent.runId &&
+              freshWave.runId === intent.runId &&
+              freshUnit.bindEpoch === intent.epoch &&
+              !workRow?.superseded &&
+              ownerOkValid(freshWave, freshUnit, opts),
+            );
+
+            if (!authorityIntact) {
+              // C11: authority moved after update-ref landed -> keep tip, needs-owner MERGE_AUTHORITY_MOVED, retire parked.
+              await updateWaveState(project, "wave-reconcile-merge-authority-moved", opts, w => {
+                const u = w?.units?.find(x => x.id === unitSnap.id);
+                if (u?.mergeIntent?.id === intent.id) {
+                  u.mergeIntent = null;
+                  u.tip = intent.toSha;
+                  u.status = "needs-owner";
+                  u.reason = "MERGE_AUTHORITY_MOVED";
+                  u.needsOwner = true;
+                  u.updatedAt = now(opts);
+                }
+                return w;
+              });
+              if (intent.workId) {
+                try { await retireWork(intent.workId, { outcome: "parked", reason: "MERGE_AUTHORITY_MOVED" }, opts); } catch {}
+              }
+              report.ok = false;
+              report.errors.push({ project, unit: unitSnap.id, code: "MERGE_AUTHORITY_MOVED", status: 409, mergeIntentId: intent.id });
+              continue;
+            }
+
+            // C10: ref == toSha, authority intact, branch not checked out -> complete merged, retire done, units: 1.
+            await updateWaveState(project, "wave-reconcile-merge-complete", opts, w => {
+              const u = w?.units?.find(x => x.id === unitSnap.id);
+              if (u?.mergeIntent?.id === intent.id) {
+                u.mergeIntent = null;
+                u.status = "merged";
+                u.tip = intent.toSha;
+                u.mergedAt = now(opts);
+                u.reason = null;
+                u.needsOwner = false;
+                u.updatedAt = now(opts);
+              }
+              return w;
+            });
+            if (intent.workId) {
+              try {
+                if (!(workRow?.spend?.units >= 1)) await recordWorkSpend(intent.workId, { units: 1 }, opts);
+              } catch {}
+              try { await retireWork(intent.workId, { outcome: "merged", verificationSha: intent.toSha }, opts); } catch {}
+            }
+            report.actions.push({ project, unit: unitSnap.id, code: "C10_MERGE_COMPLETED", mergeIntentId: intent.id, tip: intent.toSha });
+            continue;
+          }
+
+          // C12 (foreign): curSha !== fromSha && curSha !== toSha -> refuse INTEGRATION_FOREIGN (409) and keep mergeIntent.
+          await updateWaveState(project, "wave-reconcile-merge-foreign", opts, w => {
+            const u = w?.units?.find(x => x.id === unitSnap.id);
+            if (u?.mergeIntent?.id === intent.id) {
+              u.mergeIntent.reconcileError = "INTEGRATION_FOREIGN";
+              u.mergeIntent.reconcileCheckedAt = now(opts);
+              u.mergeIntent.observedSha = curSha;
+            }
+            return w;
+          });
+          report.ok = false;
+          report.errors.push({ project, unit: unitSnap.id, code: "INTEGRATION_FOREIGN", status: 409, mergeIntentId: intent.id, observedSha: curSha });
+        }
+      }
+    });
+  }
+
+  return report;
 }
 
 /** Read-only summary for status readers (CLI, Timeline): units with status/waiting and the integration tip. */

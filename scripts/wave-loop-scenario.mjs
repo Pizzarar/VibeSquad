@@ -48,11 +48,6 @@ export function waveFixture({ units = 3, wave = "w1", controller = "one-chat" } 
       git(repo, "worktree", "add", "-q", "--no-track", "-b", branch, path, base);
       return { path };
     },
-    integrationWorktree: ({ branch }) => {
-      const path = join(dir, "wt-integration");
-      try { git(path, "rev-parse", "HEAD"); } catch { git(repo, "worktree", "add", "-q", path, branch); }
-      return { path };
-    },
     dispatch: async (workId, input) => {
       const unit = readWave(WAVE_PROJECT, opts).units.find(u => u.workId === workId);
       calls.push({ unit: unit.id, workId, runId: input.runId, targetBranch: input.targetBranch });
