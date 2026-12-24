@@ -4923,6 +4923,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
       if (flags.model || flags.provider) throw new Error("scheduler dispatch does not accept routing overrides");
       if (!await hasOwnerProof(ctx)) throw new Error("scheduler dispatch requires owner proof");
       const { dispatchUnit, getWork, resetDispatch } = await import("../server/studio-scheduler.mjs");
+      const { withWaveMutex } = await import("../server/wave-loop.mjs");
       const rootDir = ctx.rootDir ?? ctx.env.VIBESQUAD_ROOT ?? LANE_SPEC_ROOT;
       const opts = { rootDir, homeDir: ctx.env.VIBESQUAD_HOME };
       const work = reset && getWork(value, opts);
@@ -4940,7 +4941,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
         if (reset) return resetDispatch(value, flags.attempt, { ...opts, backend });
         if (!await backend.hookHost()) throw new Error("scheduler dispatch requires runner spawn guards");
         return dispatchUnit(value, input, {
-          ...opts, backend,
+          ...opts, backend, withWaveMutex,
           spawnWorker: args => callTool({ ...ctx, rootDir, identity: { team: args.labels.team, lane: args.labels.lane } },
             "spawn_worker", args),
         });

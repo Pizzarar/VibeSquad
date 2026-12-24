@@ -248,9 +248,10 @@ test("idea-3418: a wave whose lane was never opened stops LANE_NOT_OPEN with the
   await f.create();
   await okAndStart(f);
   // A wave created + started before idea-3408: no laneOpen token, and the lane is classic.
-  const w = f.wave();
-  delete w.laneOpen;
-  writeFileSync(wavePath(WAVE_PROJECT, f.opts), JSON.stringify(w));
+  const stateFile = join(f.homeDir, "studio-scheduler", "state.json");
+  const st0 = JSON.parse(readFileSync(stateFile, "utf8"));
+  delete st0.waves[WAVE_PROJECT].laneOpen;
+  writeFileSync(stateFile, JSON.stringify(st0));
   await patchTeamsRegistryAsync({ op: "setLaneController", teamId: WAVE_PROJECT, laneId: WAVE_LANE, controller: "classic" },
     f.repo, teamsFile(f));
   const rev = teamsRevision(teamsFile(f));
@@ -286,16 +287,25 @@ test("idea-3410 M1: createWave holds the tick lock; a wave removed mid-create is
   const f = fixture(t, { units: 1 });
   noWaveLane(f);
   let removeErr = null;
+  const stateFile = join(f.homeDir, "studio-scheduler", "state.json");
+  let savedWave = null;
   f.opts.waveHooks = { afterCreateLaneOpen: async () => {
     try { await removeWave(WAVE_PROJECT, f.opts); } catch (e) { removeErr = e; }
-    // An unlocked removal (old behavior) moving the file aside in this window must not lead to a stub write.
-    renameSync(wavePath(WAVE_PROJECT, f.opts), wavePath(WAVE_PROJECT, f.opts) + ".aside");
+    // An unlocked removal moving the wave out of state in this window must not lead to a stub write.
+    const st = JSON.parse(readFileSync(stateFile, "utf8"));
+    savedWave = st.waves[WAVE_PROJECT];
+    delete st.waves[WAVE_PROJECT];
+    writeFileSync(stateFile, JSON.stringify(st));
   } };
   await assert.rejects(f.create(), { code: "WAVE_CHANGED" });
   assert.equal(removeErr?.code, "TICK_BUSY", "removeWave overlapping a create is refused");
   assert.equal(f.wave(), null, "no stub wave recreated");
   // A tick overlapping a create is refused the same way.
-  renameSync(wavePath(WAVE_PROJECT, f.opts) + ".aside", wavePath(WAVE_PROJECT, f.opts));
+  {
+    const st = JSON.parse(readFileSync(stateFile, "utf8"));
+    st.waves[WAVE_PROJECT] = savedWave;
+    writeFileSync(stateFile, JSON.stringify(st));
+  }
   let tickOut = null;
   f.opts.waveHooks = { afterCreateLaneOpen: async () => { try { tickOut = await f.tick(); } catch (e) { tickOut = e; } } };
   await f.create();
@@ -366,18 +376,26 @@ test("Stu16 M1: a concurrent one-chat set-lane before the flip is adopted from t
 test("Stu16 L1: a wave file that vanishes during the close is never recreated as a stub", async t => {
   const f = fixture(t, { units: 1, controller: "classic" });
   await f.create();
-  const file = wavePath(WAVE_PROJECT, f.opts);
-  f.opts.waveHooks = { afterLaneClose: () => renameSync(file, file + ".aside") };
+  const stateFile = join(f.homeDir, "studio-scheduler", "state.json");
+  f.opts.waveHooks = { afterLaneClose: () => {
+    const st = JSON.parse(readFileSync(stateFile, "utf8"));
+    delete st.waves[WAVE_PROJECT];
+    writeFileSync(stateFile, JSON.stringify(st));
+  } };
   await assert.rejects(removeWave(WAVE_PROJECT, f.opts), { code: "WAVE_CHANGED" });
-  assert.equal(existsSync(file), false, "no stub written");
+  assert.equal(f.wave(), null, "no stub written");
   assert.deepEqual(waveLane(f), { id: WAVE_LANE, controller: "classic" }, "the registry close itself landed");
 });
 
 test("Stu16 L2: a WAVE_CHANGED record refusal after a successful flip closes the flip before refusing", async t => {
   const f = fixture(t, { units: 1, controller: "classic" });
-  const file = wavePath(WAVE_PROJECT, f.opts);
-  f.opts.waveHooks = { afterCreateLaneOpen: () => renameSync(file, file + ".aside") };
+  const stateFile = join(f.homeDir, "studio-scheduler", "state.json");
+  f.opts.waveHooks = { afterCreateLaneOpen: () => {
+    const st = JSON.parse(readFileSync(stateFile, "utf8"));
+    delete st.waves[WAVE_PROJECT];
+    writeFileSync(stateFile, JSON.stringify(st));
+  } };
   await assert.rejects(f.create(), { code: "WAVE_CHANGED" });
   assert.deepEqual(waveLane(f), { id: WAVE_LANE, controller: "classic" }, "our flip was undone");
-  assert.equal(existsSync(file), false);
+  assert.equal(f.wave(), null);
 });

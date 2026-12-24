@@ -19,10 +19,10 @@ const fixture = async (t, init = {}) => {
 const ready = async (f, patch) => { await f.create(patch); await f.okAll(); await f.start(); };
 const remint = f => setControllerRun(WAVE_PROJECT, "mint", { ...f.opts, reason: "re-flip" });
 const editWave = (f, change) => {
-  const file = wavePath(WAVE_PROJECT, f.opts);
-  const w = JSON.parse(readFileSync(file, "utf8"));
-  change(w);
-  writeFileSync(file, JSON.stringify(w));
+  const file = join(f.homeDir, "studio-scheduler", "state.json");
+  const st = JSON.parse(readFileSync(file, "utf8"));
+  change(st.waves[WAVE_PROJECT]);
+  writeFileSync(file, JSON.stringify(st));
 };
 
 test("3-unit wave: unit 2 fails twice and parks, units 1 and 3 merge ff to integration/<wave>, master unchanged", async () => {
@@ -511,7 +511,7 @@ test("r1 L2: reset re-checks the new branch inside the wave-file lock", async t 
   await f.tick();
   assert.equal(f.unit("u1").status, "parked");
   let pending;
-  await withFileLock(wavePath(WAVE_PROJECT, f.opts), async () => {
+  await withFileLock(join(f.homeDir, "studio-scheduler", "state.json"), async () => {
     pending = resetWaveUnit(WAVE_PROJECT, "u1", { ...f.opts, branch: "wave/w1/u1-r2" });
     pending.catch(() => {});
     await new Promise(r => setTimeout(r, 50));

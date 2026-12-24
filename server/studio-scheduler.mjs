@@ -8,7 +8,7 @@ import { routeTierOf } from "./spawn-route.mjs";
 import { STAKES_VALUES } from "./risk-classifier.mjs";
 import { requiresSeparateAuthority, checkStudioSpawnGate, reconcileSlots, validateWorkLimits, checkActiveCapacity } from "./studio-allocator.mjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, renameSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { assertAuthorizedPromise, currentLanding, isTargetSha, readLaneProposals } from "./proposals.mjs";
 import { readOpenUnitsSync, timelineUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
@@ -123,6 +123,10 @@ export function assertWaveWorkPromise(state, w, unit, opts = {}) {
 function bumpUnitEpoch(state, unit, ts, reason) {
   const nextEpoch = (Number.isSafeInteger(unit.bindEpoch) && unit.bindEpoch >= 0 ? unit.bindEpoch : 0) + 1;
   unit.bindEpoch = nextEpoch;
+  if (unit.spawnClaim) {
+    unit.lastClearedSpawnClaim = { ...unit.spawnClaim, clearedAt: ts, reason: reason ?? "epoch-bump" };
+    unit.spawnClaim = null;
+  }
   let supersededWorkId = null;
   if (unit.workId && Object.hasOwn(state.work, unit.workId)) {
     const old = state.work[unit.workId];
@@ -140,8 +144,117 @@ function bumpUnitEpoch(state, unit, ts, reason) {
     }
     supersededWorkId = unit.workId;
   }
-  unit.workId = null;
+  if (Object.hasOwn(unit, "workId")) unit.workId = null;
   return { bindEpoch: nextEpoch, supersededWorkId };
+}
+
+/**
+ * Idempotent server-boot migration (H1, M3):
+ * 1. Imports any legacy `<home>/studio-scheduler/waves/<p>.json` into `state.waves[p]` (single writable store),
+ *    marks legacy pre-epoch `ownerOk` units as `OWNER_OK_STALE`, and archives the legacy file to
+ *    `<p>.pre-epoch-<ts>.json`.
+ * 2. Ensures every unit in `state.waves` has a valid `bindEpoch` (>= 0).
+ * 3. Backfills `waveRef` (from `directionRef`), `bindEpoch`, and `superseded: false` on existing wave work rows.
+ */
+export async function migrateWaveState(opts = {}) {
+  const file = stateFile(opts);
+  const wDir = join(home(opts), "studio-scheduler", "waves");
+  const ts = new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
+  const stamp = ts.replace(/[:.]/g, "-");
+  return withFileLock(file, lock => {
+    const stateExists = statSync(file, { throwIfNoEntry: false }) != null;
+    let legacyFiles = [];
+    try {
+      legacyFiles = readdirSync(wDir).filter(name =>
+        name.endsWith(".json") && !name.includes(".removed-") && !name.includes(".pre-epoch-"));
+    } catch (e) {
+      if (e?.code !== "ENOENT") throw e;
+    }
+    if (!stateExists && !legacyFiles.length) {
+      return { changed: false, importedWaves: [], migratedWork: [], archivedFiles: [] };
+    }
+    const state = readSchedulerState(opts);
+    state.waves ??= {};
+    let changed = false;
+    const importedWaves = [];
+    const migratedWork = [];
+    const toArchive = [];
+
+    for (const name of legacyFiles) {
+      const fullPath = join(wDir, name);
+      let raw;
+      try { raw = readJson(fullPath, null); } catch { continue; }
+      if (!raw || typeof raw !== "object" || typeof raw.wave !== "string" || !Array.isArray(raw.units)) continue;
+      const key = (typeof raw.project === "string" ? raw.project : name.slice(0, -".json".length)).toLowerCase();
+      if (!Object.hasOwn(state.waves, key)) {
+        for (const u of raw.units) {
+          if (!Number.isSafeInteger(u.bindEpoch) || u.bindEpoch < 0) {
+            u.bindEpoch = 0;
+            if (u.ownerOk) {
+              u.ownerOkStale = true;
+              if (!u.reason && ["pending", "running"].includes(u.status)) u.waiting = "OWNER_OK_STALE";
+            }
+          }
+          if (u.spawnClaim === undefined) u.spawnClaim = null;
+        }
+        state.waves[key] = raw;
+        importedWaves.push(key);
+        changed = true;
+      }
+      toArchive.push({ from: fullPath, to: fullPath.replace(/\.json$/, `.pre-epoch-${stamp}.json`) });
+    }
+
+    for (const wave of Object.values(state.waves)) {
+      if (!wave || !Array.isArray(wave.units)) continue;
+      for (const u of wave.units) {
+        if (!Number.isSafeInteger(u.bindEpoch) || u.bindEpoch < 0) {
+          u.bindEpoch = 0;
+          changed = true;
+        }
+      }
+    }
+
+    for (const w of Object.values(state.work ?? {})) {
+      if (!w || typeof w !== "object") continue;
+      const dirWaveRef = parseWaveRef(w.directionRef) ? w.directionRef : null;
+      if (!dirWaveRef && !isWaveWork(state, w)) continue;
+      let rowChanged = false;
+      if (w.waveRef == null && dirWaveRef) {
+        w.waveRef = dirWaveRef;
+        rowChanged = true;
+      }
+      if (w.superseded === undefined) {
+        w.superseded = false;
+        rowChanged = true;
+      }
+      if (!Number.isSafeInteger(w.bindEpoch) || w.bindEpoch < 0) {
+        const { unit } = resolveWaveUnit(state, w);
+        w.bindEpoch = unit && unit.workId === w.workId && Number.isSafeInteger(unit.bindEpoch) && unit.bindEpoch >= 0
+          ? unit.bindEpoch
+          : 0;
+        rowChanged = true;
+      }
+      if (rowChanged) {
+        migratedWork.push(w.workId);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      lock.assertOwned();
+      writeFileAtomic(file, JSON.stringify(state) + "\n");
+    }
+    const archivedFiles = [];
+    for (const item of toArchive) {
+      try {
+        renameSync(item.from, item.to);
+        archivedFiles.push(item.to);
+      } catch (e) {
+        if (e?.code !== "ENOENT") throw e;
+      }
+    }
+    return { changed: changed || archivedFiles.length > 0, importedWaves, migratedWork, archivedFiles };
+  });
 }
 
 export function listWork(opts = {}) {
@@ -760,8 +873,9 @@ export async function mutate(op, input, opts, change, studio = false) {
     });
   }
   function commit(lock, drained) {
-    const cfg = loadRegistry(teams(opts));
-    const fault = registryFault(cfg);
+    const waveOnly = op.startsWith("wave-") && op !== "wave-rebind";
+    const cfg = waveOnly ? null : loadRegistry(teams(opts));
+    const fault = cfg ? registryFault(cfg) : null;
     if (fault) throw Object.assign(new Error(fault.error), fault);
     const state = readSchedulerState(opts);
     const prior = key && Object.hasOwn(state.opLog, key) ? state.opLog[key] : null;
@@ -884,14 +998,16 @@ function createWorkInState(state, cfg, ts, input, opts) {
   if (input.workId != null) fail("workId is server assigned");
   if (input.waveRef != null && !parseWaveRef(input.waveRef)) fail("invalid waveRef");
   if (input.bindEpoch != null && (!Number.isSafeInteger(input.bindEpoch) || input.bindEpoch < 0)) fail("invalid bindEpoch");
+  const waveRef = input.waveRef ?? (parseWaveRef(input.directionRef) ? input.directionRef : null);
   let workId = createWorkId();
   while (Object.hasOwn(state.work, workId)) workId = createWorkId();
   const w = {
     workId, project: p.project, lane, kind, promiseRef, authRevision: null, dependencies,
     checkpoints: [], writerProvenance: [], state: initial, displacedBy: null, displacedAt: null,
     createdAt: ts, parkedAt: initial === "parked" ? ts : null, resumedAt: null, heldAt: initial === "held" ? ts : null,
-    ...(input.waveRef != null && { waveRef: input.waveRef }),
+    ...(waveRef != null && { waveRef }),
     ...(input.bindEpoch != null && { bindEpoch: input.bindEpoch }),
+    ...((waveRef != null || input.bindEpoch != null) && { superseded: false }),
   };
   validateWorkLimits(input);
   if (input.maintenance === true) w.maintenance = true;
@@ -939,6 +1055,8 @@ export function mutateWaveUnitOk(project, unitId, ok, opts = {}) {
     const { wave, unit } = findWaveUnitInState(state, project, unitId);
     const { bindEpoch, supersededWorkId } = bumpUnitEpoch(state, unit, ts, ok ? "ok" : "unok");
     unit.ownerOk = ok ? (typeof opts.signOk === "function" ? opts.signOk(wave, unit, ok) : ok) : null;
+    if (ok) delete unit.ownerOkStale;
+    if (typeof opts.onEvent === "function") opts.onEvent(wave, unit, ts, { bindEpoch, supersededWorkId });
     emit(state, ok ? "wave-ok" : "wave-unok", ts, wave.project ?? project, supersededWorkId ? state.work[supersededWorkId] : null);
     return { wave, unit, bindEpoch, supersededWorkId };
   });
@@ -987,17 +1105,21 @@ export function rebindWaveUnit(project, unitId, input = {}, opts = {}) {
 export function resetWaveUnitEpoch(project, unitId, input = {}, opts = {}) {
   return mutateWave("wave-reset", project, opts, (state, cfg, ts) => {
     const { wave, unit } = findWaveUnitInState(state, project, unitId);
+    if (typeof opts.validate === "function") opts.validate(wave, unit);
+    const beforeCtx = typeof opts.beforeBump === "function" ? opts.beforeBump(wave, unit) : undefined;
+    const oldBranch = unit.branch;
     const { bindEpoch, supersededWorkId } = bumpUnitEpoch(state, unit, ts, "reset");
     if (input.branch != null) {
       if (typeof input.branch !== "string" || !input.branch.trim()) fail("invalid branch");
       unit.priorBranches = [...(unit.priorBranches ?? []), unit.branch];
       unit.branch = input.branch;
     }
-    for (const k of ["worktree", "base", "reason", "failures", "waiting", "tip", "retiredAt", "retirePending"]) delete unit[k];
+    for (const k of ["worktree", "base", "reason", "failures", "waiting", "tip", "retiredAt", "retirePending", "ownerOkStale"]) delete unit[k];
     unit.status = "pending";
     if (unit.ownerOk && typeof opts.resignOk === "function") {
-      unit.ownerOk = opts.resignOk(wave, unit);
+      unit.ownerOk = opts.resignOk(wave, unit, beforeCtx);
     }
+    if (typeof opts.onEvent === "function") opts.onEvent(wave, unit, ts, { oldBranch, bindEpoch, supersededWorkId });
     emit(state, "wave-reset", ts, wave.project ?? project, supersededWorkId ? state.work[supersededWorkId] : null);
     return { wave, unit, bindEpoch, supersededWorkId };
   });
@@ -1279,11 +1401,17 @@ export function waveChainTo(state, w, targetSha, targetBranch, base) {
   const m = /^integration\/([A-Za-z0-9][\w.-]{0,63})$/.exec(targetBranch ?? "");
   if (!m || requiresSeparateAuthority({ action: "merge", targetBranch }) || !isTargetSha(targetSha) || !isTargetSha(base)) return null;
   const prefix = `wave:${m[1]}/`;
-  if (typeof w.waveRef !== "string" || !w.waveRef.startsWith(prefix) || !w.promiseRef || !w.authRevision) return null;
-  const links = Object.values(state.work).filter(r => r !== w && r.workId !== w.workId && same(r.project, w.project) &&
-    same(r.lane, w.lane) && r.promiseRef === w.promiseRef && r.authRevision === w.authRevision &&
-    typeof r.waveRef === "string" && r.waveRef.startsWith(prefix) && r.state === "done" && r.retired?.outcome === "merged" &&
-    r.dispatch?.targetBranch === targetBranch && r.dispatch.status !== "needs-owner").flatMap(r => {
+  // Key on immutable waveRef whenever set; fall back to directionRef only for pre-migration rows lacking waveRef.
+  const refOf = r => r.waveRef != null ? r.waveRef : (parseWaveRef(r.directionRef) ? r.directionRef : null);
+  const wRef = refOf(w);
+  if (typeof wRef !== "string" || !wRef.startsWith(prefix) || !w.promiseRef || !w.authRevision) return null;
+  const links = Object.values(state.work).filter(r => {
+    const rRef = refOf(r);
+    return r !== w && r.workId !== w.workId && same(r.project, w.project) &&
+      same(r.lane, w.lane) && r.promiseRef === w.promiseRef && r.authRevision === w.authRevision &&
+      typeof rRef === "string" && rRef.startsWith(prefix) && r.state === "done" && r.retired?.outcome === "merged" &&
+      r.dispatch?.targetBranch === targetBranch && r.dispatch.status !== "needs-owner";
+  }).flatMap(r => {
     const step = r.dispatch.attempts?.at(-1);
     const tip = step?.outcome === "passed" && step.profile === "Review" ? step.tip : null;
     const merged = r.checkpoints?.some(c => c.verificationSha === tip);
@@ -1594,18 +1722,47 @@ export async function dispatchUnit(workId, input, opts) {
         throw error;
       }
       if (!created?.id) refuseDispatch("SPAWN_UNCONFIRMED");
-      // M1: re-take withWaveMutex and re-check both epoch (!superseded) and claim.id before binding agentId.
-      await withMutex(projectKey, () => update((w, state) => {
+      // M1 / H3 / M2: re-take withWaveMutex and re-check both epoch (!superseded) and claim.id before binding agentId.
+      // If settle refuses, clear any leftover claim for this attempt, record why, and stop/cancel the created agent.
+      let settleRefusal = null;
+      await withMutex(projectKey, () => update((w, state, _cfg, ts) => {
         if (claim) {
-          const { unit } = assertWaveWorkPromise(state, w, undefined, { targetBranch });
-          if (unit.bindEpoch !== claim.epoch) refuseDispatch("WAVE_EPOCH_STALE");
-          if (unit.spawnClaim?.id !== claim.id) refuseDispatch("DISPATCH_STALE");
-          current(w).agentId = created.id;
-          unit.spawnClaim = null;
-          return;
+          try {
+            const { unit } = assertWaveWorkPromise(state, w, undefined, { targetBranch });
+            if (unit.bindEpoch !== claim.epoch) refuseDispatch("WAVE_EPOCH_STALE");
+            if (unit.spawnClaim?.id !== claim.id) refuseDispatch("DISPATCH_STALE");
+            current(w).agentId = created.id;
+            unit.spawnClaim = null;
+            return;
+          } catch (err) {
+            const { unit } = resolveWaveUnit(state, w);
+            if (unit?.spawnClaim?.id === claim.id) unit.spawnClaim = null;
+            const stepRow = w.dispatch?.attempts?.find(a => a.id === step.id);
+            if (stepRow) {
+              stepRow.settleRefused = {
+                code: err?.code ?? "SETTLE_REFUSED",
+                agentId: created.id,
+                at: ts,
+                reason: err?.message ?? String(err),
+              };
+            }
+            checkpoint(w, { actor: "scheduler", summary: `Settle refused bind for ${created.id}: ${err?.code ?? err?.message}` }, ts);
+            emit(state, "dispatch-settle-refused", ts, w.project, w);
+            settleRefusal = err;
+            return;
+          }
         }
         current(w).agentId = created.id;
       }));
+      if (settleRefusal) {
+        try {
+          if (typeof backend?.cancelAgent === "function") await backend.cancelAgent(created.id);
+          else if (typeof backend?.stopAgent === "function") await backend.stopAgent(created.id);
+        } catch (cancelErr) {
+          console.warn(`scheduler dispatchUnit: failed to cancel refused agent ${created.id}: ${cancelErr?.message ?? cancelErr}`);
+        }
+        throw settleRefusal;
+      }
       step.agentId = created.id;
     }
     const { status, agent } = await backend.waitForFinish(step.agentId);

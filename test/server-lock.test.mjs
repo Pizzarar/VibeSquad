@@ -174,6 +174,16 @@ registerHooks({
     const res = nextLoad(url, context);
     if (typeof res.source !== "string" && !Buffer.isBuffer(res.source)) return res;
     let src = res.source.toString("utf8");
+    if (url.endsWith("/server/serve.mjs")) {
+      src = src.replace(
+        "serverLock = acquireServerLock({ homeDir: vsHome() });",
+        "serverLock = acquireServerLock({ homeDir: vsHome() }); (await import('node:fs')).appendFileSync(" + JSON.stringify(trace) + ", 'acquireServerLock:done\\\\n');",
+      ).replace(
+        'server.listen(port, "127.0.0.1", async () => {',
+        '(await import("node:fs")).appendFileSync(' + JSON.stringify(trace) + ', "server.listen:before\\\\n"); server.listen(port, "127.0.0.1", async () => {',
+      );
+      return { ...res, source: src };
+    }
     if (url.endsWith("/server/backend/runner-lifecycle.mjs")) {
       src = src.replace(
         "export async function startRunnerLifecycle(",
@@ -230,6 +240,16 @@ test("second server exits SERVER_LOCK_HELD before startRunnerLifecycle, migratio
     spy.readTrace().includes("startRunnerLifecycle"),
     `sanity check: spy must observe startRunnerLifecycle on first server; saw ${JSON.stringify(spy.readTrace())}`,
   );
+  // L1: verify eager getApi() (createVibesquadMiddleware) runs AFTER server.lock is held and BEFORE server.listen.
+  const trace1 = spy.readTrace();
+  const lockIdx = trace1.indexOf("acquireServerLock:done");
+  const apiIdx = trace1.indexOf("createVibesquadMiddleware");
+  const listenIdx = trace1.indexOf("server.listen:before");
+  const runnerIdx = trace1.indexOf("startRunnerLifecycle");
+  assert.ok(lockIdx >= 0, `expected acquireServerLock:done in trace; saw ${JSON.stringify(trace1)}`);
+  assert.ok(apiIdx > lockIdx, `expected getApi()/createVibesquadMiddleware after server.lock; saw ${JSON.stringify(trace1)}`);
+  assert.ok(listenIdx > apiIdx, `expected getApi()/createVibesquadMiddleware before server.listen; saw ${JSON.stringify(trace1)}`);
+  assert.ok(runnerIdx > listenIdx, `expected startRunnerLifecycle after server.listen; saw ${JSON.stringify(trace1)}`);
 
   // 2. Real server 2 on port2 against the same VIBESQUAD_HOME with VS_RUNNER_HOOKS=1 exits immediately with SERVER_LOCK_HELD.
   spy.clearTrace();

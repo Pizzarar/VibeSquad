@@ -12,6 +12,7 @@ import { sharedSchedules, vsHome } from "./schedules.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { REAP_GUARD_STALE_MS, isLockStale, processStart, reapStaleLock } from "./file-lock.mjs";
+import { migrateWaveState } from "./studio-scheduler.mjs";
 import { pidAlive, readLock, tryCreateLock } from "../runner/lock.mjs";
 import {
   createVibesquadMiddleware,
@@ -637,6 +638,11 @@ if (isMain) {
   getLocalToken();
   installUncaughtGuard();
   startLoopLagMonitor("server");
+  try {
+    await migrateWaveState({ homeDir: vsHome(), rootDir });
+  } catch (err) {
+    console.warn("migrateWaveState failed:", err?.message ?? err);
+  }
   getApi();
   server.listen(port, "127.0.0.1", async () => {
     // Only the bound server owns the lifecycle. Attach it before opening the shared runner stream for push notifications.

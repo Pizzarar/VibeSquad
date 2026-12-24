@@ -6,14 +6,16 @@
 // on. Authority is the project's controller-run id (F2): a missing or replaced id stops the tick (CONTROLLER_STALE).
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, renameSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { FILE_LOCK_STALE_MS, isFileLockError, LOCK_TIMEOUT, updateJsonFile, withFileLock } from "./file-lock.mjs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { writeFileAtomic } from "./brief-write.mjs";
+import { FILE_LOCK_STALE_MS, isFileLockError, LOCK_TIMEOUT, withFileLock } from "./file-lock.mjs";
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
 import { requiresSeparateAuthority } from "./studio-allocator.mjs";
 import {
-  assertRunId, createWork, dispatchUnit, getWork, listWork, privateTeamsFile, projectPause, readSchedulerState, registryNames,
-  retireWork, setControllerRun, storedRunId, teams,
+  assertRunId, assertWaveWorkPromise, createWork, dispatchUnit, getWork, listWork, mutateWave, mutateWaveUnitOk,
+  privateTeamsFile, projectPause, readSchedulerState, registryNames, resetWaveUnitEpoch, retireWork, setControllerRun,
+  storedRunId, teams,
 } from "./studio-scheduler.mjs";
 import { draftWavePromise } from "./proposals.mjs";
 import { laneControllerOf, patchTeamsRegistryAsync, planTeamsPatch, vibesquadHome } from "./teams-file.mjs";
@@ -43,11 +45,12 @@ const BRANCH_RE = /^[\w-][\w.-]*(\/[\w-][\w.-]*)*$/;
 const NEEDS_OWNER = new Set(["STALE_BRANCH", "AUTHORITY_REQUIRED", "OUTSIDE_REPO", "WORKTREE_ROOT_REQUIRED",
   "DIRTY_CHECKOUT", "INVALID_BRANCH", "PROMISE_STALE", "DISPATCH_STALE", "UNKNOWN_FAMILY", "REVIEW_NOT_INDEPENDENT",
   "INVALID_WORKER", "NO_UNIT_COMMIT", "SPAWN_UNCONFIRMED", "STALE_VERDICT", "OPEN_FINDINGS", "VERDICT_CHANGED",
-  "RELEASE_PENDING", "DISPATCH_BUSY"]);
+  "RELEASE_PENDING", "DISPATCH_BUSY", "WAVE_EPOCH_MISSING"]);
 // Refusals that mean this tick has no authority (or no room) left: stop the tick, leave the unit as it is.
 // LANE_NOT_OPEN (idea-3418): the wave never opened its lane (created before idea-3408, or its open failed); only
 // `vs scheduler wave start` opens it, never a tick.
-const STOP_TICK = new Set(["CONTROLLER_STALE", "CONTROLLER_CHANGED", "LANE_NOT_OPEN", "SPEND_CAP"]);
+const STOP_TICK = new Set(["CONTROLLER_STALE", "CONTROLLER_CHANGED", "LANE_NOT_OPEN", "SPEND_CAP",
+  "WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_SPAWN_UNSETTLED"]);
 /** Owner-facing hint per tick stop reason (status / CLI rendering). */
 export const STOP_HINTS = Object.freeze({
   LANE_NOT_OPEN: "the wave lane was never opened; run vs scheduler wave start <project>",
@@ -65,6 +68,40 @@ const keyOf = project => {
 export const wavePath = (project, opts = {}) => join(wavesDir(opts), keyOf(project) + ".json");
 const tickLockPath = (project, opts) => join(wavesDir(opts), keyOf(project) + ".tick");
 const now = opts => new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
+
+const waveMutexQueues = new Map();
+
+/**
+ * In-process per-project FIFO mutex (M1, L2). Non-reentrant: callers release before awaiting spawnWorker,
+ * and before("agent.create") uses mutate() state lock only and never enters withWaveMutex.
+ */
+export function withWaveMutex(projectKey, fn) {
+  const key = String(projectKey).toLowerCase();
+  const prev = waveMutexQueues.get(key) ?? Promise.resolve();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const tail = prev.then(() => gate);
+  waveMutexQueues.set(key, tail);
+  return prev.then(async () => {
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (waveMutexQueues.get(key) === tail) waveMutexQueues.delete(key);
+    }
+  });
+}
+
+function updateWaveState(project, op, opts, fn) {
+  const key = keyOf(project);
+  return mutateWave(op, project, opts, state => {
+    const cur = Object.hasOwn(state.waves, key) ? state.waves[key] : null;
+    const next = fn(cur, state);
+    if (next === null) delete state.waves[key];
+    else state.waves[key] = next;
+    return next;
+  });
+}
 
 function waveFail(message, code = "INVALID_WAVE", status = 400) {
   throw Object.assign(new Error(message), { code, status });
@@ -116,7 +153,8 @@ function normalizeWave(input) {
       waveFail(`unit ${u.id}: invalid promiseRef`);
     if (u.status != null && u.status !== "pending") waveFail(`unit ${u.id}: a new wave starts every unit pending`);
     return { id: u.id, goal: u.goal, branch: u.branch, files, doneCheck: u.doneCheck ?? "", ownerOk: null,
-      dependsOnMerge: u.dependsOnMerge ?? null, promiseRef: u.promiseRef ?? input.promiseRef ?? null, status: "pending" };
+      dependsOnMerge: u.dependsOnMerge ?? null, promiseRef: u.promiseRef ?? input.promiseRef ?? null,
+      status: "pending", bindEpoch: 0, spawnClaim: null };
   });
   return { wave, project, lane: WAVE_LANE, base, integrationBranch, promiseRef: input.promiseRef ?? null,
     stakes: input.stakes ?? "normal", stakesReason: input.stakesReason ?? null, retryCap: input.retryCap ?? 1,
@@ -124,15 +162,15 @@ function normalizeWave(input) {
 }
 
 export function readWave(project, opts = {}) {
-  try { return JSON.parse(readFileSyncUtf8(wavePath(project, opts))); }
-  catch (e) { if (e.code === "ENOENT") return null; throw e; }
+  const state = readSchedulerState(opts);
+  const key = keyOf(project);
+  return Object.hasOwn(state.waves ?? {}, key) ? state.waves[key] : null;
 }
-const readFileSyncUtf8 = file => readFileSync(file, "utf8").replace(/^﻿/, "");
 
 /**
- * Writes a new wave file. Refuses an existing one (the owner removes a wave with removeWave) and any ownerOk in the
- * input. The one exception (r1 M1): a create of the same wave whose lane open failed (laneOpenPending, never started)
- * is a half-created wave; a retry replaces it and finishes the open.
+ * Writes a new wave into scheduler state (`state.waves[project]`). Refuses an existing one (the owner removes a wave
+ * with removeWave) and any ownerOk in the input. The one exception (r1 M1): a create of the same wave whose lane open
+ * failed (laneOpenPending, never started) is a half-created wave; a retry replaces it and finishes the open.
  */
 export async function createWave(input, opts = {}) {
   const wave = normalizeWave(input);
@@ -141,29 +179,28 @@ export async function createWave(input, opts = {}) {
 }
 
 async function createWaveLocked(wave, opts) {
-  const file = wavePath(wave.project, opts);
   wave.createdAt = now(opts);
   wave.laneOpenPending = true;
-  await updateJsonFile(file, prior => {
+  await withWaveMutex(wave.project, () => updateWaveState(wave.project, "wave-create", opts, prior => {
     const halfCreated = prior?.laneOpenPending === true && !prior.startedAt && !prior.laneOpen && prior.wave === wave.wave;
     if (prior && prior.wave && !halfCreated) waveFail(`project ${wave.project} already has wave ${prior.wave}`, "WAVE_EXISTS", 409);
     // idea-3410 M2: a retry keeps the first attempt's pre-flip token (its open may have flipped the lane already).
     if (halfCreated && prior.laneOpenPre) wave.laneOpenPre = prior.laneOpenPre;
     return wave;
-  }, { fallback: null });
-  // idea-3408: opened only after the wave file is ours, so a refused create (WAVE_EXISTS) never flips or mints. A
+  }));
+  // idea-3408: opened only after the wave is ours, so a refused create (WAVE_EXISTS) never flips or mints. A
   // failure here leaves laneOpenPending set, so the retry above (or a startWave) finishes the open.
   const { lane: token } = await openWaveLane(wave.project, opts);
   await opts.waveHooks?.afterCreateLaneOpen?.(); // test seam: the window between the flip and the record
   let recorded;
   try {
-    recorded = await updateJsonFile(file, w => {
-      // idea-3410 M1: never recreate a wave removed meanwhile (updateJsonFile's fallback would write a stub).
+    recorded = await withWaveMutex(wave.project, () => updateWaveState(wave.project, "wave-create-open", opts, w => {
+      // idea-3410 M1: never recreate a wave removed meanwhile.
       if (!w || w.wave !== wave.wave || w.createdAt !== wave.createdAt || !w.laneOpenPending)
         waveFail("the wave changed or was removed while its lane opened", "WAVE_CHANGED", 409);
       delete w.laneOpenPending;
       return token ? recordLaneOpen(w, token, opts) : w;
-    }, { fallback: null });
+    }));
   } catch (e) {
     // Stu16 L2: the flip landed but the wave is gone or another: undo our own flip (never an adopted lane) and refuse.
     if (e?.code === "WAVE_CHANGED" && token && !token.adopted && !opts.teamsConfig) {
@@ -213,13 +250,13 @@ async function ensureWavePromise(project, opts, targetSha) {
       spendingLimit: w.spendingLimit ?? { maxUnits: w.units.length },
     },
   }, { kind: "agent", id: "wave-loop", role: "lead" }, opts.rootDir, opts.baseDir);
-  return updateJsonFile(wavePath(project, opts), x => {
+  return withWaveMutex(project, () => updateWaveState(project, "wave-promise", opts, x => {
     if (!x || x.wave !== w.wave || x.createdAt !== w.createdAt) waveFail("the wave changed while its Promise was drafted", "WAVE_CHANGED", 409);
     if (x.promiseRef) return x;
     x.promiseRef = `proposal:${proposal.id}`;
     pushEvent(x, { ts: now(opts), event: "promise-attached", promiseRef: x.promiseRef, targetSha: proposal.targetSha ?? tip });
     return x;
-  }, { fallback: null });
+  }));
 }
 
 /**
@@ -305,14 +342,14 @@ async function persistOpenToken(project, opts) {
     pre = plan.noop?.lane ?? plan.extra?.lane ?? null;
   } catch { pre = null; }
   let earlier = null;
-  await updateJsonFile(wavePath(project, opts), w => {
+  await withWaveMutex(project, () => updateWaveState(project, "wave-lane-pre", opts, w => {
     if (!w?.wave) waveFail("no wave for project", "NO_WAVE", 404);
     // Stu16 M1: a pre token left by an earlier attempt marks this open as its retry.
     if (w.laneOpenPre) { earlier = w.laneOpenPre; return w; }
     if (!pre || (w.laneOpen && !w.laneOpen.closedAt)) return w;
     w.laneOpenPre = { created: Boolean(pre.created), reopened: Boolean(pre.reopened), prev: pre.prev ?? null, adopted: Boolean(pre.adopted) };
     return w;
-  }, { fallback: null });
+  }));
   return earlier;
 }
 
@@ -344,8 +381,8 @@ async function closeWaveLane(project, reason, opts) {
   if (!opts.teamsConfig) await closeLaneToken(project, rec, reason === "controller-changed", opts);
   await opts.waveHooks?.afterLaneClose?.(); // test seam: the window between the registry close and the wave record
   let marked = false;
-  await updateJsonFile(wavePath(project, opts), x => {
-    // Stu16 L1: never write a stub for a wave file that vanished, nor mark another wave's token.
+  await withWaveMutex(project, () => updateWaveState(project, "wave-lane-close", opts, x => {
+    // Stu16 L1: never write a stub for a wave that vanished, nor mark another wave's token.
     if (!x || x.wave !== w.wave || x.createdAt !== w.createdAt) waveFail("the wave changed or was removed while its lane closed", "WAVE_CHANGED", 409);
     if (pending) {
       if (x.laneOpen || !x.laneOpenPre) return x;
@@ -362,7 +399,7 @@ async function closeWaveLane(project, reason, opts) {
     pushEvent(x, { ts: now(opts), event: "lane-closed", lane: WAVE_LANE, reason });
     marked = true;
     return x;
-  }, { fallback: null });
+  }));
   return marked;
 }
 
@@ -399,23 +436,21 @@ export async function removeWave(project, opts = {}) {
     const wave = readWave(project, opts);
     if (!wave) waveFail("no wave for project", "NO_WAVE", 404);
     const closed = await closeWaveLane(project, "wave-removed", opts);
-    const file = wavePath(project, opts);
-    const kept = file.replace(/\.json$/, `.removed-${now(opts).replace(/[:.]/g, "-")}.json`);
-    renameSync(file, kept);
+    const latest = readWave(project, opts) ?? wave;
+    const kept = wavePath(project, opts).replace(/\.json$/, `.removed-${now(opts).replace(/[:.]/g, "-")}.json`);
+    mkdirSync(dirname(kept), { recursive: true });
+    writeFileAtomic(kept, JSON.stringify(latest, null, 2) + "\n");
+    await withWaveMutex(project, () => updateWaveState(project, "wave-remove", opts, () => null));
     return { ok: true, project, wave: wave.wave, laneClosed: closed, kept };
   });
 }
 
 // --- owner ok -------------------------------------------------------------------------------------------------------
-// The ok is bound to the unit's terms (and the wave's base and integration branch) with an HMAC under the per-install
-// local token. A hand-edited ownerOk, an ok copied from another unit or wave, or a goal/branch/files edit after the ok no
-// longer verifies, so the unit waits again.
-// KNOWN LIMIT (not solved here): the local token is a file under the VibeSquad home, readable by any process running as
-// the owner's OS user, agent shells included. An agent that reads it and computes the HMAC itself (or calls
-// setUnitOwnerOk with the agent env vars unset) can forge an ok. The env check and the signature stop accidental and
-// route-level writes (no HTTP route, no worker verb, no hand edit), not a deliberately hostile same-user process.
+// The ok is bound to the unit's terms, bindEpoch, and the wave's base and integration branch with an HMAC under the
+// per-install local token (brief is intentionally left unbound per idea-3412). A hand-edited ownerOk, an ok copied from
+// another unit or wave, or a goal/branch/files/epoch edit after the ok no longer verifies, so the unit waits again.
 const okPayload = (wave, u, ok) => JSON.stringify([wave.project.toLowerCase(), wave.wave, wave.base,
-  wave.integrationBranch, u.id, u.goal, u.branch, u.files, u.doneCheck, depsOf(u), ok.by, ok.at, ok.quote]);
+  wave.integrationBranch, u.id, u.bindEpoch ?? 0, u.goal, u.branch, u.files, u.doneCheck, depsOf(u), ok.by, ok.at, ok.quote]);
 const okKey = opts => readLocalToken(localTokenPath(home(opts)));
 const sign = (key, payload) => createHmac("sha256", key).update(payload).digest("hex");
 
@@ -438,8 +473,9 @@ function assertOwner(what, opts) {
 }
 
 /**
- * Owner-only: sets (or with `ok: null` clears) one unit's owner ok, `{ by, quote, at? }`. Reached only by the owner CLI
- * (`vs scheduler wave ok`, assertOwnerShell + hasOwnerProof) and never by a worker route. Signed, see ownerOkValid.
+ * Owner-only: sets (or with `ok: null` clears) one unit's owner ok, `{ by, quote, at? }`. Goes through single-store
+ * `mutateWaveUnitOk` under `withWaveMutex`: bumps `bindEpoch++`, marks any prior `workId` superseded, and clears any
+ * open `spawnClaim` in the same `mutate()`.
  */
 export async function setUnitOwnerOk(project, unitId, ok, opts = {}) {
   assertOwner("setting a wave owner ok", opts);
@@ -450,49 +486,41 @@ export async function setUnitOwnerOk(project, unitId, ok, opts = {}) {
     value = { by: ok.by.trim(), at: typeof ok.at === "string" && ok.at ? ok.at : now(opts), quote: ok.quote };
   }
   const key = okKey(opts);
-  return updateJsonFile(wavePath(project, opts), wave => {
-    if (!wave?.units) waveFail("no wave for project", "NO_WAVE", 404);
-    const u = wave.units.find(x => x.id === unitId);
-    if (!u) waveFail("unknown unit", "UNKNOWN_UNIT", 404);
-    u.ownerOk = value && { ...value, sig: sign(key, okPayload(wave, u, value)) };
-    pushEvent(wave, { ts: now(opts), unit: u.id, event: value ? "owner-ok" : "owner-ok-cleared", by: value?.by ?? null });
-    return wave;
-  }, { fallback: null });
+  const { wave } = await withWaveMutex(keyOf(project), () => mutateWaveUnitOk(project, unitId, value, {
+    ...opts,
+    signOk: (w, u, v) => ({ ...v, sig: sign(key, okPayload(w, u, v)) }),
+    onEvent: (w, u, ts) => pushEvent(w, { ts, unit: u.id, event: value ? "owner-ok" : "owner-ok-cleared", by: value?.by ?? null, bindEpoch: u.bindEpoch }),
+  }));
+  return wave;
 }
 
 /**
  * Owner-only: returns a parked / needs-owner unit to pending on a NEW branch name, with a fresh work record and worktree
- * on the next tick. A new name is required: the old branch (and its worktree) is left as-is for the owner to inspect or
- * delete (the loop never deletes), and reusing it would only hit STALE_BRANCH again once it has commits or the
- * integration tip moved. The new branch must not exist yet. Other units whose dependsOnMerge names the old branch are not
- * rewritten (that would void their signed oks): they keep waiting until the owner re-creates the wave. A valid owner ok is re-signed for the new branch (the owner
- * is the caller); an invalid or missing one stays so and the unit waits for `wave ok`.
+ * on the next tick. Goes through single-store `resetWaveUnitEpoch` under `withWaveMutex`: validates branch inside the
+ * scheduler state lock, bumps `bindEpoch++`, marks any prior `workId` superseded, clears `spawnClaim`, and re-signs a
+ * valid owner ok for the new branch and new epoch.
  */
 export async function resetWaveUnit(project, unitId, opts = {}) {
   assertOwner("resetting a wave unit", opts);
   const newBranch = opts.branch;
   const key = okKey(opts);
   const git = gitIn(projectRepo(project, opts));
-  return updateJsonFile(wavePath(project, opts), wave => {
-    const u = wave?.units?.find(x => x.id === unitId);
-    if (!u) waveFail("unknown unit", "UNKNOWN_UNIT", 404);
-    if (!["parked", "needs-owner"].includes(u.status)) waveFail(`unit is ${u.status}, not parked or needs-owner`, "UNIT_BUSY", 409);
-    if (!unitBranchOk(newBranch, wave.integrationBranch) || newBranch === u.branch ||
-        wave.units.some(x => x.branch === newBranch || (x.priorBranches ?? []).includes(newBranch)))
-      waveFail("reset needs a new, unused unit branch name (--branch <name>)", "INVALID_WAVE", 400);
-    // Checked inside the wave-file lock (r1 L2), so a branch created between a pre-check and the write still refuses.
-    if (refSha(git, newBranch))
-      waveFail(`branch ${newBranch} already exists; reset needs a fresh branch name`, "BRANCH_EXISTS", 409);
-    const okWasValid = ownerOkValid(wave, u, opts);
-    u.priorBranches = [...(u.priorBranches ?? []), u.branch];
-    const oldBranch = u.branch;
-    u.branch = newBranch;
-    for (const k of ["workId", "worktree", "base", "reason", "failures", "waiting", "tip", "retiredAt", "retirePending"]) delete u[k];
-    u.status = "pending";
-    if (okWasValid) u.ownerOk = { ...u.ownerOk, sig: sign(key, okPayload(wave, u, u.ownerOk)) };
-    pushEvent(wave, { ts: now(opts), unit: u.id, event: "reset", from: oldBranch, branch: newBranch });
-    return wave;
-  }, { fallback: null });
+  const { wave } = await withWaveMutex(keyOf(project), () => resetWaveUnitEpoch(project, unitId, { branch: newBranch }, {
+    ...opts,
+    validate: (w, u) => {
+      if (!["parked", "needs-owner"].includes(u.status)) waveFail(`unit is ${u.status}, not parked or needs-owner`, "UNIT_BUSY", 409);
+      if (!unitBranchOk(newBranch, w.integrationBranch) || newBranch === u.branch ||
+          w.units.some(x => x.branch === newBranch || (x.priorBranches ?? []).includes(newBranch)))
+        waveFail("reset needs a new, unused unit branch name (--branch <name>)", "INVALID_WAVE", 400);
+      // Checked inside the scheduler state lock (r1 L2), so a branch created between a pre-check and the write still refuses.
+      if (refSha(git, newBranch))
+        waveFail(`branch ${newBranch} already exists; reset needs a fresh branch name`, "BRANCH_EXISTS", 409);
+    },
+    beforeBump: (w, u) => ({ okWasValid: ownerOkValid(w, u, opts) }),
+    resignOk: (w, u, ctx) => (ctx?.okWasValid ? { ...u.ownerOk, sig: sign(key, okPayload(w, u, u.ownerOk)) } : u.ownerOk),
+    onEvent: (w, u, ts, { oldBranch }) => pushEvent(w, { ts, unit: u.id, event: "reset", from: oldBranch, branch: newBranch, bindEpoch: u.bindEpoch }),
+  }));
+  return wave;
 }
 
 /**
@@ -518,14 +546,14 @@ async function startWaveLocked(project, opts) {
   // idea-3408: (re)open the wave lane first; a flip it makes mints the run id bound below, so no second mint.
   const { lane } = await openWaveLane(project, opts);
   const runId = storedRunId(readSchedulerState(opts), project) ?? await setControllerRun(project, "mint", { ...opts, reason: "wave-start" });
-  return updateJsonFile(wavePath(project, opts), w => {
+  return withWaveMutex(project, () => updateWaveState(project, "wave-start", opts, w => {
     if (!w || w.wave !== wave.wave) waveFail("the wave changed or was removed while it started", "WAVE_CHANGED", 409);
     if (lane) recordLaneOpen(w, lane, opts);
     w.runId = runId;
     w.startedAt = now(opts);
     pushEvent(w, { ts: w.startedAt, event: "start", runId });
     return w;
-  });
+  }));
 }
 
 // --- git ------------------------------------------------------------------------------------------------------------
@@ -578,7 +606,7 @@ export const defaultWaveBackend = {
   getWork: (workId, opts) => getWork(workId, opts),
   listWork: (filter, opts) => listWork({ ...opts, ...filter }),
   retireWork: (workId, input, opts) => retireWork(workId, input, opts),
-  dispatch: (workId, input, opts) => dispatchUnit(workId, input, opts),
+  dispatch: (workId, input, opts) => dispatchUnit(workId, input, { ...opts, withWaveMutex: opts.withWaveMutex ?? withWaveMutex }),
   /** Fast-forward only, in the clean integration worktree. Never a merge commit, never forced. */
   mergeFastForward: ({ cwd, branch, tip }) => {
     const git = gitIn(cwd, MERGE_GIT_TIMEOUT_MS);
@@ -619,17 +647,19 @@ async function runTick(project, opts) {
   const log = async (e, persist = true) => {
     const entry = { ts: now(opts), ...e };
     events.push(entry);
-    if (persist) await updateJsonFile(wavePath(project, opts), w => { pushEvent(w, entry); return w; });
+    if (persist) await updateWaveState(project, "wave-event", opts, w => { if (!w) return null; pushEvent(w, entry); return w; });
     const text = `event=wave-${entry.event} project=${project}${entry.unit ? " unit=" + entry.unit : ""}` +
       `${entry.code ? " code=" + entry.code : ""}${entry.workId ? " work=" + entry.workId : ""}`;
     try { await (opts.appendLog ?? (await import("./brainstorm.mjs")).appendVsLogEntry)(
       { type: "metric", teamId: project, laneId: WAVE_LANE, agent: "wave-loop", text }, { homeDir: home(opts) }); }
     catch (err) { console.warn("wave-loop log failed", err?.message); }
   };
-  const saveUnit = (unitId, patch) => updateJsonFile(wavePath(project, opts), w => {
+  const saveUnit = (unitId, patch) => updateWaveState(project, "wave-unit", opts, w => {
+    if (!w) return null;
     const u = w.units.find(x => x.id === unitId);
-    // Loop-owned fields only: never ownerOk, goal, branch or dependencies.
-    for (const k of ["ownerOk", "goal", "branch", "files", "doneCheck", "dependsOnMerge", "id"]) delete patch[k];
+    if (!u) return w;
+    // Loop-owned fields only: never ownerOk, goal, branch, dependencies, bindEpoch or spawnClaim.
+    for (const k of ["ownerOk", "goal", "branch", "files", "doneCheck", "dependsOnMerge", "id", "bindEpoch", "spawnClaim"]) delete patch[k];
     Object.assign(u, patch, { updatedAt: now(opts) });
     return w;
   });
@@ -777,8 +807,11 @@ async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit, re
     }
     let work;
     try {
-      work = await wb.createWork({ project, lane: WAVE_LANE, kind: "deliver", state: "active",
-        promiseRef: u.promiseRef ?? wave.promiseRef, nextAction: u.goal, directionRef }, opts);
+      work = await withWaveMutex(keyOf(project), () => wb.createWork({
+        project, lane: WAVE_LANE, kind: "deliver", state: "active",
+        promiseRef: u.promiseRef ?? wave.promiseRef, nextAction: u.goal,
+        directionRef, waveRef: directionRef, bindEpoch: u.bindEpoch,
+      }, opts));
     } catch (e) {
       // No slot, a spend cap or a pause: not the unit's fault. Stop and try again next tick.
       if (e?.status === 409 || e?.code === "SPEND_CAP") return { stop: e.code ?? "NO_CAPACITY", at: "create" };
@@ -807,7 +840,7 @@ async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit, re
     try {
       receipt = await wb.dispatch(u.workId, { cwd: u.worktree, targetBranch: target, retryCap: wave.retryCap ?? 1,
         stakes: wave.stakes ?? "normal", stakesReason: wave.stakesReason ?? undefined, runId: wave.runId },
-      { ...opts, backend: opts.backend, spawnWorker: opts.spawnWorker });
+      { ...opts, backend: opts.backend, spawnWorker: opts.spawnWorker, withWaveMutex: opts.withWaveMutex ?? withWaveMutex });
     } catch (e) { error = e; }
     if (error && STOP_TICK.has(error.code)) return { stop: error.code, at };
     if (error?.code === "RETRY_CAP") return toOwner("parked", "RETRY_CAP");
@@ -843,19 +876,25 @@ async function mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwn
   // the wave file lock, and dispatchUnit (which takes the state and per-project locks itself) never runs inside it.
   let merged;
   try {
-    merged = await withFileLock(stateFile(opts), lock => {
-      requireRun(project, wave, readSchedulerState(opts));
+    merged = await (opts.withWaveMutex ?? withWaveMutex)(keyOf(project), () => withFileLock(stateFile(opts), lock => {
+      const state = readSchedulerState(opts);
+      requireRun(project, wave, state);
+      assertWaveWorkPromise(state, state.work?.[u.workId], undefined, { stage: "merge", targetBranch: target });
       lock.assertOwned();
       const sha = wb.mergeFastForward({ cwd: realpathSync.native(path), branch: target, base: u.base, tip });
       if (!lock.stillOwned())
         throw Object.assign(new Error("scheduler state lock lost during the integration merge"), { code: "MERGE_LOCK_LOST", sha });
       return sha;
-    });
+    }));
   } catch (e) {
     if (e?.code === "MERGE_LOCK_LOST") {
       await saveUnit(u.id, { tip: refSha(git, target) });
       return toOwner("needs-owner", "MERGE_LOCK_LOST");
     }
+    if (["WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_EPOCH_MISSING", "WAVE_SPAWN_UNSETTLED", "WAVE_WORK_MISSING"].includes(e?.code)) {
+      return { stop: e.code, at: "merge" };
+    }
+    if (e?.code === "PROMISE_STALE") return toOwner("needs-owner", "PROMISE_STALE");
     if (e?.code === "CONTROLLER_STALE") return { stop: "CONTROLLER_STALE", at: "merge" };
     if (isFileLockError(e)) return { stop: "STATE_BUSY", at: "merge" };
     if (e?.code === "AUTHORITY_REQUIRED" || String(e?.code ?? "").startsWith("INTEGRATION_")) return { stop: e.code, at: "merge" };
