@@ -11,7 +11,7 @@ import { handleGitWatch } from "./git-watch.mjs";
 
 export const GIT_PREFIX = "/__vibesquad/git/";
 export const isGitPath = (path) => path.startsWith(GIT_PREFIX);
-export const GIT_READ_ACTIONS = ["status", "diff", "commits", "commit-diff", "branches", "validate-branch", "stash-list", "pr-status", "pr-timeline", "check-details", "watch", "gh-repos"];
+export const GIT_READ_ACTIONS = ["status", "diff", "commits", "release-tip", "commit-diff", "branches", "validate-branch", "stash-list", "pr-status", "pr-timeline", "check-details", "watch", "gh-repos"];
 export const GIT_WRITE_ACTIONS = ["commit", "push", "pull", "merge-base", "switch", "stash-save", "stash-pop", "discard", "rename-branch", "pr-create", "pr-merge", "pr-automerge", "gh-clone"];
 const NO_CWD_ACTIONS = ["gh-repos", "gh-clone"]; // still owner-gated: every /__vibesquad/git/* path is (vibesquad-api isGatedRead + non-GET gate)
 
@@ -250,6 +250,22 @@ export async function detectBaseRef(cwd) {
   return null;
 }
 
+/**
+ * The newest commit of the branch releases are made from, whatever the folder has checked out. Reads what is on disk, never fetches.
+ * A local main/master may be long out of date, so in a repo that knows a remote only a remote-tracking branch counts.
+ */
+export async function releaseTip(cwd) {
+  let baseRef = await detectBaseRef(cwd);
+  if (baseRef && (await refExists(cwd, `refs/heads/${baseRef}`))) {
+    const upstream = (await git(["for-each-ref", "--format=%(upstream)", `refs/heads/${baseRef}`], cwd)).stdout.trim();
+    if (upstream.startsWith("refs/remotes/")) baseRef = (await refExists(cwd, upstream)) ? upstream.slice("refs/remotes/".length) : null;
+    else if ((await git(["for-each-ref", "--count=1", "refs/remotes"], cwd)).stdout.trim()) baseRef = null;
+  }
+  if (!baseRef) return { baseRef: null, commit: null };
+  const [sha, authorDate] = (await git(["log", "-1", "--no-color", "--format=%H%x1f%aI", baseRef, "--"], cwd)).stdout.trim().split("\x1f");
+  return { baseRef, commit: { sha, authorDate } };
+}
+
 async function hasUpstream(cwd) {
   try {
     await git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], cwd);
@@ -454,6 +470,8 @@ async function runRead(action, q, cwd) {
       const notOnBase = baseRef ? await set(`${baseRef}..HEAD`) : null;
       return { baseRef, commits: parseCommits(log.stdout, { unpushed, notOnBase }) };
     }
+    case "release-tip":
+      return releaseTip(cwd);
     case "commit-diff": {
       const hash = q("hash");
       if (!HASH_RE.test(hash)) throw new GitError("hash must be 7-64 hex characters");

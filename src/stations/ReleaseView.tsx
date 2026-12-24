@@ -158,10 +158,10 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
           data-testid="release-hold-btn"
           aria-expanded={p.freezeOpen}
           disabled={!p.ownerCanEdit || p.freezeBusy}
-          title={p.ownerCanEdit ? undefined : "Only the owner can hold or unfreeze release scope."}
+          title={p.ownerCanEdit ? undefined : "Only the owner can hold releases."}
           onClick={p.onToggleFreeze}
         >
-          {isFrozen ? "Unfreeze releases" : "Hold releases"}
+          {isFrozen ? "Stop holding" : "Hold releases"}
         </button>
         <button type="button" className="mock-t sr-mock-sub-btn" disabled={!latest} title={latest ? undefined : ownerOnly ? `${OWNER_ONLY_READ}.` : unread ? "The releases could not be read." : "No release on record yet."} onClick={p.onLastReport}>
           Last report
@@ -192,16 +192,16 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
       <div className="sr-mock-panels" data-owns-escape={p.freezeOpen || p.requestOpen ? "" : undefined} onKeyDown={onPanelKey}>
       {p.requestOpen && <RequestPanel name={p.name} checks={p.checks} onRequest={p.onRequest} onClose={closeRequest} />}
       {p.freezeOpen && (
-        <div className="sr-mock-freeze-panel mock-well" role="region" aria-label={isFrozen ? "Unfreeze release scope" : "Freeze release scope"} data-testid="release-freeze-panel">
+        <div className="sr-mock-freeze-panel mock-well" role="region" aria-label={isFrozen ? "Stop holding releases" : "Hold releases here"} data-testid="release-freeze-panel">
           {!p.ownerCanEdit ? (
             <div className="sr-mock-freeze-row">
-              <span className="sr-mock-muted">Only the owner can change release scope.</span>
+              <span className="sr-mock-muted">Only the owner can hold releases.</span>
               <button type="button" className="mock-t" onClick={p.onCloseFreeze}>Close</button>
             </div>
           ) : isFrozen ? (
             <div className="sr-mock-freeze-confirm">
               <div className="sr-mock-freeze-info">
-                <strong>Release scope frozen{p.meta.release ? ` · ${p.meta.release}` : ""}</strong>
+                <strong>Releases are held{p.meta.release ? ` · ${p.meta.release}` : ""}</strong>
                 <span className="sr-mock-muted">
                   {p.freezeEtLabel ? `Held since ${p.freezeEtLabel}` : "Held"}
                 </span>
@@ -209,7 +209,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
               </div>
               <div className="sr-mock-freeze-actions">
                 <button type="button" className="mock-b1" disabled={p.freezeBusy} data-testid="release-unfreeze-confirm" onClick={p.onUnfreezeConfirm}>
-                  {p.freezeBusy ? "Saving…" : "Unfreeze release scope"}
+                  {p.freezeBusy ? "Saving…" : "Stop holding"}
                 </button>
                 <button type="button" className="mock-t" disabled={p.freezeBusy} onClick={p.onCloseFreeze}>Cancel</button>
               </div>
@@ -226,7 +226,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
                 p.onFreezeSubmit({ commit, ...(release ? { release } : {}), ...(items.length ? { items } : {}) });
               }}
             >
-              <strong className="sr-mock-freeze-heading">Freeze release scope</strong>
+              <strong className="sr-mock-freeze-heading">Hold releases here</strong>
               <span className="sr-mock-muted">The next release stops at this point in the code. Anything added later waits for the one after.</span>
               <span className="sr-mock-muted" role="status" data-testid="release-newest-work">
                 {newest ? `Up to the newest saved work${newest.date ? `, ${newest.date}` : ""}`
@@ -249,7 +249,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
               </div>
               <div className="sr-mock-freeze-actions">
                 <button type="submit" className="mock-b1" disabled={p.freezeBusy || p.newestWork === "reading"} data-testid="release-freeze-submit">
-                  {p.freezeBusy ? "Saving…" : "Freeze release scope"}
+                  {p.freezeBusy ? "Saving…" : "Hold releases here"}
                 </button>
                 <button type="button" className="mock-t" disabled={p.freezeBusy} onClick={p.onCloseFreeze}>Cancel</button>
               </div>
