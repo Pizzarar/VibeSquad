@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { bustUrl, type BustRole } from "../boringBusts";
 import { prefillOverlordChat } from "../prefillOverlordChat";
 import { useSkin } from "../useSkin";
@@ -6,7 +6,9 @@ import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../She
 import { useTheme } from "../useBotFace";
 import { useStationProject } from "./project";
 import "./gallery.css";
-import { GalleryNewArt, useProjectArt, type NewArt } from "./GalleryNewArt";
+import { BoardThumbnail } from "../DarkroomView";
+import { ArtProblem, GalleryNewArt, PieceBrowser, useProjectArt, useProjectLook, type NewArt } from "./GalleryNewArt";
+import { pieceShelves } from "./galleryLook";
 import { StationConceptCard } from "./StationConceptCard";
 import type { StationDescriptor } from "./types";
 
@@ -112,11 +114,8 @@ const MOCK_ART_RULES = [
   "Pixels stay square: scale by whole steps only.",
 ] as const;
 
-const rulesText = () => [
-  "Gallery rules:",
-  ...MOCK_ART_RULES.map((rule, index) => `${index + 1}. ${rule}`),
-  `Colours: ${MOCK_PALETTES.dark.map(([name, hex]) => `${name} ${hex}`).join(", ")}`,
-].join("\n");
+const SWATCH_LIMIT = 27;
+const RULE_LIMIT = 5;
 
 function isValidRole(value: unknown): value is BustManifestRole {
   if (!value || typeof value !== "object") return false;
@@ -191,6 +190,19 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
 
   const roles = manifest?.roles ?? [];
   const newArt = useProjectArt(project, skinOn);
+  // The mascots, colours and rules in this file are VibeSquad's own. Any other project shows what its files hold.
+  const ownCast = project.toLowerCase() === "vibesquad";
+  const own = useProjectLook(newArt.cwd, skinOn && !ownCast);
+  const [allRules, setAllRules] = useState(false);
+  const colours = ownCast ? MOCK_PALETTES[theme].map(([name, hex]) => ({ name, hex })) : own.look?.colours?.swatches ?? [];
+  const rules = ownCast ? MOCK_ART_RULES.map((text) => ({ name: "", text })) : own.look?.rules?.rules ?? [];
+  const tinyPieces = useMemo(() => ownCast ? [] : pieceShelves(newArt.pieces)[0]?.pieces.slice(0, 8) ?? [], [ownCast, newArt.pieces]);
+  const rulesText = () => [
+    rules.length ? "Gallery rules:" : "This project has no written art rules yet.",
+    ...rules.map(({ name, text }, index) => `${index + 1}. ${name ? `${name}: ` : ""}${text}`),
+    own.look?.rules && `(from ${own.look.rules.from})`,
+    colours.length > 0 && `Colours: ${colours.map(({ name, hex }) => name === hex ? hex : `${name} ${hex}`).join(", ")}`,
+  ].filter(Boolean).join("\n");
 
   const toggleDefault = (role: BustManifestRole) => {
     const nextValue = !defaults[role.id];
@@ -216,7 +228,11 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
     setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
   };
   const askOverlord = () => draftForOverlord("");
-  const addToCast = () => draftForOverlord([
+  const addToCast = () => draftForOverlord(!ownCast ? [
+    "Make a new picture for this project. Show me the art before it goes in.",
+    rulesText(),
+    "What it shows and where it is used: ",
+  ].join("\n") : [
     "Add a new mascot to the cast. Show me the art before it goes in.",
     roles.length && `Already in the cast: ${roles.map((role) => role.label).join(", ")}`,
     manifest?.cell && `Size: ${manifest.cell} pixels, with a dark and a light version`,
@@ -233,11 +249,12 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
   const askRedraw = ({ title, path }: NewArt) => draftForOverlord(`Ask for a redraw of ${title} (${path}).\n${rulesText()}\nWhat is off: `);
 
   if (skinOn) {
-    const swatches = MOCK_PALETTES[theme];
+    const unread = own.failed ? <>Could not read this project’s files.{" "}<button type="button" className="mock-t" onClick={own.retry}>Try again</button></>
+      : newArt.failure ? "Not loaded." : "Loading…";
     const mockToolbar = (
       <div className="sg-toolbar sg-mock-toolbar">
         <div className="sg-mock-toolbar-left">
-          <button type="button" className="mock-t" onClick={addToCast}>Add to the cast</button>
+          <button type="button" className="mock-t" onClick={addToCast}>{ownCast ? "Add to the cast" : "Ask for a new picture"}</button>
           <button type="button" className="mock-t" onClick={checkNewArt}>Check new art against this</button>
           <button type="button" className="mock-t" onClick={askOverlord}>Ask Overlord</button>
           {askNote && (
@@ -257,7 +274,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
             </button>
           ))}
         </div>
-        <span className="sg-mock-toolbar-right">Approved art only</span>
+        {ownCast && <span className="sg-mock-toolbar-right">Approved art only</span>}
       </div>
     );
     return (
@@ -265,7 +282,13 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
         {inMockFrame ? <StationSubbar ownActions>{mockToolbar}</StationSubbar> : mockToolbar}
 
         <div className="sg-mock-scroll">
-          <section className="sg-mock-cast-wrap" aria-label="Agent mascot cast">
+          {!ownCast ? <section className="sg-mock-cast-wrap sg-mock-own" aria-label="Project pictures" data-testid="gallery-own-pictures" data-preview-theme={theme}>
+            <ArtProblem art={newArt} />
+            {newArt.cwd && !newArt.failure && (newArt.pieces.length
+              ? <PieceBrowser key={project} cwd={newArt.cwd} pieces={newArt.pieces} />
+              : <p className="sg-mock-note">No pictures in this project yet. They show up here as soon as the project has some.</p>)}
+            {newArt.partial && <p className="sg-mock-note">There are more pictures than this page can list.</p>}
+          </section> : <section className="sg-mock-cast-wrap" aria-label="Agent mascot cast">
             {roles.length === 0 && (
               <p className="sg-empty sg-mock-empty" role="status">
                 {loadError ? "Could not load the mascot cast." : manifest ? "No mascots in the cast yet." : "Loading mascots…"}
@@ -291,19 +314,12 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                     </div>
                     <strong className="sg-mock-cast-name">{role.label}</strong>
                     <span className="sg-mock-cast-note">{subtitle}</span>
-                    <button
-                      type="button"
-                      className="sg-mock-default-btn"
-                      disabled
-                      title="Coming soon: use this look for the role everywhere"
-                    >
-                      Use for this role: Coming soon
-                    </button>
                   </article>
                 );
               })}
             </div>
-          </section>
+            {roles.length > 0 && <p className="sg-mock-note sg-mock-soon">Picking which look a role uses: Coming soon</p>}
+          </section>}
 
           <div className="sg-mock-lower">
             <section className="sg-mock-section" aria-label="Colours">
@@ -311,14 +327,15 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                 <span className="mock-px">Colours</span>
                 <span className="mock-rule" aria-hidden="true" />
               </h2>
-              <div className="sg-mock-swatches" role="list" aria-label={`${theme === "dark" ? "Dark" : "Light"} theme colours`}>
-                {swatches.map(([name, hex]) => (
-                  <div key={`${theme}-${name}`} className="sg-mock-swatch" role="listitem" title={`${name} ${hex}`}>
+              {colours.length ? <div className="sg-mock-swatches" data-many={colours.length > 9 || undefined} role="list" aria-label={ownCast ? `${theme === "dark" ? "Dark" : "Light"} theme colours` : "Project colours"}>
+                {colours.slice(0, SWATCH_LIMIT).map(({ name, hex }) => (
+                  <div key={`${theme}-${hex}`} className="sg-mock-swatch" role="listitem" title={name === hex ? hex : `${name} ${hex}`}>
                     <span className="sg-mock-swatch-chip" style={{ backgroundColor: hex }} />
-                    <span className="sg-mock-swatch-label">{name}</span>
+                    {colours.length <= 9 && <span className="sg-mock-swatch-label">{name}</span>}
                   </div>
                 ))}
-              </div>
+              </div> : <p className="sg-mock-note">{own.look ? "None yet. This project has no saved colour list." : unread}</p>}
+              {own.look?.colours && <p className="sg-mock-note">{colours.length} colours, from {own.look.colours.from.split("/").pop()}{colours.length > SWATCH_LIMIT ? `. The first ${SWATCH_LIMIT} are shown.` : ""}</p>}
             </section>
 
             <section className="sg-mock-section" aria-label="Art rules">
@@ -326,23 +343,33 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                 <span className="mock-px">Rules</span>
                 <span className="mock-rule" aria-hidden="true" />
               </h2>
-              <ol className="sg-mock-rules">
-                {MOCK_ART_RULES.map((rule, index) => (
+              {rules.length ? <ol className="sg-mock-rules">
+                {rules.slice(0, allRules ? undefined : RULE_LIMIT).map(({ name, text }, index) => (
                   <li key={index} className="sg-mock-rule-item">
                     <span className="sg-mock-rule-num">{index + 1}</span>
-                    <span>{rule}</span>
+                    <span>{name && <b>{name}: </b>}{text}</span>
                   </li>
                 ))}
-              </ol>
+              </ol> : <p className="sg-mock-note">{own.look ? "None yet. This project has no written art rules." : unread}</p>}
+              {own.look?.rules && <p className="sg-mock-note">From {own.look.rules.from.split("/").pop()}.{" "}
+                {rules.length > RULE_LIMIT && <button type="button" className="mock-t" onClick={() => setAllRules(!allRules)}>{allRules ? "Show fewer" : `Show all ${rules.length}`}</button>}</p>}
             </section>
 
-            <section className="sg-mock-section sg-mock-tiny-section" data-wide={!newArt.waiting.length || undefined} aria-label="16px tiny-read preview" data-testid="gallery-tiny-read-preview">
+            {(ownCast || tinyPieces.length > 0) && <section className="sg-mock-section sg-mock-tiny-section" data-wide={!newArt.waiting.length || undefined} aria-label="16px tiny-read preview" data-testid="gallery-tiny-read-preview">
               <h2 className="sg-mock-heading">
                 <span className="mock-px">Does it still read tiny?</span>
                 <span className="mock-rule" aria-hidden="true" />
                 <span className="sg-mock-tiny-meta">32 px / 16 px preview</span>
               </h2>
-              {roles.length === 0 ? (
+              {!ownCast ? <div className="sg-mock-tiny-grid">
+                {tinyPieces.map((piece) => <div key={piece.path} className="sg-mock-tiny-item" data-preview-theme={theme}>
+                  <span className="sg-mock-tiny-pair" aria-hidden="true">
+                    <span data-size="32"><BoardThumbnail cwd={newArt.cwd!} asset={piece.asset} /></span>
+                    <span data-size="16"><BoardThumbnail cwd={newArt.cwd!} asset={piece.asset} /></span>
+                  </span>
+                  <span className="sg-mock-tiny-name">{piece.title}</span>
+                </div>)}
+              </div> : roles.length === 0 ? (
                 <p className="sg-empty sg-mock-empty">No mascots loaded to preview.</p>
               ) : (
                 <div className="sg-mock-tiny-grid">
@@ -362,8 +389,8 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                   })}
                 </div>
               )}
-            </section>
-            <GalleryNewArt key={project} art={newArt} onRedraw={askRedraw} />
+            </section>}
+            <GalleryNewArt key={project} art={newArt} ownCast={ownCast} onRedraw={askRedraw} />
           </div>
         </div>
       </div>

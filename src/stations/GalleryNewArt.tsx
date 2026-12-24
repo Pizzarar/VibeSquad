@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BoardThumbnail, fetchBoardAssets } from "../DarkroomView";
-import { assetStatus, buildSubjects, type BoardAsset } from "../darkroomBoard";
-import { assetKey, generatedMediaUrl, indexGeneratedMedia } from "../darkroomLogic";
+import type { BoardAsset } from "../darkroomBoard";
+import { assetKey, generatedMediaUrl, indexGeneratedMedia, indexMedia } from "../darkroomLogic";
 import { DEMO } from "../paseo";
 import { vsListProjectMedia } from "../vsFiles";
+import { isViewOnly, pieceShelves, plainArtError, projectPieces, readProjectLook, type Piece, type ProjectLook } from "./galleryLook";
 
-export type NewArt = { title: string; path: string; place?: string };
-type Piece = NewArt & { asset: BoardAsset };
+export type NewArt = { title: string; path: string };
 type Verdict = "PASS" | "REJECTED" | "NEEDS_REVIEW";
 
 /** The same saved mark Darkroom uses. Rejecting never deletes the file. */
@@ -17,37 +17,35 @@ async function saveVerdict(cwd: string, asset: BoardAsset, verdict: Verdict) {
     body: JSON.stringify({ project, cwd, source: asset.manifest?.source ?? "project", path: asset.path, verdict }),
   });
   const result = await response.json().catch(() => null);
-  if (!response.ok || !result?.ok) throw new Error(result?.error || "Could not save that. Try again.");
+  if (!response.ok || !result?.ok) throw new Error(plainArtError(result?.error ?? "", "Could not save that. Try again."));
 }
 
-/** The project's own art, newest first, one entry per piece: what waits for a look and what was kept. */
+/** The project's own pictures, newest first, one entry per piece: what waits for a look and what is in use. */
 export function useProjectArt(project: string, enabled: boolean) {
   const [loaded, setLoaded] = useState<{ project: string; cwd: string; assets: BoardAsset[]; verdicts: Record<string, string>; partial: boolean }>();
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState("");
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (!enabled) return;
     const abort = new AbortController();
-    setFailed(false);
+    setFailure("");
     vsListProjectMedia(project, abort.signal)
-      .then(async ({ cwd }) => {
+      .then(async ({ cwd, files, modifiedAt, truncated: moreFiles }) => {
         const { items, verdicts, truncated } = await fetchBoardAssets(cwd, abort.signal);
-        if (!abort.signal.aborted) setLoaded({ project, cwd, assets: indexGeneratedMedia(items), verdicts: { ...verdicts }, partial: Boolean(truncated) });
+        const own = indexMedia(files).map((asset) => ({ ...asset, modifiedAt: modifiedAt?.[asset.path] }));
+        if (!abort.signal.aborted) setLoaded({ project, cwd, assets: [...own, ...indexGeneratedMedia(items)], verdicts: { ...verdicts }, partial: Boolean(truncated || moreFiles) });
       })
-      .catch(() => { if (!abort.signal.aborted) setFailed(true); });
+      .catch((error: unknown) => {
+        if (!abort.signal.aborted) setFailure(error instanceof Error && isViewOnly(error.message) ? "view-only" : "failed");
+      });
     return () => abort.abort();
   }, [project, enabled, attempt]);
   const current = enabled && loaded?.project === project ? loaded : undefined;
-  const [waiting, kept] = useMemo<[Piece[], Piece[]]>(() => {
-    const cards = !current ? [] : buildSubjects(
-      current.assets.filter((asset) => asset.kind === "image" && asset.manifest?.source === "generated" && !asset.manifest.pruned), current.verdicts,
-    );
-    const pick = (status: "Needs Review" | "Good") => cards.flatMap((card): Piece[] => {
-      const asset = card.buckets[status]?.[0];
-      return asset ? [{ title: card.title, path: asset.path, place: asset.manifest?.unit?.replace(/[-_]+/g, " "), asset }] : [];
-    });
-    return [pick("Needs Review"), pick("Good")];
-  }, [current]);
+  const pieces = useMemo(() => current ? projectPieces(current.assets, current.verdicts) : [], [current]);
+  // Art made here comes first; the project's older picture files follow.
+  const waiting = useMemo(() => pieces.filter((piece) => piece.state === "new")
+    .sort((a, b) => Number(b.asset.manifest?.source === "generated") - Number(a.asset.manifest?.source === "generated")), [pieces]);
+  const kept = useMemo(() => pieces.filter((piece) => piece.state === "good"), [pieces]);
   const mark = async (item: Piece, verdict: Verdict) => {
     if (!current) return;
     await saveVerdict(current.cwd, item.asset, verdict);
@@ -55,8 +53,26 @@ export function useProjectArt(project: string, enabled: boolean) {
       ? { ...latest, verdicts: { ...latest.verdicts, [assetKey(item.asset)]: verdict } } : latest);
   };
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
-  return { cwd: current?.cwd, waiting, kept, partial: current?.partial ?? false, failed, retry, mark };
+  return { cwd: current?.cwd, pieces, waiting, kept, partial: current?.partial ?? false, failure, retry, mark };
 }
+
+/** Colours and rules the project wrote down in its own files. */
+export function useProjectLook(cwd: string | undefined, enabled: boolean) {
+  const [loaded, setLoaded] = useState<{ cwd: string; look?: ProjectLook }>();
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!enabled || !cwd) return;
+    const abort = new AbortController();
+    setLoaded(undefined);
+    readProjectLook(cwd, abort.signal)
+      .then((look) => { if (!abort.signal.aborted) setLoaded({ cwd, look }); })
+      .catch(() => { if (!abort.signal.aborted) setLoaded({ cwd }); });
+    return () => abort.abort();
+  }, [cwd, enabled, attempt]);
+  const current = loaded?.cwd === cwd ? loaded : undefined;
+  return { look: current?.look, failed: Boolean(current && !current.look), retry: () => setAttempt((n) => n + 1) };
+}
+
 type ProjectArt = ReturnType<typeof useProjectArt>;
 
 /** One piece at full size. The browser gives focus back to the button that opened it. */
@@ -77,9 +93,44 @@ function CloserLook({ cwd, piece, onClose }: { cwd: string; piece: Piece; onClos
   </dialog>;
 }
 
+/** Why the pictures are not here, in plain words. Nothing when they are. */
+export function ArtProblem({ art }: { art: ProjectArt }) {
+  if (art.failure === "view-only") return <p className="sg-mock-note" role="alert">{plainArtError("read-only:", "")}</p>;
+  if (art.failure) return <p className="sg-mock-note" role="alert">Could not load this project’s art.{" "}
+    <button type="button" className="mock-t" onClick={art.retry}>Try again</button></p>;
+  return art.cwd ? null : <p className="sg-mock-note" role="status">Loading this project’s art…</p>;
+}
+
+const PAGE = 12;
+/** The project's pictures, one shelf at a time and a page at a time: a real project has a thousand of them. */
+export function PieceBrowser({ cwd, pieces }: { cwd: string; pieces: readonly Piece[] }) {
+  const shelves = useMemo(() => pieceShelves(pieces), [pieces]);
+  const [picked, setPicked] = useState("");
+  const [shown, setShown] = useState(PAGE);
+  const [look, setLook] = useState<Piece>();
+  const shelf = shelves.find(({ name }) => name === picked) ?? shelves[0];
+  if (!shelf) return null;
+  const left = shelf.pieces.length - shown;
+  return <>
+    {shelves.length > 1 && <div className="sg-mock-shelves" role="group" aria-label="Kinds of pictures">
+      {shelves.map(({ name, pieces: items }) => <button key={name} type="button" className="mock-t" aria-pressed={name === shelf.name}
+        onClick={() => { setPicked(name); setShown(PAGE); }}>{name} <span>{items.length.toLocaleString()}</span></button>)}
+    </div>}
+    <ul className="sg-mock-kept-grid">{shelf.pieces.slice(0, shown).map((piece) => <li key={assetKey(piece.asset)}>
+      <button type="button" className="sg-mock-open" aria-label={`Look closer at ${piece.title}`} title={piece.title} onClick={() => setLook(piece)}>
+        <BoardThumbnail cwd={cwd} asset={piece.asset} />
+        <span>{piece.title}</span>
+      </button>
+    </li>)}</ul>
+    {left > 0 && <p className="sg-mock-note">{left.toLocaleString()} more on this shelf.{" "}
+      <button type="button" className="mock-t" onClick={() => setShown((n) => n + PAGE * 2)}>Show more</button></p>}
+    {look && <CloserLook cwd={cwd} piece={look} onClose={() => setLook(undefined)} />}
+  </>;
+}
+
 /** Real art waiting for a look. It never says whether a rule is broken: nothing checks that yet. */
-export function GalleryNewArt({ art, onRedraw }: { art: ProjectArt; onRedraw: (art: NewArt) => void }) {
-  const { cwd, waiting, kept, partial, failed, retry, mark } = art;
+export function GalleryNewArt({ art, ownCast, onRedraw }: { art: ProjectArt; ownCast: boolean; onRedraw: (art: NewArt) => void }) {
+  const { cwd, waiting, kept, partial, mark } = art;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [place, setPlace] = useState(0);
@@ -108,13 +159,13 @@ export function GalleryNewArt({ art, onRedraw }: { art: ProjectArt; onRedraw: (a
     setPlace((at + step + waiting.length) % waiting.length);
   };
   return <>
-    {cwd && item && <section className="sg-mock-section" aria-label="New art to check" data-testid="gallery-new-art">
+    {cwd && item && <section className="sg-mock-section" aria-label="Art to check" data-testid="gallery-new-art">
       <h2 className="sg-mock-heading">
-        <span className="mock-px">New art to check</span>
+        <span className="mock-px">{item.asset.manifest?.source === "generated" ? "New art to check" : "Art to check"}</span>
         <span className="mock-rule" aria-hidden="true" />
         {waiting.length > 1 && <span className="sg-mock-step">
           <button type="button" className="mock-t" aria-label="Previous piece" disabled={saving} onClick={() => move(-1)}>‹</button>
-          <span>{at + 1} of {waiting.length}</span>
+          <span>{at + 1} of {waiting.length.toLocaleString()}</span>
           <button type="button" className="mock-t" aria-label="Next piece" disabled={saving} onClick={() => move(1)}>›</button>
         </span>}
       </h2>
@@ -134,32 +185,24 @@ export function GalleryNewArt({ art, onRedraw }: { art: ProjectArt; onRedraw: (a
           onClick={() => void save(item, "REJECTED")}>Reject</button>
       </div>
     </section>}
-    <section className="sg-mock-section sg-mock-kept" aria-label="Project art" data-testid="gallery-project-art">
+    <section className="sg-mock-section sg-mock-kept" hidden={!ownCast && !last && !error} aria-label="Project art" data-testid="gallery-project-art">
       <h2 className="sg-mock-heading">
-        <span className="mock-px">Project art</span>
+        <span className="mock-px">{ownCast ? "Project art" : "Your last pick"}</span>
         <span className="mock-rule" aria-hidden="true" />
-        {kept.length > 0 && <span className="sg-mock-tiny-meta">{kept.length} kept</span>}
+        {ownCast && kept.length > 0 && <span className="sg-mock-tiny-meta">{kept.length.toLocaleString()} in the project</span>}
       </h2>
       {last && <p className="sg-mock-note" role="status">
         {last.verdict === "PASS" ? "Kept" : "Rejected"} {last.item.title}.{" "}
         <button type="button" className="mock-t" disabled={saving} onClick={() => void save(last.item, "NEEDS_REVIEW")}>Undo</button>
       </p>}
       {error && <p className="sg-mock-note" role="alert">{error}</p>}
-      {failed ? <p className="sg-mock-note" role="alert">Could not load this project’s art.{" "}
-          <button type="button" className="mock-t" onClick={retry}>Try again</button></p>
-        : !cwd ? <p className="sg-mock-note" role="status">Loading this project’s art…</p>
-        : <>
-          {!item && <p className="sg-mock-note">{kept.length ? "Nothing new to look at." : "No art made for this project yet. New pieces show up here first."}</p>}
-          {item && !kept.length && <p className="sg-mock-note">Nothing kept yet. Pieces you keep show up here.</p>}
-          {partial && <p className="sg-mock-note">There is more art than this page can list. Darkroom has the older pieces.</p>}
-          {kept.length > 0 && <ul className="sg-mock-kept-grid">{kept.slice(0, 12).map((piece) => <li key={assetKey(piece.asset)}>
-            <button type="button" className="sg-mock-open" aria-label={`Look closer at ${piece.title}`} onClick={() => setLook(piece)}>
-              <BoardThumbnail cwd={cwd} asset={piece.asset} />
-              <span>{piece.title}</span>
-            </button>
-          </li>)}</ul>}
-          {kept.length > 12 && <p className="sg-mock-note">{kept.length - 12} more in Darkroom.</p>}
-        </>}
+      {ownCast && <ArtProblem art={art} />}
+      {ownCast && cwd && !art.failure && <>
+        {!item && <p className="sg-mock-note">{kept.length ? "Nothing new to look at." : "No art in this project yet. New pieces show up here first."}</p>}
+        {item && !kept.length && <p className="sg-mock-note">Nothing kept yet. Pieces you keep show up here.</p>}
+        {partial && <p className="sg-mock-note">There is more art than this page can list.</p>}
+        <PieceBrowser cwd={cwd} pieces={kept} />
+      </>}
     </section>
     {cwd && look && <CloserLook cwd={cwd} piece={look} onClose={() => setLook(undefined)} />}
   </>;
