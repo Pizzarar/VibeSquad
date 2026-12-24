@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { MAX_DEPTH, MAX_FILES, scanBlueprint } from "../server/blueprint/scanner.mjs";
+import { scanGodot } from "../server/blueprint/adapters/godot.mjs";
 import { scanReact } from "../server/blueprint/adapters/react.mjs";
 import { validateGraph } from "../server/blueprint/schema.mjs";
 
@@ -521,5 +522,49 @@ test("React reads past comments and regular expressions inside a template", (t) 
     const graph = scanBlueprint(root);
     assert.equal(graph.edges.length, 1, part);
     assert.equal(graph.nodes.find(({ label }) => label === "RealView").meta?.unsure, undefined, part);
+  }
+});
+
+test("Godot keeps reporting a button its script only decorates, and is unsure about one it may reach another way", (t) => {
+  const nodes = [["List", "VBoxContainer", "."], ["Save", "Button", "."], ["Broken", "Button", "List"]];
+  const scan = (...script) => {
+    const { root, put } = fixture(t);
+    put("menu.tscn", '[gd_scene format=3]\n[ext_resource type="Script" path="res://menu.gd" id="1"]\n[node name="Menu" type="Control"]\nscript = ExtResource("1")\n' +
+      nodes.map(([name, type, parent]) => `[node name="${name}" type="${type}" parent="${parent}"]\n`).join(""));
+    put("menu.gd", script.join("\n"));
+    const graph = scanBlueprint(root);
+    validateGraph(graph);
+    const state = (name) => graph.nodes.filter(({ label, kind }) => kind === "control" && label === name)
+      .map(({ status, meta }) => status === "unwired" ? "unwired" : meta?.unsure ? "unsure" : "wired")[0];
+    return [state("Save"), state("Broken")].join(" ");
+  };
+  const cases = [
+    // Decoration and clean-up do not connect anything.
+    [["func _ready():", '\t$Save.text = "Save"', "\t$Save.grab_focus()", '\t($Save as Button).text = tr("Save")'], "unwired unwired"],
+    [["@onready var save: Button = $Save", "func _ready():", "\tif save:", "\t\tsave.disabled = true"], "unwired unwired"],
+    [["func _ready():", "\tfor c in $List.get_children():", "\t\tc.queue_free()"], "unwired unwired"],
+    [["# Save and Broken come later", "func Save():", "\tpass", "func _ready():", "\tprint($List.get_children().size())"], "unwired unwired"],
+    [["func _ready():", "\t$Other/Save.pressed.connect(go)"], "unwired unwired"],
+    // The script may reach these; the scan cannot follow how.
+    [["func _ready():", "\tfor b: Button in [$Save]:", "\t\tb.pressed.connect(go)"], "unsure unwired"],
+    [["@onready var save: Button = $Save", "func _ready():", "\t_wire(save, go)"], "unsure unwired"],
+    [["var save: Button", "func _ready():", "\tsave = $Save as Button", "\tsave.pressed.connect(go)"], "unsure unwired"],
+    [["func _ready():", '\twire("Save", go)'], "unsure unwired"],
+    [["func _ready():", "\tfor b in $List.get_children():", "\t\tb.pressed.connect(go)"], "unwired unsure"],
+    [["@onready var list = $List", "func _ready():", "\tlist.get_child(0).pressed.connect(go)"], "unwired unsure"],
+    [["func _ready():", "\tfor b in find_children(\"*\", \"Button\"):", "\t\tb.pressed.connect(go)"], "unsure unsure"],
+    [["func _ready():", "\tfor id in IDS:", '\t\tget_node("%" + id).pressed.connect(go)'], "unsure unsure"],
+    [["func go():", "\tpass", "func _ready():", "\t$Save.pressed.connect(go)"], "wired unwired"],
+  ];
+  for (const [script, expected] of cases) assert.equal(scan(...script), expected, script.join("\n"));
+});
+
+test("Godot reads a full-size script of lookups in one pass", () => {
+  const scene = '[gd_scene format=3]\n[ext_resource type="Script" path="res://a.gd" id="1"]\n[node name="A" type="Control"]\nscript = ExtResource("1")\n[node name="Save" type="Button" parent="."]\n';
+  for (const shape of ["$Save ", "x.get_children() ", '"res://a" ', '"Save" ', "%Save.", "a.", "find_child(", "for a in $List.get_children():\n"]) {
+    const start = performance.now();
+    scanGodot(new Map([["a.tscn", scene], ["a.gd", shape.repeat(Math.floor(1024 * 1024 / shape.length))]]), false);
+    const took = performance.now() - start;
+    assert.ok(took < 5000, JSON.stringify(shape) + " took " + Math.round(took) + " ms");
   }
 });
