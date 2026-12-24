@@ -665,7 +665,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
                 onClick={() => setReordering(value => !value)}>
                 <span>{reordering ? "Done reordering" : "Reorder tabs"}</span>
               </button>
-              {reordering && <button type="button" className="shell-v2-mock-more-action" aria-label="Reset station order" onClick={resetOrder}>Reset station order</button>}
+              {reordering && <button type="button" className="shell-v2-mock-more-action" aria-label="Reset tab order" onClick={resetOrder}>Reset tab order</button>}
             </div>
             <span className="shell-v2-sr-only" role="status">{orderNotice}</span>
           </div>
@@ -698,7 +698,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations right"
         disabled={!edges.right} onClick={() => scrollStations(1)}>›</button>
       <div className="shell-v2-station-order-actions" role="group" aria-label="Station order">
-        {reordering && <button type="button" aria-label="Reset station order" onClick={resetOrder}>Reset</button>}
+        {reordering && <button type="button" aria-label="Reset tab order" onClick={resetOrder}>Reset</button>}
         <button type="button" className="shell-v2-station-reorder" aria-pressed={reordering}
           aria-label={reordering ? "Done" : "Reorder"} title={reordering ? "Done" : "Reorder"}
           onClick={() => setReordering(value => !value)}>

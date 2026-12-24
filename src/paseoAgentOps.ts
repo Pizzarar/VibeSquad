@@ -7,7 +7,7 @@ import { closeTab } from "./panes";
 import type { OpAgent } from "./paseoAgentOpsLogic.ts";
 import { withFocusReturn } from "./ctxMenuLogic.ts";
 
-export { bulkStopTargets, deleteGuard, runningCwds } from "./paseoAgentOpsLogic.ts";
+export { bulkStopTargets, deleteGuard, runningCwds, stopCwdLabel } from "./paseoAgentOpsLogic.ts";
 export type { OpAgent, StopCandidate, StopScope } from "./paseoAgentOpsLogic.ts";
 
 export async function hardDeleteAgent(id: string): Promise<void> {
