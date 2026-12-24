@@ -182,7 +182,13 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const setSelection = selectionState ? selectionState[1] : internalSelection[1];
   const hiddenByDecide = hiddenByDecideState ? (hiddenByDecideState[0] ?? decisionView) : internalHidden[0];
   const setHiddenByDecide = hiddenByDecideState ? hiddenByDecideState[1] : internalHidden[1];
-  if (selection && selection.routeId !== routeId) setSelection(undefined);
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  const commitSelection = useCallback((next: { id: string; routeId: string | null } | undefined) => {
+    selectionRef.current = next;
+    setSelection(next);
+  }, [setSelection]);
+  if (selection && selection.routeId !== routeId) commitSelection(undefined);
   const wasDecision = useRef(decisionView);
   useLayoutEffect(() => {
     const prev = wasDecision.current;
@@ -191,20 +197,14 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       setHiddenByDecide(true);
     } else if (!decisionView && prev) {
       setHiddenByDecide(false);
-      if (!cockpit && hiddenByDecide && (resolveTabKind(routeId) || selection)) setSelection({ id: "__closed__", routeId });
+      if (!cockpit && hiddenByDecide && (resolveTabKind(routeId) || selection)) commitSelection({ id: "__closed__", routeId });
     }
-  }, [decisionView, routeId, selection, hiddenByDecide, cockpit, setHiddenByDecide, setSelection]);
+  }, [decisionView, routeId, selection, hiddenByDecide, cockpit, setHiddenByDecide, commitSelection]);
   useLayoutEffect(() => {
     const onShowDecide = () => setHiddenByDecide(true);
     window.addEventListener(SHOW_DECIDE_EVENT, onShowDecide);
     return () => window.removeEventListener(SHOW_DECIDE_EVENT, onShowDecide);
   }, [setHiddenByDecide]);
-  const selectionRef = useRef(selection);
-  selectionRef.current = selection;
-  const commitSelection = useCallback((next: { id: string; routeId: string | null } | undefined) => {
-    selectionRef.current = next;
-    setSelection(next);
-  }, [setSelection]);
   // The Timeline leads to Feature pages, so in the new look's cockpit it goes in the URL: Back from a feature then lands on it.
   const timelineInUrl = isMock && cockpit;
   const showStation = useCallback((stationId: string) => {
@@ -265,10 +265,10 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   }, [timelineInUrl, commitSelection, setHiddenByDecide]);
   useLayoutEffect(() => {
     if (!directionRequested || !direction.canDecide || cockpit) return;
-    setSelection({ id: "direction", routeId });
+    commitSelection({ id: "direction", routeId });
     setHiddenByDecide(false);
     onDirectionOpened();
-  }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit]);
+  }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit, commitSelection]);
   const [host, setHost] = useState<Element | null>(null);
   const chosen = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
   // The new look has no Build page: a project with no page open shows its Timeline. The selection itself stays closed, so Back and Forward still work.
@@ -486,7 +486,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         }
       } else {
         const targetId = tryOpensPanel ? tab.id : "try";
-        setSelection(tryOpensPanel ? undefined : { id: "try", routeId });
+        commitSelection(tryOpensPanel ? undefined : { id: "try", routeId });
         if (details) {
           if (readCompact()) {
             details.querySelector("summary")?.focus();
@@ -504,7 +504,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit, tryOpensPanel, activeTabIdForUi, tab.id]);
+  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit, tryOpensPanel, activeTabIdForUi, tab.id, commitSelection]);
 
   const commitOrder = (next: string[]) => {
     setOrder(next);

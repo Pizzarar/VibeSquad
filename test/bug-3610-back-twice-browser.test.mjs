@@ -171,3 +171,39 @@ test(`idea-3610: Feature -> Timeline tab -> Home wordmark -> history.back() x2 l
     assert.deepEqual(fails, [], `expected 0/${RUNS} failures, got ${fails.length}/${RUNS}: ${fails.join(", ")}`);
   });
 });
+
+test("idea-3639: after rapid Back pop lands on Feature, Escape closes chat Tools and keeps the Feature URL", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 50_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const page = await openAt(openPage, baseUrl, `/${FEATURE_QUERY}`);
+    try {
+      await page.getByTestId("feature-detail-frame").waitFor();
+      await page.evaluate((featureQuery) => {
+        history.pushState(null, "", "/?team=vibesquad");
+        history.pushState(null, "", "/?view=home");
+        history.replaceState(null, "", "/?team=vibesquad");
+        window.dispatchEvent(new PopStateEvent("popstate"));
+        history.replaceState(null, "", `/${featureQuery}`);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }, FEATURE_QUERY);
+      await page.waitForTimeout(300);
+      const before = await page.evaluate((fn) => ({ url: location.search, screen: eval(`(${fn})()`) }), readScreen.toString());
+      assert.equal(before.screen, "feature");
+      assert.equal(before.url, FEATURE_QUERY);
+
+      const chat = page.locator("#shell-v2-overlord-chat");
+      const tools = chat.getByTestId("one-chat-tools-btn");
+      const panel = chat.getByTestId("chat-tools-panel");
+      await tools.waitFor();
+      await tools.click();
+      await panel.waitFor();
+
+      await page.keyboard.press("Escape");
+      await panel.waitFor({ state: "detached", timeout: 5_000 });
+      const after = await page.evaluate((fn) => ({ url: location.search, screen: eval(`(${fn})()`) }), readScreen.toString());
+      assert.equal(after.url, FEATURE_QUERY, "Escape closing chat Tools must keep the Feature URL");
+      assert.equal(after.screen, "feature", "Escape closing chat Tools must keep the Feature view open");
+    } finally {
+      await page.close();
+    }
+  });
+});
