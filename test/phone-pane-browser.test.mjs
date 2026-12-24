@@ -1463,3 +1463,442 @@ test("S-L3/L4: component coverage with stubbed VideoDecoder & WebSocket (delta d
     await srv.close();
   }
 });
+
+test("idea-3664 & idea-3681 UX: 1085x520 stuck layout, picture scroll isolation, long branch header stability, 44px at 601, and auto-scroll heading", { skip, timeout: 120_000 }, async (t) => {
+  const LONG_BRANCH = "feature/very-long-phone-pane-branch-name-that-keeps-going-and-going-3664";
+  const srv = await startFakePhoneServer();
+
+  const openPhoneFromHome = async (page) => {
+    await page.getByTestId("shell-v2-build-timeline").waitFor();
+    const phoneTab = page.locator("#station-tab-phone");
+    if (!(await phoneTab.isVisible())) {
+      const stationsSum = page.locator(".shell-v2-cockpit-stations > summary");
+      if (await stationsSum.isVisible()) await stationsSum.click();
+    }
+    if (!(await phoneTab.isVisible())) {
+      const more = page.locator("summary.shell-v2-station-more-summary");
+      if (await more.isVisible()) await more.click();
+    }
+    await phoneTab.waitFor({ state: "visible" });
+    await phoneTab.click();
+    const pane = page.getByTestId("phone-pane");
+    await pane.waitFor();
+    return pane;
+  };
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        // ---- 1. 1085x520 stuck state: whole title, dock covers nothing, Reset stream visible or scroll cue ----
+        {
+          const { page, context } = await openPage({
+            url: `${baseUrl}/?team=vibesquad&focus=1`,
+            contextOptions: { viewport: { width: 1085, height: 520 }, colorScheme: "dark", reducedMotion: "reduce" },
+            initScript: SHELL_INIT,
+            routeHandlers: [
+              ...SHELL_ROUTES,
+              ["**/__vibesquad/device/*/session", (r) => r.fulfill({ status: 503, json: { code: "TEARDOWN_FAILED", error: "The previous phone stream did not finish closing." } })],
+            ],
+            defaultTimeout: 10_000,
+          });
+          await context.addCookies([
+            { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+          ]);
+          const pane = await openPhoneFromHome(page);
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "stuck",
+            null,
+            { timeout: 10_000 },
+          );
+          await page.waitForTimeout(100);
+
+          const stuckBox = await page.evaluate(() => {
+            const r = (sel) => {
+              const el = document.querySelector(sel);
+              if (!el) return null;
+              const b = el.getBoundingClientRect();
+              return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, w: b.width, h: b.height };
+            };
+            const ov = document.querySelector('[data-testid="phone-state-overlay"]');
+            return {
+              center: r(".shell-v2-cockpit-center"),
+              dock: r(".shell-v2-right-stack"),
+              body: r(".pp-body"),
+              stage: r('[data-testid="phone-stage"]'),
+              overlay: r('[data-testid="phone-state-overlay"]'),
+              overlayOverflow: ov ? ov.scrollHeight - ov.clientHeight : 0,
+              title: r(".pp-overlay-title"),
+              resetBtn: r('[data-testid="phone-reset-btn"]'),
+              cue: r('[data-testid="phone-overlay-scroll-cue"]'),
+            };
+          });
+          assert.ok(stuckBox.center && stuckBox.title && stuckBox.resetBtn && stuckBox.stage && stuckBox.body);
+          assert.ok(
+            stuckBox.stage.bottom <= stuckBox.body.bottom + 1,
+            `1085x520: stage must fit inside .pp-body without clipping: ${JSON.stringify(stuckBox)}`,
+          );
+          assert.ok(
+            stuckBox.title.top >= stuckBox.center.top - 1 && stuckBox.title.bottom <= stuckBox.center.bottom + 1,
+            `1085x520: stuck title must be whole and unclipped above dock: ${JSON.stringify(stuckBox)}`,
+          );
+          if (stuckBox.dock) {
+            assert.ok(
+              stuckBox.title.bottom <= stuckBox.dock.top + 1,
+              `1085x520: shell dock must not overlap stuck title: ${JSON.stringify(stuckBox)}`,
+            );
+          }
+          const resetVisibleAboveDock =
+            stuckBox.resetBtn.bottom <= stuckBox.center.bottom + 1 &&
+            (!stuckBox.dock || stuckBox.resetBtn.bottom <= stuckBox.dock.top + 1);
+          assert.ok(
+            resetVisibleAboveDock || stuckBox.cue !== null,
+            `1085x520: Reset stream must be visible above dock or signalled by overlay scroll cue: ${JSON.stringify(stuckBox)}`,
+          );
+          if (stuckBox.resetBtn) {
+            assert.equal(resetVisibleAboveDock, true, `1085x520: expected Reset stream visible above dock: ${JSON.stringify(stuckBox)}`);
+          }
+
+          // When overlay genuinely overflows on an ultra-short window, scroll cue appears and hides at scroll end.
+          await page.setViewportSize({ width: 601, height: 320 });
+          await page.waitForTimeout(100);
+          const overflowCheck = await page.evaluate(() => {
+            const ov = document.querySelector('[data-testid="phone-state-overlay"]');
+            if (!ov) return null;
+            return { sh: ov.scrollHeight, ch: ov.clientHeight, hasCue: !!document.querySelector('[data-testid="phone-overlay-scroll-cue"]') };
+          });
+          if (overflowCheck && overflowCheck.sh - overflowCheck.ch > 4) {
+            assert.equal(overflowCheck.hasCue, true, `overflowing overlay must show scroll cue: ${JSON.stringify(overflowCheck)}`);
+            await page.evaluate(() => {
+              const ov = document.querySelector('[data-testid="phone-state-overlay"]');
+              if (ov) ov.scrollTop = ov.scrollHeight;
+            });
+            await page.waitForTimeout(80);
+            assert.equal(await pane.getByTestId("phone-overlay-scroll-cue").count(), 0, "overlay scroll cue must disappear at scroll end");
+          }
+
+          await context.close();
+        }
+
+        // ---- 2. Header stability (1085/1440), busy text wrapping, 44px height (601), picture scroll isolation, auto-scroll heading ----
+        {
+          let deployPhase = "none"; // "none" | "building" | "done"
+          let jobSeq = 1;
+          const makeJob = (phase) => ({
+            jobId: `dep_ux3664job${jobSeq}`,
+            deviceId: "dev_fakeemulator01",
+            ref: LONG_BRANCH,
+            sha: "abcdef1234567890abcdef1234567890abcdef12",
+            phase,
+            reusedApk: false,
+            startedAt: new Date(Date.now() - 10_000).toISOString(),
+            updatedAt: new Date().toISOString(),
+            finishedAt: phase === "done" ? new Date().toISOString() : null,
+            code: null,
+            error: null,
+          });
+
+          const { page, context } = await openPage({
+            url: `${baseUrl}/?team=vibesquad&focus=1`,
+            contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark", reducedMotion: "reduce" },
+            initScript: SHELL_INIT,
+            routeHandlers: [
+              ...SHELL_ROUTES,
+              ["**/__vibesquad/device/deploy/refs", (r) => r.fulfill({ json: { ok: true, app: "VibeSquad", repo: "VibeSquad", options: [{ ref: LONG_BRANCH, title: "Long branch", landed: false }] } })],
+              ["**/__vibesquad/device/*/deploy", (r) => {
+                if (r.request().method() === "POST") {
+                  jobSeq++;
+                  deployPhase = "building";
+                  return r.fulfill({ status: 202, json: { job: makeJob("building") } });
+                }
+                if (deployPhase === "none") return r.fulfill({ json: { ok: true, busy: false, otherServer: false, job: null } });
+                return r.fulfill({ json: { ok: true, busy: deployPhase === "building", otherServer: false, job: makeJob(deployPhase) } });
+              }],
+              [/\/__vibesquad\/device\/[^/]+\/deploy\/dep_ux3664job\d+$/, (r) => {
+                return r.fulfill({ json: { ok: true, job: makeJob(deployPhase === "none" ? "building" : deployPhase) } });
+              }],
+            ],
+            defaultTimeout: 10_000,
+          });
+          await context.addCookies([
+            { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+          ]);
+
+          const pane = await openPhoneFromHome(page);
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live",
+            null,
+            { timeout: 10_000 },
+          );
+          await page.waitForTimeout(100);
+
+          const measureBar = () =>
+            page.evaluate(() => {
+              const r = (sel) => {
+                const el = document.querySelector(sel);
+                if (!el) return null;
+                const b = el.getBoundingClientRect();
+                return { x: b.x, w: b.width, h: b.height };
+              };
+              const topBtn = document.querySelector('[data-testid="phone-deploy-top-status"]');
+              const topText = document.querySelector(".pp-deploy-top-text");
+              return {
+                select: r('[data-testid="phone-device-select"]'),
+                pill: r('[data-testid="phone-status-pill"]'),
+                fake: r('[data-testid="phone-fake-badge"]'),
+                disconnect: r('[data-testid="phone-disconnect-btn"]'),
+                refresh: r('[data-testid="phone-refresh-btn"]'),
+                topBtn: r('[data-testid="phone-deploy-top-status"]'),
+                topTitle: topBtn?.getAttribute("title") || "",
+                topAria: topBtn?.getAttribute("aria-label") || "",
+                topTextScroll: topText ? topText.scrollWidth : 0,
+                topTextClient: topText ? topText.clientWidth : 0,
+                topTextOverflow: topText ? getComputedStyle(topText).textOverflow : "",
+              };
+            });
+
+          const base1440 = await measureBar();
+          await page.setViewportSize({ width: 1085, height: 800 });
+          await page.waitForTimeout(100);
+          const base1085 = await measureBar();
+
+          // Start a build with the long branch name.
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await page.waitForTimeout(80);
+          await pane.getByTestId("phone-deploy-branch-input").fill(LONG_BRANCH);
+          await pane.getByTestId("phone-deploy-start-btn").click();
+          await pane.getByTestId("phone-deploy-top-status").waitFor();
+          await page.waitForTimeout(120);
+
+          for (const [label, vp, base] of [
+            ["1440", { width: 1440, height: 900 }, base1440],
+            ["1085", { width: 1085, height: 800 }, base1085],
+          ]) {
+            await page.setViewportSize(vp);
+            await page.waitForTimeout(100);
+            const cur = await measureBar();
+            for (const key of ["select", "pill", "fake", "disconnect", "refresh"]) {
+              assert.ok(base[key] && cur[key], `${label}: missing bar item ${key}`);
+              assert.ok(
+                Math.abs(cur[key].x - base[key].x) <= 0.5 && Math.abs(cur[key].w - base[key].w) <= 0.5,
+                `${label}: header neighbour ${key} moved: ${JSON.stringify(cur[key])} vs ${JSON.stringify(base[key])}`,
+              );
+            }
+            assert.ok(cur.topTextScroll > cur.topTextClient, `${label}: long branch header text should truncate`);
+            assert.equal(cur.topTextOverflow, "ellipsis", `${label}: header text must truncate with ellipsis`);
+            assert.ok(cur.topTitle.includes(LONG_BRANCH), `${label}: title must carry full branch name`);
+            assert.ok(cur.topAria.includes(LONG_BRANCH), `${label}: aria-label must carry full branch name`);
+          }
+
+          // Check busy text wrapping / no un-ellipsised mid-word overflow inside deploy box.
+          const busyWrap = await page.evaluate(() => {
+            const box = document.querySelector('[data-testid="phone-deploy-progress"]');
+            const status = document.querySelector('[data-testid="phone-deploy-status"]');
+            const branch = document.querySelector('[data-testid="phone-deploy-job-branch"]');
+            return {
+              boxOverflow: box ? box.scrollWidth > box.clientWidth + 1 : true,
+              statusWrap: status ? getComputedStyle(status).overflowWrap : "",
+              branchOverflow: branch ? getComputedStyle(branch).textOverflow : "",
+              branchTitle: branch?.getAttribute("title") || "",
+            };
+          });
+          assert.equal(busyWrap.boxOverflow, false, `busy progress box must not overflow horizontally: ${JSON.stringify(busyWrap)}`);
+          assert.equal(busyWrap.statusWrap, "anywhere", `busy status text must wrap cleanly: ${JSON.stringify(busyWrap)}`);
+          assert.equal(busyWrap.branchOverflow, "ellipsis", `branch meta line must truncate with ellipsis: ${JSON.stringify(busyWrap)}`);
+          assert.equal(busyWrap.branchTitle, LONG_BRANCH);
+
+          // 4. At 601px wide, deploy card buttons AND header status button are >= 44px high.
+          await page.setViewportSize({ width: 601, height: 844 });
+          await page.waitForTimeout(120);
+          const heights601 = await page.evaluate(() => {
+            const topBtn = document.querySelector('[data-testid="phone-deploy-top-status"]');
+            const cardBtns = Array.from(document.querySelectorAll('[data-testid="phone-deploy-card"] button')).map((b) => ({
+              id: b.getAttribute("data-testid"),
+              h: b.getBoundingClientRect().height,
+            }));
+            return { topH: topBtn ? topBtn.getBoundingClientRect().height : 0, cardBtns };
+          });
+          assert.ok(heights601.topH >= 44, `601px: header status button must be >= 44px tall, got ${heights601.topH}`);
+          for (const btn of heights601.cardBtns) {
+            assert.ok(btn.h >= 44, `601px: deploy card button ${btn.id} must be >= 44px tall, got ${btn.h}`);
+          }
+
+          // 5a. When heading + progress both fit (601x1050 and 1085x800), auto-scroll keeps card heading AND progress box in view.
+          for (const [label, vp, scrollerSel] of [
+            ["1085x800", { width: 1085, height: 800 }, '[data-testid="phone-panel"]'],
+            ["601x1050", { width: 601, height: 1050 }, ".pp-body"],
+          ]) {
+            await page.setViewportSize(vp);
+            await page.waitForTimeout(100);
+            await page.evaluate((sel) => {
+              const sc = document.querySelector(sel);
+              if (sc) sc.scrollTop = sc.scrollHeight;
+            }, scrollerSel);
+            await pane.getByTestId("phone-deploy-top-status").click();
+            await page.waitForTimeout(200);
+            const both = await page.evaluate((sel) => {
+              const sc = document.querySelector(sel);
+              const head = document.querySelector('[data-testid="phone-deploy-card"] .pp-card-head');
+              const prog = document.querySelector('[data-testid="phone-deploy-progress"]');
+              const cancel = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+              if (!sc || !head || !prog || !cancel) return null;
+              const sr = sc.getBoundingClientRect();
+              const hr = head.getBoundingClientRect();
+              const pr = prog.getBoundingClientRect();
+              const cr = cancel.getBoundingClientRect();
+              return {
+                scTop: sr.top, scBottom: sr.bottom,
+                headTop: hr.top, headBottom: hr.bottom,
+                progTop: pr.top, progBottom: pr.bottom,
+                cancelBottom: cr.bottom,
+              };
+            }, scrollerSel);
+            assert.ok(both, `${label}: expected scroller, head, progress, cancel`);
+            assert.ok(
+              both.headTop >= both.scTop - 1 &&
+                both.progBottom <= both.scBottom + 1 &&
+                both.cancelBottom <= both.scBottom + 1,
+              `${label}: auto-scroll must keep card heading and progress Cancel visible: ${JSON.stringify(both)}`,
+            );
+          }
+
+          // 5b. On short windows where heading + progress cannot both fit (601x844 and 1085x460), progress and Cancel win.
+          for (const [label, vp, scrollerSel] of [
+            ["601x844", { width: 601, height: 844 }, ".pp-body"],
+            ["1085x460", { width: 1085, height: 460 }, '[data-testid="phone-panel"]'],
+          ]) {
+            await page.setViewportSize(vp);
+            await page.waitForTimeout(100);
+            await page.evaluate((sel) => {
+              const sc = document.querySelector(sel);
+              if (sc) sc.scrollTop = 0;
+            }, scrollerSel);
+            await pane.getByTestId("phone-deploy-top-status").click();
+            await page.waitForTimeout(200);
+            const shortWinCheck = await page.evaluate((sel) => {
+              const sc = document.querySelector(sel);
+              const cancel = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+              if (!sc || !cancel) return null;
+              const sr = sc.getBoundingClientRect();
+              const cr = cancel.getBoundingClientRect();
+              return { scTop: sr.top, scBottom: sr.bottom, cancelTop: cr.top, cancelBottom: cr.bottom };
+            }, scrollerSel);
+            assert.ok(shortWinCheck, `${label}: expected scroller and cancel`);
+            assert.ok(
+              shortWinCheck.cancelTop >= shortWinCheck.scTop - 1 && shortWinCheck.cancelBottom <= shortWinCheck.scBottom + 1,
+              `${label}: Cancel button must win when heading + progress cannot both fit: ${JSON.stringify(shortWinCheck)}`,
+            );
+          }
+
+          // 2. Wheel & touch starting on phone picture must NOT suppress auto-scroll to result at 601x844.
+          // Reset .pp-body scrollTop to 0 BEFORE starting the build (so start resets userScrolledSinceStartRef=false),
+          // start build at 1440x900 (so start auto-scroll runs on .pp-panel, not .pp-body),
+          // switch to 601x844 (body.scrollTop=0, card below fold), wheel+touch on canvas, then finish -> done MUST scroll into view.
+          deployPhase = "done";
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+            null,
+            { timeout: 10_000 },
+          );
+          await page.setViewportSize({ width: 601, height: 844 });
+          await page.waitForTimeout(80);
+          await page.evaluate(() => {
+            const body = document.querySelector(".pp-body");
+            if (body) body.scrollTop = 0;
+          });
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await page.waitForTimeout(100);
+          await pane.getByTestId("phone-deploy-start-btn").click();
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+            null,
+            { timeout: 10_000 },
+          );
+          await page.waitForTimeout(150); // Let start auto-scroll finish on 1440x900's .pp-panel
+          await page.setViewportSize({ width: 601, height: 844 });
+          await page.waitForTimeout(250);
+          assert.equal(
+            await page.evaluate(() => document.querySelector(".pp-body")?.scrollTop ?? -1),
+            0,
+            "precondition: .pp-body must start at scrollTop 0 so done starts below the fold",
+          );
+          // Dispatch wheel + touchstart + touchmove + touchend on phone canvas (prevented / non-scrolling).
+          await page.evaluate(() => {
+            const canvas = document.querySelector('[data-testid="phone-canvas"]');
+            if (!canvas) return;
+            canvas.dispatchEvent(new WheelEvent("wheel", { deltaY: 120, bubbles: true, cancelable: true }));
+            canvas.dispatchEvent(new Event("touchstart", { bubbles: true }));
+            canvas.dispatchEvent(new Event("touchmove", { bubbles: true }));
+            canvas.dispatchEvent(new Event("touchend", { bubbles: true }));
+          });
+          // Now finish the build — auto-scroll MUST bring done box into view!
+          deployPhase = "done";
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+            null,
+            { timeout: 10_000 },
+          );
+          await page.waitForTimeout(250);
+          const doneAfterPicWheel = await page.evaluate(() => {
+            const body = document.querySelector(".pp-body");
+            const done = document.querySelector('[data-testid="phone-deploy-done"]');
+            if (!body || !done) return null;
+            const br = body.getBoundingClientRect();
+            const dr = done.getBoundingClientRect();
+            return { bodyTop: br.top, bodyBottom: br.bottom, doneTop: dr.top, doneBottom: dr.bottom, scrollTop: body.scrollTop };
+          });
+          assert.ok(doneAfterPicWheel);
+          assert.ok(
+            doneAfterPicWheel.scrollTop > 0 &&
+              doneAfterPicWheel.doneTop >= doneAfterPicWheel.bodyTop - 1 &&
+              doneAfterPicWheel.doneBottom <= doneAfterPicWheel.bodyBottom + 1,
+            `wheel/touch on phone picture must not suppress result auto-scroll: ${JSON.stringify(doneAfterPicWheel)}`,
+          );
+
+          // Real scroll on .pp-body while a build is running MUST still suppress auto-scroll to done.
+          await page.setViewportSize({ width: 601, height: 844 });
+          await page.waitForTimeout(80);
+          await page.evaluate(() => {
+            const body = document.querySelector(".pp-body");
+            if (body) body.scrollTop = 0;
+          });
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await page.waitForTimeout(100);
+          await pane.getByTestId("phone-deploy-start-btn").click();
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+            null,
+            { timeout: 10_000 },
+          );
+          await page.waitForTimeout(150);
+          await page.setViewportSize({ width: 601, height: 844 });
+          await page.waitForTimeout(250);
+          await page.evaluate(() => {
+            const body = document.querySelector(".pp-body");
+            if (!body) return;
+            body.dispatchEvent(new WheelEvent("wheel", { deltaY: 120, bubbles: true, cancelable: true }));
+          });
+          deployPhase = "done";
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+            null,
+            { timeout: 10_000 },
+          );
+          await page.waitForTimeout(250);
+          const scrollAfterRealScroll = await page.evaluate(() => document.querySelector(".pp-body")?.scrollTop ?? -1);
+          assert.equal(scrollAfterRealScroll, 0, "real panel/body scroll during build must still suppress auto-scroll on done");
+
+          await context.close();
+        }
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});

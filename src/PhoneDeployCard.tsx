@@ -53,13 +53,67 @@ export function getActivePhoneScroller(el: HTMLElement | null): HTMLElement | nu
   return panel ?? body;
 }
 
-function scrollTargetIntoScroller(scroller: HTMLElement, target: HTMLElement, margin = 12): number {
+const PHONE_PICTURE_SELECTOR = ".pp-canvas, .pp-device-frame";
+const PRIMARY_RESULT_BTN_SELECTOR =
+  '[data-testid="phone-deploy-cancel-btn"], [data-testid="phone-deploy-copy-missing-btn"], [data-testid="phone-deploy-details-btn"]';
+
+function isOnPhonePicture(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest(PHONE_PICTURE_SELECTOR) !== null;
+}
+
+function scrollTargetIntoScroller(
+  scroller: HTMLElement,
+  target: HTMLElement,
+  margin = 12,
+  heading?: HTMLElement | null,
+): number {
   if (scroller.scrollHeight <= scroller.clientHeight + 1) return 0;
   const scrollerRect = scroller.getBoundingClientRect();
   const targetRect = target.getBoundingClientRect();
+  const maxInner = scrollerRect.height - 2 * margin;
   let nextTop: number | null = null;
-  if (targetRect.height > scrollerRect.height - 2 * margin) {
-    nextTop = scroller.scrollTop + (targetRect.top - scrollerRect.top) - margin;
+
+  if (heading && heading !== target) {
+    const headRect = heading.getBoundingClientRect();
+    const combinedTop = Math.min(headRect.top, targetRect.top);
+    const combinedBottom = Math.max(headRect.bottom, targetRect.bottom);
+    if (combinedBottom - combinedTop <= maxInner) {
+      if (combinedBottom > scrollerRect.bottom - margin) {
+        nextTop = scroller.scrollTop + (combinedBottom - scrollerRect.bottom) + margin;
+        const maxTopForHead = scroller.scrollTop + (combinedTop - scrollerRect.top) - margin;
+        if (nextTop > maxTopForHead) nextTop = maxTopForHead;
+      } else if (combinedTop < scrollerRect.top + margin) {
+        nextTop = scroller.scrollTop + (combinedTop - scrollerRect.top) - margin;
+      }
+      if (nextTop !== null) {
+        const reduced =
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        scroller.scrollTo({
+          top: Math.max(0, nextTop),
+          behavior: reduced ? "auto" : "smooth",
+        });
+        return reduced ? 120 : 600;
+      }
+      return 0;
+    }
+  }
+
+  // Either no heading was provided or heading + target cannot both fit: result and its main button win.
+  if (targetRect.height > maxInner) {
+    const mainBtn = target.querySelector(PRIMARY_RESULT_BTN_SELECTOR) as HTMLElement | null;
+    if (mainBtn) {
+      const btnRect = mainBtn.getBoundingClientRect();
+      const targetTopScroll = scroller.scrollTop + (targetRect.top - scrollerRect.top) - margin;
+      const btnBottomAtTargetTop = btnRect.bottom - (targetRect.top - scrollerRect.top - margin);
+      if (btnBottomAtTargetTop <= scrollerRect.bottom - margin) {
+        nextTop = targetTopScroll;
+      } else {
+        nextTop = scroller.scrollTop + (btnRect.bottom - scrollerRect.bottom) + margin;
+      }
+    } else {
+      nextTop = scroller.scrollTop + (targetRect.top - scrollerRect.top) - margin;
+    }
   } else if (targetRect.bottom > scrollerRect.bottom - margin) {
     nextTop = scroller.scrollTop + (targetRect.bottom - scrollerRect.bottom) + margin;
   } else if (targetRect.top < scrollerRect.top + margin) {
@@ -701,8 +755,20 @@ export function PhoneDeployCard(props: {
     const targets = [panel, body].filter((el): el is HTMLElement => el !== null);
     if (targets.length === 0) return;
 
-    const onUserIntent = () => {
+    let touchStartedOnPicture = false;
+    const onWheel = (ev: WheelEvent) => {
+      if (isOnPhonePicture(ev.target)) return;
       userScrolledSinceStartRef.current = true;
+    };
+    const onTouchStart = (ev: TouchEvent) => {
+      touchStartedOnPicture = isOnPhonePicture(ev.target);
+    };
+    const onTouchMove = (ev: TouchEvent) => {
+      if (touchStartedOnPicture || isOnPhonePicture(ev.target)) return;
+      userScrolledSinceStartRef.current = true;
+    };
+    const onTouchEnd = () => {
+      touchStartedOnPicture = false;
     };
     const onScroll = () => {
       if (Date.now() > programmaticScrollUntilRef.current) {
@@ -710,23 +776,31 @@ export function PhoneDeployCard(props: {
       }
     };
     for (const el of targets) {
-      el.addEventListener("wheel", onUserIntent, { passive: true });
-      el.addEventListener("touchmove", onUserIntent, { passive: true });
+      el.addEventListener("wheel", onWheel, { passive: true });
+      el.addEventListener("touchstart", onTouchStart, { passive: true });
+      el.addEventListener("touchmove", onTouchMove, { passive: true });
+      el.addEventListener("touchend", onTouchEnd, { passive: true });
+      el.addEventListener("touchcancel", onTouchEnd, { passive: true });
       el.addEventListener("scroll", onScroll, { passive: true });
     }
     return () => {
       for (const el of targets) {
-        el.removeEventListener("wheel", onUserIntent);
-        el.removeEventListener("touchmove", onUserIntent);
+        el.removeEventListener("wheel", onWheel);
+        el.removeEventListener("touchstart", onTouchStart);
+        el.removeEventListener("touchmove", onTouchMove);
+        el.removeEventListener("touchend", onTouchEnd);
+        el.removeEventListener("touchcancel", onTouchEnd);
         el.removeEventListener("scroll", onScroll);
       }
     };
   }, [jobIsActive]);
 
   const scrollIntoActiveScroller = useCallback((target: HTMLElement | null, margin = 16) => {
-    const scroller = getActivePhoneScroller(cardRef.current);
+    const card = cardRef.current;
+    const scroller = getActivePhoneScroller(card);
     if (!scroller || !target) return;
-    const guardMs = scrollTargetIntoScroller(scroller, target, margin);
+    const heading = card?.querySelector(".pp-card-head") as HTMLElement | null;
+    const guardMs = scrollTargetIntoScroller(scroller, target, margin, heading);
     if (guardMs > 0) {
       programmaticScrollUntilRef.current = Date.now() + guardMs;
     }
@@ -1258,7 +1332,7 @@ export function PhoneDeployCard(props: {
               )}
             </div>
             {job?.ref && (
-              <div className="pp-deploy-branch-meta" data-testid="phone-deploy-job-branch">
+              <div className="pp-deploy-branch-meta" data-testid="phone-deploy-job-branch" title={job.ref}>
                 {job.ref}
               </div>
             )}
