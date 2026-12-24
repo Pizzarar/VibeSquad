@@ -2843,7 +2843,7 @@ async function handleJudgments(req, res, path, caller, rootDir, opts, principal 
     if (playtest || (create && Object.hasOwn(body, "teamId"))) {
       // isLocalOwner also accepts vs_local. The game must prove possession of the header token.
       if (!principal || !body.teamId || (principal === OWNER_PLAYTEST_LOCAL && !hasLocalTokenHeader(req))) {
-        return sendJson(res, 403, { ok: false, error: "A playtest token header and teamId are required" });
+        return sendJson(res, 403, { ok: false, error: "Playtest owner access and teamId are required. Open VibeSquad from its launcher or desktop app, or run `vs open`. Agents should use the vs CLI or VibeSquad MCP tools and must not use the owner's token." });
       }
       const { team } = ownerPlaytestTeamFor(body.teamId, rootDir);
       const project = String(team.id).toLowerCase();
@@ -4947,7 +4947,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     const principal = ownerPlaytestPrincipal(req, caller);
     if (!principal) {
       if (caller.kind !== "agent" && originRefusal(req)) return sendCrossSiteRefused(req, res); // X1-E4b L4, as gated()
-      return sendJson(res, 403, { ok: false, error: "forbidden: the playtest report/thread routes need a bug-tester device, the local owner token or an owner / owner-playtest device token header" });
+      return sendJson(res, 403, { ok: false, error: "forbidden: the playtest report/thread routes are only available to a bug-tester device, an owner / owner-playtest paired device, or the owner opening VibeSquad from its launcher or desktop app (or running `vs open`). Agents should use the vs CLI or VibeSquad MCP tools and must not use the owner's token." });
     }
     if (path === "/__vibesquad/tester/report" ? req.method !== "POST" : req.method !== "GET" && req.method !== "POST") {
       return sendJson(res, 405, { ok: false, error: "method not allowed" });

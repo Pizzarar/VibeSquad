@@ -548,7 +548,7 @@ function assertOwner(what, opts) {
   const env = opts.env ?? process.env;
   const agent = AGENT_ENV.find(k => String(env[k] ?? "").trim());
   if (agent) waveFail(`${what} is owner-only; it never runs from an agent (${agent} is set)`, "OWNER_ONLY", 403);
-  if (!okKey(opts)) waveFail(`${what} needs owner proof (no readable local token)`, "OWNER_ONLY", 403);
+  if (!okKey(opts)) waveFail(`${what} needs owner proof; open VibeSquad from its launcher or run \`vs open\`. Agents should use the vs CLI or VibeSquad MCP tools and must not use the owner's token.`, "OWNER_ONLY", 403);
 }
 
 /**

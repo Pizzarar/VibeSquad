@@ -1411,7 +1411,7 @@ async function commandInbox(flags) {
       }
     } else if (!(await hasOwnerProof(ctx))) {
       // R1 H1: an empty agent id is the owner only with the local token in hand; a scrubbed shell is nobody.
-      throw new Error("vs inbox triage: no owner proof (no agent id and no readable local token under the VibeSquad home); only the owner's shell or a lead/Buddy of the card's Squad may triage.");
+      throw new Error("vs inbox triage: no owner proof; only the owner's shell or a lead/Buddy of the card's Squad may triage. Agents should use the vs CLI or VibeSquad MCP tools and must not use the owner's token.");
     }
     const viaServer = async (body) => {
       if (caller) return postToVsServer(ctx, "/__vibesquad/inbox/triage", body);
@@ -2396,7 +2396,7 @@ export async function commandPinMerge(flags, { env = process.env, ...gateOpts } 
 export async function assertPinAdminCaller(verb, squadId, teams, env = process.env, { identity = null, hasOwnerProof = ownerProofFromEnv, verify = (c) => verifyAgentForRestart(c, env), allowHubBuddy = false } = {}) {
   const id = String(env.VS_AGENT_ID ?? "").trim() || String(env.PASEO_AGENT_ID ?? "").trim();
   if (!id || !isRunnerId(id)) {
-    if (!hasOwnerProof(env)) throw new Error(`vs pin ${verb}: no owner proof (no agent id and no readable local token under the VibeSquad home); only the owner's shell or the Squad's Overlord may ${verb} a lane.`);
+    if (!hasOwnerProof(env)) throw new Error(`vs pin ${verb}: no owner proof; only the owner's shell or the Squad's Overlord may ${verb} a lane. Agents should use the vs CLI or VibeSquad MCP tools and must not use the owner's token.`);
     return { owner: true, id: "owner" };
   }
   let who = identity;
@@ -3714,7 +3714,7 @@ async function verifyAgentForRestart({ id, token }, env = process.env) {
 export async function assertRestartCaller(identity, teams = TEAM_DEFS, env = process.env, { hasOwnerProof = ownerProofFromEnv, verify = (c) => verifyAgentForRestart(c, env) } = {}) {
   const id = String(env.VS_AGENT_ID ?? "").trim() || String(env.PASEO_AGENT_ID ?? "").trim();
   if (!id || !isRunnerId(id)) {
-    if (!hasOwnerProof(env)) throw new Error("vs restart: no owner proof (no agent id and no readable local token under the VibeSquad home); only the owner's shell or the Overlord may restart the runtime.");
+    if (!hasOwnerProof(env)) throw new Error("vs restart: no owner proof; only the owner's shell or the Overlord may restart the runtime. Agents should use the vs CLI or VibeSquad MCP tools and must not use the owner's token.");
     return { owner: true, id: "owner", team: "", lane: "" };
   }
   let who = identity;

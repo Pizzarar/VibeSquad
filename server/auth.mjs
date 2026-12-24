@@ -1203,7 +1203,7 @@ export function resetLocalLoginNoncesForTest() {
   loginNonces.clear();
 }
 
-export const READ_ONLY_ERROR = "read-only: this loopback request has no VibeSquad local token. Open VibeSquad from its launcher or desktop app (or run `vs open`), or send the x-vibesquad-token header from ~/.vibesquad/local-token.";
+export const READ_ONLY_ERROR = "read-only: this loopback request has no VibeSquad local token. Open VibeSquad from its launcher or desktop app, or run `vs open`. Agents should use the vs CLI or VibeSquad MCP tools and must not use the owner's token.";
 
 /**
  * GET /__vibesquad/local-login?t=<nonce>: launcher-only bootstrap. Sets the vs_local session cookie and redirects
@@ -1232,7 +1232,7 @@ export function handleLocalLoginNonce(req, res) {
     res.statusCode = 405;
     return res.end();
   }
-  if (!isLocalBrowserSafe(req) || !hasLocalTokenHeader(req)) return sendJson(res, 403, { error: "the x-vibesquad-token header is required" });
+  if (!isLocalBrowserSafe(req) || !hasLocalTokenHeader(req)) return sendJson(res, 403, { error: "owner access is required for local login. Open VibeSquad from its launcher or desktop app, or run `vs open`. Agents should use the vs CLI or VibeSquad MCP tools and must not use the owner's token." });
   const nonce = mintLocalLoginNonce();
   sendJson(res, 200, { nonce, path: `/__vibesquad/local-login?t=${nonce}`, expiresInMs: LOGIN_NONCE_TTL_MS });
 }
@@ -1623,7 +1623,7 @@ export async function handlePairStart(req, res, readBody) {
   const minter = localOwner || hasAgentHeaders(req) ? null : authenticate(req);
   // E6a: only the owner mints (PC local token or an owner-role device). A bug-tester or owner-playtest device can never mint any code.
   if (!localOwner && !isOwnerDevice(minter)) {
-    return sendJson(res, 403, { error: "pairing can only be started from the PC (local token) or an already paired owner device" });
+    return sendJson(res, 403, { error: "pairing can only be started by the owner from VibeSquad (open it from its launcher or desktop app, or run `vs open`) or an already paired owner device. Agents should use the vs CLI or VibeSquad MCP tools and must not use the owner's token." });
   }
   // E6a: optional JSON body { role, allowedTeams } (default owner). A body the router can't hand us is refused, never
   // silently read as "owner": a tester invite must not turn into a full-owner code.
