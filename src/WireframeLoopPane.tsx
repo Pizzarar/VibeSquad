@@ -167,8 +167,8 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
 
   const captures = useMemo(() => loadLiveCaptures(project), [project, captureVersion]);
   const canCapture = project === APP_PROJECT;
-  // "A real screen" is a dead end while a project has no pictures, so begin on words there. Pictures that load late never pull the owner off words already typed.
-  const start: StartKind = startPick ?? (canCapture || (screens.length > 0 && !words) ? "screen" : "words");
+  // "A real screen" is a dead end while a project has no pictures, so begin on words there. Typing words picks that start, so pictures that load late never pull the owner off them.
+  const start: StartKind = startPick ?? (canCapture || screens.length > 0 ? "screen" : "words");
   const takePicture = async (screen: LiveScreen, startNew: boolean) => {
     setLocalError(null);
     setTaking(true);
@@ -283,7 +283,7 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
             </>
           ) : (
             <>
-              <textarea className="wfl-text" data-testid="wfl-words" aria-label="Describe the screen" placeholder="What should this screen show, and what should you be able to do on it?" value={words} onChange={(e) => setWords(e.target.value)} />
+              <textarea className="wfl-text" data-testid="wfl-words" aria-label="Describe the screen" placeholder="What should this screen show, and what should you be able to do on it?" value={words} onChange={(e) => { setStart("words"); setWords(e.target.value); }} />
               <div className="wfl-row">
                 <span className="wfl-quiet">An agent draws the first version.</span>
                 <button type="button" className="mock-b1" data-testid="wfl-words-start" disabled={busy || !words.trim()} onClick={() => startWith(words)}>Start</button>

@@ -425,7 +425,7 @@ export function parseStored(text: string | null): ScreenData | null {
 }
 
 type Store = Pick<Storage, "getItem" | "setItem">;
-const defaultStore = (): Store | null => { try { return typeof localStorage === "undefined" ? null : localStorage; } catch { return null; } };
+const defaultStore = (): Storage | null => { try { return typeof localStorage === "undefined" ? null : localStorage; } catch { return null; } };
 
 export function loadScreen(project: string, screenId: string, store: Store | null = defaultStore()): ScreenData {
   let raw: string | null = null;
@@ -865,6 +865,20 @@ export function freshMockScreenId(project: string, taken: Iterable<string> = [],
 /** Whether this browser holds boxes the owner drew for the screen. */
 export function hasSavedBoxes(project: string, screenId: string, store: Store | null = defaultStore()): boolean {
   try { return Boolean(store?.getItem(storageKey(project, screenId))); } catch { return false; }
+}
+
+/** Every screen of this project that has a mock (linked now or earlier) or saved boxes here, so nothing the owner made is out of reach. */
+export function madeScreenIds(project: string, store: Storage | null = defaultStore()): string[] {
+  const ids = new Set([...Object.keys(loadMockLinks(project, store)), ...Object.keys(loadMockHistoryMap(project, store))]);
+  const prefix = storageKey(project, "");
+  try {
+    for (let i = 0; store && i < store.length; i++) {
+      const key = store.key(i);
+      // An id has no ":", so a project named "a" never picks up the screens of "a:b".
+      if (key?.startsWith(prefix) && SCREEN_ID_RE.test(key.slice(prefix.length))) ids.add(key.slice(prefix.length));
+    }
+  } catch { /* storage unavailable: list what we have */ }
+  return [...ids].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
 }
 
 export function unlinkScreenMock(project: string, screenId: string, store: Store | null = defaultStore()): boolean {

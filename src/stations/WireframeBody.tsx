@@ -16,6 +16,7 @@ import {
   linkedArtifactForScreen,
   linkedScreenForArtifact,
   loadScreenMockHistory,
+  madeScreenIds,
   screenLabel,
   unlinkScreenMock,
 } from "../wireframeStationLogic";
@@ -94,6 +95,11 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     const slot = initialSlot(last);
     return { activeScreenId: last.screenId, unlinkedArtifactId: last.artifactId, view: last.view, visitedSlots: [slot], ...keptOf(cached), steps: { ...cached?.steps, [`${props.project}\0${slot.key}`]: last.step }, at: last.at };
   };
+  // A link saved while this page was closed (a new picture) is newer than what we kept.
+  const linksOf = (c?: RemountState): Record<string, string | null> => {
+    const saved = loadMockLinks(props.project);
+    return Object.fromEntries(Object.entries(c?.linkedOverrides ?? {}).map(([id, kept]) => [id, saved[id] ?? kept]));
+  };
   const restored = useRef<RemountState | undefined>(undefined);
   if (restored.current === undefined) restored.current = fromLast();
   const initial = useRef(computeRoute());
@@ -109,11 +115,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     restored.current ? restored.current.view : initial.current.defaultView,
   );
   // null value means explicitly unlinked in this session (do not fall back to initial route)
-  const [linkedOverrides, setLinkedOverrides] = useState<Record<string, string | null>>(() => {
-    // A link saved while this page was closed (a new picture) is newer than what we kept.
-    const saved = loadMockLinks(props.project);
-    return Object.fromEntries(Object.entries(restored.current?.linkedOverrides ?? {}).map(([id, kept]) => [id, saved[id] ?? kept]));
-  });
+  const [linkedOverrides, setLinkedOverrides] = useState<Record<string, string | null>>(() => linksOf(restored.current));
   const [customScreenNames, setCustomScreenNames] = useState<Record<string, string>>(() => restored.current?.customScreenNames ?? {});
   const [visitedSlots, setVisitedSlots] = useState<Slot[]>(() =>
     restored.current?.visitedSlots.length ? restored.current.visitedSlots : [initialSlot(initial.current)],
@@ -139,6 +141,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   useEffect(() => {
     let cancelled = false;
+    setUiPackScreens([]); // never the last project's, also when this one's list does not load
     setUiPackLoading(true);
     setUiPackError(null);
     listUiPackScreens(props.project)
@@ -164,15 +167,18 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     prevProps.current = { project: props.project, screenId: props.screenId, artifactId: props.artifactId };
     const next = computeRoute();
     initial.current = next;
-    setActiveScreenId(next.screenId);
-    setUnlinkedArtifactId(next.screenId ? undefined : next.artifactId);
-    setView(next.defaultView);
+    // Another project in the same open page: pick up what we kept of it, as when the page is opened anew.
+    const back = prev.project !== props.project ? fromLast() : undefined;
+    setActiveScreenId(back ? back.activeScreenId : next.screenId);
+    setUnlinkedArtifactId(back ? back.unlinkedArtifactId : next.screenId ? undefined : next.artifactId);
+    setView(back ? back.view : next.defaultView);
     if (prev.project !== props.project) {
-      setLinkedOverrides({});
-      setCustomScreenNames({});
-      setPendingCaptures({});
-      setSnapshotScreens({});
-      setVisitedSlots([initialSlot(next)]);
+      setLinkedOverrides(linksOf(back));
+      setCustomScreenNames(back?.customScreenNames ?? {});
+      setPendingCaptures(back?.pendingCaptures ?? {});
+      setSnapshotScreens(back?.snapshotScreens ?? {});
+      setSteps((now) => ({ ...now, ...back?.steps }));
+      setVisitedSlots(back?.visitedSlots.length ? back.visitedSlots : [initialSlot(next)]);
     } else {
       const slot = initialSlot(next);
       setVisitedSlots((list) => (list.some((s) => s.key === slot.key) ? list : [...list, slot]));
@@ -235,7 +241,10 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   const activeArtifactId = activeScreenId ? artifactForScreen(activeScreenId) : unlinkedArtifactId;
 
-  const freshScreen = () => freshMockScreenId(props.project, Object.keys(linkedOverrides).filter((id) => linkedOverrides[id]));
+  // Open screens count as taken too: one may hold a mock still being made. A ref, because a mock that took minutes finishes in the render it began in.
+  const takenIds = useRef<string[]>([]);
+  takenIds.current = [...Object.keys(linkedOverrides).filter((id) => linkedOverrides[id]), ...visitedSlots.flatMap((s) => (s.kind === "screen" ? [s.screenId] : []))];
+  const freshScreen = () => freshMockScreenId(props.project, takenIds.current);
 
   /** New look: Mock, Boxes and Diff always show one screen, so a mock that came from none gets its own. */
   const openOwnScreen = (artifactId: string, step: LoopStep) => {
@@ -369,7 +378,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     if (inMockFrame) {
       // Only this project's own screens: the samples are VibeSquad's, so one shows up only if the owner drew on it here.
       for (const s of BASE_SCREENS) if (s.id === BLANK_SCREEN || hasSavedBoxes(props.project, s.id)) map.set(s.id, s.label);
-      for (const id of Object.keys(loadMockLinks(props.project))) if (!map.has(id)) map.set(id, displayLabel(id));
+      for (const id of madeScreenIds(props.project)) if (!map.has(id)) map.set(id, displayLabel(id));
     } else for (const s of BASE_SCREENS) map.set(s.id, s.label);
     for (const s of uiPackScreens) {
       if (!map.has(s.screenId)) map.set(s.screenId, s.name);

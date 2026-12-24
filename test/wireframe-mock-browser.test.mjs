@@ -15,7 +15,7 @@ const PICTURE = '<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="90
 const FILE = (v) => `/data/mock-artifacts/ma_one/v${v}.html`;
 
 function makeApi() {
-  const state = { versions: [], riffs: [], prompts: [], failList: false, holdRiff: null, failRiff: false, screens: true, made: [], extra: {} };
+  const state = { versions: [], riffs: [], prompts: [], failList: false, holdRiff: null, holdSpec: null, failRiff: false, screens: true, made: [], extra: {} };
   const row = (version, createdBy, note, accent) => ({ version, title: null, createdAt: "2026-12-20T19:00:00.000Z", createdBy, note, file: FILE(version), html: PAGE(accent) });
   const handle = async (route, url) => {
     const base = "/__vibesquad/mock-artifacts";
@@ -36,6 +36,11 @@ function makeApi() {
       if (state.made.length === 1) state.versions = [{ ...row(1, "import", null, "#fff"), title: body.title ?? null, html: body.html }];
       state.extra[id] = { ...row(1, "import", null, "#fff"), title: body.title ?? null, html: body.html };
       return route.fulfill({ json: { ok: true, artifactId: state.made.length === 1 ? "ma_one" : id, version: 1 } });
+    }
+    if (rest === "/from-spec") {
+      if (state.holdSpec) await state.holdSpec;
+      state.extra.ma_new99 = { ...row(1, "seat", null, "#fff"), title: "Drawn from words" };
+      return route.fulfill({ json: { ok: true, artifactId: "ma_new99", version: 1 } });
     }
     const other = /^\/(ma_new\d+)$/.exec(rest);
     const list = /^\/(ma_new\d+)\/versions$/.exec(rest);
@@ -451,7 +456,7 @@ test("Wireframe final-mock: a mock from pasted HTML or a description is a screen
     await page.getByTestId("wf-screen-picker").selectOption("new-screen");
     await page.getByTestId("wf-step-mock").click();
     await paste("Loot table");
-    await at("new-screen-2", "ma_new2");
+    await at("new-screen-3", "ma_new2"); // new-screen-2 is still open
     await page.getByTestId("wfl-riff").filter({ visible: true }).waitFor();
     await page.getByTestId("wf-screen-picker").selectOption("new-screen");
     await at("new-screen", "ma_one");
@@ -459,7 +464,7 @@ test("Wireframe final-mock: a mock from pasted HTML or a description is a screen
     await page.reload({ waitUntil: "domcontentloaded" });
     await openWireframe(page, baseUrl);
     await at("new-screen", "ma_one");
-    assert.deepEqual(await options(), ["Blank", "New Screen", "New Screen 2"], "a screen with a mock is listed before it is opened again");
+    assert.deepEqual(await options(), ["Blank", "New Screen", "New Screen 3"], "a screen with a mock is listed before it is opened again");
 
     // A mock left open from before mocks had screens gets one when it is opened again.
     await page.evaluate(() => {
@@ -471,5 +476,83 @@ test("Wireframe final-mock: a mock from pasted HTML or a description is a screen
     await at("new-screen", "ma_new2");
     await page.getByTestId("wfl-make").filter({ visible: true }).waitFor();
     assert.doesNotMatch(await body.innerText(), /Unlinked mock/);
+  });
+});
+
+test("Wireframe final-mock: every screen drawn on in this project stays in the picker after a reload", { skip, timeout: 90_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 80_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const api = makeApi();
+    api.state.screens = false;
+    const { page } = await openPage({ label: "wireframe-saved-boxes", ...contextFor(api, { width: 1440, height: 900 }) });
+    await openWireframe(page, baseUrl);
+    await page.evaluate(() => {
+      const box = { id: "b1", title: "My raid list", kind: "list", x: 0, y: 0, w: 6, h: 4, intent: "", steer: [] };
+      const saved = JSON.stringify({ v: 1, data: { name: "Mine", cols: 24, rows: 16, boxes: [box], versions: [], riffs: [], pinned: false, ver: null } });
+      for (const key of ["vibesquad:new-screen", "vibesquad:new-screen-2", "other:not-mine", "vibesquad:sub:not-mine-either"]) localStorage.setItem(`vibesquad.wireframe.v1:${key}`, saved);
+      localStorage.setItem("vibesquad.wireframe.mockHistory.v1:vibesquad", JSON.stringify({ v: 1, history: { "new-screen-3": ["ma_old"] } })); // its link was cleared
+    });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openWireframe(page, baseUrl);
+    const picker = page.getByTestId("wf-screen-picker");
+    assert.deepEqual((await picker.locator("option").allTextContents()).filter((s) => s !== "Pick a screen"), ["Blank", "New Screen", "New Screen 2", "New Screen 3"]);
+    await picker.selectOption("new-screen");
+    await page.getByTestId("wf-view-boxes").click();
+    await page.locator('[data-grid-slot="new-screen"] [data-box]').filter({ visible: true }).waitFor();
+  });
+});
+
+test("Wireframe final-mock: a mock still being drawn keeps its screen when another one is made", { skip, timeout: 90_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 80_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const api = makeApi();
+    api.state.screens = false;
+    let release;
+    api.state.holdSpec = new Promise((r) => { release = r; });
+    t.after(() => release());
+    const { page } = await openPage({ label: "wireframe-in-flight", ...contextFor(api, { width: 1440, height: 900 }) });
+    const visible = (id) => page.getByTestId(id).filter({ visible: true });
+    const at = (screen, artifact) => page.locator(`[data-testid="wireframe-unified"][data-screen="${screen}"][data-artifact="${artifact}"]`).waitFor();
+    const paste = async (title) => {
+      await visible("wfl-start-html").click();
+      await visible("wfl-html").fill(`<!doctype html><html><body><h1>${title}</h1></body></html>`);
+      await visible("wfl-html-start").click();
+    };
+    await openWireframe(page, baseUrl);
+    await paste("Raid board");
+    await at("new-screen", "ma_one");
+    await visible("wfl-riff").waitFor();
+    await page.getByTestId("wf-screen-picker").selectOption("blank"); // new-screen-2
+    await visible("wfl-start-words").click();
+    await visible("wfl-words").fill("A loot table");
+    await visible("wfl-words-start").click();
+    await visible("wfl-stop").waitFor();
+    await page.getByTestId("wf-screen-picker").selectOption("new-screen");
+    await page.getByTestId("wf-step-mock").click();
+    await paste("Bank");
+    await at("new-screen-3", "ma_new2");
+    release();
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem("vibesquad.wireframe.mockLink.v1:vibesquad")).links["new-screen-2"] === "ma_new99");
+  });
+});
+
+test("Wireframe final-mock: a mock that finishes late does not take a screen opened meanwhile", { skip, timeout: 90_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 80_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const api = makeApi();
+    api.state.screens = false;
+    let release;
+    api.state.holdSpec = new Promise((r) => { release = r; });
+    t.after(() => release());
+    const { page } = await openPage({ label: "wireframe-late", ...contextFor(api, { width: 1440, height: 900 }) });
+    const visible = (id) => page.getByTestId(id).filter({ visible: true });
+    const body = page.getByTestId("wireframe-unified");
+    await openWireframe(page, baseUrl);
+    await visible("wfl-start-words").click();
+    await visible("wfl-words").fill("A loot table");
+    await visible("wfl-words-start").click(); // from the start page, so it gets a screen when it is done
+    await visible("wfl-stop").waitFor();
+    await page.getByTestId("wf-screen-picker").selectOption("blank"); // new-screen, opened after the drawing began
+    assert.equal(await body.getAttribute("data-screen"), "new-screen");
+    release();
+    await page.locator('[data-testid="wireframe-unified"][data-artifact="ma_new99"]').waitFor();
+    assert.equal(await body.getAttribute("data-screen"), "new-screen-2");
   });
 });
