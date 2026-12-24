@@ -7,9 +7,11 @@ import { listUiPackScreens } from "../mockApi";
 import type { UiPackScreen } from "../mockArtifactView";
 import {
   freshMockScreenId,
+  hasSavedBoxes,
   linkScreenMock,
   loadLastOpen,
   loadLiveCaptures,
+  loadMockLinks,
   saveLastOpen,
   linkedArtifactForScreen,
   linkedScreenForArtifact,
@@ -33,7 +35,7 @@ const BASE_SCREENS: readonly { id: string; label: string }[] = [
   { id: "blank", label: "Blank" },
 ];
 
-/** New look: with no screen open, Boxes and Diff show Blank, never somebody else's layout. */
+/** New look: with no screen open, Boxes and Diff open an empty screen, never somebody else's layout. */
 const BLANK_SCREEN = "blank";
 
 const UNLINKED_OPTION = "__unlinked__";
@@ -224,10 +226,12 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   const activeArtifactId = activeScreenId ? artifactForScreen(activeScreenId) : unlinkedArtifactId;
 
+  const freshScreen = () => freshMockScreenId(props.project, Object.keys(linkedOverrides).filter((id) => linkedOverrides[id]));
+
   /** New look: Mock, Boxes and Diff always show one screen, so a mock that came from none gets its own. */
   const openOwnScreen = (artifactId: string, step: LoopStep) => {
     const screenId = linkedScreenForArtifact(props.project, artifactId)
-      ?? freshMockScreenId(props.project, [...screenOptions.map((s) => s.id), ...Object.keys(linkedOverrides)]);
+      ?? freshScreen();
     linkScreenMock(props.project, screenId, artifactId);
     setLinkedOverrides((prev) => ({ ...prev, [screenId]: artifactId }));
     setUnlinkedArtifactId(undefined);
@@ -306,15 +310,18 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     }
   };
 
-  const handleScreenChange = (nextScreenId: string) => {
-    if (!nextScreenId || nextScreenId === UNLINKED_OPTION) return;
+  const handleScreenChange = (pickedScreenId: string) => {
+    if (!pickedScreenId || pickedScreenId === UNLINKED_OPTION) return;
+    // New look: "Blank" is a new screen each time, so what is made there never sits under the name Blank. Only one already in use opens as it was.
+    const reuse = !inMockFrame || pickedScreenId !== BLANK_SCREEN || hasSavedBoxes(props.project, BLANK_SCREEN) || artifactForScreen(BLANK_SCREEN);
+    const nextScreenId = reuse ? pickedScreenId : freshScreen();
     setUnlinkedArtifactId(undefined);
     setActiveScreenId(nextScreenId);
     ensureSlot(screenSlot(nextScreenId));
   };
 
   const openView = (next: WireframeView, fresh = false) => {
-    if (inMockFrame && next !== "mock" && (fresh || activeSlotKey === "picker")) handleScreenChange(BLANK_SCREEN);
+    if (inMockFrame && next !== "mock" && (fresh || activeSlotKey === "picker")) handleScreenChange(freshScreen());
     setView(next);
   };
 
@@ -350,7 +357,11 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   const screenOptions = useMemo(() => {
     const map = new Map<string, string>();
-    for (const s of BASE_SCREENS) map.set(s.id, s.label);
+    if (inMockFrame) {
+      // Only this project's own screens: the samples are VibeSquad's, so one shows up only if the owner drew on it here.
+      for (const s of BASE_SCREENS) if (s.id === BLANK_SCREEN || hasSavedBoxes(props.project, s.id)) map.set(s.id, s.label);
+      for (const id of Object.keys(loadMockLinks(props.project))) if (!map.has(id)) map.set(id, displayLabel(id));
+    } else for (const s of BASE_SCREENS) map.set(s.id, s.label);
     for (const s of uiPackScreens) {
       if (!map.has(s.screenId)) map.set(s.screenId, s.name);
     }
@@ -364,7 +375,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
       map.set(activeScreenId, displayLabel(activeScreenId));
     }
     return [...map.entries()].map(([id, label]) => ({ id, label }));
-  }, [uiPackScreens, customScreenNames, visitedSlots, activeScreenId]);
+  }, [inMockFrame, props.project, uiPackScreens, customScreenNames, visitedSlots, activeScreenId, historyVersion, captureVersion]);
 
   const mockTabId = `${baseId}-tab-mock`;
   const boxesTabId = `${baseId}-tab-boxes`;

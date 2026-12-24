@@ -425,12 +425,11 @@ test("Wireframe final-mock: a mock from pasted HTML or a description is a screen
     };
     await openWireframe(page, baseUrl);
     const drawn = () => page.locator("[data-grid-slot]").filter({ visible: true }).getAttribute("data-grid-slot");
-    // Nothing open yet: Blank boxes and the Boxes tab are the Blank screen, not another screen's layout.
+    // Nothing open yet: Blank boxes and the Boxes tab are empty, not another screen's layout.
     await page.getByTestId("wfl-start-boxes").click();
-    await at("blank", null);
-    assert.equal(await drawn(), "blank");
-    await page.locator("[data-box]").filter({ visible: true }).first().waitFor();
-    assert.equal(await page.locator("[data-box]").filter({ visible: true }).count(), 1, "only Blank's own starter box");
+    await at("new-screen", null);
+    assert.equal(await drawn(), "new-screen");
+    assert.equal(await page.locator("[data-box]").filter({ visible: true }).count(), 0);
     await page.evaluate(() => localStorage.removeItem("vibesquad.wireframe.last.v1:vibesquad"));
     await page.reload({ waitUntil: "domcontentloaded" });
     await openWireframe(page, baseUrl);
@@ -438,6 +437,8 @@ test("Wireframe final-mock: a mock from pasted HTML or a description is a screen
     await at("new-screen", "ma_one");
     await page.getByTestId("wfl-riff").filter({ visible: true }).waitFor();
     assert.equal(await picked(), "New Screen");
+    const options = () => page.getByTestId("wf-screen-picker").locator("option").allTextContents();
+    assert.deepEqual(await options(), ["Blank", "New Screen"], "this project's screens, no samples");
     for (const view of ["boxes", "diff"]) {
       await page.getByTestId(`wf-view-${view}`).click();
       assert.equal(await drawn(), "new-screen", view);
@@ -446,7 +447,7 @@ test("Wireframe final-mock: a mock from pasted HTML or a description is a screen
     // A second one leaves the first alone.
     await page.getByTestId("wf-step-mock").click();
     await page.getByTestId("wfl-start-boxes").filter({ visible: true }).click();
-    assert.equal(await drawn(), "blank", "Blank boxes is not the open mock's boxes");
+    assert.equal(await drawn(), "new-screen-2", "Blank boxes is not the open mock's boxes");
     await page.getByTestId("wf-screen-picker").selectOption("new-screen");
     await page.getByTestId("wf-step-mock").click();
     await paste("Loot table");
@@ -455,6 +456,10 @@ test("Wireframe final-mock: a mock from pasted HTML or a description is a screen
     await page.getByTestId("wf-screen-picker").selectOption("new-screen");
     await at("new-screen", "ma_one");
     await page.getByTestId("wfl-riff").filter({ visible: true }).waitFor();
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openWireframe(page, baseUrl);
+    await at("new-screen", "ma_one");
+    assert.deepEqual(await options(), ["Blank", "New Screen", "New Screen 2"], "a screen with a mock is listed before it is opened again");
 
     // A mock left open from before mocks had screens gets one when it is opened again.
     await page.evaluate(() => {
