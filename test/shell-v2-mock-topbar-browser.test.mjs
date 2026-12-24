@@ -275,7 +275,7 @@ test("Single 50px mock top bar across every Shell v2 page, More menu, Settings m
     await moreMenu.waitFor();
     const secondaryIds = await moreMenu.getByTestId("shell-v2-mock-secondary-tabs").locator(".shell-v2-station-tab").evaluateAll(nodes => nodes.map(n => n.dataset.stationId));
     assert.deepEqual(secondaryIds, ["release", "inbox", "squad", "playtest", "phone", "dials", "sound"]);
-    for (const unbuilt of ["playtest", "phone", "dials", "sound"]) {
+    for (const unbuilt of ["playtest", "dials", "sound"]) {
       const row = moreMenu.locator(`#station-tab-${unbuilt}`);
       const badge = await row.locator(".shell-v2-mock-not-ready").innerText();
       assert.equal(badge.trim(), "Coming soon", `${unbuilt} must be marked Coming soon`);
