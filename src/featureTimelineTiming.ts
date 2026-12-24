@@ -149,6 +149,9 @@ export type FeatureFinishedRow = {
   name: string;
   endedAt: number | null;
   liveWord: "Live since" | "Finished";
+  /** The row's finished work items, each with whether that item itself is live. Set when one promise has several, or when `liveWord` is not
+   *  true of them all: the row reads "Live since" as soon as one part shipped. */
+  parts?: { workId: string; live: boolean }[];
 };
 
 export type FeatureRowTiming = {
@@ -1187,6 +1190,25 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     });
   }
 
+  /** Live by the item's own record, its landed promise, or a landing history ties to this very item with nothing built after it. */
+  const isLiveWork = (w: SchedulerWork): boolean => {
+    if (w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
+    if (linkedPromisesFor([w], []).some(p => p.state === "landed")) return true;
+    const id = low(clean(w.workId)), sha = low(clean(w.publish?.sha)), runs = new Set(workRunIds(w));
+    const recs = historyUnits.filter(u => {
+      const uWork = low(clean(u?.workId));
+      if (uWork) return uWork === id;
+      return low(clean(u?.unit)) === id || [u?.runId, u?.attemptId].some(v => runs.has(low(clean(v))))
+        || (!!sha && shaSetHas(new Set([sha]), low(clean(u?.landedSha))));
+    });
+    const landedAt = Math.max(0, ...recs.map(u => validEpochMs(u.landedAt) ?? 0));
+    return landedAt > 0 && landedAt >= Math.max(0, ...recs.map(u => validEpochMs(u.builtAt) ?? 0));
+  };
+  const partsOf = (works: readonly SchedulerWork[], promised: boolean, liveWord: FeatureFinishedRow["liveWord"], landedUnits: readonly string[]): Pick<FeatureFinishedRow, "parts"> => {
+    const parts = works.map(w => ({ workId: w.workId, live: landedUnits.includes(low(w.workId)) || isLiveWork(w) }));
+    return (promised && parts.length > 1) || parts.some(p => p.live !== (liveWord === "Live since")) ? { parts } : {};
+  };
+
   const finishedRows: FeatureFinishedRow[] = [];
   // One landing is one finished row. Rows are matched by landing SHA, or by unit when either side has no SHA; the row that covers more stays.
   const landedRows = (timeline.landed ?? []).filter((l, i, all) => !all.some((o, j) => j !== i
@@ -1212,7 +1234,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const { row, landedAt, shas } = l;
     const own = absorbedBy.get(l) ?? [];
     const works = [...new Set([...(row.workIds ?? []).map(id => workById.get(id)).filter((x): x is SchedulerWork => !!x), ...own.flatMap(c => c.works)])];
-    finishedRows.push({ key: row.key, name: row.name, endedAt: landedAt, liveWord: "Live since" });
+    finishedRows.push({ key: row.key, name: row.name, endedAt: landedAt, liveWord: "Live since", ...partsOf(works, own.some(c => c.promises.length > 0), "Live since", l.units) });
     rawRows.push({
       key: row.key, name: row.name, state: "done", stopped: false,
       kind: works.map(workKind).find((k): k is string => k !== null) ?? null,
@@ -1232,7 +1254,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       ...c.promises.flatMap(promiseDeps),
     ])];
     if (name) {
-      finishedRows.push({ key: c.key, name, endedAt: c.endedAt, liveWord: c.liveWord });
+      finishedRows.push({ key: c.key, name, endedAt: c.endedAt, liveWord: c.liveWord, ...partsOf(c.works, c.promises.length > 0, c.liveWord, joined.flatMap(l => l.units)) });
     }
     rawRows.push({
       key: c.key,
