@@ -734,6 +734,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               aria-selected={v.team.id === view?.team.id}
               className={`phone-squad-opt ${v.team.id === view?.team.id ? "on" : ""}`}
               onClick={() => {
+                if (workerAgentId && v.team.id !== view?.team.id) pick(shown); // an open worker chat would pull the pill back to its own squad
                 onSquad(v.team.id);
                 setSquadMenu(false);
               }}
