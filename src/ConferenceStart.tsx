@@ -76,7 +76,7 @@ export function ConferenceStartForm({ squad, lastLineup, onCreated, onCancel }: 
   }
 
   return (
-    <form className="conf-start" data-testid="conf-start" onSubmit={e => { e.preventDefault(); void create(true); }}
+    <form className="conf-start" data-testid="conf-start" data-owns-escape={onCancel ? "" : undefined} onSubmit={e => { e.preventDefault(); void create(true); }}
       onKeyDown={e => { if (e.key === "Escape" && onCancel && !busy) { e.preventDefault(); e.stopPropagation(); onCancel(); } }}>
       <h2 className="mock-px">Start a conference</h2>
       <label className="conf-start-label" htmlFor="conf-start-topic">What should the models talk about?</label>

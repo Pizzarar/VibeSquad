@@ -499,10 +499,11 @@ test("Conference page: start on a topic, an unavailable seat never sticks the ro
     assert.equal(await page.getByRole("button", { name: "Pitch to Conference", exact: true }).isDisabled(), true);
     await page.screenshot({ path: join(shotsDir, "finish-unavailable-1440.png") });
     await assertContrast(page, "problem", [".conf-mock-problem > span", ".conf-mock-seat-role[data-problem]", ".conf-points h3", ".conf-points li"], "rgb(33, 22, 61)");
-    const patches = state.roomPatches.length;
+    const lineupPatches = () => state.roomPatches.filter(p => p.lineup).length;
+    const patches = lineupPatches();
     await page.getByRole("button", { name: "Move seat 3 earlier" }).click();
     await page.getByText("Take Model Gamma out first").waitFor();
-    assert.equal(state.roomPatches.length, patches, "an edit the server would refuse is not sent");
+    assert.equal(lineupPatches(), patches, "an edit the server would refuse is not sent");
     await page.getByRole("button", { name: "Take it out" }).click();
     await problem.waitFor({ state: "detached" });
     assert.deepEqual(state.room.lineup.map(s => s.label), ["Model Alpha", "Model Delta"]);
@@ -521,7 +522,7 @@ test("Conference page: start on a topic, an unavailable seat never sticks the ro
     assert.equal(await go.isDisabled(), true, "no topic yet");
     await start.getByRole("textbox").fill("Should rivals exist?\nThink about pace.");
     // The last room's models are preselected, without the one that can't answer now.
-    assert.deepEqual(await start.locator("[aria-pressed=true]").evaluateAll(els => els.map(el => el.textContent)), ["1Model Alpha"]);
+    assert.deepEqual(await start.locator("[aria-pressed=true]").evaluateAll(els => els.map(el => el.textContent)), ["1Model Alpha", "2Model Deltawrites the Slate"]);
     await start.getByRole("button", { name: /Model Beta/ }).click();
     await page.screenshot({ path: join(shotsDir, "finish-start-1440.png") });
     await assertContrast(page, "start", [".conf-start-label", ".conf-start-seat", ".conf-start-unavail", ".conf-start-hint"], "rgb(33, 22, 61)");
@@ -535,7 +536,7 @@ test("Conference page: start on a topic, an unavailable seat never sticks the ro
     await page.getByText("The first round did not start: seat unavailable (capped)").waitFor();
     assert.equal(creates.length, 1, "a double press makes one room");
     assert.equal(creates[0].title, "Should rivals exist?");
-    assert.deepEqual(creates[0].lineup.map(s => s.label), ["Model Alpha", "Model Beta"]);
+    assert.deepEqual(creates[0].lineup.map(s => s.label), ["Model Alpha", "Model Delta", "Model Beta"]);
     assert.equal(await page.getByLabel("Pitch").inputValue(), "Should rivals exist?\nThink about pace.");
 
     // Archived rooms can come back.

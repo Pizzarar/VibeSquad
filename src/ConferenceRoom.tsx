@@ -815,8 +815,8 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       const menu = roomMenuRef.current;
-      if (menu?.open) { menu.open = false; menu.querySelector("summary")?.focus(); event.stopPropagation(); }
-      else if (pinning) { setPinning(false); event.stopPropagation(); }
+      if (menu?.open) { menu.open = false; menu.querySelector("summary")?.focus(); event.preventDefault(); event.stopPropagation(); }
+      else if (pinning) { setPinning(false); event.preventDefault(); event.stopPropagation(); }
     };
     const onDown = (event: PointerEvent) => {
       const menu = roomMenuRef.current;
@@ -1244,8 +1244,11 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     const subbarItems = (
       <>
         {mockNav.standalone && <StandaloneBar standalone={mockNav.standalone} squad={squad} />}
-        <details ref={roomMenuRef} className="conf-mock-menu">
-          <summary className="mock-t" data-testid="conf-room-menu-btn">Room ▾</summary>
+        <details ref={roomMenuRef} className="conf-mock-menu"
+          onToggle={e => { if (e.target === e.currentTarget) e.currentTarget.toggleAttribute("data-owns-escape", e.currentTarget.open); }}>
+          {/* Set before the async toggle event, so an Esc right after opening closes the menu and not the page. */}
+          <summary className="mock-t" data-testid="conf-room-menu-btn"
+            onClick={() => roomMenuRef.current?.toggleAttribute("data-owns-escape", !roomMenuRef.current.open)}>Room ▾</summary>
           <div className="mock-win conf-mock-menu-pop" role="group" aria-label="Room actions">
             {mockNav.rooms && mockNav.rooms.length > 1 && (
               <div className="conf-mock-menu-rooms">
@@ -1273,7 +1276,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
           onClick={() => setContextOpen(open => !open)}>
           Context{docsCount > 0 ? ` ${docsCount}` : ""} ▾
         </button>
-        <button type="button" className="mock-t" aria-pressed={pinning} data-testid="conf-pin-hit"
+        <button type="button" className="mock-t" aria-pressed={pinning} data-testid="conf-pin-hit" data-owns-escape={pinning || undefined}
           onClick={() => { setPinning(p => !p); setActionNotice(null); }}>
           {pinning ? "Click what’s wrong" : "Pin a hit"}
         </button>
