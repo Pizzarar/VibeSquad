@@ -411,3 +411,45 @@ test("merges pushed from another checkout count while this checkout's own HEAD s
     calls.restore();
   }
 });
+
+test("a pushed tip whose commit is missing here falls back to HEAD alone; a failed git log keeps the last good list", async () => {
+  const repo = mkRepo();
+  const home = tmp();
+  await withRoot(repo, async () => {
+    let t = 20_000_000;
+    const now = () => t;
+    const missing = "d".repeat(40);
+    const tipFile = path.join(repo, ".git", "refs", "remotes", "origin", "main");
+    fs.mkdirSync(path.dirname(tipFile), { recursive: true });
+    fs.writeFileSync(tipFile, `${missing}\n`);
+    assert.equal(readPushedTipFs(repo), missing);
+    clearUsageCache();
+    await hooks.warm(home, now);
+    assert.equal(hooks.read(home, now, { spawn: false }).length, 1, "async path: HEAD's own merges still have a cost");
+    const git = (args) => execFileSync("git", args, { cwd: repo, stdio: "pipe", encoding: "utf8" });
+    assert.equal(catalog.readMergedUnits(git, { pushedTip: missing }).length, 1, "sync path");
+
+    // The commit arrives without the ref or HEAD moving: picked up once the short check window lapses.
+    addMerge(repo);
+    const real = g(repo, "rev-parse", "HEAD");
+    fs.writeFileSync(tipFile, `${real}\n`);
+    g(repo, "reset", "-q", "--hard", "HEAD~1");
+    t += 1_000;
+    await hooks.warm(home, now);
+    assert.equal(hooks.read(home, now, { spawn: false }).length, 2);
+
+    // git log fails outright: HEAD names a commit that is not here either.
+    const headFile = path.join(repo, ".git", "refs", "heads", "main");
+    const good = fs.readFileSync(headFile, "utf8");
+    fs.writeFileSync(headFile, `${"e".repeat(40)}\n`);
+    t += 1_000;
+    await hooks.warm(home, now);
+    assert.equal(hooks.read(home, now, { spawn: false }).length, 2, "async path: the good list stays");
+    t += 60_000;
+    assert.equal(hooks.read(home, now, { spawn: true }).length, 2, "sync path: the good list stays");
+    fs.writeFileSync(headFile, good);
+    t += 60_000;
+    await hooks.warm(home, now);
+    assert.equal(hooks.read(home, now, { spawn: false }).length, 2, "recovers");
+  });
+});

@@ -1237,14 +1237,18 @@ export function readMergedUnits(git = defaultGit, { pushedTip = null } = {}) {
   const cached = mergedCache.get(git);
   if (cached && cached.head === head && cached.pushedTip === pushedTip) return cached.units;
   let raw = "";
-  const revs = mergedRevs(head, pushedTip);
-  try { raw = git([...MERGED_LOG_ARGS, ...revs]); } catch { return []; }
+  let tip = pushedTip;
+  try { raw = git([...MERGED_LOG_ARGS, ...mergedRevs(head, tip)]); } catch {
+    if (!mergedRevs(head, tip).length) return cached?.units ?? []; // a failure never replaces a good list
+    tip = null; // the pushed tip can name a commit this clone doesn't have: HEAD alone
+    try { raw = git(MERGED_LOG_ARGS); } catch { return cached?.units ?? []; }
+  }
   // Companion LOC pass (usa-10): merge first-parent diffs, keyed by sha. Optional: a git that only answers
   // `rev-parse`/`log` (older fixtures) yields an empty map and units keep locAdded=0.
   let numstatRaw = "";
-  try { numstatRaw = git([...NUMSTAT_LOG_ARGS, ...revs]); } catch { /* LOC is best-effort */ }
-  const units = buildMergedUnits([head, pushedTip], raw, numstatRaw);
-  mergedCache.set(git, { head, pushedTip, units });
+  try { numstatRaw = git([...NUMSTAT_LOG_ARGS, ...mergedRevs(head, tip)]); } catch { /* LOC is best-effort */ }
+  const units = buildMergedUnits([head, tip], raw, numstatRaw);
+  mergedCache.set(git, { head, pushedTip: tip, units });
   return units;
 }
 
@@ -1604,7 +1608,7 @@ function refreshRepoMergedUnits(r, now, readHead) {
     let git = repoGitFns.get(key);
     if (!git) { git = gitIn(r.root); repoGitFns.set(key, git); }
     const gitA = gitAsyncIn(r.root);
-    let units = [];
+    let units = repoHeadCheck.get(key)?.units ?? []; // kept when git fails: a failure never replaces a good list
     let head = null;
     const pushedTip = readPushedTipFs(r.root);
     try {
@@ -1612,13 +1616,21 @@ function refreshRepoMergedUnits(r, now, readHead) {
       const cached = mergedCache.get(git);
       if (cached && cached.head === head && cached.pushedTip === pushedTip) units = cached.units;
       else {
-        const revs = mergedRevs(head, pushedTip);
-        const raw = await gitA([...MERGED_LOG_ARGS, ...revs]);
-        const numstatRaw = await gitA([...NUMSTAT_LOG_ARGS, ...revs]).catch(() => "");
-        units = await drainSliced(mergedUnitsSteps([head, pushedTip], raw, numstatRaw));
-        mergedCache.set(git, { head, pushedTip, units });
+        let tip = pushedTip;
+        let raw = null;
+        try { raw = await gitA([...MERGED_LOG_ARGS, ...mergedRevs(head, tip)]); } catch (e) {
+          if (!mergedRevs(head, tip).length) throw e;
+          tip = null; // the pushed tip can name a commit this clone doesn't have: HEAD alone, retried with the tip after the TTL
+        }
+        if (raw === null && cached && cached.head === head && cached.pushedTip === null) units = cached.units;
+        else {
+          raw ??= await gitA(MERGED_LOG_ARGS);
+          const numstatRaw = await gitA([...NUMSTAT_LOG_ARGS, ...mergedRevs(head, tip)]).catch(() => "");
+          units = await drainSliced(mergedUnitsSteps([head, tip], raw, numstatRaw));
+          mergedCache.set(git, { head, pushedTip: tip, units });
+        }
       }
-    } catch { /* rev-parse/log failed: cache [] for the TTL, as the sync path does; a known head keeps it from retrying per request */ }
+    } catch { /* rev-parse/log failed: the last good list stays for the TTL; a known head keeps it from retrying per request */ }
     repoHeadCheck.set(key, { at: now(), units, head, pushedTip });
   })().finally(() => pooledRefresh.delete(key));
   pooledRefresh.set(key, p);
