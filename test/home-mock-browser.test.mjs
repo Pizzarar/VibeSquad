@@ -153,6 +153,14 @@ test("Home names builds and merges in plain words, never by branch, commit or re
   assert.match(active[0].id, /"b"/, "the newest build of a feature is the one to try");
 });
 
+test("two builds without a name of their own both stay in Ready to try", () => {
+  const v = (label, createdAt) => ({ kind: "version", versionId: label, label, status: "ready", createdAt, href: `http://x/${label}`, contextRefs: [], evidence: [], verdicts: [] });
+  const digest = { since: "2026-12-22T00:00:00Z", projects: [{ projectId: "alpha", name: "Alpha", status: {}, changes: [],
+    playable: [v("pv_aaa111", "2026-12-22T10:00:00Z"), v("pv_bbb222", "2026-12-22T12:00:00Z"), v("5ef55b7f", "2026-12-22T11:00:00Z")] }] };
+  const { active } = buildHomePortfolio(digest, [], {}, Date.parse("2026-12-22T13:00:00Z"));
+  assert.deepEqual(active.map(row => [row.label, row.href]), [["New build", "http://x/pv_aaa111"], ["New build", "http://x/pv_bbb222"], ["New build", "http://x/5ef55b7f"]]);
+});
+
 test("formatWaitingDuration formats valid elapsed waits and returns null for invalid input", () => {
   const now = Date.parse("2026-12-23T18:00:00.000Z");
   assert.equal(formatWaitingDuration(null, now), null);

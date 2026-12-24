@@ -97,12 +97,15 @@ function branchWords(branch: string, units: readonly TimelineHistoryUnit[] = [])
   return featureName(kept.join("-")) || featureName(kept.join(" "));
 }
 
+/** Said of a build nobody named: it does not tell two builds apart. */
+const UNNAMED_BUILD = "New build";
+
 /** A build's name in plain words. Labels like "preview my-branch@5ef55b7f" name the feature; anything a person wrote is kept. */
 export function homeTryLabel(item: ReturnPlayable, units: readonly TimelineHistoryUnit[] = []): string {
   if (item.kind !== "version") return item.label;
   const auto = /^(?:preview\s+)?(\S+?)\s*@\s*[0-9a-f]{7,40}$/i.exec(item.label.trim());
-  if (auto) return branchWords(auto[1], units) || "New build";
-  return /^(?:pv_\w+|[0-9a-f]{7,40})$/i.test(item.label.trim()) ? "New build" : item.label;
+  if (auto) return branchWords(auto[1], units) || UNNAMED_BUILD;
+  return /^(?:pv_\w+|[0-9a-f]{7,40})$/i.test(item.label.trim()) ? UNNAMED_BUILD : item.label;
 }
 
 export type HomeTryRow = {
@@ -129,16 +132,17 @@ export function buildHomePortfolio(
     const { projectId, name, status } = project;
     const running = Boolean(status.running) || runningProjects.has(projectId);
     if (running || status.held) watch.push({ projectId, name, running, held: status.held });
-    // Several previews of one feature: only the newest is worth trying.
+    // Several previews of one feature: only the newest is worth trying. Builds without a name may be different features.
     const madeAt = (item: ReturnPlayable) => item.kind === "version" ? Date.parse(item.createdAt) || 0 : 0;
     const newest = new Map<string, ReturnPlayable>();
     const plain = project.playable.filter(item => item.href).map(item => ({ item, label: homeTryLabel(item, units.get(projectId)) }));
+    const grouped = (item: ReturnPlayable, label: string) => label !== item.label && label !== UNNAMED_BUILD;
     for (const { item, label } of plain) {
       const held = newest.get(label);
-      if (label !== item.label && (!held || madeAt(item) > madeAt(held))) newest.set(label, item);
+      if (grouped(item, label) && (!held || madeAt(item) > madeAt(held))) newest.set(label, item);
     }
     for (const { item, label } of plain) {
-      if (!item.href || (label !== item.label && newest.get(label) !== item)) continue;
+      if (!item.href || (grouped(item, label) && newest.get(label) !== item)) continue;
       const id = homeTryId(projectId, item);
       const visit = history[id];
       if (Number.isFinite(visit?.openedAt)) continue;
